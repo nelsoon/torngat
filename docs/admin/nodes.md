@@ -804,6 +804,14 @@ answers); during a loss of majority do nothing to this member.
   and there is nothing to catch up to. Check that the other controllers are up and that they reach each other. Do
   not repair this member, and never run `torngatd member reset` while the cluster has lost its majority: it would
   drop a copy the cluster may need.
+- At error: `a member's term is too far from this one's: if this member was away for long, take its role away
+  and give it back`, in the leader's log (naming the member that was away) and, for a controller
+  that votes, in the log of the member that was away too (a standby never votes, so only the
+  leader's log has it). This member's term is more than a million behind the
+  cluster's (while it was away, the cluster held more than about a million elections: days of elections that kept
+  failing), so it refuses what the leader sends and cannot catch up (its log also has `peer call refused` at warn,
+  with `a vote too far above this replica's term`). Check first that more than half of the controllers are up and
+  have a leader, then repair it by hand (below).
 
 To repair it by hand:
 

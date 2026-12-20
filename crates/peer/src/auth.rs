@@ -63,11 +63,11 @@ use openraft::async_runtime::WatchReceiver;
 use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use torngat_pki::Validity;
 use torngat_proto::peer::v1::Envelope;
 use torngat_store::{ClusterUid, NodeId, Store};
 
+use crate::conn::PeerConnectInfo;
 use crate::listen::Stats;
 use crate::members::{Kind, LeftOut, Member, Records, Roster};
 use crate::{Limits, LogLimit, Protocol, ProtocolGap, Who, accepts};
@@ -195,6 +195,38 @@ impl Call {
             _ => return None,
         })
     }
+
+    /// Every call, each once ([`Authority::keeps`] judges a connection by all of them).
+    pub const ALL: [Call; 11] = [
+        Self::Append,
+        Self::Vote,
+        Self::PreVote,
+        Self::TransferLeader,
+        Self::Snapshot,
+        Self::ReadIndex,
+        Self::Recovered,
+        Self::RenewPeer,
+        Self::ControllerKeys,
+        Self::ApiCertificate,
+        Self::Leader,
+    ];
+}
+
+/// Whether an established connection keeps its place ([`Authority::keeps`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Keeps {
+    /// The gate would take one of its calls at least.
+    Yes,
+    /// The gate would refuse every one of its calls: the first call's refusal, and who it was
+    /// about.
+    No(Refusal, Who),
+    /// The records or Raft cannot be read now: no judgement.
+    Unknown,
+    /// Refused as removed on a listener that takes no former address: the removed member could
+    /// not connect again here, so the connection is kept until a call on it has been refused as
+    /// removed, or [`crate::Limits::removed_grace`] without one (Q461 c;
+    /// [`crate::conn::Close::removed_due`]).
+    ToHearRemoval(Who),
 }
 
 /// The member a call was authorized for, set by [`Gate`] before the handler runs.
@@ -464,6 +496,36 @@ impl Authority {
         self.bootstrap.is_some() && !self.ended.ends(false)
     }
 
+    /// Whether `caller` is the leader a joining replica takes any term from ([`Self::joining`]):
+    /// its named leader, or the leader introduced to it, under the key it was named or introduced
+    /// with. Whatever the gate admits: once this replica knows voters, every voter of its
+    /// membership is admitted for its calls while it is still joining.
+    pub(crate) fn leads_joining(&self, caller: &Caller) -> bool {
+        // Joining read from the latch and from Raft's metrics now: no caller once this replica
+        // has applied its own addition, even before any call has ended bootstrap.
+        let added =
+            crate::wired::applied_own_addition(&self.store.raft().metrics().borrow_watched());
+        if self.bootstrap.is_none() || self.ended.ends(added) {
+            return false;
+        }
+        let is = |m: &Member| {
+            m.id == caller.id && torngat_pki::digest_eq(&m.spki_sha256, &caller.spki_sha256)
+        };
+        self.bootstrap.as_ref().is_some_and(|b| is(&b.leader))
+            || self
+                .roster
+                .members_with_left_out()
+                .and_then(|(records, left_out)| {
+                    self.introductions.current(
+                        &records,
+                        &left_out,
+                        |id| crate::leader::votes_here(&self.store, id),
+                        std::time::Instant::now(),
+                    )
+                })
+                .is_some_and(|i| is(&i))
+    }
+
     /// Whether a connection from `ip` may start a TLS handshake: the address of a member that is
     /// not removed (or of the bootstrap leader, until this replica has applied its own addition;
     /// or, on a voter's listener, of a removed record while the roster allows it:
@@ -531,6 +593,67 @@ impl Authority {
             }
             r => r,
         }
+    }
+
+    /// Whether each connection whose client presented `all[i]` keeps its place: it does while the
+    /// gate would take at least one call of it ([`Self::admit_as`] for each of [`Call::ALL`], the
+    /// bootstrap leader and an introduced leader included). As the gate does, the records are read
+    /// again when no record names one and this replica knows voters: once for the whole sweep.
+    /// While Raft or a member record cannot be read, only the certificate itself (none, not a
+    /// peer's, expired) and a removal of its key, which is final, are judged: every other refusal
+    /// is [`Keeps::Unknown`]. A connection refused as
+    /// removed on a listener that takes no former address is [`Keeps::ToHearRemoval`]: the removed
+    /// member could not connect again to hear its refusal. Silent: the caller logs.
+    pub(crate) async fn keeps(&self, all: &[&[CertificateDer<'_>]]) -> Vec<Keeps> {
+        let mut judged: Vec<Keeps> = all.iter().map(|certs| self.judge(certs)).collect();
+        let no_record = |k: &Keeps| matches!(k, Keeps::No(Refusal::NotMember, _));
+        if judged.iter().any(no_record) && self.view(None, None).is_some_and(|v| v.knows_voters) {
+            self.roster.refresh().await;
+            for (k, certs) in judged.iter_mut().zip(all) {
+                if no_record(k) {
+                    *k = self.judge(certs);
+                }
+            }
+        }
+        judged
+    }
+
+    fn judge(&self, certs: &[CertificateDer<'_>]) -> Keeps {
+        let mut first = None;
+        for call in Call::ALL {
+            let mut who = Who::Unknown;
+            match self.admit_as(Some(certs), call, &mut who) {
+                Ok(_) => return Keeps::Yes,
+                Err(Refusal::Unavailable) => return Keeps::Unknown,
+                Err(r) => {
+                    first.get_or_insert((r, who));
+                }
+            }
+        }
+        match first {
+            Some((r @ (Refusal::NoCertificate | Refusal::NotPeer | Refusal::Expired), who)) => {
+                Keeps::No(r, who)
+            }
+            // A removal of the caller's own key is final ([`Records::removed_with_key`]): judged
+            // whatever else cannot be read.
+            Some((Refusal::Removed, who)) if !self.takes_formers() => Keeps::ToHearRemoval(who),
+            Some((r @ Refusal::Removed, who)) => Keeps::No(r, who),
+            Some(_) if self.records_unreadable() => Keeps::Unknown,
+            Some((r, who)) => Keeps::No(r, who),
+            None => Keeps::Unknown,
+        }
+    }
+
+    /// Whether this listener takes the address of a removed record now ([`Self::with_formers`]).
+    fn takes_formers(&self) -> bool {
+        self.formers && self.roster.with_formers().is_some()
+    }
+
+    /// Whether a member record could not be read in the roster's last reading.
+    fn records_unreadable(&self) -> bool {
+        self.roster
+            .members_with_left_out()
+            .is_none_or(|(_, left_out)| left_out.unreadable)
     }
 
     /// Who may make `call` with the client certificate chain `certs`: checks 1 to 5 of the
@@ -813,10 +936,9 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let gate = self.gate.clone();
         let call = Call::from_path(req.uri().path());
-        let certs = req
-            .extensions()
-            .get::<TlsConnectInfo<TcpConnectInfo>>()
-            .and_then(|i| i.peer_certs());
+        let info = req.extensions().get::<PeerConnectInfo>();
+        let certs = info.and_then(|i| i.tls.peer_certs());
+        let close = info.map(|i| i.close.clone());
         Box::pin(async move {
             let mut who = Who::Unknown;
             match gate.admit(call, certs, &mut who).await {
@@ -836,6 +958,11 @@ where
                 }
                 Err(refusal) => {
                     gate.stats.refused_calls.fetch_add(1, Ordering::Relaxed);
+                    if refusal == Refusal::Removed
+                        && let Some(close) = &close
+                    {
+                        close.heard_removed();
+                    }
                     // Security events: at warn, once a minute per cause and caller (its Raft id,
                     // else the node its certificate names), with how many were held back since.
                     if let Some(held) = gate.log.due(refusal.cause(), who) {
