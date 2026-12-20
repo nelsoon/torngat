@@ -15,7 +15,8 @@
 //! names no value: not even the segment of a key that is not one.
 //!
 //! The server and the client (S2-5b) use these; the operations' arguments and answers and
-//! `Backup.Make`'s stream (S2-5c) are in `operations.rs`.
+//! `Backup.Make`'s stream (S2-5c) are in `operations.rs`, the eight of member records, the
+//! administrator keys and the level (S2-5d) in `members.rs`.
 
 use std::sync::Arc;
 
@@ -31,6 +32,7 @@ use torngat_store::{
 
 use crate::OpError;
 
+mod members;
 mod operations;
 #[cfg(test)]
 mod tests;
@@ -103,6 +105,17 @@ pub fn prefixes(prefixes: Vec<String>) -> Result<Vec<Prefix>, WireError> {
         return Err(refused(format!("more than {MAX_PREFIXES} prefixes")));
     }
     prefixes.into_iter().map(Prefix::from_wire).collect()
+}
+
+/// A Raft id: as it is.
+impl Wire for u64 {
+    type Message = u64;
+    fn to_wire(self) -> u64 {
+        self
+    }
+    fn from_wire(id: u64) -> Result<Self, WireError> {
+        Ok(id)
+    }
 }
 
 impl Wire for uuid::Uuid {
