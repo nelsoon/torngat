@@ -38,6 +38,8 @@ start)
     --config "$cfg/swtpm_setup.conf" >"$dir/setup.log" 2>&1
   ca=$(grep -h '^statedir' "$cfg/swtpm-localca.conf" | sed 's/.*= *//')
   owner=$(cat /proc/sys/kernel/random/uuid)
+  # Before swtpm runs, so a live swtpm of this script always has its owner recorded.
+  echo "$owner" >"$dir/owner"
   (
     for f in /proc/self/fd/*; do
       n=${f##*/}
@@ -47,7 +49,6 @@ start)
       --server type=tcp,port="$port" --ctrl type=tcp,port=$((port + 1)) \
       --pid file="$dir/pid" --daemon
   )
-  echo "$owner" >"$dir/owner"
   echo "export TORNGAT_TEST_TCTI='swtpm:host=127.0.0.1,port=$port'"
   echo "export TORNGAT_TEST_EK_CA='$ca/issuercert.pem'"
   echo "export TORNGAT_SWTPM_OWNER='$owner'"

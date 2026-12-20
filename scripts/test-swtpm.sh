@@ -39,7 +39,7 @@ if command -v swtpm >/dev/null && command -v swtpm_setup >/dev/null && command -
   rport=23583
   rdir=$(pwd)/target/swtpm-$rport
   pidof_swtpm() { cat "$rdir/pid" 2>/dev/null || true; }
-  cleanup() { local p; p=$(pidof_swtpm); [ -z "$p" ] || kill "$p" 2>/dev/null || true; rm -rf "$tmp" "target/swtpm-$port" "$rdir"; }
+  cleanup() { local p; p=$(pidof_swtpm); [ -z "$p" ] || kill "$p" 2>/dev/null || true; rm -rf "$tmp" "target/swtpm-$port" "$rdir" target/swtpm-23587; }
   trap cleanup EXIT
   real() { SWTPM_PORT=$rport "$@"; }
   ok() { echo "ok    $1"; pass=$((pass + 1)); }
