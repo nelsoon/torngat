@@ -2637,3 +2637,304 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
     }
     e.store.shutdown().await.unwrap();
 }
+/// An agent on node `n1` with fake encryption and runtime and its pool `data` ready, kept (#503):
+/// the encryption, the runtime, what its heartbeats say of its stream, and the agent.
+async fn kept_agent(
+    e: &Env,
+    root: &std::path::Path,
+) -> (
+    torngat_agent::storage::FakeCrypt,
+    torngat_agent::FakeRuntime,
+    impl Fn() -> torngat_proto::v1::HeartbeatRequest + use<>,
+    tokio::task::JoinHandle<torngat_agent::Stopped>,
+) {
+    use torngat_agent::storage::{FakeCrypt, FileDriver};
+    std::fs::create_dir(root.join("data")).unwrap();
+    let crypt = FakeCrypt::default();
+    let runtime = torngat_agent::FakeRuntime::default();
+    let kept = torngat_agent::Kept::default();
+    let beat = kept.heartbeats().unwrap();
+    let agent = tokio::spawn(torngat_agent::run_kept(
+        kept,
+        node_cfg(e, "n1", "active").await,
+        runtime.clone(),
+        FileDriver::new(root, 8 * GIB, false),
+        crypt.clone(),
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    ));
+    pool(e, "data", "n1").await;
+    until("pool ready", || async {
+        pool_now(e, "data").await.unwrap().status.ready
+    })
+    .await;
+    volume_type(e, "fast", &["data"]).await;
+    (crypt, runtime, beat, agent)
+}
+
+/// Volumes `names` placed on `n1` and ready, made in this order (so their uids rise: a pass steps
+/// them in this order); their uids.
+async fn ready_volumes(e: &Env, names: &[&str]) -> Vec<Uuid> {
+    let mut uids = Vec::new();
+    for name in names {
+        let v = pending(e, name, 1).await;
+        place(e, &v, Some("n1")).await.unwrap();
+        uids.push(v.metadata.uid);
+    }
+    until("volumes ready", || async {
+        for name in names {
+            if volume_now(e, name).await.unwrap().status.phase != VolumePhase::Ready {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    assert!(uids.is_sorted(), "stepped in the order made");
+    uids
+}
+
+/// Whether node `n1` applied every message sent on its open stream, for half a second (the
+/// controller derives a stream's changes from the store a moment after a write); bounded at 3 s.
+async fn caught_up(e: &Env, beat: &impl Fn() -> torngat_proto::v1::HeartbeatRequest) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut for_ = 0;
+    loop {
+        let b = beat();
+        if e.ctl.sync_stream_of(&n("n1")) == Some(b.stream)
+            && e.ctl.sync_quiet_seq_of(&n("n1")) == Some(b.seq)
+        {
+            for_ += 1;
+            if for_ == 10 {
+                return true;
+            }
+        } else {
+            for_ = 0;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// T5 of #503, a guard (it passes before PR 2s too): a step decides on one view, the newest when
+/// it began, to its end. A blank volume's step is held after its key call while its record is
+/// stored and the node takes it in: that step does not format (it reports that it waits for the
+/// record), the next one does; one format, no wipe, the key asked twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_decides_on_one_view() {
+    use torngat_agent::storage::mapping;
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, _runtime, beat, _agent) = kept_agent(&e, root.path()).await;
+    let uid = ready_volumes(&e, &["v1"]).await[0];
+    let keys_held = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    e.ctl.hold_key_answers(keys_held.clone());
+    let formats = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    crypt.state().hold_formats = Some(formats.clone());
+    instance(&e, "i1", "n1", &["v1"]).await;
+    // The blank volume's step, after its key was made, before the node has it.
+    until("a key answer held", || async {
+        e.ctl.key_answers_held() == 1
+    })
+    .await;
+    set_status(&e, "v1", "format_started", true).await;
+    assert!(caught_up(&e, &beat).await, "the node took the record in");
+    keys_held.add_permits(1000);
+    // That step ends on its own view: a blank device, waiting for its record (its report is the
+    // last one until the format below ends, which is held).
+    until("the step reported", || async {
+        message(&e, "v1").await == "waiting for the controller to store the format record"
+    })
+    .await;
+    // The next step formats.
+    until("format started", || async { crypt.state().formats == 1 }).await;
+    formats.add_permits(1);
+    until("formatted reported", || async {
+        status_flag(&e, "v1", "formatted").await
+    })
+    .await;
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
+    assert!(crypt.state().open.contains_key(&mapping(uid)), "opened");
+    assert_eq!(e.ctl.volume_key_asks(uid), 2, "once blank, once to format");
+    e.store.shutdown().await.unwrap();
+}
+/// T6 of #503: a volume listed `Deleting` when a pass began, that the controller no longer lists
+/// by the time the pass comes to it, is not deleted: its step takes the newest view, where it is
+/// not (SECURITY-NOTES, sync protocol: an old order to delete a volume the controller no longer
+/// knows is not carried out, also inside a pass). The pass is held at the step of `v1`, before
+/// that of `v2`, whose deletion failed until then (a directory stands in its file's place) and
+/// could be made again once the controller no longer knows it. Fails before PR 2s: the pass in
+/// flight deletes `v2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_no_longer_listed_mid_pass_is_not_deleted() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (_crypt, _runtime, beat, _agent) = kept_agent(&e, root.path()).await;
+    let uids = ready_volumes(&e, &["v1", "v2"]).await;
+    let file = root.path().join("data").join(format!("{}.img", uids[1]));
+    let aside = root.path().join(format!("{}.aside", uids[1]));
+    assert!(file.exists());
+    // Each deletion of `v2` fails for now (a directory cannot be opened to write, also by root).
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    change_volume(&e, "v2", |v| {
+        v.metadata.delete_time = Some(time::OffsetDateTime::now_utc());
+        v.status.phase = VolumePhase::Deleting;
+    })
+    .await;
+    until("the node tried to delete it", || async {
+        volume_now(&e, "v2").await.is_some_and(|v| {
+            v.status.phase == VolumePhase::Deleting
+                && v.status.message.as_deref().is_some_and(|m| !m.is_empty())
+        })
+    })
+    .await;
+    // A pass held at the step of `v1` (its key call), with `v2` deleting in its view.
+    let keys_held = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    e.ctl.hold_key_answers(keys_held.clone());
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("a key answer held", || async {
+        e.ctl.key_answers_held() == 1
+    })
+    .await;
+    // The deletion could be made now, and the controller no longer knows `v2`; the node takes
+    // that in while its pass is held.
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    e.store
+        .delete(
+            keys::volume(&scope(), &n("v2")).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(caught_up(&e, &beat).await, "the node took the removal in");
+    keys_held.add_permits(1000);
+    until("the held step of v1 ended", || async {
+        status_flag(&e, "v1", "format_started").await
+    })
+    .await;
+    until(
+        "reported as a volume the platform does not know",
+        || async {
+            pool_now(&e, "data")
+                .await
+                .unwrap()
+                .status
+                .message
+                .is_some_and(|m| m.contains("does not know"))
+        },
+    )
+    .await;
+    assert!(file.exists(), "not deleted");
+    e.store.shutdown().await.unwrap();
+}
+
+/// T7 of #503, a guard (it passes before PR 2s too): the node's new timing does not reach around
+/// "never a key again for a formatted volume". While a pass is held at another volume's key call,
+/// `v1` becomes `formatted` in the store (its blocks are blank on this node) and used: its step,
+/// on the newest view, asks no key and formats nothing, at each later view. Then `v0`, formatted
+/// here and closed, loses its key record and is used again: the node's ask is refused, nothing
+/// is wiped or opened, the volume has the error, at each later view, and no key is made again
+/// (`no_key_is_made_again_for_a_formatted_volume`, `volume_key_operation.rs`, is the
+/// controller's rule).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_key_is_asked_for_a_volume_the_newest_view_calls_formatted_elsewhere() {
+    use torngat_agent::storage::mapping;
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, runtime, beat, _agent) = kept_agent(&e, root.path()).await;
+    let uids = ready_volumes(&e, &["v0", "v1"]).await;
+    let file = |u: Uuid| root.path().join("data").join(format!("{u}.img"));
+    let keys_held = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    e.ctl.hold_key_answers(keys_held.clone());
+    instance(&e, "i0", "n1", &["v0"]).await;
+    until("a key answer held", || async {
+        e.ctl.key_answers_held() == 1
+    })
+    .await;
+    set_status(&e, "v1", "formatted", true).await;
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("attached", || async {
+        volume_now(&e, "v1")
+            .await
+            .unwrap()
+            .status
+            .attached_to
+            .is_some()
+    })
+    .await;
+    assert!(caught_up(&e, &beat).await, "the node took the change in");
+    keys_held.add_permits(1000);
+    let gone = "the encryption header is gone";
+    until("v1 has its error", || async {
+        message(&e, "v1").await.contains(gone)
+    })
+    .await;
+    until("v0 formatted", || async {
+        status_flag(&e, "v0", "formatted").await
+    })
+    .await;
+    // More views, each a pass.
+    for name in ["i2", "i3", "i4"] {
+        let i = instance(&e, name, "n1", &[]).await;
+        until("started", || async { runtime.disks(i).is_some() }).await;
+        let m = message(&e, "v1").await;
+        assert!(m.contains(gone), "at each view: {m}");
+    }
+    assert_eq!(e.ctl.volume_key_asks(uids[1]), 0, "no key asked for v1");
+    assert!(
+        read::<serde_json::Value>(&e, keys::volume_key(uids[1]).unwrap())
+            .await
+            .is_none(),
+        "no key made for v1"
+    );
+    assert!(blank_head(&file(uids[1])), "v1 untouched");
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
+
+    // `v0`, closed, loses its key record (a store restored without it) and is given to another
+    // instance: its key is asked again, to open it.
+    let key = crypt.state().formatted.get(&file(uids[0])).cloned();
+    assert!(key.is_some());
+    e.store
+        .delete(
+            keys::instance(&scope(), &n("i0")).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    until("v0 closed", || async {
+        !crypt.state().open.contains_key(&mapping(uids[0]))
+    })
+    .await;
+    e.store
+        .delete(keys::volume_key(uids[0]).unwrap(), Precondition::None)
+        .await
+        .unwrap();
+    instance(&e, "i7", "n1", &["v0"]).await;
+    until("the ask refused", || async {
+        message(&e, "v0").await.contains("key is gone")
+    })
+    .await;
+    for name in ["i5", "i6"] {
+        let i = instance(&e, name, "n1", &[]).await;
+        until("started", || async { runtime.disks(i).is_some() }).await;
+        let m = message(&e, "v0").await;
+        assert!(m.contains("key is gone"), "at each view: {m}");
+    }
+    assert!(
+        read::<serde_json::Value>(&e, keys::volume_key(uids[0]).unwrap())
+            .await
+            .is_none(),
+        "no key made again"
+    );
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
+    assert_eq!(crypt.state().formatted.get(&file(uids[0])), key.as_ref());
+    assert!(
+        !crypt.state().open.contains_key(&mapping(uids[0])),
+        "not opened"
+    );
+    e.store.shutdown().await.unwrap();
+}
