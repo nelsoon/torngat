@@ -3959,18 +3959,14 @@ async fn a_node_told_to_join_takes_its_stream_from_the_leader_and_dials_no_voter
     a_members_node_dials_no_voter(false).await;
 }
 
-/// The node of a non-voting member record, started as a member (`member`) or not: its next
-/// session after its list is kept takes its stream from the leader, and its voter never sees a
-/// connection of it.
-async fn a_members_node_dials_no_voter(member: bool) {
-    let three = Three::form().await;
-    let v = voters(&three).await;
-    let name = choosing(v.follower).next().unwrap();
+/// A non-voting member record of node `name`, and the members' pinned peer keys: the leader's
+/// comparisons then carry an instruction to join, which names the leader's key.
+async fn write_learner(three: &Three, name: &str) {
     three
         .write(
             &member_key(9),
             torngat_members::encode(&torngat_members::Record {
-                node: n(&name),
+                node: n(name),
                 kind: MemberKind::NonVoting,
                 state: MemberState::Learner,
                 address: Some(peer(9)),
@@ -3981,7 +3977,6 @@ async fn a_members_node_dials_no_voter(member: bool) {
             .unwrap(),
         )
         .await;
-    // The leader's pinned peer key: its instruction to join names it.
     for id in 1..=3 {
         three
             .write(
@@ -3990,6 +3985,115 @@ async fn a_members_node_dials_no_voter(member: bool) {
             )
             .await;
     }
+}
+
+/// #503 PR 1: an instruction to join that arrives while a pass holds the node (a start held) is
+/// taken for its streams when it is read, not when the pass ends. Its stream at the leader then
+/// reopened in the session (the leader asks for a new comparison) stays at the leader: no voter
+/// is dialed, though its kept list marks the one its name chooses; the hook acts once the pass
+/// ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_read_during_a_pass_keeps_a_reopened_stream_at_the_leader() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_starts(hold.clone());
+    let mut cfg = three.node(&name, v.leader, dir.path()).await;
+    let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = told.clone();
+    cfg.member = Some(Arc::new(move |json: Option<Vec<u8>>| {
+        if torngat_agent::controllers::told_to_join(json.as_deref()) {
+            t.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    // Its first session has no list, so its stream is at the leader; the list is kept there.
+    // What its heartbeats say of its stream: how far it applied the leader's messages.
+    let kept = torngat_agent::Kept::default();
+    let beat = kept.heartbeats().unwrap();
+    let a = tokio::spawn(torngat_agent::run_kept(
+        kept,
+        cfg,
+        runtime.clone(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    ));
+    until(
+        "the kept list marks the voters",
+        Duration::from_secs(20),
+        || async { kept_marks(dir.path()) },
+    )
+    .await;
+    streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+    let session = session_at(&three, v.leader, &name).await;
+    three.instance("i1", &name).await;
+    until("the start held", Duration::from_secs(20), || async {
+        runtime.holding() == 1
+    })
+    .await;
+    let accepted = three.member(v.follower).gate.accepted();
+    let leader = &three.member(v.leader).ctl;
+    let quiet = || leader.sync_quiet_seq_of(&n(&name));
+    let sent = quiet().expect("its stream at the leader, nothing queued on it");
+    write_learner(&three, &name).await;
+    // The instruction sent on the leader's stream (nothing else moves while the pass is held),
+    // then read: the node applied every message sent.
+    until("the instruction sent", Duration::from_secs(20), || async {
+        quiet().is_some_and(|q| q > sent)
+    })
+    .await;
+    until("the instruction read", Duration::from_secs(20), || async {
+        let b = beat();
+        leader.sync_stream_of(&n(&name)) == Some(b.stream) && quiet().is_some_and(|q| b.seq >= q)
+    })
+    .await;
+    let first = leader.sync_stream_of(&n(&name));
+    assert!(leader.end_sync_stream_of(&n(&name), tonic::Status::aborted("compare again")));
+    until(
+        "a new stream at the leader",
+        Duration::from_secs(10),
+        || async {
+            let now = leader.sync_stream_of(&n(&name));
+            now.is_some() && now != first
+        },
+    )
+    .await;
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        assert!(!three.streams(v.follower, &name), "a stream on its voter");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        three.member(v.follower).gate.accepted(),
+        accepted,
+        "its voter was dialed"
+    );
+    assert_eq!(runtime.holding(), 1, "the start is still held");
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    assert!(
+        !told.load(std::sync::atomic::Ordering::SeqCst),
+        "the hook acted during the pass"
+    );
+    hold.add_permits(100);
+    until("the hook told to join", Duration::from_secs(20), || async {
+        told.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    a.abort();
+}
+
+/// The node of a non-voting member record, started as a member (`member`) or not: its next
+/// session after its list is kept takes its stream from the leader, and its voter never sees a
+/// connection of it.
+async fn a_members_node_dials_no_voter(member: bool) {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    write_learner(&three, &name).await;
     let accepted = three.member(v.follower).gate.accepted();
     let dir = TempDir::new().unwrap();
     let runtime = FakeRuntime::default();

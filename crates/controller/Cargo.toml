@@ -51,6 +51,7 @@ torngat-uploads = { path = "../uploads" }
 [dev-dependencies]
 futures = "0.3"
 axum = { version = "0.8", default-features = false }
+http-body = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
@@ -62,7 +63,7 @@ prost = "0.14"
 rcgen = "0.14"
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }
-torngat-agent = { path = "../agent" }
+torngat-agent = { path = "../agent", features = ["test-util"] }
 torngat-apiserver = { path = "../apiserver", features = ["test-util"] }
 # The handle's second form over a socket, for the node index's tests (`testing::over_socket`).
 torngat-seam = { path = "../seam", features = ["test-util"] }

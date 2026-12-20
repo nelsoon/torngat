@@ -467,6 +467,59 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `crates/controller/src/sync_plan.rs` (controller) and `crates/agent/src/sync.rs` (node), the
   wiring in `crates/controller/src/sync_service.rs` and `crates/controller/src/node_index/sync.rs`.
   The agent's handlers act on lists built from what it holds (`crates/agent/src/synced.rs`).
+- The agent's session (`session` in `crates/agent/src/lib.rs`, #503) runs two parts beside each
+  other in one task, with its answers to the controller's requests. The **reader** owns the stream:
+  it applies each message as it comes, so the heartbeats carry the last message really applied, also
+  while a pass runs. It does what is not an action on storage, instances or networks (the list of
+  controllers, the fence, the roles kept, the lists decoded, and the leader's word on the node's
+  membership taken for the choice of its streams), and publishes one whole **view** (instances,
+  storage, networks, the leader's word on the node's membership of the store), built from one
+  complete comparison and the changes after it, never patched (the networks are the last value that
+  could be decoded: one that cannot keeps the one before); while a stream's comparison is not
+  complete it publishes "no view". Only the newest view is kept (a `watch`). The **worker** owns
+  storage, images, the runtime's reports, the network and the write budget's hold: it wakes on one
+  kind of event (a new view, the retry tick, an image step's end, the end of a hold of its reports,
+  a forced sweep's end) and runs one pass on the newest view; several changes that come during a
+  pass are one wake-up. Its storage part takes the newest view again at each step (a pool, a volume,
+  then the mappings of volumes no longer listed; `Storage::reconcile`, given a source of views, not
+  a view): each step uses that one view to its end; the walk goes by uid, skips a volume no longer
+  listed (a withdrawn `Deleting` is not carried out from the volume's next step on), and leaves one
+  listed behind it to the next pass, which begins at once. Storage begins no step once the reader
+  ended, while there is no view, on a view of another stream than its pass's (the worker first sends
+  its reports again), or when the newest view of the same stream has no storage lists (`assigned:
+  None`); its pass then ends and the rest of the pass goes on. A pool walk that ends before its last
+  pool ends the storage part there (no volume stepped, no mapping closed); the mappings of volumes
+  no longer listed are closed only at the end of a complete walk, so a walk cut short leaves them
+  open until a later full pass. What the agent keeps of a volume between its steps (a key refusal
+  and when to ask again, the mark of a format of this process, the last report) is one value, lent
+  whole to the volume's step. The images keep the view the pass started with, and the image part of
+  a pass begins only while storage would still begin a step; the instances and networks keep the
+  view the pass started with to its end until the dispatcher (D1). Storage does not wait for a
+  restart for the roles that a newer view of the same stream makes due (a deviation from the #503
+  spec's rule 3, for the owner's approval): it runs whatever the roles, and a start reads the roles
+  kept itself. The worker takes each new view in the order a message was taken before: a restart for
+  the roles first (decided then, on the instances the node has after the pass in flight; it ends the
+  session), then the ready marker, then the member hook, then the pass. Once the reader has ended,
+  the worker still takes its last view up to the pass, and begins no pass. A stream that ends while
+  the connection works (a voter's, or the leader's asking for a new comparison, at most once per 15
+  s as a new session would) is opened again at once in the same session: the pass in flight goes on
+  (its storage part ends at its step in flight), no pass begins before the new stream's `Compared`,
+  and the worker sends its reports again as in a new session.
+  **Stated limit until the dispatcher (D1):** a lost connection, a leader that changed or refused,
+  a message the node refused for any reason but its order, a message whose instances cannot be
+  decoded, or a new comparison asked again within 15 s, ends the reader and the session. A lost
+  connection that ends the requests link drops the pass in flight at once, at the step it is in,
+  as before #503 (a format runs in a task of its own and is not cut). Otherwise the next session
+  opens only once the worker stops: at its next report that fails (a refusal for the write budget
+  only holds reports), or at the end of its pass. Either way the session ends with the reader's
+  result first, so a refusal that names the leader is kept for the next connect. A forced sweep
+  can begin during a pass: a start checks the hold and is counted in flight in one step right
+  before it begins (roles kept during the pass hold the next start), and a sweep is clean only
+  when no start was in flight when it began, none began until its slice was read and none was cut
+  since the sweep before (a pass dropped mid-start); otherwise it sweeps again (owner's decision
+  Q462 a).
+  A reopen in the session that fails uses up the 15 s allowance, so the
+  next connect takes the usual wait.
 - The controller serves these streams from a per-node index kept in memory: one watch on its
   store, read in full at start and again whenever the watch lagged or a snapshot was installed.
   A change recomputes only the nodes it touches, and queues on each open stream what changed for
@@ -705,6 +758,14 @@ instance's link cleared (one transaction).
 - Network interfaces are resources with a binding type (virtio, vhost-user, SR-IOV VF, vDPA,
   passthrough, InfiniBand VF). Features such as security groups and live migration depend on it.
 - Scale-out by zone, with BGP/EVPN integration to the physical network.
+- Addresses (`crates/controller/src/interfaces.rs`): a private network's are kept in its own status; a provider
+  network's in a record of their own, `network/allocations/provider/<name>` (#144 S2-4n,
+  `crates/seam/src/allocations.rs`: version 1, the network's uid, address to owner), never in the provider network's
+  object, so that the scheduling code reads provider networks and writes none. The interface pass gives an address in
+  one transaction conditioned on the record and on the provider network as it read them, and frees those no instance
+  or node wants in one transaction conditioned on the record and on each instance as it read (or wrote) it; the API shows the record as the network's `status.allocations` and
+  deletes it with the network, in one transaction; the node index sends each node its own NAT address from the egress
+  network's record. The projects' networks are read under `network/orgs`, never the whole keyspace.
 
 ## Storage
 
@@ -981,7 +1042,16 @@ instance's link cleared (one transaction).
   replica's own state, before its body is read: the certificate presented (also on a resumed
   session) is valid on the replica's clock, names a member that is not removed, carries its
   recorded key, and that member is in Raft's membership with the role the call needs (a standby
-  never votes nor leads); an append is then checked entry by entry before Raft sees it. The member
+  never votes nor leads); an append is then checked entry by entry before Raft sees it. A vote's
+  term is bounded on both sides (at most 2^20 above the listener's own term, or above the term of
+  the request an answer answers; a joining replica takes any term from its named or introduced
+  leader, under the key it was named or introduced with), and an append's answer is checked against its request, before
+  Raft sees them (`crates/peer/src/trust.rs`). A
+  connection is closed once no call of it would be taken, and at a maximum age; a dialer replaces
+  its own before that. On a listener that takes no former address, a removed member's connection
+  is kept until a call on it is refused as removed, then closed about 5 s later (5 to 10 s), or
+  60 to 70 s after this replica knew of the removal without such a call (Q461 c): the member could
+  not connect again to hear its refusal. The member
   records it reads come through a `Roster`: in a running member `StoredRoster`
   (`crates/peer/src/stored.rs`), the records as this replica applied them, read again at each
   change of them, so a change of kind or a removal counts there only once this replica has applied
@@ -1528,7 +1598,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 |---|---|---|---|---|
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
-| `platform/providernetworks/` | read, write | read, write | read | **read, write** (address allocations) |
+| `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |
 | `platform/noderegistrations/`, `platform/jointokens/`, `platform/synchistory` | read, write | read, write | no | no |
@@ -1543,8 +1613,8 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `keys/volumes/` | no | no (a volume's deletion ends with `Volume.DestroyKey`) | no | no (since S2-4b a volume's placement asks the controller program whether its key was destroyed) |
 | `keys/` otherwise | no | no | no | no |
 
-The differences in bold are for the pull requests that move the calls to settle, by an operation
-or a change of the list. S2-2 settled the serving program's: its writes of identities, boot
+The differences the scan found were settled by the pull requests that moved the calls, by an
+operation or a change of the list; none is left since S2-4b. S2-2 settled the serving program's: its writes of identities, boot
 records and volume keys are now the three operations above, and of `platform/raft/` it reads
 the member view and the peer key pins, the latter only so that `Register` can choose a member's
 removal step from its pin and the node index can tell a joining

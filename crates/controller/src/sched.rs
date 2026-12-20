@@ -17,8 +17,8 @@ use torngat_store::{LeadToken, StoreError};
 
 use crate::scheduler::{Placing, Views};
 use crate::{
-    Liveness, deletes, disks, images, interfaces, led_since, membership, reachability, removals,
-    storage,
+    Liveness, Unanswered, deletes, disks, images, interfaces, led_since, membership, reachability,
+    removals, storage,
 };
 
 /// All the scheduling code may hold (#144 S2-4b, spec-144-s2-4 4.2): the scheduling caller's
@@ -61,9 +61,9 @@ impl Sched {
 pub(crate) struct Rounds {
     /// When the reachability pass last ran.
     reachability: Option<Instant>,
-    /// Whether the last confirmation failed for want of an answer: logged once until it succeeds
-    /// again, not at every tick.
-    unanswered: bool,
+    /// Since when the confirmations have failed for want of an answer, if the last one did:
+    /// logged at the first, then once a minute until one succeeds, not at every tick (#205 C3b).
+    unanswered: Option<Unanswered>,
     /// Since when this controller leads, by its lead: the reachability pass calls no node offline
     /// before it has led for `REACHABILITY_OFFLINE_AFTER` (its table starts empty).
     led: Option<(LeadToken, Instant)>,
@@ -82,7 +82,7 @@ pub(crate) async fn tick(s: &Sched, rounds: &mut Rounds, clock: &(dyn Fn() -> In
     rounds.led = led_since(rounds.led, confirmed.as_ref().copied(), clock());
     match confirmed {
         Ok(lead) => {
-            if std::mem::take(&mut rounds.unanswered) {
+            if rounds.unanswered.take().is_some() {
                 tracing::info!("confirmed as the leader again: scheduler rounds resume");
             }
             // The lead as of this round's start (its confirmation), for the whole round.
@@ -92,8 +92,8 @@ pub(crate) async fn tick(s: &Sched, rounds: &mut Rounds, clock: &(dyn Fn() -> In
         // Another controller leads, or none does yet; or this one is stopping.
         Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
         Err(e) => {
-            if !std::mem::replace(&mut rounds.unanswered, true) {
-                tracing::warn!(error = %e,
+            if let Some(for_) = Unanswered::due(&mut rounds.unanswered, clock()) {
+                tracing::warn!(error = %e, for_s = for_.as_secs(),
                     "not confirmed as the leader: no scheduler round until it is");
             }
         }

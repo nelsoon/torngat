@@ -864,10 +864,106 @@ fn local_get_in_admin_keys_is_called_only_by_held_here() {
     );
 }
 
+/// Where the block whose opening brace is just before `body` closes (the index of its `}`).
+/// Copied from `crates/controller/tests/host_status.rs` (not shared across crates). Braces in
+/// strings and comments count too.
+fn closing_brace(body: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    body.char_indices().find_map(|(j, c)| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(j)
+    })
+}
+
+/// `text` without its `#[cfg(test)] mod <name> { … }` blocks (the attribute at the start of a
+/// line, whitespace only before it; other attributes may stand between the two), found by
+/// matching braces; the rest is kept, other `#[cfg(test)]` items and an unbalanced module
+/// included (judged as code). Comments and strings are not parsed: a block comment whose line
+/// starts with the attribute and a module would be taken out too.
+fn without_test_modules(text: &str) -> String {
+    const ATTR: &str = "#[cfg(test)]";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(ATTR) {
+        let after = &rest[i + ATTR.len()..];
+        let line_start = rest[..i]
+            .rsplit('\n')
+            .next()
+            .is_some_and(|before| before.trim().is_empty());
+        if !line_start {
+            out.push_str(&rest[..i + ATTR.len()]);
+            rest = after;
+            continue;
+        }
+        let mut head = after.trim_start();
+        while let Some(attr) = head.strip_prefix("#[") {
+            head = attr
+                .split_once(']')
+                .map_or("", |(_, rest)| rest)
+                .trim_start();
+        }
+        let module = head
+            .strip_prefix("mod ")
+            .and_then(|m| {
+                let open = m.find('{')?;
+                let name = m[..open].trim();
+                (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                    .then_some(&m[open + 1..])
+            })
+            .and_then(|body| Some(&body[closing_brace(body)? + 1..]));
+        match module {
+            Some(next) => {
+                out.push_str(&rest[..i]);
+                rest = next;
+            }
+            None => {
+                out.push_str(&rest[..i + ATTR.len()]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The scan of [`refuse_confirmations_is_called_only_in_tests`]: a name inside a test module is
+/// not seen (also with another attribute before `mod`), one in code after a closed test module
+/// is, and so is one after a `#[cfg(test)]` that is not a module.
+#[test]
+fn the_hook_scan_sees_code_after_a_test_module() {
+    let hook = "refuse_confirmations";
+    let inside =
+        "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() { s.refuse_confirmations(true); }\n}\n";
+    assert!(!uses(&without_test_modules(inside), hook));
+    let after = format!("{inside}fn b() {{ s.refuse_confirmations(true); }}\n");
+    assert!(uses(&without_test_modules(&after), hook));
+    let two = format!(
+        "{inside}#[cfg(test)]\nmod more {{ fn u() {{ {{ s.refuse_confirmations(true); }} }} }}\n"
+    );
+    assert!(!uses(&without_test_modules(&two), hook));
+    let item = "#[cfg(test)]\nfn c() { s.refuse_confirmations(true); }\n";
+    assert!(uses(&without_test_modules(item), hook));
+    let declared = "#[cfg(test)]\nmod tests;\nfn d() { s.refuse_confirmations(true); }\n";
+    assert!(uses(&without_test_modules(declared), hook));
+    let allowed = "#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod t { fn e() { s.refuse_confirmations(true); } }\nfn f() {}\n";
+    assert!(!uses(&without_test_modules(allowed), hook));
+    // Not at a line's start (after code, or in a line comment): not a test module.
+    let mid = "fn g() {} #[cfg(test)] mod m { fn h() { s.refuse_confirmations(true); } }\n";
+    assert!(uses(&without_test_modules(mid), hook));
+    let commented = "// #[cfg(test)] mod m { fn h() { s.refuse_confirmations(true); } }\n";
+    assert!(uses(&without_test_modules(commented), hook));
+    let indented = "  #[cfg(test)]\n  mod m { fn h() { s.refuse_confirmations(true); } }\n";
+    assert!(!uses(&without_test_modules(indented), hook));
+}
+
 /// `Store::refuse_confirmations` (test-util) makes a leader refuse its confirmations: only tests
 /// may call it. Every file that names it is its definition, a test file (under a `tests`
-/// directory), or a source file that names it only after its first `#[cfg(test)]` (its test
-/// module).
+/// directory), or a source file that names it only inside its `#[cfg(test)] mod .. { }` blocks
+/// (found by matching braces: code after a test module is checked too).
 #[test]
 fn refuse_confirmations_is_called_only_in_tests() {
     const IDENT: &str = "refuse_confirmations";
@@ -882,10 +978,9 @@ fn refuse_confirmations_is_called_only_in_tests() {
             continue;
         }
         let text = std::fs::read_to_string(root.join(f)).unwrap();
-        let tests = text.find("#[cfg(test)]").unwrap_or(text.len());
         assert!(
-            !uses(&text[..tests], IDENT),
-            "{f} names {IDENT} outside its tests"
+            !uses(&without_test_modules(&text), IDENT),
+            "{f} names {IDENT} outside its test modules"
         );
     }
 }
@@ -2287,12 +2382,16 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1: a change of two keys in one
 /// entry reaches the view whole), and the seam's server and client (`crates/seam/src/server/mod.rs`,
 /// `crates/seam/src/client/mod.rs`, #144 S2-5b: the handle's `transact` spoken over the seam's
-/// socket) with the server's tests (`crates/seam/src/server/tests.rs`), and the scheduling
-/// caller's tests (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a: its lists hold for a
-/// transaction too). A change that adds a caller adds its file here by name.
+/// socket) with the server's tests (`crates/seam/src/server/tests.rs`), the scheduling caller's
+/// tests (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a: its lists hold for a transaction
+/// too), and the provider networks' address allocations (#144 S2-4n): the interface pass
+/// (`crates/controller/src/interfaces.rs`, an address given on the condition that the provider
+/// network and its record are as read) and the API's provider networks
+/// (`crates/apiserver/src/networks.rs`, a provider network deleted with its record, on the
+/// condition that both are as read). A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 18] = [
+    const ALLOWED: [&str; 20] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2311,6 +2410,8 @@ fn transact_is_called_only_where_allowed() {
         "crates/seam/src/client/mod.rs",
         "crates/seam/src/server/tests.rs",
         "crates/seam/src/tests/scheduling.rs",
+        "crates/controller/src/interfaces.rs",
+        "crates/apiserver/src/networks.rs",
     ];
     let found = files_using("transact");
     assert!(
@@ -2352,8 +2453,10 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a), the seam's server's tests
 /// (`crates/seam/src/server/tests.rs`, #144 S2-5b: transactions sent over the socket to the
 /// handle) and the scheduler view's tests
-/// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1). (A struct literal or
-/// a decoded entry is not caught by a name: those are for tests and the decoders.)
+/// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1), the interface pass
+/// (`crates/controller/src/interfaces.rs`, #144 S2-4n, likewise) and the API's provider networks
+/// (`crates/apiserver/src/networks.rs`, #144 S2-4n, likewise). (A struct literal or a decoded
+/// entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
     let allowed = |f: &str| {
@@ -2375,6 +2478,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/tests/scheduling.rs"
             || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"
+            || f == "crates/controller/src/interfaces.rs"
+            || f == "crates/apiserver/src/networks.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);

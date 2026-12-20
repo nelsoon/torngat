@@ -537,9 +537,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 // identity (a renewal token and a node's deletion are `Node.RenewalToken` and `Node.Remove`).
 // The scheduling side's are held by the scheduling caller's lists since S2-4b
 // (`the_scheduling_side_s_keys_are_on_the_seam_s_lists`): it reads no `keys/` (whether a volume's
-// key was destroyed is a question to the controller program, Q459 a). `platform/volumetypes` in
-// SCHEDULING_WRITES is the scan's over-count (read only, in functions that write:
-// [`SCHEDULING_READ_ONLY`]).
+// key was destroyed is a question to the controller program, Q459 a). Since #144 S2-4n it writes
+// no provider network: an address is given in the network's allocation record, under `network/`,
+// and the provider network's key is only in the transaction's condition, made by a function that
+// reads (`interfaces::pool_of`). `platform/volumetypes` in SCHEDULING_WRITES is the scan's
+// over-count (read only, in functions that write: [`SCHEDULING_READ_ONLY`]).
 
 /// Functions of the serving or the scheduling side that call a method of the store that touches
 /// keys and name no key: the key comes from a parameter or a value, or the call reads every key,
@@ -751,7 +753,6 @@ const SCHEDULING_WRITES: &[&str] = &[
     "network",
     "ops",
     "platform/nodes",
-    "platform/providernetworks",
     "platform/roleremovals",
     "platform/storagepools",
     "platform/volumetypes",

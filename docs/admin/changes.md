@@ -26,6 +26,61 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Provider network addresses are kept apart from the network (breaking)
+
+- The addresses given on a provider network are kept in a record of their own, no longer in the provider network
+  itself. `status.allocations` of a provider network shows them as before, on a get, a list and the answer to a
+  change.
+- A provider network whose addresses cannot be read (a record written by a later version) shows none, says so in
+  `status.message`, gives and frees no address, and cannot be deleted until the version that wrote it is running
+  again.
+- No migration: the addresses a provider network held before the update are no longer read. On a cluster updated in
+  place, every address on a provider network is given again, from the lowest free one, at the first pass: an
+  instance's address on a provider network, and a node's NAT address on the egress network, can change, and a guest
+  keeps its old one until its DHCP lease is renewed. Reinstall instead of updating in place when instances use
+  provider networks. Private networks are not touched.
+
+## A busy node keeps up with its controller
+
+- A node reads what its controller sends while it starts, stops or formats. Before, a node busy
+  for more than a few seconds read nothing meanwhile: its controller logged "a node and the
+  controller disagree: it compares again" and sent it everything again, and the node then acted on
+  each change it had missed one after the other, which took minutes on a node with many instances
+  or volumes.
+- Changes that come while the node is busy are acted on together, as soon as the work in hand
+  ends. That work is not cut: an instance being stopped is stopped, then started again if it was
+  asked to run meanwhile.
+- When its controller asks it for a new comparison, the node starts it at once, at most once every
+  15 seconds; a repeat sooner is taken after the work in hand. Started at once, also while it is
+  busy, its log says "the controller asked for a new comparison: a new stream in this
+  session". When the leading controller changes, the node connects again once the work in hand
+  ends. When the connection is lost, the node leaves the work in hand where it is, as before (a
+  format goes on), connects again, and takes up the rest then.
+- Storage follows the newest word of the controller volume by volume, also in the middle of
+  its work: a volume deleted, or no longer listed, while the node works on its other volumes is
+  handled from its own turn on. A volume the controller no longer lists is left
+  as it is (its pool's message then counts it among the volumes the platform does not know), not
+  deleted.
+- Nothing to do on update.
+
+## `torngat boot add-signer` takes a certificate file only
+
+- `torngat boot add-signer` no longer takes `--sha256`: give the certificate with `--cert <file>` (PEM or DER), and the
+  client computes its SHA-256 itself. `--sha256` is now refused as an unknown argument (exit code 2) and nothing is
+  sent. So a key in hex pasted by mistake can no longer become a signer that the setting keeps and shows.
+- `torngat boot remove-signer` still takes `--sha256 <hex>`, the value `torngat boot show` lists.
+- Update scripts that call `add-signer --sha256`.
+
+## A request body the API cannot read is refused with a fixed message
+
+- A body that is not JSON, or not of the form the request takes, is refused with `400 INVALID_ARGUMENT` and the one
+  message `invalid request body: it is not the JSON this request takes (what was sent is not repeated)`. Before, the
+  message repeated the parser's text, which could hold values and field names from the body.
+- A refused label now says "a label key is invalid" or "a label value is invalid", without the key, and a boot
+  setting that lists a certificate twice says "db: a SHA-256 is listed twice", without the value.
+- Find what is wrong by checking the body against the request's form in the documentation.
+- Nothing to do on update.
+
 ## Writes that lose to another write wait a little before they try again
 
 An update that loses a race with another write (typically the platform writing `status`) is tried again, up

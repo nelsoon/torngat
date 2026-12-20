@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use torngat_store::StoreError;
 
-use crate::{Controller, identity, level, membership, removals};
+use crate::{Controller, Unanswered, identity, level, membership, removals};
 
 /// How often the controller's own loop runs its periodic passes (token expiry, destroyed volume
 /// keys, controller members that hold the keys, the cluster level).
@@ -23,9 +23,9 @@ const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
 pub(crate) struct Last {
     housekeeping: Option<Instant>,
     certificates: Option<Instant>,
-    /// Whether the last confirmation failed for want of an answer: logged once until it succeeds
-    /// again, not at every round.
-    unanswered: bool,
+    /// Since when the confirmations have failed for want of an answer, if the last one did:
+    /// logged at the first, then once a minute until one succeeds (#205 C3b).
+    unanswered: Option<Unanswered>,
 }
 
 /// The controller's own loop: a round every `every`, forever (ended when its task is aborted).
@@ -41,15 +41,15 @@ pub(crate) async fn run(ctl: Controller, every: Duration) {
 pub(crate) async fn once(ctl: &Controller, last: &mut Last) {
     match ctl.store.confirm_leader().await {
         Ok(()) => {
-            if std::mem::take(&mut last.unanswered) {
+            if last.unanswered.take().is_some() {
                 tracing::info!("confirmed as the leader again: the controller's own passes resume");
             }
         }
         // Another controller leads, or none does yet; or this one is stopping.
         Err(StoreError::NotLeader { .. } | StoreError::Closed) => return,
         Err(e) => {
-            if !std::mem::replace(&mut last.unanswered, true) {
-                tracing::warn!(error = %e,
+            if let Some(for_) = Unanswered::due(&mut last.unanswered, Instant::now()) {
+                tracing::warn!(error = %e, for_s = for_.as_secs(),
                     "not confirmed as the leader: no round of the controller's own passes until \
                      it is");
             }

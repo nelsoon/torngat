@@ -46,6 +46,8 @@ POST /v1/platform/providerNetworks?provider_network_id=public
   a project's network, cannot be deleted.
 - `status.allocations`: the addresses given out, by instance uid. An address is freed when its instance is gone: one
   that is `deleting` still holds it, until its node has stopped it.
+- A provider network whose address record cannot be read (one written by a later version) shows no addresses, says
+  so in `status.message`, and cannot be deleted until that version is running again.
 
 ## Datapath
 
