@@ -1669,7 +1669,7 @@ impl crate::PlatformKeyOperations for Fake {
                 key: self
                     .answer(asked, ())
                     .await
-                    .map(|()| torngat_keys::Secret::from_bytes(zeroize::Zeroizing::new(KEY))),
+                    .map(|()| torngat_keys::Secret::received(zeroize::Zeroizing::new(KEY))),
             }
         })
     }
