@@ -183,8 +183,9 @@ struct Confirmation {
     /// When this replica was last confirmed as the leader (a quorum acknowledged it and what was
     /// committed before was applied); taken before the try started.
     at: Option<Instant>,
-    /// The last confirmation said definitely that it does not lead.
-    lost: bool,
+    /// When the confirmation that last said definitely that it does not lead started; `None`
+    /// until one does, and after one succeeds.
+    lost: Option<Instant>,
     /// When the read index of the leader this replica last applied was asked: taken before the
     /// request left, so the copy holds every write acknowledged before then.
     followed: Option<Instant>,
@@ -429,25 +430,28 @@ impl Current {
 
     /// Whether this controller has lost the lead it held, for something that began at `since` (a
     /// console session): [`Lead::Lost`] after a confirmation was recorded, or a definite answer
-    /// that it does not lead, and either a confirmation started at or after `since` was recorded,
-    /// or `since` is older than the grace. So what was recorded before `since` (a loss, or a
-    /// confirmation grown old, as just after this controller takes the lead back) is not taken
-    /// for a loss until a confirmation since then had the time to come; and a loss recorded after
-    /// `since`, with no confirmation since `since` either, is deferred the same way. The lead is
-    /// lost at most the grace after the later of `since` and the last confirmation. One never
+    /// that it does not lead, and either a confirmation started at or after `since` was recorded
+    /// (one that succeeded, or one that said definitely it does not lead), or `since` is older
+    /// than the grace. So what was recorded before `since` (a loss, or a confirmation grown old,
+    /// as just after this controller takes the lead back) is not taken for a loss until a
+    /// confirmation since then had the time to come; and a loss from a confirmation that started
+    /// before `since` is deferred the same way, though recorded after it. The lead is lost at
+    /// most the grace after the later of `since` and the last confirmation. One never
     /// confirmed (nothing records its confirmations yet, as at its start or in tests) has not lost
     /// it: whoever asks also looks at [`Leader::leading`].
     pub fn lost_since(&self, since: Instant) -> bool {
         let held = self.held();
-        (held.at.is_some() || held.lost)
+        (held.at.is_some() || held.lost.is_some())
             && self.lead_of(&held) == Lead::Lost
-            && (held.at.is_some_and(|at| at >= since) || since.elapsed() >= self.0.grace)
+            && (held.at.is_some_and(|at| at >= since)
+                || held.lost.is_some_and(|at| at >= since)
+                || since.elapsed() >= self.0.grace)
     }
 
     /// Whether the last confirmation said definitely that this replica does not lead (another
     /// leader, Raft stopped): until one succeeds again, whatever its Raft state still says.
     pub fn told_not_leader(&self) -> bool {
-        self.held().lost
+        self.held().lost.is_some()
     }
 
     /// Records the outcome of a confirmation started at `at`: what it was a moment before (the
@@ -460,7 +464,7 @@ impl Current {
         match outcome {
             Ok(()) => {
                 held.at = Some(held.at.map_or(at, |t| t.max(at)));
-                held.lost = false;
+                held.lost = None;
                 // Confirmed as the leader: what it applied as a follower before no longer counts
                 // (deposed soon after, it is not fresh as a follower on that strength, 7d). A
                 // read index asked after this confirmation (a slow one) is kept.
@@ -468,7 +472,7 @@ impl Current {
                     held.followed = None;
                 }
             }
-            Err(e) if e.is_definite() => held.lost = true,
+            Err(e) if e.is_definite() => held.lost = Some(held.lost.map_or(at, |t| t.max(at))),
             // Late: the last confirmation ages.
             Err(_) => {}
         }
@@ -500,7 +504,7 @@ impl Current {
     }
 
     fn lead_of(&self, c: &Confirmation) -> Lead {
-        if c.lost || !self.0.view.believes_leader() {
+        if c.lost.is_some() || !self.0.view.believes_leader() {
             return Lead::Lost;
         }
         match c.at.map(|t| t.elapsed()) {
@@ -651,6 +655,32 @@ mod tests {
             !told.lost_since(Instant::now()),
             "a definite answer recorded before since"
         );
+        store.shutdown().await.unwrap();
+    }
+
+    /// #262: a definite "not the leader" answer to a confirmation that started after a session
+    /// opened ends it at once, not at the grace; one that started before it still waits.
+    #[tokio::test]
+    async fn a_definite_answer_to_a_confirmation_begun_after_the_session_ends_it_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let current = Current::new(store.clone());
+        current.record(Instant::now(), &Ok(()));
+        let before = Instant::now();
+        let since = Instant::now();
+        let definite = Err(Unconfirmed::NotLeader { leader: Some(2) });
+        current.record(before, &definite);
+        assert!(
+            !current.lost_since(since),
+            "begun before the session: deferred to the grace"
+        );
+        current.record(Instant::now(), &definite);
+        assert!(
+            current.lost_since(since),
+            "begun after the session: lost at once"
+        );
+        current.record(Instant::now(), &Ok(()));
+        assert!(!current.lost_since(since), "confirmed again: not lost");
         store.shutdown().await.unwrap();
     }
 
