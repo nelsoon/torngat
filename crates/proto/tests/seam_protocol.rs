@@ -92,10 +92,13 @@ fn every_seam_message_has_a_bound() {
 }
 
 /// The seam's calls are exactly these (spec test 4, H12). None changes Raft's voters, moves the
-/// lead or takes a snapshot. The operations come in the controller program's own names; the
-/// eight of member records, administrator keys and the level hold, and the scheduling caller's
-/// three (a lead, a barrier, a write pinned to both), come with S2-5d, under a later protocol
-/// number.
+/// lead or takes a snapshot. The operations come in the controller program's own names, the eight
+/// of member records, administrator keys and the level hold among them since S2-5d; the
+/// scheduling caller's three (a lead, a barrier, a write pinned to both) come after S2-4, under a
+/// later protocol number. The six `Members.*` write member records, not Raft's voters (the
+/// reconciler changes those, under its own rule): they and `Member.FirstCertificates` are let
+/// through the word `member` by name, and every other name holding it is refused (owner's
+/// decision Q449 a on #144).
 #[test]
 fn the_seam_s_calls_are_the_pinned_list() {
     const STORE: &[&str] = &[
@@ -128,6 +131,24 @@ fn the_seam_s_calls_are_the_pinned_list() {
         "Server.Certificate",
         "Volume.Key",
         "Backup.Make",
+        "Members.Create",
+        "Members.MarkRemoving",
+        "Members.Renew",
+        "Members.SetAddress",
+        "Members.MakeController",
+        "Members.EndWait",
+        "AdminKeys.Replace",
+        "Level.Hold",
+    ];
+    /// The calls let through the word `member`, by name: none changes Raft's voters.
+    const MEMBER_RECORDS: &[&str] = &[
+        "memberfirstcertificates",
+        "memberscreate",
+        "membersmarkremoving",
+        "membersrenew",
+        "memberssetaddress",
+        "membersmakecontroller",
+        "membersendwait",
     ];
     let names = |s| calls(s).into_iter().map(|(n, _, _)| n).collect::<Vec<_>>();
     assert_eq!(names("Store"), STORE);
@@ -139,7 +160,7 @@ fn the_seam_s_calls_are_the_pinned_list() {
             "voter", "learner", "member", "transfer", "snapshot", "elect",
         ] {
             assert!(
-                !n.contains(word) || n == "memberfirstcertificates",
+                !n.contains(word) || (word == "member" && MEMBER_RECORDS.contains(&n.as_str())),
                 "{n} names {word}"
             );
         }
@@ -263,6 +284,9 @@ fn no_seam_field_is_a_cluster_key() {
         // A volume's key, and a backup sealed for the recovery code.
         "key",
         "chunk",
+        // Fingerprints of administrator keys: public.
+        "by",
+        "sha256",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -299,4 +323,95 @@ fn seam_operations_encode_as_known_answers() {
         answer: Some(v1::volume_key_answer::Answer::Key(vec![7, 7])),
     };
     assert_eq!(key.encode_to_vec(), [0x08, 2, 0x12, 2, 7, 7]); // writes: 2, key: [7, 7]
+}
+
+/// Protocol 4 (#144 S2-5d): the encoding of the eight operations of S2-3c on the wire and of what
+/// `Describe` adds: an end of a wait with every field, a member record, a list of two
+/// administrator keys, a stored level, and a description that says it signs. Added beside the
+/// vectors above, which are never edited.
+#[test]
+fn seam_member_operations_encode_as_known_answers() {
+    let end = v1::MemberEndWaitRequest {
+        node: "n".into(),
+        id: 2,
+        how: v1::EndedHow::Forced.into(),
+        kind: Some(v1::MemberKind::NonVoting.into()),
+        by: Some(vec![9]),
+        drop_report_time: true,
+    };
+    assert_eq!(
+        end.encode_to_vec(),
+        [
+            0x0a, 1, b'n', // node
+            0x10, 2, // id
+            0x18, 4, // how: FORCED
+            0x20, 2, // kind: NON_VOTING
+            0x2a, 1, 9, // by
+            0x30, 1 // drop_report_time
+        ]
+    );
+    let record = v1::MemberRecordAnswer {
+        answer: Some(v1::member_record_answer::Answer::Record(v1::MemberRecord {
+            node: "n".into(),
+            kind: v1::MemberKind::Controller.into(),
+            state: v1::MemberState::Learner.into(),
+            address: Some("a".into()),
+            spki_sha256: "s".into(),
+            since: Some(v1::Time {
+                unix_seconds: 1,
+                nanos: 0,
+            }),
+            keys_sent: None,
+        })),
+    };
+    assert_eq!(
+        record.encode_to_vec(),
+        [
+            0x0a, 17, // record
+            0x0a, 1, b'n', // node
+            0x10, 1, // kind: CONTROLLER
+            0x18, 2, // state: LEARNER
+            0x22, 1, b'a', // address
+            0x2a, 1, b's', // spki_sha256
+            0x32, 2, 0x08, 1 // since { unix_seconds: 1 }
+        ]
+    );
+    let keys = v1::AdminKeysReplaceRequest {
+        keys: vec![
+            v1::AdminKey {
+                name: "a".into(),
+                sha256: vec![1],
+            },
+            v1::AdminKey {
+                name: "b".into(),
+                sha256: vec![2],
+            },
+        ],
+        revision: 3,
+    };
+    assert_eq!(
+        keys.encode_to_vec(),
+        [
+            0x0a, 6, 0x0a, 1, b'a', 0x12, 1, 1, // keys[0]
+            0x0a, 6, 0x0a, 1, b'b', 0x12, 1, 2, // keys[1]
+            0x10, 3 // revision
+        ]
+    );
+    let level = v1::LevelAnswer {
+        answer: Some(v1::level_answer::Answer::Stored(v1::LevelStored {
+            year: 2026,
+            release: 1,
+            hold: true,
+        })),
+    };
+    assert_eq!(
+        level.encode_to_vec(),
+        // stored { year: 2026, release: 1, hold: true }
+        [0x0a, 7, 0x08, 0xea, 0x0f, 0x10, 1, 0x18, 1]
+    );
+    let described = v1::Description {
+        signs: true,
+        ..Default::default()
+    };
+    assert_eq!(described.encode_to_vec(), [0x30, 1]); // signs: true
 }

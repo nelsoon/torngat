@@ -1,11 +1,11 @@
 //! The seam's client (#144 S2-5b, S2-5c): the serving program's side of `seam.proto`'s `Store`
 //! and `Operations` services, over the controller program's Unix socket.
 //!
-//! A type of its own until S2-5d makes it the second form of [`crate::Seam`]. It gives the serving
-//! code the store's calls as the handle gives them (`Kv`, `Leadership`, a watch, the view, the
-//! local read, `ReadIndexed`), and the controller program's operations (`Operations`,
-//! `PlatformKeyOperations`, `BackupOperations`, and the three of S2-2 as methods), each answer
-//! converted back into the type it had in one process.
+//! A type of its own until S2-5d-2 makes it the second form of [`crate::Seam`]. It gives the
+//! serving code the store's calls as the handle gives them (`Kv`, `Leadership`, a watch, the view,
+//! the local read, `ReadIndexed`), and the controller program's operations (`Operations`,
+//! `PlatformKeyOperations`, `BackupOperations`, and the three of S2-2 and the eight of S2-3c as
+//! methods), each answer converted back into the type it had in one process.
 //!
 //! - **The server is checked** before anything is sent: its user, from the kernel's credentials,
 //!   is the one the client was told ([`Fault::WrongServer`] otherwise).
@@ -28,6 +28,10 @@
 //!   ([`torngat_proto::http2::KEEPALIVE_INTERVAL`]).
 //! - **Another protocol number** is a fault the program ends on ([`Fault::Version`],
 //!   [`Client::fault`]), to be started again from the file on disk (spec E19).
+//! - **Another store** is one too ([`Fault::OtherStore`]): every call but `Describe` names the
+//!   store `Describe` gave once, at [`Client::connect`] (the cluster's uid and the replica's id),
+//!   and the server refuses it before the body when it serves another, so that a client never
+//!   goes on against a controller program that came back restored or joined again under it.
 
 mod operations;
 mod watch;
@@ -51,7 +55,10 @@ use tonic::{Response, Status};
 use torngat_api::Name;
 use torngat_members::leader::{Answer, Read, ReadIndexed, Records};
 use torngat_proto::http2::{KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT};
-use torngat_proto::seam::{MAX_MESSAGE_BYTES, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, max_bytes, v1};
+use torngat_proto::seam::{
+    MAX_MESSAGE_BYTES, OTHER_STORE, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, SEAM_STORE_HEADER,
+    max_bytes, store_header, v1,
+};
 use torngat_store::{
     ClusterUid, GroupView, Key, Kv, Leadership, NodeId, Precondition, Prefix, Rows, StoreError,
     Transaction, Unconfirmed, Versioned,
@@ -79,6 +86,10 @@ pub enum Fault {
     /// The server refused this client's protocol number (`FAILED_PRECONDITION`), with its text.
     #[error("the seam's server speaks another protocol: {0}")]
     Version(String),
+    /// The server serves another store than the one `Describe` gave (`FAILED_PRECONDITION`), with
+    /// its text.
+    #[error("the seam's server serves another store: {0}")]
+    OtherStore(String),
     /// The socket is served by another user than the one told.
     #[error("the seam's socket is served by another user than the controller program's")]
     WrongServer,
@@ -93,16 +104,21 @@ pub enum ConnectError {
     Unavailable(String),
 }
 
-/// Adds the protocol number to every call.
-#[derive(Debug, Clone, Copy)]
-struct Version;
+/// Adds the protocol number to every call, and the store `Describe` gave, when it is known: to
+/// every call but `Describe`.
+#[derive(Debug, Clone)]
+struct Version(Option<tonic::metadata::AsciiMetadataValue>);
 
 impl Interceptor for Version {
     fn call(&mut self, mut request: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
-        request.metadata_mut().insert(
+        let metadata = request.metadata_mut();
+        metadata.insert(
             SEAM_PROTOCOL_HEADER,
             tonic::metadata::MetadataValue::from(SEAM_PROTOCOL),
         );
+        if let Some(store) = &self.0 {
+            metadata.insert(SEAM_STORE_HEADER, store.clone());
+        }
         Ok(request)
     }
 }
@@ -160,6 +176,7 @@ struct Described {
     node: Option<Name>,
     ca_certificate_pem: String,
     election_timeout_max: Duration,
+    signs: bool,
 }
 
 impl Described {
@@ -170,6 +187,7 @@ impl Described {
             node: m.node.map(Name::new).transpose().ok()?,
             ca_certificate_pem: m.ca_certificate_pem,
             election_timeout_max: Duration::from_millis(m.election_timeout_max_ms),
+            signs: m.signs,
         })
     }
 }
@@ -247,11 +265,16 @@ async fn place(places: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, StoreErr
         .map_err(|_| StoreError::Closed)
 }
 
-/// A status in place of an answer: the version's refusal is a fault; every one is an unknown
-/// outcome to the caller.
+/// A status in place of an answer: the refusal of the version or of the store is a fault; every
+/// one is an unknown outcome to the caller.
 fn lost(fault: &tokio::sync::watch::Sender<Option<Fault>>, status: &Status) -> StoreError {
     if status.code() == tonic::Code::FailedPrecondition {
-        fault.send_replace(Some(Fault::Version(status.message().to_owned())));
+        let text = status.message().to_owned();
+        fault.send_replace(Some(if text.starts_with(OTHER_STORE) {
+            Fault::OtherStore(text)
+        } else {
+            Fault::Version(text)
+        }));
     }
     StoreError::Unavailable
 }
@@ -293,13 +316,11 @@ impl Client {
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true)
             .connect_with_connector_lazy(connector);
-        let ops =
-            v1::operations_client::OperationsClient::with_interceptor(channel.clone(), Version)
+        let store_client = |version| {
+            v1::store_client::StoreClient::with_interceptor(channel.clone(), version)
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        let mut rpc = v1::store_client::StoreClient::with_interceptor(channel, Version)
-            .max_decoding_message_size(MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+                .max_encoding_message_size(MAX_MESSAGE_BYTES)
+        };
         let unavailable = |s: &Status, fault: &tokio::sync::watch::Sender<Option<Fault>>| {
             lost(fault, s);
             match fault.borrow().clone() {
@@ -307,7 +328,8 @@ impl Client {
                 None => ConnectError::Unavailable(s.message().to_owned()),
             }
         };
-        let described = rpc
+        // The one call without the store: it is what names it.
+        let described = store_client(Version(None))
             .describe(v1::DescribeRequest {})
             .await
             .map_err(|s| unavailable(&s, &fault))?
@@ -315,6 +337,14 @@ impl Client {
         let described = Described::from_wire(described).ok_or_else(|| {
             ConnectError::Unavailable("a description this version cannot read".into())
         })?;
+        let store = store_header(described.cluster.as_bytes(), described.id)
+            .parse()
+            .map_err(|_| ConnectError::Unavailable("a store that cannot be named".into()))?;
+        let version = Version(Some(store));
+        let rpc = store_client(version.clone());
+        let ops = v1::operations_client::OperationsClient::with_interceptor(channel, version)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let (seen, view) = tokio::sync::watch::channel(None);
         let stopped = Arc::new(AtomicBool::new(false));
         let view_task = tokio::spawn(follow_view(
@@ -399,6 +429,11 @@ impl Client {
     /// The longest election timeout of the store's Raft settings.
     pub fn election_timeout_max(&self) -> Duration {
         self.0.described.election_timeout_max
+    }
+
+    /// Whether the controller program has the operations that sign, as `Describe` said.
+    pub fn signs(&self) -> bool {
+        self.0.described.signs
     }
 
     fn seen<T>(&self, f: impl FnOnce(&Seen) -> T, without: T) -> T {

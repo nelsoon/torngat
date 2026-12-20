@@ -1,0 +1,275 @@
+//! The eight operations of S2-3c on the wire (#144 S2-5d): the six on member records,
+//! `AdminKeys.Replace` and `Level.Hold`, their arguments and answers to and from their messages of
+//! `seam.proto`, by the rules of [`super`]. Each type is built through its own checks: a name
+//! through `Name::new`, an address that parses, a level through `Level::new`, a list of keys
+//! through `AdminKeys::new`, a fingerprint of exactly 32 bytes, an enum value this version knows,
+//! a time set and in range, and a mark's `by` only on an end that is an administrator's (the rule
+//! of `torngat_members::cleared::Mark`). What does not convert is refused, never cut down. No
+//! request carries a time: the controller program stamps the records and marks it writes.
+
+use std::net::SocketAddr;
+
+use time::OffsetDateTime;
+use torngat_api::Name;
+use torngat_api::node::{MemberKind, MemberState};
+use torngat_members::Record;
+use torngat_members::cleared::{How, Mark};
+use torngat_members::level::{Level, Stored};
+use torngat_pki::admin::AdminFingerprint;
+use torngat_proto::seam::v1;
+use torngat_store::NodeId;
+
+use super::operations::answer;
+use super::{Wire, WireError, refused, required, unknown};
+use crate::{AdminKey, AdminKeys, EndWait, OpError};
+
+/// A Raft id: as it is.
+impl Wire for u64 {
+    type Message = u64;
+    fn to_wire(self) -> u64 {
+        self
+    }
+    fn from_wire(id: u64) -> Result<Self, WireError> {
+        Ok(id)
+    }
+}
+
+/// A key's fingerprint: exactly 32 bytes, or refused.
+impl Wire for AdminFingerprint {
+    type Message = Vec<u8>;
+    fn to_wire(self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+    fn from_wire(bytes: Vec<u8>) -> Result<Self, WireError> {
+        <[u8; 32]>::try_from(bytes)
+            .map(AdminFingerprint)
+            .map_err(|_| refused("a key's fingerprint that is not 32 bytes"))
+    }
+}
+
+/// A peer address, or refused.
+fn address(a: String) -> Result<SocketAddr, WireError> {
+    a.parse()
+        .map_err(|_| refused("a member's address that is not one"))
+}
+
+impl Wire for Record {
+    type Message = v1::MemberRecord;
+    fn to_wire(self) -> v1::MemberRecord {
+        v1::MemberRecord {
+            node: self.node.to_wire(),
+            kind: self.kind.to_wire(),
+            state: self.state.to_wire(),
+            address: self.address.map(|a| a.to_string()),
+            spki_sha256: self.spki_sha256,
+            since: Some(self.since.to_wire()),
+            keys_sent: self.keys_sent.map(Wire::to_wire),
+        }
+    }
+    fn from_wire(m: v1::MemberRecord) -> Result<Self, WireError> {
+        Ok(Record {
+            node: Name::from_wire(m.node)?,
+            kind: MemberKind::from_wire(m.kind)?,
+            state: MemberState::from_wire(m.state)?,
+            address: m.address.map(address).transpose()?,
+            // Its type has no check: the text it is.
+            spki_sha256: m.spki_sha256,
+            since: required(m.since, "a record's time")?,
+            keys_sent: m.keys_sent.map(OffsetDateTime::from_wire).transpose()?,
+        })
+    }
+}
+
+impl Wire for Mark {
+    type Message = v1::ClearedMark;
+    fn to_wire(self) -> v1::ClearedMark {
+        v1::ClearedMark {
+            how: self.how.to_wire(),
+            time: Some(self.time.to_wire()),
+            by: self.by.map(Wire::to_wire),
+        }
+    }
+    fn from_wire(m: v1::ClearedMark) -> Result<Self, WireError> {
+        let how = How::from_wire(m.how)?;
+        let by = m.by.map(AdminFingerprint::from_wire).transpose()?;
+        if by.is_some() && !how.by_administrator() {
+            return Err(refused(
+                "an administrator's key on an end that is not one's",
+            ));
+        }
+        Ok(Mark {
+            how,
+            time: required(m.time, "a mark's time")?,
+            by,
+        })
+    }
+}
+
+impl Wire for Stored {
+    type Message = v1::LevelStored;
+    fn to_wire(self) -> v1::LevelStored {
+        v1::LevelStored {
+            year: self.level.year().into(),
+            release: self.level.release().into(),
+            hold: self.hold,
+        }
+    }
+    fn from_wire(m: v1::LevelStored) -> Result<Self, WireError> {
+        let part = |n: u32| u16::try_from(n).ok();
+        let level = part(m.year)
+            .zip(part(m.release))
+            .and_then(|(year, release)| Level::new(year, release))
+            .ok_or_else(|| refused("a level out of range"))?;
+        Ok(Stored {
+            level,
+            hold: m.hold,
+        })
+    }
+}
+
+impl Wire for AdminKeys {
+    type Message = Vec<v1::AdminKey>;
+    fn to_wire(self) -> Vec<v1::AdminKey> {
+        self.keys()
+            .iter()
+            .map(|k| v1::AdminKey {
+                name: k.name.as_str().to_owned(),
+                sha256: k.fingerprint.to_wire(),
+            })
+            .collect()
+    }
+    fn from_wire(keys: Vec<v1::AdminKey>) -> Result<Self, WireError> {
+        let keys = keys
+            .into_iter()
+            .map(|k| {
+                Ok(AdminKey {
+                    name: Name::from_wire(k.name)?,
+                    fingerprint: AdminFingerprint::from_wire(k.sha256)?,
+                })
+            })
+            .collect::<Result<_, WireError>>()?;
+        // Its own text names a key: not echoed.
+        AdminKeys::new(keys).map_err(|_| refused("a list of administrator keys the format refuses"))
+    }
+}
+
+/// `Members.Create`: the node and the kind.
+impl Wire for (Name, MemberKind) {
+    type Message = v1::MemberCreateRequest;
+    fn to_wire(self) -> v1::MemberCreateRequest {
+        v1::MemberCreateRequest {
+            node: self.0.to_wire(),
+            kind: self.1.to_wire(),
+        }
+    }
+    fn from_wire(m: v1::MemberCreateRequest) -> Result<Self, WireError> {
+        Ok((Name::from_wire(m.node)?, MemberKind::from_wire(m.kind)?))
+    }
+}
+
+/// `Members.MarkRemoving`: the record's id and the kind.
+impl Wire for (NodeId, MemberKind) {
+    type Message = v1::MemberKindRequest;
+    fn to_wire(self) -> v1::MemberKindRequest {
+        v1::MemberKindRequest {
+            id: self.0,
+            kind: self.1.to_wire(),
+        }
+    }
+    fn from_wire(m: v1::MemberKindRequest) -> Result<Self, WireError> {
+        Ok((m.id, MemberKind::from_wire(m.kind)?))
+    }
+}
+
+/// `Members.SetAddress`: the record's id and the address.
+impl Wire for (NodeId, SocketAddr) {
+    type Message = v1::MemberAddressRequest;
+    fn to_wire(self) -> v1::MemberAddressRequest {
+        v1::MemberAddressRequest {
+            id: self.0,
+            address: self.1.to_string(),
+        }
+    }
+    fn from_wire(m: v1::MemberAddressRequest) -> Result<Self, WireError> {
+        Ok((m.id, address(m.address)?))
+    }
+}
+
+/// `Members.EndWait`: the node, the record's id and the end (`by` the serving program's word).
+impl Wire for (Name, NodeId, EndWait) {
+    type Message = v1::MemberEndWaitRequest;
+    fn to_wire(self) -> v1::MemberEndWaitRequest {
+        let (node, id, e) = self;
+        v1::MemberEndWaitRequest {
+            node: node.to_wire(),
+            id,
+            how: e.how.to_wire(),
+            kind: e.kind.map(Wire::to_wire),
+            by: e.by.map(Wire::to_wire),
+            drop_report_time: e.drop_report_time,
+        }
+    }
+    fn from_wire(m: v1::MemberEndWaitRequest) -> Result<Self, WireError> {
+        Ok((
+            Name::from_wire(m.node)?,
+            m.id,
+            EndWait {
+                how: How::from_wire(m.how)?,
+                kind: m.kind.map(MemberKind::from_wire).transpose()?,
+                by: m.by.map(AdminFingerprint::from_wire).transpose()?,
+                drop_report_time: m.drop_report_time,
+            },
+        ))
+    }
+}
+
+/// `AdminKeys.Replace`: the keys and the revision they replace.
+impl Wire for (AdminKeys, u64) {
+    type Message = v1::AdminKeysReplaceRequest;
+    fn to_wire(self) -> v1::AdminKeysReplaceRequest {
+        v1::AdminKeysReplaceRequest {
+            keys: self.0.to_wire(),
+            revision: self.1,
+        }
+    }
+    fn from_wire(m: v1::AdminKeysReplaceRequest) -> Result<Self, WireError> {
+        Ok((AdminKeys::from_wire(m.keys)?, m.revision))
+    }
+}
+
+/// `Members.Renew`'s answer: the record's id and the record.
+impl Wire for (NodeId, Record) {
+    type Message = v1::MemberRenewed;
+    fn to_wire(self) -> v1::MemberRenewed {
+        v1::MemberRenewed {
+            id: self.0,
+            record: Some(self.1.to_wire()),
+        }
+    }
+    fn from_wire(m: v1::MemberRenewed) -> Result<Self, WireError> {
+        Ok((m.id, required(m.record, "a renewed record")?))
+    }
+}
+
+/// `Members.EndWait`'s answer: the record and the mark, as stored.
+impl Wire for (Record, Mark) {
+    type Message = v1::MemberWaitEnded;
+    fn to_wire(self) -> v1::MemberWaitEnded {
+        v1::MemberWaitEnded {
+            record: Some(self.0.to_wire()),
+            mark: Some(self.1.to_wire()),
+        }
+    }
+    fn from_wire(m: v1::MemberWaitEnded) -> Result<Self, WireError> {
+        Ok((
+            required(m.record, "an ended record")?,
+            required(m.mark, "a cleared mark")?,
+        ))
+    }
+}
+
+answer!(NodeId => MemberIdAnswer, member_id_answer, Id);
+answer!(Record => MemberRecordAnswer, member_record_answer, Record);
+answer!((NodeId, Record) => MemberRenewAnswer, member_renew_answer, Renewed);
+answer!((Record, Mark) => MemberEndWaitAnswer, member_end_wait_answer, Ended);
+answer!(Stored => LevelAnswer, level_answer, Stored);
