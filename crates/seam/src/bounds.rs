@@ -42,9 +42,10 @@ pub const FULL_READINGS: usize = 4;
 /// them; a second is answered `conflict` (`torngat_seam::BACKUP_BUSY`), not refused by status.
 pub const BACKUPS: usize = 1;
 
-/// A backup's parts made and waiting to be sent: the server sends the answer's head at once and
-/// the parts as the backup is made, so that it holds the sealed backup and at most these parts
-/// besides, not a second copy of it.
+/// A backup's parts queued to be sent: the server sends the answer's head at once and the parts
+/// as the backup is made, so that it holds the sealed backup and at most these parts and one
+/// more being sent besides, not a second copy of it. A part that cannot be queued within
+/// [`CALL_WITHIN`] ends the sending, and the backup's places are given back.
 pub const BACKUP_PARTS_QUEUED: usize = 2;
 
 /// The time a call has to answer, as the control endpoint's (`crates/controller/src/lib.rs`). A

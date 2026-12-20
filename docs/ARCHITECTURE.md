@@ -1258,8 +1258,10 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   `Backup.Make` is a stream: its length, then chunks of at most 1 MiB that must add up to it; one
   at a time on the server, a second answered `conflict` with the API's text, and one of the 4
   full readings until its last part is sent. Its head is sent at once and its parts as the
-  backup is made (2 waiting at most), so the call's 30 s does not cut a backup, and the server
-  holds the sealed backup once, not a second copy in parts. The server's HTTP/2 limits are the
+  backup is made (2 queued and 1 being sent at most), so the call's 30 s does not cut a backup,
+  and the server holds the sealed backup once, not a second copy in parts; a part that cannot
+  be queued within 30 s (a caller that does not read) ends the sending and gives the backup's
+  places back. The server's HTTP/2 limits are the
   peer listener's (`torngat_proto::http2`). When the server stops it lets calls end and waits
   for the writes and operations still running (also those whose caller went away), 30 s in all,
   then cuts the connections and removes its socket's file; one still running past that is
