@@ -274,6 +274,9 @@ impl std::fmt::Debug for Server {
 impl Server {
     /// A server of `seam`'s caller, with the controller program's read index `source`, its
     /// member `records`, its store's `cluster` uid and the cluster CA's certificate (PEM).
+    /// `seam` is meant to be the first form (the store in this process): a server of a client
+    /// would check nothing itself. S2-6, which runs the programs, is to make `new` refuse a
+    /// handle of the second form.
     pub fn new(
         seam: Seam,
         source: Arc<dyn ReadIndexed>,

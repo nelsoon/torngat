@@ -1053,6 +1053,15 @@ roles can be stored without the membership they ask for. The call is then refuse
     Otherwise send the same update again once the reason is gone: while the membership is still a learner or ready
     it becomes a controller's; once it is being removed, send it again when `torngat member list` no longer lists
     it, and a new controller membership is made.
+- "node … cannot be made a controller now: …; this request did not make node … a controller, and the roles of node …
+  were stored. An earlier ask of this request lost its answer, so member record … may still become a controller's":
+  the controller asked twice for the membership to become a controller's, because the answer to the first ask was
+  lost; the second ask was refused (the reason follows). The roles are stored as sent and nothing was undone, since
+  the first ask may still have changed the membership. Run `torngat member list` to see which happened:
+  - the membership is a controller's: the update is done.
+  - it is still a standby's and the node holds only `controller`: the controller marks that standby membership
+    `removing`, because the node no longer holds `standby-controller`. Once `torngat member list` no longer lists it,
+    send the same update again: a new controller membership is made then.
 - "node … holds the role, but its member record … is being removed": the role was taken away by another change in the
   meantime. Wait until the membership is removed, then set the roles again.
 

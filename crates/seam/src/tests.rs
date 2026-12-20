@@ -1267,7 +1267,8 @@ fn the_join_s_arguments_hide_their_secrets() {
 // ---------- The handle's two forms (#144 S2-5d) ----------
 
 /// A handle of the first form on `store`, for node `n1`, and the same handle over a socket
-/// (`testing::over_socket`): the second form. A value is written at the one key of the local reads, so that both forms read one.
+/// (`testing::over_socket`): the second form. A value is written at the one key of the local
+/// reads, so that both forms read one.
 async fn two_forms(store: &Store) -> (Seam, crate::testing::OverSocket) {
     store
         .put(
@@ -1719,7 +1720,14 @@ async fn a_client_that_finds_another_store_stops_following_it() {
     tokio::time::timeout(wait, async { while changes.changed().await {} })
         .await
         .unwrap();
-    assert!(!client.following());
+    // Its task ends at its next step after the changes end.
+    tokio::time::timeout(wait, async {
+        while client.following() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(seam.view().known_leader(), None);
     store.shutdown().await.unwrap();
 }
@@ -1754,7 +1762,14 @@ async fn a_fault_met_by_a_call_ends_the_client_s_view() {
         .await
         .unwrap();
     assert_eq!(over.seam.view().known_leader(), None);
-    assert!(!client.following());
+    // Its task ends at its next step after the changes end.
+    tokio::time::timeout(wait, async {
+        while client.following() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     drop(over);
     store.shutdown().await.unwrap();
 }
