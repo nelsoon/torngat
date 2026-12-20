@@ -40,6 +40,24 @@ node; without them no update can be made.
   keeps its old one until its DHCP lease is renewed. Reinstall instead of updating in place when instances use
   provider networks. Private networks are not touched.
 
+## `torngat boot add-signer` takes a certificate file only
+
+- `torngat boot add-signer` no longer takes `--sha256`: give the certificate with `--cert <file>` (PEM or DER), and the
+  client computes its SHA-256 itself. `--sha256` is now refused as an unknown argument (exit code 2) and nothing is
+  sent. So a key in hex pasted by mistake can no longer become a signer that the setting keeps and shows.
+- `torngat boot remove-signer` still takes `--sha256 <hex>`, the value `torngat boot show` lists.
+- Update scripts that call `add-signer --sha256`.
+
+## A request body the API cannot read is refused with a fixed message
+
+- A body that is not JSON, or not of the form the request takes, is refused with `400 INVALID_ARGUMENT` and the one
+  message `invalid request body: it is not the JSON this request takes (what was sent is not repeated)`. Before, the
+  message repeated the parser's text, which could hold values and field names from the body.
+- A refused label now says "a label key is invalid" or "a label value is invalid", without the key, and a boot
+  setting that lists a certificate twice says "db: a SHA-256 is listed twice", without the value.
+- Find what is wrong by checking the body against the request's form in the documentation.
+- Nothing to do on update.
+
 ## Writes that lose to another write wait a little before they try again
 
 An update that loses a race with another write (typically the platform writing `status`) is tried again, up
