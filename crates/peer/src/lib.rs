@@ -108,9 +108,9 @@ pub use members::{Kind, LeftOut, Member, Roster, StaticRoster};
 pub use stored::{StoredRoster, stored_level};
 pub use wired::{Wired, applied_own_addition_at_open, knows_voters};
 
-/// The peer protocol number of this release: the encoding of openraft 0.10.1's messages in
-/// MessagePack (named fields) inside `peer.proto`'s envelopes. A change of either, an openraft
-/// upgrade included, takes the next number.
+/// The peer protocol number of this release: the encoding of openraft 0.10.2's messages in
+/// MessagePack (named fields) inside `peer.proto`'s envelopes, pinned by the known answers in
+/// `tests/known.rs`: an upgrade that changes one byte fails there and takes the next number.
 pub const PEER_PROTOCOL: u32 = 1;
 
 /// A protocol number that a member does not support.
@@ -140,7 +140,7 @@ pub fn accepts(own: u32, theirs: u32) -> Result<(), ProtocolGap> {
 /// bodies match on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
-    /// openraft 0.10.1's types in MessagePack, named fields.
+    /// openraft 0.10.2's types in MessagePack, named fields (pinned in `tests/known.rs`).
     MsgpackOpenraft0_10,
 }
 

@@ -8,6 +8,7 @@ mod api_cert;
 mod append;
 mod cluster;
 mod keys;
+mod known;
 mod leader;
 mod recovered;
 mod renew;
