@@ -897,6 +897,26 @@ run it again). The flag clears only a time more than 5 minutes ahead; otherwise 
 time the error shows works too. For `compute`, see [Take compute away from a node](#take-compute-away-from-a-node):
 its force has a wait and `--drop-report-time` does not apply to it.
 
+### A controller that is lost for good
+
+A controller whose machine is gone keeps its node, and `torngat node delete` refuses that node while the cluster waits
+for the machine to report its membership cleared, which it never will. To take it out of the way:
+
+1. If the cluster lost its majority with it, do
+   [a recovery](backup.md#a-cluster-that-lost-most-of-its-controllers) first. Otherwise take its role away
+   ([Removing a controller](#removing-a-controller)) and wait until its membership is `removed`.
+2. Run `torngat member forget <node>` ([above](#end-a-removals-wait-from-the-controller)). `torngat node removals`
+   no longer lists it as waiting. The forget revokes nothing: the lost machine may still hold the cluster CA's key and
+   the platform key, and anyone who holds its disk holds them (see
+   [End a removal's wait from the controller](#end-a-removals-wait-from-the-controller)).
+3. If nothing else holds the node, `torngat node delete <node>` now removes it.
+
+What still holds the node after the forget is named in the refusal of `torngat node delete`. Instances that were on
+the lost machine are one such thing: Torngat cannot stop them, and does not remove a node because it does not
+answer, so the node and its instances stay listed until removing a lost node is supported (see
+[Not there yet](#not-there-yet)). The refusal can also name storage pools, host networks, images being imported and
+a removal of `compute` that is not over ([Remove a node](#remove-a-node)).
+
 ### Give a standby a fresh copy
 
 To give a standby a fresh copy of the store inside the cluster (its copy is lost, damaged, or you want it started
@@ -1597,6 +1617,7 @@ expired. The API refuses to make a renewal token for it, and `torngatd renew` re
 
 ## Not there yet
 
-- Removing a lost node: one whose pools, volumes and instances cannot be emptied.
+- Removing a lost node: one whose pools, volumes and instances cannot be emptied. For a lost controller, forget
+  its membership first ([a controller that is lost for good](#a-controller-that-is-lost-for-good)).
 - Reads answered by a controller from its own copy: every request but the version is served by the controller
   that leads.
