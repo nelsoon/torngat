@@ -271,7 +271,7 @@ pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
 /// the term of the request an answer's vote may be): each message accepted moves the term by at
 /// most this, so that bringing it to its end takes 2^44 messages each saved durably, while an
 /// honest member falls outside it only after more than a million elections in its absence (#205
-/// item 2; proposed, to confirm by the owner). A replica that has not applied its own addition
+/// item 2; owner's decision Q464 a (P205-Q2)). A replica that has not applied its own addition
 /// takes any term on its listener from its named or introduced leader alone; every other caller is
 /// bounded.
 pub const MAX_TERM_JUMP: u64 = 1 << 20;
