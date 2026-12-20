@@ -6966,3 +6966,198 @@ async fn adding_and_removing_an_admin_key_logs_the_callers_fingerprint_and_never
     }
     e.store.shutdown().await.unwrap();
 }
+
+// ---------- provider networks' allocation records (#144 S2-4n) ----------
+
+/// Makes the provider network `name` (a pool of its own `/24`) and returns it.
+async fn make_provider_network(e: &Env, name: &str, net: u8) -> Value {
+    let pool = json!({"scope": "external", "cidr": format!("198.51.{net}.0/24"),
+                      "gateway": format!("198.51.{net}.1"), "first": format!("198.51.{net}.10"),
+                      "last": format!("198.51.{net}.20")});
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        &format!("/v1/platform/providerNetworks?provider_network_id={name}"),
+        Some(json!({"spec": {"physnet": "physnet1", "vlan": u16::from(net) + 100, "pool": pool}})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+/// The allocation record of the provider network `name`, by its literal key.
+fn allocations_key(name: &str) -> torngat_store::Key {
+    torngat_store::Key::new("network", ["allocations", "provider", name]).unwrap()
+}
+
+async fn put_allocations(e: &Env, name: &str, record: Value) {
+    e.store
+        .put(
+            allocations_key(name),
+            serde_json::to_vec(&record).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+/// F: a provider network whose record holds an address is not deleted; its object (which holds
+/// none) is not what is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_network_with_addresses_in_use_is_not_deleted() {
+    let e = env().await;
+    let pn = make_provider_network(&e, "public", 100).await;
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": pn["metadata"]["uid"],
+               "allocations": {"198.51.100.10": uuid::Uuid::now_v7()}}),
+    )
+    .await;
+    let one = "/v1/platform/providerNetworks/public";
+    let (s, v) = call(&e.app, "DELETE", one, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    assert_eq!(v["error"]["message"], "public has 1 addresses in use");
+    assert_eq!(call(&e.app, "GET", one, None, true).await.0, StatusCode::OK);
+    // A record that cannot be read: refused too.
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 2, "network_uid": pn["metadata"]["uid"], "allocations": {}}),
+    )
+    .await;
+    let (s, v) = call(&e.app, "DELETE", one, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "the addresses given on public cannot be read"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// A provider network is deleted with its record, in one write: its own empty record, or the
+/// record of a network of that name deleted before (another uid), goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_provider_network_leaves_no_record() {
+    let e = env().await;
+    let pn = make_provider_network(&e, "public", 100).await;
+    make_provider_network(&e, "other", 101).await;
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": pn["metadata"]["uid"], "allocations": {}}),
+    )
+    .await;
+    put_allocations(
+        &e,
+        "other",
+        json!({"v": 1, "network_uid": uuid::Uuid::now_v7(),
+               "allocations": {"198.51.101.10": uuid::Uuid::now_v7()}}),
+    )
+    .await;
+    for name in ["public", "other"] {
+        let one = format!("/v1/platform/providerNetworks/{name}");
+        let (s, v) = call(&e.app, "DELETE", &one, None, true).await;
+        assert_eq!(s, StatusCode::OK, "{name}: {v}");
+        assert!(
+            e.store.get(&allocations_key(name)).await.unwrap().is_none(),
+            "{name}"
+        );
+        assert_eq!(
+            call(&e.app, "GET", &one, None, true).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// F: a record sits under `network/`, beside the projects' networks: a provider network's delete,
+/// which looks for the projects' networks that name it, does not read it as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_under_network_is_not_read_as_a_network_by_the_api() {
+    let e = env().await;
+    let pn = make_provider_network(&e, "public", 100).await;
+    make_provider_network(&e, "other", 101).await;
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": pn["metadata"]["uid"], "allocations": {}}),
+    )
+    .await;
+    let (s, v) = call(
+        &e.app,
+        "DELETE",
+        "/v1/platform/providerNetworks/other",
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A provider network shows in `status.allocations` its record's addresses, on a get, a list and
+/// the answer to a change; never those its stored object may still hold (where they were kept
+/// before), nor those of a record of another uid; a record that cannot be read shows none and
+/// says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_network_shows_its_allocations_from_the_record() {
+    let e = env().await;
+    let pn = make_provider_network(&e, "public", 100).await;
+    let uid = pn["metadata"]["uid"].clone();
+    let one = "/v1/platform/providerNetworks/public";
+    let list = "/v1/platform/providerNetworks";
+    // Addresses in the stored object only: not shown.
+    edit(&e.store, &["providernetworks", "public"], "platform", |v| {
+        v["status"]["allocations"] = json!({"198.51.100.15": uuid::Uuid::now_v7()});
+    })
+    .await;
+    let (_, got) = call(&e.app, "GET", one, None, true).await;
+    assert_eq!(got["status"].get("allocations"), None, "{got}");
+    let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    let shown = json!({"198.51.100.10": a, "198.51.100.11": b});
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": uid, "allocations": shown}),
+    )
+    .await;
+    let (_, got) = call(&e.app, "GET", one, None, true).await;
+    assert_eq!(got["status"]["allocations"], shown, "{got}");
+    let (_, all) = call(&e.app, "GET", list, None, true).await;
+    assert_eq!(all["items"][0]["status"]["allocations"], shown, "{all}");
+    let mut spec = got["spec"].clone();
+    spec["tenants"] = json!(true);
+    let (s, changed) = call(&e.app, "PATCH", one, Some(json!({"spec": spec})), true).await;
+    assert_eq!(s, StatusCode::OK, "{changed}");
+    assert_eq!(changed["status"]["allocations"], shown, "{changed}");
+    // Of a network deleted before: none.
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": uuid::Uuid::now_v7(), "allocations": shown}),
+    )
+    .await;
+    let (_, got) = call(&e.app, "GET", one, None, true).await;
+    assert_eq!(got["status"].get("allocations"), None, "{got}");
+    // Unreadable: none, and said.
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 2, "network_uid": uid, "allocations": shown}),
+    )
+    .await;
+    for got in [
+        call(&e.app, "GET", one, None, true).await.1,
+        call(&e.app, "GET", list, None, true).await.1["items"][0].clone(),
+    ] {
+        assert_eq!(got["status"].get("allocations"), None, "{got}");
+        assert_eq!(
+            got["status"]["message"],
+            "the addresses given on this network cannot be read"
+        );
+    }
+    e.store.shutdown().await.unwrap();
+}

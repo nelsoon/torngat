@@ -24,22 +24,27 @@ const SEEDS: u64 = 8;
 /// Steps of each history.
 const STEPS: usize = 120;
 
-/// SplitMix64: a seed fixes the whole history. Two streams from it: the history's, and the node
-/// ids' (#181, [`maybe_node_uid`]) alone, so that the history makes the same choices as it did
-/// before node ids.
+/// SplitMix64: a seed fixes the whole history. Three streams from it: the history's, the node
+/// ids' (#181, [`maybe_node_uid`]) alone, and the provider networks' allocation records' (#144
+/// S2-4n, [`write_record`]) alone, so that the history makes the same choices as it did before
+/// node ids and records.
 struct Rng {
     state: u64,
     ids: u64,
+    records: u64,
 }
 
 /// What the seed is mixed with for the node ids' stream (any constant other than 0).
 const NODE_IDS: u64 = 0x6E6F_6465_5F69_6473;
+/// What the seed is mixed with for the records' stream (any other constant).
+const RECORDS: u64 = 0x7265_636F_7264_7321;
 
 impl Rng {
     fn new(seed: u64) -> Self {
         Self {
             state: seed,
             ids: seed ^ NODE_IDS,
+            records: seed ^ RECORDS,
         }
     }
 
@@ -62,6 +67,11 @@ impl Rng {
 
     fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
+    }
+
+    /// [`Rng::below`] from the records' stream.
+    fn record_below(&mut self, n: usize) -> usize {
+        (Self::step(&mut self.records) % n as u64) as usize
     }
 
     /// True with probability `percent` in 100.
@@ -481,11 +491,58 @@ fn value(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Vec<u8> {
     v
 }
 
-/// One random write: a put (mostly) or a delete.
+/// Now and then a write of a provider network's allocation record (#144 S2-4n), from the records'
+/// stream only: an address given, moved or taken (mostly of the provider network of its name,
+/// which an egress address needs; now and then of another uid, a network deleted since), the
+/// record deleted, or one that cannot be read (a later version, or not one at all).
+async fn write_record(r: &mut Rng, store: &Store) {
+    if r.record_below(100) >= 40 {
+        return;
+    }
+    let name = format!("pr{}", r.record_below(3));
+    let key = keys::provider_allocations(&n(&name)).unwrap();
+    let v = match r.record_below(100) {
+        0..=4 => {
+            store.delete(key, Precondition::None).await.unwrap();
+            return;
+        }
+        // Rare: it holds every node's networks back until it is written again.
+        5 => json!({"v": 2, "network_uid": uid(0), "allocations": {}}),
+        6 => json!({"status": {}}),
+        k => {
+            let current = store
+                .get(&keys::provider_network(&n(&name)).unwrap())
+                .await
+                .unwrap()
+                .and_then(|p| serde_json::from_slice::<Value>(&p.value).ok())
+                .map(|p| p["metadata"]["uid"].clone())
+                .filter(Value::is_string);
+            let network_uid = match current {
+                Some(u) if k < 90 => u,
+                _ => json!(uid(r.record_below(6))),
+            };
+            let allocations: serde_json::Map<String, Value> = (0..r.record_below(5))
+                .map(|i| {
+                    let owner = uid(r.record_below(5));
+                    (format!("203.0.113.{}", 10 + i), json!(owner))
+                })
+                .collect();
+            json!({"v": 1, "network_uid": network_uid, "allocations": allocations})
+        }
+    };
+    store
+        .put(key, serde_json::to_vec(&v).unwrap(), Precondition::None)
+        .await
+        .unwrap();
+}
+
+/// One random write: a put (mostly) or a delete; and now and then a record's ([`write_record`]).
 async fn write(r: &mut Rng, store: &Store, universe: &[(Key, Gen, String, Scope)]) {
+    write_record(r, store).await;
     let (key, what, name, scope) = r.pick(universe).clone();
-    // Now and then only the addresses of a network or provider network change (what instance
-    // creations do): nothing nodes get changes, but a node's own egress address.
+    // Now and then only the addresses of a network change (what instance creations do), or those
+    // a provider network's object holds (where they were kept before #144 S2-4n, no longer read):
+    // nothing nodes get changes.
     if matches!(what, Gen::Network | Gen::Provider) && r.chance(40) {
         let current = store.get(&key).await.unwrap();
         if let Some(mut o) = current.and_then(|v| serde_json::from_slice::<Value>(&v.value).ok())
@@ -1122,26 +1179,44 @@ pub(crate) fn node_record(name: &str, uid: Uuid) -> Vec<u8> {
     .unwrap()
 }
 
-/// A provider network with `allocations` (address to uid).
-fn provider(egress: bool, dns: &[&str], allocations: &[(&str, Uuid)]) -> Vec<u8> {
-    let allocations: serde_json::Map<String, Value> = allocations
+fn address_map(allocations: &[(&str, Uuid)]) -> serde_json::Map<String, Value> {
+    allocations
         .iter()
         .map(|(ip, u)| ((*ip).to_owned(), json!(u)))
-        .collect();
+        .collect()
+}
+
+/// The provider network `pr0` (uid 3) with `allocations` (address to uid) in its object's status:
+/// where they were kept before #144 S2-4n, no longer read.
+fn provider(egress: bool, dns: &[&str], allocations: &[(&str, Uuid)]) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "metadata": {"name": "pr0", "scope": Scope::Platform, "uid": uid(3), "generation": 1},
         "spec": {"physnet": "phys", "egress": egress, "dns": dns,
                  "pool": {"scope": "external", "cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
                           "first": "203.0.113.10", "last": "203.0.113.20"}},
-        "status": {"allocations": allocations},
+        "status": {"allocations": address_map(allocations)},
     }))
     .unwrap()
 }
 
+/// The allocation record of the provider network of `network_uid`, with `allocations`.
+fn record_of(network_uid: Uuid, allocations: &[(&str, Uuid)]) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "v": 1, "network_uid": network_uid, "allocations": address_map(allocations),
+    }))
+    .unwrap()
+}
+
+/// [`record_of`] `pr0`.
+fn record(allocations: &[(&str, Uuid)]) -> Vec<u8> {
+    record_of(uid(3), allocations)
+}
+
 /// A change that leaves what nodes get as it was wakes no one: a network's or provider network's
-/// addresses given to instances, the same volume type or settings written again. A provider
-/// network's allocation of a node's own egress address wakes that node only; a change to what
-/// nodes get of it wakes them all.
+/// addresses given to instances (in the provider network's record; in its object, where they are
+/// no longer read), the same volume type or settings written again. A change of a provider
+/// network's record that gives or takes a node's own egress address wakes that node only; a
+/// change to what nodes get of the provider network wakes them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn changes_nodes_do_not_get_wake_no_one() {
     let (_dir, store) = store().await;
@@ -1165,6 +1240,7 @@ async fn changes_nodes_do_not_get_wake_no_one() {
     };
     let nkey = keys::network(&projects()[0], &n("net0")).unwrap();
     let pkey = keys::provider_network(&n("pr0")).unwrap();
+    let rkey = keys::provider_allocations(&n("pr0")).unwrap();
     let tkey = keys::volume_type(&n("t0")).unwrap();
     let vtype = |pools: &[&str], iops: u64| {
         serde_json::to_vec(&json!({
@@ -1174,12 +1250,10 @@ async fn changes_nodes_do_not_get_wake_no_one() {
         .unwrap()
     };
     put(nkey.clone(), net(uid(0))).await.unwrap();
-    put(
-        pkey.clone(),
-        provider(true, &[], &[("203.0.113.10", uid(10))]),
-    )
-    .await
-    .unwrap();
+    put(pkey.clone(), provider(true, &[], &[])).await.unwrap();
+    put(rkey.clone(), record(&[("203.0.113.10", uid(10))]))
+        .await
+        .unwrap();
     put(tkey.clone(), vtype(&["p0"], 100)).await.unwrap();
     put(
         keys::image_settings().unwrap(),
@@ -1211,12 +1285,8 @@ async fn changes_nodes_do_not_get_wake_no_one() {
     put(nkey.clone(), net(uid(5))).await.unwrap();
     expect(&mut w, [false; 3], "a network's addresses").await;
     put(
-        pkey.clone(),
-        provider(
-            true,
-            &[],
-            &[("203.0.113.10", uid(10)), ("203.0.113.11", uid(5))],
-        ),
+        rkey.clone(),
+        record(&[("203.0.113.10", uid(10)), ("203.0.113.11", uid(5))]),
     )
     .await
     .unwrap();
@@ -1228,40 +1298,37 @@ async fn changes_nodes_do_not_get_wake_no_one() {
     .await;
     put(
         pkey.clone(),
-        provider(
-            true,
-            &[],
-            &[
-                ("203.0.113.10", uid(10)),
-                ("203.0.113.11", uid(5)),
-                ("203.0.113.12", uid(11)),
-            ],
-        ),
+        provider(true, &[], &[("203.0.113.13", uid(12))]),
+    )
+    .await
+    .unwrap();
+    expect(
+        &mut w,
+        [false; 3],
+        "addresses in a provider network's object, no longer read",
+    )
+    .await;
+    put(
+        rkey.clone(),
+        record(&[
+            ("203.0.113.10", uid(10)),
+            ("203.0.113.11", uid(5)),
+            ("203.0.113.12", uid(11)),
+        ]),
     )
     .await
     .unwrap();
     expect(&mut w, [false, true, false], "n2's egress address").await;
     put(
-        pkey.clone(),
-        provider(
-            true,
-            &[],
-            &[("203.0.113.11", uid(5)), ("203.0.113.12", uid(11))],
-        ),
+        rkey.clone(),
+        record(&[("203.0.113.11", uid(5)), ("203.0.113.12", uid(11))]),
     )
     .await
     .unwrap();
     expect(&mut w, [true, false, false], "n1's egress address released").await;
-    put(
-        pkey.clone(),
-        provider(
-            true,
-            &["192.0.2.53"],
-            &[("203.0.113.11", uid(5)), ("203.0.113.12", uid(11))],
-        ),
-    )
-    .await
-    .unwrap();
+    put(pkey.clone(), provider(true, &["192.0.2.53"], &[]))
+        .await
+        .unwrap();
     expect(&mut w, [true; 3], "what nodes get of the provider network").await;
     put(tkey.clone(), vtype(&["p0"], 100)).await.unwrap();
     expect(&mut w, [false; 3], "the same volume type again").await;
@@ -1277,6 +1344,102 @@ async fn changes_nodes_do_not_get_wake_no_one() {
     .await
     .unwrap();
     expect(&mut w, [false; 3], "the same settings again").await;
+    store.shutdown().await.unwrap();
+}
+
+/// #144 S2-4n: of a provider network's allocation record a node gets only its own NAT address on
+/// the egress network. A change of the record wakes the nodes whose own entry it gives, moves or
+/// takes, and no other: an instance's entry wakes none, a record of another network's uid (a
+/// network deleted since) or its deletion takes every node's entry, and a record that cannot be
+/// read wakes every node (it holds every node's networks back, as an object that does not
+/// decode).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_is_woken_when_its_own_egress_address_changes_and_no_other_node() {
+    let (_dir, store) = store().await;
+    let put = |k: Key, v: Vec<u8>| store.put(k, v, Precondition::None);
+    let nodes = ["n1", "n2", "n3"];
+    for (i, x) in nodes.iter().enumerate() {
+        put(keys::node(&n(x)).unwrap(), node_record(x, uid(10 + i)))
+            .await
+            .unwrap();
+    }
+    let pkey = keys::provider_network(&n("pr0")).unwrap();
+    let rkey = keys::provider_allocations(&n("pr0")).unwrap();
+    put(pkey, provider(true, &[], &[])).await.unwrap();
+    let both = [("203.0.113.10", uid(10)), ("203.0.113.11", uid(11))];
+    put(rkey.clone(), record(&both)).await.unwrap();
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let mut w: Vec<NodeWatch> = nodes.iter().map(|x| index.watch(&n(x))).collect();
+    for x in &mut w {
+        x.seen();
+    }
+    let expect = async |w: &mut Vec<NodeWatch>, want: [bool; 3], what: &str| {
+        assert!(index.sync().await);
+        let mut got = [false; 3];
+        for (i, x) in w.iter_mut().enumerate() {
+            got[i] = woken(x).await;
+        }
+        assert_eq!(got, want, "{what}");
+        for x in nodes {
+            assert_eq!(
+                index.set_for(&n(x)),
+                Some(oracle::set_for(&store, &n(x)).await.unwrap()),
+                "{what}: {x}"
+            );
+        }
+    };
+    let egress = |x: &str| {
+        let set = index.set_for(&n(x)).unwrap();
+        let got: torngat_api::network::NodeNetworks =
+            serde_json::from_slice(set.networks.as_ref().unwrap()).unwrap();
+        got.egress.map(|e| e.ip.to_string())
+    };
+    assert_eq!(egress("n1").as_deref(), Some("203.0.113.10"));
+    assert_eq!(egress("n3"), None);
+
+    put(
+        rkey.clone(),
+        record(&[
+            ("203.0.113.10", uid(10)),
+            ("203.0.113.11", uid(11)),
+            ("203.0.113.12", uid(5)),
+        ]),
+    )
+    .await
+    .unwrap();
+    expect(&mut w, [false; 3], "an instance's address").await;
+    put(
+        rkey.clone(),
+        record(&[("203.0.113.13", uid(10)), ("203.0.113.11", uid(11))]),
+    )
+    .await
+    .unwrap();
+    expect(&mut w, [true, false, false], "n1's address moved").await;
+    assert_eq!(egress("n1").as_deref(), Some("203.0.113.13"));
+    put(rkey.clone(), record_of(uid(4), &both)).await.unwrap();
+    expect(
+        &mut w,
+        [true, true, false],
+        "a record of a network deleted since",
+    )
+    .await;
+    assert_eq!(egress("n1"), None);
+    put(rkey.clone(), record(&both)).await.unwrap();
+    expect(&mut w, [true, true, false], "the record of this network").await;
+    put(
+        rkey.clone(),
+        serde_json::to_vec(&json!({"v": 2, "network_uid": uid(3), "allocations": {}})).unwrap(),
+    )
+    .await
+    .unwrap();
+    expect(&mut w, [true; 3], "a record of another version").await;
+    assert!(index.set_for(&n("n3")).unwrap().networks.is_none());
+    put(rkey.clone(), record(&both)).await.unwrap();
+    expect(&mut w, [true; 3], "a record that reads again").await;
+    store.delete(rkey, Precondition::None).await.unwrap();
+    expect(&mut w, [true, true, false], "the record deleted").await;
+    assert_eq!(egress("n2"), None);
     store.shutdown().await.unwrap();
 }
 
