@@ -23,6 +23,15 @@ use super::*;
 use crate::node_index::tests::{caller, ikey, instance, n, node_uid, store};
 use crate::{Controller, keys};
 
+/// `ctl`'s store with the store's own bounds, for the test's own writes and reads: a test gives
+/// the controller's handle short ones (300 ms, 1 s) only for the passes it stalls (#139: through
+/// them, a setup write on a loaded machine failed `Unavailable`). Counts are shared with it.
+fn plain(ctl: &Controller) -> Store {
+    ctl.store
+        .clone()
+        .with_timeouts(torngat_store::READ_TIMEOUT, torngat_store::WRITE_TIMEOUT)
+}
+
 fn controller_of(store: Store) -> Controller {
     Controller::new(
         store,
@@ -46,8 +55,7 @@ fn node_value(name: &str, uid: Uuid, mem_mib: u64) -> Vec<u8> {
 
 /// Puts node `name` with `mem_mib` of memory, `compute`, active; heard now if `live`.
 async fn put_node(ctl: &Controller, name: &str, mem_mib: u64, live: bool) -> u64 {
-    let rev = ctl
-        .store
+    let rev = plain(ctl)
         .put(
             keys::node(&n(name)).unwrap(),
             node_value(name, node_uid(name), mem_mib),
@@ -62,7 +70,7 @@ async fn put_node(ctl: &Controller, name: &str, mem_mib: u64, live: bool) -> u64
 }
 
 async fn put_instance(ctl: &Controller, name: &str, value: Vec<u8>) -> u64 {
-    ctl.store
+    plain(ctl)
         .put(ikey(name), value, Precondition::None)
         .await
         .unwrap()
@@ -70,7 +78,7 @@ async fn put_instance(ctl: &Controller, name: &str, value: Vec<u8>) -> u64 {
 
 /// The instance `name` as stored.
 async fn get(ctl: &Controller, name: &str) -> Instance {
-    let v = ctl.store.get(&ikey(name)).await.unwrap().unwrap();
+    let v = plain(ctl).get(&ikey(name)).await.unwrap().unwrap();
     serde_json::from_slice(&v.value).unwrap()
 }
 
@@ -169,7 +177,16 @@ impl seam::Seam for Answers {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_write_rebuilds_the_view() {
     let (_dir, s) = store().await;
-    let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), Duration::from_millis(300)));
+    let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), torngat_store::WRITE_TIMEOUT));
+    // The pass whose write goes unanswered, through 300 ms; the others have the store's bound
+    // for writes and barriers, which on a loaded machine took longer (#139).
+    let short = Controller {
+        store: ctl
+            .store
+            .clone()
+            .with_timeouts(Duration::from_secs(60), Duration::from_millis(300)),
+        ..ctl.clone()
+    };
     put_node(&ctl, "n1", 1024, false).await;
     put_instance(&ctl, "a", instance("a", None, &[])).await;
     // Built, and nothing placed: n1 is not heard yet.
@@ -179,7 +196,7 @@ async fn an_unanswered_write_rebuilds_the_view() {
     // 6 s: the second pass is checked still waiting after 1 s, with 5 s to spare.
     let held = tokio::time::Instant::now() + Duration::from_secs(6);
     ctl.store.stall_apply_until(held).unwrap();
-    let r = schedule_once(&ctl, None).await;
+    let r = schedule_once(&short, None).await;
     assert!(
         matches!(r, Err(ScheduleError::Store(StoreError::Unavailable))),
         "{r:?}"
@@ -1656,7 +1673,7 @@ fn due(name: &str, op: Uuid) -> Vec<u8> {
 /// Whether instance `name`'s operation `op` is done and its link cleared.
 async fn completed(ctl: &Controller, name: &str, op: Uuid) -> bool {
     let link = get(ctl, name).await.status.pending_operation;
-    let record = ctl.store.get(&keys::operation(op).unwrap()).await.unwrap();
+    let record = plain(ctl).get(&keys::operation(op).unwrap()).await.unwrap();
     let done = record.is_some_and(|v| {
         serde_json::from_slice::<torngat_api::operation::Operation>(&v.value)
             .unwrap()
@@ -1718,6 +1735,9 @@ async fn completion_does_not_starve_placement() {
         put_instance(&ctl, &name, due(&name, Uuid::now_v7())).await;
     }
     put_instance(&ctl, "p", instance("p", None, &[])).await;
+    // Heard again, as its agent's heartbeats keep it: the backlog's writes can outlast
+    // `LIVENESS_TIMEOUT` on a loaded disk, and a node not heard for that long takes nothing (#139).
+    ctl.live.touch(&caller("n1"));
     let pass = |ctl: Controller| async move {
         super::super::pass_counted(
             &ctl,
