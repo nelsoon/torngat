@@ -479,15 +479,24 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   view is kept (a `watch`). The **worker** owns storage, images, the runtime's reports, the
   network and the write budget's hold: it wakes on one kind of event (a new view, the retry tick,
   an image step's end, the end of a hold of its reports, a forced sweep's end) and runs one pass
-  on the newest view; several changes that come during a pass are one wake-up. In this release a
-  pass keeps the view it started with to its end (each step on the newest view comes with the
-  next change of #503). The worker takes each new view in the order a message was taken before:
+  on the newest view; several changes that come during a pass are one wake-up. Its storage part
+  takes the newest view again at each step (a pool, a volume, then the mappings of volumes no
+  longer listed; `Storage::reconcile`, given a source of views, not a view): each step uses that
+  one view to its end; the walk goes by uid, skips a volume no longer listed (a withdrawn
+  `Deleting` is not carried out from the volume's next step on), and leaves one listed behind it
+  to the next pass, which begins at once. Storage begins no step once the reader ended, while
+  there is no view, or on a view of another stream than its pass's (the worker first sends its
+  reports again); its pass then ends and the rest of the pass goes on. What the agent keeps of a
+  volume between its steps (a key refusal and when to ask again, the mark of a format of this
+  process, the last report) is one value, lent whole to the volume's step. The images, instances
+  and networks keep the view the pass started with to its end until the dispatcher (D1). The
+  worker takes each new view in the order a message was taken before:
   a restart for the roles first (it ends the session), then the ready marker, then the member
   hook, then the pass. Once the reader has ended, the worker still takes its last view up to the
   pass, and begins no pass.
   A stream that ends while the connection works (a voter's, or the leader's asking for a new
   comparison, at most once per 15 s as a new session would) is opened again at once in the same
-  session: the pass in flight goes on, no pass begins before the new stream's `Compared`, and
+  session: the pass in flight goes on (its storage part ends at its step in flight), no pass begins before the new stream's `Compared`, and
   the worker sends its reports again as in a new session. **Stated limit until the dispatcher
   (D1):** a lost connection, a leader that changed or a refusal ends the session, and the next
   one opens only once the worker stops: at its next report, which fails or is refused on that

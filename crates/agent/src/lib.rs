@@ -2215,8 +2215,9 @@ struct View {
     /// reports sent again.
     stream: u64,
     instances: Vec<Instance>,
-    /// `None`: storage is left alone.
-    assigned: Option<storage::Assigned>,
+    /// `None`: storage is left alone. Shared with the storage steps that take this view
+    /// ([`storage_view`]).
+    assigned: Option<std::sync::Arc<storage::Assigned>>,
     /// The networks last sent that could be read; `None` until told, or while the controller
     /// cannot read them.
     networks: Option<std::sync::Arc<torngat_api::network::NodeNetworks>>,
@@ -2227,6 +2228,21 @@ struct View {
     /// `torngat_api::node::MemberInstruction`, `None` for nothing); `None` on a voter's stream,
     /// whose word is not taken for it. Acted on by the worker after the restart above, as before.
     member: Option<Option<Vec<u8>>>,
+}
+
+/// Storage's view for its next step (#503): what the newest view assigns, while the reader runs
+/// and that view is of `stream`, the stream of the worker's pass (a view of a new stream waits
+/// for the worker, which sends its reports again first). `None`: no step begins, the pass's
+/// storage part ends; the worker takes the newest view at its next wake-up.
+fn storage_view(
+    views: &tokio::sync::watch::Receiver<Option<std::sync::Arc<View>>>,
+    stream: u64,
+) -> Option<std::sync::Arc<storage::Assigned>> {
+    // The reader ended: its last view is the worker's to take, not a step's.
+    views.has_changed().ok()?;
+    let newest = views.borrow();
+    let v = newest.as_ref().filter(|v| v.stream == stream)?;
+    v.assigned.clone()
 }
 
 /// What wakes the session's worker (#503): one kind of event, whatever its source.
@@ -2573,6 +2589,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             .collect::<Result<Vec<_>, _>>()?;
                         let assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
+                                .map(std::sync::Arc::new)
                         });
                         // Not held, or undecodable: the networks stay as they are.
                         if let Some(n) = &lists.networks {
@@ -2707,8 +2724,10 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     // Copies first: one that ended is reported in this pass.
                     importer.fill(storage.fills(a)).await;
                     let errors = |u| importer.fill_error(u).map(str::to_owned);
+                    // Each storage step on the newest view of this pass's stream (#503).
+                    let newest = || storage_view(&view, stream_of_view);
                     disks_changed = storage
-                        .reconcile(&mut client, a, importer.filled(), errors, &mut holdback)
+                        .reconcile(&mut client, newest, importer.filled(), errors, &mut holdback)
                         .await?;
                     let opened = |image: &Image, staging: bool| {
                         let n = &image.metadata.name;
@@ -2731,7 +2750,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 }
                 let mut restart = false;
                 if changed || waiting || disks_changed {
-                    let disks = |i: &Instance| storage.disks(v.assigned.as_ref(), i);
+                    let disks = |i: &Instance| storage.disks(v.assigned.as_deref(), i);
                     let held = leaving || kept.holds_starts();
                     waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent

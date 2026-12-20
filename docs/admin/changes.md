@@ -40,6 +40,11 @@ node; without them no update can be made.
   busy, and its log says "the controller asked for a new comparison: a new stream in this
   session". When the connection is lost or the leading controller changes, the node connects
   again once the work in hand ends.
+- Storage follows the newest word of the controller volume by volume, also in the middle of
+  its work: a volume deleted, or no longer listed, while the node works on its other volumes is
+  handled from its own turn on. A volume whose deletion the controller withdrew meanwhile is left
+  as it is (its pool's message then counts it among the volumes the platform does not know), not
+  deleted.
 - Nothing to do on update.
 
 ## Many requests at once from one address are no longer held back
