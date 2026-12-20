@@ -29,9 +29,20 @@ pub(crate) fn name(kind: &str, s: &str) -> Result<Name, ApiError> {
     Name::new(s).map_err(|e| ApiError::InvalidArgument(format!("invalid {kind} name: {e}")))
 }
 
+/// Said of a request body that does not read. Fixed: the parser's text can repeat a value or a
+/// field name of the body, which may be key text sent by mistake (owner's decision Q452 a, #257).
+const UNREADABLE_BODY: &str =
+    "invalid request body: it is not the JSON this request takes (what was sent is not repeated)";
+
+/// The body of a request, or [`UNREADABLE_BODY`]. A refusal that is not about what the body holds
+/// (no JSON content type, a body over the size limit) keeps axum's own text, which names none of it.
 pub(crate) fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
-    b.map(|Json(t)| t)
-        .map_err(|e| ApiError::InvalidArgument(format!("invalid request body: {}", e.body_text())))
+    b.map(|Json(t)| t).map_err(|e| match e {
+        JsonRejection::MissingJsonContentType(_) | JsonRejection::BytesRejection(_) => {
+            ApiError::InvalidArgument(format!("invalid request body: {}", e.body_text()))
+        }
+        _ => ApiError::InvalidArgument(UNREADABLE_BODY.into()),
+    })
 }
 
 pub(crate) fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
@@ -855,8 +866,7 @@ fn node_update(mut v: serde_json::Value) -> Result<Update<NodeSpec>, ApiError> {
             spec.remove("role_placement");
         }
     }
-    serde_json::from_value(v)
-        .map_err(|e| ApiError::InvalidArgument(format!("invalid request body: {e}")))
+    serde_json::from_value(v).map_err(|_| ApiError::InvalidArgument(UNREADABLE_BODY.into()))
 }
 
 /// The placement rules of a node update (#167 PR 5; owner's decisions Q257 a, Q264, the
