@@ -1187,8 +1187,14 @@ no second program yet (S2-5, S2-6). The seam's contract exists since S2-5a
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`), that only tests run yet. The handle has two forms since S2-5d; the
 running controller uses the first (the store in its own process), and the second, the seam's
-client (`Seam::connected`), is what S2-6's serving program will run on. The scheduling code
-still calls the store itself (S2-4); the scheduling caller's calls and socket come after S2-4.
+client (`Seam::connected`), is what S2-6's serving program will run on. Since S2-4a the handle
+has its second caller, the scheduling program's (`Seam::scheduling`, `Caller::Scheduling`): its
+own lists (`SCHEDULING_READS`, `SCHEDULING_WRITES`, no local get), three calls of its own (the
+lead token, a barrier and a write pinned to the lead, the last two behind a fence, below), and
+one question to the controller program, whether a volume's key was destroyed, answered yes or
+no (Q459 a; `SchedulingQuestions`, answered by `torngat_controller::volume_keys`). No production
+code holds that handle yet: the scheduling code still calls the store itself until S2-4b moves
+it onto the handle, and the scheduling caller's socket comes with S2-5d-3.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1214,7 +1220,10 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   unit makes with that client's group (directory 2750, socket 0660; Q410 b, in S2-6's unit
   lines), knows its caller by the socket and checks the kernel's credentials. It offers reads and
   watches, writes under the caller's list of key prefixes, and, to the serving program only,
-  named operations. The scheduling program has no operation. The contract (`seam.proto`, S2-5a):
+  named operations. The scheduling program has no operation that uses a key or signs: it may ask
+  one question, whether a volume's key was destroyed, and is answered yes or no (Q459 a); its
+  own calls are the lead token, the barrier and the write pinned to the lead (S2-4a; on its
+  socket in S2-5d-3). The contract (`seam.proto`, S2-5a):
   two services, `Store` and `Operations`, each answer `ok` or the error it had in one process
   inside the message; one protocol number, raised by every change of the file and refused before
   the body when another (`FAILED_PRECONDITION`, with the server's number); a bound per message,
@@ -1281,10 +1290,20 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   first; the process's exit cuts it as a crash would). Its scheduler needs two
   calls of the store beyond reads, watches and conditional writes (#157 PR B1): a barrier
   (`Store::barrier`) and a write pinned to the lead it confirmed (`Store::lead_token`,
-  `Store::transact_in`); the seam carries both after S2-4, under a later protocol number, each
-  with a fence (the scheduling program's run id and the number of the view
-  a placement was decided from; Q402 a: at a barrier the controller program waits for the placements of an older
-  fence and refuses later ones). It must also carry the
+  `Store::transact_in`). Since S2-4a the scheduling caller's handle has both
+  (`Seam::lead_token`, `Seam::barrier`, `Seam::transact_in`; refused to the serving caller),
+  the last two with a fence (`torngat_seam::Fence`: the scheduling program's run id and the
+  number of the view a placement was decided from; Q402 a). The fence's table
+  (`crates/seam/src/fence.rs`, shared by the clones of one scheduling handle) refuses a barrier
+  of a run it saw replaced (the last 16 remembered) or of an older view of the current run;
+  otherwise the barrier's pair becomes the current one, every pinned write of another pair is
+  refused from then on, and the barrier waits until those let in before have ended (at most the
+  store's write timeout, `Unavailable` after, nothing sent) before the store's barrier. A pinned
+  write is refused unless its pair is the current one, before anything is sent. The order is the
+  table's own, not the lead token's. The handle's watch has `Watch::reached(index, by)` (Q403 a):
+  at once in the first form, where the store queues a change before Raft records it applied;
+  refused in the second until S2-5d-3, which carries the calls over the socket under a later
+  protocol number. It must also carry the
   scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
   for `status.scheduler`: in one process today it is a shared handle in memory
   (`torngat_seam::SchedulerStatusHandle`).
@@ -1508,7 +1527,10 @@ records and volume keys are now the three operations above, and of `platform/raf
 the member view and the peer key pins, the latter only so that `Register` can choose a member's
 removal step from its pin and the node index can tell a joining
 member which key its leader holds (a public key's digest, not a secret). The scheduling
-program's are for S2-4. Two more findings of the same reading: no pass module names
+program's are for S2-4: since S2-4a its handle's lists are final (the "Scheduling, planned"
+column, but `platform/hostnetworks/`, which no pass reads and is not on them; `network/` holds
+the provider networks' allocation records of S2-4n), and `keys/volumes/` is replaced by the
+question to the controller program; the code fits them once S2-4n and S2-4b are in. Two more findings of the same reading: no pass module names
 the platform key, the CA, `torngat_pki`, `torngat_attest`, `torngat_boottrust` or the links to
 nodes (a search of their source, not a test); and `crates/controller/src/node_refs.rs` is called
 by passes only, so it is the scheduling program's alone (the spec had it shared).

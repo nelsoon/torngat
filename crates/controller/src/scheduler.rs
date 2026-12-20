@@ -154,7 +154,7 @@ fn node_of(key: &torngat_store::Key, value: &[u8], revision: u64) -> Option<(Nod
 /// Most placements written and not answered yet on a controller (#157, owner's decision Q297 a+):
 /// the store groups writes made together into one disk sync, so a pass no longer waits for each.
 /// The lab run of #157 picks the value.
-const WINDOW: usize = 64;
+const WINDOW: usize = torngat_seam::bounds::PLACE_WINDOW;
 
 /// How often the passes' counts reach the log, when any moved (#157): as the write budget's.
 const PASS_LOG_EVERY: Duration = crate::write_budget::LOG_EVERY;

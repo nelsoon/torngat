@@ -64,6 +64,30 @@ impl Watch {
         }
     }
 
+    /// Returns once this watch holds every change up to `index` (a read index the caller's
+    /// replica answered, `Seam::confirm_leader_index`), so that a drain with
+    /// [`Watch::try_next_group`] gives them all; at most until `by` (owner's decision Q403 a).
+    ///
+    /// In the first form at once: the store queues a change for its watches before Raft records
+    /// it applied, and a read index is answered once applied. In the second form refused
+    /// ([`StoreError::Refused`]) until the client asks the server's progress mark (S2-5d-3): it
+    /// never answers as if the watch held what it may not.
+    pub async fn reached(
+        &mut self,
+        index: u64,
+        by: tokio::time::Instant,
+    ) -> Result<(), StoreError> {
+        match &self.0 {
+            Form::Here(_) => Ok(()),
+            Form::There(_) => {
+                tracing::warn!(index, ?by, "a watch's progress was asked across the socket");
+                Err(StoreError::Refused(
+                    "the seam's client does not ask a watch's progress mark yet".into(),
+                ))
+            }
+        }
+    }
+
     /// As `torngat_store::Watch::try_next_group`: `None` once nothing is queued.
     pub fn try_next_group(&mut self) -> Option<Result<Vec<Event>, StoreError>> {
         match &mut self.0 {

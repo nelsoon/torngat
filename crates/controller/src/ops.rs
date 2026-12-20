@@ -25,7 +25,7 @@ use crate::{Controller, keys};
 
 /// Most completions in flight on a pass (#157 PR B2): a window of their own, never the
 /// placements' (whose gate means "every placement call ended"). The lab run of #157 picks it.
-pub(crate) const COMPLETE_WINDOW: usize = 64;
+pub(crate) const COMPLETE_WINDOW: usize = torngat_seam::bounds::COMPLETE_WINDOW;
 
 /// Most completions a pass starts, so that a backlog never holds its placements: the next pass,
 /// at once, takes the rest.

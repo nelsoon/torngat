@@ -896,6 +896,13 @@ impl Store {
         self.write_in(None, cmd).await
     }
 
+    /// How long a write waits for its answer ([`WRITE_TIMEOUT`], or a test's
+    /// [`Store::with_timeouts`]): the seam's fence waits as long for the pinned writes of an older
+    /// view before a barrier (`crates/seam`, #144 S2-4).
+    pub fn write_timeout(&self) -> Duration {
+        self.write_timeout
+    }
+
     /// The lead this replica holds now, from its Raft metrics (no one is asked): openraft's
     /// committed leader id, its term and this replica's id. A lead lost and won again is another
     /// lead, with another token: a term has one leader, and a lead won again is a later term.

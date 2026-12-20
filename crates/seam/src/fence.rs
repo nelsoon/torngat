@@ -1,0 +1,181 @@
+//! The fence of the scheduling caller's handle (#144 S2-4a, owner's decision Q402 a): each barrier
+//! and each write pinned to a lead names the scheduling run and the number of the view it is for
+//! ([`Fence`]). At a barrier the handle refuses from then on every pinned write of another pair,
+//! waits until those it let in have ended, and only then asks the store's barrier; so a placement
+//! whose answer was lost is in the view behind the barrier or never lands.
+//!
+//! The order is the table's own: a run is older because the table saw a later one, not by any
+//! number the scheduler chose, and the lead token plays no part. One table per handle made by
+//! [`crate::Seam::scheduling`]; its clones share it. Limits: one scheduling handle per store per
+//! process is assumed (two would have two tables); the last [`REMEMBERED_RUNS`] runs replaced are
+//! remembered, an older one is taken for a new run; the table is memory and does not outlive the
+//! controller program, whose log orders what it sent.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use torngat_store::StoreError;
+use uuid::Uuid;
+
+/// One run of the scheduling code: made once when its loop starts. Not a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Run(Uuid);
+
+impl Run {
+    /// A new run: a random (v4) uuid, as the repo's uids.
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+/// A new run ([`Run::new`]).
+impl Default for Run {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What each barrier and each pinned write of the scheduling caller carries (Q402 a): its run and
+/// the number of the view it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fence {
+    pub run: Run,
+    pub view: u64,
+}
+
+/// The runs replaced that the table remembers, to refuse them; an older one is taken for a new
+/// run.
+pub const REMEMBERED_RUNS: usize = 16;
+
+#[derive(Debug, Default)]
+struct State {
+    /// The pair of the last barrier taken.
+    current: Option<Fence>,
+    /// The runs replaced, the latest last.
+    left: VecDeque<Run>,
+    /// The pinned writes let in and not ended, by pair; a pair with none is not here.
+    in_flight: HashMap<Fence, usize>,
+}
+
+/// The fence's table: in a watch channel, so that a barrier can wait for the writes to end.
+#[derive(Debug)]
+pub(crate) struct Table(watch::Sender<State>);
+
+impl Default for Table {
+    fn default() -> Self {
+        Self(watch::Sender::new(State::default()))
+    }
+}
+
+/// A refusal of the fence, logged: definite, nothing was sent.
+fn refused(what: &str, fence: Fence) -> StoreError {
+    tracing::info!(run = ?fence.run, view = fence.view, what, "the fence refused a call");
+    StoreError::Refused(format!("the fence refused {what}"))
+}
+
+impl Table {
+    /// The barrier's first steps for `fence`: a run replaced, or an older view of the current run,
+    /// is refused; any other pair becomes the current one (a run never seen replaces the current
+    /// run, which is remembered). Then waits, at most `within`, until no write of another pair is
+    /// in flight: [`StoreError::Unavailable`] past it (nothing is placed; the table stays at
+    /// `fence`, so the next barrier of the same or a later pair is taken).
+    pub(crate) async fn before_barrier(
+        &self,
+        fence: Fence,
+        within: Duration,
+    ) -> Result<(), StoreError> {
+        let mut refusal = None;
+        self.0.send_if_modified(|s| {
+            if s.left.contains(&fence.run) {
+                refusal = Some("a barrier of a run replaced by a later one");
+                return false;
+            }
+            match s.current {
+                Some(c) if c.run == fence.run && fence.view < c.view => {
+                    refusal = Some("a barrier of an older view");
+                    return false;
+                }
+                Some(c) if c.run != fence.run => {
+                    if s.left.len() == REMEMBERED_RUNS {
+                        s.left.pop_front();
+                    }
+                    s.left.push_back(c.run);
+                }
+                _ => {}
+            }
+            s.current = Some(fence);
+            true
+        });
+        if let Some(what) = refusal {
+            return Err(refused(what, fence));
+        }
+        let mut changes = self.0.subscribe();
+        match tokio::time::timeout(
+            within,
+            changes.wait_for(|s| s.in_flight.keys().all(|f| *f == fence)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            // The sender is this table, alive while it is borrowed: cannot happen.
+            Ok(Err(_)) => Err(StoreError::Unavailable),
+            Err(_) => {
+                tracing::warn!(run = ?fence.run, view = fence.view,
+                    "a barrier waited too long for the pinned writes of an older view");
+                Err(StoreError::Unavailable)
+            }
+        }
+    }
+
+    /// Lets a pinned write of `fence` in, counted until the returned guard is dropped; refused
+    /// unless `fence` is the pair of the last barrier taken.
+    pub(crate) fn admit(&self, fence: Fence) -> Result<Admitted<'_>, StoreError> {
+        let mut admitted = false;
+        // A write let in wakes no barrier: only one that ends can.
+        self.0.send_if_modified(|s| {
+            if s.current == Some(fence) {
+                *s.in_flight.entry(fence).or_default() += 1;
+                admitted = true;
+            }
+            false
+        });
+        if admitted {
+            Ok(Admitted { table: self, fence })
+        } else {
+            Err(refused("a pinned write of another view", fence))
+        }
+    }
+
+    /// The pinned writes in flight, every pair together (tests).
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.0.borrow().in_flight.values().sum()
+    }
+}
+
+/// A pinned write let in by the fence, counted until dropped: when the store's call returns, or
+/// when its caller drops the call. A call dropped before it reached the store sends nothing; one
+/// dropped after is in Raft's queue before any later barrier's blank entry, so either way the
+/// barrier's order holds.
+#[derive(Debug)]
+pub(crate) struct Admitted<'a> {
+    table: &'a Table,
+    fence: Fence,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        let fence = self.fence;
+        self.table.0.send_if_modified(|s| {
+            let Some(n) = s.in_flight.get_mut(&fence) else {
+                return false;
+            };
+            *n -= 1;
+            if *n == 0 {
+                s.in_flight.remove(&fence);
+            }
+            true
+        });
+    }
+}

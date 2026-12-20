@@ -112,6 +112,7 @@ pub const SCHEDULING_CALLS: &[&[&str]] = &[SHARED_CALLS];
 fn calls(caller: Caller) -> &'static [&'static [&'static str]] {
     match caller {
         Caller::Serving => SERVING_CALLS,
+        Caller::Scheduling => SCHEDULING_CALLS,
     }
 }
 

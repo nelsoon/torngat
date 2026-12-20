@@ -20,6 +20,7 @@ use uuid::Uuid;
 use super::*;
 
 pub(crate) mod members;
+mod scheduling;
 
 /// Whether `text` names `word` as a whole word (not a part of a longer name).
 pub(crate) fn names(text: &str, word: &str) -> bool {

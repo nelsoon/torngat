@@ -36,11 +36,19 @@
 //! server's, and [`client`] gives the serving code the same calls on the other side. Since S2-5d
 //! the client is the handle's second form ([`Seam::connected`]): the serving code compiles against
 //! one type and runs over either; the running controller keeps the first until S2-6.
+//!
+//! Since S2-4a the handle has its second caller, the scheduling program's ([`Seam::scheduling`],
+//! [`Caller::Scheduling`]): its own lists ([`SCHEDULING_READS`], [`SCHEDULING_WRITES`]), no local
+//! get, no operation that uses a key or signs, one question to the controller program
+//! ([`SchedulingQuestions`], owner's decision Q459 a), and three calls of its own,
+//! [`Seam::lead_token`], [`Seam::barrier`] and [`Seam::transact_in`], the last two behind a fence
+//! ([`Fence`], Q402 a). No production code holds it before S2-4b; its socket is S2-5d-3's.
 
 #![forbid(unsafe_code)]
 
 pub mod bounds;
 pub mod client;
+mod fence;
 mod on_node;
 pub mod operations;
 pub mod server;
@@ -62,11 +70,12 @@ use torngat_members::cleared::Mark;
 use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_store::{
-    GroupView, Key, Kv, Leadership, NodeId, Precondition, Prefix, Rows, Store, StoreError,
-    Transaction, TypeConfig, Unconfirmed, Versioned,
+    GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, Rows, Store,
+    StoreError, Transaction, TypeConfig, Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
+pub use fence::{Fence, REMEMBERED_RUNS, Run};
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote, Certificate,
@@ -79,9 +88,11 @@ pub use watch::Watch;
 /// Who calls the controller program through a seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
-    /// The serving program (`torngatd serve`, user `torngat-serving`). The scheduling program
-    /// (`torngatd schedule`) is the second caller, with lists of its own, in S2-4.
+    /// The serving program (`torngatd serve`, user `torngat-serving`).
     Serving,
+    /// The scheduling program (`torngatd schedule`, user `torngat-scheduling`; #144 S2-4): the
+    /// leader's passes over resources.
+    Scheduling,
 }
 
 impl Caller {
@@ -89,6 +100,7 @@ impl Caller {
     pub fn reads(self) -> &'static List {
         match self {
             Caller::Serving => &SERVING_READS,
+            Caller::Scheduling => &SCHEDULING_READS,
         }
     }
 
@@ -96,6 +108,7 @@ impl Caller {
     pub fn writes(self) -> &'static List {
         match self {
             Caller::Serving => &SERVING_WRITES,
+            Caller::Scheduling => &SCHEDULING_WRITES,
         }
     }
 
@@ -104,6 +117,7 @@ impl Caller {
     pub fn local_gets(self) -> &'static [&'static str] {
         match self {
             Caller::Serving => SERVING_LOCAL_GETS,
+            Caller::Scheduling => &[],
         }
     }
 }
@@ -208,6 +222,43 @@ pub const SERVING_WRITES: List = List {
     ],
 };
 
+/// What the scheduling program may read (owner's decisions on #144, final after Q459 a and
+/// Q460 b; spec-144-s2-4 3.5): the resources it places and their nodes, pools, removals, provider
+/// networks and volume types. No `keys/`: whether a volume's key was destroyed is the one question
+/// it asks the controller program ([`Seam::volume_key_destroyed`]).
+pub const SCHEDULING_READS: List = List {
+    allowed: &[
+        "compute",
+        "images",
+        "network",
+        "ops",
+        "platform/nodes",
+        "platform/providernetworks",
+        "platform/roleremovals",
+        "platform/storagepools",
+        "platform/volumetypes",
+        "storage",
+    ],
+    but: &[],
+};
+
+/// What the scheduling program may write: its read list but the provider networks and the volume
+/// types, which it reads only. `network/` holds the provider networks' address allocations, in
+/// records of their own (#144 S2-4n, Q460 b).
+pub const SCHEDULING_WRITES: List = List {
+    allowed: &[
+        "compute",
+        "images",
+        "network",
+        "ops",
+        "platform/nodes",
+        "platform/roleremovals",
+        "platform/storagepools",
+        "storage",
+    ],
+    but: &[],
+};
+
 /// What the serving program may read from its replica's copy without the leader: the
 /// administrator keys, for the API's check on a member that does not lead (SECURITY-NOTES, the
 /// local reads).
@@ -241,7 +292,8 @@ impl SchedulerStatusHandle {
     }
 }
 
-/// The serving program's handle on the store: every call checked against its lists first.
+/// A program's handle on the store, the serving program's or, since S2-4a, the scheduling
+/// program's ([`Seam::scheduling`]): every call checked against its caller's lists first.
 ///
 /// One type, two forms (#144 S2-5d): the store in the controller program's process (`Here`,
 /// [`Seam::serving`]), whose calls are checked here; or the seam's client ([`Seam::connected`]),
@@ -277,6 +329,25 @@ struct Here {
     /// The controller program's backup, `Backup.Make` ([`BackupOperations`]), on the handle the
     /// API asks.
     backup: Option<Arc<dyn BackupOperations>>,
+    /// The fence of the scheduling caller's barriers and pinned writes, shared by the clones of
+    /// the handle [`Seam::scheduling`] made; `None` on every other handle.
+    fence: Option<Arc<fence::Table>>,
+    /// What the controller program answers the scheduling caller ([`SchedulingQuestions`]).
+    questions: Option<Arc<dyn SchedulingQuestions>>,
+}
+
+/// What a question of [`SchedulingQuestions`] answers, later.
+pub type QuestionFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + 'a>>;
+
+/// What the controller program answers the scheduling code (owner's decision Q459 a): one
+/// question, answered yes or no. No key crosses it. Implemented in `torngat_controller`
+/// (`volume_keys::VolumeKeyQuestions`), given to the scheduling caller's handle by
+/// [`Seam::with_scheduling_questions`].
+pub trait SchedulingQuestions: Send + Sync {
+    /// Whether the key of the volume of uid `volume` was destroyed (a volume of that uid is then
+    /// never placed again), read behind the leader's confirmation.
+    fn volume_key_destroyed(&self, volume: Uuid) -> QuestionFuture<'_>;
 }
 
 /// The caller only, in both forms: never the store, the client or an operation.
@@ -333,16 +404,36 @@ impl Seam {
     /// The serving program's handle on `store`, for the controller on node `node` (`None`: a
     /// handle that serves no node of its own, such as the controller's internal one or a test's).
     pub fn serving(store: Store, node: Option<Name>) -> Self {
+        Self::here(Caller::Serving, store, node, None)
+    }
+
+    /// A handle of the first form for `caller`, given nothing beside the store.
+    fn here(
+        caller: Caller,
+        store: Store,
+        node: Option<Name>,
+        fence: Option<Arc<fence::Table>>,
+    ) -> Self {
         Self {
-            caller: Caller::Serving,
+            caller,
             form: Form::Here(Arc::new(Here {
                 store,
                 node,
                 operations: None,
                 platform: None,
                 backup: None,
+                fence,
+                questions: None,
             })),
         }
+    }
+
+    /// The scheduling program's handle on `store` (#144 S2-4): its own lists, no local get, no
+    /// operation that uses a key or signs, and three calls of its own, [`Seam::lead_token`],
+    /// [`Seam::barrier`] and [`Seam::transact_in`], behind one fence ([`Fence`]) its clones
+    /// share. One per store per process.
+    pub fn scheduling(store: Store) -> Self {
+        Self::here(Caller::Scheduling, store, None, Some(Arc::default()))
     }
 
     /// The second form: the serving program's handle over the seam's `client`. It checks no list
@@ -405,6 +496,16 @@ impl Seam {
         self
     }
 
+    /// This handle, with the controller program's answers to the scheduling code
+    /// (`torngat_controller`'s). Without them, [`Seam::volume_key_destroyed`] is refused. In the
+    /// second form the handle is returned unchanged.
+    pub fn with_scheduling_questions(mut self, questions: Arc<dyn SchedulingQuestions>) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.questions = Some(questions);
+        }
+        self
+    }
+
     /// The operations that sign, or the refusal `missing`: in the second form the client's, when
     /// `Describe` said the controller program has them.
     fn signing(&self, missing: &str) -> Result<&dyn Operations, OpError> {
@@ -435,6 +536,15 @@ impl Seam {
         }
     }
 
+    /// The fence's table of a scheduling handle (tests).
+    #[cfg(test)]
+    pub(crate) fn fence_table(&self) -> Option<&fence::Table> {
+        match &self.form {
+            Form::Here(h) => h.fence.as_deref(),
+            Form::There(_) => None,
+        }
+    }
+
     pub fn caller(&self) -> Caller {
         self.caller
     }
@@ -444,12 +554,14 @@ impl Seam {
         if allowed {
             return Ok(());
         }
+        Err(self.refusal(what, path))
+    }
+
+    /// The refusal of `what` on `path`, logged.
+    fn refusal(&self, what: &str, path: &str) -> StoreError {
         tracing::error!(caller = ?self.caller, what, key = path,
             "a call outside the caller's list was refused");
-        Err(StoreError::Refused(format!(
-            "{:?} may not {what} {path}",
-            self.caller
-        )))
+        StoreError::Refused(format!("{:?} may not {what} {path}", self.caller))
     }
 
     fn may_read_key(&self, key: &Key) -> Result<(), StoreError> {
@@ -643,6 +755,75 @@ impl Seam {
                 h.store.transact(txn).await
             }
             Form::There(c) => c.transact(txn).await,
+        }
+    }
+
+    /// The first form's fields and the fence of a scheduling handle, for a call that is the
+    /// scheduling caller's alone; the refusal to `what` `thing` otherwise, logged (a serving
+    /// handle in either form; the scheduling caller over the socket comes with S2-5d-3).
+    fn scheduling_only(
+        &self,
+        what: &str,
+        thing: &str,
+    ) -> Result<(&Here, &fence::Table), StoreError> {
+        if let (Caller::Scheduling, Form::Here(h)) = (self.caller, &self.form)
+            && let Some(table) = h.fence.as_deref()
+        {
+            return Ok((h, table));
+        }
+        Err(self.refusal(what, thing))
+    }
+
+    /// `LeadToken`, the scheduling caller's alone: as [`Store::lead_token`], the lead this replica
+    /// holds now. Take it right after a confirmation; pin writes to it ([`Seam::transact_in`]).
+    pub async fn lead_token(&self) -> Result<LeadToken, StoreError> {
+        let (h, _) = self.scheduling_only("take", "a lead token")?;
+        h.store.lead_token()
+    }
+
+    /// `Barrier`, the scheduling caller's alone: [`Store::barrier`] behind the fence (Q402 a).
+    /// A run replaced by a later one, or an older view of the current run, is refused; otherwise
+    /// `fence` becomes the current pair, every pinned write of another pair is refused from then
+    /// on, and the barrier waits until those let in before have ended, at most the store's write
+    /// timeout ([`StoreError::Unavailable`] past it, nothing sent), before it asks the store's.
+    pub async fn barrier(&self, fence: Fence) -> Result<u64, StoreError> {
+        let (h, table) = self.scheduling_only("ask", "a barrier")?;
+        table.before_barrier(fence, h.store.write_timeout()).await?;
+        h.store.barrier().await
+    }
+
+    /// `TransactIn`, the scheduling caller's alone: [`Store::transact_in`], its conditions and
+    /// operations checked against the lists as [`Seam::transact`]'s, then the fence: refused
+    /// unless `fence` is the pair of the last barrier taken, before anything is sent. A write let
+    /// in is counted until the store's call returns; a barrier waits for it.
+    pub async fn transact_in(
+        &self,
+        lead: &LeadToken,
+        fence: Fence,
+        txn: Transaction,
+    ) -> Result<u64, StoreError> {
+        let (h, table) = self.scheduling_only("write", "pinned to a lead")?;
+        for c in &txn.conditions {
+            self.may_read_key(c.key())?;
+        }
+        for o in &txn.operations {
+            self.may_write(o.key())?;
+        }
+        let _admitted = table.admit(fence)?;
+        h.store.transact_in(lead, txn).await
+    }
+
+    /// `VolumeKeyDestroyed`, the scheduling caller's alone (owner's decision Q459 a): whether the
+    /// key of the volume of uid `volume` was destroyed, the controller program's answer
+    /// ([`SchedulingQuestions`]); refused without it.
+    pub async fn volume_key_destroyed(&self, volume: Uuid) -> Result<bool, StoreError> {
+        let thing = "whether a volume's key was destroyed";
+        let (h, _) = self.scheduling_only("ask", thing)?;
+        match &h.questions {
+            Some(q) => q.volume_key_destroyed(volume).await,
+            None => Err(StoreError::Refused(format!(
+                "this handle is given no answer to {thing}"
+            ))),
         }
     }
 
