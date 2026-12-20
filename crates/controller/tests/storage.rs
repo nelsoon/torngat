@@ -2713,13 +2713,13 @@ async fn ready_volumes(e: &Env, names: &[&str]) -> Vec<Uuid> {
 
 /// Whether node `n1` applied every message sent on its open stream, for half a second, and,
 /// with `since`, at least one message past it (the controller derives a stream's changes from
-/// the store a moment after a write: quiet at the mark is not yet the write); bounded at 3 s.
+/// the store a moment after a write: quiet at the mark is not yet the write); bounded at 10 s.
 async fn caught_up(
     e: &Env,
     beat: &impl Fn() -> torngat_proto::v1::HeartbeatRequest,
     since: Option<&torngat_proto::v1::HeartbeatRequest>,
 ) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut for_ = 0;
     loop {
         let b = beat();

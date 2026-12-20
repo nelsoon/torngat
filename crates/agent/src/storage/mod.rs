@@ -1443,8 +1443,8 @@ mod tests {
 
     /// #503 PR 2s: a pool walk that ends early (no view for one of its steps, then a view
     /// again, as an `assigned` that does not decode and then one that does) ends the pass: no
-    /// volume is stepped and no mapping closed on the pools stepped so far, so the mapping of a
-    /// volume on a pool not stepped, which an instance uses, stays open.
+    /// volume is stepped and no mapping is closed, so the mapping of a volume on a pool not
+    /// stepped, which an instance uses, stays open.
     #[tokio::test]
     async fn a_pool_walk_that_ends_early_ends_the_pass() {
         let pool = |name: &str| -> StoragePool {
@@ -1502,6 +1502,8 @@ mod tests {
             .await
             .unwrap();
         assert!(!changed);
+        assert_eq!(asked.get(), 3, "no step is taken past the missing view");
+        assert!(s.volumes.is_empty(), "no volume is stepped");
         assert!(
             crypt.state().open.contains_key(&name),
             "the mapping on a pool not stepped stays open"

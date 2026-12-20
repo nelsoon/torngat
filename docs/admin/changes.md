@@ -44,7 +44,7 @@ node; without them no update can be made.
   format goes on), connects again, and takes up the rest then.
 - Storage follows the newest word of the controller volume by volume, also in the middle of
   its work: a volume deleted, or no longer listed, while the node works on its other volumes is
-  handled from its own turn on. A volume whose deletion the controller withdrew meanwhile is left
+  handled from its own turn on. A volume the controller no longer lists is left
   as it is (its pool's message then counts it among the volumes the platform does not know), not
   deleted.
 - Nothing to do on update.

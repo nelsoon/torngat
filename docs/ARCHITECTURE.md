@@ -468,40 +468,43 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   wiring in `crates/controller/src/sync_service.rs` and `crates/controller/src/node_index/sync.rs`.
   The agent's handlers act on lists built from what it holds (`crates/agent/src/synced.rs`).
 - The agent's session (`session` in `crates/agent/src/lib.rs`, #503) runs two parts beside each
-  other in one task, with its answers to the controller's requests. The **reader** owns the
-  stream: it applies each message as it comes, so the heartbeats carry the last message really
-  applied, also while a pass runs. It does what is not an action on storage, instances or networks
-  (the list of controllers, the fence, the roles kept, the lists decoded, and the leader's word on
-  the node's membership taken for the choice of its streams), and publishes one whole **view**
-  (instances, storage, networks, the leader's word on the node's membership of the store), built
-  from one complete comparison and the changes after it, never patched (the networks are the last
-  value that could be decoded: one that cannot keeps the one before); while a stream's comparison
-  is not complete it publishes "no view". Only the newest view is kept (a `watch`). The **worker**
-  owns storage, images, the runtime's reports, the network and the write budget's hold: it wakes
-  on one kind of event (a new view, the retry tick, an image step's end, the end of a hold of its
-  reports, a forced sweep's end) and runs one pass on the newest view; several changes that come
-  during a pass are one wake-up. Its storage part takes the newest view again at each step (a pool, a volume, then
-  the mappings of volumes no longer listed; `Storage::reconcile`, given a source of views, not a
-  view): each step uses that one view to its end; the walk goes by uid, skips a volume no longer
-  listed (a withdrawn `Deleting` is not carried out from the volume's next step on), and leaves
-  one listed behind it to the next pass, which begins at once. Storage begins no step once the
-  reader ended, while there is no view, or on a view of another stream than its pass's (the
-  worker first sends its reports again); its pass then ends and the rest of the pass goes on. A
-  pool walk that ends before its last pool ends the storage part there (no volume stepped, no
-  mapping closed). What the agent keeps of a volume between its steps (a key refusal and when to
-  ask again, the mark of a format of this process, the last report) is one value, lent whole to
-  the volume's step. The images keep the view the pass started with, and none of their work
-  starts once storage would begin no step; the instances and networks keep the view the pass
-  started with to its end until the dispatcher (D1). Storage does not wait for a restart for the
-  roles that a newer view of the same stream makes due (a deviation from the #503 spec's rule 3,
-  for the owner's approval): it runs whatever the roles, and a start reads the roles kept itself.
-  The worker takes each new
-  view in the order a message was taken before: a restart for the roles first (decided then, on
-  the instances the node has after the pass in flight; it ends the session), then the ready
-  marker, then the member hook, then the pass. Once the reader has ended, the worker still takes
-  its last view up to the pass, and begins no pass. A stream that ends while the connection works
-  (a voter's, or the leader's asking for a new comparison, at most once per 15 s as a new session
-  would) is opened again at once in the same session: the pass in flight goes on (its storage part ends at its step in flight), no pass begins before the new stream's `Compared`, and the worker sends its reports again as in a new session.
+  other in one task, with its answers to the controller's requests. The **reader** owns the stream:
+  it applies each message as it comes, so the heartbeats carry the last message really applied, also
+  while a pass runs. It does what is not an action on storage, instances or networks (the list of
+  controllers, the fence, the roles kept, the lists decoded, and the leader's word on the node's
+  membership taken for the choice of its streams), and publishes one whole **view** (instances,
+  storage, networks, the leader's word on the node's membership of the store), built from one
+  complete comparison and the changes after it, never patched (the networks are the last value that
+  could be decoded: one that cannot keeps the one before); while a stream's comparison is not
+  complete it publishes "no view". Only the newest view is kept (a `watch`). The **worker** owns
+  storage, images, the runtime's reports, the network and the write budget's hold: it wakes on one
+  kind of event (a new view, the retry tick, an image step's end, the end of a hold of its reports,
+  a forced sweep's end) and runs one pass on the newest view; several changes that come during a
+  pass are one wake-up. Its storage part takes the newest view again at each step (a pool, a volume,
+  then the mappings of volumes no longer listed; `Storage::reconcile`, given a source of views, not
+  a view): each step uses that one view to its end; the walk goes by uid, skips a volume no longer
+  listed (a withdrawn `Deleting` is not carried out from the volume's next step on), and leaves one
+  listed behind it to the next pass, which begins at once. Storage begins no step once the reader
+  ended, while there is no view, on a view of another stream than its pass's (the worker first sends
+  its reports again), or when the newest view of the same stream has no storage lists (`assigned:
+  None`); its pass then ends and the rest of the pass goes on. A pool walk that ends before its last
+  pool ends the storage part there (no volume stepped, no mapping closed); the mappings of volumes
+  no longer listed are closed only at the end of a complete walk, so a walk cut short leaves them
+  open until a later full pass. What the agent keeps of a volume between its steps (a key refusal
+  and when to ask again, the mark of a format of this process, the last report) is one value, lent
+  whole to the volume's step. The images keep the view the pass started with, and the image part of
+  a pass begins only while storage would still begin a step; the instances and networks keep the
+  view the pass started with to its end until the dispatcher (D1). Storage does not wait for a
+  restart for the roles that a newer view of the same stream makes due (a deviation from the #503
+  spec's rule 3, for the owner's approval): it runs whatever the roles, and a start reads the roles
+  kept itself. The worker takes each new view in the order a message was taken before: a restart for
+  the roles first (decided then, on the instances the node has after the pass in flight; it ends the
+  session), then the ready marker, then the member hook, then the pass. Once the reader has ended,
+  the worker still takes its last view up to the pass, and begins no pass. A stream that ends while
+  the connection works (a voter's, or the leader's asking for a new comparison, at most once per 15
+  s as a new session would) is opened again at once in the same session: the pass in flight goes on
+  (its storage part ends at its step in flight), no pass begins before the new stream's `Compared`,
+  and the worker sends its reports again as in a new session.
   **Stated limit until the dispatcher (D1):** a lost connection, a leader that changed or refused,
   a message the node refused for any reason but its order, a message whose instances cannot be
   decoded, or a new comparison asked again within 15 s, ends the reader and the session. A lost

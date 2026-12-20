@@ -2790,8 +2790,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         };
                         storage.image_volume(a, image, &name.ok()?)
                     };
-                    // Images on the pass's view, and only while storage would still begin a step
-                    // (#503): nothing of them starts after "no view" or once the reader ended.
+                    // Images on the pass's view; their part of the pass begins only while storage
+                    // would still begin a step (#503), checked once, here.
                     if storage_view(&view, stream_of_view).is_some() {
                         importer
                             .reconcile(&mut client, &a.images, &a.image_settings, opened, &mut holdback)
@@ -5008,5 +5008,36 @@ mod tests {
         let long = "é".repeat(2000);
         let s = sanitize(&long);
         assert!(s.len() <= MAX_MESSAGE && s.chars().all(|c| c == 'é'));
+    }
+
+    /// Storage begins no step (#503 PR 2s, and the image part of a pass does not begin, which asks
+    /// the same): while the newest view is of the worker's stream and assigns storage it is that
+    /// view's, otherwise `None`: a view of another stream, a view without storage, no view, or
+    /// the reader ended (its sender dropped), even with a last view of the right stream.
+    #[test]
+    fn storage_has_no_view_once_the_reader_ended_or_on_another_stream() {
+        use std::sync::Arc;
+        let view = |stream, assigned: Option<Arc<storage::Assigned>>| {
+            Some(Arc::new(View {
+                stream,
+                instances: Vec::new(),
+                assigned,
+                networks: None,
+                member: None,
+            }))
+        };
+        let assigned = Arc::new(storage::Assigned::default());
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        assert!(storage_view(&rx, 1).is_none(), "no view");
+        tx.send_replace(view(1, Some(assigned.clone())));
+        let got = storage_view(&rx, 1).unwrap();
+        assert!(Arc::ptr_eq(&got, &assigned), "the newest view's storage");
+        assert!(storage_view(&rx, 2).is_none(), "a view of another stream");
+        tx.send_replace(view(2, None));
+        assert!(storage_view(&rx, 2).is_none(), "a view without storage");
+        tx.send_replace(view(2, Some(assigned)));
+        assert!(storage_view(&rx, 2).is_some());
+        drop(tx);
+        assert!(storage_view(&rx, 2).is_none(), "the reader ended");
     }
 }
