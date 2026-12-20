@@ -162,19 +162,72 @@ async fn a_claim_waits_for_its_note_and_holds_only_if_it_comes() {
     assert_eq!(get(&c.stats(leader).unordered_transfers), 1);
     assert!(c.store(leader).believes_leader());
     assert_eq!(vote_of(&c, leader), own, "the leader's vote moved");
-    // Noted 50 ms into the wait: granted.
+    // Noted 50 ms into the wait: granted. One client, connected by a pre-vote (which does not
+    // wait), and the note made only once the vote has passed the gate, so that it comes during
+    // the wait.
+    let mut client = client(&c, x, leader);
+    client
+        .pre_vote(message(&c, x, leader, &vote_past(&c, x, leader, None)))
+        .await
+        .unwrap();
     let rpc = vote_past(&c, x, leader, Some(own));
+    let admitted = get(&c.stats(leader).admitted_calls);
     let noted = c.nodes[&leader].dialer.hand_overs().clone();
+    let stats = c.nodes[&leader].stats.clone();
     let note = async move {
+        while get(&stats.admitted_calls) == admitted {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
         noted.note(own, x);
     };
-    let (answer, ()) = tokio::join!(send(&c, x, leader, &rpc, false), note);
+    let started = Instant::now();
+    let (reply, ()) = tokio::join!(client.vote(message(&c, x, leader, &rpc)), note);
+    assert!(
+        started.elapsed() >= Duration::from_millis(50),
+        "not noted during the wait"
+    );
+    let answer: VoteResponse<TypeConfig> =
+        crate::service::decode(Form::MsgpackOpenraft0_10, &reply.unwrap().into_inner().body)
+            .unwrap();
     assert!(
         answer.vote_granted,
         "a claim noted during its wait was not granted"
     );
     assert_eq!(get(&c.stats(leader).unordered_transfers), 1, "not dropped");
+    c.stop_all().await;
+}
+
+/// The leader's hand-over, sent by its own dialer as Raft sends one, names another member than
+/// the caller: the leader has noted it, and the caller's claim of it is still dropped and refused
+/// by the leader's lease. The hand-over goes to the caller, which is not named and so does not
+/// campaign.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_of_a_hand_over_to_another_member_is_dropped() {
+    use openraft::RaftNetworkFactory;
+    use openraft::network::RPCOption;
+    use openraft::network::v2::RaftNetworkV2;
+
+    let (mut c, leader, x, f) = three().await;
+    let own = vote_of(&c, leader);
+    let mut network = crate::network::PeerNetwork::new(c.nodes[&leader].dialer.clone());
+    let mut conn = network.new_client(x, &Node::default()).await;
+    conn.transfer_leader(
+        TransferLeaderRequest::<TypeConfig>::new(own, f, None),
+        RPCOption::new(Duration::from_secs(5)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(c.nodes[&leader].dialer.hand_overs().ordered(&own, f));
+    let rpc = vote_past(&c, x, leader, Some(own));
+    let answer = send(&c, x, leader, &rpc, false).await;
+    assert!(
+        !answer.vote_granted,
+        "a claim naming another member was granted"
+    );
+    assert_eq!(get(&c.stats(leader).unordered_transfers), 1);
+    assert!(c.store(leader).believes_leader());
     c.stop_all().await;
 }
 
@@ -233,30 +286,49 @@ async fn a_pre_vote_keeps_its_claim_untouched() {
 /// it would be at the wait's end had the wait gone on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_call_ends_its_wait() {
-    let (mut c, _, x, f) = three().await;
-    let rpc = vote_past(&c, x, f, Some(vote_of(&c, f)));
-    // Connected first (a pre-vote, which does not wait), so that the vote reaches the handler
-    // well within its 30 ms.
-    let mut client = client(&c, x, f);
+    // Sent to the leader: no other member calls it while the cluster is idle, so its count of
+    // calls admitted is the test's alone.
+    let (mut c, leader, x, _) = three().await;
+    let rpc = vote_past(&c, x, leader, Some(vote_of(&c, leader)));
+    // Connected first (a pre-vote, which does not wait), so that each vote reaches the handler
+    // well within its 90 ms.
+    let mut client = client(&c, x, leader);
     client
-        .pre_vote(message(&c, x, f, &vote_past(&c, x, f, None)))
+        .pre_vote(message(&c, x, leader, &vote_past(&c, x, leader, None)))
         .await
         .unwrap();
-    let admitted = get(&c.stats(f).admitted_calls);
-    let mut req = tonic::Request::new(message(&c, x, f, &rpc));
-    req.set_timeout(Duration::from_millis(30));
+    // Given up by its deadline (`grpc-timeout`, as openraft's calls carry one).
+    let admitted = get(&c.stats(leader).admitted_calls);
+    let mut req = tonic::Request::new(message(&c, x, leader, &rpc));
+    req.set_timeout(Duration::from_millis(90));
     let gone = client.vote(req).await.unwrap_err();
     assert!(
         matches!(gone.code(), Code::DeadlineExceeded | Code::Cancelled),
         "{gone:?}"
     );
     assert_eq!(
-        get(&c.stats(f).admitted_calls),
+        get(&c.stats(leader).admitted_calls),
         admitted + 1,
         "never reached"
     );
+    // Given up by the client alone, with no deadline sent: its stream is reset.
+    let reset = tokio::time::timeout(
+        Duration::from_millis(90),
+        client.vote(message(&c, x, leader, &rpc)),
+    )
+    .await;
+    assert!(reset.is_err(), "answered within 90 ms");
+    assert_eq!(
+        get(&c.stats(leader).admitted_calls),
+        admitted + 2,
+        "never reached"
+    );
     tokio::time::sleep(HAND_OVER_WAIT * 3).await;
-    assert_eq!(get(&c.stats(f).unordered_transfers), 0, "the wait went on");
+    assert_eq!(
+        get(&c.stats(leader).unordered_transfers),
+        0,
+        "the wait went on"
+    );
     c.stop_all().await;
 }
 
