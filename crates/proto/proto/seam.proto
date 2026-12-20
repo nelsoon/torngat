@@ -12,6 +12,15 @@
 // (`seam.proto.hashes`, `crates/proto/tests/seam_protocol.rs`); a change of meaning without a
 // change of the file raises it too.
 //
+// The store. Every call but `Describe` also carries the store its client was described, in
+// `torngat_proto::seam::SEAM_STORE_HEADER`: the cluster uid's 16 bytes as 32 lower-case hex
+// digits, a dot, and the replica's Raft id in decimal, as `Describe` gave them. Another value, or
+// none, is refused before the body is decoded, after the protocol number's check and the
+// caller's, with `FAILED_PRECONDITION` and a message that begins with
+// `torngat_proto::seam::OTHER_STORE`: the client's program ends on it, as on another number, so
+// that it never goes on against a store that was restored or joined again under it. A check
+// against a mistake, not an authentication: the value is not secret.
+//
 // Decoding. Unknown fields are skipped. Nothing this version does not know, or the sender left
 // out, is taken as a default: an enum value it does not know, a `oneof` left unset and a message
 // field left unset (`PutRequest.precondition`, `DeleteRequest.precondition`,
@@ -33,7 +42,7 @@
 // Callers. Each call says which caller may make it: the serving program, the scheduling program,
 // or both (no word: both). The server holds an allow-list of calls per socket and refuses a call
 // of another caller's with `PERMISSION_DENIED`, before its body is decoded (after the protocol
-// number's check).
+// number's check). The scheduling caller's own calls come after S2-4, under a later number.
 //
 // Answers. A call's own answer is `ok` or a typed failure inside the message (`StoreFailure`,
 // `OpFailure`), so that every error crosses as the variant and the text it had in one process.
@@ -115,13 +124,17 @@ service Store {
 }
 
 // The controller program's named operations, for the serving caller only. The scheduling program
-// has none. The list is pinned (`the_seam_s_calls_are_the_pinned_list`).
+// has none. The list is pinned (`the_seam_s_calls_are_the_pinned_list`): every named operation of
+// the serving program but `Node.ProveBoot`, which comes after S2-4, asked the other way. None
+// changes Raft's voters or learners, moves the lead or takes a snapshot: the six `Members*` write
+// member records and cleared marks, which the reconciler reads under its own rule.
 //
 // Each runs to its end once the server began it, also when its caller went away, and holds its
 // place among the calls in flight until its answer is sent; the calls still running on the
 // socket (writes and operations, of every connection, also one cut) are bounded too. A refusal
 // is inside the answer (`OpFailure`), never a status: no operation answers
-// `FAILED_PRECONDITION`, which is the protocol number's refusal only.
+// `FAILED_PRECONDITION`, which is the refusal of the protocol number and of the store only. No
+// request carries a time: a record or a mark is stamped with the controller program's clock.
 service Operations {
   rpc VolumeDestroyKey(VolumeRequest) returns (OpAnswer);
   rpc NodeRenewalToken(RenewalTokenRequest) returns (RenewalTokenAnswer);
@@ -143,6 +156,14 @@ service Operations {
   // and the parts as the backup is made, so the call's time bound does not cut a backup; it runs
   // to its end also when its caller went away.
   rpc BackupMake(BackupRequest) returns (stream BackupPart);
+  rpc MembersCreate(MemberCreateRequest) returns (MemberIdAnswer);
+  rpc MembersMarkRemoving(MemberKindRequest) returns (MemberRecordAnswer);
+  rpc MembersRenew(NodeRequest) returns (MemberRenewAnswer);
+  rpc MembersSetAddress(MemberAddressRequest) returns (MemberRecordAnswer);
+  rpc MembersMakeController(MemberRequest) returns (MemberRecordAnswer);
+  rpc MembersEndWait(MemberEndWaitRequest) returns (MemberEndWaitAnswer);
+  rpc AdminKeysReplace(AdminKeysReplaceRequest) returns (OpAnswer);
+  rpc LevelHold(LevelHoldRequest) returns (LevelAnswer);
 }
 
 // A variant without data.
@@ -162,6 +183,9 @@ message Description {
   // The cluster CA's certificate (PEM): never its key.
   string ca_certificate_pem = 4;
   uint64 election_timeout_max_ms = 5;
+  // Whether this controller program has the operations that sign (`Node.RenewCertificate`,
+  // `Member.FirstCertificates`, the join's, `Server.Certificate`).
+  bool signs = 6;
 }
 
 message KeyRequest {
@@ -791,5 +815,126 @@ message BackupPart {
     OpFailure failed = 3;
     // At most `torngat_proto::seam::MAX_BACKUP_CHUNK` bytes of the sealed backup.
     bytes chunk = 4;
+  }
+}
+
+// ---- Member records, administrator keys and the level (#144 S2-3c, on the wire since S2-5d) ----
+
+message MemberCreateRequest {
+  string node = 1;
+  MemberKind kind = 2;
+}
+
+message MemberKindRequest {
+  uint64 id = 1;
+  MemberKind kind = 2;
+}
+
+message MemberAddressRequest {
+  uint64 id = 1;
+  // A socket address, as `FileKeyJoinRequest.peer` is written.
+  string address = 2;
+}
+
+message MemberRequest {
+  uint64 id = 1;
+}
+
+message MemberEndWaitRequest {
+  string node = 1;
+  uint64 id = 2;
+  EndedHow how = 3;
+  // Unset: not said.
+  optional MemberKind kind = 4;
+  // The administrator's key fingerprint (SHA-256, 32 bytes): public. Unset: none.
+  optional bytes by_sha256 = 5;
+  bool drop_report_time = 6;
+}
+
+// One administrator key: its label and its fingerprint (SHA-256, 32 bytes): public.
+message AdminKey {
+  string name = 1;
+  bytes sha256 = 2;
+}
+
+message AdminKeysReplaceRequest {
+  repeated AdminKey keys = 1;
+  uint64 revision = 2;
+}
+
+message LevelHoldRequest {
+  bool hold = 1;
+}
+
+// `torngat_members::Record`, field by field.
+message MemberRecord {
+  string node = 1;
+  MemberKind kind = 2;
+  MemberState state = 3;
+  // Unset: a record of an earlier release, without one.
+  optional string address = 4;
+  string spki_sha256 = 5;
+  Time since = 6;
+  // Unset: never.
+  optional Time keys_sent = 7;
+}
+
+// `torngat_members::cleared::Mark`.
+message ClearedMark {
+  EndedHow how = 1;
+  Time time = 2;
+  // The administrator's key fingerprint (SHA-256, 32 bytes), on an administrator's end only.
+  // Unset: none.
+  optional bytes by_sha256 = 3;
+}
+
+message MemberIdAnswer {
+  oneof answer {
+    uint64 id = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message MemberRecordAnswer {
+  oneof answer {
+    MemberRecord record = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message MemberRenewed {
+  uint64 id = 1;
+  MemberRecord record = 2;
+}
+
+message MemberRenewAnswer {
+  oneof answer {
+    MemberRenewed renewed = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message MemberWaitEnded {
+  MemberRecord record = 1;
+  ClearedMark mark = 2;
+}
+
+message MemberEndWaitAnswer {
+  oneof answer {
+    MemberWaitEnded ended = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message LevelStored {
+  uint32 year = 1;
+  uint32 release = 2;
+  bool hold = 3;
+}
+
+message LevelAnswer {
+  oneof answer {
+    LevelStored stored = 1;
+    OpFailure failed = 2;
   }
 }
