@@ -90,6 +90,8 @@ fn the_bounds_are_pinned() {
     assert_eq!(KEEPALIVE_INTERVAL, Duration::from_secs(1));
     assert_eq!(KEEPALIVE_TIMEOUT, Duration::from_secs(3));
     assert_eq!(crate::append::MAX_MEMBERSHIP_NODES, 64);
+    assert_eq!(MAX_TERM_JUMP, 1 << 20);
+    assert_eq!(Limits::DEFAULT.term_jump, MAX_TERM_JUMP);
     // The largest append the store makes fits, in its MessagePack form (a byte vector at up to
     // two bytes a byte), with 64 bytes of framing an entry; and the transport takes as many
     // entries as the store sends at most, by the store's own constant.

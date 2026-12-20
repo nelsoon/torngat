@@ -974,7 +974,10 @@ instance's link cleared (one transaction).
   replica's own state, before its body is read: the certificate presented (also on a resumed
   session) is valid on the replica's clock, names a member that is not removed, carries its
   recorded key, and that member is in Raft's membership with the role the call needs (a standby
-  never votes nor leads); an append is then checked entry by entry before Raft sees it. The member
+  never votes nor leads); an append is then checked entry by entry before Raft sees it. A vote's
+  term is bounded on both sides (at most 2^20 above the listener's own term, or above the term of
+  the request an answer answers), and an append's answer is checked against its request, before
+  Raft sees them (`crates/peer/src/trust.rs`). The member
   records it reads come through a `Roster`: in a running member `StoredRoster`
   (`crates/peer/src/stored.rs`), the records as this replica applied them, read again at each
   change of them, so a change of kind or a removal counts there only once this replica has applied

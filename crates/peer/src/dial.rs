@@ -20,8 +20,8 @@ use torngat_store::{ClusterUid, NodeId};
 
 use crate::members::{Member, Records, Roster};
 use crate::{
-    CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, LogLimit, Protocol,
-    Who,
+    CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, LogLimit,
+    MAX_TERM_JUMP, Protocol, Who,
 };
 
 /// Why a call to a member was not made or not answered. Its text names no secret, and nothing a
@@ -78,6 +78,7 @@ pub struct Dialer {
     roster: Arc<dyn Roster>,
     dialed: Mutex<HashMap<NodeId, Dialed>>,
     log: LogLimit,
+    term_jump: u64,
 }
 
 impl std::fmt::Debug for Dialer {
@@ -105,7 +106,20 @@ impl Dialer {
             roster,
             dialed: Mutex::default(),
             log: LogLimit::default(),
+            term_jump: MAX_TERM_JUMP,
         }
+    }
+
+    /// How far above the term of a request the vote of its answer may be (by default
+    /// [`MAX_TERM_JUMP`]; tests shorten it).
+    #[cfg(test)]
+    pub(crate) fn with_term_jump(mut self, jump: u64) -> Self {
+        self.term_jump = jump;
+        self
+    }
+
+    pub(crate) fn term_jump(&self) -> u64 {
+        self.term_jump
     }
 
     /// The member's protocol numbers (by default [`Protocol::current`]): requests go in its
@@ -238,9 +252,28 @@ impl Dialer {
 
     /// Logs at error, once a minute per cause and member, a failure Raft sees only as
     /// "unreachable" but that no retry repairs: a snapshot over the bound, this member refused
-    /// as removed, or a protocol number the other member does not support.
+    /// as removed, a protocol number the other member does not support, an answer whose vote is
+    /// too far above the request's term, or an append's answer that does not answer its request
+    /// ([`crate::trust`]).
     pub(crate) fn report(&self, e: &CallError) {
+        use crate::trust::{
+            ACCEPTED_OUTSIDE, ANSWER_TERM_TOO_FAR, CONFLICT_ELSEWHERE, VOTE_NOT_HIGHER,
+        };
         let (cause, who) = match e {
+            CallError::Answer(id, ANSWER_TERM_TOO_FAR) => {
+                if let Some(held) = self.log.due("term", Who::Member(*id)) {
+                    tracing::error!(
+                        error = %e,
+                        held,
+                        "a member's term is too far from this one's: if this member was away for \
+                         long, take its role away and give it back"
+                    );
+                }
+                return;
+            }
+            CallError::Answer(id, ACCEPTED_OUTSIDE | CONFLICT_ELSEWHERE | VOTE_NOT_HIGHER) => {
+                ("answer", Who::Member(*id))
+            }
             CallError::TooLarge(..) => ("too large", Who::Unknown),
             CallError::Status { id, code, message } if crate::read::is_removed(*code, message) => {
                 ("removed", Who::Member(*id))

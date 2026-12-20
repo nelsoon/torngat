@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use openraft::async_runtime::WatchReceiver;
 use time::OffsetDateTime;
 use tonic::{Code, Request};
 use torngat_proto::peer::v1::ReadIndexRequest;
@@ -572,5 +573,134 @@ async fn a_probe_takes_only_a_refusal_as_removed() {
             "{v}: a connection kept"
         );
     }
+    c.stop_all().await;
+}
+
+/// #205 item 2, on the listener: a vote, a pre-vote, an append, a hand-over and a snapshot's head
+/// whose vote is more than the bound (here 3) above this replica's term are refused before Raft
+/// sees them, and the replica's term is unchanged; at the bound, none is refused for its term.
+/// Member `x`, a voter whose own store is stopped, sends them to a follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vote_far_above_this_replicas_term_is_refused() {
+    use openraft::alias::{SnapshotMetaOf, VoteOf};
+    use openraft::raft::{AppendEntriesRequest, TransferLeaderRequest, VoteRequest};
+    use torngat_proto::peer::v1::election_client::ElectionClient;
+    use torngat_proto::peer::v1::replication_client::ReplicationClient;
+    use torngat_proto::peer::v1::snapshot_client::SnapshotClient;
+    use torngat_proto::peer::v1::{RaftReply, RaftRequest};
+    use torngat_store::TypeConfig;
+
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    form_three(&mut c).await;
+    let all = stores(&c, &[1, 2, 3]);
+    let refs: Vec<&Store> = all.iter().collect();
+    let leader = leader_of(&refs, None).await;
+    let x = (1..=3).find(|i| *i != leader).unwrap();
+    let f = 6 - leader - x;
+    c.nodes.get_mut(&x).unwrap().stop().await;
+    let ch = dial(&c, &peer_config(&c, x, f), f, x as u8);
+    let term = || c.store(f).raft().metrics().borrow_watched().current_term;
+    let body = |v: Vec<u8>| RaftRequest {
+        envelope: Some(envelope(&c.uid, x, f)),
+        body: v,
+    };
+    fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
+        crate::service::encode(Form::MsgpackOpenraft0_10, v).unwrap()
+    }
+    // Each call with its vote at `t`, as `x`.
+    let send = |what: &'static str, t: u64| {
+        let ch = ch.clone();
+        let candidate = VoteOf::<TypeConfig>::new(t, x);
+        let leads = VoteOf::<TypeConfig>::new_committed(t, x);
+        let request = match what {
+            "vote" | "pre-vote" => enc(&VoteRequest::<TypeConfig>::new(candidate, None)),
+            "append" => enc(&AppendEntriesRequest::<TypeConfig> {
+                vote: leads,
+                prev_log_id: None,
+                entries: vec![],
+                leader_commit: None,
+            }),
+            "hand-over" => enc(&TransferLeaderRequest::<TypeConfig>::new(leads, f, None)),
+            _ => enc(&(
+                &leads,
+                &SnapshotMetaOf::<TypeConfig> {
+                    last_log_id: None,
+                    last_membership: Default::default(),
+                },
+            )),
+        };
+        let message = body(request);
+        async move {
+            let r: Result<tonic::Response<RaftReply>, tonic::Status> = match what {
+                "vote" => ElectionClient::new(ch).vote(message).await,
+                "pre-vote" => ElectionClient::new(ch).pre_vote(message).await,
+                "hand-over" => ElectionClient::new(ch).transfer_leader(message).await,
+                "append" => ReplicationClient::new(ch).append_entries(message).await,
+                _ => {
+                    // Data that is no snapshot: refused after the head, should the head pass.
+                    let chunks =
+                        crate::network::chunks(message.envelope.unwrap(), message.body, vec![0; 8]);
+                    SnapshotClient::new(ch)
+                        .install_snapshot(tokio_stream::iter(chunks))
+                        .await
+                }
+            };
+            r.err().map(|s| (s.code(), s.message().to_owned()))
+        }
+    };
+    let far = (
+        Code::InvalidArgument,
+        crate::trust::REQUEST_TERM_TOO_FAR.to_owned(),
+    );
+    let calls = ["vote", "pre-vote", "append", "hand-over", "snapshot"];
+    let t = term();
+    assert!(t > 0);
+    for what in calls {
+        assert_eq!(send(what, t + 4).await, Some(far.clone()), "{what}");
+        assert_eq!(term(), t, "{what}: the term moved");
+    }
+    for what in calls {
+        let r = send(what, term() + 3).await;
+        assert_ne!(r, Some(far.clone()), "{what}");
+    }
+    c.stop_all().await;
+}
+
+/// A replica at term 0 (it has heard no leader: a joining member before its first data) takes
+/// its named leader's append at any term, here 2^40.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_replica_takes_its_named_leaders_append_at_any_term() {
+    use openraft::alias::VoteOf;
+    use openraft::raft::AppendEntriesRequest;
+    use torngat_proto::peer::v1::RaftRequest;
+    use torngat_proto::peer::v1::replication_client::ReplicationClient;
+    use torngat_store::TypeConfig;
+
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    c.add(1, Kind::Controller).await;
+    c.add(2, Kind::Controller).await;
+    let first = c.record(1);
+    c.start(2, Some(Bootstrap { leader: first })).await;
+    assert_eq!(c.store(2).raft().metrics().borrow_watched().current_term, 0);
+    let rpc = AppendEntriesRequest::<TypeConfig> {
+        vote: VoteOf::<TypeConfig>::new_committed(1 << 40, 1),
+        prev_log_id: None,
+        entries: vec![],
+        leader_commit: None,
+    };
+    let ch = dial(&c, &peer_config(&c, 1, 2), 2, 1);
+    ReplicationClient::new(ch)
+        .append_entries(RaftRequest {
+            envelope: Some(envelope(&c.uid, 1, 2)),
+            body: crate::service::encode(Form::MsgpackOpenraft0_10, &rpc).unwrap(),
+        })
+        .await
+        .unwrap();
+    until("the joining replica took the term", || {
+        c.store(2).raft().metrics().borrow_watched().current_term == 1 << 40
+    })
+    .await;
     c.stop_all().await;
 }

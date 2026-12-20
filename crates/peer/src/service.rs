@@ -1,7 +1,8 @@
 //! The handlers of the peer listener. Each one runs after [`crate::auth::Gate`] authorized its
 //! caller; it checks the envelope ([`Authority::check_envelope`]), then that the openraft request
-//! names the caller as its leader or candidate, then (an append, a snapshot) what Raft would
-//! assert on or the store would refuse, before Raft sees it.
+//! names the caller as its leader or candidate, with a vote at most [`Limits::term_jump`] above
+//! this replica's term ([`crate::trust::term_within`]), then (an append, a snapshot) what Raft
+//! would assert on or the store would refuse, before Raft sees it.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -164,6 +165,18 @@ impl PeerService {
         self.authority.store().raft()
     }
 
+    /// `vote`'s term is at most [`Limits::term_jump`] above this replica's own, read from Raft's
+    /// metrics (which can only be behind its core: the check is then stricter); a replica at term
+    /// 0 takes any ([`crate::trust::term_within`]).
+    fn term_ok(&self, vote: &VoteOf<TypeConfig>) -> Result<(), Status> {
+        let own = self.raft().metrics().borrow_watched().current_term;
+        if crate::trust::term_within(own, vote.leader_id.term, self.limits.term_jump) {
+            Ok(())
+        } else {
+            Err(Status::invalid_argument(crate::trust::REQUEST_TERM_TOO_FAR))
+        }
+    }
+
     /// The caller, the protocol to answer in and the body of a checked request.
     fn open(&self, req: Request<RaftRequest>) -> Result<(Caller, u32, Vec<u8>), Status> {
         let caller = caller(&req)?;
@@ -235,6 +248,7 @@ impl PeerService {
         let rpc: T = decode(Form::of(protocol), &body)?;
         let v = vote(&rpc);
         sent_by(&caller, v.leader_id.node_id)?;
+        self.term_ok(v)?;
         if v.committed != leader {
             return Err(Status::invalid_argument(if leader {
                 "a hand-over whose vote is not a leader's"
@@ -259,6 +273,7 @@ impl PeerService {
         // The entries are decoded: their encoded form is not kept while Raft writes them.
         drop(body);
         sent_by(&caller, rpc.vote.leader_id.node_id)?;
+        self.term_ok(&rpc.vote)?;
         let committed = self.raft().metrics().borrow_watched().local_committed;
         crate::append::check(&rpc, committed.as_ref())?;
         let answer = self
@@ -434,6 +449,7 @@ impl PeerService {
         // Decoded only now, holding the slot: its membership bounded while decoding.
         let (vote, meta) = decode_head(Form::of(protocol), &first.head)?;
         sent_by(&caller, vote.leader_id.node_id)?;
+        self.term_ok(&vote)?;
         let deadline = started + self.limits.snapshot_time(total);
         // Allocated once, at the declared length.
         let mut data = Vec::with_capacity(total);
