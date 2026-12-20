@@ -366,20 +366,26 @@ pub(super) async fn connect_from(source: u8, to: SocketAddr) -> tokio::net::TcpS
         .unwrap()
 }
 
-/// [`MAX_HANDSHAKES`] silent connections from a member's address are held; one more is closed at
-/// once.
+/// [`MAX_HANDSHAKES`] silent connections from members' addresses are held (at most
+/// [`MAX_HANDSHAKES_PER_ADDRESS`] from each, #205 item 8a); one more, from an address that has
+/// none in progress, is closed at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handshakes_in_progress_are_capped_at_n() {
-    let c = solo(Limits::DEFAULT).await;
+    let mut c = solo(Limits::DEFAULT).await;
+    let per = MAX_HANDSHAKES_PER_ADDRESS;
+    let addresses = MAX_HANDSHAKES.div_ceil(per) as NodeId;
+    for id in 4..=addresses + 1 {
+        c.add(id, Kind::Controller).await;
+    }
     let stats = c.stats(1);
     let to = c.record(1).address;
     let mut held = Vec::new();
-    for _ in 0..MAX_HANDSHAKES {
-        held.push(connect_from(2, to).await);
+    for i in 0..MAX_HANDSHAKES {
+        held.push(connect_from((1 + i / per) as u8, to).await);
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(get(&stats.shed), 0);
-    let mut one_more = connect_from(2, to).await;
+    let mut one_more = connect_from(addresses as u8 + 1, to).await;
     assert!(
         closed(&mut one_more, Duration::from_secs(2)).await,
         "n + 1 closed"
@@ -427,7 +433,7 @@ fn replication(c: &Cluster) -> ReplicationClient<Channel> {
         .max_encoding_message_size(usize::MAX)
 }
 
-fn snapshots(c: &Cluster) -> SnapshotClient<Channel> {
+pub(super) fn snapshots(c: &Cluster) -> SnapshotClient<Channel> {
     SnapshotClient::new(dial(c, &peer_config(c, 2, 1), 1, 2)).max_encoding_message_size(usize::MAX)
 }
 
@@ -590,7 +596,11 @@ fn transfer_declaring(
 }
 
 /// A transfer that declares its real length and SHA-256.
-fn transfer(uid: &ClusterUid, sizes: &[usize], gap: Duration) -> BoxStream<'static, SnapshotChunk> {
+pub(super) fn transfer(
+    uid: &ClusterUid,
+    sizes: &[usize],
+    gap: Duration,
+) -> BoxStream<'static, SnapshotChunk> {
     transfer_declaring(uid, sizes, gap, |l, d| (l, d))
 }
 

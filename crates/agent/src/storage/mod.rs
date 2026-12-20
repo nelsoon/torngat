@@ -26,6 +26,7 @@ pub mod zfs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tonic::transport::Channel;
@@ -202,20 +203,43 @@ impl Assigned {
 /// The node's storage and what it last told the controller.
 #[derive(Debug)]
 pub struct Storage<D, C> {
-    drivers: D,
-    crypt: C,
+    tools: Tools<D, C>,
     cluster: Uuid,
-    /// Volumes whose key was refused: when to ask again, the next wait, and why it was refused.
-    refused: HashMap<Uuid, (Instant, Duration, String)>,
-    pools_reported: HashMap<Uuid, PoolReport>,
-    volumes_reported: HashMap<Uuid, VolumeReport>,
-    /// Volumes open for an instance on this node, with their size, as of the last pass.
+    /// The last report sent of each pool (`None`: to send again).
+    pools_reported: HashMap<Uuid, Option<PoolReport>>,
+    /// What the agent keeps of each volume, lent whole to the volume's step.
+    volumes: HashMap<Uuid, VolumeState>,
+    /// Volumes open for an instance on this node, with their size, as of their last step.
     open: BTreeMap<Uuid, u64>,
     /// Scrubs of each pool, as this agent saw them.
     scrubs: HashMap<Uuid, Scrubs>,
-    /// Volumes this process formatted, or began to, and has not opened yet: one that does not open
+}
+
+/// What a volume's step acts through: the pools' drivers and the encryption.
+#[derive(Debug)]
+struct Tools<D, C> {
+    drivers: D,
+    crypt: C,
+}
+
+/// What the agent keeps of one volume from one of its steps to the next, in one value (#503): a
+/// step is lent it whole, and nothing else holds any of it.
+#[derive(Debug, Default)]
+struct VolumeState {
+    /// Its key was refused: when to ask again, the next wait, and why it was refused.
+    refused: Option<(Instant, Duration, String)>,
+    /// The last report sent of it (`None`: to send again).
+    reported: Option<VolumeReport>,
+    /// This process formatted it, or began to, and has not opened it yet: one that does not open
     /// (or whose format failed) is not formatted again at each pass, until the process restarts.
-    formatted_here: BTreeSet<Uuid>,
+    formatted_here: bool,
+}
+
+impl VolumeState {
+    /// Nothing to keep: neither a refusal nor a format of this process, nor a report.
+    fn is_empty(&self) -> bool {
+        self.refused.is_none() && self.reported.is_none() && !self.formatted_here
+    }
 }
 
 /// What an agent knows of a pool's scrubs, until it restarts (the controller keeps the last end).
@@ -256,22 +280,22 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
     /// `cluster` marks the pools as this cluster's: see [`cluster_uid`](crate::cluster_uid).
     pub fn new(drivers: D, crypt: C, cluster: Uuid) -> Self {
         Self {
-            drivers,
-            crypt,
+            tools: Tools { drivers, crypt },
             cluster,
-            refused: HashMap::new(),
             pools_reported: HashMap::new(),
-            volumes_reported: HashMap::new(),
+            volumes: HashMap::new(),
             open: BTreeMap::new(),
             scrubs: HashMap::new(),
-            formatted_here: BTreeSet::new(),
         }
     }
 
     /// Reports are repeated in a new session: the controller may have missed them.
     pub fn new_session(&mut self) {
         self.pools_reported.clear();
-        self.volumes_reported.clear();
+        for s in self.volumes.values_mut() {
+            s.reported = None;
+        }
+        self.volumes.retain(|_, s| !s.is_empty());
         self.open.clear();
     }
 
@@ -346,7 +370,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 && v.status.formatted
         })?;
         let size = *self.open.get(&v.metadata.uid)?;
-        Some((self.crypt.device_of(v.metadata.uid), size))
+        Some((self.tools.crypt.device_of(v.metadata.uid), size))
     }
 
     /// Volumes open here that are still to be filled from their image's volume, also open here:
@@ -367,8 +391,8 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 self.open.get(&src.metadata.uid)?;
                 Some((
                     v.metadata.uid,
-                    self.crypt.device_of(src.metadata.uid),
-                    self.crypt.device_of(v.metadata.uid),
+                    self.tools.crypt.device_of(src.metadata.uid),
+                    self.tools.crypt.device_of(v.metadata.uid),
                     f.size_bytes,
                 ))
             })
@@ -383,30 +407,54 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         }
     }
 
-    /// Brings the node's storage in line with `a`, and tells whether the open volumes or their
-    /// sizes changed. Errors end the session; failures of one pool or volume are reported and the
-    /// others go on. Reports are sent only as `holdback` allows ([`crate::budget`]); what the
-    /// controller refuses for its write budget is sent again, at its latest state, by a later pass.
+    /// Brings the node's storage in line with what the controller assigns, and tells whether the
+    /// open volumes or their sizes changed. Errors end the session; failures of one pool or volume
+    /// are reported and the others go on. Reports are sent only as `holdback` allows
+    /// ([`crate::budget`]); what the controller refuses for its write budget is sent again, at its
+    /// latest state, by a later pass.
+    ///
+    /// Each step (a pool, a volume, then the mappings of volumes no longer listed) decides on the
+    /// newest view, taken from `newest` when it begins and used to its end (#503): an order
+    /// withdrawn meanwhile is not carried out from the next step on. The pass walks pools, then
+    /// volumes, by uid; one no longer listed is skipped, one listed behind the walk is for the next
+    /// pass. `newest` answering `None` (no view, the stream ended, the session's view changed in
+    /// what storage cannot follow inside a pass) ends the pass before its next step.
     pub async fn reconcile(
         &mut self,
         client: &mut ControlClient<Channel>,
-        a: &Assigned,
+        newest: impl Fn() -> Option<Arc<Assigned>>,
         filled: &BTreeSet<Uuid>,
         fill_error: impl Fn(Uuid) -> Option<String>,
         holdback: &mut HeldBack,
     ) -> Result<bool, AgentError> {
-        let mut mine = BTreeMap::new();
+        let Some(a) = newest() else {
+            return Ok(false);
+        };
         self.scrubs
             .retain(|u, _| a.pools.iter().any(|p| p.metadata.uid == *u));
-        for p in &a.pools {
-            let r = self.pool_step(p, a).await;
+        // Pools not released in this pass, and their driver.
+        let mut mine = BTreeMap::new();
+        let mut after = None;
+        loop {
+            // Ended before its last pool: the pools not stepped are not this pass's, and the
+            // volumes on them would be taken for unknown (their mappings closed). The next pass
+            // walks again.
+            let Some(a) = newest() else {
+                return Ok(false);
+            };
+            let Some(p) = next_after(&a.pools, after, |p| p.metadata.uid) else {
+                break;
+            };
+            let uid = p.metadata.uid;
+            after = Some(uid);
+            let r = self.pool_step(p, &a).await;
             if !r.released {
-                mine.insert(p.metadata.uid, (self.pool(p), p.spec.driver));
+                mine.insert(uid, (self.pool(p), p.spec.driver));
             }
             let gives_back = r.released;
             report(
-                &mut self.pools_reported,
-                p.metadata.uid,
+                self.pools_reported.entry(uid).or_default(),
+                uid,
                 r,
                 gives_back,
                 holdback,
@@ -415,95 +463,84 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             .await?;
         }
 
-        let opened = match self.crypt.opened().await {
+        let opened = match self.tools.crypt.opened().await {
             Ok(o) => o,
             Err(e) => {
                 tracing::warn!(error = %e, "cannot list the open volumes");
                 return Ok(false);
             }
         };
-        let pool_of = |v: &Volume| v.status.pool.as_ref().and_then(|r| mine.get(&r.uid));
-        let usable = |v: &Volume| {
-            pool_of(v).is_some()
-                && v.metadata.delete_time.is_none()
-                && v.status.phase != VolumePhase::Deleting
-        };
-        let used = |v: &Volume| {
-            usable(v)
-                && v.status.attached_to.is_some_and(|i| {
-                    a.instances.get(&i).is_some_and(|(scope, names)| {
-                        *scope == v.metadata.scope && names.contains(&v.metadata.name)
-                    })
-                })
-        };
-        // Images that a used volume is still to be filled from.
-        let sources: BTreeSet<Uuid> = a
-            .volumes
-            .iter()
-            .filter(|v| used(v) && !v.status.filled)
-            .filter_map(|v| v.status.fill.map(|f| f.volume))
-            .collect();
-        // In use by an instance on this node that lists it, by an image that this node imports, or
-        // to fill such a volume: the only mappings that stay open.
-        let keep: BTreeSet<String> = a
-            .volumes
-            .iter()
-            .filter(|v| {
-                used(v)
-                    || (usable(v) && (a.image_of(v).is_some() || sources.contains(&v.metadata.uid)))
-            })
-            .map(|v| mapping(v.metadata.uid))
-            .collect();
-        // Closed first: no longer used, or left open by an agent that stopped. One that does not
-        // close (busy) keeps its device attached, so that its deletion fails and is retried.
-        let mut open = BTreeMap::new();
-        let mut busy = BTreeSet::new();
-        for (name, size) in opened {
-            if keep.contains(&name) {
-                open.insert(name, size);
-                continue;
-            }
-            match self.crypt.close(&name).await {
-                Ok(()) => tracing::info!(mapping = %name, "volume closed"),
-                Err(e) => {
-                    tracing::warn!(mapping = %name, error = %e, "cannot close a volume");
-                    busy.insert(name);
-                }
-            }
-        }
-
-        let mut in_use = BTreeMap::new();
-        for v in &a.volumes {
-            let Some((pool, kind)) = pool_of(v) else {
+        let before = self.open.clone();
+        // Volumes open for an instance after their step, and the mappings of the volumes stepped.
+        let (mut in_use, mut stepped) = (BTreeMap::new(), BTreeSet::new());
+        let mut after = None;
+        let walked = loop {
+            let Some(a) = newest() else { break false };
+            let Some(v) = next_after(&a.volumes, after, |v| v.metadata.uid) else {
+                break true;
+            };
+            let uid = v.metadata.uid;
+            after = Some(uid);
+            let Some(on) = pool_of(&mine, v) else {
                 continue;
             };
-            let name = mapping(v.metadata.uid);
-            let use_ = keep.contains(&name).then(|| open.get(&name).copied());
-            let Some(mut r) = self.volume_step(client, v, pool, *kind, use_).await else {
+            let name = mapping(uid);
+            stepped.insert(name.clone());
+            let kept = keeps(&a, &mine, v);
+            // Closed first: no longer used, or left open by an agent that stopped. One that does
+            // not close (busy) keeps its device attached, so that its deletion fails and is
+            // retried.
+            let mut busy = false;
+            let open = match opened.get(&name) {
+                Some(size) if kept => Some(*size),
+                Some(_) => {
+                    busy = !self.tools.close(&name).await;
+                    None
+                }
+                None => None,
+            };
+            let use_ = kept.then_some(open);
+            let state = self.volumes.entry(uid).or_default();
+            let Some(mut r) = self.tools.volume_step(client, v, on, use_, state).await else {
                 continue;
             };
             if use_.is_some() && r.open {
-                in_use.insert(v.metadata.uid, r.size_bytes);
+                in_use.insert(uid, r.size_bytes);
             }
-            r.filled =
-                v.status.fill.is_some() && (v.status.filled || filled.contains(&v.metadata.uid));
+            r.filled = v.status.fill.is_some() && (v.status.filled || filled.contains(&uid));
             if v.status.fill.is_some()
                 && !r.filled
                 && r.message.is_empty()
-                && let Some(e) = fill_error(v.metadata.uid)
+                && let Some(e) = fill_error(uid)
             {
                 r.message = sanitize(&format!("cannot fill it from its image: {e}"));
             }
             // Still open: the controller does not give it to another instance yet.
-            r.open |= busy.contains(&name);
-            report_volume(&mut self.volumes_reported, v, r, holdback, |r| {
+            r.open |= busy;
+            report_volume(&mut state.reported, v, r, holdback, |r| {
                 client.report_volume(r)
             })
             .await?;
+        };
+        // The mappings of volumes not stepped (no longer listed, or left by an agent that
+        // stopped): closed unless the newest view keeps them. Those of the volumes stepped were
+        // decided at their step.
+        if walked && let Some(a) = newest() {
+            for name in opened.keys().filter(|n| !stepped.contains(*n)) {
+                let kept = |v: &Volume| mapping(v.metadata.uid) == *name && keeps(&a, &mine, v);
+                if !a.volumes.iter().any(kept) {
+                    self.tools.close(name).await;
+                }
+            }
         }
-        let changed = self.open != in_use;
-        self.open = in_use;
-        Ok(changed)
+        // A pass that ended early keeps what it knows of the volumes it did not step.
+        if walked {
+            self.open.clear();
+        } else {
+            self.open.retain(|u, _| !stepped.contains(&mapping(*u)));
+        }
+        self.open.extend(in_use);
+        Ok(self.open != before)
     }
 
     /// Starts a scrub of `p` if one is due.
@@ -522,6 +559,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         let pool = Some(self.pool(p));
         let name = &p.metadata.name;
         let r = self
+            .tools
             .drivers
             .get(p.spec.driver)
             .scrub_pool(drv::ScrubPoolRequest { pool })
@@ -550,6 +588,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 return report;
             }
             match self
+                .tools
                 .drivers
                 .get(kind)
                 .release_pool(drv::ReleasePoolRequest { pool })
@@ -561,16 +600,19 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             return report;
         }
         let r = async {
-            self.drivers
+            self.tools
+                .drivers
                 .get(kind)
                 .claim_pool(drv::ClaimPoolRequest { pool: pool.clone() })
                 .await?;
             let info = self
+                .tools
                 .drivers
                 .get(kind)
                 .get_pool(drv::GetPoolRequest { pool: pool.clone() })
                 .await?;
             let found = self
+                .tools
                 .drivers
                 .get(kind)
                 .list_volumes(drv::ListVolumesRequest { pool })
@@ -617,16 +659,32 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         }
         report
     }
+}
+
+impl<D: Drivers, C: Crypt> Tools<D, C> {
+    /// Closes the mapping `name`; whether it closed (one that does not is busy).
+    async fn close(&self, name: &str) -> bool {
+        match self.crypt.close(name).await {
+            Ok(()) => {
+                tracing::info!(mapping = %name, "volume closed");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(mapping = %name, error = %e, "cannot close a volume");
+                false
+            }
+        }
+    }
 
     /// What to report on `v`, or `None` if there is nothing to do yet. `use_` is set while an
     /// instance on this node uses it, with the size of its open mapping if there is one.
     async fn volume_step(
-        &mut self,
+        &self,
         client: &mut ControlClient<Channel>,
         v: &Volume,
-        pool: &drv::Pool,
-        kind: StorageDriver,
+        on: &(drv::Pool, StorageDriver),
         use_: Option<Option<u64>>,
+        state: &mut VolumeState,
     ) -> Option<VolumeReport> {
         let (org, project) = org_project(&v.metadata.scope)?;
         let mut report = VolumeReport {
@@ -637,9 +695,9 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             ..Default::default()
         };
         let r = match v.status.phase {
-            VolumePhase::Deleting => self.delete(v, pool, kind, &mut report).await,
+            VolumePhase::Deleting => self.delete(v, &on.0, on.1, &mut report).await,
             VolumePhase::Placed | VolumePhase::Ready if v.status.granted_bytes > 0 => {
-                self.make(client, v, pool, kind, use_, &mut report).await
+                self.make(client, v, on, use_, state, &mut report).await
             }
             _ => return None,
         };
@@ -679,15 +737,15 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
 
     /// Creates and grows the device; opens it while in use, formatting it the first time.
     async fn make(
-        &mut self,
+        &self,
         client: &mut ControlClient<Channel>,
         v: &Volume,
-        pool: &drv::Pool,
-        kind: StorageDriver,
+        on: &(drv::Pool, StorageDriver),
         use_: Option<Option<u64>>,
+        state: &mut VolumeState,
         report: &mut VolumeReport,
     ) -> Result<(), String> {
-        let (pool, uid) = (Some(pool.clone()), v.metadata.uid);
+        let (pool, kind, uid) = (Some(on.0.clone()), on.1, v.metadata.uid);
         // Nothing of it is done while a format of it runs (left by a pass that was dropped): its
         // device is not created, grown, detached or formatted again under the format (#235); the
         // only check of it here, as passes run one at a time and a format starts only below.
@@ -748,7 +806,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             report.open = true;
             report.size_bytes = open.min(usable);
             if open < usable {
-                let key = self.key(client, v).await?;
+                let key = self.key(client, v, state).await?;
                 self.crypt.resize(&name, &key).await?;
                 report.size_bytes = usable;
             }
@@ -780,10 +838,10 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             let running = Formats::process()
                 .start(uid)
                 .map_err(|w| w.message().to_owned())?;
-            let key = self.key(client, v).await?;
+            let key = self.key(client, v, state).await?;
             if let Err(e) = self.crypt.open(&dev, &name, &key).await {
                 // Formatted here already: another format would not make it open.
-                if self.formatted_here.contains(&uid) {
+                if state.formatted_here {
                     return Err(e);
                 }
                 let wipe = match self.crypt.key_slots(&dev).await? {
@@ -799,12 +857,12 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                     }
                 };
                 // Before the format: one that keeps failing is not done again at each pass.
-                self.formatted_here.insert(uid);
+                state.formatted_here = true;
                 self.format(running, dev.clone(), key.clone(), wipe).await?;
                 tracing::info!(volume = %uid, "volume formatted");
                 self.crypt.open(&dev, &name, &key).await?;
             }
-            self.formatted_here.remove(&uid);
+            state.formatted_here = false;
         } else {
             match self.crypt.header(&dev).await? {
                 crypt::Header::Blank if v.status.formatted => {
@@ -816,13 +874,13 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                     // The key first (the controller makes its record): a store that has the
                     // format record has the key too. Formatted once the controller has stored the
                     // record (read back at a later pass).
-                    self.key(client, v).await?;
+                    self.key(client, v, state).await?;
                     report.format_started = true;
                     report.message = "waiting for the controller to store the format record".into();
                     return Ok(());
                 }
                 crypt::Header::Luks => {
-                    let key = self.key(client, v).await?;
+                    let key = self.key(client, v, state).await?;
                     self.crypt.open(&dev, &name, &key).await?;
                 }
                 crypt::Header::Other => {
@@ -864,13 +922,14 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
 
     /// The volume's key, unless it was refused a short while ago.
     async fn key(
-        &mut self,
+        &self,
         client: &mut ControlClient<Channel>,
         v: &Volume,
+        state: &mut VolumeState,
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let uid = v.metadata.uid;
         // The reason stays in the message while the node waits: it is what the operator needs.
-        if let Some((until, _, why)) = self.refused.get(&uid)
+        if let Some((until, _, why)) = &state.refused
             && Instant::now() < *until
         {
             return Err(format!("{why} (waiting before asking again)"));
@@ -888,7 +947,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             .await;
         match r {
             Ok(r) => {
-                self.refused.remove(&uid);
+                state.refused = None;
                 let key = Zeroizing::new(r.into_inner().key);
                 if key.len() != 32 {
                     return Err("the controller answered with a key of the wrong size".into());
@@ -896,13 +955,12 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 Ok(key)
             }
             Err(s) => {
-                let wait = self
+                let wait = state
                     .refused
-                    .get(&uid)
+                    .as_ref()
                     .map_or(KEY_WAIT, |(_, w, _)| (*w * 2).min(MAX_KEY_WAIT));
                 let why = format!("key refused: {}", s.message());
-                self.refused
-                    .insert(uid, (Instant::now() + wait, wait, why.clone()));
+                state.refused = Some((Instant::now() + wait, wait, why.clone()));
                 Err(why)
             }
         }
@@ -962,6 +1020,47 @@ fn msg(s: tonic::Status) -> String {
     s.message().to_owned()
 }
 
+/// The pools a pass did not release, with their driver.
+type Mine = BTreeMap<Uuid, (drv::Pool, StorageDriver)>;
+
+/// The pool of `v`, if the pass did not release it.
+fn pool_of<'a>(mine: &'a Mine, v: &Volume) -> Option<&'a (drv::Pool, StorageDriver)> {
+    v.status.pool.as_ref().and_then(|r| mine.get(&r.uid))
+}
+
+/// Whether the mapping of `v` stays open on `a`: in use by an instance on this node that lists
+/// it, by an image that this node imports, or to fill such a volume.
+fn keeps(a: &Assigned, mine: &Mine, v: &Volume) -> bool {
+    let usable = |v: &Volume| {
+        pool_of(mine, v).is_some()
+            && v.metadata.delete_time.is_none()
+            && v.status.phase != VolumePhase::Deleting
+    };
+    let used = |v: &Volume| {
+        usable(v)
+            && v.status.attached_to.is_some_and(|i| {
+                a.instances.get(&i).is_some_and(|(scope, names)| {
+                    *scope == v.metadata.scope && names.contains(&v.metadata.name)
+                })
+            })
+    };
+    // A used volume is still to be filled from it.
+    let a_source = || {
+        a.volumes.iter().any(|w| {
+            used(w) && !w.status.filled && w.status.fill.is_some_and(|f| f.volume == v.metadata.uid)
+        })
+    };
+    used(v) || (usable(v) && (a.image_of(v).is_some() || a_source()))
+}
+
+/// Of `items`, the one with the smallest uid above `after` (the smallest, without `after`).
+fn next_after<T>(items: &[T], after: Option<Uuid>, uid: impl Fn(&T) -> Uuid) -> Option<&T> {
+    items
+        .iter()
+        .filter(|i| after.is_none_or(|a| uid(i) > a))
+        .min_by_key(|i| uid(i))
+}
+
 fn on_pool(v: &Volume, pool: Uuid) -> bool {
     v.status.pool.as_ref().is_some_and(|r| r.uid == pool)
 }
@@ -977,7 +1076,7 @@ fn volume_gives_back(v: &Volume, r: &VolumeReport) -> bool {
 /// controller that dropped it): a format waits for its record, so the report goes again at each
 /// pass until it is stored.
 async fn report_volume<F>(
-    sent: &mut HashMap<Uuid, VolumeReport>,
+    sent: &mut Option<VolumeReport>,
     v: &Volume,
     r: VolumeReport,
     holdback: &mut HeldBack,
@@ -987,17 +1086,17 @@ where
     F: std::future::Future<Output = Result<tonic::Response<ReportResponse>, tonic::Status>>,
 {
     if r.format_started && !v.status.format_started {
-        sent.remove(&v.metadata.uid);
+        *sent = None;
     }
     let gives_back = volume_gives_back(v, &r);
     report(sent, v.metadata.uid, r, gives_back, holdback, send).await
 }
 
-/// Sends `r` unless it was the last one sent for `uid`, or `holdback` holds it back (it does not
-/// hold back one that `gives_back`). A report that the controller refused concerns that object
-/// only: the others go on. One refused for the write budget is not marked as sent.
+/// Sends `r` of object `uid` unless it was the last one `sent`, or `holdback` holds it back (it
+/// does not hold back one that `gives_back`). A report that the controller refused concerns that
+/// object only: the others go on. One refused for the write budget is not marked as sent.
 async fn report<R: PartialEq + Clone, F>(
-    sent: &mut HashMap<Uuid, R>,
+    sent: &mut Option<R>,
     uid: Uuid,
     r: R,
     gives_back: bool,
@@ -1009,13 +1108,13 @@ where
 {
     use tonic::Code;
     let now = tokio::time::Instant::now;
-    if sent.get(&uid) == Some(&r) || !holdback.allows(gives_back, now()) {
+    if sent.as_ref() == Some(&r) || !holdback.allows(gives_back, now()) {
         return Ok(());
     }
     match send(r.clone()).await {
         Ok(_) => {
             holdback.taken();
-            sent.insert(uid, r);
+            *sent = Some(r);
             Ok(())
         }
         Err(s) if holdback.refused(&s, now(), crate::backoff::spread_seed()) => Ok(()),
@@ -1261,7 +1360,7 @@ mod tests {
         gives_back: bool,
         answer: Result<(), tonic::Status>,
     ) -> (bool, bool, bool) {
-        let mut sent = HashMap::new();
+        let mut sent = None;
         let uid = Uuid::now_v7();
         let called = std::cell::Cell::new(false);
         let r = report(&mut sent, uid, 1u8, gives_back, holdback, |_| {
@@ -1269,7 +1368,7 @@ mod tests {
             std::future::ready(answer.map(|()| tonic::Response::new(ReportResponse {})))
         })
         .await;
-        (r.is_ok(), called.get(), sent.contains_key(&uid))
+        (r.is_ok(), called.get(), sent.is_some())
     }
 
     fn exhausted(ms: &str) -> tonic::Status {
@@ -1294,7 +1393,7 @@ mod tests {
             format_started: true,
             ..Default::default()
         };
-        let mut sent = HashMap::new();
+        let mut sent = None;
         let mut holdback = HeldBack::default();
         // One pass, as `reconcile` sends a volume's report: whether `send` was called.
         let mut pass = async |v: &Volume| {
@@ -1340,6 +1439,75 @@ mod tests {
         let r = sent_with(&mut h, false, Err(tonic::Status::unavailable("x"))).await;
         assert_eq!(r, (false, true, false));
         assert!(h.until().is_none());
+    }
+
+    /// #503 PR 2s: a pool walk that ends early (no view for one of its steps, then a view
+    /// again, as an `assigned` that does not decode and then one that does) ends the pass: no
+    /// volume is stepped and no mapping is closed, so the mapping of a volume on a pool not
+    /// stepped, which an instance uses, stays open.
+    #[tokio::test]
+    async fn a_pool_walk_that_ends_early_ends_the_pass() {
+        let pool = |name: &str| -> StoragePool {
+            object(
+                name,
+                serde_json::json!({"node": "n1", "driver": "zfs", "source": name}),
+                serde_json::json!({}),
+            )
+        };
+        let (p1, p2) = (pool("p1"), pool("p2"));
+        assert!(p1.metadata.uid < p2.metadata.uid, "p1 is stepped first");
+        let inst = Uuid::now_v7();
+        let v: Volume = object(
+            "v1",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({"phase": "ready", "attached_to": inst, "formatted": true,
+                "granted_bytes": GIB, "pool": {"name": "p2", "uid": p2.metadata.uid}}),
+        );
+        let name = mapping(v.metadata.uid);
+        let a = Arc::new(Assigned {
+            pools: vec![p1, p2],
+            volumes: vec![v.clone()],
+            instances: [(
+                inst,
+                (Scope::Platform, BTreeSet::from([v.metadata.name.clone()])),
+            )]
+            .into(),
+            ..Default::default()
+        });
+        let crypt = FakeCrypt::default();
+        crypt
+            .state()
+            .open
+            .insert(name.clone(), PathBuf::from("/nonexistent"));
+        let mut s = Storage::new(NoDriver, crypt.clone(), Uuid::now_v7());
+        // The third view asked for, that of the second pool's step, is none; every other is `a`.
+        let asked = std::cell::Cell::new(0);
+        let newest = || {
+            asked.set(asked.get() + 1);
+            (asked.get() != 3).then(|| a.clone())
+        };
+        let mut client =
+            ControlClient::new(Channel::from_static("http://127.0.0.1:9").connect_lazy());
+        // Reports held back: none is sent (no controller here).
+        let mut holdback = HeldBack::default();
+        assert!(holdback.refused(&exhausted("60000"), tokio::time::Instant::now(), 0));
+        let changed = s
+            .reconcile(
+                &mut client,
+                newest,
+                &BTreeSet::new(),
+                |_| None,
+                &mut holdback,
+            )
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(asked.get(), 3, "no step is taken past the missing view");
+        assert!(s.volumes.is_empty(), "no volume is stepped");
+        assert!(
+            crypt.state().open.contains_key(&name),
+            "the mapping on a pool not stepped stays open"
+        );
     }
 
     /// A volume report gives back once its blocks are gone, or once it is closed while the
