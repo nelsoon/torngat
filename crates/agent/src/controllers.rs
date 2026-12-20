@@ -24,7 +24,8 @@
 //!   round told A, then B, then A again starts A's wait over (at most one wait per hint followed,
 //!   so bounded by the round's candidates).
 //! - **The fence** (`<data>/sync-fence.json`, [`Fence`]): the store history and the highest
-//!   revision the node acted on in it. A comparison of that history made at a lower revision (a
+//!   revision the node applied in it (taken in from its stream, #503: at or above what its passes
+//!   acted on, which may still be behind). A comparison of that history made at a lower revision (a
 //!   leader deposed but not yet told, which the node meets after a restart) is refused: the node
 //!   acts on nothing it says. A comparison of another history (a restore) starts the fence again.
 //! - **A leader out of reach** ([`OutOfReach`]): said once a minute, with its node and address.
@@ -575,7 +576,8 @@ impl BeatHint {
 
 // ---------- the fence ----------
 
-/// The store history the node last acted on and the highest revision it acted on in it.
+/// The store history the node last applied and the highest revision it applied in it (taken in
+/// from its stream; its passes may act on it later).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fence {
     pub history: Vec<u8>,
@@ -601,7 +603,7 @@ impl Fence {
         self.history == history && revision < self.revision
     }
 
-    /// The fence after acting on `revision` of `history`: raised in the same history, started
+    /// The fence after applying `revision` of `history`: raised in the same history, started
     /// again in another one.
     pub fn after(fence: Option<&Fence>, history: &[u8], revision: u64) -> Fence {
         match fence {
