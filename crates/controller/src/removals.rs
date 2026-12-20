@@ -2,8 +2,8 @@
 //! member record by writing its cleared mark (`torngat_members::cleared`), from the store's own
 //! facts and the node's own report.
 //!
-//! In each round of the scheduler on the confirmed leader ([`crate::Controller::run_scheduler`],
-//! early in the round, every 500 ms in `torngatd`): the member records and their marks are read
+//! In each round of the controller's own loop on the confirmed leader (`housekeeping::run`,
+//! started by [`crate::Controller::run_scheduler`], every 500 ms in `torngatd`): the member records and their marks are read
 //! (one linearizable view of `platform/raft`); when every removed record has its mark, that is
 //! all. Otherwise they are read again with the node records, in one linearizable view of both
 //! prefixes (no read per record), and for each removed record without a mark
@@ -33,7 +33,7 @@ use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::node::{Node, Role};
 use torngat_members::cleared::{How, Mark};
 use torngat_members::removal::{self, End, Removal};
-use torngat_store::{Key, NodeId, Precondition, Store, StoreError};
+use torngat_store::{Key, Kv, NodeId, Precondition, Store, StoreError};
 
 use crate::membership::{ReconcileError, confirm};
 
@@ -251,7 +251,8 @@ impl Held {
     }
 }
 
-/// One pass of the leader over the removals of `compute` (#240 RR-6), at `now` (spec 4.6). Reads
+/// One pass of the leader over the removals of `compute` (#240 RR-6), at `now` (spec 4.6), in the
+/// scheduling round (`sched::round`, through the scheduling caller's handle since #144 S2-4b). Reads
 /// the node records and the removal records in one linearizable read and, when a node lacks
 /// `compute`, the instances in a second one; then, for each node, after a confirmation of the
 /// leadership before each write:
@@ -282,12 +283,12 @@ impl Held {
 /// be read; an instance that does not decode may be on any node, and no removal ends, `done` or
 /// `forced`, while one is there. `failed` is never written: it is computed for display.
 pub async fn compute_once(
-    store: &Store,
+    kv: &impl Kv,
     now: OffsetDateTime,
 ) -> Result<Vec<ComputeStep>, ReconcileError> {
     let nodes_prefix = crate::keys::nodes()?;
     let removals_prefix = removal::removals_prefix()?;
-    let (rows, _) = store
+    let (rows, _) = kv
         .read_prefixes(&[nodes_prefix.clone(), removals_prefix.clone()])
         .await
         .map_err(crate::membership::not_leader)?;
@@ -329,7 +330,7 @@ pub async fn compute_once(
         finish_refused(undecided);
         return Ok(Vec::new());
     }
-    let (instances, unreadable) = read_instances(store, &nodes).await?;
+    let (instances, unreadable) = read_instances(kv, &nodes).await?;
     let mut steps = Vec::new();
     for (node, revision) in &nodes {
         let name = &node.metadata.name;
@@ -352,7 +353,7 @@ pub async fn compute_once(
             held,
             unreadable,
         };
-        match one_node(store, at, now, &mut steps).await {
+        match one_node(kv, at, now, &mut steps).await {
             Ok(None) => {}
             Ok(Some(why)) => {
                 undecided.insert(name.clone(), why.to_owned());
@@ -385,7 +386,7 @@ fn finish_refused(undecided: BTreeMap<Name, String>) {
 /// node is on no node, and opens and holds no removal), and whether any instance does not decode
 /// (it may be on any node). Read only when one of them lacks `compute`.
 async fn read_instances(
-    store: &Store,
+    kv: &impl Kv,
     nodes: &[(Node, u64)],
 ) -> Result<(BTreeMap<Name, Vec<Held>>, bool), ReconcileError> {
     let mut by_node: BTreeMap<Name, Vec<Held>> = BTreeMap::new();
@@ -399,7 +400,7 @@ async fn read_instances(
         .iter()
         .map(|(n, _)| (&n.metadata.name, n.metadata.uid))
         .collect();
-    let (rows, _) = store
+    let (rows, _) = kv
         .read_prefixes(&[crate::keys::all_instances()?])
         .await
         .map_err(crate::membership::not_leader)?;
@@ -438,7 +439,7 @@ struct Read<'a> {
 
 /// The steps of [`compute_once`] for one node. `Some(why)` when nothing can be decided for it.
 async fn one_node(
-    store: &Store,
+    kv: &impl Kv,
     at: Read<'_>,
     now: OffsetDateTime,
     steps: &mut Vec<ComputeStep>,
@@ -461,8 +462,8 @@ async fn one_node(
             && r.forced.is_none()
         {
             let number = r.number;
-            confirm(store).await?;
-            let ended = removal::change(store, name, Role::Compute, |last| {
+            confirm(kv).await?;
+            let ended = removal::change(kv, name, Role::Compute, |last| {
                 let l =
                     last.filter(|l| l.number == number && !l.is_over() && l.forced.is_none())?;
                 Some(Removal {
@@ -503,8 +504,8 @@ async fn one_node(
                 return Ok(Some("its removal numbers of compute are exhausted"));
             };
             let o = Removal::open(number, now);
-            confirm(store).await?;
-            if !open_with_node(store, node, revision, record.as_ref(), &o).await? {
+            confirm(kv).await?;
+            if !open_with_node(kv, node, revision, record.as_ref(), &o).await? {
                 // Its node record or its removal record changed meanwhile: the next round.
                 return Ok(None);
             }
@@ -519,7 +520,7 @@ async fn one_node(
     // 3. Stopped instances leave the node.
     let stopped = held.iter().filter(|h| h.stopped());
     let why = "stopped instance taken off a node whose compute is being removed";
-    let Some(taken) = take_all_off(store, name, number, stopped, false, why, steps).await? else {
+    let Some(taken) = take_all_off(kv, name, number, stopped, false, why, steps).await? else {
         // Changed meanwhile: the next round goes on from what is there.
         return Ok(None);
     };
@@ -537,8 +538,7 @@ async fn one_node(
                 .filter(|h| h.inst.metadata.delete_time.is_some());
             let why = "instance being deleted taken off a node that keeps none, its compute being \
                        removed";
-            let Some(taken) =
-                take_all_off(store, name, number, deleting, false, why, steps).await?
+            let Some(taken) = take_all_off(kv, name, number, deleting, false, why, steps).await?
             else {
                 return Ok(None);
             };
@@ -549,13 +549,13 @@ async fn one_node(
         // moment) cannot end so: it waits for a request or a withdrawal.
         let v1_force = r.forced.is_some() && r.force_at.is_none();
         if left == 0 && !unreadable && reported && off && !v1_force {
-            end(store, name, number, End::Done, now, steps).await?;
+            end(kv, name, number, End::Done, now, steps).await?;
             return Ok(None);
         }
         // 5. A due force starts; what it releases waits for the node's report, at a later round.
         if r.force_due(now) {
-            confirm(store).await?;
-            let started = removal::change(store, name, Role::Compute, |last| {
+            confirm(kv).await?;
+            let started = removal::change(kv, name, Role::Compute, |last| {
                 let l = last.filter(|l| l.number == number && l.force_due(now))?;
                 Some(Removal {
                     force_started: Some(now),
@@ -579,7 +579,7 @@ async fn one_node(
     }
     let running = held.iter().filter(|h| !h.stopped());
     let why = "instance taken off a node after the force of its compute removal";
-    if take_all_off(store, name, number, running, true, why, steps)
+    if take_all_off(kv, name, number, running, true, why, steps)
         .await?
         .is_none()
     {
@@ -590,7 +590,7 @@ async fn one_node(
     if unreadable {
         return Ok(None);
     }
-    end(store, name, number, End::Forced, now, steps).await?;
+    end(kv, name, number, End::Forced, now, steps).await?;
     Ok(None)
 }
 
@@ -599,7 +599,7 @@ async fn one_node(
 /// as read (`last`: at its revision, or absent). Whether it was written (`false`: one of them
 /// changed meanwhile). An answer of unknown outcome is an error: the next round reads again.
 async fn open_with_node(
-    store: &Store,
+    kv: &impl Kv,
     node: &Node,
     revision: u64,
     last: Option<&(u64, Removal)>,
@@ -626,7 +626,7 @@ async fn open_with_node(
         ],
         vec![Operation::Put { key, value }],
     );
-    match store.transact(txn).await {
+    match kv.transact(txn).await {
         Ok(_) => Ok(true),
         Err(StoreError::ConditionFailed { .. }) => Ok(false),
         Err(e) => Err(crate::membership::not_leader(e)),
@@ -637,7 +637,7 @@ async fn open_with_node(
 /// `steps`, in order. How many (`None`: one changed meanwhile, and the rest waits for the next
 /// round).
 async fn take_all_off<'a>(
-    store: &Store,
+    kv: &impl Kv,
     name: &Name,
     number: u64,
     hs: impl Iterator<Item = &'a Held>,
@@ -647,7 +647,7 @@ async fn take_all_off<'a>(
 ) -> Result<Option<usize>, ReconcileError> {
     let mut taken = 0;
     for h in hs {
-        if !take_off(store, h, forced).await? {
+        if !take_off(kv, h, forced).await? {
             return Ok(None);
         }
         taken += 1;
@@ -663,7 +663,7 @@ async fn take_all_off<'a>(
 /// Takes instance `h` off its node ([`Held::released`]), after a confirmation of the leadership,
 /// by compare-and-swap on the revision read. Whether it was written (`false`: it changed since,
 /// for the next round).
-async fn take_off(store: &Store, h: &Held, forced: bool) -> Result<bool, ReconcileError> {
+async fn take_off(kv: &impl Kv, h: &Held, forced: bool) -> Result<bool, ReconcileError> {
     let Ok(value) = serde_json::to_vec(&h.released(forced)) else {
         let new = UNWRITABLE
             .lock()
@@ -677,8 +677,8 @@ async fn take_off(store: &Store, h: &Held, forced: bool) -> Result<bool, Reconci
         }
         return Ok(false);
     };
-    confirm(store).await?;
-    match store
+    confirm(kv).await?;
+    match kv
         .put(h.key.clone(), value, Precondition::Revision(h.revision))
         .await
     {
@@ -691,15 +691,15 @@ async fn take_off(store: &Store, h: &Held, forced: bool) -> Result<bool, Reconci
 /// Ends removal `number` of `compute` on `node` as `how`, after a confirmation of the leadership,
 /// by compare-and-swap on the record as read again (it must still be that removal, open).
 async fn end(
-    store: &Store,
+    kv: &impl Kv,
     node: &Name,
     number: u64,
     how: End,
     now: OffsetDateTime,
     steps: &mut Vec<ComputeStep>,
 ) -> Result<(), ReconcileError> {
-    confirm(store).await?;
-    let ended = removal::change(store, node, Role::Compute, |last| {
+    confirm(kv).await?;
+    let ended = removal::change(kv, node, Role::Compute, |last| {
         let l = last.filter(|l| l.number == number && !l.is_over())?;
         Some(Removal {
             ended: Some((now, how)),
@@ -1163,8 +1163,8 @@ mod tests {
             Some(format!("{RELEASED_MESSAGE}. {WAITS_MESSAGE}").as_str())
         );
         // A round of the controller's passes: `web` goes to n2, `app` waits, its message kept.
-        let world = crate::disks::disks_once(&ctl).await.unwrap().0;
-        crate::scheduler::schedule_once(&ctl, world.as_ref())
+        let world = crate::disks::disks_once(&ctl.sched).await.unwrap().0;
+        crate::scheduler::schedule_once(&ctl.sched, world.as_ref())
             .await
             .unwrap();
         assert_eq!(get_instance(&s, "web").await.status.node, Some(n("n2")));
@@ -1187,8 +1187,8 @@ mod tests {
         );
         // `compute` given back to n1: `app` is placed there again.
         node(&s, "n1", &["compute"], report("active", None, None)).await;
-        let world = crate::disks::disks_once(&ctl).await.unwrap().0;
-        crate::scheduler::schedule_once(&ctl, world.as_ref())
+        let world = crate::disks::disks_once(&ctl.sched).await.unwrap().0;
+        crate::scheduler::schedule_once(&ctl.sched, world.as_ref())
             .await
             .unwrap();
         assert_eq!(get_instance(&s, "app").await.status.node, Some(n("n1")));

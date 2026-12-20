@@ -4,7 +4,9 @@
 //! its node until it is removed.
 //!
 //! The scheduler is a loop of its own on every controller ([`run`], #157 PR B1, owner's decision
-//! Q335 b), started and ended with [`Controller::run_scheduler`]. Each pass confirms the lead
+//! Q335 b), started and ended with [`crate::Controller::run_scheduler`]. It reaches the store only
+//! through the scheduling caller's handle ([`Sched`], #144 S2-4b): its barriers and placements
+//! carry its run and its view's number (the fence, owner's decision Q402 a). Each pass confirms the lead
 //! first, then decides only from a settled view of the nodes and the instances ([`view`]), and
 //! pins every placement to the lead that view was built in. The same pass completes the
 //! operations its view holds as due, beside its placements (#157 PR B2, Q357 b); and after a new
@@ -20,10 +22,11 @@ use tokio::task::JoinSet;
 use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase};
 use torngat_api::node::Node;
+use torngat_seam::Fence;
 use torngat_store::{LeadToken, MAX_LIST, StoreError};
 use uuid::Uuid;
 
-use crate::Controller;
+use crate::Sched;
 use crate::disks::{self, World};
 #[cfg(test)]
 use crate::keys;
@@ -56,13 +59,13 @@ pub enum ScheduleError {
 
 /// Reads every object under a prefix, page by page.
 pub(crate) async fn list_all(
-    store: &impl torngat_store::Kv,
+    kv: &impl torngat_store::Kv,
     prefix: &torngat_store::Prefix,
 ) -> Result<Vec<(torngat_store::Key, torngat_store::Versioned)>, StoreError> {
     let mut out = Vec::new();
     let mut after = None;
     loop {
-        let page = store.list(prefix, after.as_ref(), MAX_LIST).await?;
+        let page = kv.list(prefix, after.as_ref(), MAX_LIST).await?;
         let full = page.len() == MAX_LIST;
         after = page.last().map(|(k, _)| k.clone());
         out.extend(page);
@@ -89,20 +92,17 @@ pub const MAX_INSTANCES_PER_NODE: usize = torngat_proto::sync::MAX_OBJECTS_PER_K
 /// instances placed. `world` is what a disks pass read; without it (an object that does not
 /// decode), instances with disks wait. For tests and passes called directly: the loop takes the
 /// `World` the round hands it.
-pub async fn schedule_once(
-    ctl: &Controller,
-    world: Option<&World>,
-) -> Result<usize, ScheduleError> {
-    schedule_with(ctl, world, MAX_INSTANCES_PER_NODE).await
+pub async fn schedule_once(s: &Sched, world: Option<&World>) -> Result<usize, ScheduleError> {
+    schedule_with(s, world, MAX_INSTANCES_PER_NODE).await
 }
 
 /// [`schedule_once`] with at most `max_per_node` instances on a node.
 async fn schedule_with(
-    ctl: &Controller,
+    s: &Sched,
     world: Option<&World>,
     max_per_node: usize,
 ) -> Result<usize, ScheduleError> {
-    pass(ctl, None, Lane::Given(world), max_per_node, &Instant::now).await
+    pass(s, None, Lane::Given(world), max_per_node, &Instant::now).await
 }
 
 /// The pass of [`schedule_with`] from `nodes`, as [`read_nodes`] read them, instead of the
@@ -110,13 +110,13 @@ async fn schedule_with(
 /// from the view.
 #[cfg(test)]
 async fn schedule_from(
-    ctl: &Controller,
+    s: &Sched,
     nodes: Vec<(Node, u64)>,
     world: Option<&World>,
     max_per_node: usize,
 ) -> Result<usize, ScheduleError> {
     pass(
-        ctl,
+        s,
         Some(nodes),
         Lane::Given(world),
         max_per_node,
@@ -130,8 +130,8 @@ async fn schedule_from(
 /// key ([`crate::node_refs::node_name`]), as everywhere a node is looked up by name. For the
 /// tests, which give a pass an older reading ([`schedule_from`]).
 #[cfg(test)]
-async fn read_nodes(ctl: &Controller) -> Result<Vec<(Node, u64)>, ScheduleError> {
-    Ok(list_all(&ctl.store, &keys::nodes()?)
+async fn read_nodes(s: &Sched) -> Result<Vec<(Node, u64)>, ScheduleError> {
+    Ok(list_all(&s.seam, &keys::nodes()?)
         .await?
         .into_iter()
         .filter_map(|(k, v)| decode_node(&k, &v))
@@ -177,7 +177,7 @@ const PASS_LOG_EVERY: Duration = crate::write_budget::LOG_EVERY;
 #[derive(Debug, Clone)]
 pub(crate) struct Placing(
     Arc<Semaphore>,
-    #[cfg(test)] Arc<std::sync::Mutex<Option<Arc<dyn seam::Seam>>>>,
+    #[cfg(test)] Arc<std::sync::Mutex<Option<Arc<dyn hooks::Placement>>>>,
 );
 
 impl Default for Placing {
@@ -193,13 +193,13 @@ impl Default for Placing {
 /// A test's hold on the scheduler's store writes (spec #157 B, section 12: the store's own hooks
 /// cannot hold one write and answer it at once).
 #[cfg(test)]
-pub(crate) mod seam {
+pub(crate) mod hooks {
     use futures::future::BoxFuture;
 
     /// What a placement's write answers.
     pub(crate) type Answer = Result<super::node_refs::Placed, super::ScheduleError>;
 
-    pub(crate) trait Seam: Send + Sync + std::fmt::Debug {
+    pub(crate) trait Placement: Send + Sync + std::fmt::Debug {
         /// Awaited just before each store write of the scheduler.
         fn before_write(&self) -> BoxFuture<'static, ()>;
         /// Answers a placement in place of its write, `real`, which it may hold or let go.
@@ -212,17 +212,17 @@ pub(crate) mod seam {
 }
 
 impl Placing {
-    /// Puts `seam` on the scheduler's store writes (tests).
+    /// Puts `hook` on the scheduler's store writes (tests).
     #[cfg(test)]
-    pub(crate) fn set_seam(&self, seam: Arc<dyn seam::Seam>) {
+    pub(crate) fn set_hook(&self, hook: Arc<dyn hooks::Placement>) {
         *self
             .1
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(seam);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     #[cfg(test)]
-    fn seam(&self) -> Option<Arc<dyn seam::Seam>> {
+    fn hook(&self) -> Option<Arc<dyn hooks::Placement>> {
         self.1
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -262,7 +262,7 @@ pub(crate) fn outcome(e: &ScheduleError) -> Outcome {
 }
 
 /// [`outcome`] of a store error: definite refusals (`NotLeader` is answered only before the entry
-/// is appended; `Refused`, a handle's list check, before anything is read or written), or unknown
+/// is appended; `Refused`, a handle's list check or its fence, before anything is sent), or unknown
 /// outcomes (`Unavailable`, `Closed`, `Raft`, `Io`, see
 /// [`StoreError::Unavailable`]; `WatchLagged` is no write's answer, and is taken as unknown).
 pub(crate) fn store_outcome(e: &StoreError) -> Outcome {
@@ -293,19 +293,19 @@ enum Lane<'a> {
 
 /// The scheduler's loop (spec #157 B, 4.3): a pass, then at once another if it placed or
 /// completed something, else one after `every`. It runs on every controller; a pass on one that does not lead ends at
-/// its confirmation. When it ends (dropped with [`Controller::run_scheduler`]), the view and its
+/// its confirmation. When it ends (dropped with [`crate::Controller::run_scheduler`]), the view and its
 /// feed are dropped.
-pub(crate) async fn run(ctl: Controller, every: Duration) {
+pub(crate) async fn run(s: Sched, every: Duration) {
     struct Forget(Views);
     impl Drop for Forget {
         fn drop(&mut self) {
             self.0.forget();
         }
     }
-    let _forget = Forget(ctl.views.clone());
+    let _forget = Forget(s.views.clone());
     loop {
         let passed = pass_counted(
-            &ctl,
+            &s,
             None,
             Lane::Handed,
             MAX_INSTANCES_PER_NODE,
@@ -337,13 +337,13 @@ pub(crate) struct Passed {
 
 /// [`pass_counted`]: the number of instances placed.
 async fn pass(
-    ctl: &Controller,
+    s: &Sched,
     nodes: Option<Vec<(Node, u64)>>,
     lane: Lane<'_>,
     max_per_node: usize,
     clock: &(dyn Fn() -> Instant + Sync),
 ) -> Result<usize, ScheduleError> {
-    pass_counted(ctl, nodes, lane, max_per_node, clock)
+    pass_counted(s, nodes, lane, max_per_node, clock)
         .await
         .map(|p| p.placed)
 }
@@ -355,65 +355,62 @@ async fn pass(
 /// the hold after a new lead holds it. `nodes`, if given, are used instead of the view's (a test
 /// gives an older reading); `clock` is the leader's clock, for the paused state and the hold.
 async fn pass_counted(
-    ctl: &Controller,
+    s: &Sched,
     nodes: Option<Vec<(Node, u64)>>,
     lane: Lane<'_>,
     max_per_node: usize,
     clock: &(dyn Fn() -> Instant + Sync),
 ) -> Result<Passed, ScheduleError> {
-    let mut memory = ctl.views.pass().await;
+    let mut memory = s.views.pass().await;
     let began = Instant::now();
     // The gate first (it makes no store call): the confirmation's read index is then taken after
     // every placement call of this controller ended, so a view that holds every change up to it
     // holds every placement that landed.
-    ctl.placing.answered().await;
+    s.placing.answered().await;
     let gated = Instant::now();
     // Nothing before it: no watch, no barrier, no read. On a controller that does not lead it
     // answers at once, from memory; a leader just deposed with placements in flight first waits
     // at the gate for them to end (at most the store's write timeout plus its read timeout), with
     // no store call of its own.
-    let (lead, index) = match confirm(ctl).await {
+    let (lead, index) = match confirm(s).await {
         Ok(confirmed) => confirmed,
         Err(e @ (StoreError::NotLeader { .. } | StoreError::Closed)) => {
-            lost(ctl, &mut memory);
+            lost(s, &mut memory);
             return Err(e.into());
         }
         Err(e) => {
-            ctl.views.drop_view();
+            s.views.drop_view();
             memory.pause.unsettled(clock());
-            return Err(paused(ctl, &mut memory, clock(), e));
+            return Err(paused(s, &mut memory, clock(), e));
         }
     };
     let confirmed = Instant::now();
     if memory.confirmed(&lead, clock()) {
         restart_counts(&mut memory);
     }
-    let number = settled_view(ctl, &lead, index, &mut memory, clock).await?;
+    let number = settled_view(s, &lead, index, &mut memory, clock).await?;
     let counts = &mut memory.counts;
     counts.passes += 1;
     counts.gate += gated - began;
     counts.confirm += confirmed - gated;
     counts.catch_up += confirmed.elapsed();
     // Not held: a completion places nothing. Taken first, so that they run while it places.
-    let due = ctl
-        .views
-        .due(number, &lead, COMPLETE_CAP)
-        .unwrap_or_default();
-    let completing = Completions::start(ctl, due);
-    let placed = match held(ctl, &mut memory, number, clock) {
+    let due = s.views.due(number, &lead, COMPLETE_CAP).unwrap_or_default();
+    let completing = Completions::start(s, due);
+    let placed = match held(s, &mut memory, number, clock) {
         Some(since) => {
             let waiting = SchedulerState::Paused {
                 reason: view::WAITING_FOR_NODES,
                 since,
                 tries: 0,
             };
-            ctl.views.set_state(waiting, clock());
+            s.views.set_state(waiting, clock());
             Ok(0)
         }
         None => {
-            ctl.views.set_state(SchedulerState::Placing, clock());
+            s.views.set_state(SchedulerState::Placing, clock());
             place(
-                ctl,
+                s,
                 lead,
                 number,
                 nodes,
@@ -444,15 +441,13 @@ async fn pass_counted(
 /// view `number` that takes instances was not heard since the lead began, which was less than
 /// the hold ago. Since when it holds, if it does. It delays placements, never widens them.
 fn held(
-    ctl: &Controller,
+    s: &Sched,
     memory: &mut Memory,
     number: u64,
     clock: &(dyn Fn() -> Instant + Sync),
 ) -> Option<Instant> {
-    let (Some(limit), Some(hold)) = (
-        ctl.placement_hold,
-        memory.lead.as_mut().map(|l| &mut l.hold),
-    ) else {
+    let (Some(limit), Some(hold)) = (s.placement_hold, memory.lead.as_mut().map(|l| &mut l.hold))
+    else {
         return None;
     };
     if hold.is_over() {
@@ -461,13 +456,13 @@ fn held(
     // The view gone since (replaced by its feed's end): its nodes cannot be counted, so the hold
     // is decided by its time alone, and not ended (the next pass, from a new view, ends it).
     // Either way nothing is placed from a gone view.
-    let Some(takers) = ctl.views.takers(number) else {
+    let Some(takers) = s.views.takers(number) else {
         return (clock().saturating_duration_since(hold.since) < limit).then_some(hold.since);
     };
     let unheard = takers
         .iter()
         .filter(|u| {
-            ctl.live
+            s.live
                 .last_heard(**u)
                 .is_none_or(|heard| heard < hold.since)
         })
@@ -481,7 +476,7 @@ fn held(
 
 /// The placements of a pass (spec #157 B, 4.3 from step 4), from the view `number` of `lead`.
 async fn place(
-    ctl: &Controller,
+    s: &Sched,
     lead: LeadToken,
     number: u64,
     nodes: Option<Vec<(Node, u64)>>,
@@ -493,7 +488,7 @@ async fn place(
     let world = match lane {
         Lane::Given(w) => w,
         Lane::Handed => {
-            handed = ctl.views.take_world(&lead);
+            handed = s.views.take_world(&lead);
             handed.as_ref()
         }
     };
@@ -506,7 +501,7 @@ async fn place(
             count,
             pending,
         },
-    )) = ctl.views.snapshot(number, nodes)
+    )) = s.views.snapshot(number, nodes)
     else {
         return Ok(0);
     };
@@ -521,7 +516,7 @@ async fn place(
         .map(|w| w.instances.iter().map(|i| i.metadata.uid).collect())
         .unwrap_or_default();
     let mut burst = Burst {
-        ctl,
+        s,
         nodes: &nodes,
         world,
         lead,
@@ -537,7 +532,7 @@ async fn place(
         while burst.writes.len() >= WINDOW {
             burst.settle().await;
         }
-        if burst.failed.is_some() || !ctl.store.believes_leader() {
+        if burst.failed.is_some() || !s.seam.view().believes_leader() {
             break;
         }
         let no_disks = inst.spec.boot_disk.is_none() && inst.spec.disks.is_empty();
@@ -546,7 +541,7 @@ async fn place(
             Some(w) if listed.contains(&inst.metadata.uid) => match disks::needs(w, &inst) {
                 Ok(n) => n,
                 Err(problem) => {
-                    disks::tell(ctl, &inst, &problem).await?;
+                    disks::tell(s, &inst, &problem).await?;
                     continue;
                 }
             },
@@ -556,7 +551,7 @@ async fn place(
         let mem = inst.spec.memory_mib;
         let Some(pos) = burst.cands.best(mem, |p| {
             // Liveness is asked now, for this decision, and not kept from before.
-            ctl.live.is_live(nodes[p].0.metadata.uid) && volumes_ok(world, &needs, &nodes[p].0)
+            s.live.is_live(nodes[p].0.metadata.uid) && volumes_ok(world, &needs, &nodes[p].0)
         }) else {
             continue;
         };
@@ -567,9 +562,9 @@ async fn place(
         // follows goes into the window like any other, so one instance's placement may still be
         // in flight while the next instance's `attach_all` runs.
         if let (Some(w), false) = (world, no_disks)
-            && let Err(problem) = disks::attach_all(ctl, w, &inst, (name, uid)).await
+            && let Err(problem) = disks::attach_all(s, w, &inst, (name, uid)).await
         {
-            disks::tell(ctl, &inst, &problem).await?;
+            disks::tell(s, &inst, &problem).await?;
             continue;
         }
         let mut inst = Instance::clone(&inst);
@@ -601,8 +596,8 @@ async fn place(
 
 /// The lead is over: the view, its feed, the `World` and the state are dropped, and the paused
 /// state and the hold start again (a pause or a hold of the next lead is its own).
-fn lost(ctl: &Controller, memory: &mut Memory) {
-    ctl.views.forget();
+fn lost(s: &Sched, memory: &mut Memory) {
+    s.views.forget();
     memory.pause = view::Pause::default();
     memory.lead = None;
     restart_counts(memory);
@@ -619,36 +614,34 @@ fn restart_counts(memory: &mut Memory) {
 /// The pass's own confirmation of the lead: the lead it confirmed, and the confirmation's read
 /// index (every write answered before it, the earlier passes' placements included, is at or
 /// below it).
-async fn confirm(ctl: &Controller) -> Result<(LeadToken, u64), StoreError> {
-    let index = ctl.store.confirm_leader_index().await?;
-    Ok((ctl.store.lead_token()?, index))
+async fn confirm(s: &Sched) -> Result<(LeadToken, u64), StoreError> {
+    let index = s.seam.confirm_leader_index().await?;
+    Ok((s.seam.lead_token().await?, index))
 }
 
 /// The number of a settled view of `lead` that holds every change up to `index`, the pass's
 /// confirmation: the one held, once its feed has caught up, or one built now (spec 4.2, 4.3
 /// step 3).
 async fn settled_view(
-    ctl: &Controller,
+    s: &Sched,
     lead: &LeadToken,
     index: u64,
     memory: &mut Memory,
     clock: &(dyn Fn() -> Instant + Sync),
 ) -> Result<u64, ScheduleError> {
-    let why = match ctl.views.settled(lead) {
+    let why = match s.views.settled(lead) {
         Ok(number) => {
             let by = tokio::time::Instant::now() + torngat_store::READ_TIMEOUT;
-            if ctl.views.synced(number, index, by).await {
+            if s.views.synced(number, index, by).await {
                 return Ok(number);
             }
             // Its feed may have unsettled it meanwhile (a lag, an end): that reason holds.
-            ctl.views
-                .unsettle(number, Why::Behind)
-                .unwrap_or(Why::Behind)
+            s.views.unsettle(number, Why::Behind).unwrap_or(Why::Behind)
         }
         Err(why) => why,
     };
     memory.pause.unsettled(clock());
-    match view::build(ctl, lead).await {
+    match view::build(s, lead).await {
         Ok(number) => {
             memory.settles.count(why);
             tracing::info!(why = ?why, settles = %memory.settles, "the scheduler's view was built");
@@ -658,23 +651,32 @@ async fn settled_view(
             Ok(number)
         }
         Err(ScheduleError::Store(e @ (StoreError::NotLeader { .. } | StoreError::Closed))) => {
-            lost(ctl, memory);
+            lost(s, memory);
             Err(e.into())
         }
-        Err(ScheduleError::Store(e)) => Err(paused(ctl, memory, clock(), e)),
+        Err(ScheduleError::Store(e)) => Err(paused(s, memory, clock(), e)),
         Err(e) => Err(e),
     }
 }
 
 /// A build of the view (or the confirmation before it) failed with `e` at `now`: the scheduler
-/// is paused, and says so when a line is due.
-fn paused(ctl: &Controller, memory: &mut Memory, now: Instant, e: StoreError) -> ScheduleError {
+/// is paused, and says so when a line is due. A refusal of the handle (`StoreError::Refused`) is
+/// its fence's, not a store that does not answer (#144 S2-4b): it is paused the same way, and its
+/// line says so.
+fn paused(s: &Sched, memory: &mut Memory, now: Instant, e: StoreError) -> ScheduleError {
     memory.settles.failed += 1;
     let (state, line) = memory.pause.failed(now);
-    ctl.views.set_state(state, now);
+    s.views.set_state(state, now);
     if let Some(line) = line {
-        log(line, view::STORE_UNANSWERED, &memory.settles);
-        tracing::warn!(error = %e, "the scheduler's view could not be built");
+        if matches!(e, StoreError::Refused(_)) {
+            log(line, view::FENCE_REFUSED, &memory.settles);
+            tracing::warn!(error = %e,
+                "the scheduling handle refused the view's barrier: its fence (run replaced, or a \
+                 later barrier asked) or its lists");
+        } else {
+            log(line, view::STORE_UNANSWERED, &memory.settles);
+            tracing::warn!(error = %e, "the scheduler's view could not be built");
+        }
     }
     ScheduleError::NotSettled(e)
 }
@@ -795,7 +797,7 @@ enum Answer {
 
 /// The placements of one pass, and their writes in flight.
 struct Burst<'a> {
-    ctl: &'a Controller,
+    s: &'a Sched,
     nodes: &'a [(Node, u64)],
     world: Option<&'a World>,
     /// The lead every placement is pinned to, and the view decided from.
@@ -819,7 +821,7 @@ struct Burst<'a> {
 impl Drop for Burst<'_> {
     fn drop(&mut self) {
         if !self.writes.is_empty() {
-            self.ctl.views.unsettle(self.number, Why::Dropped);
+            self.s.views.unsettle(self.number, Why::Dropped);
         }
         self.counts.left_in_flight += self.writes.len() as u64;
         self.counts.decide += self.deciding.elapsed();
@@ -832,31 +834,37 @@ impl Burst<'_> {
     /// [`WINDOW`] in flight, on the condition that its node's record is still at `node_rev`
     /// (#181, Q182 a); a first try whose node's record changed reads that record again.
     async fn write(&mut self, node_rev: u64, w: Write) {
-        let permit = self.ctl.placing.permit().await;
-        let store = self.ctl.store.clone();
+        let permit = self.s.placing.permit().await;
+        let seam = self.s.seam.clone();
         let name = self.nodes[w.pos].0.metadata.name.clone();
         let lead = self.lead;
+        let fence = Fence {
+            run: self.s.run,
+            view: self.number,
+        };
         #[cfg(test)]
-        let seam = self.ctl.placing.seam();
+        let hook = self.s.placing.hook();
         self.writes.spawn(async move {
             let _permit = permit;
             let at = (w.key.clone(), w.rev);
             let real = {
-                let (store, name, value) = (store.clone(), name.clone(), w.value.clone());
-                async move { node_refs::place_in(&store, &lead, &name, node_rev, at, value).await }
+                let (seam, name, value) = (seam.clone(), name.clone(), w.value.clone());
+                async move {
+                    node_refs::place_in(&seam, &lead, fence, &name, node_rev, at, value).await
+                }
             };
             #[cfg(test)]
-            let real: futures::future::BoxFuture<'static, seam::Answer> = match &seam {
-                Some(s) => {
-                    s.before_write().await;
-                    s.place(Box::pin(real))
+            let real: futures::future::BoxFuture<'static, hooks::Answer> = match &hook {
+                Some(h) => {
+                    h.before_write().await;
+                    h.place(Box::pin(real))
                 }
                 None => Box::pin(real),
             };
             let answer = match real.await {
                 Ok(Placed::Done) => Ok(Answer::Done),
                 Ok(Placed::NodeChanged) if w.again => Ok(Answer::NodeRead(
-                    node_refs::read_node(&store, &name)
+                    node_refs::read_node(&seam, &name)
                         .await
                         .map(|read| read.map(Box::new)),
                 )),
@@ -881,7 +889,7 @@ impl Burst<'_> {
             // Its write may have been sent: unknown, its room unknown too (kept).
             Err(e) => {
                 self.counts.unknown += 1;
-                self.ctl.views.unsettle(self.number, Why::Unknown);
+                self.s.views.unsettle(self.number, Why::Unknown);
                 self.failed.get_or_insert(e.into());
                 return;
             }
@@ -916,11 +924,17 @@ impl Burst<'_> {
             }
             Err(e) => {
                 let unknown = outcome(&e) == Outcome::Unknown;
+                // Refused by the handle: the fence (the view is not the current one) or a list
+                // (a bug). Its room is given back; the next pass builds a view again (#144 S2-4b).
+                let refused = matches!(e, ScheduleError::Store(StoreError::Refused(_)));
                 self.failed.get_or_insert(e);
                 if unknown {
                     self.counts.unknown += 1;
-                    self.ctl.views.unsettle(self.number, Why::Unknown);
+                    self.s.views.unsettle(self.number, Why::Unknown);
                     return;
+                }
+                if refused {
+                    self.s.views.unsettle(self.number, Why::Refused);
                 }
                 None
             }
@@ -930,7 +944,7 @@ impl Burst<'_> {
         if let Some((n, r)) = read
             && self.failed.is_none()
             && n.metadata.uid == uid
-            && self.cands.takes_now(&n, self.ctl.live.is_live(uid), w.mem)
+            && self.cands.takes_now(&n, self.s.live.is_live(uid), w.mem)
             && volumes_ok(self.world, &w.needs, &n)
         {
             self.cands.assume(w.pos, w.mem);
@@ -1006,6 +1020,7 @@ mod tests {
     use torngat_store::Precondition;
 
     use super::*;
+    use crate::Controller;
     use crate::node_index::tests::{instance, n, store};
 
     /// A node holds at most so many instances: a full node gets no more, the others wait.
@@ -1040,9 +1055,13 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 2);
-        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 0, "full");
-        assert_eq!(schedule_with(&ctl, None, 3).await.unwrap(), 1);
+        assert_eq!(schedule_with(ctl.sched(), None, 2).await.unwrap(), 2);
+        assert_eq!(
+            schedule_with(ctl.sched(), None, 2).await.unwrap(),
+            0,
+            "full"
+        );
+        assert_eq!(schedule_with(ctl.sched(), None, 3).await.unwrap(), 1);
         store.shutdown().await.unwrap();
     }
 
@@ -1082,7 +1101,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 0, "not placed");
+        assert_eq!(
+            schedule_with(ctl.sched(), None, 2).await.unwrap(),
+            0,
+            "not placed"
+        );
         let nowhere = store.get(&ikey("nowhere")).await.unwrap().unwrap();
         let nowhere: Instance = serde_json::from_slice(&nowhere.value).unwrap();
         assert_eq!(nowhere.status.node, None);
@@ -1093,7 +1116,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 1);
+        assert_eq!(schedule_with(ctl.sched(), None, 2).await.unwrap(), 1);
         store.shutdown().await.unwrap();
     }
 
@@ -1161,7 +1184,7 @@ mod tests {
     async fn view_built(ctl: &Controller) {
         ctl.store.confirm_leader().await.unwrap();
         let lead = ctl.store.lead_token().unwrap();
-        view::build(ctl, &lead).await.unwrap();
+        view::build(&ctl.sched, &lead).await.unwrap();
     }
 
     /// #167 PR 5: a node made `ineligible` gets no new instance, and the instance it has stays on
@@ -1173,11 +1196,11 @@ mod tests {
         put_node(&ctl, "n1", closed).await;
         put_instance(&ctl, "kept", instance("kept", Some("n1"), &[])).await;
         put_instance(&ctl, "new", instance("new", None, &[])).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 0);
         assert_eq!(on(&ctl, "new").await, None);
         assert_eq!(on(&ctl, "kept").await, Some(n("n1")));
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 1);
         assert_eq!(on(&ctl, "new").await, Some(n("n1")));
         ctl.store.shutdown().await.unwrap();
     }
@@ -1191,10 +1214,10 @@ mod tests {
         let closed = json!({"roles": ["compute"], "role_placement": {"compute": "ineligible"}});
         put_node(&ctl, "n1", closed).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 0);
         assert_eq!(on(&ctl, "a").await, None);
         put_node(&ctl, "n2", json!({"roles": ["compute"]})).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 1);
         assert_eq!(on(&ctl, "a").await, Some(n("n2")));
         ctl.store.shutdown().await.unwrap();
     }
@@ -1208,10 +1231,10 @@ mod tests {
         let unknown = json!({"roles": ["compute"], "placement": "draining"});
         put_node(&ctl, "n1", unknown).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 0);
         assert_eq!(on(&ctl, "a").await, None);
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 1);
         assert_eq!(on(&ctl, "a").await, Some(n("n1")));
         ctl.store.shutdown().await.unwrap();
     }
@@ -1225,10 +1248,10 @@ mod tests {
         let key = keys::node(&n("n1")).unwrap();
         ctl.store.delete(key, Precondition::None).await.unwrap();
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 0);
         assert_eq!(on(&ctl, "a").await, None);
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 1);
         assert_eq!(on(&ctl, "a").await, Some(n("n1")));
         ctl.store.shutdown().await.unwrap();
     }
@@ -1248,7 +1271,7 @@ mod tests {
         v["status"]["phase"] = json!("stopped");
         v["spec"]["power_state"] = json!("running");
         put_instance(&ctl, "vm", serde_json::to_vec(&v).unwrap()).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 0);
         assert_eq!(on(&ctl, "vm").await, Some(n("n1")));
         ctl.store.shutdown().await.unwrap();
     }
@@ -1265,7 +1288,7 @@ mod tests {
         let before = ctl.store.get(&key).await.unwrap().unwrap();
         view_built(&ctl).await;
         let writes = ctl.store.op_counts().1;
-        let placed = schedule_once(&ctl, None).await.unwrap() == 1;
+        let placed = schedule_once(ctl.sched(), None).await.unwrap() == 1;
         let after = ctl.store.get(&key).await.unwrap().unwrap();
         assert_eq!(
             (after.revision, &after.value),
@@ -1386,9 +1409,9 @@ mod tests {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        let read = read_nodes(&ctl).await.unwrap();
+        let read = read_nodes(ctl.sched()).await.unwrap();
         put_node(&ctl, "n1", json!({"roles": []})).await;
-        assert_eq!(schedule_from(&ctl, read, None, 2).await.unwrap(), 0);
+        assert_eq!(schedule_from(ctl.sched(), read, None, 2).await.unwrap(), 0);
         assert_eq!(on(&ctl, "a").await, None);
         assert_eq!(on_uid(&ctl, "a").await, None);
         ctl.store.shutdown().await.unwrap();
@@ -1401,7 +1424,7 @@ mod tests {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        let read = read_nodes(&ctl).await.unwrap();
+        let read = read_nodes(ctl.sched()).await.unwrap();
         let key = keys::node(&n("n1")).unwrap();
         let v = ctl.store.get(&key).await.unwrap().unwrap();
         let mut node: Node = serde_json::from_slice(&v.value).unwrap();
@@ -1414,7 +1437,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(schedule_from(&ctl, read, None, 2).await.unwrap(), 0);
+        assert_eq!(schedule_from(ctl.sched(), read, None, 2).await.unwrap(), 0);
         assert_eq!(on(&ctl, "a").await, None);
         ctl.store.shutdown().await.unwrap();
     }
@@ -1427,7 +1450,7 @@ mod tests {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        let read = read_nodes(&ctl).await.unwrap();
+        let read = read_nodes(ctl.sched()).await.unwrap();
         put_node_reporting(
             &ctl,
             "n1",
@@ -1435,7 +1458,7 @@ mod tests {
             json!({"state": "active", "instances": 0}),
         )
         .await;
-        assert_eq!(schedule_from(&ctl, read, None, 2).await.unwrap(), 1);
+        assert_eq!(schedule_from(ctl.sched(), read, None, 2).await.unwrap(), 1);
         assert_eq!(on(&ctl, "a").await, Some(n("n1")));
         assert_eq!(
             on_uid(&ctl, "a").await,
@@ -1470,14 +1493,14 @@ mod tests {
         for name in ["a", "b", "c"] {
             put_instance(&ctl, name, instance(name, None, &[])).await;
         }
-        let read = read_nodes(&ctl).await.unwrap();
+        let read = read_nodes(ctl.sched()).await.unwrap();
         view_built(&ctl).await;
         let writes = ctl.store.op_counts().1;
         let held = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         ctl.store.stall_apply_until(held).unwrap();
         let pass = tokio::spawn({
             let ctl = ctl.clone();
-            async move { schedule_from(&ctl, read, None, 1000).await.unwrap() }
+            async move { schedule_from(ctl.sched(), read, None, 1000).await.unwrap() }
         });
         let by = held - std::time::Duration::from_secs(1);
         assert!(
@@ -1505,7 +1528,7 @@ mod tests {
         for name in &names {
             put_instance(&ctl, name, instance(name, None, &[])).await;
         }
-        let read = read_nodes(&ctl).await.unwrap();
+        let read = read_nodes(ctl.sched()).await.unwrap();
         // The removal's mark (as `a_placement_racing_a_removal_is_refused`).
         let key = keys::node(&n("n1")).unwrap();
         let v = ctl.store.get(&key).await.unwrap().unwrap();
@@ -1526,7 +1549,7 @@ mod tests {
         ctl.store.stall_apply_until(held).unwrap();
         let pass = tokio::spawn({
             let ctl = ctl.clone();
-            async move { schedule_from(&ctl, read, None, 1000).await.unwrap() }
+            async move { schedule_from(ctl.sched(), read, None, 1000).await.unwrap() }
         });
         let by = held - std::time::Duration::from_secs(1);
         assert!(
@@ -1675,7 +1698,7 @@ mod tests {
             }
             let pass = tokio::spawn({
                 let ctl = ctl.clone();
-                async move { schedule_with(&ctl, None, BURST_MAX).await }
+                async move { schedule_with(ctl.sched(), None, BURST_MAX).await }
             });
             let by = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             assert!(
@@ -1692,7 +1715,7 @@ mod tests {
             // Passes again until nothing is left (the first ones may still meet writes of the
             // stopped one that land).
             for _ in 0..10 {
-                if schedule_with(&ctl, None, BURST_MAX).await.unwrap() == 0 {
+                if schedule_with(ctl.sched(), None, BURST_MAX).await.unwrap() == 0 {
                     break;
                 }
             }
@@ -1793,7 +1816,7 @@ mod tests {
             first.stall_apply_until(held).unwrap();
             let pass = tokio::spawn({
                 let old = old.clone();
-                async move { schedule_with(&old, None, BURST_MAX).await }
+                async move { schedule_with(old.sched(), None, BURST_MAX).await }
             });
             let by = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             assert!(
@@ -1816,7 +1839,7 @@ mod tests {
                     new.live.touch(&crate::node_index::tests::caller(name));
                 }
                 // Its first reads can be refused while it takes over.
-                if let Ok(0) = schedule_with(&new, None, BURST_MAX).await {
+                if let Ok(0) = schedule_with(new.sched(), None, BURST_MAX).await {
                     let mut all = true;
                     for i in 0..BURST {
                         let key = crate::node_index::tests::ikey(&format!("i{i:03}"));
@@ -1867,12 +1890,12 @@ mod tests {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        let read = read_nodes(&ctl).await.unwrap();
-        let in_flight = ctl.placing.permit().await.unwrap();
+        let read = read_nodes(ctl.sched()).await.unwrap();
+        let in_flight = ctl.sched.placing.permit().await.unwrap();
         let reads = ctl.store.op_counts().0;
         let pass = tokio::spawn({
             let ctl = ctl.clone();
-            async move { schedule_from(&ctl, read, None, 1000).await.unwrap() }
+            async move { schedule_from(ctl.sched(), read, None, 1000).await.unwrap() }
         });
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(ctl.store.op_counts().0, reads, "instances read");
@@ -1898,7 +1921,7 @@ mod tests {
         put_instance(&ctl, "a", instance("a", None, &[])).await;
         let key = crate::node_index::tests::ikey("a");
         let rev = ctl.store.get(&key).await.unwrap().unwrap().revision;
-        let nodes = read_nodes(&ctl).await.unwrap();
+        let nodes = read_nodes(ctl.sched()).await.unwrap();
         let writes = ctl.store.op_counts().1;
         let held = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         ctl.store.stall_apply_until(held).unwrap();
@@ -1943,7 +1966,7 @@ mod tests {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        let read = read_nodes(&ctl).await.unwrap();
+        let read = read_nodes(ctl.sched()).await.unwrap();
         put_node_reporting(
             &ctl,
             "n1",
@@ -1953,7 +1976,7 @@ mod tests {
         .await;
         view_built(&ctl).await;
         let writes = ctl.store.op_counts().1;
-        assert_eq!(schedule_from(&ctl, read, None, 1).await.unwrap(), 1);
+        assert_eq!(schedule_from(ctl.sched(), read, None, 1).await.unwrap(), 1);
         // The refused write and the one tried again.
         assert_eq!(ctl.store.op_counts().1 - writes, 2);
         assert_eq!(on(&ctl, "a").await, Some(n("n1")));
@@ -1971,15 +1994,15 @@ mod tests {
         }
     }
 
-    impl seam::Seam for Answers {
+    impl hooks::Placement for Answers {
         fn before_write(&self) -> futures::future::BoxFuture<'static, ()> {
             Box::pin(async {})
         }
 
         fn place(
             &self,
-            real: futures::future::BoxFuture<'static, seam::Answer>,
-        ) -> futures::future::BoxFuture<'static, seam::Answer> {
+            real: futures::future::BoxFuture<'static, hooks::Answer>,
+        ) -> futures::future::BoxFuture<'static, hooks::Answer> {
             match self.0.lock().unwrap().pop_front() {
                 Some(answer) => Box::pin(async move { Ok(answer) }),
                 None => real,
@@ -1999,7 +2022,7 @@ mod tests {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        let read = read_nodes(&ctl).await.unwrap();
+        let read = read_nodes(ctl.sched()).await.unwrap();
         put_node_reporting(
             &ctl,
             "n1",
@@ -2008,8 +2031,8 @@ mod tests {
         )
         .await;
         view_built(&ctl).await;
-        assert_eq!(schedule_from(&ctl, read, None, 2).await.unwrap(), 1);
-        let first = ctl.views.pass().await.counts;
+        assert_eq!(schedule_from(ctl.sched(), read, None, 2).await.unwrap(), 1);
+        let first = ctl.sched.views.pass().await.counts;
         assert_eq!(
             (
                 first.passes,
@@ -2040,12 +2063,14 @@ mod tests {
         due["status"]["pending_operation"] = json!(Uuid::now_v7());
         put_instance(&ctl, "d", serde_json::to_vec(&due).unwrap()).await;
         put_instance(&ctl, "b", instance("b", None, &[])).await;
-        ctl.placing.set_seam(Answers::of([Placed::ObjectChanged]));
-        let passed = pass_counted(&ctl, None, Lane::Given(None), 2, &Instant::now)
+        ctl.sched
+            .placing
+            .set_hook(Answers::of([Placed::ObjectChanged]));
+        let passed = pass_counted(ctl.sched(), None, Lane::Given(None), 2, &Instant::now)
             .await
             .unwrap();
         assert_eq!((passed.placed, passed.completed), (0, 1));
-        let second = ctl.views.pass().await.counts;
+        let second = ctl.sched.views.pass().await.counts;
         assert_eq!(
             (
                 second.passes,
@@ -2059,10 +2084,11 @@ mod tests {
             "{second:?}"
         );
         // `b` again: refused because its node changed, read again, tried again, refused again.
-        ctl.placing
-            .set_seam(Answers::of([Placed::NodeChanged, Placed::NodeChanged]));
-        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 0);
-        let third = ctl.views.pass().await.counts;
+        ctl.sched
+            .placing
+            .set_hook(Answers::of([Placed::NodeChanged, Placed::NodeChanged]));
+        assert_eq!(schedule_with(ctl.sched(), None, 2).await.unwrap(), 0);
+        let third = ctl.sched.views.pass().await.counts;
         assert_eq!(
             (
                 third.passes,
@@ -2090,15 +2116,15 @@ mod tests {
         release: Arc<tokio::sync::Notify>,
     }
 
-    impl seam::Seam for HoldAfterWindow {
+    impl hooks::Placement for HoldAfterWindow {
         fn before_write(&self) -> futures::future::BoxFuture<'static, ()> {
             Box::pin(async {})
         }
 
         fn place(
             &self,
-            real: futures::future::BoxFuture<'static, seam::Answer>,
-        ) -> futures::future::BoxFuture<'static, seam::Answer> {
+            real: futures::future::BoxFuture<'static, hooks::Answer>,
+        ) -> futures::future::BoxFuture<'static, hooks::Answer> {
             if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < WINDOW {
                 return real;
             }
@@ -2124,12 +2150,12 @@ mod tests {
             put_instance(&ctl, &name, instance(&name, None, &[])).await;
         }
         let seam = Arc::new(HoldAfterWindow::default());
-        ctl.placing.set_seam(seam.clone());
+        ctl.sched.placing.set_hook(seam.clone());
         tokio::select! {
-            ended = schedule_with(&ctl, None, WINDOW + 1) => panic!("not held: {ended:?}"),
+            ended = schedule_with(ctl.sched(), None, WINDOW + 1) => panic!("not held: {ended:?}"),
             () = seam.has.notified() => {}
         }
-        let counts = ctl.views.pass().await.counts;
+        let counts = ctl.sched.views.pass().await.counts;
         assert!(counts.placed >= 1, "{counts:?}");
         // Every write is answered and taken, or left in flight: the held one at least.
         assert!(counts.left_in_flight >= 1, "{counts:?}");
@@ -2141,7 +2167,7 @@ mod tests {
         assert!(counts.decide > Duration::ZERO, "{counts:?}");
         seam.release.notify_one();
         // The next pass waits at its gate for the held write.
-        schedule_with(&ctl, None, WINDOW + 1).await.unwrap();
+        schedule_with(ctl.sched(), None, WINDOW + 1).await.unwrap();
         for i in 0..=WINDOW {
             assert_eq!(on(&ctl, &format!("p{i:03}")).await, Some(n("n1")), "{i}");
         }
@@ -2152,11 +2178,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lost_lead_starts_the_counts_again() {
         let (_dir, ctl) = controller().await;
-        let mut memory = ctl.views.pass().await;
+        let mut memory = ctl.sched.views.pass().await;
         memory.counts.passes = 4;
         memory.counts.placed = 2;
         let before = Instant::now();
-        lost(&ctl, &mut memory);
+        lost(&ctl.sched, &mut memory);
         assert_eq!(memory.counts, view::PassCounts::default());
         // The next line's window begins at the loss, not before it.
         memory.counts.passes = 1;
@@ -2171,7 +2197,7 @@ mod tests {
     /// that write is, and waits for its answer.
     #[derive(Default)]
     struct HoldFirst {
-        held: std::sync::Mutex<Option<futures::future::BoxFuture<'static, seam::Answer>>>,
+        held: std::sync::Mutex<Option<futures::future::BoxFuture<'static, hooks::Answer>>>,
         taken: std::sync::atomic::AtomicBool,
         landed: std::sync::atomic::AtomicBool,
     }
@@ -2182,7 +2208,7 @@ mod tests {
         }
     }
 
-    impl seam::Seam for HoldFirst {
+    impl hooks::Placement for HoldFirst {
         fn before_write(&self) -> futures::future::BoxFuture<'static, ()> {
             let held = self.held.lock().unwrap().take();
             let landed = held.is_some();
@@ -2198,8 +2224,8 @@ mod tests {
 
         fn place(
             &self,
-            real: futures::future::BoxFuture<'static, seam::Answer>,
-        ) -> futures::future::BoxFuture<'static, seam::Answer> {
+            real: futures::future::BoxFuture<'static, hooks::Answer>,
+        ) -> futures::future::BoxFuture<'static, hooks::Answer> {
             if self.taken.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return real;
             }
@@ -2237,17 +2263,17 @@ mod tests {
             put_instance(&ctl, name, instance(name, None, &[])).await;
         }
         let seam = Arc::new(HoldFirst::default());
-        ctl.placing.set_seam(seam.clone());
-        let first = schedule_with(&ctl, None, 1000).await;
+        ctl.sched.placing.set_hook(seam.clone());
+        let first = schedule_with(ctl.sched(), None, 1000).await;
         assert!(
             matches!(first, Err(ScheduleError::Store(StoreError::Unavailable))),
             "{first:?}"
         );
-        let counts = ctl.views.pass().await.counts;
+        let counts = ctl.sched.views.pass().await.counts;
         assert_eq!((counts.placed, counts.unknown), (0, 1), "{counts:?}");
         assert_eq!(on(&ctl, "a").await, None, "held");
         ctl.live.touch(&crate::node_index::tests::caller("n2"));
-        schedule_with(&ctl, None, 1000).await.unwrap();
+        schedule_with(ctl.sched(), None, 1000).await.unwrap();
         assert!(
             seam.landed.load(std::sync::atomic::Ordering::SeqCst),
             "the held write was let through"
@@ -2271,9 +2297,9 @@ mod tests {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 1);
         let (reads, writes) = ctl.store.op_counts();
-        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 0);
         assert_eq!(ctl.store.op_counts(), (reads, writes), "no read, no write");
         ctl.store.shutdown().await.unwrap();
     }

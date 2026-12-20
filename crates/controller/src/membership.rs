@@ -587,7 +587,7 @@ async fn promotable_now(store: &Store, id: NodeId) -> Result<bool, ReconcileErro
 }
 
 /// Confirms that this replica leads ([`ReconcileError::NotLeader`] when it does not).
-pub(crate) async fn confirm(store: &Store) -> Result<(), ReconcileError> {
+pub(crate) async fn confirm(store: &impl torngat_store::Kv) -> Result<(), ReconcileError> {
     store.confirm_leader().await.map_err(not_leader)
 }
 
