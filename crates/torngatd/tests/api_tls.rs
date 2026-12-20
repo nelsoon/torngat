@@ -134,8 +134,11 @@ fn init_takes_a_key_fingerprint_and_writes_no_secret() {
         let o = init(extra);
         assert!(!o.status.success(), "{extra:?}");
         let said = String::from_utf8_lossy(&o.stderr);
+        // Armour is refused before parsing (#257); anything else by the fingerprint check.
         assert!(
-            said.contains("--admin-key") || said.contains("not a key fingerprint"),
+            said.contains("PEM armour")
+                || said.contains("--admin-key")
+                || said.contains("not a key fingerprint"),
             "{extra:?}: {said}"
         );
         assert!(
