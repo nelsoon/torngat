@@ -791,7 +791,7 @@ pub async fn run_kept<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 } => {
                     tracing::debug!(controller = %addr, leader = ?r.leader, address = ?r.address,
                         "this controller does not lead");
-                    if let (true, Some(a)) = (followed, r.address) {
+                    if followed && let Some(a) = r.address {
                         named = Some((r.leader, a, None));
                     }
                 }

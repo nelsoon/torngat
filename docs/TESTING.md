@@ -180,11 +180,15 @@ the controller's, and raise the open-file limit (`ulimit -n 65536`) on both side
 `--api` is an API address (`host:port`), repeated for each controller (`torngat member list`
 shows them). A call goes to the address that served the last one; where it cannot connect, or is
 answered with a redirect (that controller does not lead), it tries the next address given, never
-the redirect's target. A call served that way is counted and timed as `api.<call>.moved`, apart
+the redirect's target; a connection that takes more than 5 s (TCP, TLS) counts as one that could
+not be made. A call served that way is counted and timed as `api.<call>.moved`, apart
 from `api.<call>`, which keeps the timings of a leader's own answers; the calls after it go
 straight to the address that served it. A request whose connection fails once it may have been
 sent is not tried again elsewhere (it may have been done): it counts as an error
-(`api.<call>.err.0`). With one `--api` that does not lead, every call fails with the redirect.
+(`api.<call>.err.0`), and the next call starts at the next address. Any other answer ends the
+call where it was given: during an election a controller that knows no leader answers `503`,
+which is not tried elsewhere and shows as `api.<call>.err.503` until a leader is elected. With
+one `--api` that does not lead, every call fails with the redirect.
 
 1. `torngat-loadtest provision --api HOST:8443 --ca-file ca.pem --key-file admin.pem
    --join HOST:7444 --prefix ld --count 2500 --dir nodes` joins the nodes `ld-00000` to
@@ -196,7 +200,7 @@ sent is not tried again elsewhere (it may have been done): it counts as an error
    fresh `--prefix` or remove those nodes first.
 2. `torngat-loadtest run --prefix ld --count 2500 --dir nodes --control HOST:7443 --api HOST:8443
    --ca-file ca.pem --key-file admin.pem --project load/p1 --out run.jsonl
-   --phase-file phase` plays them (`--api` may be repeated, as above;`--api`, `--ca-file` and `--key-file` also give each node the role
+   --phase-file phase` plays them (`--api` may be repeated, as above; `--api`, `--ca-file` and `--key-file` also give each node the role
    `compute` through the API once it registers; without them the nodes have no role, a warning says so,
    and nothing is placed on them), as `torngat_agent::session` does: connect (TLS sessions resumed
    across reconnects), `Register` with an inventory of `--memory-mib` (640 GiB by default: ten
@@ -224,7 +228,8 @@ sent is not tried again elsewhere (it may have been done): it counts as an error
    that goes away is left for the next controller of the list. Counted: `round.refused.followed`
    and `round.refused` (a refusal in a round, its hint followed or not), `round.again` (a hinted
    leader not ready yet, dialed again after a short wait), `round.unserved` (a round in which no
-   controller gave a set). Unlike the agent, a fake node takes its stream from the leader only,
+   controller gave a set), `controllers.list_refused` (a controller list that failed its checks,
+   ignored whole). Unlike the agent, a fake node takes its stream from the leader only,
    never from a voter (`platform/settings/nodestreams`).
 3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --key-file admin.pem --project
    load/p1 create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the
@@ -311,7 +316,8 @@ leader a refusal names, and `controller.recovery` is the time until every node h
 `session.gap` each node's time without one. A change of leader during a burst: start `api ...
 create`, stop the leader's `torngatd` (or its controller program) on its machine while it runs,
 then `SIGUSR2` once it ended; the creates move to the new leader (`api.create.moved` for the
-first after the change, `api.create.err.0` for those in flight at the old leader), the nodes
+first after the change, `api.create.err.0` for those in flight at the old leader, `api.create.err.503` while no leader
+is elected), the nodes
 follow it (`leader.followed`, `session.gap`), and the phase's settle check reads the new leader's
 API.
 

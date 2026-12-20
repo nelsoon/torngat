@@ -28,6 +28,9 @@ use crate::check::ApiView;
 use crate::stats::Stats;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a connection to one address may take (TCP, TLS, HTTP): an address that takes it and
+/// never answers (a controller stopped mid-way) is left for the next.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most reads and writes of an object that changed in between (as the CLI's `RMW_TRIES`).
 const RMW_TRIES: u32 = 4;
 
@@ -127,6 +130,25 @@ impl Api {
         })
     }
 
+    /// A connection to address `at` ready to send: an idle one, or (none, or one that is no
+    /// longer ready) a new one, within [`CONNECT_TIMEOUT`].
+    async fn ready(&self, at: usize) -> Result<Sender, ApiError> {
+        let idle = self.idle[at]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        if let Some(mut s) = idle
+            && s.ready().await.is_ok()
+        {
+            return Ok(s);
+        }
+        let mut s = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(&self.addrs[at]))
+            .await
+            .map_err(|_| local("connection timed out"))??;
+        s.ready().await.map_err(local)?;
+        Ok(s)
+    }
+
     async fn connect(&self, addr: &str) -> Result<Sender, ApiError> {
         let tcp = tokio::net::TcpStream::connect(addr).await.map_err(local)?;
         let name = ServerName::try_from(torngat_pki::API_NAME).map_err(local)?;
@@ -187,7 +209,17 @@ impl Api {
                     }
                     return Ok((b, k > 0));
                 }
-                Err(Miss::Failed(e)) => return Err(e),
+                Err(Miss::Failed(e)) => {
+                    // Never sent again (it may have been done). A connection lost there: the
+                    // next call starts at the next address; an answer: here.
+                    let next = if e.0 == 0 {
+                        (at + 1) % self.addrs.len()
+                    } else {
+                        at
+                    };
+                    self.current.store(next, Ordering::Relaxed);
+                    return Err(e);
+                }
                 Err(Miss::Elsewhere(e)) => last = Some(e),
             }
         }
@@ -214,19 +246,8 @@ impl Api {
         }
         let req = req.body(Full::new(body)).map_err(failed)?;
         let pool = &self.idle[at];
-        let idle = pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
-        let mut sender = match idle {
-            Some(s) if !s.is_closed() => s,
-            _ => self
-                .connect(&self.addrs[at])
-                .await
-                .map_err(Miss::Elsewhere)?,
-        };
         // Nothing sent yet: another address may serve it.
-        sender
-            .ready()
-            .await
-            .map_err(|e| Miss::Elsewhere(local(e)))?;
+        let mut sender = self.ready(at).await.map_err(Miss::Elsewhere)?;
         let resp = sender.send_request(req).await.map_err(failed)?;
         let status = resp.status();
         let bytes = resp.into_body().collect().await.map_err(failed)?.to_bytes();
@@ -368,7 +389,19 @@ struct Status {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::fake::{Pki, api};
+    use crate::fake::{ApiFake, Pki, api};
+
+    /// The CA and admin key files of `pki`, and an API client of `addrs` with its stats.
+    fn client(pki: &Pki, addrs: &[std::net::SocketAddr]) -> (Api, Arc<Stats>) {
+        let dir = std::env::temp_dir().join(format!("loadtest-api-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ca, key) = pki.admin_files(&dir);
+        let stats = Arc::new(Stats::default());
+        let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+        let api = Api::new(&addrs, &ca, &key, stats.clone()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (api, stats)
+    }
 
     /// #156, Q455 a (option b): a call tries the next address where it cannot connect or is
     /// redirected, never the redirect's target; served elsewhere, it is counted and timed as
@@ -377,21 +410,15 @@ mod tests {
     #[tokio::test]
     async fn a_call_moves_to_the_next_address_and_is_timed_apart() {
         let pki = Pki::new();
-        let dir = std::env::temp_dir().join(format!("loadtest-api-{}", Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (ca, key) = pki.admin_files(&dir);
         // Nothing listens there.
         let closed = {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             l.local_addr().unwrap()
         };
-        let (follower, redirected) = api(&pki, 307).await;
-        let (leader, served) = api(&pki, 200).await;
-        let stats = Arc::new(Stats::default());
-        let addrs = [closed, follower, leader].map(|a| a.to_string());
-        let api = Api::new(&addrs, &ca, &key, stats.clone()).unwrap();
-        let lost = Api::new(&addrs[..2], &ca, &key, stats.clone()).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let (follower, redirected) = api(&pki, ApiFake::Redirect).await;
+        let (leader, served) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[closed, follower, leader]);
+        let (lost, lost_stats) = client(&pki, &[closed, follower]);
         assert_eq!(
             api.call("get", Method::GET, "/x", None).await.unwrap(),
             b"{}"
@@ -413,8 +440,71 @@ mod tests {
         let e = lost.call("get", Method::GET, "/x", None).await.unwrap_err();
         assert_eq!(e.0, 307);
         assert_eq!(redirected.load(Ordering::SeqCst), 2);
-        let phase = stats.rotate("next");
+        let phase = lost_stats.rotate("next");
         assert_eq!(phase.counts.get("api.get.err.307"), Some(&1));
         assert!(phase.hists.is_empty(), "{:?}", phase.hists.keys());
+    }
+
+    /// A request whose connection is lost once sent is never sent again elsewhere (it may have
+    /// been done): an error, and the next call starts at the next address.
+    #[tokio::test]
+    async fn a_request_lost_once_sent_is_not_sent_again() {
+        let pki = Pki::new();
+        let (lost, dropped) = api(&pki, ApiFake::Drop).await;
+        let (leader, served) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[lost, leader]);
+        let e = api.call("get", Method::GET, "/x", None).await.unwrap_err();
+        assert_eq!(e.0, 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(served.load(Ordering::SeqCst), 0, "not sent again");
+        api.call("get", Method::GET, "/x", None).await.unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        let phase = stats.rotate("next");
+        assert_eq!(phase.counts.get("api.get.err.0"), Some(&1));
+        assert_eq!(
+            phase.counts.get("api.get.moved"),
+            None,
+            "{:?}",
+            phase.counts
+        );
+        assert_eq!(phase.hists["api.get"].count, 1);
+    }
+
+    /// An address that takes the connection and never answers it is left within the connect
+    /// timeout for the next.
+    #[tokio::test]
+    async fn an_address_that_never_answers_is_left_in_time() {
+        let pki = Pki::new();
+        let (silent, _) = api(&pki, ApiFake::Hang).await;
+        let (leader, served) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[silent, leader]);
+        let started = Instant::now();
+        api.call("get", Method::GET, "/x", None).await.unwrap();
+        let took = started.elapsed();
+        assert!(
+            took >= CONNECT_TIMEOUT && took < 2 * CONNECT_TIMEOUT,
+            "{took:?}"
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.rotate("next").counts.get("api.get.moved"), Some(&1));
+    }
+
+    /// An idle connection that is no longer ready (the server closed it) is dropped and a new
+    /// one made to the same address: the call stays there.
+    #[tokio::test]
+    async fn a_closed_idle_connection_is_made_again_at_the_same_address() {
+        let pki = Pki::new();
+        let (leader, served) = api(&pki, ApiFake::ServeAndClose).await;
+        let (other, others) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[leader, other]);
+        api.call("get", Method::GET, "/x", None).await.unwrap();
+        // The server closed it: the client's connection sees it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        api.call("get", Method::GET, "/x", None).await.unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+        assert_eq!(others.load(Ordering::SeqCst), 0);
+        let phase = stats.rotate("next");
+        assert_eq!(phase.hists["api.get"].count, 2, "{:?}", phase.counts);
+        assert!(phase.counts.is_empty(), "{:?}", phase.counts);
     }
 }

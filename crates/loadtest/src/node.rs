@@ -471,7 +471,7 @@ impl FakeNode {
                 }
             }
         };
-        // `None` once the reader ended and its last set was taken.
+        // `None` once the reader ended: the pass in flight ends, and no other begins.
         let worker = async {
             let mut reported = std::collections::HashMap::new();
             let mut holdback = HeldBack::default();
@@ -486,6 +486,11 @@ impl FakeNode {
                     },
                     () = tokio::time::sleep_until(held_until.unwrap_or_else(tokio::time::Instant::now)),
                         if held_until.is_some() => holdback.release(),
+                }
+                // As the agent: once the reader ended (its stream lost, or the controller no longer
+                // leads), no other pass begins, whatever woke the worker.
+                if view.has_changed().is_err() {
+                    return None;
                 }
                 let latest = view.borrow_and_update().clone();
                 if let Some(latest) = latest {
@@ -966,6 +971,49 @@ mod tests {
         // Answered: the second instance is reported too.
         a.hold_reports(false);
         until("both reported", || a.reports() == (2, 2)).await;
+        // Nothing more: each is reported once.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(a.reports(), (2, 2));
+    }
+
+    /// An address nothing listens on.
+    async fn closed() -> std::net::SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    }
+
+    /// As the agent (#503): once the stream ended, the report pass in flight ends and no other
+    /// begins, though a set came during that pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_report_pass_begins_once_the_stream_ended() {
+        let pki = Pki::new();
+        let a = Fake::start(&pki).await;
+        let (one, two) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        a.put(
+            Kind::Instance,
+            &one.to_string(),
+            1,
+            instance("n1", "a", one),
+        );
+        a.hold_reports(true);
+        let (node, view, _stats, _keep) = fake_node(&pki, "n1", a.addr);
+        let _run = Aborting(tokio::spawn(node.run()));
+        until("the first report arrives", || a.reports().0 == 1).await;
+        a.put(
+            Kind::Instance,
+            &two.to_string(),
+            2,
+            instance("n1", "b", two),
+        );
+        until("the change is read", || holds(&view, two)).await;
+        a.set_mode(Mode::Moved(closed().await));
+        until("the stream ended", || a.streams_ended() >= 1).await;
+        // The node reads the stream's end.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        a.hold_reports(false);
+        until("the report in flight is answered", || a.reports().1 == 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(a.reports(), (1, 1), "no pass after the stream ended");
     }
 
     /// #156, Q455 a: a controller that stops leading refuses the node with the leader's address:
@@ -992,6 +1040,63 @@ mod tests {
             instance("n1", "b", two),
         );
         until("a change from the new leader", || holds(&view, two)).await;
+        let counts = stats.rotate("next").counts;
+        assert_eq!(counts.get("leader.followed"), Some(&1), "{counts:?}");
+    }
+
+    /// The leader a refusal named cannot serve yet (`UNAVAILABLE` with a retry hint, no refusal
+    /// of a controller that does not lead): the node dials it again after a short wait, as the
+    /// agent's round does, and takes its set there once it serves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hinted_leader_not_ready_yet_is_dialed_again() {
+        let pki = Pki::new();
+        let one = uuid::Uuid::now_v7();
+        let (a, b) = two_controllers(&pki, one).await;
+        b.set_mode(Mode::NotReady(5_000));
+        let (node, view, stats, _keep) = fake_node(&pki, "n1", a.addr);
+        let _run = Aborting(tokio::spawn(node.run()));
+        until("a set from the first controller", || {
+            holds(&view, one) && a.compared() == 1
+        })
+        .await;
+        a.set_mode(Mode::Moved(b.addr));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        b.set_mode(Mode::Leads);
+        until("a set from the new leader", || b.compared() == 1).await;
+        let counts = stats.rotate("next").counts;
+        assert_eq!(counts.get("leader.followed"), Some(&1), "{counts:?}");
+        assert!(counts.get("round.again").copied() >= Some(1), "{counts:?}");
+    }
+
+    /// A heartbeat refused with the leader's address is remembered: the session that ends next,
+    /// without a hint of its own, is followed by a round that dials that leader first. The
+    /// controllers send no list here: only the heartbeat's hint leads to the leader.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_heartbeat_refused_with_a_leader_is_followed() {
+        let pki = Pki::new();
+        let one = uuid::Uuid::now_v7();
+        let (a, b) = (Fake::start(&pki).await, Fake::start(&pki).await);
+        for f in [&a, &b] {
+            f.put(
+                Kind::Instance,
+                &one.to_string(),
+                1,
+                instance("n1", "a", one),
+            );
+        }
+        let (node, view, stats, _keep) = fake_node(&pki, "n1", a.addr);
+        let _run = Aborting(tokio::spawn(node.run()));
+        until("a set from the first controller", || {
+            holds(&view, one) && a.compared() == 1
+        })
+        .await;
+        a.set_mode(Mode::BeatMoved(b.addr));
+        until("a heartbeat refused", || a.beats_refused() >= 1).await;
+        a.set_mode(Mode::Gone);
+        until("a set from the leader the heartbeat named", || {
+            b.compared() == 1
+        })
+        .await;
         let counts = stats.rotate("next").counts;
         assert_eq!(counts.get("leader.followed"), Some(&1), "{counts:?}");
     }

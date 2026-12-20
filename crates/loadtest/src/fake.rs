@@ -15,7 +15,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::{broadcast, watch};
 use tokio_stream::Stream;
-use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER};
+use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER, RETRY_AFTER};
 use torngat_proto::v1::control_server::{Control, ControlServer};
 use torngat_proto::v1::sync_down::Msg;
 use torngat_proto::v1::*;
@@ -89,9 +89,23 @@ impl Pki {
     }
 }
 
-/// A fake API on a loopback address: HTTP/1.1 over TLS, every request answered `status` (a
-/// `307` with a `Location` the client must not follow); the requests it took.
-pub async fn api(pki: &Pki, status: u16) -> (SocketAddr, Arc<AtomicU64>) {
+/// What a fake API does with each connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiFake {
+    /// Answers every request `200` with `{}`.
+    Serve,
+    /// `200`, then closes the connection (without saying so).
+    ServeAndClose,
+    /// `307` with a `Location` the client must not follow (a controller that does not lead).
+    Redirect,
+    /// Reads the request, then closes the connection without an answer.
+    Drop,
+    /// Takes the TCP connection and never answers its TLS handshake.
+    Hang,
+}
+
+/// A fake API on a loopback address, HTTP/1.1 over TLS; the requests it read.
+pub async fn api(pki: &Pki, does: ApiFake) -> (SocketAddr, Arc<AtomicU64>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -104,6 +118,10 @@ pub async fn api(pki: &Pki, status: u16) -> (SocketAddr, Arc<AtomicU64>) {
             let (tcp, _) = listener.accept().await.unwrap();
             let (acceptor, hits) = (acceptor.clone(), counted.clone());
             tokio::spawn(async move {
+                if does == ApiFake::Hang {
+                    let _held = tcp;
+                    return std::future::pending().await;
+                }
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     return;
                 };
@@ -115,13 +133,18 @@ pub async fn api(pki: &Pki, status: u16) -> (SocketAddr, Arc<AtomicU64>) {
                     while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
                         seen.drain(..end + 4);
                         hits.fetch_add(1, Ordering::SeqCst);
-                        let answer = match status {
-                            307 => {
+                        let answer = match does {
+                            ApiFake::Redirect => {
                                 "HTTP/1.1 307 Temporary Redirect\r\nlocation: https://192.0.2.1:8443/\r\ncontent-length: 0\r\n\r\n"
                             }
+                            ApiFake::Drop => return,
                             _ => "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}",
                         };
                         if tls.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if does == ApiFake::ServeAndClose {
+                            let _ = tls.shutdown().await;
                             return;
                         }
                     }
@@ -140,6 +163,19 @@ pub enum Mode {
     Moved(SocketAddr),
     /// Gone: no new connection, every call ended with no hint.
     Gone,
+    /// It leads, but refuses heartbeats naming the leader at this address (a heartbeat that
+    /// reached it after it lost the lead, the rest not yet ended).
+    BeatMoved(SocketAddr),
+    /// It leads but cannot serve yet (just after it took over): every call `UNAVAILABLE` with
+    /// this retry hint in milliseconds, without the refusal of a controller that does not lead.
+    NotReady(u64),
+}
+
+impl Mode {
+    /// Whether its streams go on.
+    fn leads(self) -> bool {
+        matches!(self, Mode::Leads | Mode::BeatMoved(_))
+    }
 }
 
 #[derive(Clone)]
@@ -153,6 +189,8 @@ pub struct Fake {
     changes: broadcast::Sender<Msg>,
     reports: Arc<AtomicU64>,
     answered: Arc<AtomicU64>,
+    beats_refused: Arc<AtomicU64>,
+    streams_ended: Arc<AtomicU64>,
     compared: Arc<AtomicU64>,
 }
 
@@ -168,6 +206,8 @@ impl Fake {
             changes: broadcast::channel(64).0,
             reports: Arc::default(),
             answered: Arc::default(),
+            beats_refused: Arc::default(),
+            streams_ended: Arc::default(),
             compared: Arc::default(),
         };
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
@@ -232,6 +272,16 @@ impl Fake {
     }
 
     /// `Ok` while it leads; the refusal of its mode otherwise.
+    /// Heartbeats it refused naming a leader ([`Mode::BeatMoved`]).
+    pub fn beats_refused(&self) -> u64 {
+        self.beats_refused.load(Ordering::SeqCst)
+    }
+
+    /// Streams it ended with the refusal of its mode.
+    pub fn streams_ended(&self) -> u64 {
+        self.streams_ended.load(Ordering::SeqCst)
+    }
+
     fn serves(&self) -> Result<(), tonic::Status> {
         refusal_of(*self.mode.borrow())
     }
@@ -239,7 +289,13 @@ impl Fake {
 
 fn refusal_of(mode: Mode) -> Result<(), tonic::Status> {
     match mode {
-        Mode::Leads => Ok(()),
+        Mode::Leads | Mode::BeatMoved(_) => Ok(()),
+        Mode::NotReady(ms) => {
+            let mut s = tonic::Status::unavailable("sync is unavailable, retry");
+            s.metadata_mut()
+                .insert(RETRY_AFTER, ms.to_string().parse().unwrap());
+            Err(s)
+        }
         Mode::Moved(leader) => {
             let mut s = tonic::Status::unavailable("this controller does not lead");
             let md = s.metadata_mut();
@@ -298,13 +354,15 @@ where
 {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let mut mode = fake.mode.subscribe();
+    let ended = fake.streams_ended.clone();
     tokio::spawn(async move {
-        let moved = async { mode.wait_for(|m| *m != Mode::Leads).await.map(|m| *m) };
+        let moved = async { mode.wait_for(|m| !m.leads()).await.map(|m| *m) };
         tokio::select! {
             () = fill(tx.clone()) => {}
             m = moved => {
                 if let Ok(m) = m {
                     let _ = tx.send(Err(refusal_of(m).unwrap_err())).await;
+                    ended.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }
@@ -323,6 +381,10 @@ impl Control for Fake {
     }
 
     async fn heartbeat(&self, _: tonic::Request<HeartbeatRequest>) -> Answer<HeartbeatResponse> {
+        if let Mode::BeatMoved(leader) = *self.mode.borrow() {
+            self.beats_refused.fetch_add(1, Ordering::SeqCst);
+            return Err(refusal_of(Mode::Moved(leader)).unwrap_err());
+        }
         self.serves()?;
         Ok(tonic::Response::new(HeartbeatResponse::default()))
     }
@@ -364,14 +426,11 @@ impl Control for Fake {
     }
 
     async fn report_instance(&self, _: tonic::Request<InstanceReport>) -> Answer<ReportResponse> {
-        self.serves()?;
+        // Counted as it arrives, refused or not.
         self.reports.fetch_add(1, Ordering::SeqCst);
-        let mut hold = self.hold.subscribe();
-        let mut mode = self.mode.subscribe();
-        tokio::select! {
-            _ = async { hold.wait_for(|h| !h).await.map(drop) } => {}
-            m = async { mode.wait_for(|m| *m != Mode::Leads).await.map(|m| *m) } => refusal_of(m.unwrap())?,
-        }
+        self.serves()?;
+        // A report taken in is answered once let go, whatever the controller became meanwhile.
+        let _ = self.hold.subscribe().wait_for(|h| !h).await;
         self.answered.fetch_add(1, Ordering::SeqCst);
         Ok(tonic::Response::new(ReportResponse {}))
     }
