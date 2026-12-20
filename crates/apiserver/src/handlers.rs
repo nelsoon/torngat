@@ -18,7 +18,7 @@ use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::auth::ClientKey;
-use crate::crud::{CAS_RETRIES, Kind, Update};
+use crate::crud::{CAS_RETRIES, Kind, Update, retry_wait};
 use crate::revision::{check_etag, etag};
 use crate::{ApiError, AppState};
 
@@ -481,7 +481,9 @@ pub async fn update_instance(
                 obj.metadata.etag = Some(etag(st.cluster, new_rev));
                 return Ok(Json(obj));
             }
-            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {}
+            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {
+                retry_wait(CAS_RETRIES - attempts).await;
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -558,7 +560,10 @@ pub async fn delete_instance(
                 return Err(ApiError::NotFound(target));
             }
             // Changed meanwhile (placed, reported on): read again.
-            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => continue,
+            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {
+                retry_wait(CAS_RETRIES - attempts).await;
+                continue;
+            }
             Err(e) => return Err(e.into()),
         }
         if inst.status.node.is_none() {
@@ -1184,7 +1189,10 @@ async fn enrolled(st: &AppState, n: &Name) -> Result<bool, ApiError> {
 /// it registered, and its heartbeats are refused "register first" until its next `Register` makes
 /// it `active`.
 async fn undecommission(seam: torngat_seam::Seam, key: Key, before: (NodePhase, Placement)) {
-    for _ in 0..5 {
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
         let cur = match seam.get(&key).await {
             Ok(Some(cur)) => cur,
             // Deleted (a removal whose answer was lost, then written): nothing to put back.
