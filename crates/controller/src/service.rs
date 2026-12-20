@@ -1373,6 +1373,8 @@ impl Control for ControlService {
             .await;
         self.spend(&me).made(answer.writes);
         let key = answer.key.map_err(op_status)?;
+        #[cfg(any(test, feature = "test-util"))]
+        self.ctl.key_answer_wait().await;
         Ok(Response::new(VolumeKeyResponse {
             key: key.expose().to_vec(),
         }))

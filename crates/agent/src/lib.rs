@@ -2263,8 +2263,9 @@ struct View {
     /// new one has its reports sent again.
     stream: u64,
     instances: Vec<Instance>,
-    /// `None`: storage is left alone.
-    assigned: Option<storage::Assigned>,
+    /// `None`: storage is left alone. Shared with the storage steps that take this view
+    /// ([`storage_view`]).
+    assigned: Option<std::sync::Arc<storage::Assigned>>,
     /// The networks last sent that could be read; `None` until told, or while the controller
     /// cannot read them.
     networks: Option<std::sync::Arc<torngat_api::network::NodeNetworks>>,
@@ -2274,6 +2275,21 @@ struct View {
     /// ([`Kept::told`]); its hook is called by the worker, after the restart check and the ready
     /// marker, as before.
     member: Option<Option<Vec<u8>>>,
+}
+
+/// Storage's view for its next step (#503): what the newest view assigns, while the reader runs
+/// and that view is of `stream`, the stream of the worker's pass (a view of a new stream waits
+/// for the worker, which sends its reports again first). `None`: no step begins, the pass's
+/// storage part ends; the worker takes the newest view at its next wake-up.
+fn storage_view(
+    views: &tokio::sync::watch::Receiver<Option<std::sync::Arc<View>>>,
+    stream: u64,
+) -> Option<std::sync::Arc<storage::Assigned>> {
+    // The reader ended: its last view is the worker's to take, not a step's.
+    views.has_changed().ok()?;
+    let newest = views.borrow();
+    let v = newest.as_ref().filter(|v| v.stream == stream)?;
+    v.assigned.clone()
 }
 
 /// What wakes the session's worker (#503): one kind of event, whatever its source.
@@ -2618,6 +2634,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             .collect::<Result<Vec<_>, _>>()?;
                         let assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
+                                .map(std::sync::Arc::new)
                         });
                         // Not held, or undecodable: the networks stay as they are.
                         if let Some(n) = &lists.networks {
@@ -2759,8 +2776,10 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     // Copies first: one that ended is reported in this pass.
                     importer.fill(storage.fills(a)).await;
                     let errors = |u| importer.fill_error(u).map(str::to_owned);
+                    // Each storage step on the newest view of this pass's stream (#503).
+                    let newest = || storage_view(&view, stream_of_view);
                     disks_changed = storage
-                        .reconcile(&mut client, a, importer.filled(), errors, &mut holdback)
+                        .reconcile(&mut client, newest, importer.filled(), errors, &mut holdback)
                         .await?;
                     let opened = |image: &Image, staging: bool| {
                         let n = &image.metadata.name;
@@ -2771,9 +2790,13 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         };
                         storage.image_volume(a, image, &name.ok()?)
                     };
-                    importer
-                        .reconcile(&mut client, &a.images, &a.image_settings, opened, &mut holdback)
-                        .await;
+                    // Images on the pass's view; their part of the pass begins only while storage
+                    // would still begin a step (#503), checked once, here.
+                    if storage_view(&view, stream_of_view).is_some() {
+                        importer
+                            .reconcile(&mut client, &a.images, &a.image_settings, opened, &mut holdback)
+                            .await;
+                    }
                 }
                 // The guest paths, only on a node that runs them ([`roles`]): without them
                 // nothing is started, stopped or reported.
@@ -2783,7 +2806,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 }
                 let mut restart = false;
                 if changed || waiting || disks_changed {
-                    let disks = |i: &Instance| storage.disks(v.assigned.as_ref(), i);
+                    let disks = |i: &Instance| storage.disks(v.assigned.as_deref(), i);
                     // Read at each start, so that roles kept during the pass hold the next one.
                     let restarting = leaving;
                     let held = || restarting || kept.holds_starts();
@@ -4985,5 +5008,36 @@ mod tests {
         let long = "é".repeat(2000);
         let s = sanitize(&long);
         assert!(s.len() <= MAX_MESSAGE && s.chars().all(|c| c == 'é'));
+    }
+
+    /// Storage begins no step (#503 PR 2s, and the image part of a pass does not begin, which asks
+    /// the same): while the newest view is of the worker's stream and assigns storage it is that
+    /// view's, otherwise `None`: a view of another stream, a view without storage, no view, or
+    /// the reader ended (its sender dropped), even with a last view of the right stream.
+    #[test]
+    fn storage_has_no_view_once_the_reader_ended_or_on_another_stream() {
+        use std::sync::Arc;
+        let view = |stream, assigned: Option<Arc<storage::Assigned>>| {
+            Some(Arc::new(View {
+                stream,
+                instances: Vec::new(),
+                assigned,
+                networks: None,
+                member: None,
+            }))
+        };
+        let assigned = Arc::new(storage::Assigned::default());
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        assert!(storage_view(&rx, 1).is_none(), "no view");
+        tx.send_replace(view(1, Some(assigned.clone())));
+        let got = storage_view(&rx, 1).unwrap();
+        assert!(Arc::ptr_eq(&got, &assigned), "the newest view's storage");
+        assert!(storage_view(&rx, 2).is_none(), "a view of another stream");
+        tx.send_replace(view(2, None));
+        assert!(storage_view(&rx, 2).is_none(), "a view without storage");
+        tx.send_replace(view(2, Some(assigned)));
+        assert!(storage_view(&rx, 2).is_some());
+        drop(tx);
+        assert!(storage_view(&rx, 2).is_none(), "the reader ended");
     }
 }

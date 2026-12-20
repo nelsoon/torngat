@@ -174,6 +174,17 @@ pub struct Controller {
     /// `GetVolumeKey` calls, per volume uid (tests only: [`Controller::volume_key_asks`]).
     #[cfg(any(test, feature = "test-util"))]
     key_asks: Arc<std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, u32>>>,
+    /// Holds `GetVolumeKey` answers (tests only: [`Controller::hold_key_answers`]).
+    #[cfg(any(test, feature = "test-util"))]
+    key_hold: Arc<KeyHold>,
+}
+
+/// A hold of `GetVolumeKey` answers, and the answers it holds now (tests only).
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default)]
+struct KeyHold {
+    hold: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    holding: std::sync::atomic::AtomicUsize,
 }
 
 /// The node index of a controller's control service, set when the service starts (tests only).
@@ -217,6 +228,8 @@ impl Controller {
             enforced_budget: None,
             #[cfg(any(test, feature = "test-util"))]
             key_asks: Arc::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            key_hold: Arc::default(),
             store,
         }
     }
@@ -284,6 +297,45 @@ impl Controller {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(uid)
             .or_default() += 1;
+    }
+
+    /// From now on, each `GetVolumeKey` answered with a key waits for a permit of `hold` (taken
+    /// for good) after the key is made or read, before it is answered (tests: a node's step held
+    /// after its key call).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_key_answers(&self, hold: Arc<tokio::sync::Semaphore>) {
+        *self
+            .key_hold
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
+    }
+
+    /// How many `GetVolumeKey` answers wait for a permit now (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn key_answers_held(&self) -> usize {
+        self.key_hold
+            .holding
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits for a permit if answers are held (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) async fn key_answer_wait(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let hold = self
+            .key_hold
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold {
+            self.key_hold.holding.fetch_add(1, SeqCst);
+            if let Ok(p) = hold.acquire().await {
+                p.forget();
+            }
+            self.key_hold.holding.fetch_sub(1, SeqCst);
+        }
     }
 
     /// Notes the node index of the control service that serves this controller (tests). Only the
