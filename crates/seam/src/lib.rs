@@ -21,17 +21,19 @@
 //! (Q364 c: a voter's own server certificates, from a CSR; no leadership asked); and, through the
 //! implementation every controller's handle is given ([`PlatformKeyOperations`],
 //! [`Seam::with_platform_key_operations`]), the one that uses the platform key, `Volume.Key`
-//! (S2-3b, owner's decisions Q363 a, Q365 c, Q367 a); and, as plain functions like the three of
+//! (S2-3b, owner's decisions Q363 a, Q365 c, Q367 a); and, through the implementation the API's
+//! handle is given ([`BackupOperations`], [`Seam::with_backup_operations`]), `Backup.Make`
+//! (S2-5c, Q383 c); and, as plain functions like the three of
 //! S2-2, the six on member records, `Members.Create`, `Members.MarkRemoving`, `Members.Renew`,
 //! `Members.SetAddress`, `Members.MakeController` and `Members.EndWait`, and `AdminKeys.Replace`
 //! and `Level.Hold` (#144 S2-3c). Each method of
 //! the handle for them takes and answers plain data: no store, no closure, no key. No method of
 //! the handle gives the store or Raft itself.
 //!
-//! In one process until S2-6 runs the programs apart. The seam's store calls can already be
-//! spoken over a Unix socket (S2-5b): [`server`] answers each call that comes in by a call of
-//! this handle, so the checks here are the server's, and [`client`] gives the serving code the
-//! same calls on the other side.
+//! In one process until S2-6 runs the programs apart. The seam's store calls (S2-5b) and its
+//! operations (S2-5c) can already be spoken over a Unix socket: [`server`] answers each call that
+//! comes in by a call of this handle, so the checks here are the server's, and [`client`] gives
+//! the serving code the same calls on the other side.
 
 #![forbid(unsafe_code)]
 
@@ -62,9 +64,10 @@ use uuid::Uuid;
 
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
-    AdminKey, AdminKeys, BootQuote, Certificate, Challenge, EndWait, FileKeyJoin,
-    FirstCertificates, KeyFuture, OpError, OpFuture, Operations, PlatformKeyOperations, Secret,
-    TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
+    AdminKey, AdminKeys, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote, Certificate,
+    Challenge, EndWait, FileKeyJoin, FirstCertificates, KeyFuture, OpError, OpFuture, Operations,
+    PlatformKeyOperations, SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
+    VolumeKeyRecord,
 };
 
 /// Who calls the controller program through a seam.
@@ -246,6 +249,9 @@ pub struct Seam {
     /// The controller program's operation that uses the platform key, `Volume.Key`
     /// ([`PlatformKeyOperations`]), on every controller's handle.
     platform: Option<Arc<dyn PlatformKeyOperations>>,
+    /// The controller program's backup, `Backup.Make` ([`BackupOperations`]), on the handle the
+    /// API asks.
+    backup: Option<Arc<dyn BackupOperations>>,
 }
 
 impl std::fmt::Debug for Seam {
@@ -266,6 +272,7 @@ impl Seam {
             node,
             operations: None,
             platform: None,
+            backup: None,
         }
     }
 
@@ -285,6 +292,13 @@ impl Seam {
         platform: Arc<dyn PlatformKeyOperations>,
     ) -> Self {
         self.platform = Some(platform);
+        self
+    }
+
+    /// This handle, with the controller program's backup (`torngatd`'s). Without it,
+    /// `Backup.Make` is refused ([`OpError::Unimplemented`]).
+    pub fn with_backup_operations(mut self, backup: Arc<dyn BackupOperations>) -> Self {
+        self.backup = Some(backup);
         self
     }
 
@@ -583,6 +597,15 @@ impl Seam {
                 writes: 0,
                 key: Err(OpError::Unimplemented(operations::NO_VOLUME_KEYS.into())),
             },
+        }
+    }
+
+    /// `Backup.Make` ([`BackupOperations::make_backup`]): the backup sealed for the recovery code,
+    /// `None` without one.
+    pub async fn make_backup(&self) -> Result<Option<SealedBackup>, OpError> {
+        match &self.backup {
+            Some(b) => b.make_backup().await,
+            None => Err(OpError::Unimplemented(operations::NO_BACKUPS.into())),
         }
     }
 

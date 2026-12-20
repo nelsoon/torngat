@@ -47,7 +47,7 @@ pub async fn get_backup(State(st): State<AppState>) -> Result<impl IntoResponse,
         .one
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError::Aborted("a backup is being made; retry".into()))?;
+        .map_err(|_| ApiError::Aborted(torngat_seam::BACKUP_BUSY.into()))?;
     let making = (st.backup.make)();
     // A client that goes away does not stop it: it counts until it is done.
     let made = tokio::spawn(async move {
