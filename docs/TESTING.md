@@ -29,6 +29,17 @@ go green. CI and `scripts/ci-local.sh` set `TORNGAT_REQUIRE_TPM=1`; `scripts/tes
 checks that they do. The rule is one file, `crates/agent/tests/support/tpm_env.rs`, included by
 each TPM test program.
 
+`scripts/swtpm.sh` runs one software TPM per port (`SWTPM_PORT`, default 2321). `start` refuses, with a
+message naming the port and the pid, when that port's swtpm still runs, and prints
+`TORNGAT_SWTPM_OWNER` with the other exports. `stop` ends only a swtpm whose owner it is given, so
+`out=$(scripts/swtpm.sh start) && eval "$out"` and the `stop` in the same shell work, and a second
+agent on the same port cannot stop the first one's TPM (it is refused, naming the pid). A swtpm
+left by a killed run is stopped by its exact PID, which the refusal names. `swtpm` is started with
+every descriptor above 2 closed, so it never holds a build slot's lock. Take a slot with
+`flock -o <lock> <command>` (`-o` closes the lock's descriptor before the command runs, so only
+`flock` holds it); a slot's agents still share its port, so wrap start, tests and stop in one
+command under the lock.
+
 A test that needs an address before something listens there (a member's recorded peer address, a
 port given to the real program) does not pick a port and let it go: another test can take it in
 between. It keeps a socket bound there with `SO_REUSEADDR` that does not listen (`free()` in
