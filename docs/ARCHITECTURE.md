@@ -1302,11 +1302,16 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   refused from then on, and the barrier waits until those let in before have ended before the
   store's barrier; a barrier replaced while it waits is refused and sends nothing, and the wait
   and the store's barrier together take at most the store's write timeout (`Unavailable` after).
-  A pinned write is refused unless its pair is the current one and that pair's barrier answered,
-  before anything is sent. The order is the table's own, not the lead token's. The handle's watch has `Watch::reached(index, by)` (Q403 a):
-  at once in the first form, where the store queues a change before Raft records it applied;
-  refused in the second until S2-5d-3, which carries the calls over the socket under a later
-  protocol number. It must also carry the
+  A barrier replaced after the store's barrier was sent is refused too, when the store answers
+  (the store's barrier was sent); only the last barrier asked makes its pair ready, also when an
+  earlier one of the same pair is still pending. A pinned write is refused unless its pair is the
+  current one and that pair's barrier answered, before anything is sent. The order is the
+  table's own, not the lead token's. One scheduling handle per store per process is assumed
+  (another handle has a table of its own): a stated limit, which S2-4b enforces when it wires
+  the production handle. The handle's watch has `Watch::reached(index, by)` (Q403 a): at once
+  in the first form, where the store queues a change before Raft records it applied; refused in
+  the second until S2-5d-3, which carries the calls over the socket under a later protocol
+  number. It must also carry the
   scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
   for `status.scheduler`: in one process today it is a shared handle in memory
   (`torngat_seam::SchedulerStatusHandle`).
@@ -1534,8 +1539,9 @@ program's are for S2-4: since S2-4a its handle's lists are final (the "Schedulin
 column, but `platform/hostnetworks/`, which no pass reads and is not on them; `network/` holds
 the provider networks' allocation records of S2-4n), and `keys/volumes/` is replaced by the
 question to the controller program; the code fits them once S2-4n and S2-4b are in. Two more
-findings of the same reading: no pass module names the platform key, the CA, `torngat_pki`, `torngat_attest`, `torngat_boottrust` or the links to
-nodes (a search of their source, not a test); and `crates/controller/src/node_refs.rs` is called
+findings of the same reading: no pass module names the platform key, the CA, `torngat_pki`,
+`torngat_attest`, `torngat_boottrust` or the links to nodes (a search of their source, not a
+test); and `crates/controller/src/node_refs.rs` is called
 by passes only, so it is the scheduling program's alone (the spec had it shared).
 
 ### The requirement and the threats

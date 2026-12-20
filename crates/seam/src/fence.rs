@@ -55,6 +55,9 @@ struct State {
     current: Option<Fence>,
     /// Whether the store's barrier of `current` answered: no pinned write is let in before.
     ready: bool,
+    /// The barriers asked so far: the number of the last one. Only the last barrier's answer
+    /// makes its pair ready, also when an earlier one was of the same pair.
+    asked: u64,
     /// The runs replaced, the latest last.
     left: VecDeque<Run>,
     /// The pinned writes let in and not ended, by pair; a pair with none is not here.
@@ -71,7 +74,8 @@ impl Default for Table {
     }
 }
 
-/// A refusal of the fence, logged: definite, nothing was sent.
+/// A refusal of the fence, logged: definite, no placement was let in by it (a barrier refused by
+/// [`Table::taken`] did send the store's barrier, a blank entry that changes nothing).
 fn refused(what: &str, fence: Fence) -> StoreError {
     tracing::info!(run = ?fence.run, view = fence.view, what, "the fence refused a call");
     StoreError::Refused(format!("the fence refused {what}"))
@@ -80,17 +84,19 @@ fn refused(what: &str, fence: Fence) -> StoreError {
 impl Table {
     /// The barrier's first steps for `fence`: a run replaced, or an older view of the current run,
     /// is refused; any other pair becomes the current one (a run never seen replaces the current
-    /// run, which is remembered), not ready ([`Table::taken`]). Then waits, until `deadline`,
-    /// until no write of another pair is in flight: [`StoreError::Unavailable`] past it (nothing
-    /// is placed; the table stays at `fence`, not ready, so the next barrier of the same or a
-    /// later pair is taken). A barrier whose pair was replaced while it waited is refused: the
-    /// store's barrier is not to be asked for it.
+    /// run, which is remembered), not ready ([`Table::taken`]). Then waits, until `deadline`, until
+    /// no write of another pair is in flight: [`StoreError::Unavailable`] past it (nothing is
+    /// placed; the table stays at `fence`, not ready, so the next barrier of the same or a later
+    /// pair is taken). A barrier replaced by a later one (of any pair) while it waited is refused:
+    /// the store's barrier is not to be asked for it. Returns the barrier's number, for
+    /// [`Table::taken`].
     pub(crate) async fn before_barrier(
         &self,
         fence: Fence,
         deadline: Instant,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         let mut refusal = None;
+        let mut number = 0;
         self.0.send_if_modified(|s| {
             if s.left.contains(&fence.run) {
                 refusal = Some("a barrier of a run replaced by a later one");
@@ -111,6 +117,8 @@ impl Table {
             }
             s.current = Some(fence);
             s.ready = false;
+            s.asked += 1;
+            number = s.asked;
             true
         });
         if let Some(what) = refusal {
@@ -118,14 +126,14 @@ impl Table {
         }
         let mut changes = self.0.subscribe();
         let ended_or_replaced =
-            |s: &State| s.current != Some(fence) || s.in_flight.keys().all(|f| *f == fence);
+            |s: &State| s.asked != number || s.in_flight.keys().all(|f| *f == fence);
         match tokio::time::timeout_at(deadline, changes.wait_for(ended_or_replaced)).await {
             // Checked under the channel's lock the wait returns with.
-            Ok(Ok(s)) if s.current != Some(fence) => {
+            Ok(Ok(s)) if s.asked != number => {
                 drop(s);
                 Err(refused("a barrier replaced while it waited", fence))
             }
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(_)) => Ok(number),
             // The sender is this table, alive while it is borrowed: cannot happen.
             Ok(Err(_)) => Err(StoreError::Unavailable),
             Err(_) => {
@@ -136,13 +144,14 @@ impl Table {
         }
     }
 
-    /// The store's barrier of `fence` answered: its pinned writes are let in from now on. Refused
-    /// when a later barrier replaced it meanwhile (its pinned writes would be refused anyway).
-    pub(crate) fn taken(&self, fence: Fence) -> Result<(), StoreError> {
+    /// The store's barrier number `number` answered: its pair's pinned writes are let in from now
+    /// on. Refused when a later barrier was asked meanwhile, of another pair or of the same one
+    /// (whose answer, still pending, is the one that lets them in).
+    pub(crate) fn taken(&self, fence: Fence, number: u64) -> Result<(), StoreError> {
         let mut taken = false;
         // Wakes no barrier: none waits for a pair to be ready.
         self.0.send_if_modified(|s| {
-            if s.current == Some(fence) {
+            if s.asked == number {
                 s.ready = true;
                 taken = true;
             }

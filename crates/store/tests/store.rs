@@ -713,8 +713,8 @@ fn uses(text: &str, ident: &str) -> bool {
 /// Whether `text` calls or defines a function named `ident`: the whole word, then `(` after any
 /// white space (a line break included), outside a line comment (`//`, doc comments included). A
 /// word common in prose (`barrier`) is found this way where [`uses`] would find every comment.
-/// It misses a call on a line after a `//` inside a string literal, and reads a block comment
-/// (`/* */`) and a string literal as code.
+/// It misses a call on a line after a `//` inside a string literal and a function used as a value
+/// (`map(Store::barrier)`), and reads a block comment (`/* */`) and a string literal as code.
 fn calls(text: &str, ident: &str) -> bool {
     let code: String = text
         .lines()
@@ -2425,15 +2425,15 @@ fn transact_in_is_called_only_where_allowed() {
     assert!(!uses("s.transact(t)", "transact_in"));
 }
 
-/// Checks that only the files of `allowed` (and the store's tests) call or define `ident`, and
-/// that each of them still does.
-fn only_called_in(ident: &str, allowed: &[&str]) {
-    let found = files_where(|text| calls(text, ident));
+/// Checks that only the files of `allowed` (and the store's tests) have `ident` as `found_in`
+/// finds it ([`calls`] or [`uses`]), and that each of them still does.
+fn only_found_in(ident: &str, found_in: fn(&str, &str) -> bool, allowed: &[&str]) {
+    let found = files_where(|text| found_in(text, ident));
     assert!(
         found
             .iter()
             .all(|f| f.starts_with("crates/store/tests/") || allowed.contains(&f.as_str())),
-        "{ident} called where the design does not allow it: {found:?}"
+        "{ident} found where the design does not allow it: {found:?}"
     );
     for f in allowed {
         assert!(found.iter().any(|x| x == f), "{f}: {found:?}");
@@ -2448,8 +2448,9 @@ fn only_called_in(ident: &str, allowed: &[&str]) {
 /// is common in comments.
 #[test]
 fn barrier_is_called_only_where_allowed() {
-    only_called_in(
+    only_found_in(
         "barrier",
+        calls,
         &[
             "crates/store/src/lib.rs",
             "crates/controller/src/scheduler/view.rs",
@@ -2469,11 +2470,13 @@ fn barrier_is_called_only_where_allowed() {
 /// S2-4a): its definition, the store's tests, the scheduler's confirmation, its view and the
 /// view's tests, the controller's count of how long it has led (`lib.rs`), and the scheduling
 /// caller's handle with its tests (`crates/seam/src/lib.rs`, `crates/seam/src/tests/scheduling.rs`).
-/// A change that adds a caller adds its file here by name.
+/// A change that adds a caller adds its file here by name. A use of the word, not only a call:
+/// the stricter check, as `transact_in`'s (the word is rare in prose).
 #[test]
 fn lead_token_is_called_only_where_allowed() {
-    only_called_in(
+    only_found_in(
         "lead_token",
+        uses,
         &[
             "crates/store/src/lib.rs",
             "crates/seam/src/lib.rs",

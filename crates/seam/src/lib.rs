@@ -604,7 +604,9 @@ impl Seam {
 
     /// In the first form, `Ok` when the caller's list of calls, the one its socket serves
     /// ([`server::SERVING_CALLS`], [`server::SCHEDULING_CALLS`]), holds the call `name` of
-    /// `service`; its refusal otherwise, logged. One list rules both forms. In the second form the
+    /// `service`; its refusal otherwise, logged. Every named operation and the read behind the
+    /// leader check it, so for them one list rules both forms; the shared calls of `Store` are
+    /// on both callers' lists and check their keys instead. In the second form the
     /// server checks. The scheduling caller's own calls (lead token, barrier, pinned write,
     /// question) are not on it yet: [`Seam::scheduling_only`] checks them until S2-5d-3 adds them
     /// to [`server::SCHEDULING_CALLS`].
@@ -832,17 +834,18 @@ impl Seam {
     /// `fence` becomes the current pair, every pinned write of another pair is refused from then
     /// on, and the barrier waits until those let in before have ended before it asks the store's.
     /// The pair's own pinned writes are let in only once the store's barrier answered. Refused
-    /// when a later barrier replaced it meanwhile. Answers within one write timeout of the store
+    /// when a later barrier, of any pair, was asked meanwhile: while it waited (nothing sent) or
+    /// once the store answered (the store's barrier was sent). Answers within one write timeout of the store
     /// in all, the wait and the store's barrier together ([`StoreError::Unavailable`] past it;
     /// nothing sent when the wait was the longer).
     pub async fn barrier(&self, fence: Fence) -> Result<u64, StoreError> {
         let (h, table) = self.scheduling_only("ask", "a barrier")?;
         let deadline = tokio::time::Instant::now() + h.store.write_timeout();
-        table.before_barrier(fence, deadline).await?;
+        let number = table.before_barrier(fence, deadline).await?;
         let index = tokio::time::timeout_at(deadline, h.store.barrier())
             .await
             .map_err(|_| StoreError::Unavailable)??;
-        table.taken(fence)?;
+        table.taken(fence, number)?;
         Ok(index)
     }
 

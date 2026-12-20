@@ -1095,3 +1095,70 @@ async fn a_barrier_answers_within_one_write_timeout() {
     assert!(took < Duration::from_millis(1400), "{took:?}");
     store.shutdown().await.unwrap();
 }
+
+/// Starts `fence`'s barrier on a clone of `seam` and waits until the store was asked it.
+async fn barrier_sent(
+    seam: &Seam,
+    store: &Store,
+    fence: Fence,
+) -> tokio::task::JoinHandle<Result<u64, StoreError>> {
+    let writes = store.op_counts().1;
+    let task = tokio::spawn({
+        let seam = seam.clone();
+        async move { seam.barrier(fence).await }
+    });
+    until_written(store, writes + 1).await;
+    task
+}
+
+/// Code review, round 2 (fails first): a barrier replaced after the store's barrier was sent is
+/// refused when the store answers; the later one is taken, and a placement of the earlier view
+/// is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_barrier_replaced_after_it_was_sent_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::scheduling(store.clone());
+    let run = Run::new();
+    let v = move |view| Fence { run, view };
+    let lead = lead(&seam).await;
+    store
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_millis(1000))
+        .unwrap();
+    let first = barrier_sent(&seam, &store, v(1)).await;
+    let second = barrier_sent(&seam, &store, v(2)).await;
+    assert!(refused(first.await.unwrap()));
+    second.await.unwrap().unwrap();
+    assert!(refused(
+        seam.transact_in(&lead, v(1), put_txn(&placed("a"), b"1"))
+            .await
+    ));
+    assert_eq!(store.get(&placed("a")).await.unwrap(), None);
+    store.shutdown().await.unwrap();
+}
+
+/// Code review, round 2 (fails first): of two barriers of the same pair asked at once, only the
+/// later one's answer lets the pair's placements in: the earlier is refused when the store
+/// answers it, so it cannot let them in while the later is still pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_barriers_of_one_pair_the_later_lets_its_placements_in() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::scheduling(store.clone());
+    let v1 = Fence {
+        run: Run::new(),
+        view: 1,
+    };
+    let lead = lead(&seam).await;
+    store
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_millis(1000))
+        .unwrap();
+    let first = barrier_sent(&seam, &store, v1).await;
+    let second = barrier_sent(&seam, &store, v1).await;
+    assert!(refused(first.await.unwrap()));
+    second.await.unwrap().unwrap();
+    seam.transact_in(&lead, v1, put_txn(&placed("a"), b"1"))
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+}
