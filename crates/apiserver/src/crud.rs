@@ -160,6 +160,9 @@ impl Kind {
     /// that holds this kind alone.
     pub(crate) fn all(&self) -> Result<Prefix, ApiError> {
         debug_assert_ne!(self.keyspace, "platform");
+        // `network/` holds the provider networks' allocation records beside the projects'
+        // networks (#144 S2-4n): read those under `network/orgs`.
+        debug_assert_ne!(self.keyspace, "network");
         Prefix::new(self.keyspace, []).map_err(|e| ApiError::Internal(e.to_string()))
     }
 

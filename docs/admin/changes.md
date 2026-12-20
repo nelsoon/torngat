@@ -32,7 +32,8 @@ node; without them no update can be made.
   itself. `status.allocations` of a provider network shows them as before, on a get, a list and the answer to a
   change.
 - A provider network whose addresses cannot be read (a record written by a later version) shows none, says so in
-  `status.message`, gives and frees no address, and cannot be deleted.
+  `status.message`, gives and frees no address, and cannot be deleted until the version that wrote it is running
+  again.
 - No migration: the addresses a provider network held before the update are no longer read. On a cluster updated in
   place, every address on a provider network is given again, from the lowest free one, at the first pass: an
   instance's address on a provider network, and a node's NAT address on the egress network, can change, and a guest

@@ -65,6 +65,12 @@ impl Allocations {
         serde_json::to_vec(self)
     }
 
+    /// This record if it is of the provider network `uid`. One of another uid is of a network
+    /// deleted since: it gives the network of its name nothing.
+    pub fn of_network(&self, uid: Uuid) -> Option<&Self> {
+        (self.network_uid == uid).then_some(self)
+    }
+
     /// The address `owner` holds here.
     pub fn of(&self, owner: Uuid) -> Option<Ipv4Addr> {
         self.allocations
@@ -164,5 +170,15 @@ mod tests {
         );
         over.allocations.pop_last();
         assert!(Allocations::decode(&over.encode().unwrap()).is_ok());
+    }
+
+    /// A record is of the provider network of its uid only: one of another uid (a network
+    /// deleted since) is of none.
+    #[test]
+    fn a_record_is_of_its_network_s_uid_only() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let r = Allocations::empty(a);
+        assert_eq!(r.of_network(a), Some(&r));
+        assert_eq!(r.of_network(b), None);
     }
 }

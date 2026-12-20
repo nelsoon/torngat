@@ -590,6 +590,11 @@ struct Seen {
     /// Sets of a node whose record's id changed since the history began (a node removed and
     /// joined again under the name).
     uid_changed: usize,
+    /// Sets compared while a provider network's allocation record could not be read (#144 S2-4n).
+    unreadable_record: usize,
+    /// Sets compared while a provider network's allocation record was of another uid than the
+    /// provider network of its name (one deleted since), or of none.
+    other_uid_record: usize,
 }
 
 impl Seen {
@@ -626,6 +631,31 @@ impl Seen {
             // Every record holds its node's own id when the history begins.
             self.uid_changed += usize::from(uid != node_uid_of(node.as_str()));
         }
+    }
+
+    /// What the sets do not show of the provider networks' allocation records, from the store as
+    /// it is at a check: [`Seen::unreadable_record`] and [`Seen::other_uid_record`].
+    async fn add_records(&mut self, store: &Store) {
+        let (mut unreadable, mut other) = (false, false);
+        let records = crate::scheduler::list_all(store, &keys::all_provider_allocations().unwrap())
+            .await
+            .unwrap();
+        for (k, v) in records {
+            let Ok(r) = torngat_seam::allocations::Allocations::decode(&v.value) else {
+                unreadable = true;
+                continue;
+            };
+            let name = k.as_str().rsplit('/').next().unwrap();
+            let uid = store
+                .get(&keys::provider_network(&n(name)).unwrap())
+                .await
+                .unwrap()
+                .and_then(|p| serde_json::from_slice::<Value>(&p.value).ok())
+                .and_then(|p| p["metadata"]["uid"].as_str()?.parse::<Uuid>().ok());
+            other |= uid != Some(r.network_uid);
+        }
+        self.unreadable_record += NODES.len() * usize::from(unreadable);
+        self.other_uid_record += NODES.len() * usize::from(other);
     }
 
     fn add(&mut self, s: &NodeSet) {
@@ -713,6 +743,7 @@ async fn check(
         seen.add(&want);
     }
     seen.add_ids(store).await;
+    seen.add_records(store).await;
 }
 
 /// Writes made while the index waits at its next build's points, answering them: some before
@@ -845,9 +876,11 @@ async fn the_index_equals_a_full_read_after_every_step() {
         networks_unavailable,
         named_off,
         uid_changed,
+        unreadable_record,
+        other_uid_record,
     } = seen;
     eprintln!(
-        "compared sets with: instances {instances}, held {held}, pools {pools}, volumes {volumes}, volume types {volume_types}, images {images}, storage unavailable {storage_unavailable}, networks {networks}, egress {egress}, networks unavailable {networks_unavailable}, named with another node id {named_off}, node id changed {uid_changed}"
+        "compared sets with: instances {instances}, held {held}, pools {pools}, volumes {volumes}, volume types {volume_types}, images {images}, storage unavailable {storage_unavailable}, networks {networks}, egress {egress}, networks unavailable {networks_unavailable}, named with another node id {named_off}, node id changed {uid_changed}, an unreadable allocation record {unreadable_record}, a record of another uid {other_uid_record}"
     );
     for (what, count) in [
         ("instances", instances),
@@ -862,6 +895,8 @@ async fn the_index_equals_a_full_read_after_every_step() {
         ("unavailable networks", networks_unavailable),
         ("an object named with another node id", named_off),
         ("a node id changed", uid_changed),
+        ("an unreadable allocation record", unreadable_record),
+        ("a record of another uid", other_uid_record),
     ] {
         assert!(
             count >= least,

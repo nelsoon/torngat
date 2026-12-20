@@ -703,7 +703,7 @@ instance's link cleared (one transaction).
   `crates/seam/src/allocations.rs`: version 1, the network's uid, address to owner), never in the provider network's
   object, so that the scheduling code reads provider networks and writes none. The interface pass gives an address in
   one transaction conditioned on the record and on the provider network as it read them, and frees those no instance
-  or node wants in one write of the record; the API shows the record as the network's `status.allocations` and
+  or node wants in one transaction conditioned on the record and on each instance as it read (or wrote) it; the API shows the record as the network's `status.allocations` and
   deletes it with the network, in one transaction; the node index sends each node its own NAT address from the egress
   network's record. The projects' networks are read under `network/orgs`, never the whole keyspace.
 

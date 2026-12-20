@@ -55,8 +55,12 @@ fn allocations_key(n: &Name) -> Result<Key, ApiError> {
 fn with_allocations(pn: &mut ProviderNetwork, record: Option<&Versioned>) {
     pn.status.allocations.clear();
     match record.map(|v| Allocations::decode(&v.value)) {
-        Some(Ok(r)) if r.network_uid == pn.metadata.uid => pn.status.allocations = r.allocations,
-        None | Some(Ok(_)) => {}
+        Some(Ok(r)) => {
+            if let Some(r) = r.of_network(pn.metadata.uid) {
+                pn.status.allocations.clone_from(&r.allocations);
+            }
+        }
+        None => {}
         Some(Err(_)) => {
             pn.status.message = Some("the addresses given on this network cannot be read".into());
         }
@@ -248,13 +252,32 @@ pub async fn list_provider_networks(
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<ProviderNetwork>>, ApiError> {
     let Json(mut page) = PROVIDER_NETWORKS.list(&st, &Scope::Platform, q).await?;
-    let prefix = allocations::prefix().map_err(|e| ApiError::Internal(e.to_string()))?;
-    let (rows, _) = st.seam.read_prefixes(&[prefix]).await?;
-    let records: std::collections::BTreeMap<Key, Versioned> = rows.into_iter().collect();
-    for pn in &mut page.items {
-        let record = records.get(&allocations_key(&pn.metadata.name)?);
-        with_allocations(pn, record);
+    // The page's objects read again with their records, from one view, as `get` reads one; one
+    // deleted since the page was read is left out.
+    let mut keys = Vec::new();
+    for pn in &page.items {
+        let n = &pn.metadata.name;
+        keys.push((
+            PROVIDER_NETWORKS.key(&Scope::Platform, n)?,
+            allocations_key(n)?,
+        ));
     }
+    let prefixes: Vec<Prefix> = keys
+        .iter()
+        .flat_map(|(k, r)| [Prefix::from(k), Prefix::from(r)])
+        .collect();
+    let (rows, _) = st.seam.read_prefixes(&prefixes).await?;
+    let mut rows: std::collections::BTreeMap<Key, Versioned> = rows.into_iter().collect();
+    let mut items = Vec::new();
+    for (key, rkey) in &keys {
+        let Some(obj) = rows.remove(key) else {
+            continue;
+        };
+        let mut pn: ProviderNetwork = decode(&st, obj)?;
+        with_allocations(&mut pn, rows.get(rkey));
+        items.push(pn);
+    }
+    page.items = items;
     Ok(Json(page))
 }
 
@@ -310,8 +333,10 @@ async fn delete_provider_network_read(
     let pn: ProviderNetwork = decode(st, cur)?;
     // A record of another uid is of a network deleted since: it goes with this one.
     let in_use = match record.as_ref().map(|v| Allocations::decode(&v.value)) {
-        Some(Ok(r)) if r.network_uid == pn.metadata.uid => r.allocations.len(),
-        None | Some(Ok(_)) => 0,
+        Some(Ok(r)) => r
+            .of_network(pn.metadata.uid)
+            .map_or(0, |r| r.allocations.len()),
+        None => 0,
         Some(Err(_)) => {
             return Err(ApiError::FailedPrecondition(format!(
                 "the addresses given on {n} cannot be read"

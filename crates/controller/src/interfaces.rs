@@ -25,8 +25,8 @@ use torngat_api::node::Node;
 use torngat_api::{Name, Object, Scope};
 use torngat_seam::allocations::{Allocations, Unreadable, as_read};
 use torngat_store::{
-    Condition, Key, KeyError, Kv, Operation, Precondition, Store, StoreError, Transaction,
-    Versioned,
+    Condition, Key, KeyError, Kv, MAX_CONDITIONS, Operation, Precondition, Store, StoreError,
+    Transaction, Versioned,
 };
 use uuid::Uuid;
 
@@ -153,7 +153,7 @@ async fn allocate_provider(kv: &impl Kv, pool: &Pool, owner: Uuid) -> Result<Giv
         let read = kv.get(&key).await?;
         let mut record = match read.as_ref().map(|v| Allocations::decode(&v.value)) {
             None => Allocations::empty(pool.uid),
-            Some(Ok(r)) if r.network_uid == pool.uid => r,
+            Some(Ok(r)) if r.of_network(pool.uid).is_some() => r,
             Some(Ok(_)) => {
                 tracing::warn!(network = %pool.name,
                     "the address record of a provider network deleted since is replaced by an empty one");
@@ -222,14 +222,22 @@ async fn release_private(
     )
 }
 
+/// An address to free: the address, its owner, and the owner's key and the revision the pass
+/// read it at (or wrote it at) when the pass listed it, `None` when the owner is in no list.
+type Gone = (Ipv4Addr, Uuid, Option<(Key, u64)>);
+
 /// Removes from the record of the provider network `network` each address of `gone` that its
-/// owner there still holds, in one write conditioned on the record's revision only (a network
-/// being deleted must still be emptied). The last address freed leaves an empty record, not a
-/// deleted key. A record gone or that cannot be read frees nothing.
+/// owner there still holds, in one transaction conditioned on the record as read and on each
+/// owner as the pass had it (not on the provider network: one being deleted must still be
+/// emptied). An owner whose condition failed changed since (it may list the network again): it
+/// keeps its address, and the others are tried again. At most [`MAX_CONDITIONS`] - 1 owners with
+/// a condition are freed in one transaction; the rest at the next pass. The last address freed
+/// leaves an empty record, not a deleted key. A record gone or that cannot be read frees nothing.
+/// Returns how many objects it changed (0 or 1).
 async fn release_provider(
     kv: &impl Kv,
     network: &Name,
-    gone: &[(Ipv4Addr, Uuid)],
+    mut gone: Vec<Gone>,
 ) -> Result<usize, PlaceError> {
     let key = keys::provider_allocations(network)?;
     for _ in 0..CAS_RETRIES {
@@ -239,24 +247,81 @@ async fn release_provider(
         let Ok(mut record) = Allocations::decode(&v.value) else {
             return Ok(0);
         };
+        let mut conditions = vec![as_read(&key, Some(&v))];
+        // The owner of each condition after the record's.
+        let mut owners: Vec<Uuid> = Vec::new();
         let before = record.allocations.len();
-        for (ip, owner) in gone {
-            if record.allocations.get(ip) == Some(owner) {
-                record.allocations.remove(ip);
+        for (ip, owner, listed) in &gone {
+            if record.allocations.get(ip) != Some(owner) {
+                continue;
             }
+            if let Some((k, revision)) = listed
+                && !owners.contains(owner)
+            {
+                if conditions.len() == MAX_CONDITIONS {
+                    continue;
+                }
+                conditions.push(Condition::Revision {
+                    key: k.clone(),
+                    revision: *revision,
+                });
+                owners.push(*owner);
+            }
+            record.allocations.remove(ip);
         }
         if record.allocations.len() == before {
             return Ok(0);
         }
+        let txn = Transaction::new(
+            conditions,
+            vec![Operation::Put {
+                key: key.clone(),
+                value: record.encode()?,
+            }],
+        );
+        match kv.transact(txn).await {
+            Ok(_) => return Ok(1),
+            Err(StoreError::ConditionFailed { failed }) => {
+                let changed: Vec<Uuid> = failed
+                    .iter()
+                    .filter_map(|f| owners.get(f.position.checked_sub(1)?))
+                    .copied()
+                    .collect();
+                gone.retain(|(_, u, _)| !changed.contains(u));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(PlaceError::Conflict)
+}
+
+/// Writes `out` as the interfaces of `inst` if its uid and the interfaces it lists are still as
+/// the pass read them. Returns the revision it wrote at, `None` if it wrote nothing.
+async fn write_interfaces(
+    kv: &impl Kv,
+    inst: &Instance,
+    out: &[InterfaceStatus],
+) -> Result<Option<u64>, PlaceError> {
+    let key = keys::instance(&inst.metadata.scope, &inst.metadata.name)?;
+    for _ in 0..CAS_RETRIES {
+        let Some(v) = kv.get(&key).await? else {
+            return Ok(None);
+        };
+        let mut i: Instance = serde_json::from_slice(&v.value)?;
+        if i.metadata.uid != inst.metadata.uid || i.spec.interfaces != inst.spec.interfaces {
+            return Ok(None);
+        }
+        i.status.interfaces = out.to_vec();
+        i.metadata.etag = None;
         match kv
             .put(
                 key.clone(),
-                record.encode()?,
+                serde_json::to_vec(&i)?,
                 Precondition::Revision(v.revision),
             )
             .await
         {
-            Ok(_) => return Ok(1),
+            Ok(revision) => return Ok(Some(revision)),
             Err(StoreError::PreconditionFailed { .. }) => {}
             Err(e) => return Err(e.into()),
         }
@@ -347,6 +412,11 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         }
     }
     let mut count = 0;
+    // The provider networks that changed since this pass read them: nothing more is given on them
+    // in this pass (the next one reads them again).
+    let mut stale: BTreeSet<Name> = BTreeSet::new();
+    // The revisions at which this pass wrote instances.
+    let mut written: BTreeMap<Uuid, u64> = BTreeMap::new();
     // One being deleted keeps the addresses it has (in `wanted`, above) and gets no more.
     for (inst, _) in instances
         .iter()
@@ -398,10 +468,14 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                 // since by another controller's pass.
                 let ip = match &src {
                     Source::Private(range) => allocate_private(store, range, uid).await,
+                    Source::Provider(pool) if stale.contains(&pool.name) => return Err(None),
                     Source::Provider(pool) => match allocate_provider(store, pool, uid).await {
                         Ok(Given::Address(ip)) => Ok(Some(ip)),
                         Ok(Given::Full) => Ok(None),
-                        Ok(Given::Changed) => return Err(None),
+                        Ok(Given::Changed) => {
+                            stale.insert(pool.name.clone());
+                            return Err(None);
+                        }
                         Ok(Given::Unreadable) => {
                             return Err(Some(format!(
                                 "the addresses of network {n} cannot be read"
@@ -426,19 +500,11 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         .await;
         match r {
             Ok(out) if out != inst.status.interfaces => {
-                let key = keys::instance(&inst.metadata.scope, &inst.metadata.name)?;
-                let uid = inst.metadata.uid;
-                count += changed(
-                    modify(store, &key, |i: &mut Instance| {
-                        if i.metadata.uid != uid || i.spec.interfaces != inst.spec.interfaces {
-                            return false;
-                        }
-                        i.status.interfaces.clone_from(&out);
-                        i.metadata.etag = None;
-                        true
-                    })
-                    .await,
-                )?;
+                let w = write_interfaces(store, inst, &out).await;
+                if let Ok(Some(revision)) = w {
+                    written.insert(inst.metadata.uid, revision);
+                }
+                count += changed(w)?;
             }
             Ok(_) | Err(None) => {}
             Err(Some(problem)) => count += tell(ctl, inst, &problem).await?,
@@ -469,9 +535,15 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                 continue;
             }
             node_wanted.insert((key.clone(), node.metadata.uid));
+            if stale.contains(&e.metadata.name) {
+                continue;
+            }
             match allocate_provider(store, &pool, node.metadata.uid).await {
-                // Changed: the next pass reads it again; unreadable: logged when read.
-                Ok(Given::Address(_) | Given::Changed | Given::Unreadable) => {}
+                // Unreadable: logged when read.
+                Ok(Given::Address(_) | Given::Unreadable) => {}
+                Ok(Given::Changed) => {
+                    stale.insert(e.metadata.name.clone());
+                }
                 Ok(Given::Full) => {
                     tracing::warn!(node = %node.metadata.name, network = %e.metadata.name,
                     "no free address for the node's NAT")
@@ -505,24 +577,36 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
             }
         }
     }
+    // A provider network's address is freed on the condition that its owner, when listed, is
+    // still as this pass had it (read, or written by this pass).
+    let mut listed: BTreeMap<Uuid, (Key, u64)> = BTreeMap::new();
+    for (i, v) in &instances {
+        let revision = written.get(&i.metadata.uid).copied().unwrap_or(v.revision);
+        let key = keys::instance(&i.metadata.scope, &i.metadata.name)?;
+        listed.insert(i.metadata.uid, (key, revision));
+    }
     // Of a record of another uid (a network deleted since) nothing is freed: nothing reads it,
     // and the next address given on the network replaces it.
     for (p, _) in &providers {
         let key = keys::provider_allocations(&p.metadata.name)?;
-        let Some(Ok(record)) = records.get(&key) else {
+        let Some(record) = records
+            .get(&key)
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|r| r.of_network(p.metadata.uid))
+        else {
             continue;
         };
-        if record.network_uid != p.metadata.uid {
-            continue;
-        }
-        let gone: Vec<(Ipv4Addr, Uuid)> = record
+        let gone: Vec<Gone> = record
             .allocations
             .iter()
             .filter(|(_, u)| unwanted(&key, u))
-            .map(|(ip, u)| (*ip, *u))
+            .map(|(ip, u)| (*ip, *u, listed.get(u).cloned()))
             .collect();
         if !gone.is_empty() {
-            count += changed(release_provider(store, &p.metadata.name, &gone).await)?;
+            count += match release_provider(store, &p.metadata.name, gone).await {
+                Ok(n) => n,
+                e => changed(e)?,
+            };
         }
     }
     Ok(count)
@@ -620,7 +704,7 @@ pub(crate) fn node_networks<'a>(
     record: impl FnOnce(&Name) -> Option<&'a Allocations>,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let egress = egress_network(&provider_networks).and_then(|e| {
-        let r = record(&e.metadata.name).filter(|r| r.network_uid == e.metadata.uid)?;
+        let r = record(&e.metadata.name)?.of_network(e.metadata.uid)?;
         Some(NodeEgress {
             network: e.metadata.name.clone(),
             ip: r.of(me?)?,
@@ -904,6 +988,61 @@ mod tests {
             crate::node_index::oracle::set_for(&store, &n("n1"))
                 .await
                 .ok()
+        );
+    }
+
+    /// F (round 1): a pass frees an address its owner no longer wants on the condition that the
+    /// owner is still as the pass read it. Here the pass read `x` without the network, and `x`
+    /// lists it again before the pass frees (another pass gave `x` its address back in its status
+    /// meanwhile): `x` keeps the address, and the pass counts no change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_address_is_not_freed_from_an_owner_that_lists_the_network_again() {
+        let (_dir, store) = store().await;
+        let (ctl, other) = (controller(&store), controller(&store));
+        let net = Uuid::now_v7();
+        public(&store, net, 11).await;
+        on_wan(&store, "x").await;
+        interfaces_once(&ctl).await.unwrap();
+        assert_eq!(
+            address(&instance_of(&store, "x").await),
+            Some(ip("203.0.113.10"))
+        );
+        // `x` leaves the network; the next pass reads it so, and stops where it reads the record
+        // to free its address.
+        store
+            .put(
+                keys::instance(&project(), &n("x")).unwrap(),
+                instance("x", None, &[]),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let (reached, go) = store.pause_next_get(record_key());
+        let meanwhile = async {
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .expect("the pass reads the record to free the address")
+                .unwrap();
+            // `x` lists the network again, and another pass gives it its address back.
+            on_wan(&store, "x").await;
+            interfaces_once(&other).await.unwrap();
+            assert_eq!(
+                address(&instance_of(&store, "x").await),
+                Some(ip("203.0.113.10"))
+            );
+            go.send(()).unwrap();
+        };
+        let (pass, ()) = tokio::join!(interfaces_once(&ctl), meanwhile);
+        let (r, _) = record(&store).await.unwrap();
+        assert_eq!(
+            r,
+            json!({"v": 1, "network_uid": net, "allocations": {"203.0.113.10": uid_of("x")}}),
+            "the address was freed from an owner that holds it"
+        );
+        assert_eq!(
+            pass.unwrap(),
+            0,
+            "a release that freed nothing is no change"
         );
     }
 
