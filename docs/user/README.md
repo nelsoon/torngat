@@ -154,7 +154,8 @@ A session already open runs on until it closes, even if the key it was opened wi
   up with the output (30 s for one message), when the guest does not take typed input for 5 seconds, or when the instance stops. The close
   frame says why. Messages are at most 4 KiB; input is limited to 16 KiB/s: a long paste goes slowly.
 - A session also closes, with code 1012 and "open the session again", when the service that holds it moves
-  elsewhere in the platform. Open it again: the request may be redirected (above), and for a few seconds just after
+  elsewhere in the platform. That close is 1012 when the service stops holding it, also when the guest's node ended the session first; the
+  closes above use 1000. A session the guest or node ends now closes up to 1 s later than before. Open it again: the request may be redirected (above), and for a few seconds just after
   it may answer `503`: try again. What the guest wrote in between is in the console output.
 - `409 ABORTED`: another session types, or 8 sessions are open. `400 FAILED_PRECONDITION`: the instance is not on a
   node yet, or has no interactive console.
