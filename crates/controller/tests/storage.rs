@@ -2624,7 +2624,8 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
     })
     .await;
     let asks: Vec<u32> = uids.iter().map(|u| e.ctl.volume_key_asks(*u)).collect();
-    assert!(asks.iter().all(|a| *a <= 2), "keys asked {asks:?}");
+    // Once blank, once to format: the same count at every run.
+    assert_eq!(asks, [2, 2, 2], "keys asked");
     {
         let s = crypt.state();
         assert_eq!((s.wipes, s.formats), (0, 3));
