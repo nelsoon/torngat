@@ -373,7 +373,7 @@ async fn a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken
     let dir = TempDir::new().unwrap();
     let store = open(dir.path())
         .await
-        .with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(2));
     let seam = Seam::scheduling(store.clone());
     let run = Run::new();
     let (v1, v2) = (Fence { run, view: 1 }, Fence { run, view: 2 });
@@ -389,7 +389,7 @@ async fn a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken
         seam.barrier(v2).await,
         Err(StoreError::Unavailable)
     ));
-    assert!(asked.elapsed() >= Duration::from_millis(300));
+    assert!(asked.elapsed() >= Duration::from_secs(2));
     assert_eq!(store.op_counts().1, writes, "no barrier sent");
     assert!(refused(
         seam.transact_in(&lead, v1, put_txn(&placed("a"), b"1"))
@@ -965,7 +965,7 @@ async fn a_placement_after_a_barrier_that_timed_out_is_refused() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path())
         .await
-        .with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(2));
     let seam = Seam::scheduling(store.clone());
     let run = Run::new();
     let v = move |view| Fence { run, view };
@@ -985,7 +985,7 @@ async fn a_placement_after_a_barrier_that_timed_out_is_refused() {
     ));
     // The store's: its apply stalled past the write timeout.
     store
-        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(1))
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(4))
         .unwrap();
     assert!(matches!(
         seam.barrier(v(3)).await,
@@ -996,7 +996,7 @@ async fn a_placement_after_a_barrier_that_timed_out_is_refused() {
             .await
     ));
     assert_eq!(store.op_counts().1, writes + 1, "the second barrier only");
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(store.get(&placed("a")).await.unwrap(), None);
     store.shutdown().await.unwrap();
 }
