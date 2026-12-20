@@ -44,6 +44,12 @@ node; without them no update can be made.
   format goes on), connects again, and takes up the rest then.
 - Nothing to do on update.
 
+## Writes that lose to another write wait a little before they try again
+
+An update that loses a race with another write (typically the platform writing `status`) is tried again, up
+to 10 times, waiting a random 10 ms, doubling to 160 ms, between tries. Under heavy contention one write can
+wait up to about 950 ms before it is answered or refused with `409`.
+
 ## Many requests at once from one address are no longer held back
 
 - More than about ten requests at once from one address, with a valid key, no longer get `429` ("too many failed
@@ -721,7 +727,7 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - `torngatd renew` takes `--controller HOST`. A renewal sent to a controller that does not lead is counted by the
   leader under that controller's address (for IPv6, its whole /64, shared with every node and controller in it), one
   attempt a minute shared by every renewal through it: name the leader when renewing many nodes at once ([renewal tokens](nodes.md#a-node-whose-certificate-has-expired)).
-- A console session ends when the controller that holds it stops leading: a close frame with code 1012, "this
+- A console session ends when the controller that holds it stops leading: a close frame with code 1012 when the controller stops leading, also when the node's side ended first (a session the guest or node ends closes up to 1 s later), "this
   controller no longer leads: open the session again". Open it again: the controller you ask sends you to the new
   leader (`307`), and just after the change it answers `503` for a few seconds, until the node is connected there.
   What the guest wrote meanwhile is in the console output. A WebSocket client must follow the `307` itself: see
