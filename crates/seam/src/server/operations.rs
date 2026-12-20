@@ -16,6 +16,8 @@
 //! running calls until it ends. Its answer's head is sent at once and its parts as the backup is
 //! made ([`crate::bounds::BACKUP_PARTS_QUEUED`] waiting at most), so that the call's time bound,
 //! which ends at the head, does not cut a backup; it runs to its end when its caller went away.
+//! A part that waits longer than that bound to be queued (a caller that does not read) ends the
+//! sending, and the backup's places are given back then.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -212,15 +214,22 @@ impl v1::operations_server::Operations for Ops {
         };
         let reading = place(&self.0.readings, "full readings")?;
         let running = self.0.running()?;
-        // Held by the task until it ends and by the answer until its last part is sent.
-        let places = Arc::new((backup, reading));
+        // Held by the task until it ends and by the answer until its last part is sent, unless
+        // a part waits longer than a call may: then the task gives them back.
+        let places = Arc::new(std::sync::Mutex::new(Some((backup, reading))));
         let held = places.clone();
         let seam = self.0.seam.clone();
+        let within = self.0.call_within;
         tokio::spawn(async move {
             let made = seam.make_backup().await;
             for part in wire::backup_parts(made) {
-                if tx.send(Ok(part)).await.is_err() {
-                    // The caller went away: the backup was made all the same.
+                if tx.send_timeout(Ok(part), within).await.is_err() {
+                    // The caller went away, or does not read: the backup was made all the same,
+                    // and its places are not held for a reader that never comes.
+                    places
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
                     break;
                 }
             }

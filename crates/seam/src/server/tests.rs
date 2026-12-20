@@ -2422,3 +2422,39 @@ async fn a_backup_whose_caller_went_away_runs_to_its_end() {
     );
     s.stop().await;
 }
+/// A backup whose caller keeps its stream open and never reads it gives its places back (the
+/// one backup, the full reading, the running call) once a part has waited longer than a call may
+/// (300 ms here), not when the connection drops: the next backup is made meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_not_read_gives_its_places_back_within_the_call_s_bound() {
+    use crate::BackupOperations as _;
+    let chunk = torngat_proto::seam::MAX_BACKUP_CHUNK;
+    let sealed: Vec<u8> = (0..chunk * (crate::bounds::BACKUP_PARTS_QUEUED + 8))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let f = Arc::new(Fake {
+        backup: std::sync::Mutex::new(Some(sealed.clone())),
+        ..Default::default()
+    });
+    let s = serve(With {
+        ops: Some(f.clone()),
+        call_within: Some(Duration::from_millis(300)),
+        ..Default::default()
+    })
+    .await;
+    let mut ops = raw_ops(&s.path);
+    // Opened and kept, never read.
+    let unread = ops.backup_make(v1::BackupRequest {}).await.unwrap();
+    eventually(async || f.ended() == 1).await;
+    eventually(async || {
+        s.readings.available_permits() == FULL_READINGS && s.running.available_permits() == RUNNING
+    })
+    .await;
+    let c = s.client().await;
+    assert_eq!(
+        c.make_backup().await.unwrap(),
+        Some(crate::SealedBackup::new(sealed))
+    );
+    drop((unread, ops));
+    s.stop().await;
+}
