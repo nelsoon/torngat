@@ -9,7 +9,7 @@ use torngat_api::image::{Image, ImageError, ImagePhase, ImageSpec, image_volume,
 use torngat_api::storage::Volume;
 use uuid::Uuid;
 
-use crate::crud::{Input, Kind, Params, Update, any, invalid};
+use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query,
 };
@@ -282,7 +282,10 @@ async fn finish(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>,
     // Server-set: the controller gives it a node now.
     let n = i.metadata.name.clone();
     let uid = i.metadata.uid;
-    for _ in 0..8 {
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
         let cur = IMAGES.find(st, &scope, &n).await?;
         let rev = cur.revision;
         let mut img: Image = decode(st, cur)?;

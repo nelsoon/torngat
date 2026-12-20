@@ -202,7 +202,8 @@ async fn serve(with: With) -> Served {
 }
 
 /// A client of the generated code, without the seam's client: its own connection, the protocol
-/// number it is given (none: no header).
+/// number it is given (none: no header), and with a number the store [`serve`] serves
+/// ([`harness_store`]).
 #[derive(Clone, Copy)]
 struct Number(Option<&'static str>);
 
@@ -211,9 +212,17 @@ impl Interceptor for Number {
         if let Some(n) = self.0 {
             r.metadata_mut()
                 .insert(SEAM_PROTOCOL_HEADER, n.parse().unwrap());
+            r.metadata_mut()
+                .insert(SEAM_STORE_HEADER, harness_store().parse().unwrap());
         }
         Ok(r)
     }
+}
+
+/// The store [`serve`] serves, as a call names it: its cluster uid and the id `open` gives its
+/// one replica.
+fn harness_store() -> String {
+    store_header(&[7; 16], 1)
 }
 
 fn channel(path: &Path) -> Channel {
@@ -2099,10 +2108,11 @@ async fn a_second_backup_at_once_is_refused() {
     s.stop().await;
 }
 
-/// No operation answers `FAILED_PRECONDITION` as a status: the client takes that code as the
-/// protocol number's refusal and its program ends on it (S2-5b's pre-PR review). The server's
-/// files name it once, in the gate's check of the number; an operation's refusal is inside its
-/// answer (`every_refusal_of_an_operation_crosses_the_socket_as_itself`).
+/// No operation answers `FAILED_PRECONDITION` as a status: the client takes that code as a
+/// refusal its program ends on (S2-5b's pre-PR review). The server's files name it once, in the
+/// one helper that builds the gate's refusals that end the client: the number, the store (#144
+/// S2-5d); an operation's refusal is inside its answer
+/// (`every_refusal_of_an_operation_crosses_the_socket_as_itself`).
 #[test]
 fn no_operation_answers_failed_precondition_as_a_status() {
     let (_, found) =
@@ -2592,4 +2602,627 @@ async fn an_answer_waiting_when_its_task_gives_up_ends() {
     let ended = tokio::time::timeout(Duration::from_secs(5), read).await;
     assert!(ended.expect("woken").unwrap(), "ended");
     drop(tx);
+}
+
+// ---- The eight of S2-3c on the wire, the store a call names (#144 S2-5d) ----
+
+use crate::tests::members as m;
+use serde_json::json;
+use torngat_api::node::{MemberKind, MemberState};
+use torngat_members::cleared::How;
+use torngat_members::level::{self, Level};
+use torngat_pki::admin::AdminFingerprint;
+
+/// A server of a store prepared as the member operations' own tests prepare theirs (the first
+/// member, TPMs not required, a boot setting with a signer), its client, and a handle on the same
+/// store.
+async fn served_members() -> (Served, Client, Seam) {
+    let s = serve(With::default()).await;
+    m::prepare(&s.store).await;
+    let c = s.client().await;
+    let h = Seam::serving(s.store.clone(), Some(n("n1")));
+    (s, c, h)
+}
+
+/// Member record `id`, as stored.
+async fn stored(store: &Store, id: u64) -> torngat_members::Record {
+    torngat_members::decode(&m::record_bytes(store, id).await).unwrap()
+}
+
+/// Record `id` moved from `from` to `to` straight in the store.
+async fn set_state(store: &Store, id: u64, from: MemberState, to: MemberState) {
+    torngat_members::set_state(store, id, &[from], to, time::OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+}
+
+/// Spec test 7: each of the eight asked through the client on a real store does what the handle
+/// does: the record, the mark, the keys or the level it answers are the ones stored, stamped by
+/// the controller program's clock (no request carries a time).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_member_operations_cross_the_socket_as_the_handle_gives_them() {
+    let (s, c, _h) = served_members().await;
+    let store = &s.store;
+    let before = time::OffsetDateTime::now_utc();
+    // Members.Create.
+    m::standby(store, "n1", "tpm").await;
+    let id = c
+        .member_create(&n("n1"), MemberKind::NonVoting)
+        .await
+        .unwrap();
+    let (current, made) = m::current(store, "n1").await.unwrap();
+    assert_eq!(current, id);
+    assert_eq!(
+        (made.kind, made.state),
+        (MemberKind::NonVoting, MemberState::Adding)
+    );
+    assert!(made.since >= before, "{made:?}");
+    // Members.SetAddress, while it is `adding` and its node asks for the address.
+    let other = m::addr("10.0.0.8:7445");
+    let roles = json!(["standby-controller"]);
+    m::set_node(store, "n1", roles.clone(), "active", Some("10.0.0.8:7445")).await;
+    let r = c.member_set_address(id, other).await.unwrap();
+    assert_eq!(r.address, Some(other));
+    assert_eq!(r, stored(store, id).await);
+    // Members.MakeController, its node holding `controller`.
+    set_state(store, id, MemberState::Adding, MemberState::Learner).await;
+    m::set_node(
+        store,
+        "n1",
+        json!(["controller"]),
+        "active",
+        Some("10.0.0.8:7445"),
+    )
+    .await;
+    let r = c.member_make_controller(id).await.unwrap();
+    assert_eq!(
+        (r.kind, r.state),
+        (MemberKind::Controller, MemberState::Learner)
+    );
+    assert_eq!(r, stored(store, id).await);
+    // Members.MarkRemoving, its node holding the standby's role again.
+    m::set_node(store, "n1", roles.clone(), "active", Some("10.0.0.8:7445")).await;
+    let r = c
+        .member_mark_removing(id, MemberKind::Controller)
+        .await
+        .unwrap();
+    assert_eq!(r.state, MemberState::Removing);
+    assert_eq!(r, stored(store, id).await);
+    // Members.EndWait, by an administrator, once removed.
+    set_state(store, id, MemberState::Removing, MemberState::Removed).await;
+    let by = AdminFingerprint([7; 32]);
+    let ending = crate::EndWait {
+        how: How::Forgotten,
+        kind: None,
+        by: Some(by),
+        drop_report_time: false,
+    };
+    let (r, mark) = c.member_end_wait(&n("n1"), id, ending).await.unwrap();
+    assert_eq!(r, stored(store, id).await);
+    assert_eq!((mark.how, mark.by), (How::Forgotten, Some(by)));
+    assert!(mark.time >= before, "{mark:?}");
+    let members = torngat_members::read(store).await.unwrap();
+    assert_eq!(members.cleared(id).unwrap(), Some(&mark));
+    // Members.Renew, of a standby's record.
+    m::standby(store, "n2", "tpm").await;
+    let id2 = m::record(store, "n2", MemberKind::NonVoting, MemberState::Ready).await;
+    let (same, r) = c.member_renew(&n("n2")).await.unwrap();
+    assert_eq!((same, r.state), (id2, MemberState::Removing));
+    assert_eq!(r, stored(store, id2).await);
+    // AdminKeys.Replace, over the revision read.
+    let first = crate::AdminKeys::one(n("admin"), AdminFingerprint([1; 32]));
+    let at = store
+        .put(
+            crate::operations::admin_keys_key().unwrap(),
+            first.encode().unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let two = first.with(m::admin("spare", 2)).unwrap();
+    c.replace_admin_keys(&two, at).await.unwrap();
+    let kept = store
+        .get(&crate::operations::admin_keys_key().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(crate::AdminKeys::decode(&kept.value), Some(two));
+    // Level.Hold.
+    let level = Level::new(2026, 1).unwrap();
+    level::write_first(store, level).await.unwrap();
+    let held = c.set_level_hold(true).await.unwrap();
+    assert_eq!((held.level, held.hold), (level, true));
+    assert_eq!(
+        level::read(store).await.unwrap().map(|(v, _)| v),
+        Some(held)
+    );
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+}
+
+/// Spec test 8: each of the eight refused as the handle refuses it, the same variant and text
+/// (`OpError::Member` with its fields, `Conflict`, `Refused`, `Internal`), and none of them a
+/// fault the client ends on.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
+    let (s, c, h) = served_members().await;
+    let store = &s.store;
+    let roles = json!(["standby-controller"]);
+    let check = |shown: String, kind: &str| {
+        assert!(shown.starts_with(&format!("Err({kind}")), "{kind}: {shown}");
+    };
+    // Members.Create: no node (Conflict), a node not enrolled (Refused), a node with a current
+    // record (Member with its node and id).
+    check(
+        alike(
+            None,
+            c.member_create(&n("x1"), MemberKind::NonVoting),
+            h.member_create(&n("x1"), MemberKind::NonVoting),
+        )
+        .await,
+        "Conflict",
+    );
+    m::set_node(store, "n4", roles.clone(), "active", Some(m::ADDRESS)).await;
+    check(
+        alike(
+            None,
+            c.member_create(&n("n4"), MemberKind::NonVoting),
+            h.member_create(&n("n4"), MemberKind::NonVoting),
+        )
+        .await,
+        "Refused",
+    );
+    m::standby(store, "n1", "tpm").await;
+    let standby = m::record(store, "n1", MemberKind::NonVoting, MemberState::Ready).await;
+    check(
+        alike(
+            None,
+            c.member_create(&n("n1"), MemberKind::NonVoting),
+            h.member_create(&n("n1"), MemberKind::NonVoting),
+        )
+        .await,
+        "Member(AlreadyMember",
+    );
+    // Members.MarkRemoving: its node still holds the role (Conflict), no record (Member with its
+    // id), a controller's asked as a standby's (Member with its id and state).
+    check(
+        alike(
+            None,
+            c.member_mark_removing(standby, MemberKind::NonVoting),
+            h.member_mark_removing(standby, MemberKind::NonVoting),
+        )
+        .await,
+        "Conflict",
+    );
+    check(
+        alike(
+            None,
+            c.member_mark_removing(99, MemberKind::NonVoting),
+            h.member_mark_removing(99, MemberKind::NonVoting),
+        )
+        .await,
+        "Member(NoRecord(99",
+    );
+    m::standby(store, "n2", "tpm").await;
+    let controller = m::record(store, "n2", MemberKind::Controller, MemberState::Learner).await;
+    check(
+        alike(
+            None,
+            c.member_mark_removing(controller, MemberKind::NonVoting),
+            h.member_mark_removing(controller, MemberKind::NonVoting),
+        )
+        .await,
+        "Member(State",
+    );
+    // Members.Renew: no node (Refused), a controller's record (Member with its id).
+    check(
+        alike(None, c.member_renew(&n("x1")), h.member_renew(&n("x1"))).await,
+        "Refused",
+    );
+    check(
+        alike(None, c.member_renew(&n("n2")), h.member_renew(&n("n2"))).await,
+        "Member(Controller",
+    );
+    // Members.SetAddress: an address the node does not ask for (Conflict), a record no longer
+    // `adding` (Member with its id and state).
+    let other = m::addr("10.0.0.8:7445");
+    check(
+        alike(
+            None,
+            c.member_set_address(standby, other),
+            h.member_set_address(standby, other),
+        )
+        .await,
+        "Conflict",
+    );
+    m::set_node(store, "n1", roles.clone(), "active", Some("10.0.0.8:7445")).await;
+    check(
+        alike(
+            None,
+            c.member_set_address(standby, other),
+            h.member_set_address(standby, other),
+        )
+        .await,
+        "Member(AddressFixed",
+    );
+    // Members.MakeController: its node without `controller` (Conflict), its key in a file
+    // (Refused), no record (Member).
+    check(
+        alike(
+            None,
+            c.member_make_controller(standby),
+            h.member_make_controller(standby),
+        )
+        .await,
+        "Conflict",
+    );
+    m::set_node(
+        store,
+        "n1",
+        json!(["controller"]),
+        "active",
+        Some(m::ADDRESS),
+    )
+    .await;
+    m::enroll(store, "n1", "file").await;
+    check(
+        alike(
+            None,
+            c.member_make_controller(standby),
+            h.member_make_controller(standby),
+        )
+        .await,
+        "Refused",
+    );
+    check(
+        alike(
+            None,
+            c.member_make_controller(99),
+            h.member_make_controller(99),
+        )
+        .await,
+        "Member(NoRecord(99",
+    );
+    // Members.EndWait: a record not removed (Member with its id and state).
+    let ending = || crate::EndWait {
+        how: How::Forced,
+        kind: Some(MemberKind::NonVoting),
+        by: Some(AdminFingerprint([3; 32])),
+        drop_report_time: true,
+    };
+    check(
+        alike(
+            None,
+            c.member_end_wait(&n("n1"), standby, ending()),
+            h.member_end_wait(&n("n1"), standby, ending()),
+        )
+        .await,
+        "Member(NotEnded",
+    );
+    // AdminKeys.Replace: no keys stored at that revision (Conflict).
+    let keys = crate::AdminKeys::one(n("admin"), AdminFingerprint([1; 32]));
+    check(
+        alike(
+            None,
+            c.replace_admin_keys(&keys, 5),
+            h.replace_admin_keys(&keys, 5),
+        )
+        .await,
+        "Conflict",
+    );
+    // Level.Hold: a store without a level (Internal).
+    check(
+        alike(None, c.set_level_hold(true), h.set_level_hold(true)).await,
+        "Internal",
+    );
+    // A member record that cannot be read: refused by `Members.Create` (the member gate) and
+    // `Members.EndWait` (its rule in one process), an internal error for the others.
+    store
+        .put(
+            torngat_members::record_key(98).unwrap(),
+            b"not a record".to_vec(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    m::standby(store, "n1", "tpm").await;
+    m::standby(store, "n3", "tpm").await;
+    check(
+        alike(
+            None,
+            c.member_create(&n("n3"), MemberKind::NonVoting),
+            h.member_create(&n("n3"), MemberKind::NonVoting),
+        )
+        .await,
+        "Refused",
+    );
+    check(
+        alike(
+            None,
+            c.member_mark_removing(98, MemberKind::NonVoting),
+            h.member_mark_removing(98, MemberKind::NonVoting),
+        )
+        .await,
+        "Internal",
+    );
+    check(
+        alike(None, c.member_renew(&n("n1")), h.member_renew(&n("n1"))).await,
+        "Internal",
+    );
+    check(
+        alike(
+            None,
+            c.member_set_address(98, other),
+            h.member_set_address(98, other),
+        )
+        .await,
+        "Internal",
+    );
+    check(
+        alike(
+            None,
+            c.member_make_controller(98),
+            h.member_make_controller(98),
+        )
+        .await,
+        "Internal",
+    );
+    set_state(
+        store,
+        controller,
+        MemberState::Learner,
+        MemberState::Removing,
+    )
+    .await;
+    set_state(
+        store,
+        controller,
+        MemberState::Removing,
+        MemberState::Removed,
+    )
+    .await;
+    check(
+        alike(
+            None,
+            c.member_end_wait(&n("n2"), controller, ending()),
+            h.member_end_wait(&n("n2"), controller, ending()),
+        )
+        .await,
+        "Refused",
+    );
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+}
+
+/// Spec test 9, fails first with one of the eight put among the calls both callers make: on a
+/// socket of the scheduling program's calls, each of the eight is refused `PERMISSION_DENIED`
+/// before its body: each that carries a text, over its bound (`INVALID_ARGUMENT` if it were
+/// decoded); the three of numbers only, as they are. Nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_eight_are_refused_to_another_caller_before_their_body() {
+    let s = serve(With {
+        calls: Some(SCHEDULING_CALLS),
+        ..Default::default()
+    })
+    .await;
+    let mut ops = raw_ops(&s.path);
+    let long = "k".repeat(max_bytes::<v1::MemberCreateRequest>().unwrap() + 1);
+    let denied = |status: Status, what: &str| {
+        assert_eq!(
+            status.code(),
+            tonic::Code::PermissionDenied,
+            "{what}: {status:?}"
+        );
+    };
+    let create = v1::MemberCreateRequest {
+        node: long.clone(),
+        kind: 1,
+    };
+    denied(ops.members_create(create).await.unwrap_err(), "Create");
+    let mark = v1::MemberKindRequest { id: 1, kind: 1 };
+    denied(
+        ops.members_mark_removing(mark).await.unwrap_err(),
+        "MarkRemoving",
+    );
+    let renew = v1::NodeRequest { node: long.clone() };
+    denied(ops.members_renew(renew).await.unwrap_err(), "Renew");
+    let address = v1::MemberAddressRequest {
+        id: 1,
+        address: long.clone(),
+    };
+    denied(
+        ops.members_set_address(address).await.unwrap_err(),
+        "SetAddress",
+    );
+    let make = v1::MemberRequest { id: 1 };
+    denied(
+        ops.members_make_controller(make).await.unwrap_err(),
+        "MakeController",
+    );
+    let end = v1::MemberEndWaitRequest {
+        node: long.clone(),
+        id: 1,
+        how: 1,
+        ..Default::default()
+    };
+    denied(ops.members_end_wait(end).await.unwrap_err(), "EndWait");
+    let keys = v1::AdminKeysReplaceRequest {
+        keys: vec![v1::AdminKey {
+            name: long.clone(),
+            sha256: vec![1; 32],
+        }],
+        revision: 1,
+    };
+    denied(ops.admin_keys_replace(keys).await.unwrap_err(), "AdminKeys");
+    let hold = v1::LevelHoldRequest { hold: true };
+    denied(ops.level_hold(hold).await.unwrap_err(), "Level");
+    let (rows, _) = s.store.read_prefixes(&[prefix("platform")]).await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    s.stop().await;
+}
+
+/// Spec test 10 (Q413 a): a member operation whose answer is lost (the connection cut while
+/// `Members.Create` runs) is an unknown outcome to its caller, never a refusal or done; the
+/// operation runs to its end all the same: the record is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_operation_whose_answer_is_lost_is_an_unknown_outcome() {
+    let (s, c, _) = served_members().await;
+    m::standby(&s.store, "n1", "tpm").await;
+    let (reached, release) = s.store.pause_next_get(key("platform/nodes/n1"));
+    let ask = tokio::spawn({
+        let c = c.clone();
+        async move { c.member_create(&n("n1"), MemberKind::NonVoting).await }
+    });
+    reached.await.unwrap();
+    cut_all(&s.conns);
+    let lost = ask.await.unwrap();
+    assert!(
+        matches!(lost, Err(OpError::Store(StoreError::Unavailable))),
+        "{lost:?}"
+    );
+    assert_eq!(m::current(&s.store, "n1").await, None);
+    drop(release);
+    eventually(async || m::current(&s.store, "n1").await.is_some()).await;
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+}
+
+/// A client of the generated code that sends the right protocol number and `store` as the store
+/// it names (none: no header).
+#[derive(Clone)]
+struct Named(Option<String>);
+
+impl Interceptor for Named {
+    fn call(&mut self, mut r: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
+        r.metadata_mut()
+            .insert(SEAM_PROTOCOL_HEADER, number().parse().unwrap());
+        if let Some(store) = &self.0 {
+            r.metadata_mut()
+                .insert(SEAM_STORE_HEADER, store.parse().unwrap());
+        }
+        Ok(r)
+    }
+}
+
+/// Spec test 11 (S5D-Q4 a), fails first with the gate's check of the store taken out: a call that
+/// names another cluster uid, another replica's id, or no store, is refused `FAILED_PRECONDITION`
+/// with the fixed first words before its body is decoded (a body over its bound would be
+/// `INVALID_ARGUMENT`); `Describe`, which names none, is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_for_another_store_is_refused_before_its_body() {
+    let s = serve(With::default()).await;
+    // One connection for every call: a connection per call could meet the bound on connections.
+    let one = channel(&s.path);
+    let named = |store: Option<String>| {
+        v1::store_client::StoreClient::with_interceptor(one.clone(), Named(store))
+    };
+    for store in [
+        Some(store_header(&[8; 16], 1)),
+        Some(store_header(&[7; 16], 2)),
+        None,
+    ] {
+        let status = named(store.clone())
+            .put(over_bound_put())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{store:?}");
+        assert!(status.message().starts_with(OTHER_STORE), "{status:?}");
+        assert!(status.message().contains(&harness_store()), "{status:?}");
+    }
+    let described = named(None)
+        .describe(v1::DescribeRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        store_header(&described.cluster, described.id),
+        harness_store()
+    );
+    // The store it serves, the same body: decoded, and refused for its size.
+    let status = named(Some(harness_store()))
+        .put(over_bound_put())
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    s.stop().await;
+}
+
+/// Spec test 12 (S5D-Q4 a), fails first with the gate's check of the store taken out: a client
+/// described one store whose controller program came back as another at the same socket (a
+/// restore gives another cluster uid) gets the unknown outcome for every call and the fault its
+/// program ends on, and the other store is written nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_controller_program_that_came_back_as_another_store_is_a_fault() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = socket_dir(root.path(), "serve");
+    let (uid, gid) = me();
+    let serve_store = async |name: &str, cluster: u8| {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+        let store = open(&root.path().join(name)).await;
+        let socket = Socket::bind(&dir, gid, uid).unwrap();
+        let path = socket.path().to_owned();
+        let source = Arc::new(Source {
+            store: store.clone(),
+            entered: AtomicUsize::new(0),
+            hold: None,
+        });
+        let server = Server::new(
+            Seam::serving(store.clone(), Some(n("n1"))),
+            source,
+            Arc::new(|_| None),
+            ClusterUid::from_bytes([cluster; 16]),
+            "the CA's certificate".into(),
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(server.serve(socket, async {
+            let _ = stopped.await;
+        }));
+        (store, path, stop, task)
+    };
+    let (_first, path, stop, task) = serve_store("first", 7).await;
+    let c = Client::connect(Config {
+        path,
+        server_uid: uid,
+    })
+    .await
+    .unwrap();
+    c.put(key("compute/a"), b"1".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let _ = stop.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(40), task).await;
+    let (second, _, stop, task) = serve_store("second", 8).await;
+    eventually(async || {
+        let put = c
+            .put(key("compute/b"), b"2".to_vec(), Precondition::None)
+            .await;
+        assert!(matches!(put, Err(StoreError::Unavailable)), "{put:?}");
+        c.fault().is_some()
+    })
+    .await;
+    assert!(
+        matches!(c.fault(), Some(Fault::OtherStore(m)) if m.starts_with(OTHER_STORE)),
+        "{:?}",
+        c.fault()
+    );
+    let put = c
+        .put(key("compute/b"), b"2".to_vec(), Precondition::None)
+        .await;
+    assert!(matches!(put, Err(StoreError::Unavailable)), "{put:?}");
+    let (rows, _) = second.read_prefixes(&[prefix("compute")]).await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    let _ = stop.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(40), task).await;
+}
+
+/// Spec test 13: `Describe` says whether the controller program has the operations that sign
+/// (the second form of the handle asks it before it counts an attempt, S2-5d-2).
+#[tokio::test(flavor = "multi_thread")]
+async fn describe_says_whether_the_operations_that_sign_are_there() {
+    let s = serve(With::default()).await;
+    assert!(!s.client().await.signs());
+    s.stop().await;
+    let (s, c) = served_with(&Arc::new(Fake::default())).await;
+    assert!(c.signs());
+    s.stop().await;
 }

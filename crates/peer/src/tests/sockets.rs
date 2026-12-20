@@ -96,8 +96,10 @@ pub(super) async fn until(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
+/// A listener's count, read with `Acquire`: what was written before it counted (the last
+/// handshake's error) is seen with it.
 pub(super) fn get(c: &std::sync::atomic::AtomicU64) -> u64 {
-    c.load(Ordering::Relaxed)
+    c.load(Ordering::Acquire)
 }
 
 /// What a refused client presents (a description, its chain and key or none) and why the listener

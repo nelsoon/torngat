@@ -1184,10 +1184,11 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The handle is called in process: no socket,
 no second program yet (S2-5, S2-6). The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 3 since S2-5c, with its conversions in
+(`crates/proto/proto/seam.proto`, protocol 4 since S2-5d, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
-its operations and `Backup.Make` (`torngat_seam::server`, `torngat_seam::client`), that only
-tests run yet. The scheduling code still calls the store itself (S2-4).
+its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
+`torngat_seam::client`), that only tests run yet. The scheduling code still calls the store
+itself (S2-4); the scheduling caller's calls and socket come after S2-4.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1220,7 +1221,12 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   checked before decoding, the largest within tonic's default limit; at most 64 prefixes in a
   read or a watch; nothing unset or unknown taken as a default. Which caller may make which call
   is enforced by the server per call, before the body: an allow-list of calls per socket, any
-  other refused `PERMISSION_DENIED`. Zero counts and times mean what they mean to the store in
+  other refused `PERMISSION_DENIED`. Every call but `Describe` names the store its client was
+  described (the cluster's uid and the replica's id, S2-5d); the server refuses another, or none,
+  before the body (`FAILED_PRECONDITION`), and the client's program ends on it, as on another
+  protocol number, so that a client never goes on against a controller program that came back
+  restored or joined again under it. `Describe` also says whether the controller program has the
+  operations that sign. Zero counts and times mean what they mean to the store in
   one process, and every call is answered within 30 s. For a write or an
   operation, any status in place of the answer, and a write's `unavailable`, `closed`, `raft` or
   `io`, is an unknown outcome to the client, never a refusal; the client checks sizes before it
@@ -1247,12 +1253,12 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   the client's write holds its own until the write ends, also when its caller goes away, so that
   a write of a client of this version is not refused while both sides give their places back
   together; an operation likewise (S2-5c), each refusal inside its answer, never a status (no
-  operation answers `FAILED_PRECONDITION`, the protocol number's refusal, on which the client's
-  program ends). They do not always: a read its caller cancels gives the client's place back
-  before the server has seen the stream reset; a call the server's 30 s cuts gives the client's
-  place back while the server's task holds its own until the call ends; and the calls of a cut
-  connection run on while the client sends on a new one. A call sent then can be refused
-  (`RESOURCE_EXHAUSTED`, `Unavailable` to its caller). A lost answer of an operation is
+  operation answers `FAILED_PRECONDITION`, the refusal of the protocol number or of the store, on
+  which the client's program ends). They do not always: a read its caller cancels gives the
+  client's place back before the server has seen the stream reset; a call the server's 30 s cuts
+  gives the client's place back while the server's task holds its own until the call ends; and
+  the calls of a cut connection run on while the client sends on a new one. A call sent then can
+  be refused (`RESOURCE_EXHAUSTED`, `Unavailable` to its caller). A lost answer of an operation is
   `OpError::Store(Unavailable)`, `Volume.Key`'s counted 2 writes, also when the call never left
   (the client cannot tell). A request over its message's bound is refused by the client unsent
   (`OpError::Invalid`): the join endpoint's bounds are below it, but the control service's CSR
@@ -1275,7 +1281,7 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   first; the process's exit cuts it as a crash would). Its scheduler needs two
   calls of the store beyond reads, watches and conditional writes (#157 PR B1): a barrier
   (`Store::barrier`) and a write pinned to the lead it confirmed (`Store::lead_token`,
-  `Store::transact_in`); the seam carries both from S2-5d, under a later protocol number, each
+  `Store::transact_in`); the seam carries both after S2-4, under a later protocol number, each
   with a fence (the scheduling program's run id and the number of the view
   a placement was decided from; Q402 a: at a barrier the controller program waits for the placements of an older
   fence and refuses later ones). It must also carry the
@@ -1293,7 +1299,7 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   implemented by `torngatd`'s `Backups` (it confirms its own leadership and seals for the
   recovery code) and given to the API's handle. On the seam's wire since S2-5c: the S2-2 three,
   the signing two, the join's five, `Server.Certificate`, `Volume.Key` and `Backup.Make`; the
-  S2-3c eight come in S2-5d, `Node.ProveBoot` after S2-4 (pinned by
+  S2-3c eight since S2-5d, `Node.ProveBoot` after S2-4 (pinned by
   `the_list_of_operations_is_pinned`). It takes the serving program's word for the rest (Q286 a): a taken-over
   serving program can do what the administrator can.
 - **The operations of S2-2** (no key involved; owner's decisions Q320 a, Q322 a, Q323 a,

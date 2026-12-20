@@ -47,6 +47,14 @@ impl Level {
     pub fn new(year: u16, release: u16) -> Option<Self> {
         ((1..=MAX_RELEASE).contains(&release) && year <= MAX_YEAR).then_some(Self { year, release })
     }
+
+    pub fn year(self) -> u16 {
+        self.year
+    }
+
+    pub fn release(self) -> u16 {
+        self.release
+    }
 }
 
 impl std::fmt::Display for Level {
