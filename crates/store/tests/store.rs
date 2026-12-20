@@ -710,12 +710,19 @@ fn uses(text: &str, ident: &str) -> bool {
     })
 }
 
-/// Whether `text` calls or defines a function named `ident`: the whole word, then `(`. A word
-/// common in prose (`barrier`) is found this way where [`uses`] would find every comment.
+/// Whether `text` calls or defines a function named `ident`: the whole word, then `(` after any
+/// white space (a line break included), outside a line comment (`//`, doc comments included). A
+/// word common in prose (`barrier`) is found this way where [`uses`] would find every comment.
+/// It misses a call on a line after a `//` inside a string literal, and reads a block comment
+/// (`/* */`) and a string literal as code.
 fn calls(text: &str, ident: &str) -> bool {
-    text.match_indices(ident).any(|(i, m)| {
+    let code: String = text
+        .lines()
+        .flat_map(|line| [line.split("//").next().unwrap_or_default(), "\n"])
+        .collect();
+    code.match_indices(ident).any(|(i, m)| {
         let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-        !word(text[..i].chars().next_back()) && text[i + m.len()..].starts_with('(')
+        !word(code[..i].chars().next_back()) && code[i + m.len()..].trim_start().starts_with('(')
     })
 }
 
@@ -2452,7 +2459,9 @@ fn barrier_is_called_only_where_allowed() {
     );
     assert!(calls("s.barrier().await", "barrier"));
     assert!(calls("pub async fn barrier(&self)", "barrier"));
-    assert!(!calls("a barrier (the view's)", "barrier"));
+    assert!(calls("s.barrier\n    ().await", "barrier"));
+    assert!(!calls("/// a barrier (the view's)", "barrier"));
+    assert!(!calls("x(); // then s.barrier()", "barrier"));
     assert!(!calls("s.my_barrier()", "barrier"));
 }
 

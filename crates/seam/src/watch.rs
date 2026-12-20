@@ -64,8 +64,8 @@ impl Watch {
         }
     }
 
-    /// Returns once this watch holds every change up to `index` (a read index the caller's
-    /// replica answered, `Seam::confirm_leader_index`), so that a drain with
+    /// Returns once this watch holds every change since it was subscribed, up to `index` (a read
+    /// index the caller's replica answered, `Seam::confirm_leader_index`), so that a drain with
     /// [`Watch::try_next_group`] gives them all; at most until `by` (owner's decision Q403 a).
     ///
     /// In the first form at once: the store queues a change for its watches before Raft records

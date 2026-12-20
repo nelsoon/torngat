@@ -4,20 +4,28 @@
 //! watch's progress in the first form.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
+use torngat_api::node::MemberKind;
+use torngat_api::{Name, Scope};
+use torngat_members::cleared::How;
+use torngat_members::leader::{Answer, Read, ReadIndexed};
+use torngat_pki::admin::AdminFingerprint;
 use torngat_store::testnet::TestNet;
 use torngat_store::{
     Condition, Event, Key, Operation, Precondition, Store, StoreError, Transaction, default_config,
 };
 use uuid::Uuid;
 
-use super::{key, open, prefix, refused, two_forms};
+use super::{key, n, open, prefix, refused, two_forms};
 use crate::{
-    Caller, Fence, QuestionFuture, REMEMBERED_RUNS, Run, SCHEDULING_READS, SCHEDULING_WRITES,
-    SchedulingQuestions, Seam,
+    AdminKeys, BackupFuture, BackupOperations, Caller, Certificate, Challenge, EndWait, Fence,
+    FileKeyJoin, FirstCertificates, KeyFuture, OpError, OpFuture, Operations,
+    PlatformKeyOperations, QuestionFuture, REMEMBERED_RUNS, Run, SCHEDULING_READS,
+    SCHEDULING_WRITES, SchedulingQuestions, Seam, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
 
 /// One key under each prefix of `list`.
@@ -211,8 +219,10 @@ async fn a_barrier_waits_for_the_placements_of_an_older_view() {
     seam.barrier(v1).await.unwrap();
     let lead = lead(&seam).await;
     store
-        .stall_apply_until(tokio::time::Instant::now() + Duration::from_millis(1500))
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(3))
         .unwrap();
+    // Read before the write is sent: the write counts itself after the fence let it in.
+    let writes = store.op_counts().1;
     let write = tokio::spawn({
         let seam = seam.clone();
         async move {
@@ -225,7 +235,6 @@ async fn a_barrier_waits_for_the_placements_of_an_older_view() {
         assert!(Instant::now() < deadline, "the write never got in");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let writes = store.op_counts().1;
     let barrier = tokio::spawn({
         let seam = seam.clone();
         async move { seam.barrier(v2).await }
@@ -233,7 +242,11 @@ async fn a_barrier_waits_for_the_placements_of_an_older_view() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!write.is_finished(), "the stall held the write");
     assert!(!barrier.is_finished(), "the barrier answered first");
-    assert_eq!(store.op_counts().1, writes, "the barrier was sent first");
+    assert_eq!(
+        store.op_counts().1,
+        writes + 1,
+        "the write only: the barrier was sent first"
+    );
     let rev = write.await.unwrap().unwrap();
     barrier.await.unwrap().unwrap();
     assert_eq!(
@@ -418,7 +431,7 @@ async fn clones_of_the_scheduling_handle_share_one_fence() {
         .with_scheduling_questions(Arc::new(Answers::default()));
     let lead = lead(&a).await;
     let run = Run::new();
-    let v = |view| Fence { run, view };
+    let v = move |view| Fence { run, view };
     a.barrier(v(1)).await.unwrap();
     b.transact_in(&lead, v(1), put_txn(&placed("a"), b"1"))
         .await
@@ -624,5 +637,461 @@ async fn the_scheduling_caller_learns_only_whether_a_volume_s_key_was_destroyed(
     }
     assert_eq!(answers.asked.load(std::sync::atomic::Ordering::SeqCst), 2);
     drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// Operations, the platform key's, the backup's and a read source, as a test gives them: each
+/// counts its calls and answers "a fake".
+#[derive(Default)]
+struct Counted(std::sync::atomic::AtomicUsize);
+
+impl Counted {
+    fn calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn fake<T>(&self) -> OpFuture<'_, T> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err(OpError::Invalid("a fake".into())) })
+    }
+}
+
+impl Operations for Counted {
+    fn renew_certificate(&self, _: Name, _: Uuid, _: Vec<u8>) -> OpFuture<'_, Certificate> {
+        self.fake()
+    }
+    fn first_certificates(
+        &self,
+        _: Name,
+        _: Vec<u8>,
+        _: Vec<u8>,
+        _: Vec<u8>,
+    ) -> OpFuture<'_, FirstCertificates> {
+        self.fake()
+    }
+    fn join_file_key(&self, _: FileKeyJoin) -> OpFuture<'_, Certificate> {
+        self.fake()
+    }
+    fn join_begin(&self, _: TpmJoin) -> OpFuture<'_, Challenge> {
+        self.fake()
+    }
+    fn join_finish(&self, _: TpmAnswer) -> OpFuture<'_, Certificate> {
+        self.fake()
+    }
+    fn join_resume(&self, _: Name, _: Vec<u8>, _: Option<SocketAddr>) -> OpFuture<'_, Certificate> {
+        self.fake()
+    }
+    fn join_renew_with_token(
+        &self,
+        _: Secret,
+        _: Vec<u8>,
+        _: Option<SocketAddr>,
+    ) -> OpFuture<'_, Certificate> {
+        self.fake()
+    }
+    fn server_certificate(
+        &self,
+        _: torngat_pki::ServerRole,
+        _: Vec<u8>,
+    ) -> OpFuture<'_, Certificate> {
+        self.fake()
+    }
+}
+
+impl PlatformKeyOperations for Counted {
+    fn volume_key(&self, _: Name, _: Uuid, _: Scope, _: Name, _: Uuid) -> KeyFuture<'_> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            VolumeKeyAnswer {
+                writes: 0,
+                key: Err(OpError::Invalid("a fake".into())),
+            }
+        })
+    }
+}
+
+impl BackupOperations for Counted {
+    fn make_backup(&self) -> BackupFuture<'_> {
+        self.fake()
+    }
+}
+
+impl ReadIndexed for Counted {
+    fn apply_read_index(&self, _: tokio::time::Instant) -> Answer<'_, u64> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err("a fake".into()) })
+    }
+    fn read_prefixes(
+        &self,
+        _: Vec<torngat_store::Prefix>,
+        _: tokio::time::Instant,
+    ) -> Answer<'_, Read> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err("a fake".into()) })
+    }
+}
+
+/// Every named operation of the handle, and its read behind the leader, with arguments no check
+/// past the caller's list needs: each result's error as text (`Ok` as "ok").
+async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'static str, String)> {
+    fn text<T>(r: Result<T, OpError>) -> String {
+        r.map_or_else(|e| format!("{e:?}"), |_| "ok".into())
+    }
+    let name = || n("n1");
+    let secret = || Secret::new(b"secret".to_vec());
+    let ending = EndWait {
+        how: How::Forgotten,
+        kind: None,
+        by: None,
+        drop_report_time: false,
+    };
+    let keys = AdminKeys::one(n("admin"), AdminFingerprint([1; 32]));
+    let file_key = FileKeyJoin {
+        node: name(),
+        token_id: "0123456789abcdef".into(),
+        token_secret: secret(),
+        csr_der: b"csr".to_vec(),
+        peer: None,
+    };
+    let begin = TpmJoin {
+        node: name(),
+        token_id: "0123456789abcdef".into(),
+        token_secret: secret(),
+        csr_der: b"csr".to_vec(),
+        ek_cert_der: b"ek".to_vec(),
+        ak_public: b"ak".to_vec(),
+        node_key_public: b"key".to_vec(),
+        root_disk: 0,
+    };
+    let finish = TpmAnswer {
+        challenge_id: "c1".into(),
+        activated_secret: secret(),
+        certify_attest: b"attest".to_vec(),
+        certify_signature: b"signature".to_vec(),
+        boot: None,
+        peer: None,
+    };
+    let token = torngat_pki::RenewalToken::generate(name())
+        .unwrap()
+        .record(time::OffsetDateTime::now_utc(), time::Duration::hours(1));
+    let addr: SocketAddr = "10.0.0.9:7445".parse().unwrap();
+    let uid = Uuid::now_v7();
+    let by = tokio::time::Instant::now() + Duration::from_secs(5);
+    let read = seam
+        .read_behind_leader(source, vec![prefix("compute/orgs")], by)
+        .await;
+    let read = match read {
+        Ok(_) => "ok".to_owned(),
+        Err(e) => match e.downcast::<StoreError>() {
+            Ok(e) => format!("{:?}", OpError::Store(*e)),
+            Err(e) => e.to_string(),
+        },
+    };
+    vec![
+        ("renews_certificates", text(seam.renews_certificates())),
+        (
+            "issues_member_certificates",
+            text(seam.issues_member_certificates()),
+        ),
+        ("read_behind_leader", read),
+        (
+            "member_create",
+            text(seam.member_create(&name(), MemberKind::NonVoting).await),
+        ),
+        (
+            "member_mark_removing",
+            text(seam.member_mark_removing(9, MemberKind::NonVoting).await),
+        ),
+        ("member_renew", text(seam.member_renew(&name()).await)),
+        (
+            "member_set_address",
+            text(seam.member_set_address(9, addr).await),
+        ),
+        (
+            "member_make_controller",
+            text(seam.member_make_controller(9).await),
+        ),
+        (
+            "member_end_wait",
+            text(seam.member_end_wait(&name(), 9, ending).await),
+        ),
+        (
+            "replace_admin_keys",
+            text(seam.replace_admin_keys(&keys, 0).await),
+        ),
+        ("set_level_hold", text(seam.set_level_hold(true).await)),
+        (
+            "destroy_volume_key",
+            text(
+                seam.destroy_volume_key(&Scope::Platform, &n("v"), uid)
+                    .await,
+            ),
+        ),
+        (
+            "renewal_token",
+            text(seam.renewal_token(&name(), token).await),
+        ),
+        ("remove_node", text(seam.remove_node(&n("n2")).await)),
+        (
+            "renew_certificate",
+            text(seam.renew_certificate(name(), uid, b"csr".to_vec()).await),
+        ),
+        (
+            "first_certificates",
+            text(
+                seam.first_certificates(name(), vec![1], vec![2], vec![3])
+                    .await,
+            ),
+        ),
+        (
+            "volume_key",
+            text(
+                seam.volume_key(name(), uid, Scope::Platform, n("v"), uid)
+                    .await
+                    .key,
+            ),
+        ),
+        ("make_backup", text(seam.make_backup().await)),
+        ("join_file_key", text(seam.join_file_key(file_key).await)),
+        ("join_begin", text(seam.join_begin(begin).await)),
+        ("join_finish", text(seam.join_finish(finish).await)),
+        (
+            "join_resume",
+            text(seam.join_resume(name(), b"csr".to_vec(), None).await),
+        ),
+        (
+            "join_renew_with_token",
+            text(
+                seam.join_renew_with_token(secret(), b"csr".to_vec(), None)
+                    .await,
+            ),
+        ),
+        (
+            "server_certificate",
+            text(
+                seam.server_certificate(torngat_pki::ServerRole::Api, b"csr".to_vec())
+                    .await,
+            ),
+        ),
+    ]
+}
+
+/// The calls of the operations' traits among [`every_operation`]'s, and its read behind the
+/// leader: what reaches a trait object when the handle lets every call through.
+const REACHING_A_TRAIT: usize = 11;
+
+/// Senior review M1 (fails first): a scheduling handle given every operation's trait object is
+/// refused each named operation and its read behind the leader, by the same list of calls its
+/// socket serves (`server::SCHEDULING_CALLS`): nothing is read or written, no trait object is
+/// called. A serving handle given the same is refused none by that list, and each trait's call
+/// reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheduling_handle_is_refused_every_operation() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let given = Arc::new(Counted::default());
+    let give = |seam: Seam| {
+        seam.with_operations(given.clone())
+            .with_platform_key_operations(given.clone())
+            .with_backup_operations(given.clone())
+    };
+    let scheduling = give(Seam::scheduling(store.clone()));
+    let counts = store.op_counts();
+    let answers = every_operation(&scheduling, &given).await;
+    for (call, answer) in &answers {
+        assert!(
+            answer.starts_with("Store(Refused(\"Scheduling may not call "),
+            "{call}: {answer}"
+        );
+    }
+    assert_eq!(store.op_counts(), counts, "nothing read or written");
+    assert_eq!(given.calls(), 0, "no trait object called");
+    // The same list rules the serving handle: none of these is refused by it.
+    let serving = give(Seam::serving(store.clone(), None));
+    for (call, answer) in every_operation(&serving, &given).await {
+        assert!(!answer.contains("may not call"), "{call}: {answer}");
+    }
+    assert_eq!(given.calls(), REACHING_A_TRAIT);
+    store.shutdown().await.unwrap();
+}
+
+/// Waits until the store counted `writes` writes in all.
+async fn until_written(store: &Store, writes: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.op_counts().1 < writes {
+        assert!(Instant::now() < deadline, "never sent");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Senior review L3 (fails first): a placement of a pair whose barrier was asked and has not
+/// answered is refused and writes nothing; once the barrier answered, it lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placement_while_its_barrier_is_asked_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::scheduling(store.clone());
+    let v1 = Fence {
+        run: Run::new(),
+        view: 1,
+    };
+    let lead = lead(&seam).await;
+    store
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_millis(1500))
+        .unwrap();
+    let writes = store.op_counts().1;
+    let barrier = tokio::spawn({
+        let seam = seam.clone();
+        async move { seam.barrier(v1).await }
+    });
+    until_written(&store, writes + 1).await;
+    assert!(!barrier.is_finished(), "the stall held the barrier");
+    assert!(refused(
+        seam.transact_in(&lead, v1, put_txn(&placed("a"), b"1"))
+            .await
+    ));
+    assert_eq!(store.op_counts().1, writes + 1, "the barrier only");
+    barrier.await.unwrap().unwrap();
+    assert_eq!(store.get(&placed("a")).await.unwrap(), None);
+    seam.transact_in(&lead, v1, put_txn(&placed("a"), b"2"))
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+}
+
+/// Security review 3a (fails first): a barrier that answered `Unavailable`, the fence's wait or
+/// the store's, lets no placement of its pair in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placement_after_a_barrier_that_timed_out_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path())
+        .await
+        .with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
+    let seam = Seam::scheduling(store.clone());
+    let run = Run::new();
+    let v = move |view| Fence { run, view };
+    let lead = lead(&seam).await;
+    seam.barrier(v(1)).await.unwrap();
+    // The fence's wait: a write of view 1 held past it.
+    let held = seam.fence_table().unwrap().admit(v(1)).unwrap();
+    assert!(matches!(
+        seam.barrier(v(2)).await,
+        Err(StoreError::Unavailable)
+    ));
+    drop(held);
+    let writes = store.op_counts().1;
+    assert!(refused(
+        seam.transact_in(&lead, v(2), put_txn(&placed("a"), b"1"))
+            .await
+    ));
+    // The store's: its apply stalled past the write timeout.
+    store
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        seam.barrier(v(3)).await,
+        Err(StoreError::Unavailable)
+    ));
+    assert!(refused(
+        seam.transact_in(&lead, v(3), put_txn(&placed("a"), b"1"))
+            .await
+    ));
+    assert_eq!(store.op_counts().1, writes + 1, "the second barrier only");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(store.get(&placed("a")).await.unwrap(), None);
+    store.shutdown().await.unwrap();
+}
+
+/// Code review 1 (fails first): a barrier replaced by a later pair while it waits for an older
+/// view's write answers `Refused` then, and sends nothing; the later one waits for the write and is
+/// taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_barrier_replaced_while_it_waits_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::scheduling(store.clone());
+    let run = Run::new();
+    let v = move |view| Fence { run, view };
+    seam.barrier(v(1)).await.unwrap();
+    let held = seam.fence_table().unwrap().admit(v(1)).unwrap();
+    let writes = store.op_counts().1;
+    let second = tokio::spawn({
+        let seam = seam.clone();
+        async move { seam.barrier(v(2)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let third = tokio::spawn({
+        let seam = seam.clone();
+        async move { seam.barrier(v(3)).await }
+    });
+    // The second answers once replaced, the third waits for the write.
+    assert!(refused(second.await.unwrap()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!third.is_finished());
+    drop(held);
+    third.await.unwrap().unwrap();
+    assert_eq!(store.op_counts().1, writes + 1, "the third barrier only");
+    store.shutdown().await.unwrap();
+}
+
+/// Senior review: a pinned write whose call is dropped while the store has it is counted out of
+/// the fence; the next barrier is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_write_dropped_mid_call_is_counted_out() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::scheduling(store.clone());
+    let run = Run::new();
+    let v = move |view| Fence { run, view };
+    seam.barrier(v(1)).await.unwrap();
+    let lead = lead(&seam).await;
+    store
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_millis(1500))
+        .unwrap();
+    let writes = store.op_counts().1;
+    let write = tokio::spawn({
+        let seam = seam.clone();
+        async move {
+            seam.transact_in(&lead, v(1), put_txn(&placed("a"), b"1"))
+                .await
+        }
+    });
+    until_written(&store, writes + 1).await;
+    assert_eq!(seam.fence_table().unwrap().in_flight(), 1);
+    write.abort();
+    assert!(write.await.unwrap_err().is_cancelled());
+    assert_eq!(seam.fence_table().unwrap().in_flight(), 0);
+    seam.barrier(v(2)).await.unwrap();
+    store.shutdown().await.unwrap();
+}
+
+/// Senior review, the write timeout (fails first): a barrier answers within one write timeout in
+/// all, its wait for an older view's write and the store's barrier together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_barrier_answers_within_one_write_timeout() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path())
+        .await
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(1));
+    let seam = Seam::scheduling(store.clone());
+    let run = Run::new();
+    let v = move |view| Fence { run, view };
+    seam.barrier(v(1)).await.unwrap();
+    let held = seam.fence_table().unwrap().admit(v(1)).unwrap();
+    store
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(4))
+        .unwrap();
+    let asked = Instant::now();
+    let barrier = tokio::spawn({
+        let seam = seam.clone();
+        async move {
+            let answer = seam.barrier(v(2)).await;
+            (answer, asked.elapsed())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    drop(held);
+    let (answer, took) = barrier.await.unwrap();
+    assert!(matches!(answer, Err(StoreError::Unavailable)), "{answer:?}");
+    assert!(took < Duration::from_millis(1400), "{took:?}");
     store.shutdown().await.unwrap();
 }

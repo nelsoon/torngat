@@ -522,9 +522,11 @@ impl Seam {
         self
     }
 
-    /// The operations that sign, or the refusal `missing`: in the second form the client's, when
-    /// `Describe` said the controller program has them.
-    fn signing(&self, missing: &str) -> Result<&dyn Operations, OpError> {
+    /// The operations that sign, for the operation `call` of the caller's list, or the refusal
+    /// `missing`: in the second form the client's, when `Describe` said the controller program has
+    /// them.
+    fn signing(&self, call: &str, missing: &str) -> Result<&dyn Operations, OpError> {
+        self.may_operate(call)?;
         let signing: Option<&dyn Operations> = match &self.form {
             Form::Here(h) => h.operations.as_deref(),
             Form::There(c) => c.signs().then_some(c as &dyn Operations),
@@ -535,12 +537,17 @@ impl Seam {
     /// Whether this handle has `Node.RenewCertificate`: `Ok`, or its refusal. For a caller that
     /// refuses before it counts an attempt.
     pub fn renews_certificates(&self) -> Result<(), OpError> {
-        self.signing(operations::NO_RENEWAL).map(drop)
+        self.signing("NodeRenewCertificate", operations::NO_RENEWAL)
+            .map(drop)
     }
 
     /// Whether this handle has `Member.FirstCertificates`: `Ok`, or its refusal.
     pub fn issues_member_certificates(&self) -> Result<(), OpError> {
-        self.signing(operations::NO_MEMBER_CERTIFICATES).map(drop)
+        self.signing(
+            "MemberFirstCertificates",
+            operations::NO_MEMBER_CERTIFICATES,
+        )
+        .map(drop)
     }
 
     /// The node of the controller this handle serves: the API refuses to remove it or to make a
@@ -593,6 +600,28 @@ impl Seam {
     fn may_write(&self, key: &Key) -> Result<(), StoreError> {
         let k = key.as_str();
         self.check(self.caller.writes().holds_key(k), "write", k)
+    }
+
+    /// In the first form, `Ok` when the caller's list of calls, the one its socket serves
+    /// ([`server::SERVING_CALLS`], [`server::SCHEDULING_CALLS`]), holds the call `name` of
+    /// `service`; its refusal otherwise, logged. One list rules both forms. In the second form the
+    /// server checks. The scheduling caller's own calls (lead token, barrier, pinned write,
+    /// question) are not on it yet: [`Seam::scheduling_only`] checks them until S2-5d-3 adds them
+    /// to [`server::SCHEDULING_CALLS`].
+    fn may_call(&self, service: &str, name: &str) -> Result<(), StoreError> {
+        match self.form {
+            Form::Here(_) if !server::may_call(self.caller, service, name) => {
+                Err(self.refusal("call", &format!("{service}{name}")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Seam::may_call`] for the operation `name` (`Operations` service), as an operation's
+    /// refusal.
+    fn may_operate(&self, name: &str) -> Result<(), OpError> {
+        self.may_call(server::OPERATIONS, name)
+            .map_err(OpError::Store)
     }
 
     /// `Get`: as [`Store::get`].
@@ -702,6 +731,7 @@ impl Seam {
         prefixes: Vec<Prefix>,
         deadline: tokio::time::Instant,
     ) -> Result<Read, ReadIndexError> {
+        self.may_call(server::STORE, "ReadBehindLeader")?;
         if let Form::Here(_) = self.form {
             for p in &prefixes {
                 self.may_read_prefix(p)?;
@@ -800,12 +830,20 @@ impl Seam {
     /// `Barrier`, the scheduling caller's alone: [`Store::barrier`] behind the fence (Q402 a).
     /// A run replaced by a later one, or an older view of the current run, is refused; otherwise
     /// `fence` becomes the current pair, every pinned write of another pair is refused from then
-    /// on, and the barrier waits until those let in before have ended, at most the store's write
-    /// timeout ([`StoreError::Unavailable`] past it, nothing sent), before it asks the store's.
+    /// on, and the barrier waits until those let in before have ended before it asks the store's.
+    /// The pair's own pinned writes are let in only once the store's barrier answered. Refused
+    /// when a later barrier replaced it meanwhile. Answers within one write timeout of the store
+    /// in all, the wait and the store's barrier together ([`StoreError::Unavailable`] past it;
+    /// nothing sent when the wait was the longer).
     pub async fn barrier(&self, fence: Fence) -> Result<u64, StoreError> {
         let (h, table) = self.scheduling_only("ask", "a barrier")?;
-        table.before_barrier(fence, h.store.write_timeout()).await?;
-        h.store.barrier().await
+        let deadline = tokio::time::Instant::now() + h.store.write_timeout();
+        table.before_barrier(fence, deadline).await?;
+        let index = tokio::time::timeout_at(deadline, h.store.barrier())
+            .await
+            .map_err(|_| StoreError::Unavailable)??;
+        table.taken(fence)?;
+        Ok(index)
     }
 
     /// `TransactIn`, the scheduling caller's alone: [`Store::transact_in`], its conditions and
@@ -845,6 +883,7 @@ impl Seam {
 
     /// `Members.Create` ([`operations::create_member`]): the new record's id.
     pub async fn member_create(&self, node: &Name, kind: MemberKind) -> Result<NodeId, OpError> {
+        self.may_operate("MembersCreate")?;
         match &self.form {
             Form::Here(h) => {
                 operations::create_member(&h.store, node, kind, OffsetDateTime::now_utc()).await
@@ -859,6 +898,7 @@ impl Seam {
         id: NodeId,
         kind: MemberKind,
     ) -> Result<Record, OpError> {
+        self.may_operate("MembersMarkRemoving")?;
         match &self.form {
             Form::Here(h) => {
                 operations::mark_member_removing(&h.store, id, kind, OffsetDateTime::now_utc())
@@ -870,6 +910,7 @@ impl Seam {
 
     /// `Members.Renew` ([`operations::renew_member`]): the record's id and the record as written.
     pub async fn member_renew(&self, node: &Name) -> Result<(NodeId, Record), OpError> {
+        self.may_operate("MembersRenew")?;
         match &self.form {
             Form::Here(h) => {
                 operations::renew_member(&h.store, node, OffsetDateTime::now_utc()).await
@@ -884,6 +925,7 @@ impl Seam {
         id: NodeId,
         address: SocketAddr,
     ) -> Result<Record, OpError> {
+        self.may_operate("MembersSetAddress")?;
         match &self.form {
             Form::Here(h) => operations::set_member_address(&h.store, id, address).await,
             Form::There(c) => c.member_set_address(id, address).await,
@@ -892,6 +934,7 @@ impl Seam {
 
     /// `Members.MakeController` ([`operations::make_member_controller`]): the record as written.
     pub async fn member_make_controller(&self, id: NodeId) -> Result<Record, OpError> {
+        self.may_operate("MembersMakeController")?;
         match &self.form {
             Form::Here(h) => {
                 #[cfg(feature = "test-util")]
@@ -917,6 +960,7 @@ impl Seam {
         id: NodeId,
         ending: EndWait,
     ) -> Result<(Record, Mark), OpError> {
+        self.may_operate("MembersEndWait")?;
         match &self.form {
             Form::Here(h) => {
                 let now = OffsetDateTime::now_utc();
@@ -928,6 +972,7 @@ impl Seam {
 
     /// `AdminKeys.Replace` ([`operations::replace_admin_keys`]).
     pub async fn replace_admin_keys(&self, keys: &AdminKeys, revision: u64) -> Result<(), OpError> {
+        self.may_operate("AdminKeysReplace")?;
         match &self.form {
             Form::Here(h) => operations::replace_admin_keys(&h.store, keys, revision).await,
             Form::There(c) => c.replace_admin_keys(keys, revision).await,
@@ -936,6 +981,7 @@ impl Seam {
 
     /// `Level.Hold` ([`operations::set_level_hold`]): what is stored after.
     pub async fn set_level_hold(&self, hold: bool) -> Result<LevelStored, OpError> {
+        self.may_operate("LevelHold")?;
         match &self.form {
             Form::Here(h) => operations::set_level_hold(&h.store, hold).await,
             Form::There(c) => c.set_level_hold(hold).await,
@@ -949,6 +995,7 @@ impl Seam {
         name: &Name,
         uid: Uuid,
     ) -> Result<(), OpError> {
+        self.may_operate("VolumeDestroyKey")?;
         match &self.form {
             Form::Here(h) => operations::destroy_volume_key(&h.store, scope, name, uid).await,
             Form::There(c) => c.destroy_volume_key(scope, name, uid).await,
@@ -961,6 +1008,7 @@ impl Seam {
         node: &Name,
         record: torngat_pki::RenewalTokenRecord,
     ) -> Result<bool, OpError> {
+        self.may_operate("NodeRenewalToken")?;
         match &self.form {
             Form::Here(h) => {
                 operations::set_renewal_token(&h.store, h.node.as_ref(), node, record).await
@@ -971,6 +1019,7 @@ impl Seam {
 
     /// `Node.Remove` ([`operations::remove_node`]).
     pub async fn remove_node(&self, node: &Name) -> Result<(), OpError> {
+        self.may_operate("NodeRemove")?;
         match &self.form {
             Form::Here(h) => operations::remove_node(&h.store, h.node.as_ref(), node).await,
             Form::There(c) => c.remove_node(node).await,
@@ -984,7 +1033,7 @@ impl Seam {
         caller: Uuid,
         csr_der: Vec<u8>,
     ) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_RENEWAL)?
+        self.signing("NodeRenewCertificate", operations::NO_RENEWAL)?
             .renew_certificate(node, caller, csr_der)
             .await
     }
@@ -997,9 +1046,12 @@ impl Seam {
         peer_csr_der: Vec<u8>,
         controller_csr_der: Vec<u8>,
     ) -> Result<FirstCertificates, OpError> {
-        self.signing(operations::NO_MEMBER_CERTIFICATES)?
-            .first_certificates(node, cert_der, peer_csr_der, controller_csr_der)
-            .await
+        self.signing(
+            "MemberFirstCertificates",
+            operations::NO_MEMBER_CERTIFICATES,
+        )?
+        .first_certificates(node, cert_der, peer_csr_der, controller_csr_der)
+        .await
     }
 
     /// `Volume.Key` ([`PlatformKeyOperations::volume_key`]): the key or the refusal, with the
@@ -1013,6 +1065,12 @@ impl Seam {
         name: Name,
         uid: Uuid,
     ) -> VolumeKeyAnswer {
+        if let Err(e) = self.may_operate("VolumeKey") {
+            return VolumeKeyAnswer {
+                writes: 0,
+                key: Err(e),
+            };
+        }
         let platform: Option<&dyn PlatformKeyOperations> = match &self.form {
             Form::Here(h) => h.platform.as_deref(),
             Form::There(c) => Some(c),
@@ -1029,6 +1087,7 @@ impl Seam {
     /// `Backup.Make` ([`BackupOperations::make_backup`]): the backup sealed for the recovery code,
     /// `None` without one. In the second form, always the client's: the server's handle refuses.
     pub async fn make_backup(&self) -> Result<Option<SealedBackup>, OpError> {
+        self.may_operate("BackupMake")?;
         let backup: Option<&dyn BackupOperations> = match &self.form {
             Form::Here(h) => h.backup.as_deref(),
             Form::There(c) => Some(c),
@@ -1041,17 +1100,23 @@ impl Seam {
 
     /// `Join.FileKey` ([`Operations::join_file_key`]).
     pub async fn join_file_key(&self, join: FileKeyJoin) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?.join_file_key(join).await
+        self.signing("JoinFileKey", operations::NO_JOIN)?
+            .join_file_key(join)
+            .await
     }
 
     /// `Join.Begin` ([`Operations::join_begin`]).
     pub async fn join_begin(&self, join: TpmJoin) -> Result<Challenge, OpError> {
-        self.signing(operations::NO_JOIN)?.join_begin(join).await
+        self.signing("JoinBegin", operations::NO_JOIN)?
+            .join_begin(join)
+            .await
     }
 
     /// `Join.Finish` ([`Operations::join_finish`]).
     pub async fn join_finish(&self, answer: TpmAnswer) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?.join_finish(answer).await
+        self.signing("JoinFinish", operations::NO_JOIN)?
+            .join_finish(answer)
+            .await
     }
 
     /// `Join.Resume` ([`Operations::join_resume`]).
@@ -1061,7 +1126,7 @@ impl Seam {
         csr_der: Vec<u8>,
         peer: Option<std::net::SocketAddr>,
     ) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?
+        self.signing("JoinResume", operations::NO_JOIN)?
             .join_resume(node, csr_der, peer)
             .await
     }
@@ -1073,7 +1138,7 @@ impl Seam {
         csr_der: Vec<u8>,
         peer: Option<std::net::SocketAddr>,
     ) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?
+        self.signing("JoinRenewWithToken", operations::NO_JOIN)?
             .join_renew_with_token(token, csr_der, peer)
             .await
     }
@@ -1084,7 +1149,7 @@ impl Seam {
         role: torngat_pki::ServerRole,
         csr_der: Vec<u8>,
     ) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_SERVER_CERTIFICATES)?
+        self.signing("ServerCertificate", operations::NO_SERVER_CERTIFICATES)?
             .server_certificate(role, csr_der)
             .await
     }

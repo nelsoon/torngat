@@ -1192,7 +1192,9 @@ has its second caller, the scheduling program's (`Seam::scheduling`, `Caller::Sc
 own lists (`SCHEDULING_READS`, `SCHEDULING_WRITES`, no local get), three calls of its own (the
 lead token, a barrier and a write pinned to the lead, the last two behind a fence, below), and
 one question to the controller program, whether a volume's key was destroyed, answered yes or
-no (Q459 a; `SchedulingQuestions`, answered by `torngat_controller::volume_keys`). No production
+no (Q459 a; `SchedulingQuestions`, answered by `torngat_controller::volume_keys`). Every named
+operation and the read behind the leader check the caller's list of calls (the one its socket
+serves) in the first form too, so a scheduling handle is refused each. No production
 code holds that handle yet: the scheduling code still calls the store itself until S2-4b moves
 it onto the handle, and the scheduling caller's socket comes with S2-5d-3.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
@@ -1297,10 +1299,11 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   (`crates/seam/src/fence.rs`, shared by the clones of one scheduling handle) refuses a barrier
   of a run it saw replaced (the last 16 remembered) or of an older view of the current run;
   otherwise the barrier's pair becomes the current one, every pinned write of another pair is
-  refused from then on, and the barrier waits until those let in before have ended (at most the
-  store's write timeout, `Unavailable` after, nothing sent) before the store's barrier. A pinned
-  write is refused unless its pair is the current one, before anything is sent. The order is the
-  table's own, not the lead token's. The handle's watch has `Watch::reached(index, by)` (Q403 a):
+  refused from then on, and the barrier waits until those let in before have ended before the
+  store's barrier; a barrier replaced while it waits is refused and sends nothing, and the wait
+  and the store's barrier together take at most the store's write timeout (`Unavailable` after).
+  A pinned write is refused unless its pair is the current one and that pair's barrier answered,
+  before anything is sent. The order is the table's own, not the lead token's. The handle's watch has `Watch::reached(index, by)` (Q403 a):
   at once in the first form, where the store queues a change before Raft records it applied;
   refused in the second until S2-5d-3, which carries the calls over the socket under a later
   protocol number. It must also carry the
@@ -1530,8 +1533,8 @@ member which key its leader holds (a public key's digest, not a secret). The sch
 program's are for S2-4: since S2-4a its handle's lists are final (the "Scheduling, planned"
 column, but `platform/hostnetworks/`, which no pass reads and is not on them; `network/` holds
 the provider networks' allocation records of S2-4n), and `keys/volumes/` is replaced by the
-question to the controller program; the code fits them once S2-4n and S2-4b are in. Two more findings of the same reading: no pass module names
-the platform key, the CA, `torngat_pki`, `torngat_attest`, `torngat_boottrust` or the links to
+question to the controller program; the code fits them once S2-4n and S2-4b are in. Two more
+findings of the same reading: no pass module names the platform key, the CA, `torngat_pki`, `torngat_attest`, `torngat_boottrust` or the links to
 nodes (a search of their source, not a test); and `crates/controller/src/node_refs.rs` is called
 by passes only, so it is the scheduling program's alone (the spec had it shared).
 

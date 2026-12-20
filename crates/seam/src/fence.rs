@@ -1,8 +1,9 @@
 //! The fence of the scheduling caller's handle (#144 S2-4a, owner's decision Q402 a): each barrier
 //! and each write pinned to a lead names the scheduling run and the number of the view it is for
 //! ([`Fence`]). At a barrier the handle refuses from then on every pinned write of another pair,
-//! waits until those it let in have ended, and only then asks the store's barrier; so a placement
-//! whose answer was lost is in the view behind the barrier or never lands.
+//! waits until those it let in have ended, and only then asks the store's barrier; a pinned write
+//! of the barrier's own pair is let in only once that barrier answered. So a placement whose
+//! answer was lost is in the view behind the barrier or never lands.
 //!
 //! The order is the table's own: a run is older because the table saw a later one, not by any
 //! number the scheduler chose, and the lead token plays no part. One table per handle made by
@@ -12,9 +13,9 @@
 //! controller program, whose log orders what it sent.
 
 use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
 
 use tokio::sync::watch;
+use tokio::time::Instant;
 use torngat_store::StoreError;
 use uuid::Uuid;
 
@@ -50,8 +51,10 @@ pub const REMEMBERED_RUNS: usize = 16;
 
 #[derive(Debug, Default)]
 struct State {
-    /// The pair of the last barrier taken.
+    /// The pair of the last barrier asked.
     current: Option<Fence>,
+    /// Whether the store's barrier of `current` answered: no pinned write is let in before.
+    ready: bool,
     /// The runs replaced, the latest last.
     left: VecDeque<Run>,
     /// The pinned writes let in and not ended, by pair; a pair with none is not here.
@@ -77,13 +80,15 @@ fn refused(what: &str, fence: Fence) -> StoreError {
 impl Table {
     /// The barrier's first steps for `fence`: a run replaced, or an older view of the current run,
     /// is refused; any other pair becomes the current one (a run never seen replaces the current
-    /// run, which is remembered). Then waits, at most `within`, until no write of another pair is
-    /// in flight: [`StoreError::Unavailable`] past it (nothing is placed; the table stays at
-    /// `fence`, so the next barrier of the same or a later pair is taken).
+    /// run, which is remembered), not ready ([`Table::taken`]). Then waits, until `deadline`,
+    /// until no write of another pair is in flight: [`StoreError::Unavailable`] past it (nothing
+    /// is placed; the table stays at `fence`, not ready, so the next barrier of the same or a
+    /// later pair is taken). A barrier whose pair was replaced while it waited is refused: the
+    /// store's barrier is not to be asked for it.
     pub(crate) async fn before_barrier(
         &self,
         fence: Fence,
-        within: Duration,
+        deadline: Instant,
     ) -> Result<(), StoreError> {
         let mut refusal = None;
         self.0.send_if_modified(|s| {
@@ -105,18 +110,21 @@ impl Table {
                 _ => {}
             }
             s.current = Some(fence);
+            s.ready = false;
             true
         });
         if let Some(what) = refusal {
             return Err(refused(what, fence));
         }
         let mut changes = self.0.subscribe();
-        match tokio::time::timeout(
-            within,
-            changes.wait_for(|s| s.in_flight.keys().all(|f| *f == fence)),
-        )
-        .await
-        {
+        let ended_or_replaced =
+            |s: &State| s.current != Some(fence) || s.in_flight.keys().all(|f| *f == fence);
+        match tokio::time::timeout_at(deadline, changes.wait_for(ended_or_replaced)).await {
+            // Checked under the channel's lock the wait returns with.
+            Ok(Ok(s)) if s.current != Some(fence) => {
+                drop(s);
+                Err(refused("a barrier replaced while it waited", fence))
+            }
             Ok(Ok(_)) => Ok(()),
             // The sender is this table, alive while it is borrowed: cannot happen.
             Ok(Err(_)) => Err(StoreError::Unavailable),
@@ -128,13 +136,32 @@ impl Table {
         }
     }
 
+    /// The store's barrier of `fence` answered: its pinned writes are let in from now on. Refused
+    /// when a later barrier replaced it meanwhile (its pinned writes would be refused anyway).
+    pub(crate) fn taken(&self, fence: Fence) -> Result<(), StoreError> {
+        let mut taken = false;
+        // Wakes no barrier: none waits for a pair to be ready.
+        self.0.send_if_modified(|s| {
+            if s.current == Some(fence) {
+                s.ready = true;
+                taken = true;
+            }
+            false
+        });
+        if taken {
+            Ok(())
+        } else {
+            Err(refused("a barrier replaced before it answered", fence))
+        }
+    }
+
     /// Lets a pinned write of `fence` in, counted until the returned guard is dropped; refused
-    /// unless `fence` is the pair of the last barrier taken.
+    /// unless `fence` is the pair of the last barrier asked and that barrier answered.
     pub(crate) fn admit(&self, fence: Fence) -> Result<Admitted<'_>, StoreError> {
         let mut admitted = false;
         // A write let in wakes no barrier: only one that ends can.
         self.0.send_if_modified(|s| {
-            if s.current == Some(fence) {
+            if s.current == Some(fence) && s.ready {
                 *s.in_flight.entry(fence).or_default() += 1;
                 admitted = true;
             }

@@ -897,8 +897,9 @@ impl Store {
     }
 
     /// How long a write waits for its answer ([`WRITE_TIMEOUT`], or a test's
-    /// [`Store::with_timeouts`]): the seam's fence waits as long for the pinned writes of an older
-    /// view before a barrier (`crates/seam`, #144 S2-4).
+    /// [`Store::with_timeouts`]): the seam's barrier answers within it in all, its wait for the
+    /// pinned writes of an older view and this store's barrier together (`crates/seam`, #144
+    /// S2-4).
     pub fn write_timeout(&self) -> Duration {
         self.write_timeout
     }
