@@ -1279,14 +1279,16 @@ lead token, a barrier and a write pinned to the lead, the last two behind a fenc
 one question to the controller program, whether a volume's key was destroyed, answered yes or
 no (Q459 a; `SchedulingQuestions`, answered by `torngat_controller::volume_keys`). Every named
 operation and the read behind the leader check the caller's list of calls (the one its socket
-serves) in the first form too, so a scheduling handle is refused each. Since S2-4b the
-scheduling code runs on that handle: its passes are given a context of their own
-(`torngat_controller::Sched`: the scheduling handle, the liveness source, the scheduler's run, its
-placements in flight and its views), not the controller; it holds no store, no key, no CA and no
-link. Since S2-4c it reads liveness through an interface, `Heard` (when each node was last heard,
-and since when the source has listened without a break), which the serving side's table fills in
-one process; the boot proof reaches a node through another, `boot::BootRelay`, which the
-serving code's links fill, so that the boot proof's code names no link. The scheduling caller's socket comes with S2-5d-3.
+serves) in both forms, so a scheduling handle is refused each. Since S2-5d-3 (protocol 5) the
+scheduling caller has its socket too: its four calls cross it, and only its socket answers them;
+no production code binds the scheduling socket before S2-6. Since S2-4b the scheduling code runs
+on that handle: its passes are given a context of their own (`torngat_controller::Sched`: the
+scheduling handle, the liveness source, the scheduler's run, its placements in flight and its
+views), not the controller; it holds no store, no key, no CA and no link. Since S2-4c it reads
+liveness through an interface, `Heard` (when each node was last heard, and since when the source
+has listened without a break), which the serving side's table fills in one process; the boot
+proof reaches a node through another, `boot::BootRelay`, which the serving code's links fill, so
+that the boot proof's code names no link.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1315,7 +1317,7 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   named operations. The scheduling program has no operation that uses a key or signs: it may ask
   one question, whether a volume's key was destroyed, and is answered yes or no (Q459 a); its
   own calls are the lead token, the barrier and the write pinned to the lead (S2-4a; on its
-  socket in S2-5d-3). The contract (`seam.proto`, S2-5a):
+  socket since S2-5d-3, protocol 5, with the question). The contract (`seam.proto`, S2-5a):
   two services, `Store` and `Operations`, each answer `ok` or the error it had in one process
   inside the message; one protocol number, raised by every change of the file and refused before
   the body when another (`FAILED_PRECONDITION`, with the server's number); a bound per message,
@@ -1400,16 +1402,36 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   scheduling handle on a store, its clones and a second `Seam::scheduling` alike, shares it
   (`fence::Table::of`, which knows a store by its Raft's settings and drops a table once no
   handle holds it). The handle's watch has `Watch::reached(index, by)` (Q403 a): at once
-  in the first form, where the store queues a change before Raft records it applied; refused in
-  the second until S2-5d-3, which carries the calls over the socket under a later protocol
-  number. It must also carry the
-  scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
-  for `status.scheduler`: in one process today it is a shared handle in memory
-  (`torngat_seam::SchedulerStatusHandle`).
+  in the first form, where the store queues a change before Raft records it applied.
+  **Across the socket (S2-5d-3, protocol 5).** The scheduling caller's four calls are on its
+  socket's list (`SCHEDULING_CALLS`) and only there: the serving socket refuses them by name, and
+  a handle of either form refuses a call its caller's list does not hold before sending it. A
+  client is made for one caller (`client::Config::caller`): `Describe` names it, the server
+  answers its own, and a client that finds another caller's socket does not connect
+  (`Fault::OtherCaller`); its bounds are its caller's (`bounds::Bounds::of`: the scheduling
+  caller's are 192 calls in flight on a connection, the scheduler's two windows of 64 and 64 more
+  for the round's passes, and 8 watches; the rest as the serving caller's). The fence's pair and
+  the lead cross with each barrier and pinned write (`Fence`, a run's 16 bytes and the view's
+  number; `Lead`, the token's two parts, `LeadToken::parts`, which is the whole of it); the
+  fence stays behind the server's handle of the first form, so its rules are the same in one
+  process and across the socket. A lead made up from parts is no capability: a write pinned to
+  it is refused (`NotLeader`) unless it is the replica's committed leader id, that is, the real
+  lead: a lead from parts is never more than `LeadToken` gives. A barrier or a
+  pinned write whose answer is lost is an unknown outcome to the client, never sent again by it;
+  on the controller program it runs to its end (Q413 a), and the next barrier waits for it or it
+  was refused. A watch's request stream stays open while the watch lives: `reached` sends
+  `progress(index)` on it and waits for a mark of at least `index`, which the server sends on
+  the watch's own stream only after its replica applied the index and every change of the
+  watch up to it was sent, and which the client's one reader takes only after it queued the
+  changes before it (the order etcd's progress notifications came to). The seam must also carry
+  the scheduler's state (#157 PR B2), told by the scheduling program and read by the serving
+  program for `status.scheduler`: in one process today it is a shared handle in memory
+  (`torngat_seam::SchedulerStatusHandle`), and no call of either socket carries it yet.
   Since S2-5d the client is the second form of `Seam`, one type with the first: the serving code
   compiles against it unchanged and runs over either. The second form holds no store, checks no
-  list and takes no operation of its own (`with_operations` and the two others leave it as it
-  is): the server's handle, of the first form, does both. `watch_any` and `local_get` are
+  list of keys and takes no operation of its own (`with_operations` and the two others leave it
+  as it is): the server's handle, of the first form, does both; it checks only its caller's list
+  of calls before it sends one. `watch_any` and `local_get` are
   asynchronous in both forms (the first makes its blocking local read off the async threads), and
   give one `Watch` and one `LocalRead` of the seam's crate; the view and its changes come from
   what `Describe` and the last view said, and fail closed without a connection. Over the second
@@ -1418,9 +1440,10 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   whose answer is lost is read again and asked once more in the same request (Q450 b), and a
   refusal then keeps the roles (Q456 a: the first write may still land); the other operations
   answer `503` at their first unknown outcome. After a fault (another protocol number, another
-  store, another user), met by the view's stream or by a call, the client no longer follows the
-  view, and the fault can be awaited (`Client::faulted`); S2-6's `main` ends on it. The API has
-  one handle, which carries `Backup.Make` (`Backup::through`).
+  store, another user; a client that finds another caller's socket does not connect), met by
+  the view's stream or by a call, the client no longer follows the view, and the fault can be
+  awaited (`Client::faulted`); S2-6's `main` ends on it. The API has one handle, which carries
+  `Backup.Make` (`Backup::through`).
 - **Named operations** (the only way to the keys): `Join.*` (`Join.FileKey`, `Join.Begin`,
   `Join.Finish`, `Join.Resume`, `Join.RenewWithToken`), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
   `Backup.Make`, `Members.*` (`Members.Create`, `Members.MarkRemoving`, `Members.Renew`,
