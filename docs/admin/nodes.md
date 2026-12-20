@@ -897,6 +897,23 @@ run it again). The flag clears only a time more than 5 minutes ahead; otherwise 
 time the error shows works too. For `compute`, see [Take compute away from a node](#take-compute-away-from-a-node):
 its force has a wait and `--drop-report-time` does not apply to it.
 
+### A controller that is lost for good
+
+A controller whose machine is gone stays in `torngat node list` as a node until you end the cluster's wait for its
+membership, and its instances show as `running`: the cluster cannot ask a machine that is gone to stop them. To
+take it out of the way:
+
+1. If the cluster lost its majority with it, do
+   [a recovery](backup.md#a-cluster-that-lost-most-of-its-controllers) first.
+2. Run `torngat member forget <node>` ([above](#end-a-removals-wait-from-the-controller)). `torngat node removals`
+   no longer lists it as waiting.
+3. If nothing else holds the node, `torngat node delete <node>` now removes it.
+
+What still holds the node after the forget is named in the refusal of `torngat node delete`. Instances that were on
+the lost machine are one such thing: Torngat cannot stop them, and does not remove a node because it does not
+answer, so the node and its instances stay listed until removing a lost node is supported (see
+[Not there yet](#not-there-yet)). Its pools, volumes and addresses are in the same case.
+
 ### Give a standby a fresh copy
 
 To give a standby a fresh copy of the store inside the cluster (its copy is lost, damaged, or you want it started
@@ -1597,6 +1614,7 @@ expired. The API refuses to make a renewal token for it, and `torngatd renew` re
 
 ## Not there yet
 
-- Removing a lost node: one whose pools, volumes and instances cannot be emptied.
+- Removing a lost node: one whose pools, volumes and instances cannot be emptied. For a lost controller, forget
+  its membership first ([a controller that is lost for good](#a-controller-that-is-lost-for-good)).
 - Reads answered by a controller from its own copy: every request but the version is served by the controller
   that leads.

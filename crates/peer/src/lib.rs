@@ -34,8 +34,10 @@
 //! ([`Protocol`]): it accepts a request in either and answers in the request's number, and it
 //! sends in the cluster's *active* number, one of the two, which starts as its own and can be
 //! changed while it runs ([`Protocol::set_active`]). The switch of a cluster to a new number is a
-//! cluster decision made through the store (the feature level: the leader raises it only once
-//! every controller supports the new number), not built here. A change of the wire form takes a
+//! cluster decision made through the store (the cluster level: the leader raises it only once
+//! every controller supports the new number). It is built outside this crate: the level's rules
+//! are in `crates/members/src/level.rs` and the controller's pass that raises it and calls
+//! [`Protocol::set_active`] is in `crates/controller/src/level.rs`. A change of the wire form takes a
 //! new number, and a release keeps the previous form until the next release; each number's form
 //! is chosen in one place ([`Form::of`]). Number 0 is never valid.
 //!
@@ -190,8 +192,8 @@ impl Protocol {
     }
 
     /// Sends in `number` from the next request on: its own number or the previous one, nothing
-    /// else. The caller is the cluster's decision of the active number (the store's feature
-    /// level, a later change): every member follows the leader's value.
+    /// else. The caller is the cluster's decision of the active number (the store's cluster
+    /// level, `crates/controller/src/level.rs`): every member follows the leader's value.
     pub fn set_active(&self, number: u32) -> Result<(), ProtocolGap> {
         accepts(self.own, number)?;
         self.active.store(number, Ordering::SeqCst);

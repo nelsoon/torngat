@@ -31,6 +31,8 @@ matters.
 - The cluster keeps a level, the release every controller runs, which the leader raises once all
   of them run it and never lowers; `torngat level show|hold|unhold`
   ([the cluster level](docs/admin/changes.md#the-cluster-level)).
+- A controller lost for good: `torngat member forget <node>` ends the wait for its membership, and `torngat node
+  delete` then works if nothing else holds the node ([a controller that is lost for good](docs/admin/nodes.md#a-controller-that-is-lost-for-good)).
 - Every part reports the same version and release name (`torngat --version`, `torngatd --version`,
   the API, the image).
 - Downloads: the `torngat` command-line tool for x86_64 Linux and the platform extension, with
