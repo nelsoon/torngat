@@ -1031,7 +1031,12 @@ instance's link cleared (one transaction).
   term is bounded on both sides (at most 2^20 above the listener's own term, or above the term of
   the request an answer answers; a joining replica takes any term from its named or introduced
   leader, under the key it was named or introduced with), and an append's answer is checked against its request, before
-  Raft sees them (`crates/peer/src/trust.rs`). The member
+  Raft sees them (`crates/peer/src/trust.rs`). A
+  connection is closed once no call of it would be taken, and at a maximum age; a dialer replaces
+  its own before that. On a listener that takes no former address, a removed member's connection
+  is kept until a call on it is refused as removed, then closed about 5 s later (5 to 10 s), or
+  60 to 70 s after this replica knew of the removal without such a call (Q461 c): the member could
+  not connect again to hear its refusal. The member
   records it reads come through a `Roster`: in a running member `StoredRoster`
   (`crates/peer/src/stored.rs`), the records as this replica applied them, read again at each
   change of them, so a change of kind or a removal counts there only once this replica has applied

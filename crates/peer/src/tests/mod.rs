@@ -10,6 +10,7 @@ mod cluster;
 mod keys;
 mod known_answers;
 mod leader;
+mod places;
 mod recovered;
 mod renew;
 mod roles;
