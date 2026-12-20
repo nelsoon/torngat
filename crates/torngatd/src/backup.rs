@@ -52,7 +52,9 @@ struct Contents {
     cluster_uid: Option<String>,
 }
 
-/// Makes encrypted backups while the controller runs.
+/// Makes encrypted backups while the controller runs: the controller program's `Backup.Make`
+/// (#144 S2-5c, Q383 c), given to the API's handle as its [`torngat_seam::BackupOperations`].
+#[derive(Clone)]
 pub struct Backups {
     pub store: Store,
     pub platform_key: Arc<PlatformKey>,
@@ -115,14 +117,36 @@ fn encode(contents: &Contents) -> Res<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
-/// What the API answers for a backup that was not made: a store error as the API maps every
-/// other one (`NotLeader` and `Unavailable` are `503`: try again, elsewhere or later), anything
-/// else an internal error.
-pub fn api_error(e: Box<dyn std::error::Error + Send + Sync>) -> torngat_apiserver::ApiError {
-    match e.downcast::<torngat_store::StoreError>() {
-        Ok(e) => torngat_apiserver::ApiError::from(*e),
-        Err(e) => torngat_apiserver::ApiError::Internal(e.to_string()),
+/// `Backup.Make`: [`Backups::make`], the whole store read and sealed off the threads that serve.
+impl torngat_seam::BackupOperations for Backups {
+    fn make_backup(&self) -> torngat_seam::BackupFuture<'_> {
+        let backups = self.clone();
+        Box::pin(async move {
+            let rt = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || rt.block_on(backups.make()))
+                .await
+                .map_err(|e| torngat_seam::OpError::Internal(e.to_string()))?
+                .map(|made| made.map(torngat_seam::SealedBackup::new))
+                .map_err(op_error)
+        })
     }
+}
+
+/// A backup that was not made, as the operation answers it: a store error as itself, anything
+/// else an internal error with its text. The API answers them as it answers every operation's
+/// (`ApiError::from(OpError)`): the store's as every other store error (`NotLeader` and
+/// `Unavailable` are `503`: try again, elsewhere or later), the rest an internal error.
+fn op_error(e: Box<dyn std::error::Error + Send + Sync>) -> torngat_seam::OpError {
+    match e.downcast::<torngat_store::StoreError>() {
+        Ok(e) => torngat_seam::OpError::Store(*e),
+        Err(e) => torngat_seam::OpError::Internal(e.to_string()),
+    }
+}
+
+/// What the API answers for a backup that was not made: [`op_error`], then the API's own mapping.
+#[cfg(test)]
+fn api_error(e: Box<dyn std::error::Error + Send + Sync>) -> torngat_apiserver::ApiError {
+    torngat_apiserver::ApiError::from(op_error(e))
 }
 
 /// Makes a new recovery code, for backups made from now on.

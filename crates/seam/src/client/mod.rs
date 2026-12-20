@@ -1,23 +1,27 @@
-//! The seam's client (#144 S2-5b): the serving program's side of `seam.proto`'s `Store` service,
-//! over the controller program's Unix socket.
+//! The seam's client (#144 S2-5b, S2-5c): the serving program's side of `seam.proto`'s `Store`
+//! and `Operations` services, over the controller program's Unix socket.
 //!
 //! A type of its own until S2-5d makes it the second form of [`crate::Seam`]. It gives the serving
 //! code the store's calls as the handle gives them (`Kv`, `Leadership`, a watch, the view, the
-//! local read, `ReadIndexed`), each answer converted back into the type it had in one process.
+//! local read, `ReadIndexed`), and the controller program's operations (`Operations`,
+//! `PlatformKeyOperations`, `BackupOperations`, and the three of S2-2 as methods), each answer
+//! converted back into the type it had in one process.
 //!
 //! - **The server is checked** before anything is sent: its user, from the kernel's credentials,
 //!   is the one the client was told ([`Fault::WrongServer`] otherwise).
 //! - **A lost answer is an unknown outcome** (spec E4): a status in place of a write's answer, a
 //!   lost connection, or an answer that decodes but does not convert is
-//!   [`StoreError::Unavailable`], never a refusal and never done. A read's is the same.
+//!   [`StoreError::Unavailable`], never a refusal and never done. A read's is the same; an
+//!   operation's is `OpError::Store(StoreError::Unavailable)`, and `Volume.Key`'s counts 2 writes.
 //! - **A write returns after its watches marked it**: only after its answer arrived and every
 //!   watch this client had open when it sent the write received that revision's mark, or ended.
 //!   So a write's own change is in each such watch's queue when the write returns, as in one
 //!   process.
-//! - **A write holds its place until it ends**, in a task of its own, also when its caller goes
-//!   away, so the server never refuses a write of this client for the calls in flight. A read
-//!   its caller cancels gives its place back before the server has seen the reset: a call sent
-//!   in that moment can be refused (`RESOURCE_EXHAUSTED`, `Unavailable` to its caller).
+//! - **A write or an operation holds its place until it ends**, in a task of its own, also when
+//!   its caller goes away, so the server never refuses a write or an operation of this client for
+//!   the calls in flight. A read its caller cancels gives its place back before the server has
+//!   seen the reset: a call sent in that moment can be refused (`RESOURCE_EXHAUSTED`,
+//!   `Unavailable` to its caller).
 //! - **Without a connection** the view fails closed: no leader known, not the leader, not a
 //!   voter. The connection is made again when a call needs it; the view's stream with a back-off.
 //!   A server that hangs is noticed by HTTP/2's keepalive, the one between members
@@ -25,6 +29,7 @@
 //! - **Another protocol number** is a fault the program ends on ([`Fault::Version`],
 //!   [`Client::fault`]), to be started again from the file on disk (spec E19).
 
+mod operations;
 mod watch;
 
 #[cfg(test)]
@@ -103,6 +108,7 @@ impl Interceptor for Version {
 }
 
 type Rpc = v1::store_client::StoreClient<InterceptedService<Channel, Version>>;
+type OpsRpc = v1::operations_client::OperationsClient<InterceptedService<Channel, Version>>;
 
 /// The view as the last `ViewState` said.
 #[derive(Debug, Clone, Default)]
@@ -170,6 +176,7 @@ impl Described {
 
 struct Inner {
     rpc: Rpc,
+    ops: OpsRpc,
     described: Described,
     view: tokio::sync::watch::Receiver<Option<Seen>>,
     /// Whether a view said Raft stopped: it does not start again.
@@ -286,6 +293,10 @@ impl Client {
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true)
             .connect_with_connector_lazy(connector);
+        let ops =
+            v1::operations_client::OperationsClient::with_interceptor(channel.clone(), Version)
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let mut rpc = v1::store_client::StoreClient::with_interceptor(channel, Version)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
@@ -327,6 +338,7 @@ impl Client {
         }
         Ok(Self(Arc::new(Inner {
             rpc,
+            ops,
             described,
             view,
             stopped,
@@ -585,17 +597,7 @@ impl Client {
     {
         let place = self.call_place().await?;
         let open = self.open_watches();
-        let sent = tokio::spawn(async move {
-            let answer = send.await;
-            drop(place);
-            answer
-        })
-        .await
-        .map_err(|_| StoreError::Unavailable)?;
-        let revision = match sent {
-            Ok(answer) => write_answer(answer.into_inner())?,
-            Err(s) => return Err(self.lost(&s)),
-        };
+        let revision = write_answer(self.to_its_end(place, send).await?)?;
         let deadline = tokio::time::Instant::now() + CALL_WITHIN;
         for marks in open {
             let mut state = marks.state.subscribe();
@@ -605,6 +607,24 @@ impl Client {
             }
         }
         Ok(revision)
+    }
+
+    /// Sends a write or an operation (`send`) in a task of its own that holds `place` until its
+    /// answer came, also if this caller goes away: its answer, or the unknown outcome for a status
+    /// or a lost connection.
+    async fn to_its_end<M, F>(&self, place: OwnedSemaphorePermit, send: F) -> Result<M, StoreError>
+    where
+        M: Send + 'static,
+        F: Future<Output = Result<Response<M>, Status>> + Send + 'static,
+    {
+        let sent = tokio::spawn(async move {
+            let answer = send.await;
+            drop(place);
+            answer
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)?;
+        sent.map(Response::into_inner).map_err(|s| self.lost(&s))
     }
 
     /// The rows of a stream of pages: every page up to the last, or the failure. A stream that
