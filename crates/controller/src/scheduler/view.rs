@@ -374,9 +374,13 @@ pub(crate) enum HoldLine {
 pub(crate) struct Lead {
     token: LeadToken,
     pub(crate) hold: Hold,
-    /// The opening of the liveness source last seen in this lead (#144 S2-4c,
-    /// [`crate::Heard::since`]); `None` while it could not tell.
+    /// The last opening of the liveness source seen in this lead (#144 S2-4c,
+    /// [`crate::Heard::since`]): kept while the source cannot tell; `None` only if it could not
+    /// tell at the lead's first confirmation and has said nothing since.
     pub(crate) opened: Option<Instant>,
+    /// Whether the source could not tell at the last look: the hold's warning is logged once per
+    /// change, not at every pass.
+    pub(crate) blind: bool,
 }
 
 /// The hold after a new lead: since when the lead is, on the leader's clock (its first
@@ -520,6 +524,7 @@ impl Memory {
                 token: *token,
                 hold: Hold::new(now),
                 opened,
+                blind: false,
             });
         }
         new

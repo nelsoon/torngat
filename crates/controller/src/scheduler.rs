@@ -456,8 +456,20 @@ fn held(
     };
     let hold = &mut lead.hold;
     let Some(opened) = s.live.since() else {
+        if !std::mem::replace(&mut lead.blind, true) {
+            tracing::warn!(
+                reason = view::WAITING_FOR_NODES,
+                "the liveness source cannot tell since when it listens: the scheduler places \
+                 nothing until it can"
+            );
+        }
         return Some(hold.since);
     };
+    if std::mem::take(&mut lead.blind) {
+        tracing::info!(
+            "the liveness source tells again since when it listens: the hold counts from it"
+        );
+    }
     if lead.opened.is_none_or(|seen| opened > seen) {
         lead.opened = Some(opened);
         // The later of the two: only a later start restarts it.
@@ -696,9 +708,18 @@ fn paused(s: &Sched, memory: &mut Memory, now: Instant, e: StoreError) -> Schedu
     ScheduleError::NotSettled(e)
 }
 
-/// Logs `line` of a pause for `reason`, with the builds of the view so far.
+/// Logs `line` of a pause for `reason`, with the builds of the view so far. The first line says
+/// what the reason means: a fence that refused the view's barrier is not a slow store.
 fn log(line: view::Line, reason: &str, settles: &view::Settles) {
     match line {
+        view::Line::Paused { tries } if reason == view::FENCE_REFUSED => tracing::warn!(
+            reason,
+            tries,
+            %settles,
+            "the scheduler is paused: the scheduling handle refused its barrier (its run was \
+             replaced, a later view asked, or a call off its lists), nothing is placed until a \
+             view is built again"
+        ),
         view::Line::Paused { tries } => tracing::warn!(
             reason,
             tries,

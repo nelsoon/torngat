@@ -1762,6 +1762,39 @@ async fn a_liveness_source_that_cannot_tell_holds_placements_and_writes_no_offli
     ctl.store.shutdown().await.unwrap();
 }
 
+/// #144 S2-4c, round 1 (F4): a hold that holds because the liveness source cannot tell warns
+/// once when the source stops telling and says once when it tells again, not at every pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hold_warns_once_when_the_source_cannot_tell() {
+    let (_dir, st) = store().await;
+    let mut ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    let t0 = Instant::now();
+    let source = crate::OpenedAt::new(&ctl.live, Some(t0));
+    ctl.sched.live = source.clone();
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0);
+    let mut memory = ctl.sched.views.pass().await;
+    let at = move || t0;
+    let mut look = || {
+        logged(|| {
+            super::super::held(&ctl.sched, &mut memory, u64::MAX, &at);
+        })
+    };
+    let warning = "cannot tell since when it listens";
+    let again = "tells again since when it listens";
+    assert!(!look().contains(warning), "it tells");
+    source.set(None);
+    let first = look();
+    assert!(first.contains("WARN") && first.contains(warning), "{first}");
+    assert!(!look().contains(warning), "once, not at every pass");
+    source.set(Some(t0 + Duration::from_secs(1)));
+    let back = look();
+    assert!(back.contains(again) && !back.contains(warning), "{back}");
+    assert!(!look().contains(again), "once");
+    drop(memory);
+    ctl.store.shutdown().await.unwrap();
+}
+
 /// #157 PR B2: once the hold of a lead is over it stays over: a node that takes instances and is
 /// not heard (added after the hold ended) holds nothing in the same lead, and neither does a pass
 /// whose confirmation failed between.
@@ -2237,6 +2270,27 @@ fn logged(f: impl FnOnce()) -> String {
         .finish();
     tracing::subscriber::with_default(subscriber, f);
     String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+/// #144 S2-4b, promised fix (fails first: a pause for a refused fence said "the store answers no
+/// barrier or read in time"): the line a pause logs says what its reason means. A refused fence
+/// names the refusal and not a slow store; a store that does not answer keeps its words.
+#[test]
+fn a_pause_line_says_what_its_reason_means() {
+    let settles = Settles::default();
+    let paused = |reason| logged(|| super::super::log(Line::Paused { tries: 1 }, reason, &settles));
+    let fence = paused(FENCE_REFUSED);
+    assert!(fence.contains("fence_refused"), "{fence}");
+    assert!(fence.contains("refused its barrier"), "{fence}");
+    assert!(
+        !fence.contains("answers no barrier or read in time"),
+        "{fence}"
+    );
+    let store = paused(STORE_UNANSWERED);
+    assert!(
+        store.contains("the store answers no barrier or read in time"),
+        "{store}"
+    );
 }
 
 /// #157: the passes' counts reach the log as one line, at most one a minute and only when

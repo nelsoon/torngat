@@ -101,6 +101,12 @@ pub trait Heard: Send + Sync + std::fmt::Debug {
     /// When the node of id `node` was last heard, if it was.
     fn last_heard(&self, node: Uuid) -> Option<Instant>;
     /// Since when this source has listened without a break; `None` while it cannot tell.
+    ///
+    /// The contract a source keeps: the opening is an instant of the reader's clock (this
+    /// process's `Instant`) and never moves back. A source that may have missed a heartbeat (a
+    /// break, or a time it could not tell, `None`) answers afterwards with an opening after that
+    /// gap, never its old one: `Some(a)`, then `None`, then `Some(a)` again would count what was
+    /// missed as heard. The readers rely on it: the hold starts again only at a later opening.
     fn since(&self) -> Option<Instant>;
 }
 
@@ -183,11 +189,14 @@ pub struct Controller {
     /// the scheduling code reads, as its [`Heard`] (#144 S2-4c): its [`Sched`] holds a clone of
     /// it, which shares its one table, and only reads it.
     pub live: Liveness,
-    /// Requests to the nodes connected to this controller.
+    /// Requests to the nodes connected to this controller. The boot proof's relay is a clone taken
+    /// in [`Controller::new`] (`boot_relay`): do not replace it afterwards.
     pub links: links::Links,
     /// What carries a boot proof's nonce to its node and the quote back (#144 S2-4c,
     /// [`boot::BootRelay`]): [`Controller::links`] in this process. The boot proof's code names
-    /// no link; it makes the nonce and checks the quote itself.
+    /// no link; it makes the nonce and checks the quote itself. A clone of `links` taken in
+    /// [`Controller::new`], sharing its table: a `links` replaced later would leave the boot
+    /// proof on the old table.
     boot_relay: Arc<dyn boot::BootRelay>,
     /// The platform key: for the keys it gives a controller member (`controller_keys`). The
     /// control service reaches volume keys only through the operation that uses it, on
