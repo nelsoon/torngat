@@ -161,7 +161,7 @@ with no test says `Not yet enforced (#N)`. `scripts/test-notes-map.sh` checks ea
   is a `Type::item`, the code under test; the other words there are prose.
 
 The script fails when a name is missing and, without `--lenient`, when a sub-point has neither a
-citation nor the marker; CI runs it with `--lenient` until every sub-point carries one of the two.
+citation nor the marker; CI runs it without `--lenient`, so every sub-point carries one of the two.
 It finds tests by reading the sources line by line (rustfmt layout), not by compiling them.
 `scripts/test-notes-map-test.sh` tests the script. The labels of the release workflow entry are
 checked by `scripts/test-release-workflow.sh`.

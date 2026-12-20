@@ -52,7 +52,7 @@ jobs:
       - run: scripts/test-ci-mtimes.sh
       - run: scripts/test-notes-map-test.sh
       - run: scripts/test-integrity-test.sh
-      - run: scripts/test-notes-map.sh --lenient
+      - run: scripts/test-notes-map.sh
       - run: cargo fmt --all --check
   # Clippy twice and the doc tests (nextest does not run them).
   lint:
