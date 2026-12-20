@@ -726,7 +726,9 @@ impl Seam {
     /// [`Seam::read_prefixes`] does. A refusal is the store's ([`StoreError::Refused`]), boxed.
     /// Across the seam's socket it crosses as `unavailable`, as every failure of that call
     /// (`seam.proto`); the reason stays in the server's log. In the second form nothing is checked
-    /// here: `source` is the client, whose server checks.
+    /// here: `source` is the client, whose server checks. That holds only if `source` is that
+    /// client: when S2-6 runs the serving program, the source it is given must be its client,
+    /// never a reader of its own.
     pub async fn read_behind_leader(
         &self,
         source: &dyn ReadIndexed,

@@ -777,13 +777,20 @@ async fn follow_view(
     // A fault met by a call ends the stream too: no view is believed after it.
     let mut faulted = fault.subscribe();
     loop {
+        // A fault met while it waited to try again: no new stream.
+        if fault.borrow().is_some() {
+            seen.send_replace(None);
+            return;
+        }
         match rpc.view(v1::ViewRequest {}).await {
             Ok(r) => {
                 let mut states = r.into_inner();
                 loop {
+                    // The fault first: no view is taken once one is met.
                     let next = tokio::select! {
-                        next = states.message() => next,
+                        biased;
                         _ = faulted.wait_for(Option::is_some) => break,
+                        next = states.message() => next,
                     };
                     let Ok(Some(state)) = next else { break };
                     backoff = BACKOFF.0;
