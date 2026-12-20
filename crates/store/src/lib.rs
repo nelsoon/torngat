@@ -2045,6 +2045,37 @@ mod tests {
         }
     }
 
+    /// A read index as the peer service sends it (`crates/peer`, protocol 1: MessagePack with
+    /// names, the form of `Form::MsgpackOpenraft0_10`): `{noop: {leader_id: {term: 8, node_id: 1},
+    /// index: 43}, committed: {leader_id: {term: 7, node_id: 1}, index: 42}}`, then the same with
+    /// `committed: nil`. Pinned here, beside its type, whose fields the peer crate cannot set; the
+    /// rest of protocol 1 is pinned in `crates/peer/src/tests/known_answers.rs` (which also reads
+    /// it through the peer's codec). Added, never edited.
+    #[test]
+    fn a_read_index_known_answer() {
+        use crate::types::tests::{hex, unhex};
+        for (committed, known) in [
+            (
+                Some(log_id(7, 42)),
+                "82a46e6f6f7082a96c65616465725f696482a47465726d08a76e6f64655f696401a5696e6465782ba9636f6d6d697474656482a96c65616465725f696482a47465726d07a76e6f64655f696401a5696e6465782a",
+            ),
+            (
+                None,
+                "82a46e6f6f7082a96c65616465725f696482a47465726d08a76e6f64655f696401a5696e6465782ba9636f6d6d6974746564c0",
+            ),
+        ] {
+            let ri = ReadIndex {
+                noop: log_id(8, 43),
+                committed,
+            };
+            assert_eq!(hex(&rmp_serde::to_vec_named(&ri).unwrap()), known);
+            assert_eq!(
+                rmp_serde::from_slice::<ReadIndex>(&unhex(known)).unwrap(),
+                ri
+            );
+        }
+    }
+
     /// One read per index: a `ReadIndex` is neither `Clone` nor `Copy` (which needs `Clone`), so
     /// once given by value to `Store::linearized` it cannot serve another read. The probe takes
     /// its inherent constant only where its bound holds (the `does_impl` pattern), and is checked

@@ -381,7 +381,10 @@ done and before the heal (the cuts still in place): every node is stopped; a vot
 membership is drawn (then the next ones in turn, until one is a voter in every membership its copy
 holds and that copy holds at least 2 voters in all) and its directory copied; the copy is forced to be the only voter
 (`torngat_store::force_single_voter`) and started alone with no network. It must lead at once, be
-the only voter of its committed membership and take a write, and once it applied its whole log:
+the only voter of its committed membership and take a write (one that answers `Unavailable`, an
+unknown outcome at the clients' bound, counts only once the copy applies it, with its value, within
+the 60 s of virtual time the copy had to lead: a loaded disk turns slow fsyncs into virtual time,
+#139), and once it applied its whole log:
 
 8. Durability up to the higher of the survivor's applied index and its stored commit index: for
    each key, the last write acknowledged at or below it is there at its revision, or a later
