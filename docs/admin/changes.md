@@ -703,7 +703,7 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - `torngatd renew` takes `--controller HOST`. A renewal sent to a controller that does not lead is counted by the
   leader under that controller's address (for IPv6, its whole /64, shared with every node and controller in it), one
   attempt a minute shared by every renewal through it: name the leader when renewing many nodes at once ([renewal tokens](nodes.md#a-node-whose-certificate-has-expired)).
-- A console session ends when the controller that holds it stops leading: a close frame with code 1012, "this
+- A console session ends when the controller that holds it stops leading: a close frame, always with code 1012 (also when the node's side ended first), "this
   controller no longer leads: open the session again". Open it again: the controller you ask sends you to the new
   leader (`307`), and just after the change it answers `503` for a few seconds, until the node is connected there.
   What the guest wrote meanwhile is in the console output. A WebSocket client must follow the `307` itself: see

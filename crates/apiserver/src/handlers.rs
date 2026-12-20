@@ -18,7 +18,7 @@ use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::auth::ClientKey;
-use crate::crud::{CAS_RETRIES, Kind, Update};
+use crate::crud::{CAS_RETRIES, Kind, Update, retry_wait};
 use crate::revision::{check_etag, etag};
 use crate::{ApiError, AppState};
 
@@ -481,7 +481,9 @@ pub async fn update_instance(
                 obj.metadata.etag = Some(etag(st.cluster, new_rev));
                 return Ok(Json(obj));
             }
-            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {}
+            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {
+                retry_wait(CAS_RETRIES - attempts).await;
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -558,7 +560,10 @@ pub async fn delete_instance(
                 return Err(ApiError::NotFound(target));
             }
             // Changed meanwhile (placed, reported on): read again.
-            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => continue,
+            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {
+                retry_wait(CAS_RETRIES - attempts).await;
+                continue;
+            }
             Err(e) => return Err(e.into()),
         }
         if inst.status.node.is_none() {
