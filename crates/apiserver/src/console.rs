@@ -73,7 +73,11 @@ pub struct Consoles {
     read: Arc<Read>,
     open: Arc<Open>,
     within: Within,
+    /// For tests: told why each session ended ([`Consoles::with_ended`]).
+    ended: Option<Arc<Ended>>,
 }
+
+type Ended = dyn Fn(&'static str) + Send + Sync;
 
 /// How long a session's close frame and one send to its client may take.
 #[derive(Clone, Copy)]
@@ -104,6 +108,7 @@ impl Consoles {
                 close: CLOSE_WITHIN,
                 send: SEND_WITHIN,
             },
+            ended: None,
         }
     }
 
@@ -120,6 +125,15 @@ impl Consoles {
     #[must_use]
     pub fn with_send_within(mut self, send_within: Duration) -> Self {
         self.within.send = send_within;
+        self
+    }
+
+    /// For tests: `ended` is told why each session ended, once its socket is closed (what the
+    /// session's log line says).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_ended(mut self, ended: impl Fn(&'static str) + Send + Sync + 'static) -> Self {
+        self.ended = Some(Arc::new(ended));
         self
     }
 }
@@ -236,6 +250,8 @@ pub async fn console_session(
     Ok(ws
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
+        .write_buffer_size(WRITE_BUFFER)
+        .max_write_buffer_size(MAX_WRITE_BUFFER)
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
             let since = started.into_std();
@@ -248,6 +264,9 @@ pub async fn console_session(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
                 bytes_in = typed, bytes_out = shown, end, "console session closed"
             );
+            if let Some(ended) = &st.consoles.ended {
+                ended(end);
+            }
         }))
 }
 
@@ -256,6 +275,13 @@ pub const LEADS_EVERY: Duration = Duration::from_millis(500);
 
 /// Why a session ends when the node closed its side.
 const BY_THE_NODE: &str = "closed by the node";
+
+/// Why a session ends when the client closed it, or its connection is gone.
+const BY_THE_CLIENT: &str = "closed by the client";
+
+/// Why a session ends when the client does not read: a send did not go within `send_within`, or
+/// could not be queued because the write buffer is full ([`MAX_WRITE_BUFFER`]).
+const NOT_READING: &str = "client not reading";
 
 /// Why a session ends when its controller no longer leads, sent with close code 1012 (service
 /// restart).
@@ -271,6 +297,22 @@ pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the ses
 fn leads(st: &AppState, since: std::time::Instant) -> bool {
     st.leader.leading() == torngat_members::leader::Leading::Me && !st.current.lost_since(since)
 }
+
+/// What a session's socket collects before it writes (tungstenite's default is 128 KiB): four
+/// pieces of the largest size. Sends flush, so output is not held back by it.
+const WRITE_BUFFER: usize = 4 * MAX_MESSAGE;
+
+/// What a session's write buffer may hold when the client does not read (#262). The pong owed to
+/// a ping of such a client is queued there, and tungstenite has no other limit (the default is
+/// none): the bound is what keeps the memory of a client that pings and never reads. 128 KiB is 32
+/// pieces of the largest size ([`MAX_MESSAGE`]) in all, the flush size [`WRITE_BUFFER`] (16 KiB)
+/// included: tungstenite wants the bound above the flush size, and the relay sends one piece at a
+/// time, so what fills it is the pongs of a client that is behind. Past it a pong waits (a later
+/// ping replaces it) and the next send of the guest's output cannot be queued: the session ends at
+/// once ([`NOT_READING`]), or within [`SEND_WITHIN`] (30 s) if the piece was queued before the
+/// buffer filled. A session's buffer holds about 128 KiB, up to twice that reserved; 8 sessions
+/// per console, 1024 connections.
+const MAX_WRITE_BUFFER: usize = 32 * MAX_MESSAGE;
 
 /// How long the close frame may take to go: a client that does not read does not hold the
 /// session's end.
@@ -333,13 +375,13 @@ async fn relay(
             let m = match tokio::time::timeout(IDLE, stream.next()).await {
                 Err(_) => return "idle",
                 Ok(Some(Ok(m))) => m,
-                Ok(_) => return "closed by the client",
+                Ok(_) => return BY_THE_CLIENT,
             };
             let data: Vec<u8> = match m {
                 Message::Binary(b) => b.into(),
                 Message::Text(t) => t.as_str().as_bytes().to_vec(),
                 Message::Ping(_) | Message::Pong(_) => continue,
-                Message::Close(_) => return "closed by the client",
+                Message::Close(_) => return BY_THE_CLIENT,
             };
             if mode == Mode::Watch || data.is_empty() {
                 continue;
@@ -357,8 +399,8 @@ async fn relay(
             let sent = tokio::time::timeout(send_within, sink.send(Message::Binary(data.into())));
             match sent.await {
                 Ok(Ok(())) => {}
-                Ok(Err(_)) => return "closed by the client",
-                Err(_) => return "client not reading",
+                Ok(Err(e)) => return send_failed(&e),
+                Err(_) => return NOT_READING,
             }
         }
         BY_THE_NODE
@@ -390,4 +432,15 @@ async fn relay(
     }));
     let _ = tokio::time::timeout(close_within, sink.send(close)).await;
     (end, typed, shown)
+}
+
+/// Why a session ends when a send to the client failed: [`NOT_READING`] when the write buffer is
+/// full, else the connection is gone. axum passes tungstenite's error on; the `tungstenite`
+/// dependency is the version axum's own `tokio-tungstenite` uses, so the error can be told apart.
+fn send_failed(e: &axum::Error) -> &'static str {
+    use std::error::Error as _;
+    match e.source().and_then(|e| e.downcast_ref()) {
+        Some(tungstenite::Error::WriteBufferFull(_)) => NOT_READING,
+        _ => BY_THE_CLIENT,
+    }
 }
