@@ -24,42 +24,63 @@ done
 # By name: the count above passes a test removed and another added. The names of the `#[test]` and
 # `#[…::test]` fns of every .rs file the diff adds, changes or deletes, at the base and at HEAD, as
 # multisets (a test moved to another touched or a new file, or in a renamed file, is the same name;
-# a name in two modules counts twice). An attribute runs until its brackets balance (escaped
-# characters, string literals and a `//` comment left out); a test attribute may follow another
-# on its line, and the fn may follow it there. `/* … */` comments (nested too, over several lines)
-# are cut out first, so a test wrapped in one is gone at HEAD. A failure of git or awk fails the
-# function (and so the check): a list that could not be made is never read as an empty one.
+# a name in two modules counts twice). Each line is first cut down to its code: comments (`//`,
+# and `/* … */` nested and over several lines) are cut out, so a test wrapped in one is gone at
+# HEAD; the text of string literals (over several lines too, raw strings `r#"…"#` with their hash
+# count, byte and C strings) and of char literals (`'"'`, `'\"'`, `'\u{…}'`, non-ASCII) is cut
+# to `""` and `''`, so nothing in a literal opens a comment or reads as an attribute. An
+# attribute runs until its brackets balance; a test attribute may follow another on its line,
+# and the fn may follow it there. A file that ends inside a comment or a string, or a char
+# literal that cannot be read, fails the function, as does a failure of git or awk (and so the
+# check): a list that could not be made is never read as an empty one, or a short one.
 test_names() { # REF FILE...: one name per line
   local ref=$1 f; shift
   for f in "$@"; do
     git cat-file -e "$ref:$f" 2>/dev/null || continue
     git show "$ref:$f" | awk '
-      function strip(s,    out, i, n, c, two, q) {
-        out = ""; n = length(s); q = 0
+      # Comment depth `blk`, string state `str` (1 a string, 2 a raw string closed by `"` and
+      # `hashes` hashes) carry over from line to line.
+      function strip(s,    out, i, n, c, j) {
+        out = ""; n = length(s)
         for (i = 1; i <= n; i++) {
-          c = substr(s, i, 1); two = substr(s, i, 2)
+          c = substr(s, i, 1)
           if (blk) {
-            if (two == "*/") { blk--; i++ } else if (two == "/*") { blk++; i++ }
-          } else if (q) {
-            if (c == "\\") { out = out two; i++; continue }
-            if (c == "\"") q = 0
-            out = out c
-          } else if (substr(s, i, 3) == "\047\"\047") { out = out substr(s, i, 3); i += 2
-          } else if (c == "\"") { q = 1; out = out c
-          } else if (two == "//") { return out substr(s, i)
-          } else if (two == "/*") { blk++; i++
+            if (substr(s, i, 2) == "*/") { blk--; i++ } else if (substr(s, i, 2) == "/*") { blk++; i++ }
+          } else if (str == 1) {
+            if (c == "\\") i++; else if (c == "\"") str = 0
+          } else if (str == 2) {
+            if (c == "\"" && substr(s, i + 1, hashes) == hashpat) { str = 0; i += hashes }
+          } else if (c == "\"") { str = 1; out = out "\"\""
+          } else if (c == "r" && match(substr(s, i), /^r#*"/) && raw_start(s, i)) {
+            str = 2; hashes = RLENGTH - 2; hashpat = substr(s, i + 1, hashes)
+            out = out "\"\""; i += RLENGTH - 1
+          } else if (c == "\047") {
+            if (substr(s, i + 1, 1) == "\\") {
+              # An escaped char (`\n`, `\x41`, `\u{…}`, an escaped quote): it ends at the next
+              # quote after the escaped char.
+              if (!(j = index(substr(s, i + 3), "\047"))) exit 1
+              i += j + 2; out = out "\047\047"
+            } else if (substr(s, i + 2, 1) == "\047") { i += 2; out = out "\047\047"
+            } else if (match(substr(s, i), /^\047[^\001-\177]+\047/)) { i += RLENGTH - 1; out = out "\047\047"
+            } else out = out c # a lifetime or a label
+          } else if (substr(s, i, 2) == "//") { return out
+          } else if (substr(s, i, 2) == "/*") { blk++; i++
           } else out = out c
         }
         return out
       }
-      function nesting(s) {
-        gsub(/\\./, "", s); gsub(/"[^"]*"/, "", s); sub(/\/\/.*/, "", s)
-        return gsub(/[[(]/, "", s) - gsub(/[])]/, "", s)
+      # An `r` at i starts a raw string when it is not the end of a name, or is one after a `b`
+      # or `c` that is not (`br"…"`, `cr"…"`).
+      function raw_start(s, i,    p) {
+        p = i > 1 ? substr(s, i - 1, 1) : ""
+        if (p ~ /[bc]/) p = i > 2 ? substr(s, i - 2, 1) : ""
+        return p !~ /[A-Za-z0-9_]/
       }
+      function nesting(s) { return gsub(/[[(]/, "", s) - gsub(/[])]/, "", s) }
       BEGIN { fnre = "(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+" }
       { $0 = strip($0); sub(/^[[:space:]]+/, "") }
       depth > 0 { depth += nesting($0); next }
-      /^\/\// || $0 == "" { next }
+      $0 == "" { next }
       /^#\[/ {
         if ($0 ~ /(^|[]][[:space:]]*)#\[([A-Za-z_]+::)*test([](]|$)/) pending = 1
         depth = nesting($0)
@@ -68,7 +89,8 @@ test_names() { # REF FILE...: one name per line
       pending && match($0, fnre) {
         n = substr($0, RSTART, RLENGTH); sub(/.*fn /, "", n); print n
       }
-      { pending = 0 }' || return 1
+      { pending = 0 }
+      END { if (blk || str) exit 1 }' || return 1
   done
 }
 mapfile -d '' -t touched < <(git diff -z --no-renames --name-only --diff-filter=AMD "$base" HEAD -- '*.rs')
@@ -95,7 +117,9 @@ lab=$(git diff -U0 "$base" HEAD -- 'crates/agent/tests/*.rs' | grep -E '^\+[^+]'
 off=$(grep -E '^\+[^+]' <<<"$diff" | grep -cE 'cfg\([[:space:]]*(any\([[:space:]]*\)|false|not\([[:space:]]*all\([[:space:]]*\)[[:space:]]*\))[[:space:]]*\)' || true)
 (( off > 0 )) && fail+=("adds $off cfg(any()), cfg(not(all())) or cfg(false)")
 # Also a `feature = "name"` no Cargo.toml declares under [features] (`feature = "never"`): it is
-# never on. Lines that are only a comment are not looked at.
+# never on. Lines that are only a comment are not looked at. One list for the whole tree, not one
+# per crate: the lines are read as text, and a test that holds another crate's code in a string
+# (crates/torngatd/tests/store_sides.rs) names that crate's features.
 if declared=$(git ls-files -z '*Cargo.toml' | xargs -r0 awk '/^\[/ { f = ($0 == "[features]") }
     f && /^[A-Za-z0-9_-]+[[:space:]]*=/ { sub(/[[:space:]]*=.*/, ""); print }'); then
   unknown=$(grep -E '^\+[^+]' <<<"$diff" | grep -vE '^\+[[:space:]]*//' \

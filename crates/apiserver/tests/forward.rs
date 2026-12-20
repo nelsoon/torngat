@@ -1700,52 +1700,57 @@ async fn a_client_that_pings_but_does_not_read_does_not_hold_a_session() {
 }
 
 /// #262: the memory of a session whose client pings and never reads is bounded. The pong owed to
-/// a ping queues in the socket's write buffer once the socket is full; past its bound (128 KiB)
-/// a pong waits and the next piece of the guest's output cannot be queued: the session ends and
-/// the node's side is released, soon, though the client keeps pinging (so the idle limit does not
-/// end it) and the send bound is 30 s. With no bound the piece is queued after the pongs and its
-/// send waits for the 30 s: the session is still held 15 s after that piece.
+/// a ping queues in the socket's write buffer once the sockets are full; past its bound (128 KiB)
+/// a pong waits and the next piece of the guest's output cannot be queued: the session ends at
+/// once ("client not reading") and the node's side is released, though the send bound is 30 s.
+/// The client pings past what the sockets can hold (the kernel's largest TCP buffers, with a
+/// margin), then types a byte: once the node has it, the relay has read every ping before it, so
+/// the write buffer is full when the piece comes, whatever the machine's buffers. With no bound
+/// the piece is queued after the pongs and its send waits for the 30 s: the session is still held
+/// 15 s after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_pings_and_never_reads_does_not_grow_the_write_buffer_without_end() {
     use futures_util::SinkExt;
-    use tokio::sync::mpsc::error::TrySendError;
     use tokio_tungstenite::tungstenite::Message;
-    // Pings before the first piece: 150,000 of 127 bytes is 19 MB of pongs owed, past what the
-    // sockets (a few MB) and TLS hold, so the write buffer is full when the piece comes.
-    const FILL: usize = 150_000;
-    let (three, nodes) = Three::with_consoles(LONG).await;
+    // The most a TCP socket buffers (the third field), to send and to receive: what the pongs fill
+    // before they wait in the write buffer. A pong is 127 bytes, more in TLS.
+    let most = |f: &str| -> usize {
+        let s = std::fs::read_to_string(format!("/proc/sys/net/ipv4/{f}")).unwrap();
+        s.split_whitespace().nth(2).unwrap().parse().unwrap()
+    };
+    let held = most("tcp_rmem") + most("tcp_wmem");
+    // A quarter more, and 1 MiB for TLS and the write buffer itself.
+    let pings = (held + held / 4 + (1 << 20)) / 127;
+    // The close frame waits for the client to read what the sockets hold.
+    let (three, nodes) =
+        Three::with_consoles_closing(LONG, Some(Duration::from_secs(20)), None).await;
     let leader = three.leader_id().await;
     let mut ws = three.session(three.api(leader), CONSOLE).await.unwrap();
-    let (typed, guest) = nodes[&leader].last();
-    let mut piece_at = None;
-    let mut ended = false;
-    for i in 0..1_000_000 {
-        // Once the relay has closed the socket, a ping may fail: the session ended.
+    let (mut typed, guest) = nodes[&leader].last();
+    for _ in 0..pings {
         // 125 bytes is the largest payload of a ping; each owes a pong of the same size.
-        if ws.send(Message::Ping(vec![0; 125].into())).await.is_err() {
-            ended = true;
-            break;
-        }
-        if i < FILL || i % 500 != 0 {
-            continue;
-        }
-        // A piece of the guest's output now and then; the send fails when the buffer is full of
-        // pongs, and the session is dropped (`Closed`). Well within the 30 s of the send bound.
-        let at = *piece_at.get_or_insert_with(Instant::now);
-        if at.elapsed() > Duration::from_secs(15) {
-            break;
-        }
-        if matches!(
-            guest.try_send(vec![b'x'; 1024]),
-            Err(TrySendError::Closed(_))
-        ) {
-            ended = true;
-            break;
-        }
+        ws.send(Message::Ping(vec![0; 125].into())).await.unwrap();
     }
+    ws.send(Message::Binary(b"x".to_vec().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(60), typed.recv()).await;
+    assert_eq!(
+        got,
+        Ok(Some(b"x".to_vec())),
+        "the relay did not read the pings"
+    );
+    guest.send(vec![b'x'; 1024]).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(15), guest.closed()).await;
     assert!(
-        ended,
-        "the session was still held 15 s after the first piece"
+        ended.is_ok(),
+        "the session was still held 15 s after the piece"
+    );
+    // The client reads now: the pongs the sockets hold, then the close frame and why.
+    let close = close_of(&mut ws, Duration::from_secs(20)).await;
+    assert_eq!(
+        (u16::from(close.code), close.reason.as_str()),
+        (1000, "client not reading")
     );
     released((typed, guest)).await;
     three.shutdown().await;

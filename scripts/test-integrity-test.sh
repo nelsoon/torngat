@@ -2,8 +2,10 @@
 # Test for the by-name check of scripts/test-integrity.sh: a scratch repository whose branches
 # remove, rename, add and move tests (also to a new file, and with the file renamed), with the
 # attribute on several lines, on the fn's own line, after another or before a comment, and in a
-# file with a non-ASCII name; a test wrapped in a block comment; a feature no Cargo.toml declares;
-# and an awk that fails.
+# file with a non-ASCII name; a test wrapped in a block comment, also one opened after a raw string
+# ending in a backslash or after the char literal '\"'; a test after a raw string over several
+# lines holding /*, and after char literals and lifetimes; a file that ends inside a comment; a
+# feature no Cargo.toml declares; and an awk that fails.
 # Usage: scripts/test-integrity-test.sh [SCRIPT] (SCRIPT defaults to scripts/test-integrity.sh;
 # pass the previous copy to see the cases it misses.)
 set -euo pipefail
@@ -57,6 +59,29 @@ mod tests {
     fn after_glob() {}
 
     #[cfg(test)] #[test] fn two_attrs() {}
+
+    fn chars<'a>(_: &'a str) -> [char; 5] { ['"', '\'', '\u{22}', 'é', '\x22'] }
+
+    #[test]
+    fn after_chars() {}
+
+    const _: &str = r"\"; // r
+    #[test]
+    fn hidden_by_raw() {}
+    // end r
+
+    const _: char = '\"'; // c
+    #[test]
+    fn hidden_by_char() {}
+    // end c
+
+    const RAW: &str = r#"
+        a "quoted" path /home/*/.ssh
+    "#;
+
+    #[test]
+    fn after_raw() {}
+    const CLOSE: &str = "*/";
 }
 RS
 printf '[package]\nname = "x"\n\n[features]\n# a comment\nreal = []\n\n[dependencies]\nnever = "1"\n' >crates/x/Cargo.toml
@@ -112,7 +137,7 @@ check 1 "a renamed test whose attribute follows another on its line" 'removes or
 sed -i 's/fn keeps_utf8/fn renamed_utf8/' crates/x/src/ünï.rs
 check 1 "a renamed test in a file with a non-ASCII name" 'removes or renames tests: keeps_utf8'
 rm crates/x/src/lib.rs
-check 1 "a file with tests deleted" 'removes or renames tests: after_comment after_glob after_string commented has_glob keeps_multi_line keeps_one keeps_one_line keeps_two string_holder two_attrs'
+check 1 "a file with tests deleted" 'removes or renames tests: after_chars after_comment after_glob after_raw after_string commented has_glob hidden_by_char hidden_by_raw keeps_multi_line keeps_one keeps_one_line keeps_two string_holder two_attrs'
 sub 's/fn after_glob/fn renamed_after_glob/'
 check 1 "a renamed test after a string holding /*" 'removes or renames tests: after_glob'
 sub '/^    #\[test\]$/{N;/fn keeps_one()/{s|^|    /*\n|;s|$|\n    */|}}'
@@ -123,6 +148,18 @@ sub 's|^    fn string_holder() {|    /* /* nested */\n&|;s|^    fn after_comment
 check 1 "tests inside a nested block comment" 'removes or renames tests: .*after_comment'
 sub 's|^    #\[test\]\( // see (note\)$|    #[test]\1 /* x */|'
 check 0 "a block comment after an attribute that is closed on its line" 'test-integrity: ok'
+sub 's/fn after_raw/fn renamed_after_raw/'
+check 1 "a renamed test after a raw string over several lines holding /*" 'removes or renames tests: after_raw'
+sub 's/fn after_chars/fn renamed_after_chars/'
+check 1 "a renamed test after char literals and lifetimes" 'removes or renames tests: after_chars'
+sub 's|; // r$|; /*|;s|// end r$|*/|'
+check 1 "a test wrapped in a block comment opened after a raw string ending in a backslash" \
+  'removes or renames tests: hidden_by_raw'
+sub 's|; // c$|; /*|;s|// end c$|*/|'
+check 1 "a test wrapped in a block comment opened after the char literal '\\\"'" \
+  'removes or renames tests: hidden_by_char'
+sub 's|; // r$|; /*|'
+check 1 "a file that ends inside a block comment (it cannot be read)" 'could not list the test names'
 sub 's/^}$/    #[cfg(feature = "never")]\n    mod dead {}\n}/'
 check 1 "a cfg on a feature no Cargo.toml declares" 'features no Cargo.toml declares: never'
 sub 's/^}$/    #[cfg(feature = "real")]\n    mod live {}\n}/'
