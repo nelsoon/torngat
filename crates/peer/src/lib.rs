@@ -35,11 +35,14 @@
 //! sends in the cluster's *active* number, one of the two, which starts as its own and can be
 //! changed while it runs ([`Protocol::set_active`]). The switch of a cluster to a new number is a
 //! cluster decision made through the store (the cluster level: the leader raises it only once
-//! every controller supports the new number). It is built outside this crate: the level's rules
-//! are in `crates/members/src/level.rs` and the controller's pass that raises it and calls
-//! [`Protocol::set_active`] is in `crates/controller/src/level.rs`. A change of the wire form takes a
-//! new number, and a release keeps the previous form until the next release; each number's form
-//! is chosen in one place ([`Form::of`]). Number 0 is never valid.
+//! every member runs the new release, and never lowers it). It is built outside this crate: the
+//! level and its rules are in `crates/members/src/level.rs`; the leader's pass in
+//! `crates/controller/src/level.rs` raises it; each member's `follow_level`
+//! (`crates/torngatd/src/member.rs`) reads it every 5 s through [`stored_level`], maps it to a
+//! number with `torngat_members::level::peer_protocol` and calls [`Protocol::set_active`]. A
+//! change of the wire form takes a new number, and a release keeps the previous form until the
+//! next release; each number's form is chosen in one place ([`Form::of`]). Number 0 is never
+//! valid.
 //!
 //! **Memory a member can make a listener hold** (derived from the code of this crate, tonic
 //! 0.14.9, hyper 1.13 and serde, not measured), at [`Limits::DEFAULT`]:
@@ -192,8 +195,9 @@ impl Protocol {
     }
 
     /// Sends in `number` from the next request on: its own number or the previous one, nothing
-    /// else. The caller is the cluster's decision of the active number (the store's cluster
-    /// level, `crates/controller/src/level.rs`): every member follows the leader's value.
+    /// else. The caller is each member's `follow_level` (`crates/torngatd/src/member.rs`), which
+    /// reads the cluster level the leader raises ([`stored_level`]) and maps it to a number: every
+    /// member follows the leader's value.
     pub fn set_active(&self, number: u32) -> Result<(), ProtocolGap> {
         accepts(self.own, number)?;
         self.active.store(number, Ordering::SeqCst);
