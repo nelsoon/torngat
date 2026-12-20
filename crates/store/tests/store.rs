@@ -2506,14 +2506,15 @@ fn a_transaction_entry_is_made_only_where_allowed() {
 /// callers are pinned by file as `transact`'s: its definition, the store's tests, the
 /// scheduler's placements (`crates/controller/src/node_refs.rs`, `place_in`), and the scheduling
 /// caller's handle with its tests (`crates/seam/src/lib.rs`, `crates/seam/src/tests/scheduling.rs`,
-/// #144 S2-4a: the pinned write behind the fence), and the seam's server and client with the
+/// #144 S2-4a: the pinned write behind the fence), the seam's server and client with the
 /// server's tests (`crates/seam/src/server/mod.rs`, `crates/seam/src/client/mod.rs`,
 /// `crates/seam/src/server/tests.rs`, #144 S2-5d-3: the pinned write spoken over the scheduling
-/// caller's socket, the server calling the handle's). A change that adds a caller adds its file
-/// here by name.
+/// caller's socket, the server calling the handle's), and the scheduler view's tests (#144 S2-4b:
+/// a pinned write through another scheduling handle checks the pair the scheduler left current).
+/// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_in_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 7] = [
+    const ALLOWED: [&str; 8] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/node_refs.rs",
         "crates/seam/src/lib.rs",
@@ -2521,6 +2522,7 @@ fn transact_in_is_called_only_where_allowed() {
         "crates/seam/src/server/mod.rs",
         "crates/seam/src/client/mod.rs",
         "crates/seam/src/server/tests.rs",
+        "crates/controller/src/scheduler/view/tests/mod.rs",
     ];
     let found = files_using("transact_in");
     assert!(
@@ -2555,9 +2557,10 @@ fn only_found_in(ident: &str, found_in: fn(&str, &str) -> bool, allowed: &[&str]
 /// `transact_in`'s (#144 S2-4a): its definition, the store's tests, the scheduler's view
 /// (`crates/controller/src/scheduler/view.rs`), and the scheduling caller's handle with its tests
 /// (`crates/seam/src/lib.rs`, `crates/seam/src/tests/scheduling.rs`: the barrier behind the
-/// fence), and the seam's server and client with the server's tests (#144 S2-5d-3: the barrier
-/// spoken over the scheduling caller's socket). A change that adds a caller adds its file here by
-/// name. A call, not a word: `barrier` is common in comments.
+/// fence), the seam's server and client with the server's tests (#144 S2-5d-3: the barrier
+/// spoken over the scheduling caller's socket), and the scheduler view's tests (#144 S2-4b: a
+/// barrier of a later view, through another scheduling handle, fences a placement). A change that
+/// adds a caller adds its file here by name. A call, not a word: `barrier` is common in comments.
 #[test]
 fn barrier_is_called_only_where_allowed() {
     only_found_in(
@@ -2566,6 +2569,7 @@ fn barrier_is_called_only_where_allowed() {
         &[
             "crates/store/src/lib.rs",
             "crates/controller/src/scheduler/view.rs",
+            "crates/controller/src/scheduler/view/tests/mod.rs",
             "crates/seam/src/lib.rs",
             "crates/seam/src/tests/scheduling.rs",
             "crates/seam/src/server/mod.rs",
@@ -2583,12 +2587,12 @@ fn barrier_is_called_only_where_allowed() {
 
 /// `lead_token` (#157 PR B1) is the scheduler's alone: its callers are pinned by file (#144
 /// S2-4a): its definition, the store's tests, the scheduler's confirmation, its view and the
-/// view's tests, the controller's count of how long it has led (`lib.rs`), and the scheduling
-/// caller's handle with its tests (`crates/seam/src/lib.rs`, `crates/seam/src/tests/scheduling.rs`),
-/// and the seam's server and client with the server's tests (#144 S2-5d-3: the lead spoken over
-/// the scheduling caller's socket, as its two parts). A change that adds a caller adds its file
-/// here by name. A use of the word, not only a call: the stricter check, as `transact_in`'s (the
-/// word is rare in prose).
+/// view's tests, the count of how long the controller has led (`sched.rs`, the scheduling round's,
+/// since #144 S2-4b; `lib.rs` before), the scheduling caller's handle with its tests
+/// (`crates/seam/src/lib.rs`, `crates/seam/src/tests/scheduling.rs`), and the seam's server and
+/// client with the server's tests (#144 S2-5d-3: the lead spoken over the scheduling caller's
+/// socket, as its two parts). A change that adds a caller adds its file here by name. A use of the
+/// word, not only a call: the stricter check, as `transact_in`'s (the word is rare in prose).
 #[test]
 fn lead_token_is_called_only_where_allowed() {
     only_found_in(
@@ -2601,7 +2605,7 @@ fn lead_token_is_called_only_where_allowed() {
             "crates/seam/src/server/mod.rs",
             "crates/seam/src/client/mod.rs",
             "crates/seam/src/server/tests.rs",
-            "crates/controller/src/lib.rs",
+            "crates/controller/src/sched.rs",
             "crates/controller/src/scheduler.rs",
             "crates/controller/src/scheduler/view.rs",
             "crates/controller/src/scheduler/view/tests/mod.rs",

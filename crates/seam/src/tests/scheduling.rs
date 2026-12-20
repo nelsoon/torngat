@@ -590,14 +590,78 @@ async fn clones_of_the_scheduling_handle_share_one_fence_in(form: Form) {
     a.transact_in(&lead, v(3), put_txn(&placed("b"), b"1"))
         .await
         .unwrap();
-    // Another handle has a table of its own (the stated limit: one per store per process).
+    // Another handle made on the same store while these live shares their table (#144 S2-4b: one
+    // fence per store per process, `one_fence_per_store_in_a_process`), in either form.
     let other = form.scheduling(&store).await;
-    assert!(refused(
+    assert!(
         other
             .transact_in(&lead, v(3), put_txn(&placed("c"), b"1"))
             .await
-    ));
+            .is_ok()
+    );
     store.shutdown().await.unwrap();
+}
+
+/// #144 S2-4b (fails first: before it, each `Seam::scheduling` had a table of its own): every
+/// scheduling handle made on one store while another lives shares its fence, so a second handle,
+/// made apart from the first and not a clone of it, cannot let in a placement the first one's
+/// barrier refused; a handle on another store has its own; and once every handle of a store is
+/// dropped, the next one starts with an empty table.
+#[tokio::test]
+async fn one_fence_per_store_in_a_process() {
+    let (d1, d2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (s1, s2) = (open(d1.path()).await, open(d2.path()).await);
+    let first = Seam::scheduling(s1.clone());
+    let second = Seam::scheduling(s1.clone());
+    let lead1 = lead(&first).await;
+    let (old, new) = (Run::new(), Run::new());
+    // The second handle's barrier fences the first handle's run.
+    first.barrier(Fence { run: old, view: 1 }).await.unwrap();
+    second.barrier(Fence { run: new, view: 1 }).await.unwrap();
+    assert!(refused(
+        first
+            .transact_in(
+                &lead1,
+                Fence { run: old, view: 1 },
+                put_txn(&placed("a"), b"1")
+            )
+            .await
+    ));
+    assert!(refused(first.barrier(Fence { run: old, view: 2 }).await));
+    first
+        .transact_in(
+            &lead1,
+            Fence { run: new, view: 1 },
+            put_txn(&placed("a"), b"1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first.fence_table().map(|t| t as *const _),
+        second.fence_table().map(|t| t as *const _),
+        "one table"
+    );
+    // Another store: a table of its own, which knows neither run.
+    let elsewhere = Seam::scheduling(s2.clone());
+    let lead2 = lead(&elsewhere).await;
+    elsewhere
+        .barrier(Fence { run: old, view: 1 })
+        .await
+        .unwrap();
+    elsewhere
+        .transact_in(
+            &lead2,
+            Fence { run: old, view: 1 },
+            put_txn(&placed("a"), b"1"),
+        )
+        .await
+        .unwrap();
+    // Every handle of the first store dropped: the next one starts anew, and takes the old run.
+    drop((first, second));
+    let again = Seam::scheduling(s1.clone());
+    again.barrier(Fence { run: old, view: 1 }).await.unwrap();
+    s1.shutdown().await.unwrap();
+    s2.shutdown().await.unwrap();
 }
 
 /// Three voters on a slow election clock, so that only the test moves the lead.
