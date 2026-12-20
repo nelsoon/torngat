@@ -13,10 +13,16 @@ cd "$(dirname "$0")/.."
 port=${SWTPM_PORT:-2321}
 dir=$(pwd)/target/swtpm-$port
 cfg=${XDG_CONFIG_HOME:-$HOME/.config}
-live() { # the pid of the swtpm the pid file names, if it runs
+live() { # the pid of the swtpm the pid file names, if it runs and serves this port (a reused pid does not count)
   local pid
   pid=$(cat "$dir/pid" 2>/dev/null) || return 1
-  [ -n "$pid" ] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = swtpm ] && echo "$pid"
+  [ -n "$pid" ] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = swtpm ] &&
+    tr '\0' ' ' <"/proc/$pid/cmdline" | grep -qF -- "--server type=tcp,port=$port " && echo "$pid"
+}
+owned() { # this shell holds the owner token the start wrote (a missing or empty one never matches)
+  local o
+  o=$(cat "$dir/owner" 2>/dev/null) || return 1
+  [ -n "$o" ] && [ "$o" = "${TORNGAT_SWTPM_OWNER:-}" ]
 }
 case "${1:-}" in
 start)
@@ -47,12 +53,12 @@ start)
   echo "export TORNGAT_SWTPM_OWNER='$owner'"
   ;;
 stop)
-  if pid=$(live) && [ "$(cat "$dir/owner" 2>/dev/null)" != "${TORNGAT_SWTPM_OWNER:-}" ]; then
+  if pid=$(live) && ! owned; then
     echo "swtpm.sh: the swtpm on port $port (pid $pid) was not started by this shell; not stopping it. If it is a stale one, stop it with: kill $pid" >&2
     exit 1
   fi
-  # Shut down through swtpm's control channel (its AppArmor profile may refuse signals).
-  swtpm_ioctl --tcp 127.0.0.1:$((port + 1)) -s 2>/dev/null || true
+  # Shut down through swtpm's control channel (its AppArmor profile may refuse signals), only for its owner.
+  if owned; then swtpm_ioctl --tcp 127.0.0.1:$((port + 1)) -s 2>/dev/null || true; fi
   rm -f "$dir/pid" "$dir/owner"
   ;;
 *) echo "usage: $0 start|stop" >&2; exit 2 ;;
