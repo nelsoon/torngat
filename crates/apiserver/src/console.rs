@@ -287,12 +287,22 @@ const NOT_READING: &str = "client not reading";
 /// restart).
 pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the session again";
 
+/// How long a session whose node closed it is given to see that this controller no longer leads
+/// (the node ends its sessions with its controller session, which can be before the check does),
+/// and so is closed with code 1012 and not 1000. Within the 2 s the tests allow after a change.
+const NODE_CLOSE_SETTLE: Duration = Duration::from_secs(1);
+
+/// How often a session closed by its node looks again whether this controller still leads.
+const NODE_CLOSE_LOOK: Duration = Duration::from_millis(50);
+
 /// Whether this controller still leads, for a session opened at `since`: its replica takes itself
 /// for the leader (no longer: the session ends at the next check), and it has not lost the lead
-/// ([`torngat_members::leader::Current::lost_since`]). Until a confirmation started after the
-/// opening is recorded, no loss (one recorded before the opening or after it, a definite answer
-/// included) counts before the grace from the opening; once one is recorded, a loss counts at
-/// once. So a session ends at most the grace and one look after the later of its last
+/// ([`torngat_members::leader::Current::lost_since`]). Until a confirmation started at or after
+/// the opening is recorded (one that succeeded, or one answered definitely "not the leader"), no
+/// loss (one recorded before the opening, or after it from a confirmation that started before it)
+/// counts before the grace from the opening; once one is recorded, a loss counts at once, so a
+/// definite answer to a confirmation started at or after the opening ends the session at the next
+/// look. So a session ends at most the grace and one look after the later of its last
 /// confirmation and its opening. From what the API already holds: no store read.
 fn leads(st: &AppState, since: std::time::Instant) -> bool {
     st.leader.leading() == torngat_members::leader::Leading::Me && !st.current.lost_since(since)
@@ -353,9 +363,10 @@ impl Budget {
 /// a send within `send_within` ([`SEND_WITHIN`] by default), or `leads` says no more (looked at
 /// every [`LEADS_EVERY`]), then drops the session (the node's side closes) and closes the socket
 /// with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed and shown. A session that
-/// ends because this controller no longer leads, or whose node closed it once it no longer leads
-/// (the node ends its sessions with its controller session, as at a leader change), is closed with
-/// code 1012 and [`NO_LONGER_LEADS`]: the client opens it again, at the new leader.
+/// ends because this controller no longer leads, or whose node closed it and this controller no
+/// longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with its controller
+/// session, as at a leader change), is closed with code 1012 and [`NO_LONGER_LEADS`]: the client
+/// opens it again, at the new leader.
 async fn relay(
     socket: WebSocket,
     session: Session,
@@ -420,8 +431,8 @@ async fn relay(
         e = lost => e,
     };
     let (end, code) = match end {
-        BY_THE_NODE if !leads() => (NO_LONGER_LEADS, close_code::RESTART),
-        NO_LONGER_LEADS => (end, close_code::RESTART),
+        BY_THE_NODE if !lost_within(&leads, NODE_CLOSE_SETTLE).await => (end, close_code::NORMAL),
+        BY_THE_NODE | NO_LONGER_LEADS => (NO_LONGER_LEADS, close_code::RESTART),
         _ => (end, close_code::NORMAL),
     };
     // The node's side is released first, whatever the client does with the close.
@@ -432,6 +443,19 @@ async fn relay(
     }));
     let _ = tokio::time::timeout(close_within, sink.send(close)).await;
     (end, typed, shown)
+}
+
+/// Whether `leads` says no within `within`: a session whose node closed it, at a leader change,
+/// may see it before this controller does.
+async fn lost_within(leads: &impl Fn() -> bool, within: Duration) -> bool {
+    let until = tokio::time::Instant::now() + within;
+    while leads() {
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(NODE_CLOSE_LOOK).await;
+    }
+    true
 }
 
 /// Why a session ends when a send to the client failed: [`NOT_READING`] when the write buffer is

@@ -71,6 +71,10 @@ struct Beat {
 pub struct Synced {
     state: SyncState,
     beat: Arc<Mutex<Beat>>,
+    /// The revision of each object held, as of the last message applied, kept from the
+    /// actions of each message (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    held_revisions: Arc<Mutex<std::collections::BTreeMap<(Kind, String), u64>>>,
 }
 
 impl Synced {
@@ -136,6 +140,25 @@ impl Synced {
     /// Applies one message; the actions for the kinds' handlers. Instances dropped are logged.
     pub fn apply(&mut self, down: SyncDown) -> Result<Vec<Action>, SyncError> {
         let actions = self.state.apply(down)?;
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            let mut held = self
+                .held_revisions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for a in &actions {
+                match a {
+                    Action::Apply(kind, id) => {
+                        if let Some(o) = self.state.get(*kind, id) {
+                            held.insert((*kind, id.clone()), o.revision);
+                        }
+                    }
+                    Action::Removed(kind, id) => {
+                        held.remove(&(*kind, id.clone()));
+                    }
+                }
+            }
+        }
         for a in &actions {
             if let Action::Removed(Kind::Instance, id) = a {
                 tracing::info!(kind = ?Kind::Instance, id = %id,
@@ -152,6 +175,20 @@ impl Synced {
             seq: self.state.seq(),
             digest: self.state.digest(),
         };
+    }
+
+    /// The revision of the object of `kind` and `id` the node holds, read when called (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn held_revisions(
+        &self,
+    ) -> impl Fn(Kind, &str) -> Option<u64> + Send + Sync + 'static + use<> {
+        let held = self.held_revisions.clone();
+        move |kind, id| {
+            held.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&(kind, id.to_owned()))
+                .copied()
+        }
     }
 
     /// What the heartbeat task sends, read when it sends.

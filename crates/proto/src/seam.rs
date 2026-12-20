@@ -24,10 +24,32 @@ use crate::codec::BoundedDecoder;
 /// 3: the operations served: run to their end, refusals inside the answer only, one backup at a
 /// time with the second answered `conflict` and streamed as it is made, no mark after an
 /// operation (#144 S2-5c).
-pub const SEAM_PROTOCOL: u32 = 3;
+/// 4: the eight operations of member records, administrator keys and the level's hold; the store
+/// named in every call; `Describe` says whether the operations that sign are there (#144 S2-5d).
+pub const SEAM_PROTOCOL: u32 = 4;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
+
+/// The metadata key every seam call but `Describe` carries the store its client was described in
+/// ([`store_header`]).
+pub const SEAM_STORE_HEADER: &str = "torngat-seam-store";
+
+/// The first words of the server's refusal of a call for another store (`FAILED_PRECONDITION`):
+/// the client's program ends on it.
+pub const OTHER_STORE: &str = "another store: ";
+
+/// The value of [`SEAM_STORE_HEADER`] for the store of cluster uid `cluster` (16 bytes) on
+/// replica `id`: the uid as lower-case hex, a dot, the id in decimal. The one place that writes it.
+pub fn store_header(cluster: &[u8], id: u64) -> String {
+    use std::fmt::Write;
+    let mut value = cluster.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    let _ = write!(value, ".{id}");
+    value
+}
 
 /// Most prefixes in one read or one watch.
 pub const MAX_PREFIXES: usize = 64;
@@ -112,6 +134,13 @@ bounds! {
     ServerCertificateRequest => FRAME,
     VolumeKeyRequest => FRAME,
     BackupRequest => FRAME,
+    MemberCreateRequest => FRAME,
+    MemberKindRequest => FRAME,
+    MemberAddressRequest => FRAME,
+    MemberRequest => FRAME,
+    MemberEndWaitRequest => FRAME,
+    AdminKeysReplaceRequest => FRAME,
+    LevelHoldRequest => FRAME,
     // Answers.
     Description => FRAME,
     GetAnswer => MAX_STORED_BYTES + FRAME,
@@ -130,6 +159,11 @@ bounds! {
     ChallengeAnswer => FRAME,
     VolumeKeyAnswer => FRAME,
     BackupPart => MAX_BACKUP_CHUNK + FRAME,
+    MemberIdAnswer => FRAME,
+    MemberRecordAnswer => FRAME,
+    MemberRenewAnswer => FRAME,
+    MemberEndWaitAnswer => FRAME,
+    LevelAnswer => FRAME,
 }
 
 /// prost's codec, with [`max_bytes`] checked before decoding: the codec of the seam's services.
@@ -298,6 +332,18 @@ mod tests {
         // another text).
         assert_eq!(max_bytes::<v1::Unit>(), None);
         refused(decode::<v1::Unit>(b"\x10").expect_err("no bound"), 0);
+    }
+
+    /// The store's name in a call: the uid's 32 hex digits, a dot, the id in decimal.
+    #[test]
+    fn the_store_header_is_the_uid_in_hex_and_the_id() {
+        let mut uid = [0; 16];
+        uid[0] = 0xab;
+        uid[15] = 0x01;
+        assert_eq!(
+            store_header(&uid, 42),
+            "ab000000000000000000000000000001.42"
+        );
     }
 
     /// The largest bound (a page of rows) is within tonic's default limit (4 MiB), so a

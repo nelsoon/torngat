@@ -241,6 +241,14 @@ impl Controller {
         self.served_index.0.get()?.stream_of(node)
     }
 
+    /// When this controller's node index last began a complete read of the node identities (or
+    /// its build): as a voter that does not lead, it ends its streams once that read is 10 s old
+    /// (tests: a window measured from the read, not from a later instant).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn index_identities_read(&self) -> Option<std::time::Instant> {
+        self.served_index.0.get()?.identities_read()
+    }
+
     /// Ends `node`'s open `Sync` stream on this controller with `status`, as the controller would
     /// end it (tests: a stream that ends with a given answer). Whether it served one.
     #[cfg(any(test, feature = "test-util"))]

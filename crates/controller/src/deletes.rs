@@ -503,7 +503,8 @@ mod tests {
                 .expect("a leader")
             }
         };
-        let first = leader(None).await;
+        // Settled: its first writes are not met by another election (#139).
+        let first = crate::node_index::tests::settled_leader(&stores, None).await;
         let op = Uuid::now_v7();
         n1(&first).await;
         first

@@ -50,6 +50,7 @@ torngat-uploads = { path = "../uploads" }
 [dev-dependencies]
 futures = "0.3"
 axum = { version = "0.8", default-features = false }
+http-body = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }

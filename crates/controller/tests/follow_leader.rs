@@ -3804,15 +3804,28 @@ async fn a_followers_refused_heartbeat_drops_nothing_and_gives_no_hint() {
     let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
     streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
     let session = three.session_of(v.leader, &name);
+    // The follower ends its streams once its last complete read of the identities is 10 s old,
+    // and it reads them every 5 s: the window is measured from that read, so the cut comes right
+    // after a new one (#139: measured from the cut, a read made 2 s or more before it ended the
+    // stream inside the window on a slow machine).
+    let ctl = &three.member(v.follower).ctl;
+    let before = ctl.index_identities_read();
+    let fresh = Instant::now() + Duration::from_secs(20);
+    let read = loop {
+        match ctl.index_identities_read() {
+            Some(read) if Some(read) != before => break read,
+            _ => assert!(Instant::now() < fresh, "no identity read within 20 s"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     // Cut from the others: past 3 s its copy is not fresh, its heartbeats are refused as not
-    // current, and its stream waits until 10 s.
+    // current, and its stream waits until 10 s after the read.
     three.net.isolate(v.follower);
-    let cut = Instant::now();
-    while cut.elapsed() < Duration::from_secs(8) {
+    while read.elapsed() < Duration::from_secs(8) {
         assert!(
             !three.streams(v.leader, &name),
-            "taken from the leader {:?} after the cut",
-            cut.elapsed()
+            "taken from the leader {:?} after the identity read",
+            read.elapsed()
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -3997,7 +4010,18 @@ async fn a_join_read_during_a_pass_keeps_a_reopened_stream_at_the_leader() {
         }
     }));
     // Its first session has no list, so its stream is at the leader; the list is kept there.
-    let a = run_node(cfg, &runtime, None);
+    // What its heartbeats say of its stream: how far it applied the leader's messages.
+    let kept = torngat_agent::Kept::default();
+    let beat = kept.heartbeats().unwrap();
+    let a = tokio::spawn(torngat_agent::run_kept(
+        kept,
+        cfg,
+        runtime.clone(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    ));
     until(
         "the kept list marks the voters",
         Duration::from_secs(20),
@@ -4013,15 +4037,20 @@ async fn a_join_read_during_a_pass_keeps_a_reopened_stream_at_the_leader() {
     .await;
     let accepted = three.member(v.follower).gate.accepted();
     let leader = &three.member(v.leader).ctl;
-    let sent = leader.sync_quiet_seq_of(&n(&name));
+    let quiet = || leader.sync_quiet_seq_of(&n(&name));
+    let sent = quiet().expect("its stream at the leader, nothing queued on it");
     write_learner(&three, &name).await;
     // The instruction sent on the leader's stream (nothing else moves while the pass is held),
-    // then a margin for the node to read it.
+    // then read: the node applied every message sent.
     until("the instruction sent", Duration::from_secs(20), || async {
-        leader.sync_quiet_seq_of(&n(&name)) > sent
+        quiet().is_some_and(|q| q > sent)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    until("the instruction read", Duration::from_secs(20), || async {
+        let b = beat();
+        leader.sync_stream_of(&n(&name)) == Some(b.stream) && quiet().is_some_and(|q| b.seq >= q)
+    })
+    .await;
     let first = leader.sync_stream_of(&n(&name));
     assert!(leader.end_sync_stream_of(&n(&name), tonic::Status::aborted("compare again")));
     until(
