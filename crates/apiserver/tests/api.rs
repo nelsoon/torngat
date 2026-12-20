@@ -1820,7 +1820,9 @@ async fn a_body_that_does_not_read_is_refused_without_repeating_it() {
         (
             "POST",
             &pool,
-            format!(r#"{{"spec": {{"node": "n1", "driver": "lvm", "source": "data", "{secret}": 1}}}}"#),
+            format!(
+                r#"{{"spec": {{"node": "n1", "driver": "lvm", "source": "data", "{secret}": 1}}}}"#
+            ),
         ),
         ("POST", &create, format!(r#"{{"spec": {secret}"#)),
         ("PUT", STREAMS, format!(r#"{{"streams": "{secret}"}}"#)),
