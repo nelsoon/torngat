@@ -7,9 +7,12 @@
 //!
 //! - [`network::PeerNetwork`]: the store's Raft network over this transport (the dialer side).
 //! - [`listen::PeerListener`]: the peer listener. Before TLS it takes connections only from the
-//!   address of a member, and at most [`Limits::handshakes`] handshakes at once, each within
-//!   [`Limits::handshake_timeout`]: the listener's key may be the node's TPM key, which signs
-//!   before the client has shown its certificate.
+//!   address of a member, and at most [`Limits::handshakes`] handshakes at once (at most
+//!   [`Limits::handshakes_per_address`] from one address), each within
+//!   [`Limits::handshake_timeout`]: the listener's key (the member key, a file, since #144 S1-3; a
+//!   TPM key if #223 puts it back in hardware) signs before the client has shown its certificate.
+//!   It closes an established connection once no call of it would be taken, and at
+//!   [`Limits::connection_age`]; the dialer replaces its own at [`DIAL_CONNECTION_AGE`].
 //! - [`auth::Authority`]: the authorization of every call on the listener, before its body is
 //!   read: the certificate presented (also on a resumed session, which keeps its first
 //!   certificate) is valid on this replica's clock, names a member that is not removed, carries
@@ -264,6 +267,41 @@ pub use torngat_proto::http2::{
 /// the leader of 5 s, a probe and a round of 8 s each, then the 10 s sample), so this life outlasts
 /// one round that fails. Proposed (#141 spec §10.2), to confirm.
 pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
+/// How often the listener judges each established connection's certificate as its gate would
+/// judge a call ([`auth::Authority::keeps`]), and closes those of which no call would be taken: a
+/// removed member, or one whose certificate ended, holds a place at most this long after this
+/// replica knows it (#205 item 3, P205-Q4 a).
+pub const CONNECTION_CHECK_EVERY: Duration = Duration::from_secs(5);
+/// The age at which a dialer replaces a connection it keeps, making the new one first and moving
+/// to it once it is up (so that no call waits for a handshake): a renewed certificate is on every
+/// connection within it, and no connection outlives its certificate (30 days, renewed at 20). Each
+/// connection's age is this ±10% ([`jittered`]), so that connections made together are not all
+/// replaced together (gRPC's gRFC A9). #205 item 3, P205-Q4 a.
+pub const DIAL_CONNECTION_AGE: Duration = Duration::from_secs(60 * 60);
+/// The age at which the listener closes a connection (gracefully: calls in progress get
+/// [`CONNECTION_AGE_GRACE`] more): twice the dialer's, so that an honest dialer has replaced its
+/// connection before. ±10% per listener ([`jittered`]; tonic sets one age for all of a server's
+/// connections). #205 item 3, P205-Q4 a.
+pub const MAX_CONNECTION_AGE: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long calls in progress on a connection closed at its age may take to end: above the
+/// longest call, a snapshot transfer of [`MAX_SNAPSHOT_BYTES`] at [`MIN_SNAPSHOT_RATE`] (64 s).
+/// Not jittered (gRFC A9).
+pub const CONNECTION_AGE_GRACE: Duration = Duration::from_secs(90);
+/// TLS handshakes in progress at once from one address on the peer listener, among its
+/// [`MAX_HANDSHAKES`]: an honest member has at most a kept connection, its replacement, a probe
+/// and one meeting call in a handshake at once. One address taken on the segment then holds 4
+/// places, not 16 (#205 item 8a, P205-Q7 a).
+pub const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
+/// `age` ±10%, by `sample` (any `u64`, evenly drawn): from 0.9 × `age` at 0 to 1.1 × `age` at
+/// `u64::MAX`.
+pub fn jittered(age: Duration, sample: u64) -> Duration {
+    let fraction = sample as f64 / u64::MAX as f64;
+    age.mul_f64(0.9 + 0.2 * fraction)
+}
+/// A random sample for [`jittered`] (the middle, no jitter, should the system's source fail).
+pub(crate) fn jitter_sample() -> u64 {
+    torngat_pki::random::<8>().map_or(u64::MAX / 2, u64::from_le_bytes)
+}
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// HTTP/2 keepalive of a connection between members, the same as the seam's
@@ -287,6 +325,10 @@ pub struct Limits {
     pub connections_per_member: usize,
     pub connections: usize,
     pub streams_per_connection: u32,
+    pub handshakes_per_address: usize,
+    pub connection_check: Duration,
+    pub connection_age: Duration,
+    pub connection_age_grace: Duration,
 }
 
 impl Limits {
@@ -305,6 +347,10 @@ impl Limits {
         connections_per_member: MAX_CONNECTIONS_PER_MEMBER,
         connections: MAX_CONNECTIONS,
         streams_per_connection: MAX_STREAMS_PER_CONNECTION,
+        handshakes_per_address: MAX_HANDSHAKES_PER_ADDRESS,
+        connection_check: CONNECTION_CHECK_EVERY,
+        connection_age: MAX_CONNECTION_AGE,
+        connection_age_grace: CONNECTION_AGE_GRACE,
     };
 
     /// How long a snapshot transfer of `len` bytes may take in all.

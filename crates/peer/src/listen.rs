@@ -2,11 +2,13 @@
 //! services behind the authorization of every call ([`crate::auth`]).
 //!
 //! Before TLS: a connection is taken only from the address of a member that is not removed (the
-//! listener's key may be the node's TPM key, which signs in each full handshake before the client
-//! has shown its certificate, about ten a second; on a voter's listener also from the address of a
-//! removed record, while its roster allows it: [`crate::Wired::controller_listener`]), and only
-//! while fewer than [`Limits::handshakes`] handshakes are in progress (more connections are closed
-//! at once), each within [`Limits::handshake_timeout`]; former addresses share those places. The
+//! listener's key, the member key, a file, since #144 S1-3; a TPM key if #223 puts it back in
+//! hardware, which would sign in each full handshake before the client has shown its certificate,
+//! about ten a second; on a voter's listener also from the address of a removed record, while its
+//! roster allows it: [`crate::Wired::controller_listener`]), and only while fewer than
+//! [`Limits::handshakes`] handshakes are in progress, of which at most
+//! [`Limits::handshakes_per_address`] from one address (more connections are closed at once), each
+//! within [`Limits::handshake_timeout`]; former addresses share those places. The
 //! address of a leader introduced to this replica (#141, [`crate::leader`]; or, on a joining
 //! replica with no data, by the leader it was named, #404) also reaches the handshake while it is
 //! held, sharing those places. A connection closed for its address is logged at debug, but at warn
@@ -14,11 +16,16 @@
 //! that refuses its leader is otherwise silent.
 //! Connections done and not yet taken by the server count as in progress. After TLS, a connection
 //! is kept only while its member (by its certificate's name) has fewer than [`Limits::connections_per_member`] connections and the listener fewer than
-//! [`Limits::connections`]; its places go when it closes.
+//! [`Limits::connections`]; its places go when it closes. Every [`Limits::connection_check`], each
+//! established connection is judged as the gate judges a call, for every call
+//! ([`Authority::keeps`]), and closed when none would be taken (nothing is closed while the
+//! records or Raft cannot be read); and the server closes a connection at
+//! [`Limits::connection_age`] (±10% per listener), its calls in progress given
+//! [`Limits::connection_age_grace`] more.
 //!
 //! The address filter stops strangers that are not on the path to a member: a host on the same
 //! network segment that takes a member's address (or, on a voter, a former member's) reaches the
-//! handshake, and can make the listener's key (the TPM) sign up to the handshake cap. Nothing is
+//! handshake, and can make the listener's key sign up to the handshake cap per address. Nothing is
 //! authorized by address.
 //!
 //! The TLS configuration is the pki crate's (`peer_server_config`) and the listener's own: its
@@ -26,7 +33,9 @@
 //! resumption skips the verifier). Resumed sessions keep their first certificate, which every
 //! call checks again.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -39,7 +48,7 @@ use torngat_proto::peer::v1::election_server::ElectionServer;
 use torngat_proto::peer::v1::replication_server::ReplicationServer;
 use torngat_proto::peer::v1::snapshot_server::SnapshotServer;
 
-use crate::auth::{Authority, Gate};
+use crate::auth::{Authority, Gate, Keeps};
 use crate::conn::{Connections, Counted};
 use crate::service::{Answers, ClusterService, PeerService};
 use crate::{
@@ -73,6 +82,8 @@ pub struct Stats {
     pub resumed_handshakes: AtomicU64,
     /// Connections closed after TLS: their member, or the listener, had all its connections.
     pub refused_connections: AtomicU64,
+    /// Established connections closed by the listener's check: no call of theirs would be taken.
+    pub closed_connections: AtomicU64,
     /// Calls let through by their authorization.
     pub admitted_calls: AtomicU64,
     /// Calls refused by their authorization.
@@ -223,8 +234,13 @@ impl PeerListener {
         ))
         .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_REPLY_BYTES);
-        let conns = incoming(listener, config, limits, self.authority, self.stats);
+        // tonic closes gracefully at the age only when no grace is set, and with a grace only
+        // forcefully, at the age and the grace (tonic 0.14.10, `connection_timeout_future`): the
+        // graceful close is tonic's, the forced one this listener's check ([`check_connections`]).
+        let age = crate::jittered(limits.connection_age, crate::jitter_sample());
+        let conns = incoming(listener, config, limits, age, self.authority, self.stats);
         http2_limits(tonic::transport::Server::builder())
+            .max_connection_age(age)
             .max_concurrent_streams(limits.streams_per_connection)
             .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
@@ -254,12 +270,14 @@ fn http2_limits<L>(server: tonic::transport::Server<L>) -> tonic::transport::Ser
 }
 
 /// The TLS connections made on `listener`: only from members' addresses, at most
-/// `limits.handshakes` handshakes at once, each within `limits.handshake_timeout`, and kept only
-/// within the caps on established connections.
+/// `limits.handshakes` handshakes at once (`limits.handshakes_per_address` from one address), each
+/// within `limits.handshake_timeout`, kept only within the caps on established connections and
+/// while the listener's check keeps them ([`check_connections`]).
 fn incoming(
     listener: TcpListener,
     config: rustls::ServerConfig,
     limits: Limits,
+    age: std::time::Duration,
     authority: Arc<Authority>,
     stats: Arc<Stats>,
 ) -> impl tokio_stream::Stream<Item = Result<Counted, std::io::Error>> + Send + 'static {
@@ -271,7 +289,16 @@ fn incoming(
         limits.connections_per_member,
         limits.connections,
     ));
+    let by_address = Arc::new(Mutex::new(HashMap::new()));
     let log = LogLimit::default();
+    tokio::spawn(check_connections(
+        tx.clone(),
+        connections.clone(),
+        authority.clone(),
+        stats.clone(),
+        limits.connection_check,
+        age + limits.connection_age_grace,
+    ));
     tokio::spawn(async move {
         loop {
             let accepted = tokio::select! {
@@ -305,11 +332,19 @@ fn incoming(
                 }
                 continue;
             }
+            let Some(from) =
+                Handshaking::take(&by_address, peer.ip(), limits.handshakes_per_address)
+            else {
+                Stats::count(&stats.shed);
+                tracing::debug!(%peer, "too many peer handshakes in progress from one address: connection closed");
+                continue;
+            };
             let Ok(permit) = permits.clone().try_acquire_owned() else {
                 Stats::count(&stats.shed);
                 tracing::debug!(%peer, "too many peer handshakes in progress: connection closed");
                 continue;
             };
+            let permit = (permit, from);
             if let Err(e) = tcp.set_nodelay(true) {
                 tracing::debug!(%peer, error = %e, "cannot set TCP_NODELAY");
             }
@@ -380,7 +415,94 @@ pub(crate) fn source_line(joining: bool, log: &LogLimit) -> SourceLine {
 /// A place among the established connections for the member `s` authenticated as (the TLS
 /// verifier took only a peer certificate); `None` when none is left.
 fn place(s: &TlsStream<TcpStream>, connections: &Connections) -> Option<crate::conn::Place> {
-    let leaf = s.get_ref().1.peer_certificates()?.first()?;
-    let node = torngat_pki::member::peer_name(leaf).ok()?;
-    connections.take(node)
+    let certs = s.get_ref().1.peer_certificates()?;
+    let node = torngat_pki::member::peer_name(certs.first()?).ok()?;
+    connections.take(node, certs.to_vec())
+}
+
+/// A handshake in progress from one address (in its canonical form, as `members::same_ip`
+/// compares them), counted until dropped with its permit.
+#[derive(Debug)]
+struct Handshaking {
+    ip: IpAddr,
+    by_address: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Handshaking {
+    /// A place for a handshake from `ip`, if it has fewer than `max` in progress.
+    fn take(
+        by_address: &Arc<Mutex<HashMap<IpAddr, usize>>>,
+        ip: IpAddr,
+        max: usize,
+    ) -> Option<Self> {
+        let ip = ip.to_canonical();
+        let mut m = by_address.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = m.entry(ip).or_insert(0);
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            ip,
+            by_address: by_address.clone(),
+        })
+    }
+}
+
+impl Drop for Handshaking {
+    fn drop(&mut self) {
+        let mut m = self
+            .by_address
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Every `every`, until the server has gone (`tx` closed), judges each established connection as
+/// the gate would judge its calls ([`Authority::keeps`]) and closes those of which none would be
+/// taken; counted, and logged at info once a minute per cause and member. Also closes, without
+/// waiting for its calls, a connection older than `forced` (its age and grace: the server asked
+/// it to close at its age, and a call that has not ended by then is cut).
+async fn check_connections<T>(
+    tx: tokio::sync::mpsc::Sender<T>,
+    connections: Arc<Connections>,
+    authority: Arc<Authority>,
+    stats: Arc<Stats>,
+    every: std::time::Duration,
+    forced: std::time::Duration,
+) {
+    let log = LogLimit::default();
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(every) => {}
+            () = tx.closed() => return,
+        }
+        for open in connections.open() {
+            if open.made.elapsed() >= forced {
+                open.close.close();
+                Stats::count(&stats.closed_connections);
+                tracing::debug!("peer connection closed: past its age and grace");
+                continue;
+            }
+            let Keeps::No(refusal, who) = authority.keeps(&open.certs).await else {
+                continue;
+            };
+            open.close.close();
+            Stats::count(&stats.closed_connections);
+            if let Some(held) = log.due(refusal.cause(), who.clone()) {
+                tracing::info!(
+                    ?who,
+                    refusal = %refusal,
+                    held,
+                    "peer connection closed: no call of it would be taken"
+                );
+            }
+        }
+    }
 }

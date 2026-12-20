@@ -90,6 +90,25 @@ fn the_bounds_are_pinned() {
     assert_eq!(KEEPALIVE_INTERVAL, Duration::from_secs(1));
     assert_eq!(KEEPALIVE_TIMEOUT, Duration::from_secs(3));
     assert_eq!(crate::append::MAX_MEMBERSHIP_NODES, 64);
+    assert_eq!(CONNECTION_CHECK_EVERY, Duration::from_secs(5));
+    assert_eq!(DIAL_CONNECTION_AGE, Duration::from_secs(3600));
+    assert_eq!(MAX_CONNECTION_AGE, Duration::from_secs(7200));
+    assert_eq!(CONNECTION_AGE_GRACE, Duration::from_secs(90));
+    assert_eq!(MAX_HANDSHAKES_PER_ADDRESS, 4);
+    // The dialer replaces its connection before the listener closes it, jitter included.
+    assert!(jittered(DIAL_CONNECTION_AGE, u64::MAX) < jittered(MAX_CONNECTION_AGE, 0));
+    // The grace outlasts the longest call, a snapshot transfer at its bound.
+    assert!(CONNECTION_AGE_GRACE > Limits::DEFAULT.snapshot_time(MAX_SNAPSHOT_BYTES));
+    // No connection outlives its certificate: the listener's age, jitter included, is under a
+    // third of its life (a certificate is renewed at two thirds).
+    assert!(
+        jittered(MAX_CONNECTION_AGE, u64::MAX).as_secs()
+            < torngat_pki::member::MEMBER_LIFETIME
+                .whole_seconds()
+                .unsigned_abs()
+                / 3
+    );
+    const { assert!(MAX_HANDSHAKES_PER_ADDRESS < MAX_HANDSHAKES) };
     // The largest append the store makes fits, in its MessagePack form (a byte vector at up to
     // two bytes a byte), with 64 bytes of framing an entry; and the transport takes as many
     // entries as the store sends at most, by the store's own constant.

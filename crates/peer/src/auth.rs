@@ -195,6 +195,33 @@ impl Call {
             _ => return None,
         })
     }
+
+    /// Every call, each once ([`Authority::keeps`] judges a connection by all of them).
+    pub const ALL: [Call; 11] = [
+        Self::Append,
+        Self::Vote,
+        Self::PreVote,
+        Self::TransferLeader,
+        Self::Snapshot,
+        Self::ReadIndex,
+        Self::Recovered,
+        Self::RenewPeer,
+        Self::ControllerKeys,
+        Self::ApiCertificate,
+        Self::Leader,
+    ];
+}
+
+/// Whether an established connection keeps its place ([`Authority::keeps`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Keeps {
+    /// The gate would take one of its calls at least.
+    Yes,
+    /// The gate would refuse every one of its calls: the first call's refusal, and who it was
+    /// about.
+    No(Refusal, Who),
+    /// The records or Raft cannot be read now: no judgement.
+    Unknown,
 }
 
 /// The member a call was authorized for, set by [`Gate`] before the handler runs.
@@ -531,6 +558,37 @@ impl Authority {
             }
             r => r,
         }
+    }
+
+    /// Whether a connection whose client presented `certs` keeps its place: it does while the gate
+    /// would take at least one call of it ([`Self::admit_as`] for each of [`Call::ALL`], the
+    /// bootstrap leader and an introduced leader included), and as the gate does, the records are
+    /// read again once when no record names it and this replica knows voters. Silent: the caller
+    /// logs.
+    pub(crate) async fn keeps(&self, certs: &[CertificateDer<'_>]) -> Keeps {
+        let k = self.judge(certs);
+        if matches!(k, Keeps::No(Refusal::NotMember, _))
+            && self.view(None, None).is_some_and(|v| v.knows_voters)
+        {
+            self.roster.refresh().await;
+            return self.judge(certs);
+        }
+        k
+    }
+
+    fn judge(&self, certs: &[CertificateDer<'_>]) -> Keeps {
+        let mut first = None;
+        for call in Call::ALL {
+            let mut who = Who::Unknown;
+            match self.admit_as(Some(certs), call, &mut who) {
+                Ok(_) => return Keeps::Yes,
+                Err(Refusal::Unavailable) => return Keeps::Unknown,
+                Err(r) => {
+                    first.get_or_insert((r, who));
+                }
+            }
+        }
+        first.map_or(Keeps::Unknown, |(r, who)| Keeps::No(r, who))
     }
 
     /// Who may make `call` with the client certificate chain `certs`: checks 1 to 5 of the
