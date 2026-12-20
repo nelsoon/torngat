@@ -126,6 +126,7 @@ impl torngat_seam::BackupOperations for Backups {
             tokio::task::spawn_blocking(move || rt.block_on(backups.make()))
                 .await
                 .map_err(|e| torngat_seam::OpError::Internal(e.to_string()))?
+                .map(|made| made.map(torngat_seam::SealedBackup::new))
                 .map_err(op_error)
         })
     }

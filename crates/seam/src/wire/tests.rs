@@ -749,6 +749,7 @@ mod operations {
     use uuid::Uuid;
 
     use super::*;
+    use crate::SealedBackup;
     use crate::wire::{BackupFirst, backup_first, backup_parts};
     use crate::{
         BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, Secret, TpmAnswer,
@@ -1047,7 +1048,7 @@ mod operations {
     fn a_backup_s_parts_add_up_to_its_length() {
         let chunk = torngat_proto::seam::MAX_BACKUP_CHUNK;
         let sealed: Vec<u8> = (0..chunk * 2 + 17).map(|i| i as u8).collect();
-        let parts = backup_parts(Ok(Some(sealed.clone())));
+        let parts: Vec<_> = backup_parts(Ok(Some(SealedBackup::new(sealed.clone())))).collect();
         assert_eq!(parts.len(), 4);
         let assemble = |parts: Vec<v1::BackupPart>| {
             let mut parts = parts.into_iter();
@@ -1059,7 +1060,7 @@ mod operations {
             }
             a.finish()
         };
-        assert_eq!(assemble(parts.clone()).unwrap(), sealed);
+        assert_eq!(assemble(parts.clone()).unwrap().into_bytes(), sealed);
         let extra = v1::BackupPart {
             part: Some(v1::backup_part::Part::Chunk(vec![0])),
         };
@@ -1082,11 +1083,14 @@ mod operations {
         let mut unset = parts;
         unset.insert(2, v1::BackupPart::default());
         assert!(assemble(unset).is_err());
+        let none: Vec<_> = backup_parts(Ok(None)).collect();
+        assert_eq!(none.len(), 1);
         assert!(matches!(
-            backup_first(backup_parts(Ok(None)).remove(0)),
+            backup_first(none[0].clone()),
             Ok(BackupFirst::Done(Ok(None)))
         ));
-        let refused = backup_parts(Err(OpError::Conflict(crate::BACKUP_BUSY.into())));
+        let refused: Vec<_> =
+            backup_parts(Err(OpError::Conflict(crate::BACKUP_BUSY.into()))).collect();
         assert_eq!(refused.len(), 1);
         let Ok(BackupFirst::Done(Err(e))) = backup_first(refused[0].clone()) else {
             panic!("a refusal");
@@ -1095,5 +1099,27 @@ mod operations {
             format!("{e:?}"),
             format!("Conflict({:?})", crate::BACKUP_BUSY)
         );
+    }
+
+    /// A sealed backup, the first part that announces one and the chunks gathered show only their
+    /// name in `Debug`, as `BackupPart` does: no byte of the backup and no length.
+    #[test]
+    fn a_backup_shows_only_its_name() {
+        let sealed = SealedBackup::new(vec![0xab; 40]);
+        assert_eq!(format!("{sealed:?}"), "SealedBackup(<redacted>)");
+        assert_eq!(
+            format!("{:?}", Some(sealed.clone())),
+            "Some(SealedBackup(<redacted>))"
+        );
+        let mut parts = backup_parts(Ok(Some(sealed)));
+        let first = backup_first(parts.next().unwrap()).unwrap();
+        assert_eq!(format!("{first:?}"), "BackupFirst(<redacted>)");
+        let BackupFirst::Follows(mut a) = first else {
+            panic!("a backup follows");
+        };
+        a.push(parts.next().unwrap()).unwrap();
+        assert_eq!(format!("{a:?}"), "BackupAssembly(<redacted>)");
+        let done = backup_first(backup_parts(Ok(None)).next().unwrap()).unwrap();
+        assert_eq!(format!("{done:?}"), "BackupFirst(<redacted>)");
     }
 }

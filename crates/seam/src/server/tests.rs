@@ -89,6 +89,9 @@ struct Served {
     store: Store,
     source: Arc<Source>,
     conns: Conns,
+    /// The server's places among the running calls ([`RUNNING`]) and the full readings.
+    running: Arc<Semaphore>,
+    readings: Arc<Semaphore>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
 }
@@ -127,6 +130,7 @@ struct With {
     calls: Option<&'static [&'static [&'static str]]>,
     client_uid: Option<u32>,
     grace: Option<Duration>,
+    call_within: Option<Duration>,
     pause_watch: Option<Arc<Pause>>,
     /// The controller program's operations, as a test gives them (S2-5c).
     ops: Option<Arc<Fake>>,
@@ -168,10 +172,14 @@ async fn serve(with: With) -> Served {
     if let Some(grace) = with.grace {
         server = server.with_grace(grace);
     }
+    if let Some(within) = with.call_within {
+        server = server.with_call_within(within);
+    }
     if let Some(pause) = with.pause_watch {
         server = server.with_pause_watch(pause);
     }
     let conns = server.conns();
+    let (running, readings) = server.places();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(server.serve(socket, async {
         let _ = stopped.await;
@@ -182,6 +190,8 @@ async fn serve(with: With) -> Served {
         store,
         source,
         conns,
+        running,
+        readings,
         stop: Some(stop),
         task,
     }
@@ -259,7 +269,6 @@ fn free_calls(s: &Served) -> Vec<usize> {
         .collect()
 }
 
-/// Retries `f` until it is true, at most 10 s.
 /// The answer of `call` once the client is connected again: after a cut, a call the client
 /// sends before it has seen the cut is an unknown outcome (`Store(Unavailable)`), as any lost
 /// connection; anything else, or no answer in 10 s, fails the test.
@@ -278,6 +287,7 @@ async fn once_reconnected<T: std::fmt::Debug>(
     }
 }
 
+/// Retries `f` until it is true, at most 10 s.
 async fn eventually(mut f: impl AsyncFnMut() -> bool) {
     let until = tokio::time::Instant::now() + Duration::from_secs(10);
     while !f().await {
@@ -672,14 +682,17 @@ async fn a_call_the_caller_may_not_make_is_refused_before_its_body() {
         channel(&s.path),
         Number(Some(number())),
     );
-    // Served (S2-5c): the operation's own answer (a node not there is removed already), not a
-    // status.
+    // Served (S2-5c): the operation's own answer, done (a node not there is removed already), not
+    // a status.
     let answer = ops
         .node_remove(v1::NodeRequest { node: "n2".into() })
         .await
         .unwrap()
         .into_inner();
-    assert!(answer.answer.is_some(), "{answer:?}");
+    assert!(
+        matches!(answer.answer, Some(v1::op_answer::Answer::Done(_))),
+        "{answer:?}"
+    );
     s.stop().await;
 }
 
@@ -1658,7 +1671,12 @@ impl crate::PlatformKeyOperations for Fake {
 
 impl crate::BackupOperations for Fake {
     fn make_backup(&self) -> crate::BackupFuture<'_> {
-        let backup = self.backup.lock().unwrap().clone();
+        let backup = self
+            .backup
+            .lock()
+            .unwrap()
+            .clone()
+            .map(crate::SealedBackup::new);
         Box::pin(self.answer("backup".into(), backup))
     }
 }
@@ -2016,7 +2034,10 @@ async fn a_backup_crosses_whole_or_not_at_all() {
     });
     let (s, c) = served_with(&f).await;
     let h = handle(&s, &f);
-    assert_eq!(c.make_backup().await.unwrap(), Some(sealed));
+    assert_eq!(
+        c.make_backup().await.unwrap(),
+        Some(crate::SealedBackup::new(sealed))
+    );
     *f.backup.lock().unwrap() = None;
     alike(Some(&f), c.make_backup(), h.make_backup()).await;
     f.refuse(Some(|| {
@@ -2057,9 +2078,15 @@ async fn a_second_backup_at_once_is_refused() {
         format!("Err(Conflict({:?}))", crate::BACKUP_BUSY)
     );
     pause.go.add_permits(1);
-    assert_eq!(first.await.unwrap().unwrap(), Some(vec![1; 10]));
+    assert_eq!(
+        first.await.unwrap().unwrap(),
+        Some(crate::SealedBackup::new(vec![1; 10]))
+    );
     // Once it ended, the next is made.
-    assert_eq!(c.make_backup().await.unwrap(), Some(vec![1; 10]));
+    assert_eq!(
+        c.make_backup().await.unwrap(),
+        Some(crate::SealedBackup::new(vec![1; 10]))
+    );
     s.stop().await;
 }
 
@@ -2097,5 +2124,301 @@ fn no_seam_message_carries_the_cluster_keys() {
         );
         assert!(files > 0, "{dir}");
         assert!(found.is_empty(), "{found:#?}");
+        // Named bare, once an import brought it in: whole words, so that the operations' traits
+        // (`PlatformKeyOperations`) are not taken for the key.
+        let (files, found) = crate::tests::scan_words(dir, &["PlatformKey", "Ca"]);
+        assert!(files > 0, "{dir}");
+        assert!(found.is_empty(), "{found:#?}");
     }
+    assert!(crate::tests::names(
+        "use torngat_keys::{PlatformKey, Secret};",
+        "PlatformKey"
+    ));
+    assert!(crate::tests::names("let ca: &Ca = &held;", "Ca"));
+    assert!(!crate::tests::names(
+        "impl PlatformKeyOperations for Client",
+        "PlatformKey"
+    ));
+}
+// ---- The running calls, the stop and the backup's stream (#144 S2-5c, fix round 1) ----
+
+type RawOps = v1::operations_client::OperationsClient<InterceptedService<Channel, Number>>;
+
+/// A client of the generated code for the operations, on a connection of its own.
+fn raw_ops(path: &Path) -> RawOps {
+    v1::operations_client::OperationsClient::with_interceptor(channel(path), Number(Some(number())))
+}
+
+fn resume_request() -> v1::JoinResumeRequest {
+    v1::JoinResumeRequest {
+        node: "n2".into(),
+        csr_der: vec![1, 2],
+        peer: None,
+    }
+}
+
+/// `Join.Resume` on a connection of its own, once the server took it (a connection that was cut
+/// may still hold its place among [`crate::bounds::CONNECTIONS`] for a moment), within 10 s.
+async fn resume_on_a_new_connection(
+    path: &Path,
+) -> Result<tonic::Response<v1::CertificateAnswer>, Status> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match raw_ops(path).join_resume(resume_request()).await {
+                Err(status) if closed(&status) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                answered => return answered,
+            }
+        }
+    })
+    .await
+    .expect("answered at once")
+}
+
+/// F1 (Q413 a, H4): the writes and operations running on the socket are bounded all together,
+/// also those of a connection that was cut: a client that reconnects gets no room past
+/// [`RUNNING`]; one more call is refused at once (`RESOURCE_EXHAUSTED`) until they end, then
+/// taken again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_reconnects_gets_no_room_past_the_running_calls() {
+    let pause = Arc::new(Pause::default());
+    let f = Arc::new(Fake {
+        hold: Some(pause.clone()),
+        ..Default::default()
+    });
+    let s = serve(With {
+        ops: Some(f.clone()),
+        ..Default::default()
+    })
+    .await;
+    let mut held = vec![];
+    for connection in 1..=crate::bounds::CONNECTIONS {
+        let ops = raw_ops(&s.path);
+        held.extend((0..CALLS_IN_FLIGHT).map(|_| {
+            let mut ops = ops.clone();
+            tokio::spawn(async move { ops.join_resume(resume_request()).await })
+        }));
+        eventually(async || f.asked.lock().unwrap().len() == connection * CALLS_IN_FLIGHT).await;
+        // The connection goes; its calls run on.
+        cut_all(&s.conns);
+    }
+    assert_eq!(s.running.available_permits(), 0);
+    let status = resume_on_a_new_connection(&s.path).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    assert_eq!(f.asked.lock().unwrap().len(), RUNNING);
+    // Once they ended, a call is taken again.
+    pause.go.add_permits(1);
+    eventually(async || f.ended() == RUNNING).await;
+    eventually(async || s.running.available_permits() == RUNNING).await;
+    assert!(resume_on_a_new_connection(&s.path).await.is_ok());
+    drop(held);
+    s.stop().await;
+}
+
+/// F1: a server that stops waits for the writes and operations still running, also one whose
+/// caller and connection went away, within its grace; past its grace it returns all the same
+/// (with a warning) and leaves them to end on their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_stops_waits_for_its_running_calls_within_its_grace() {
+    for (grace, ends_within) in [
+        (Duration::from_secs(10), true),
+        (Duration::from_millis(300), false),
+    ] {
+        let pause = Arc::new(Pause::default());
+        let f = Arc::new(Fake {
+            hold: Some(pause.clone()),
+            ..Default::default()
+        });
+        let mut s = serve(With {
+            ops: Some(f.clone()),
+            grace: Some(grace),
+            ..Default::default()
+        })
+        .await;
+        let call = tokio::spawn({
+            let mut ops = raw_ops(&s.path);
+            async move { ops.join_resume(resume_request()).await }
+        });
+        pause.reached.notified().await;
+        // Its caller and its connection go: only the operation is left.
+        cut_all(&s.conns);
+        let _ = call.await;
+        let _ = s.stop.take().map(|stop| stop.send(()));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if ends_within {
+            assert!(!s.task.is_finished(), "returned with an operation running");
+            pause.go.add_permits(1);
+            let served = tokio::time::timeout(Duration::from_secs(10), &mut s.task).await;
+            assert!(served.unwrap().unwrap().is_ok());
+            assert_eq!(f.ended(), 1, "returned before the operation ended");
+        } else {
+            let served = tokio::time::timeout(Duration::from_secs(5), &mut s.task).await;
+            assert!(
+                served.unwrap().unwrap().is_ok(),
+                "past its grace, it returns"
+            );
+            assert_eq!(f.ended(), 0);
+            pause.go.add_permits(1);
+            eventually(async || f.ended() == 1).await;
+        }
+    }
+}
+
+/// The client refuses a request over its message's bound without sending it
+/// ([`OpError::Invalid`], its own text), as it refuses a value over the store's: the operation
+/// is never asked. Under its bound, the same request is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_over_its_bound_is_refused_unsent() {
+    use crate::Operations as _;
+    let f = Arc::new(Fake::default());
+    let (s, c) = served_with(&f).await;
+    let csr = vec![0; max_bytes::<v1::JoinResumeRequest>().unwrap()];
+    let refused = c.join_resume(n("n2"), csr, PEER).await;
+    assert!(
+        matches!(&refused, Err(OpError::Invalid(t)) if t.contains("too large")),
+        "{refused:?}"
+    );
+    assert!(f.asked.lock().unwrap().is_empty());
+    assert!(c.join_resume(n("n2"), vec![1, 2], PEER).await.is_ok());
+    assert_eq!(f.asked.lock().unwrap().len(), 1);
+    s.stop().await;
+}
+
+/// Q413 a: an operation whose caller went away (its stream reset) keeps its place among its
+/// connection's calls in flight and one among the socket's running calls until it ends, then
+/// gives both back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_keeps_its_places_after_its_caller_went_away() {
+    let pause = Arc::new(Pause::default());
+    let f = Arc::new(Fake {
+        hold: Some(pause.clone()),
+        ..Default::default()
+    });
+    let s = serve(With {
+        ops: Some(f.clone()),
+        ..Default::default()
+    })
+    .await;
+    let ops = raw_ops(&s.path);
+    let call = tokio::spawn({
+        let mut ops = ops.clone();
+        async move { ops.join_resume(resume_request()).await }
+    });
+    pause.reached.notified().await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    // Time for the reset to reach the server.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(free_calls(&s), [CALLS_IN_FLIGHT - 1]);
+    assert_eq!(s.running.available_permits(), RUNNING - 1);
+    assert_eq!(f.ended(), 0);
+    pause.go.add_permits(1);
+    eventually(async || {
+        free_calls(&s) == [CALLS_IN_FLIGHT] && s.running.available_permits() == RUNNING
+    })
+    .await;
+    assert_eq!(f.ended(), 1);
+    drop(ops);
+    s.stop().await;
+}
+
+/// F4, H4: `Backup.Make` answers its head at once and its parts as the backup is made, so that
+/// the call's time bound (300 ms here) does not cut a backup that takes longer; it holds a full
+/// reading's place while it is made and after, until its last part is sent, not only until it
+/// is made; then the place is given back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_is_sent_as_it_is_made_and_holds_a_full_reading_until_its_last_part() {
+    let chunk = torngat_proto::seam::MAX_BACKUP_CHUNK;
+    let sealed: Vec<u8> = (0..chunk * (crate::bounds::BACKUP_PARTS_QUEUED + 4) + 3)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let pause = Arc::new(Pause::default());
+    let f = Arc::new(Fake {
+        hold: Some(pause.clone()),
+        backup: std::sync::Mutex::new(Some(sealed.clone())),
+        ..Default::default()
+    });
+    let s = serve(With {
+        ops: Some(f.clone()),
+        call_within: Some(Duration::from_millis(300)),
+        ..Default::default()
+    })
+    .await;
+    let mut ops = raw_ops(&s.path);
+    let mut parts = tokio::time::timeout(
+        Duration::from_secs(5),
+        ops.backup_make(v1::BackupRequest {}),
+    )
+    .await
+    .expect("the head at once, the backup not made yet")
+    .unwrap()
+    .into_inner();
+    pause.reached.notified().await;
+    // Past the call's time bound, still being made: one full reading's place taken.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(s.readings.available_permits(), FULL_READINGS - 1);
+    pause.go.add_permits(1);
+    eventually(async || f.ended() == 1).await;
+    let Ok(crate::wire::BackupFirst::Follows(mut assembly)) =
+        crate::wire::backup_first(parts.message().await.unwrap().unwrap())
+    else {
+        panic!("a backup follows");
+    };
+    // Its task ended once its last parts are queued; they are not all sent yet.
+    let mut read = 0;
+    while s.running.available_permits() < RUNNING {
+        assembly
+            .push(parts.message().await.unwrap().unwrap())
+            .unwrap();
+        read += 1;
+        assert!(read <= sealed.len().div_ceil(chunk), "its task never ended");
+    }
+    assert_eq!(s.readings.available_permits(), FULL_READINGS - 1);
+    while let Some(part) = parts.message().await.unwrap() {
+        assembly.push(part).unwrap();
+    }
+    assert_eq!(assembly.finish().unwrap().into_bytes(), sealed);
+    eventually(async || s.readings.available_permits() == FULL_READINGS).await;
+    s.stop().await;
+}
+
+/// Q413 a: a backup whose caller went away once its head came is made all the same, and its
+/// places (the one backup, the full reading, the running call) are given back once it ended:
+/// the next backup is made, not refused as busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_whose_caller_went_away_runs_to_its_end() {
+    use crate::BackupOperations as _;
+    let pause = Arc::new(Pause::default());
+    let f = Arc::new(Fake {
+        hold: Some(pause.clone()),
+        backup: std::sync::Mutex::new(Some(vec![1; 10])),
+        ..Default::default()
+    });
+    let s = serve(With {
+        ops: Some(f.clone()),
+        ..Default::default()
+    })
+    .await;
+    let mut ops = raw_ops(&s.path);
+    let parts = ops.backup_make(v1::BackupRequest {}).await.unwrap();
+    pause.reached.notified().await;
+    drop((parts, ops));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(f.ended(), 0);
+    assert_eq!(s.readings.available_permits(), FULL_READINGS - 1);
+    assert_eq!(s.running.available_permits(), RUNNING - 1);
+    pause.go.add_permits(1);
+    eventually(async || {
+        f.ended() == 1
+            && s.readings.available_permits() == FULL_READINGS
+            && s.running.available_permits() == RUNNING
+    })
+    .await;
+    let c = s.client().await;
+    assert_eq!(
+        c.make_backup().await.unwrap(),
+        Some(crate::SealedBackup::new(vec![1; 10]))
+    );
+    s.stop().await;
 }

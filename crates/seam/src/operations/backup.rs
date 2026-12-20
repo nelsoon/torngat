@@ -18,7 +18,35 @@ use super::OpError;
 /// What `Backup.Make` answers, later: the sealed backup, `None` when there is no recovery code to
 /// seal it for, or why not.
 pub type BackupFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, OpError>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<Option<SealedBackup>, OpError>> + Send + 'a>>;
+
+/// A backup sealed for the recovery code. `Debug` shows only its name: its bytes are the whole
+/// cluster, sealed, for whoever holds the recovery code, not for a log or an error.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedBackup(Vec<u8>);
+
+impl SealedBackup {
+    /// The sealed bytes, as `Backups::make` (`torngatd`) gives them.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Its bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Its bytes, to send.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for SealedBackup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SealedBackup(<redacted>)")
+    }
+}
 
 /// The controller program's backup, as the serving program asks it.
 pub trait BackupOperations: Send + Sync {

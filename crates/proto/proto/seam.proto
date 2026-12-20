@@ -99,7 +99,9 @@ service Store {
   // the watch ends `ended { unavailable }`. The server also sends marks of its own: after a
   // write of this connection is answered, a mark of its revision, on every watch of the
   // connection. A client that waits for that mark before it returns the write has the write's
-  // own group in each of its watches when it does.
+  // own group in each of its watches when it does. An operation (the `Operations` service) sends
+  // no mark: what it wrote may reach a watch after its answer. A caller that must see it asks a
+  // read (or `progress` of a revision it read), never only its watch.
   rpc Watch(stream WatchRequest) returns (stream WatchMessage);
   // This replica's Raft view, sent at each change, coalesced.
   rpc View(ViewRequest) returns (stream ViewState);
@@ -116,9 +118,10 @@ service Store {
 // has none. The list is pinned (`the_seam_s_calls_are_the_pinned_list`).
 //
 // Each runs to its end once the server began it, also when its caller went away, and holds its
-// place among the calls in flight until its answer is sent. A refusal is inside the answer
-// (`OpFailure`), never a status: no operation answers `FAILED_PRECONDITION`, which is the
-// protocol number's refusal only.
+// place among the calls in flight until its answer is sent; the calls still running on the
+// socket (writes and operations, of every connection, also one cut) are bounded too. A refusal
+// is inside the answer (`OpFailure`), never a status: no operation answers
+// `FAILED_PRECONDITION`, which is the protocol number's refusal only.
 service Operations {
   rpc VolumeDestroyKey(VolumeRequest) returns (OpAnswer);
   rpc NodeRenewalToken(RenewalTokenRequest) returns (RenewalTokenAnswer);
@@ -136,7 +139,9 @@ service Operations {
   // length exactly: a stream that goes past it, or ends before it, is a lost answer. One at a
   // time on the server: a second asked meanwhile is answered `failed { conflict }`, with the
   // text the API gives for a backup asked while another is made. It holds a full reading's
-  // place too.
+  // place too, until its last part is sent. The answer's head comes at once and the parts as the
+  // backup is made, so the call's time bound does not cut a backup; it runs to its end also when
+  // its caller went away.
   rpc BackupMake(BackupRequest) returns (stream BackupPart);
 }
 

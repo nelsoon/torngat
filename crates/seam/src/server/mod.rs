@@ -39,7 +39,9 @@ use torngat_store::{ClusterUid, Key, Prefix, StoreError, Unconfirmed};
 
 pub use socket::{DIRECTORY_MODE, SOCKET_MODE, SOCKET_NAME, Socket};
 
-use crate::bounds::{CALL_WITHIN, CALLS_IN_FLIGHT, FULL_READINGS, STREAMS, VIEWS, WATCHES};
+use crate::bounds::{
+    CALL_WITHIN, CALLS_IN_FLIGHT, FULL_READINGS, RUNNING, STREAMS, VIEWS, WATCHES,
+};
 use crate::wire::{self, Wire, WireError};
 use crate::{Caller, Seam, View};
 
@@ -231,12 +233,16 @@ pub struct Server {
     ca_certificate_pem: String,
     calls: &'static [&'static [&'static str]],
     readings: Arc<Semaphore>,
+    /// The writes and operations running on the socket, of every connection ([`RUNNING`]).
+    running: Arc<Semaphore>,
     /// `Backup.Make`'s place: one at a time ([`crate::bounds::BACKUPS`]).
     backups: Arc<Semaphore>,
     stopping: tokio::sync::watch::Sender<bool>,
     conns: Conns,
     /// How long calls in flight have to end once the server stops: [`CALL_WITHIN`].
     grace: Duration,
+    /// The time a call has to answer its head: [`CALL_WITHIN`].
+    call_within: Duration,
     /// Tests: each watch waits here just before its store's watch is made.
     #[cfg(test)]
     pause_watch: Option<Arc<tests::Pause>>,
@@ -269,10 +275,12 @@ impl Server {
             ca_certificate_pem,
             calls,
             readings: Arc::new(Semaphore::new(FULL_READINGS)),
+            running: Arc::new(Semaphore::new(RUNNING)),
             backups: Arc::new(Semaphore::new(crate::bounds::BACKUPS)),
             stopping: tokio::sync::watch::Sender::new(false),
             conns: Conns::default(),
             grace: CALL_WITHIN,
+            call_within: CALL_WITHIN,
             #[cfg(test)]
             pause_watch: None,
         }
@@ -284,10 +292,23 @@ impl Server {
         self.conns.clone()
     }
 
+    /// Its running calls' places and its full readings', for a test to count them.
+    #[cfg(test)]
+    fn places(&self) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        (self.running.clone(), self.readings.clone())
+    }
+
     /// The same, with `grace` in place of [`CALL_WITHIN`] once it stops (tests).
     #[cfg(test)]
     fn with_grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
+        self
+    }
+
+    /// The same, with `within` in place of [`CALL_WITHIN`] for a call's answer (tests).
+    #[cfg(test)]
+    fn with_call_within(mut self, within: Duration) -> Self {
+        self.call_within = within;
         self
     }
 
@@ -306,9 +327,13 @@ impl Server {
     }
 
     /// Serves `socket` until `stop` completes; then it takes no more calls, ends its watches
-    /// (`watch_lagged`: list again) and views, lets the calls in flight end, at most
-    /// [`CALL_WITHIN`], cuts every connection still open, removes its socket's file (if it is
-    /// still this server's), and returns. A write cut then is an unknown outcome to its client.
+    /// (`watch_lagged`: list again) and views, lets the calls in flight end and waits for the
+    /// writes and operations still running (also those whose caller went away), all within its
+    /// grace of [`CALL_WITHIN`]; then it cuts every connection still open, removes its socket's
+    /// file (if it is still this server's), and returns. A write cut then is an unknown outcome
+    /// to its client. A write or an operation still running past the grace is logged with their
+    /// number and left to end on its own: the store must outlive `serve` (S2-6 stops the server
+    /// before the store), and one that has not ended when the process exits is cut as by a crash.
     pub async fn serve(
         self,
         socket: Socket,
@@ -317,7 +342,9 @@ impl Server {
         let mut stopped = self.stopping.subscribe();
         let gate = Gate { calls: self.calls };
         let grace = self.grace;
+        let call_within = self.call_within;
         let bound = socket.bound();
+        let running = self.running.clone();
         let shared = Arc::new(self);
         let stopping = shared.clone();
         let conns = shared.conns.clone();
@@ -333,7 +360,7 @@ impl Server {
             .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
             .http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESETS))
             .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
-            .timeout(CALL_WITHIN)
+            .timeout(call_within)
             .max_concurrent_streams(STREAMS)
             .layer(tower::layer::layer_fn(move |inner| Gated { inner, gate }))
             .add_service(service)
@@ -343,13 +370,28 @@ impl Server {
                 stopping.stopping.send_replace(true);
             });
         tokio::pin!(serve);
-        let served = tokio::select! {
-            r = &mut serve => r,
-            () = async {
-                let _ = stopped.wait_for(|s| *s).await;
-                tokio::time::sleep(grace).await;
-            } => Ok(()),
+        // Ended on its own (every connection closed once it stopped, or failed), or stopped.
+        let ended = tokio::select! {
+            r = &mut serve => Some(r),
+            _ = stopped.wait_for(|s| *s) => None,
         };
+        let until = tokio::time::Instant::now() + grace;
+        let served = match ended {
+            Some(r) => r,
+            None => tokio::time::timeout_at(until, &mut serve)
+                .await
+                .unwrap_or(Ok(())),
+        };
+        let all = u32::try_from(RUNNING).unwrap_or(u32::MAX);
+        if tokio::time::timeout_at(until, running.acquire_many(all))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                running = RUNNING.saturating_sub(running.available_permits()),
+                "seam server stopped with writes or operations still running: they end on their own"
+            );
+        }
         cut_all(&conns);
         bound.remove();
         served
@@ -450,21 +492,34 @@ fn stream<T>(messages: Vec<T>, place: impl Send + Sync + 'static) -> Response<Me
     )
 }
 
-/// Runs `call` (a write or an operation) to its end in a task of its own, a place among `conn`'s
-/// calls held until then, also after its caller went away (Q413 a), and then until its answer is
-/// sent.
-async fn to_its_end<T>(
-    conn: &Conn,
-    call: impl Future<Output = T> + Send + 'static,
-) -> Result<Response<T>, Status>
-where
-    T: Send + 'static,
-{
-    let place = place(&conn.calls, "calls")?;
-    let (answer, place) = tokio::spawn(async move { (call.await, place) })
+impl Server {
+    /// A place among the writes and operations running on the socket ([`RUNNING`]).
+    fn running(&self) -> Result<OwnedSemaphorePermit, Status> {
+        place(&self.running, "writes and operations running")
+    }
+
+    /// Runs `call` (a write or an operation) to its end in a task of its own, also after its
+    /// caller went away (Q413 a): a place among `conn`'s calls held until then and then until its
+    /// answer is sent, and one among the socket's running calls until it ends.
+    async fn to_its_end<T>(
+        &self,
+        conn: &Conn,
+        call: impl Future<Output = T> + Send + 'static,
+    ) -> Result<Response<T>, Status>
+    where
+        T: Send + 'static,
+    {
+        let place = place(&conn.calls, "calls")?;
+        let running = self.running()?;
+        let (answer, place) = tokio::spawn(async move {
+            let answer = call.await;
+            drop(running);
+            (answer, place)
+        })
         .await
         .map_err(|_| Status::internal("a call's task failed"))?;
-    Ok(holding(answer, place))
+        Ok(holding(answer, place))
+    }
 }
 
 impl Handler {
@@ -475,20 +530,21 @@ impl Handler {
         F: Future<Output = Result<u64, StoreError>> + Send + 'static,
     {
         let written = conn.written.clone();
-        to_its_end(conn, async move {
-            let done = write.await;
-            if let Ok(revision) = done {
-                written.send_modify(|w| *w = (*w).max(revision));
-            }
-            use v1::write_answer::Answer;
-            v1::WriteAnswer {
-                answer: Some(match done {
-                    Ok(revision) => Answer::Revision(revision),
-                    Err(e) => Answer::Failed(e.to_wire()),
-                }),
-            }
-        })
-        .await
+        self.0
+            .to_its_end(conn, async move {
+                let done = write.await;
+                if let Ok(revision) = done {
+                    written.send_modify(|w| *w = (*w).max(revision));
+                }
+                use v1::write_answer::Answer;
+                v1::WriteAnswer {
+                    answer: Some(match done {
+                        Ok(revision) => Answer::Revision(revision),
+                        Err(e) => Answer::Failed(e.to_wire()),
+                    }),
+                }
+            })
+            .await
     }
 
     fn view(&self) -> View {

@@ -18,8 +18,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{Wire, WireError, refused, required, unknown};
 use crate::{
-    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, Secret, TpmAnswer,
-    TpmJoin, VolumeKeyAnswer,
+    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, SealedBackup,
+    Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
 
 impl Wire for Name {
@@ -478,29 +478,36 @@ impl Wire for VolumeKeyAnswer {
 }
 
 /// `Backup.Make`'s answer as the parts of its stream: one part that says there is no backup or
-/// why, or its length and then its bytes in chunks of at most [`MAX_BACKUP_CHUNK`].
-pub fn backup_parts(made: Result<Option<Vec<u8>>, OpError>) -> Vec<v1::BackupPart> {
+/// why, or its length and then its bytes in chunks of at most [`MAX_BACKUP_CHUNK`], each copied
+/// when it is taken, so that the sealed backup is held once and not a second time in parts.
+pub fn backup_parts(
+    made: Result<Option<SealedBackup>, OpError>,
+) -> impl Iterator<Item = v1::BackupPart> + Send {
     use v1::backup_part::Part;
-    let part = |p| v1::BackupPart { part: Some(p) };
-    match made {
-        Err(e) => vec![part(Part::Failed(e.to_wire()))],
-        Ok(None) => vec![part(Part::NoRecoveryCode(v1::Unit {}))],
-        Ok(Some(sealed)) => [part(Part::Length(sealed.len() as u64))]
-            .into_iter()
-            .chain(
-                sealed
-                    .chunks(MAX_BACKUP_CHUNK)
-                    .map(|c| part(Part::Chunk(c.to_vec()))),
-            )
-            .collect(),
+    fn part(p: Part) -> v1::BackupPart {
+        v1::BackupPart { part: Some(p) }
     }
+    let (first, sealed) = match made {
+        Err(e) => (Part::Failed(e.to_wire()), None),
+        Ok(None) => (Part::NoRecoveryCode(v1::Unit {}), None),
+        Ok(Some(s)) => (Part::Length(s.as_bytes().len() as u64), Some(s)),
+    };
+    let chunks = sealed.into_iter().flat_map(|sealed| {
+        let bytes = sealed.into_bytes();
+        let count = bytes.len().div_ceil(MAX_BACKUP_CHUNK);
+        (0..count).map(move |i| {
+            let end = ((i + 1) * MAX_BACKUP_CHUNK).min(bytes.len());
+            part(Part::Chunk(bytes[i * MAX_BACKUP_CHUNK..end].to_vec()))
+        })
+    });
+    std::iter::once(part(first)).chain(chunks)
 }
 
-/// What the first part of `Backup.Make`'s stream says.
-#[derive(Debug)]
+/// What the first part of `Backup.Make`'s stream says. `Debug` shows only its name, as the
+/// backup's.
 pub enum BackupFirst {
     /// The whole answer: no backup, or why not.
-    Done(Result<Option<Vec<u8>>, OpError>),
+    Done(Result<Option<SealedBackup>, OpError>),
     /// A backup follows, in chunks.
     Follows(BackupAssembly),
 }
@@ -519,10 +526,15 @@ pub fn backup_first(m: v1::BackupPart) -> Result<BackupFirst, WireError> {
     })
 }
 
+impl std::fmt::Debug for BackupFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackupFirst(<redacted>)")
+    }
+}
+
 /// A backup's chunks, gathered up to the length its first part announced: one byte more, a part
 /// that is not a chunk, or fewer bytes at the end, is refused, so that a backup crosses whole or
-/// not at all.
-#[derive(Debug)]
+/// not at all. `Debug` shows only its name, as the backup's.
 pub struct BackupAssembly {
     length: usize,
     bytes: Vec<u8>,
@@ -542,10 +554,16 @@ impl BackupAssembly {
     }
 
     /// The backup, once the stream ended.
-    pub fn finish(self) -> Result<Vec<u8>, WireError> {
+    pub fn finish(self) -> Result<SealedBackup, WireError> {
         if self.bytes.len() != self.length {
             return Err(refused("a backup shorter than its length"));
         }
-        Ok(self.bytes)
+        Ok(SealedBackup::new(self.bytes))
+    }
+}
+
+impl std::fmt::Debug for BackupAssembly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackupAssembly(<redacted>)")
     }
 }

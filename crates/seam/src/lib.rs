@@ -66,7 +66,8 @@ pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote, Certificate,
     Challenge, EndWait, FileKeyJoin, FirstCertificates, KeyFuture, OpError, OpFuture, Operations,
-    PlatformKeyOperations, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
+    PlatformKeyOperations, SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
+    VolumeKeyRecord,
 };
 
 /// Who calls the controller program through a seam.
@@ -601,7 +602,7 @@ impl Seam {
 
     /// `Backup.Make` ([`BackupOperations::make_backup`]): the backup sealed for the recovery code,
     /// `None` without one.
-    pub async fn make_backup(&self) -> Result<Option<Vec<u8>>, OpError> {
+    pub async fn make_backup(&self) -> Result<Option<SealedBackup>, OpError> {
         match &self.backup {
             Some(b) => b.make_backup().await,
             None => Err(OpError::Unimplemented(operations::NO_BACKUPS.into())),

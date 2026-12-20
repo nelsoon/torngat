@@ -1379,11 +1379,12 @@ impl torngat_members::leader::ReadIndexed for NoReadIndex {
     }
 }
 
-/// #144 S2-5c (spec test 19, owner's decision Q413 a): the same join as
-/// [`a_join_dropped_once_its_write_committed_leaves_all_of_it`], asked of the controller
-/// program across the seam's socket (`Join.FileKey`) by a caller that goes away once the write is
-/// committed (its stream reset): the controller program runs the operation to its end, so all of
-/// the write is there, and joining again succeeds.
+/// #144 S2-5c (spec test 19, owner's decision Q413 a): a join asked of the controller program
+/// across the seam's socket (`Join.FileKey`) by a caller that goes away before the join has
+/// proposed its write (its stream reset while the join waits at its token's read): the controller
+/// program runs the operation to its end all the same, so the token is spent, the identity and
+/// the record are there, and joining again succeeds. Without the run to its end, the join would
+/// stop at that read and write nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_dropped_across_the_socket_leaves_all_of_it() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1442,24 +1443,34 @@ async fn a_join_dropped_across_the_socket_leaves_all_of_it() {
         let m = m.borrow_watched();
         m.cluster_committed.as_ref().map_or(0, |l| l.index)
     };
-    let back = tokio::time::Instant::now() + Duration::from_secs(8);
-    e.store.stall_apply_until(back).unwrap();
-    let before = committed();
+    let (reached, release) = e.store.pause_next_get(keys::join_token(t.id()).unwrap());
     let call = tokio::spawn(async move { ops.join_file_key(request).await });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    while committed() == before {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the join's entry was never committed"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the join reads its token")
+        .unwrap();
+    let before = committed();
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
-    tokio::time::sleep_until(back).await;
-    let (token, enrolled) = token_and_identity(&e, &text, "n2").await;
+    // Time for the reset to reach the server: a join that stopped with its caller is gone by the
+    // time the read goes on.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        committed(),
+        before,
+        "the join wrote before its caller went away"
+    );
+    drop(release);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (token, enrolled) = loop {
+        let (token, enrolled) = token_and_identity(&e, &text, "n2").await;
+        if enrolled || tokio::time::Instant::now() >= deadline {
+            break (token, enrolled);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     let recorded = record(&e, "n2").await;
-    assert!(enrolled, "the committed write was lost");
+    assert!(enrolled, "the join stopped with its caller");
     assert!(!token, "the token was not spent");
     assert_eq!(
         recorded.map(|r| r.status.phase),

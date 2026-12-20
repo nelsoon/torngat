@@ -2827,6 +2827,7 @@ async fn start_services(
             async move {
                 seam.make_backup()
                     .await
+                    .map(|made| made.map(torngat_seam::SealedBackup::into_bytes))
                     .map_err(torngat_apiserver::ApiError::from)
             }
         }),

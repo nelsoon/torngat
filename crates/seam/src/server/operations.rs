@@ -12,17 +12,22 @@
 //!
 //! `Backup.Make` is one at a time on the socket ([`crate::bounds::BACKUPS`]): a second is
 //! answered `failed { conflict }` with the API's own text ([`crate::BACKUP_BUSY`]). It holds a
-//! full reading's place too, and both until its last chunk is sent.
+//! full reading's place too, and both until its last chunk is sent, and a place among the
+//! running calls until it ends. Its answer's head is sent at once and its parts as the backup is
+//! made ([`crate::bounds::BACKUP_PARTS_QUEUED`] waiting at most), so that the call's time bound,
+//! which ends at the head, does not cut a backup; it runs to its end when its caller went away.
 
 use std::future::Future;
 use std::sync::Arc;
 
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use torngat_api::{Name, Scope};
 use torngat_proto::seam::v1;
 use uuid::Uuid;
 
-use super::{Messages, Server, conn, invalid, place, stream, to_its_end};
+use super::{Server, conn, holding, invalid, place};
+use crate::bounds::BACKUP_PARTS_QUEUED;
 use crate::wire::{self, Wire, WireError};
 use crate::{OpError, Seam};
 
@@ -48,11 +53,22 @@ impl Ops {
         // would otherwise lay it out again.
         let call: std::pin::Pin<Box<dyn Future<Output = T> + Send>> =
             Box::pin(op(self.0.seam.clone(), args));
-        to_its_end(&conn, call).await
+        self.0.to_its_end(&conn, call).await
     }
 }
 
-type Parts = Messages<v1::BackupPart>;
+/// `Backup.Make`'s parts, as its task sends them.
+type Parts = ReceiverStream<Result<v1::BackupPart, Status>>;
+
+/// The parts of `made`, queued now: an answer of one part (the queue holds more).
+fn answered(made: Result<Option<crate::SealedBackup>, OpError>) -> Parts {
+    let (tx, rx) = tokio::sync::mpsc::channel(BACKUP_PARTS_QUEUED);
+    for part in wire::backup_parts(made) {
+        // One part: room for it.
+        let _ = tx.try_send(Ok(part));
+    }
+    ReceiverStream::new(rx)
+}
 
 #[tonic::async_trait]
 impl v1::operations_server::Operations for Ops {
@@ -197,14 +213,25 @@ impl v1::operations_server::Operations for Ops {
     async fn backup_make(&self, _: Request<v1::BackupRequest>) -> Result<Response<Parts>, Status> {
         let Ok(backup) = self.0.backups.clone().try_acquire_owned() else {
             let busy = Err(OpError::Conflict(crate::BACKUP_BUSY.into()));
-            return Ok(stream(wire::backup_parts(busy), ()));
+            return Ok(Response::new(answered(busy)));
         };
         let reading = place(&self.0.readings, "full readings")?;
+        let running = self.0.running()?;
+        // Held by the task until it ends and by the answer until its last part is sent.
+        let places = Arc::new((backup, reading));
+        let held = places.clone();
         let seam = self.0.seam.clone();
-        let (made, held) =
-            tokio::spawn(async move { (seam.make_backup().await, (backup, reading)) })
-                .await
-                .map_err(|_| Status::internal("a backup's task failed"))?;
-        Ok(stream(wire::backup_parts(made), held))
+        let (tx, rx) = tokio::sync::mpsc::channel(BACKUP_PARTS_QUEUED);
+        tokio::spawn(async move {
+            let made = seam.make_backup().await;
+            for part in wire::backup_parts(made) {
+                if tx.send(Ok(part)).await.is_err() {
+                    // The caller went away: the backup was made all the same.
+                    break;
+                }
+            }
+            drop((running, places));
+        });
+        Ok(holding(ReceiverStream::new(rx), held))
     }
 }

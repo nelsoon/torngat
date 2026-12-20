@@ -55,7 +55,7 @@ pub use admin_keys::{
     AdminKey, AdminKeys, MAX_ADMIN_KEYS, admin_keys_key, former_token_key, replace_admin_keys,
 };
 pub(crate) use backup::NO_BACKUPS;
-pub use backup::{BACKUP_BUSY, BackupFuture, BackupOperations};
+pub use backup::{BACKUP_BUSY, BackupFuture, BackupOperations, SealedBackup};
 pub(crate) use join::NO_JOIN;
 pub use join::{BootQuote, Challenge, FileKeyJoin, Secret, TpmAnswer, TpmJoin};
 pub use level::set_level_hold;
