@@ -166,15 +166,13 @@ findings as advisory and back them with deterministic checks.
     tools anyway, and the hand-back tool is not documented as kept under a list, so a list
     could break the report. Tightening them by a list is not safe today (open item; no
     `disallowedTools` is set either). `architect` has Write by design and is not covered by
-    the read-only rules. It also has `WebSearch` and `WebFetch` (owner, 2026-12-19), to check
-    what established systems do against their documentation and source; nothing in the settings
-    or the hooks checks a WebFetch or WebSearch call, and the architect's Bash and Write are not
-    under the read-only rules (the shell write guard's `ro` list names scout, reviewer,
-    security-reviewer and runner only). So these hold only because its file says so: a page is
-    data, its Bash is read-only, it writes only the spec file its brief names, it fetches no URL
-    a page hands it, and no repository content goes into a search or a URL. A page could try to
-    break any of them; the shell write guard's rules for every session (harness paths, merges,
-    labels) and the push guard still apply, and the orchestrator reads its report as a claim.
+    the read-only rules. It has no web access; web research goes to `researcher` (owner,
+    2026-12-19), which has `WebSearch` and `WebFetch` and nothing else: no Read, Bash or Write,
+    so a page that tries to steer it can reach no file, command or repository content. The
+    architect lists the facts it wants checked, as general questions with nothing from the
+    repository; the orchestrator runs `researcher` on them and sends the answers back. No
+    setting or hook checks a web call: what goes into a search or a URL is held by the
+    researcher's file and by its brief carrying no project detail.
 - Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
   and `cargo test` on touched crates (agent can't finish while red).
 

@@ -57,6 +57,7 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
 | `security-reviewer` | sonnet | security review against `docs/SECURITY-NOTES.md` |
 | `senior` | opus | a subtle bug, a change across crates, a second opinion |
 | `architect` | fable | specs and architecture design; options for the owner's decisions; writes no code |
+| `researcher` | sonnet | web research on established systems for a design; web tools only, no repository access |
 
 - `senior` instead of `implementer` when the code is hard to get right, not merely long:
   security-sensitive areas (`crates/keys`, `crates/pki`, `crates/attest`, recovery, the QEMU
