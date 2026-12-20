@@ -86,14 +86,20 @@ pub const MAX_LABELS: usize = 64;
 pub const MAX_LABEL_KEY_LEN: usize = 63;
 pub const MAX_LABEL_VALUE_LEN: usize = 255;
 
+/// What is wrong with labels. No message names a key or a value: either may be key text sent by
+/// mistake (#257).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MetaError {
     #[error("too many labels (max {MAX_LABELS})")]
     TooManyLabels,
-    #[error("label key {0:?} is invalid")]
-    BadLabelKey(String),
-    #[error("label value for {0:?} is invalid")]
-    BadLabelValue(String),
+    #[error(
+        "a label key is invalid: lowercase letters, digits, - _ . and at most {MAX_LABEL_KEY_LEN} bytes"
+    )]
+    BadLabelKey,
+    #[error(
+        "a label value is invalid: at most {MAX_LABEL_VALUE_LEN} bytes, no control or hidden character"
+    )]
+    BadLabelValue,
 }
 
 impl ObjectMeta {
@@ -119,10 +125,10 @@ pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), MetaErro
                 b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
             });
         if !key_ok {
-            return Err(MetaError::BadLabelKey(k.clone()));
+            return Err(MetaError::BadLabelKey);
         }
         if v.len() > MAX_LABEL_VALUE_LEN || v.chars().any(crate::is_hidden) {
-            return Err(MetaError::BadLabelValue(k.clone()));
+            return Err(MetaError::BadLabelValue);
         }
     }
     Ok(())
@@ -162,10 +168,10 @@ mod tests {
         m.labels.insert("env".into(), "prod".into());
         assert!(m.validate().is_ok());
         m.labels.insert("Bad Key".into(), "x".into());
-        assert!(matches!(m.validate(), Err(MetaError::BadLabelKey(_))));
+        assert!(matches!(m.validate(), Err(MetaError::BadLabelKey)));
         let mut m = meta();
         m.labels.insert("k".into(), "a\nb".into());
-        assert!(matches!(m.validate(), Err(MetaError::BadLabelValue(_))));
+        assert!(matches!(m.validate(), Err(MetaError::BadLabelValue)));
         let mut m = meta();
         for i in 0..=MAX_LABELS {
             m.labels.insert(format!("k{i}"), String::new());

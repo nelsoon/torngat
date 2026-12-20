@@ -115,7 +115,7 @@ certificate before any node boots with it, and stop accepting the old one once n
 
 ```sh
 torngat boot show
-torngat boot add-signer db --cert new-db.pem       # or --sha256 <hex>; lists: pk, kek, db, boot
+torngat boot add-signer db --cert new-db.pem       # lists: pk, kek, db, boot
 torngat boot add-signer boot --cert new-db.pem
 torngat boot remove-signer boot --cert old-db.pem
 torngat boot set-required true                     # or false
