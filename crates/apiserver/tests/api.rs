@@ -5987,6 +5987,16 @@ async fn stored_mark(e: &Env, id: u64) -> Option<torngat_members::cleared::Mark>
 /// one: a removed record beside a current one of the same node), at the next id, the counter
 /// raised past it.
 async fn raw_record(e: &Env, n: &str, state: torngat_api::node::MemberState) -> u64 {
+    raw_record_of(e, n, torngat_api::node::MemberKind::NonVoting, state).await
+}
+
+/// [`raw_record`] with the record's kind.
+async fn raw_record_of(
+    e: &Env,
+    n: &str,
+    kind: torngat_api::node::MemberKind,
+    state: torngat_api::node::MemberState,
+) -> u64 {
     let (next, rev) = torngat_members::read(&e.store)
         .await
         .unwrap()
@@ -5994,7 +6004,7 @@ async fn raw_record(e: &Env, n: &str, state: torngat_api::node::MemberState) -> 
         .unwrap();
     let r = torngat_members::Record {
         node: torngat_api::Name::new(n).unwrap(),
-        kind: torngat_api::node::MemberKind::NonVoting,
+        kind,
         state,
         address: Some("10.0.0.9:7445".parse().unwrap()),
         spki_sha256: "cd".repeat(32),
@@ -6018,6 +6028,78 @@ async fn raw_record(e: &Env, n: &str, state: torngat_api::node::MemberState) -> 
         .await
         .unwrap();
     next
+}
+
+/// A controller lost for good (its record `removed` with no cleared mark, as the recovery of the
+/// store leaves it): its node is not deleted, and the refusal says why. `member forget` ends the
+/// wait, and then the node is deleted. With an instance still on the node the refusal after the
+/// forget no longer names the member's removal but still names the instances.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_controller_is_deleted_once_forgotten() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    for n in ["n1", "n2"] {
+        member_candidate(&e.store, n, "file", "active", Some("10.0.0.5")).await;
+    }
+    let lost = raw_record_of(&e, "n1", MemberKind::Controller, MemberState::Removed).await;
+    let lost2 = raw_record_of(&e, "n2", MemberKind::Controller, MemberState::Removed).await;
+    // An instance left on n2.
+    let (s, op) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        Some(json!({"spec": spec()})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    edit(
+        &e.store,
+        &["orgs", "acme", "projects", "web", "instances", "vm-1"],
+        "compute",
+        |v| {
+            v["status"]["node"] = json!("n2");
+            v["status"]["node_uid"] = json!(uid_of("n2"));
+        },
+    )
+    .await;
+    let refusal = |v: &Value| v["error"]["message"].as_str().unwrap().to_owned();
+    for n in ["n1", "n2"] {
+        let (s, v) = call(
+            &e.app,
+            "DELETE",
+            &format!("/v1/platform/nodes/{n}"),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            refusal(&v).contains("a removal of a member role that is not over"),
+            "{v}"
+        );
+    }
+    for (n, id) in [("n1", lost), ("n2", lost2)] {
+        let uri = format!("/v1/platform/members/{n}:forget");
+        let (s, v) = call(&e.app, "POST", &uri, Some(json!({"member": id})), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    // Nothing waits any more: n1 is deleted.
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // n2 still holds an instance: the refusal names it and no longer the member's removal.
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n2", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let m = refusal(&v);
+    assert!(m.contains("instances"), "{v}");
+    assert!(!m.contains("member role"), "{v}");
+    let (s, _) = call(&e.app, "GET", "/v1/platform/nodes/n2", None, true).await;
+    assert_eq!(s, StatusCode::OK, "not deleted");
+    e.store.shutdown().await.unwrap();
 }
 
 /// Force and forget (role removal, RR-4; spec row 6): administrators' acts, behind the
