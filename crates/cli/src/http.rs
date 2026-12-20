@@ -79,7 +79,7 @@ pub struct Client {
 }
 
 /// Where an API is: its host and port, and both as the `Host` header writes them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Api {
     host: String,
     port: u16,
@@ -137,6 +137,16 @@ impl Api {
             None => host.parse::<std::net::Ipv4Addr>().ok()?.into(),
         };
         Some(Self::new(ip.to_string(), uri.port_u16().unwrap_or(443)))
+    }
+}
+
+/// The port only: a host given could be key text pasted by mistake (#257). `Client`'s derived
+/// `Debug` shows its addresses through this one.
+impl std::fmt::Debug for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Api")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
     }
 }
 
@@ -338,9 +348,13 @@ impl Client {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
-        let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
-            // The method given is not repeated: it could be key text pasted by mistake.
-            .map_err(|_| local("not an HTTP method: GET, POST, PATCH, PUT or DELETE".into()))?;
+        let method = METHODS
+            .into_iter()
+            .find(|m| m.as_str().eq_ignore_ascii_case(method))
+            // The method given is not repeated, nor sent: it could be key text pasted by mistake.
+            .ok_or_else(|| {
+                local("not an HTTP method: GET, HEAD, POST, PATCH, PUT or DELETE".into())
+            })?;
         let body = body.map(Bytes::from);
         // A read changes nothing: any `503` of one is passed over.
         let read = is_read(&method);
@@ -530,6 +544,16 @@ impl Client {
             .map_err(|_| sent("the request timed out".into()))?
     }
 }
+
+/// The methods of the API: the only ones sent (#257).
+const METHODS: [Method; 6] = [
+    Method::GET,
+    Method::HEAD,
+    Method::POST,
+    Method::PATCH,
+    Method::PUT,
+    Method::DELETE,
+];
 
 /// Whether `method` only reads: any `503` to it is passed over to the next address.
 fn is_read(method: &Method) -> bool {
@@ -814,6 +838,22 @@ mod tests {
         assert!(e.contains("P-256"), "{e}");
         for e in [e, KeyFile::parse(swapped.as_bytes()).unwrap_err()] {
             assert!(!e.contains("PRIVATE") && !e.contains("MI"), "{e}");
+        }
+    }
+
+    /// #257: `Debug` shows no host, whichever it is (one given could be key text).
+    #[test]
+    fn no_host_is_shown_in_debug() {
+        for host in [
+            "192.0.2.7",
+            "ctl-1.example.net",
+            "x9f86d081884c7d659a2feaa0c55ad015",
+        ] {
+            let apis = vec![Api::parse(&format!("https://{host}:8443")).unwrap()];
+            for shown in [format!("{apis:?}"), format!("{apis:#?}")] {
+                assert!(!shown.contains(host), "{shown}");
+                assert!(shown.contains("8443"), "{shown}");
+            }
         }
     }
 

@@ -28,7 +28,7 @@ use output::{Columns, FileArg};
 const RMW_TRIES: u32 = 4;
 const PAGE_SIZE: u32 = 100;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "torngat",
     version = torngat_api::version::LONG,
@@ -68,6 +68,16 @@ struct Cli {
     output: Option<Format>,
     #[command(subcommand)]
     command: Command,
+}
+
+/// Only the output format: the addresses, paths, project and command could hold key text pasted
+/// by mistake (#257).
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("output", &self.output)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +153,7 @@ enum Command {
     Version,
     /// A raw API call: prints the answer
     Api {
-        /// GET, POST, PATCH, PUT or DELETE
+        /// GET, HEAD, POST, PATCH, PUT or DELETE (any other is refused, unsent)
         method: String,
         /// Path and query, e.g. /v1/platform/nodes
         path: String,
@@ -2812,7 +2822,10 @@ fn without_input(mut e: clap::Error) -> clap::Error {
     }
     let hidden = || ContextValue::String("<hidden>".to_owned());
     e.remove(ContextKind::Suggested);
-    if e.get(ContextKind::InvalidValue).is_some() {
+    // An empty one is none given: clap then says that a value is required (#257).
+    if let Some(given) = e.get(ContextKind::InvalidValue)
+        && !matches!(given, ContextValue::String(s) if s.is_empty())
+    {
         e.insert(ContextKind::InvalidValue, hidden());
     }
     let typed = match e.kind() {
@@ -3351,6 +3364,51 @@ mod tests {
         // What was wrong is still said for an ordinary mistake.
         let e = Cli::try_parse_from(["torngat", "--nope"]).unwrap_err();
         assert!(without_input(e).render().to_string().contains("--nope"));
+    }
+
+    /// #257: an option given no value says so; only a value given is hidden.
+    #[test]
+    fn a_missing_value_is_said_and_only_a_value_given_is_hidden() {
+        for argv in [
+            &["torngat", "node", "renewal-token", "n1", "--out"][..],
+            &["torngat", "node", "list", "--key-file"],
+            &["torngat", "node", "list", "--output"],
+        ] {
+            let e = Cli::try_parse_from(argv).unwrap_err();
+            let shown = without_input(e).render().to_string();
+            assert!(shown.contains("a value is required"), "{argv:?}: {shown}");
+            assert!(!shown.contains("<hidden>"), "{argv:?}: {shown}");
+        }
+        let e =
+            Cli::try_parse_from(["torngat", "node", "list", "--output", "x9f86d081"]).unwrap_err();
+        let shown = without_input(e).render().to_string();
+        assert!(shown.contains("<hidden>"), "{shown}");
+        assert!(!shown.contains("x9f86d081"), "{shown}");
+    }
+
+    /// #257: the parsed command line and a file given to an option show no path in `Debug`: what
+    /// was given there could be key text pasted by mistake.
+    #[test]
+    fn debug_shows_no_path_or_free_text() {
+        let secret = "x9f86d081884c7d659a2feaa0c55ad015";
+        let file = FileArg::given(PathBuf::from(secret), "--key-file");
+        assert!(!format!("{file:?}").contains(secret), "{file:?}");
+        assert!(!format!("{:?}", FileArg::default(PathBuf::from(secret))).contains(secret));
+        let cli = Cli::try_parse_from([
+            "torngat",
+            &format!("--api=https://{secret}:8443"),
+            &format!("--ca-file={secret}"),
+            &format!("--key-file={secret}"),
+            &format!("--project={secret}/p"),
+            "api",
+            "POST",
+            &format!("/v1/{secret}"),
+            &format!("--data={secret}"),
+        ])
+        .unwrap();
+        for shown in [format!("{cli:?}"), format!("{cli:#?}")] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
     }
 
     /// #257: a key file, its armour included, is refused before parsing wherever it is given:

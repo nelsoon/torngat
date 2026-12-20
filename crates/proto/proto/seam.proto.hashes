@@ -3,3 +3,4 @@
 # Every change raises the number: only one number is ever accepted (header of seam.proto).
 # Checked by crates/proto/tests/seam_protocol.rs.
 1 a9e6f255513b3bbe22e9cd0f1c8b3b4f3f28d2354144ce1698cc62e5d0079373 number raised: the number introduced (#144 S2-5a)
+2 16f7aacce51dce52c7982f6187eb3d7a10b3c7f99626e643bb012c216ea0a98e number raised: the zero values said, the callers enforced per call, the server's marks after a write (#144 S2-5b)

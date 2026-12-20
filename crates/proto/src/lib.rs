@@ -13,6 +13,7 @@
 pub const API_VERSION: &str = "v1alpha1";
 
 pub mod codec;
+pub mod http2;
 pub mod protocol;
 pub mod seam;
 pub mod sync;
