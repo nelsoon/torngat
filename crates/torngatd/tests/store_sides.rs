@@ -30,9 +30,15 @@
 //!   store, key or key holder but those listed until S2-6
 //!   (`the_serving_program_names_no_key_and_no_store_file`).
 //!
-//! A review aid for the scheduling side: its lists pin what the code does today, its differences
-//! from the seam's planned lists included, so a passing run enforces nothing of it (S2-4 moves its
-//! calls). The serving side's boundary is the handle's checks at run time, not this scan.
+//! - since S2-4b, the same for the scheduling side: a function of it calls no method of the store,
+//!   names no store, and calls no `raft()` and no `local_` read, only its handle
+//!   (`the_scheduling_side_calls_no_store_but_through_the_seam`); its keys are on the scheduling
+//!   caller's lists (`the_scheduling_side_s_keys_are_on_the_seam_s_lists`); its files name no key,
+//!   no CA and no link (`the_scheduling_side_names_no_key_no_ca_and_no_link`); and the scheduling
+//!   round and the controller's own loop have one side each (`each_round_has_one_side`).
+//!
+//! The boundary of each side is its handle's checks at run time, not this scan: the scan is
+//! compared with the handle's lists.
 //!
 //! It is a scan of text, not of types. What it reads: the production code of every crate under
 //! `crates/` but the store (the module tree from each crate's roots, `src/lib.rs`, `src/main.rs`
@@ -133,6 +139,9 @@ const SIDES: &[(&str, &[Side])] = &[
     // The seam: its checks are the controller program's (the server's side of each call); each
     // operation is its own; what is on a node is checked by the API and again by `Node.Remove`.
     ("crates/seam/src/lib.rs", &[Controller]),
+    // The fence's table of each store (#144 S2-4b): the handle's, behind the scheduling caller's
+    // calls; it knows a store by its Raft's settings, and calls nothing of it.
+    ("crates/seam/src/fence.rs", &[Controller]),
     // The seam's server (S2-5b): the controller program's side of the socket; every store call
     // it makes is a call of the handle it is given (`the_server_holds_no_list_and_no_rule`).
     ("crates/seam/src/server/", &[Controller]),
@@ -176,6 +185,8 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/controller_keys.rs", &[Controller]),
     ("crates/controller/src/deletes.rs", &[Scheduling]),
     ("crates/controller/src/disks.rs", &[Scheduling]),
+    // The controller's own loop (#144 S2-4b): the passes that stay with the keys, on its store.
+    ("crates/controller/src/housekeeping.rs", &[Controller]),
     ("crates/controller/src/images.rs", &[Scheduling]),
     ("crates/controller/src/interfaces.rs", &[Scheduling]),
     ("crates/controller/src/join.rs", &[Op("Join.*")]),
@@ -190,6 +201,9 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/ops.rs", &[Scheduling]),
     ("crates/controller/src/reachability.rs", &[Scheduling]),
     ("crates/controller/src/removals.rs", &[Scheduling]),
+    // The scheduling code's context and its round (#144 S2-4b): through the scheduling caller's
+    // handle.
+    ("crates/controller/src/sched.rs", &[Scheduling]),
     ("crates/controller/src/scheduler.rs", &[Scheduling]),
     ("crates/controller/src/scheduler/", &[Scheduling]),
     ("crates/controller/src/service.rs", &[Serving]),
@@ -205,17 +219,6 @@ const SIDES: &[(&str, &[Side])] = &[
 /// Functions whose side is not their path's: (file, function, sides). Functions of one name in
 /// one file are one entry.
 const FUNCTIONS: &[(&str, &str, &[Side])] = &[
-    // The controller's round: the passes that stay with the keys and the resource passes.
-    (
-        "crates/controller/src/lib.rs",
-        "round",
-        &[Controller, Scheduling],
-    ),
-    (
-        "crates/controller/src/lib.rs",
-        "scheduler_tick",
-        &[Controller, Scheduling],
-    ),
     // The controller's start: it gives its handle the operations that sign (#144 S2-3a-1).
     ("crates/controller/src/lib.rs", "with_ca", &[Controller]),
     // Node identities: read by every control call, written by the join, the renewal and the
@@ -350,9 +353,9 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     // Volume keys: the release is an operation; the platform key's load and the destruction of
     // keys whose volume is gone are the controller program's. The last step of a volume's
     // deletion destroys its key through `Volume.DestroyKey` (S2-2, `crates/seam`). Whether a
-    // volume's key was destroyed is read by the placement of a volume (the scheduling side's, until
-    // it asks the question) and by the controller program, which answers the scheduling caller's
-    // question with it (`VolumeKeyQuestions`, Q459 a, S2-4a).
+    // volume's key was destroyed is read by the controller program only, which answers the
+    // scheduling caller's question with it (`VolumeKeyQuestions`, Q459 a, S2-4a); the placement of
+    // a volume asks that question (S2-4b).
     (
         "crates/controller/src/volume_keys.rs",
         "destroy_if_gone",
@@ -366,7 +369,7 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     (
         "crates/controller/src/volume_keys.rs",
         "is_destroyed",
-        &[Scheduling, Controller],
+        &[Controller],
     ),
     (
         "crates/controller/src/volume_keys.rs",
@@ -532,10 +535,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 // removal step from its own pin; the node index tells a joining member the leader's pin, a
 // digest of a public key), and it writes no
 // identity (a renewal token and a node's deletion are `Node.RenewalToken` and `Node.Remove`).
-// The scheduling side's are what the code does today, not what the seam will allow (S2-4 moves
-// its calls): it reads `keys/volumes` (whether a volume's key was destroyed) and writes
-// `platform/providernetworks` (address allocations). `platform/volumetypes` in SCHEDULING_WRITES
-// is the scan's over-count (read only, in functions that write).
+// The scheduling side's are held by the scheduling caller's lists since S2-4b
+// (`the_scheduling_side_s_keys_are_on_the_seam_s_lists`): it reads no `keys/` (whether a volume's
+// key was destroyed is a question to the controller program, Q459 a). `platform/volumetypes` in
+// SCHEDULING_WRITES is the scan's over-count (read only, in functions that write:
+// [`SCHEDULING_READ_ONLY`]).
 
 /// Functions of the serving or the scheduling side that call a method of the store that touches
 /// keys and name no key: the key comes from a parameter or a value, or the call reads every key,
@@ -731,7 +735,6 @@ const SERVING_WRITES: &[&str] = &[
 const SCHEDULING_READS: &[&str] = &[
     "compute",
     "images",
-    "keys/volumes",
     "network",
     "ops",
     "platform/nodes",
@@ -2357,6 +2360,240 @@ fn seam_returns(src: &str) -> Vec<(String, Vec<String>)> {
         })
         .collect()
 }
+/// Keys the scan counts as written on the scheduling side that it only reads: named in a function
+/// that writes something else (#144 S2-4b; spec-144-s2-4 3.5, P5). Checked to be counted written,
+/// readable and not writable on the scheduling caller's lists.
+const SCHEDULING_READ_ONLY: &[&str] = &["platform/volumetypes"];
+
+/// The sites of the scheduling side.
+fn scheduling_sites() -> Vec<(&'static (String, String), &'static Site)> {
+    SCAN.sites
+        .iter()
+        .filter(|((f, g), _)| sides_of(f, g).is_some_and(|s| s.contains(&Scheduling)))
+        .collect()
+}
+
+/// #144 S2-4b (spec-144-s2-4 4.4 test 1; fails first: the passes took `&Controller` and called
+/// its store): no function of the scheduling side calls a method of the store itself or names a
+/// store, and none calls Raft (`raft()`) or a read of the replica's own copy (`local_`); each
+/// reaches the store through the scheduling caller's handle, whose every call is checked against
+/// its lists. Functions shared with another side count (they take `&impl Kv`).
+#[test]
+fn the_scheduling_side_calls_no_store_but_through_the_seam() {
+    let scheduling = scheduling_sites();
+    let direct = reaching_the_store(&scheduling);
+    assert!(
+        direct.is_empty(),
+        "scheduling functions that reach the store itself:{}",
+        direct.concat()
+    );
+    let raft: Vec<_> = scheduling
+        .iter()
+        .filter(|(_, s)| {
+            s.methods
+                .iter()
+                .any(|m| m == "raft" || m.starts_with("local_"))
+        })
+        .map(|((f, g), s)| format!("\n    {f} {g}: {:?}", s.methods))
+        .collect();
+    assert!(
+        raft.is_empty(),
+        "scheduling functions that call Raft or read the replica's copy:{}",
+        raft.concat()
+    );
+    // The scan sees the handle's calls: the scheduling side reads and writes through it.
+    let through = |w: bool| {
+        scheduling
+            .iter()
+            .any(|(_, s)| !s.methods.is_empty() && s.writes == w)
+    };
+    assert!(
+        through(true) && through(false),
+        "no call through the handle seen"
+    );
+    // The check itself: `raft` and a `local_` read are seen as methods of the handle's binding.
+    let files = [file(
+        "crates/x/src/lib.rs",
+        "torngat_x",
+        "crate",
+        "fn a(seam: &Seam) { seam.raft(); } fn b(seam: &Seam) { seam.local_list(&k); }",
+    )];
+    let m: BTreeMap<String, Method> = [
+        ("raft".into(), Method::default()),
+        ("local_list".into(), Method::default()),
+    ]
+    .into();
+    let sites = analyze(&files, &m, &m);
+    for (g, want) in [("a", "raft"), ("b", "local_list")] {
+        let s = sites.get(&("crates/x/src/lib.rs".into(), g.to_string()));
+        assert!(s.is_some_and(|s| s.methods.contains(want)), "{g}");
+    }
+}
+
+/// The words of `t` (code without comments and tests) that name a key, the CA or a link: the
+/// platform key (`platform_key`), the PKI, attestation and boot trust crates (`torngat_pki`,
+/// `torngat_attest`, `torngat_boottrust`), a field `links` or `ca` (`.links`, `.ca`), and the boot
+/// proofs' nonces (`boot_nonces`).
+fn names_a_key_a_ca_or_a_link(t: &[Tok]) -> BTreeSet<&'static str> {
+    const WORDS: &[&str] = &[
+        "platform_key",
+        "torngat_pki",
+        "torngat_attest",
+        "torngat_boottrust",
+        "boot_nonces",
+    ];
+    const FIELDS: &[(&str, &str)] = &[("links", ".links"), ("ca", ".ca")];
+    let mut out = BTreeSet::new();
+    for (i, x) in t.iter().enumerate() {
+        if let Tok::Ident(w) = x {
+            if let Some(found) = WORDS.iter().find(|k| **k == w.as_str()) {
+                out.insert(*found);
+            } else if is_punct(t.get(i.wrapping_sub(1)), '.')
+                && let Some((_, f)) = FIELDS.iter().find(|(k, _)| *k == w.as_str())
+            {
+                out.insert(*f);
+            }
+        }
+    }
+    out
+}
+
+/// #144 S2-4b (spec-144-s2-4 4.4 test 2; fails first: the scheduling side was given the whole
+/// `Controller`, its links and CA in it, though no pass named them): the files of the scheduling
+/// side (the paths of [`SIDES`] with that side), without their comments and tests, name no key,
+/// no CA and no link ([`names_a_key_a_ca_or_a_link`]). A source check of the sentence in
+/// docs/ARCHITECTURE.md ("The scheduling code holds no store, no key, no CA and no link"): a
+/// key reached under another name would pass it; the handle's lists at run time are the
+/// boundary, and the context the code is given ([`torngat_controller::Sched`]) holds none of them.
+#[test]
+fn the_scheduling_side_names_no_key_no_ca_and_no_link() {
+    let files = read_files(&root());
+    let scheduling = |p: &str| path_of(p).is_some_and(|(_, s)| s.contains(&Scheduling));
+    let checked: Vec<_> = files.iter().filter(|f| scheduling(&f.path)).collect();
+    assert!(checked.len() >= 11, "{} scheduling files", checked.len());
+    let found: Vec<_> = checked
+        .iter()
+        .flat_map(|f| {
+            names_a_key_a_ca_or_a_link(&f.toks)
+                .into_iter()
+                .map(|w| (f.path.clone(), w))
+        })
+        .collect();
+    assert!(
+        found.is_empty(),
+        "scheduling files that name a key, the CA or a link: {found:?}"
+    );
+    // Neither does the context itself: what the scheduling code is given.
+    let sched = std::fs::read_to_string(root().join("crates/controller/src/sched.rs")).unwrap();
+    let words = names_a_key_or_a_store_file(&lex(&sched));
+    assert!(words.is_empty(), "the context names {words:?}");
+    // The matcher itself: each form is seen, and only as itself.
+    let seen = names_a_key_a_ca_or_a_link(&lex(
+        "self.platform_key; use torngat_pki::Ca; torngat_attest::boot::Nonces; \
+         use torngat_boottrust::x; ctl.links.prove_boot(); ctl.ca.clone(); ctl.boot_nonces",
+    ));
+    let all: BTreeSet<&str> = [
+        "platform_key",
+        "torngat_pki",
+        "torngat_attest",
+        "torngat_boottrust",
+        ".links",
+        ".ca",
+        "boot_nonces",
+    ]
+    .into();
+    assert_eq!(seen, all);
+    assert!(
+        names_a_key_a_ca_or_a_link(&lex(
+            "links::Links; let ca = 1; caller.uid; s.cancel(); \"the ca\"; my_platform_keys"
+        ))
+        .is_empty()
+    );
+}
+
+/// #144 S2-4b (spec-144-s2-4 4.4 test 3; fails first: the controller's round and its tick were
+/// listed with two sides, the controller program's and the scheduling program's): each of the two
+/// rounds has one side. The scheduling round (`sched.rs`, `tick` and `round`) is the scheduling
+/// program's, through its handle; the controller's own loop (`housekeeping.rs`, `once`) is the
+/// controller program's. No function of either file is listed in [`FUNCTIONS`] with another side,
+/// and no row of [`FUNCTIONS`] gives a function of `lib.rs` both.
+#[test]
+fn each_round_has_one_side() {
+    let one = |file: &str, side: Side, funcs: &[&str]| {
+        let sites: Vec<_> = SCAN.sites.keys().filter(|(f, _)| f == file).collect();
+        for g in funcs {
+            assert!(
+                sites.iter().any(|(_, h)| h == g),
+                "{file} {g}: not a site of the scan"
+            );
+        }
+        for (f, g) in sites {
+            assert_eq!(sides_of(f, g), Some(&[side][..]), "{f} {g}");
+        }
+    };
+    one(
+        "crates/controller/src/sched.rs",
+        Scheduling,
+        &["tick", "round"],
+    );
+    one(
+        "crates/controller/src/housekeeping.rs",
+        Controller,
+        &["once"],
+    );
+    let both: Vec<_> = FUNCTIONS
+        .iter()
+        .filter(|(f, _, s)| {
+            *f == "crates/controller/src/lib.rs"
+                && s.contains(&Controller)
+                && s.contains(&Scheduling)
+        })
+        .collect();
+    assert!(both.is_empty(), "rounds with two sides: {both:?}");
+}
+
+/// #144 S2-4b (spec-144-s2-4 4.4 test 9; fails first: the scheduling side read `keys/volumes` and,
+/// before S2-4n, wrote `platform/providernetworks`): the keys the scan finds on the scheduling side
+/// are on the scheduling caller's lists, the ones its handle enforces
+/// (`torngat_seam::SCHEDULING_READS`, `SCHEDULING_WRITES`), but what the scan counts as written and
+/// the code only reads ([`SCHEDULING_READ_ONLY`]: on the read list, not on the write list).
+#[test]
+fn the_scheduling_side_s_keys_are_on_the_seam_s_lists() {
+    let (reads, writes) = families(Scheduling);
+    let off = |found: &[String], list: &torngat_seam::List| -> Vec<String> {
+        found
+            .iter()
+            .filter(|f| !list.holds_prefix(f.trim_end_matches('/')))
+            .cloned()
+            .collect()
+    };
+    let written: Vec<String> = writes
+        .iter()
+        .filter(|f| !SCHEDULING_READ_ONLY.contains(&f.as_str()))
+        .cloned()
+        .collect();
+    let reads_off = off(&reads, &torngat_seam::SCHEDULING_READS);
+    let writes_off = off(&written, &torngat_seam::SCHEDULING_WRITES);
+    assert!(
+        reads_off.is_empty() && writes_off.is_empty(),
+        "read off the list: {reads_off:?}; written off the list: {writes_off:?}"
+    );
+    for fam in SCHEDULING_READ_ONLY {
+        assert!(
+            writes.iter().any(|w| w == fam),
+            "{fam}: no longer counted as written"
+        );
+        assert!(torngat_seam::SCHEDULING_READS.holds_prefix(fam), "{fam}");
+        assert!(
+            !torngat_seam::SCHEDULING_WRITES.holds_prefix(fam),
+            "{fam} is writable: not read only"
+        );
+    }
+    // The check itself: a key record is on neither list.
+    assert!(!torngat_seam::SCHEDULING_READS.holds_prefix("keys/volumes"));
+    assert!(!torngat_seam::SCHEDULING_WRITES.holds_prefix("keys/volumes"));
+}
+
 /// S2-2: the keys the scan finds on the serving side are on the serving program's lists, the ones
 /// its handle enforces (`torngat_seam::SERVING_READS`, `SERVING_WRITES`): a family read whole
 /// (`platform/raft/`) must be readable whole.

@@ -17,13 +17,13 @@ use torngat_api::network::{
 };
 use torngat_api::node::Node;
 use torngat_api::{Name, Object, Scope};
-use torngat_store::{Key, Store};
+use torngat_store::{Key, Kv};
 use uuid::Uuid;
 
 use crate::disks::{changed, tell};
 use crate::scheduler::ScheduleError;
 use crate::storage::{PlaceError, all, modify, unreadable};
-use crate::{Controller, keys};
+use crate::{Sched, keys};
 
 /// Where an interface gets its address.
 struct Source {
@@ -35,10 +35,10 @@ struct Source {
 
 /// The lowest free address of `first..=last` for `inst` (its own if it has one), recorded in the
 /// network at `key` if it is still the network `uid`.
-async fn allocate(store: &Store, src: &Source, inst: Uuid) -> Result<Option<Ipv4Addr>, PlaceError> {
+async fn allocate(kv: &impl Kv, src: &Source, inst: Uuid) -> Result<Option<Ipv4Addr>, PlaceError> {
     let mut got = None;
     modify(
-        store,
+        kv,
         &src.key,
         |o: &mut Object<serde_json::Value, NetworkStatus>| {
             // Again on every try: a try that lost its write recorded nothing.
@@ -69,14 +69,14 @@ async fn allocate(store: &Store, src: &Source, inst: Uuid) -> Result<Option<Ipv4
 
 /// Removes `ip` from the network at `key` if it is still `inst`'s.
 async fn release(
-    store: &Store,
+    kv: &impl Kv,
     key: &Key,
     ip: Ipv4Addr,
     inst: Uuid,
 ) -> Result<usize, ScheduleError> {
     changed(
         modify(
-            store,
+            kv,
             key,
             |o: &mut Object<serde_json::Value, NetworkStatus>| {
                 if o.status.allocations.get(&ip) != Some(&inst) {
@@ -92,19 +92,19 @@ async fn release(
 }
 
 /// One pass. Returns how many objects it changed.
-pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
-    let store = &ctl.store;
-    let networks = all::<Network>(store, &keys::all_networks()?)
+pub async fn interfaces_once(s: &Sched) -> Result<usize, ScheduleError> {
+    let kv = &s.seam;
+    let networks = all::<Network>(kv, &keys::all_networks()?)
         .await?
         .ok_or_else(unreadable)?;
-    let providers = all::<ProviderNetwork>(store, &keys::provider_networks()?)
+    let providers = all::<ProviderNetwork>(kv, &keys::provider_networks()?)
         .await?
         .ok_or_else(unreadable)?;
-    let instances = all::<Instance>(store, &keys::all_instances()?)
+    let instances = all::<Instance>(kv, &keys::all_instances()?)
         .await?
         .ok_or_else(unreadable)?;
     // After the networks too: a node made since has no address in them.
-    let nodes = all::<Node>(store, &keys::nodes()?)
+    let nodes = all::<Node>(kv, &keys::nodes()?)
         .await?
         .ok_or_else(unreadable)?;
     let nets: BTreeMap<(&Scope, &Name), &Network> = networks
@@ -187,7 +187,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                 }
                 // Always through the store: an address read earlier may have been released
                 // since by another controller's pass.
-                let ip = allocate(store, &src, inst.metadata.uid)
+                let ip = allocate(kv, &src, inst.metadata.uid)
                     .await
                     .map_err(|e| e.to_string())?;
                 if ip.is_none() {
@@ -208,7 +208,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                 let key = keys::instance(&inst.metadata.scope, &inst.metadata.name)?;
                 let uid = inst.metadata.uid;
                 count += changed(
-                    modify(store, &key, |i: &mut Instance| {
+                    modify(kv, &key, |i: &mut Instance| {
                         if i.metadata.uid != uid || i.spec.interfaces != inst.spec.interfaces {
                             return false;
                         }
@@ -220,7 +220,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                 )?;
             }
             Ok(_) => {}
-            Err(problem) => count += tell(ctl, inst, &problem).await?,
+            Err(problem) => count += tell(s, inst, &problem).await?,
         }
     }
 
@@ -252,7 +252,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                 continue;
             }
             node_wanted.insert((key.clone(), node.metadata.uid));
-            match allocate(store, &src, node.metadata.uid).await {
+            match allocate(kv, &src, node.metadata.uid).await {
                 Ok(Some(_)) => {}
                 Ok(None) => tracing::warn!(node = %node.metadata.name, network = %e.metadata.name,
                     "no free address for the node's NAT"),
@@ -292,7 +292,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                 true
             };
             if unwanted {
-                count += release(store, &key, *ip, *u).await?;
+                count += release(kv, &key, *ip, *u).await?;
             }
         }
     }
@@ -303,20 +303,17 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
 /// them apart. By a full read: what the node index ([`crate::node_index`]) must always equal (its
 /// tests' oracle).
 #[cfg(test)]
-pub(crate) async fn assigned_networks(
-    store: &Store,
-    node: &Name,
-) -> Result<Vec<u8>, ScheduleError> {
-    let instances = all::<Instance>(store, &keys::all_instances()?)
+pub(crate) async fn assigned_networks(kv: &impl Kv, node: &Name) -> Result<Vec<u8>, ScheduleError> {
+    let instances = all::<Instance>(kv, &keys::all_instances()?)
         .await?
         .ok_or_else(unreadable)?;
     // As the index: a node record that does not decode could be any node's, and holds every
     // node's networks back.
-    all::<Node>(store, &keys::nodes()?)
+    all::<Node>(kv, &keys::nodes()?)
         .await?
         .ok_or_else(unreadable)?;
     // On the node by its id (#181).
-    let me = crate::node_refs::node_uid(store, node).await?;
+    let me = crate::node_refs::node_uid(kv, node).await?;
     let on = |n: Option<&Name>, u: Option<Uuid>| {
         me.is_some_and(|me| crate::node_refs::is_on(n, u, (node, me)))
     };
@@ -330,7 +327,7 @@ pub(crate) async fn assigned_networks(
                 .map(|f| (&i.metadata.scope, &f.network))
         })
         .collect();
-    let networks: Vec<Network> = all::<Network>(store, &keys::all_networks()?)
+    let networks: Vec<Network> = all::<Network>(kv, &keys::all_networks()?)
         .await?
         .ok_or_else(unreadable)?
         .into_iter()
@@ -345,14 +342,14 @@ pub(crate) async fn assigned_networks(
         })
         .collect();
     let provider_networks: Vec<ProviderNetwork> =
-        all::<ProviderNetwork>(store, &keys::provider_networks()?)
+        all::<ProviderNetwork>(kv, &keys::provider_networks()?)
             .await?
             .ok_or_else(unreadable)?
             .into_iter()
             .map(|(p, _)| p)
             .filter(|p| p.spec.egress || providers_named.contains(&p.metadata.name))
             .collect();
-    let host_networks = all::<HostNetwork>(store, &keys::host_networks()?)
+    let host_networks = all::<HostNetwork>(kv, &keys::host_networks()?)
         .await?
         .ok_or_else(unreadable)?
         .into_iter()

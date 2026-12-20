@@ -5,9 +5,12 @@
 //! A view belongs to one lead of this controller ([`LeadToken`]) and is used only while it is
 //! **settled**: every placement the scheduler sent before it was built is either in it or can
 //! never land. It is built by three steps in this order: every placement call ended (the gate,
-//! [`super::Placing`]), a barrier answered ([`Store::barrier`]), then one linearizable read of
+//! [`super::Placing`]), a barrier answered ([`Seam::barrier`], with the view's fence: the run and
+//! the view's number, so that the handle lets in no placement of an older view from then on and
+//! waits for those it let in, #144 S2-4b, owner's decision Q402 a), then one linearizable read of
 //! the nodes and the instances; the lead token is compared after the read. A barrier's success
-//! does not prove the lead: the read (a read index) and the token comparison do.
+//! does not prove the lead: the read (a read index) and the token comparison do. Every call goes
+//! through the scheduling caller's handle.
 //!
 //! It stops being settled when its feed lags or ends, when a placement's answer was unknown, when
 //! a pass was dropped with writes in flight, or when it did not reach a pass's confirmation in
@@ -18,7 +21,7 @@
 //! scheduler says of itself is told to the API through [`torngat_seam::SchedulerStatusHandle`]
 //! (`status.scheduler`).
 //!
-//! [`Store::barrier`]: torngat_store::Store::barrier
+//! [`Seam::barrier`]: torngat_seam::Seam::barrier
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,12 +31,13 @@ use std::time::{Duration, Instant};
 use torngat_api::Name;
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::node::{Node, NodePhase, SchedulerRunState, SchedulerStatus};
-use torngat_store::{Event, Key, LeadToken, Prefix, StoreError, Watch};
+use torngat_seam::{Fence, Watch};
+use torngat_store::{Event, Key, LeadToken, Prefix, StoreError};
 use uuid::Uuid;
 
 use super::{ScheduleError, Tally, node_of, tally_slots};
 use crate::disks::World;
-use crate::{Controller, keys};
+use crate::{Sched, keys};
 
 /// What the scheduler reads of an instance (what [`super::tally`] reads): nothing for one that
 /// does not decode, or that is neither counted on a node nor to be placed.
@@ -103,16 +107,20 @@ pub(crate) enum Why {
     Dropped,
     /// It did not reach a pass's confirmation (its own placements included) in time.
     Behind,
+    /// A placement was refused by the handle (the fence: the view is not the current one; or a
+    /// list, which is a bug) (#144 S2-4b).
+    Refused,
 }
 
 impl Why {
-    const ALL: [Why; 6] = [
+    const ALL: [Why; 7] = [
         Why::First,
         Why::Lagged,
         Why::Ended,
         Why::Unknown,
         Why::Dropped,
         Why::Behind,
+        Why::Refused,
     ];
 
     fn token(self) -> &'static str {
@@ -123,6 +131,7 @@ impl Why {
             Why::Unknown => "unknown_answer",
             Why::Dropped => "dropped_pass",
             Why::Behind => "behind",
+            Why::Refused => "refused",
         }
     }
 }
@@ -142,8 +151,8 @@ struct View {
     /// The instances whose operation is due, each gone at its completion's change.
     due: BTreeMap<Key, Due>,
     nodes_prefix: Prefix,
-    /// What a pass asks its feed to hold: every change up to this index.
-    sync: tokio::sync::watch::Sender<u64>,
+    /// What a pass asks its feed to hold: every change up to this index, by this instant.
+    sync: tokio::sync::watch::Sender<(u64, tokio::time::Instant)>,
     /// Aborted when the view is dropped.
     feed: Option<Feed>,
 }
@@ -198,7 +207,7 @@ impl Drop for Feed {
 /// barrier or read did not answer in time (counted together).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Settles {
-    by: [u64; 6],
+    by: [u64; 7],
     /// Passes whose confirmation, barrier or read failed (not `NotLeader` or `Closed`).
     pub(crate) failed: u64,
 }
@@ -519,7 +528,7 @@ struct Shared {
     hold_feed: std::sync::atomic::AtomicBool,
 }
 
-/// The scheduler's view and what goes with it, on a [`Controller`].
+/// The scheduler's view and what goes with it, on a scheduling context ([`Sched`]).
 #[derive(Clone, Default)]
 pub(crate) struct Views(Arc<Shared>);
 
@@ -612,14 +621,16 @@ impl Views {
     }
 
     /// Whether the view `number`, still settled, holds every change up to `index`, a pass's
-    /// confirmation (the changes up to it are in its watch's queue: the store queues a change
-    /// before Raft records it applied); its feed is asked to take them all, and waited for until
-    /// `by`.
+    /// confirmation; its feed is asked to take them all once its watch holds them
+    /// ([`Watch::reached`], owner's decision Q403 a: at once in one process, where the store
+    /// queues a change before Raft records it applied), and waited for until `by`.
     pub(super) async fn synced(&self, number: u64, index: u64, by: tokio::time::Instant) -> bool {
         if let Some(v) = lock(&self.0.view).as_ref().filter(|v| v.number == number) {
             v.sync.send_if_modified(|want| {
-                let ask = *want < index;
-                *want = (*want).max(index);
+                let ask = want.0 < index;
+                if ask {
+                    *want = (index, by);
+                }
                 ask
             });
         }
@@ -761,31 +772,39 @@ impl Views {
     }
 }
 
-/// Builds a settled view of `lead` (spec 4.2): watch, barrier, linearizable read, lead compared
-/// again; then starts its feed with the watch opened before the barrier. Its number. The caller
-/// has passed the gate. A test's seam is told before the watch's subscription is used and before
-/// the barrier.
-pub(super) async fn build(ctl: &Controller, lead: &LeadToken) -> Result<u64, ScheduleError> {
+/// Builds a settled view of `lead` (spec 4.2): watch, barrier (with the view's fence), linearizable
+/// read, lead compared again; then starts its feed with the watch opened before the barrier. Its
+/// number, taken before the barrier, which carries it: a build that fails leaves its number unused.
+/// The caller has passed the gate. A test's hook is told before the watch's subscription is used
+/// and before the barrier.
+pub(super) async fn build(s: &Sched, lead: &LeadToken) -> Result<u64, ScheduleError> {
     let nodes = keys::nodes()?;
     let instances = keys::all_instances()?;
-    let watch = ctl.store.watch_any(vec![nodes.clone(), instances.clone()]);
+    let watch = s
+        .seam
+        .watch_any(vec![nodes.clone(), instances.clone()])
+        .await?;
     #[cfg(test)]
-    if let Some(s) = ctl.placing.seam() {
-        s.subscribed().await;
-        s.before_write().await;
+    if let Some(h) = s.placing.hook() {
+        h.subscribed().await;
+        h.before_write().await;
     }
-    ctl.store.barrier().await?;
-    let (rows, index) = ctl.store.read_prefixes(&[nodes.clone(), instances]).await?;
-    if ctl.store.lead_token()? != *lead {
+    let shared = &s.views.0;
+    let number = shared.next.fetch_add(1, Ordering::SeqCst);
+    let fence = Fence {
+        run: s.run,
+        view: number,
+    };
+    s.seam.barrier(fence).await?;
+    let (rows, index) = s.seam.read_prefixes(&[nodes.clone(), instances]).await?;
+    if s.seam.lead_token().await? != *lead {
         return Err(StoreError::NotLeader {
-            leader: ctl.store.known_leader(),
+            leader: s.seam.view().known_leader(),
         }
         .into());
     }
-    let shared = &ctl.views.0;
-    let number = shared.next.fetch_add(1, Ordering::SeqCst);
     let index = index.unwrap_or(0);
-    let (sync, asked) = tokio::sync::watch::channel(index);
+    let (sync, asked) = tokio::sync::watch::channel((index, tokio::time::Instant::now()));
     let mut view = View {
         number,
         lead: *lead,
@@ -823,15 +842,16 @@ pub(super) async fn build(ctl: &Controller, lead: &LeadToken) -> Result<u64, Sch
 }
 
 /// The feed of the view `number`: applies each group of changes as it comes, in order, and
-/// publishes its index; asked by a pass to hold every change up to an index, takes what its watch
-/// has queued and publishes that index. On a lag or an end of its watch, marks its view not
-/// settled and ends. It makes no store call. It ends when its view is replaced or dropped
-/// (aborted, or at its next group).
+/// publishes its index; asked by a pass to hold every change up to an index by an instant, waits
+/// until its watch holds them ([`Watch::reached`]), takes what its watch has queued and publishes
+/// that index. On a lag or an end of its watch, or a watch that does not reach the index asked in
+/// time, marks its view not settled and ends. It makes no store call. It ends when its view is
+/// replaced or dropped (aborted, or at its next group).
 async fn feed(
     shared: Weak<Shared>,
     number: u64,
     mut watch: Watch,
-    mut asked: tokio::sync::watch::Receiver<u64>,
+    mut asked: tokio::sync::watch::Receiver<(u64, tokio::time::Instant)>,
 ) {
     loop {
         // Both are cancel-safe: a group not taken stays queued.
@@ -851,6 +871,11 @@ async fn feed(
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // Asked to hold every change up to `index`: once the watch holds them.
+        let reached = match index {
+            Some((index, by)) => watch.reached(index, by).await.is_ok(),
+            None => true,
+        };
         let Some(shared) = shared.upgrade() else {
             return;
         };
@@ -862,6 +887,8 @@ async fn feed(
         match got {
             Some(Ok(group)) => view.apply(&group),
             Some(Err(e)) => end = Some(e),
+            // Not reached in time, or the watch could not say: as a feed that lags.
+            None if !reached => end = Some(StoreError::WatchLagged),
             None => {
                 // Every change up to `index` is queued: taken, it is all applied.
                 while let Some(got) = watch.try_next_group() {
@@ -874,7 +901,7 @@ async fn feed(
                     }
                 }
                 if end.is_none()
-                    && let Some(index) = index
+                    && let Some((index, _)) = index
                 {
                     view.index = view.index.max(index);
                 }

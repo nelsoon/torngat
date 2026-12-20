@@ -42,7 +42,8 @@
 //! get, no operation that uses a key or signs, one question to the controller program
 //! ([`SchedulingQuestions`], owner's decision Q459 a), and three calls of its own,
 //! [`Seam::lead_token`], [`Seam::barrier`] and [`Seam::transact_in`], the last two behind a fence
-//! ([`Fence`], Q402 a). No production code holds it before S2-4b; its socket is S2-5d-3's.
+//! ([`Fence`], Q402 a). The controller's scheduling code runs on it since S2-4b; its socket is
+//! S2-5d-3's.
 
 #![forbid(unsafe_code)]
 
@@ -435,10 +436,12 @@ impl Seam {
 
     /// The scheduling program's handle on `store` (#144 S2-4): its own lists, no local get, no
     /// operation that uses a key or signs, and three calls of its own, [`Seam::lead_token`],
-    /// [`Seam::barrier`] and [`Seam::transact_in`], behind one fence ([`Fence`]) its clones
-    /// share. One per store per process.
+    /// [`Seam::barrier`] and [`Seam::transact_in`], behind one fence ([`Fence`]). One fence per
+    /// store per process: every scheduling handle made on `store` while another lives shares it,
+    /// its clones and a handle made apart alike (#144 S2-4b).
     pub fn scheduling(store: Store) -> Self {
-        Self::here(Caller::Scheduling, store, None, Some(Arc::default()))
+        let fence = fence::Table::of(&store);
+        Self::here(Caller::Scheduling, store, None, Some(fence))
     }
 
     /// The second form: the serving program's handle over the seam's `client`. It checks no list

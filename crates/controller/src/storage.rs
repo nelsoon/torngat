@@ -20,11 +20,11 @@ use torngat_api::storage::{
 };
 use torngat_api::{Name, Scope};
 use torngat_seam::Seam;
-use torngat_store::{Key, Kv, Precondition, Store, StoreError, Versioned};
+use torngat_store::{Key, Kv, Precondition, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::scheduler::{ScheduleError, list_all};
-use crate::{Controller, keys, volume_keys};
+use crate::{Sched, keys};
 
 /// Retries for compare-and-swap loops.
 const CAS_RETRIES: usize = 8;
@@ -105,11 +105,11 @@ pub(crate) async fn get<T: DeserializeOwned>(
 
 /// Every object under a prefix, with what was stored. `None` if one does not decode.
 pub(crate) async fn all<T: DeserializeOwned>(
-    store: &impl Kv,
+    kv: &impl Kv,
     prefix: &torngat_store::Prefix,
 ) -> Result<Option<Vec<(T, Versioned)>>, ScheduleError> {
     let mut out = Vec::new();
-    for (k, v) in list_all(store, prefix).await? {
+    for (k, v) in list_all(kv, prefix).await? {
         match serde_json::from_slice(&v.value) {
             Ok(o) => out.push((o, v)),
             Err(e) => {
@@ -150,34 +150,33 @@ fn volume_key(v: &Volume) -> Result<Key, torngat_store::KeyError> {
 /// Gives a pending volume a pool, on `node` if set (by name and id: a pool is on the node only
 /// while it holds that node's id, #181): for a volume's first use by an instance there.
 pub async fn place_volume(
-    ctl: &Controller,
+    s: &Sched,
     scope: &Scope,
     name: &Name,
     uid: Uuid,
     node: Option<(&Name, Uuid)>,
 ) -> Result<Volume, PlaceError> {
-    let store = &ctl.store;
+    let kv = &s.seam;
     let key = keys::volume(scope, name)?;
-    let (volume, rev) = get::<Volume>(store, &key)
-        .await?
-        .ok_or(PlaceError::NotFound)?;
+    let (volume, rev) = get::<Volume>(kv, &key).await?.ok_or(PlaceError::NotFound)?;
     if volume.metadata.uid != uid {
         return Err(PlaceError::NotFound);
     }
     if volume.metadata.delete_time.is_some() || volume.status.phase != VolumePhase::Pending {
         return Err(PlaceError::NotPending);
     }
-    // A uid brought back by racing creates: its key is gone.
-    if volume_keys::is_destroyed(store, uid).await? {
+    // A uid brought back by racing creates: its key is gone. Asked of the controller program
+    // (owner's decision Q459 a): the scheduling caller reads no key record.
+    if s.seam.volume_key_destroyed(uid).await? {
         return Err(PlaceError::Destroyed);
     }
     let no_room = || PlaceError::NoRoom(node.map(|(n, _)| n.clone()));
-    let (t, _) = get::<VolumeType>(store, &keys::volume_type(&volume.spec.volume_type)?)
+    let (t, _) = get::<VolumeType>(kv, &keys::volume_type(&volume.spec.volume_type)?)
         .await?
         .ok_or_else(no_room)?;
     let mut best: Option<(u64, StoragePool)> = None;
     for p in &t.spec.pools {
-        let Some((pool, _)) = get::<StoragePool>(store, &keys::storage_pool(p)?).await? else {
+        let Some((pool, _)) = get::<StoragePool>(kv, &keys::storage_pool(p)?).await? else {
             continue;
         };
         let elsewhere = node.is_some_and(|on| {
@@ -206,7 +205,7 @@ pub async fn place_volume(
     });
     placing.status.granted_bytes = placing.spec.size_bytes();
     placing.metadata.etag = None;
-    match store
+    match kv
         .put(
             key,
             serde_json::to_vec(&placing)?,
@@ -218,7 +217,7 @@ pub async fn place_volume(
         Err(StoreError::PreconditionFailed { .. }) => return Err(PlaceError::Conflict),
         Err(e) => return Err(e.into()),
     }
-    match finish_placing(store, &placing).await? {
+    match finish_placing(kv, &placing).await? {
         Some(v) if v.status.phase == VolumePhase::Placed => Ok(v),
         Some(_) => Err(PlaceError::Conflict),
         None => Err(PlaceError::NotFound),
@@ -233,20 +232,20 @@ fn placing_on(v: &Volume, uid: Uuid, pool: &PoolRef) -> bool {
 }
 
 /// Reserves the space of a volume that names its pool, or takes the pool back if there is none.
-async fn finish_placing(store: &Store, volume: &Volume) -> Result<Option<Volume>, PlaceError> {
+async fn finish_placing(kv: &impl Kv, volume: &Volume) -> Result<Option<Volume>, PlaceError> {
     let Some(pool_ref) = volume.status.pool.clone() else {
         return Ok(Some(volume.clone()));
     };
     let uid = volume.metadata.uid;
     let vkey = volume_key(volume)?;
     // `volume` may be an old read.
-    let volume = match get::<Volume>(store, &vkey).await? {
+    let volume = match get::<Volume>(kv, &vkey).await? {
         Some((v, _)) if placing_on(&v, uid, &pool_ref) => v,
         other => return Ok(other.map(|(v, _)| v)),
     };
     let pool_key = keys::storage_pool(&pool_ref.name)?;
     let mut refused = false;
-    let reserved = modify(store, &pool_key, |p: &mut StoragePool| {
+    let reserved = modify(kv, &pool_key, |p: &mut StoragePool| {
         refused = p.metadata.uid != pool_ref.uid || p.metadata.delete_time.is_some();
         if refused {
             return false;
@@ -260,7 +259,7 @@ async fn finish_placing(store: &Store, volume: &Volume) -> Result<Option<Volume>
     })
     .await?;
     let refused = refused || reserved.is_none();
-    modify(store, &vkey, |v: &mut Volume| {
+    modify(kv, &vkey, |v: &mut Volume| {
         if !placing_on(v, uid, &pool_ref) {
             return false;
         }
@@ -278,21 +277,21 @@ async fn finish_placing(store: &Store, volume: &Volume) -> Result<Option<Volume>
 }
 
 /// One pass over pools and volumes. Returns how many objects it changed.
-pub async fn storage_once(ctl: &Controller) -> Result<usize, ScheduleError> {
-    let store = &ctl.store;
+pub async fn storage_once(s: &Sched) -> Result<usize, ScheduleError> {
+    let kv = &s.seam;
     let mut changed = 0;
     // One that does not decode might hold space or a pool: then nothing is decided from the list.
-    let Some(volumes) = all::<Volume>(store, &keys::all_volumes()?).await? else {
+    let Some(volumes) = all::<Volume>(kv, &keys::all_volumes()?).await? else {
         return Ok(0);
     };
-    let Some(types) = all::<VolumeType>(store, &keys::volume_types()?).await? else {
+    let Some(types) = all::<VolumeType>(kv, &keys::volume_types()?).await? else {
         return Ok(0);
     };
     // Before the volumes are read again: see `sweep`.
-    let Some(pools) = all::<StoragePool>(store, &keys::storage_pools()?).await? else {
+    let Some(pools) = all::<StoragePool>(kv, &keys::storage_pools()?).await? else {
         return Ok(0);
     };
-    let nodes = crate::node_refs::node_uids(store).await?;
+    let nodes = crate::node_refs::node_uids(kv).await?;
     for (p, v) in &pools {
         let in_use = types
             .iter()
@@ -305,13 +304,13 @@ pub async fn storage_once(ctl: &Controller) -> Result<usize, ScheduleError> {
             Err(()) if p.metadata.delete_time.is_none() => continue,
             Err(()) => None,
         };
-        changed += usize::from(pool_step(store, p, v.revision, in_use, off).await?);
+        changed += usize::from(pool_step(kv, p, v.revision, in_use, off).await?);
     }
 
     for (v, _) in &volumes {
         let step = match v.status.phase {
-            VolumePhase::Placing => finish_placing(store, v).await.map(|_| false),
-            VolumePhase::Placed | VolumePhase::Ready => grow(store, v).await,
+            VolumePhase::Placing => finish_placing(kv, v).await.map(|_| false),
+            VolumePhase::Placed | VolumePhase::Ready => grow(kv, v).await,
             _ => Ok(false),
         };
         match step {
@@ -320,7 +319,7 @@ pub async fn storage_once(ctl: &Controller) -> Result<usize, ScheduleError> {
             Err(e) => tracing::warn!(volume = %v.metadata.uid, error = %e, "volume step failed"),
         }
     }
-    changed += sweep(store, &pools).await?;
+    changed += sweep(kv, &pools).await?;
     Ok(changed)
 }
 
@@ -335,7 +334,7 @@ fn names(v: &Volume, p: &StoragePool) -> bool {
 /// Claims a new pool for its node, or removes a deleted one that its node released and that
 /// nothing uses. A pool on no node (`off`: why, #181) is not claimed: its status says why.
 async fn pool_step(
-    store: &Store,
+    kv: &impl Kv,
     p: &StoragePool,
     rev: u64,
     in_use: bool,
@@ -348,7 +347,7 @@ async fn pool_step(
             let mut told = p.clone();
             told.status.message = Some(why.to_owned());
             told.metadata.etag = None;
-            store.put(key, serde_json::to_vec(&told)?, pre).await
+            kv.put(key, serde_json::to_vec(&told)?, pre).await
         } else if p.status.claimed || off.is_some() {
             return Ok(false);
         } else {
@@ -357,12 +356,12 @@ async fn pool_step(
             let mut claimed = p.clone();
             claimed.status.claimed = true;
             claimed.metadata.etag = None;
-            store.put(key, serde_json::to_vec(&claimed)?, pre).await
+            kv.put(key, serde_json::to_vec(&claimed)?, pre).await
         }
     } else if p.status.claimed || !p.status.reservations.is_empty() || in_use {
         return Ok(false);
     } else {
-        store.delete(key, pre).await
+        kv.delete(key, pre).await
     };
     match res {
         Ok(_) => Ok(true),
@@ -372,7 +371,7 @@ async fn pool_step(
 }
 
 /// Grows the reservation, then grants the size.
-async fn grow(store: &Store, v: &Volume) -> Result<bool, PlaceError> {
+async fn grow(kv: &impl Kv, v: &Volume) -> Result<bool, PlaceError> {
     let want = v.spec.size_bytes();
     let Some(pool_ref) = &v.status.pool else {
         return Ok(false);
@@ -383,7 +382,7 @@ async fn grow(store: &Store, v: &Volume) -> Result<bool, PlaceError> {
     let uid = v.metadata.uid;
     let mut ok = false;
     modify(
-        store,
+        kv,
         &keys::storage_pool(&pool_ref.name)?,
         |p: &mut StoragePool| {
             if p.metadata.uid != pool_ref.uid {
@@ -401,7 +400,7 @@ async fn grow(store: &Store, v: &Volume) -> Result<bool, PlaceError> {
     if !ok {
         return Ok(false);
     }
-    let granted = modify(store, &volume_key(v)?, |cur: &mut Volume| {
+    let granted = modify(kv, &volume_key(v)?, |cur: &mut Volume| {
         // Only for the size that was reserved. Taken back meanwhile, the reservation stays larger
         // until the volume is deleted.
         if cur.metadata.uid != uid
@@ -451,8 +450,8 @@ async fn remove_volume(
 /// Releases reservations of volumes that no longer name the pool. The pools were read before the
 /// volumes are read here: a reservation is only made after its volume names the pool, so any
 /// reservation in that read belongs to a volume that this read shows, unless it is gone.
-async fn sweep(store: &Store, pools: &[(StoragePool, Versioned)]) -> Result<usize, ScheduleError> {
-    let Some(volumes) = all::<Volume>(store, &keys::all_volumes()?).await? else {
+async fn sweep(kv: &impl Kv, pools: &[(StoragePool, Versioned)]) -> Result<usize, ScheduleError> {
+    let Some(volumes) = all::<Volume>(kv, &keys::all_volumes()?).await? else {
         return Ok(0);
     };
     let mut holders: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
@@ -481,7 +480,7 @@ async fn sweep(store: &Store, pools: &[(StoragePool, Versioned)]) -> Result<usiz
         swept.metadata.etag = None;
         let key = keys::storage_pool(&p.metadata.name)?;
         let pre = Precondition::Revision(stored.revision);
-        match store.put(key, serde_json::to_vec(&swept)?, pre).await {
+        match kv.put(key, serde_json::to_vec(&swept)?, pre).await {
             Ok(_) => {
                 tracing::info!(pool = %p.metadata.name, count = gone.len(), "reservations released");
                 released += gone.len();
@@ -774,13 +773,13 @@ pub(crate) fn type_for_node(mut t: VolumeType) -> Option<Vec<u8>> {
 /// full read: what the node index ([`crate::node_index`]) must always equal (its tests' oracle).
 #[cfg(test)]
 pub(crate) async fn assigned_storage(
-    store: &Store,
+    kv: &impl Kv,
     node: &Name,
 ) -> Result<AssignedStorage, ScheduleError> {
-    let pools = all::<StoragePool>(store, &keys::storage_pools()?)
+    let pools = all::<StoragePool>(kv, &keys::storage_pools()?)
         .await?
         .ok_or_else(unreadable)?;
-    let on = crate::node_refs::node_uid(store, node).await?;
+    let on = crate::node_refs::node_uid(kv, node).await?;
     // Deleted ones too, until the node released them. On the node by its id (#181).
     let (pools, mine): (Vec<_>, BTreeSet<_>) = pools
         .into_iter()
@@ -791,7 +790,7 @@ pub(crate) async fn assigned_storage(
         })
         .map(|(p, v)| (v.value, p.metadata.uid))
         .unzip();
-    let volumes = all::<Volume>(store, &keys::all_volumes()?)
+    let volumes = all::<Volume>(kv, &keys::all_volumes()?)
         .await?
         .ok_or_else(unreadable)?;
     let volumes = volumes
@@ -808,7 +807,7 @@ pub(crate) async fn assigned_storage(
         })
         .collect::<Vec<_>>();
     let used: BTreeSet<&Name> = volumes.iter().map(|(v, _)| &v.spec.volume_type).collect();
-    let volume_types = all::<VolumeType>(store, &keys::volume_types()?)
+    let volume_types = all::<VolumeType>(kv, &keys::volume_types()?)
         .await?
         .ok_or_else(unreadable)?
         .into_iter()

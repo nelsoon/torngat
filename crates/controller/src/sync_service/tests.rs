@@ -959,7 +959,7 @@ async fn random_history(seed: u64) {
                         )
                         .await
                         .unwrap();
-                    crate::finish_deletes_once(&ctl).await.unwrap();
+                    crate::finish_deletes_once(&ctl.sched).await.unwrap();
                     let gone = fx.store.get(&ikey(&name)).await.unwrap().is_none();
                     assert_eq!(
                         gone,

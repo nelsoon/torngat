@@ -27,7 +27,7 @@ use torngat_api::node::{Node, NodePhase, Reachability, ReachabilityState};
 use torngat_store::{Precondition, StoreError};
 
 use crate::scheduler::{ScheduleError, list_all};
-use crate::{Controller, REACHABILITY_OFFLINE_AFTER, keys};
+use crate::{REACHABILITY_OFFLINE_AFTER, Sched, keys};
 
 /// How often the leader's pass runs: a node heard again is `online` within this, a silent one
 /// `offline` within this after [`REACHABILITY_OFFLINE_AFTER`].
@@ -81,12 +81,12 @@ fn change(
 /// (see the module). Returns how many it wrote. A record changed meanwhile (its write's condition
 /// fails) is left to the next pass.
 pub async fn reachability_once(
-    ctl: &Controller,
+    s: &Sched,
     led_since: Instant,
     now: (Instant, OffsetDateTime),
 ) -> Result<usize, ScheduleError> {
     let mut written = 0;
-    for (key, v) in list_all(&ctl.store, &keys::nodes()?).await? {
+    for (key, v) in list_all(&s.seam, &keys::nodes()?).await? {
         let Ok(mut node) = serde_json::from_slice::<Node>(&v.value) else {
             tracing::debug!(key = key.as_str(), "node record does not decode");
             continue;
@@ -94,7 +94,7 @@ pub async fn reachability_once(
         if node.status.phase != NodePhase::Active {
             continue;
         }
-        let heard = ctl.live.last_heard(node.metadata.uid);
+        let heard = s.live.last_heard(node.metadata.uid);
         let stored = node.status.reachability.as_ref();
         let Some(to) = change(stored, heard, led_since, now) else {
             continue;
@@ -103,8 +103,8 @@ pub async fn reachability_once(
         node.status.reachability = Some(to);
         node.metadata.update_time = Some(now.1);
         let value = serde_json::to_vec(&node)?;
-        match ctl
-            .store
+        match s
+            .seam
             .put(key, value, Precondition::Revision(v.revision))
             .await
         {

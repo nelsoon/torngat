@@ -21,11 +21,12 @@
 
 use torngat_api::compute::{Instance, InstancePhase};
 use torngat_api::operation::Operation;
+use torngat_seam::Seam;
 use torngat_store::{Precondition, StoreError};
 
 use crate::node_refs::{NodeUids, node_uids, off};
 use crate::scheduler::{ScheduleError, list_all};
-use crate::{Controller, keys, ops};
+use crate::{Sched, keys, ops};
 
 /// Whether the delete of `i` (marked) is confirmed: it has no node, or is on no node (#181: the
 /// node record of its name is gone or holds another id, so no node is sent it; a record that does
@@ -47,14 +48,14 @@ fn confirmed(i: &Instance, nodes: &NodeUids) -> bool {
 /// One pass. Returns how many instances it removed. Each instance on its own: one whose step
 /// fails (its operation record does not decode, a store error) is tried again at the next pass,
 /// and does not hold back the others' deletes; the failures are logged once per pass.
-pub async fn finish_deletes_once(ctl: &Controller) -> Result<usize, ScheduleError> {
-    finish_deletes_then(ctl, async {}).await
+pub async fn finish_deletes_once(s: &Sched) -> Result<usize, ScheduleError> {
+    finish_deletes_then(&s.seam, async {}).await
 }
 
 /// [`finish_deletes_once`], with `between` run after the first read and before the second (a
 /// test's seam for what changes there).
 async fn finish_deletes_then(
-    ctl: &Controller,
+    seam: &Seam,
     between: impl Future<Output = ()>,
 ) -> Result<usize, ScheduleError> {
     let mut removed = 0;
@@ -64,9 +65,9 @@ async fn finish_deletes_then(
     // record that this later read sees, or that is gone by then. Read the other way, a node
     // removed and joined again after the node read would make an instance placed on its new
     // record look on no node, and its delete confirmed without the node stopping it.
-    let instances = list_all(&ctl.store, &keys::all_instances()?).await?;
+    let instances = list_all(seam, &keys::all_instances()?).await?;
     between.await;
-    let nodes = node_uids(&ctl.store).await?;
+    let nodes = node_uids(seam).await?;
     for (key, v) in instances {
         // One that does not decode is left: it may be anything.
         let Ok(inst) = serde_json::from_slice::<Instance>(&v.value) else {
@@ -75,7 +76,7 @@ async fn finish_deletes_then(
         if inst.metadata.delete_time.is_none() {
             continue;
         }
-        match finish_one(ctl, key, v.revision, &inst, &nodes).await {
+        match finish_one(seam, key, v.revision, &inst, &nodes).await {
             Ok(true) => {
                 tracing::info!(instance = %inst.metadata.uid, "deleted instance removed");
                 removed += 1;
@@ -99,7 +100,7 @@ async fn finish_deletes_then(
 /// pass that wrote it may have stopped before the removal). The operation is done first: once the
 /// object is gone, it is done; until then, a later pass removes the object. Whether it removed it.
 async fn finish_one(
-    ctl: &Controller,
+    seam: &Seam,
     key: torngat_store::Key,
     revision: u64,
     inst: &Instance,
@@ -108,7 +109,7 @@ async fn finish_one(
     let op = inst.status.pending_operation;
     let decided = confirmed(inst, nodes)
         || match op {
-            Some(id) => ops::is_done(ctl, id).await?,
+            Some(id) => ops::is_done(seam, id).await?,
             None => false,
         };
     if !decided {
@@ -122,15 +123,11 @@ async fn finish_one(
             error: None,
             message: None,
         };
-        if !ops::finish(ctl, op).await? {
+        if !ops::finish(seam, op).await? {
             return Ok(false);
         }
     }
-    match ctl
-        .store
-        .delete(key, Precondition::Revision(revision))
-        .await
-    {
+    match seam.delete(key, Precondition::Revision(revision)).await {
         Ok(_) => Ok(true),
         // Changed since it was read: the next pass looks again.
         Err(StoreError::PreconditionFailed { .. }) => Ok(false),
@@ -151,6 +148,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::Controller;
     use crate::node_index::tests::{ikey, instance, store};
 
     fn ctl(store: &Store) -> Controller {
@@ -217,7 +215,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                finish_deletes_once(&ctl).await.unwrap(),
+                finish_deletes_once(ctl.sched()).await.unwrap(),
                 0,
                 "{phase} {observed}"
             );
@@ -239,7 +237,7 @@ mod tests {
         put(deleting("a", Some("n1"), "stopped", 2, op))
             .await
             .unwrap();
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
         assert!(store.get(&ikey("a")).await.unwrap().is_none());
         assert!(op_done(&store, op).await);
         assert!(store.get(&ikey("b")).await.unwrap().is_some());
@@ -254,10 +252,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
         assert!(store.get(&ikey("c")).await.unwrap().is_none());
         assert!(op_done(&store, op2).await);
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0);
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
         store.shutdown().await.unwrap();
     }
 
@@ -307,13 +305,18 @@ mod tests {
                 .await
                 .unwrap();
         };
-        assert_eq!(finish_deletes_then(&ctl, rejoin).await.unwrap(), 1);
+        assert_eq!(
+            finish_deletes_then(&ctl.sched().seam, rejoin)
+                .await
+                .unwrap(),
+            1
+        );
         assert!(store.get(&ikey("new")).await.unwrap().is_some());
         assert!(!op_done(&store, new_op).await);
         assert!(store.get(&ikey("old")).await.unwrap().is_none());
         assert!(op_done(&store, old_op).await);
         // The next pass reads it, on the node's new record: not stopped, so it stays.
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0);
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
         assert!(store.get(&ikey("new")).await.unwrap().is_some());
         assert!(!op_done(&store, new_op).await);
         store.shutdown().await.unwrap();
@@ -344,7 +347,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0);
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
         assert!(store.get(&ikey("a")).await.unwrap().is_some());
         assert!(!op_done(&store, op).await);
         // The controls, its record readable: of its own node, not confirmed (still running);
@@ -356,12 +359,20 @@ mod tests {
             .put(nkey.clone(), record(own), Precondition::None)
             .await
             .unwrap();
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0, "its own node");
+        assert_eq!(
+            finish_deletes_once(ctl.sched()).await.unwrap(),
+            0,
+            "its own node"
+        );
         store
             .put(nkey.clone(), record(Uuid::now_v7()), Precondition::None)
             .await
             .unwrap();
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1, "another id");
+        assert_eq!(
+            finish_deletes_once(ctl.sched()).await.unwrap(),
+            1,
+            "another id"
+        );
         assert!(store.get(&ikey("a")).await.unwrap().is_none());
         assert!(op_done(&store, op).await);
         let op = Uuid::now_v7();
@@ -374,7 +385,7 @@ mod tests {
             .await
             .unwrap();
         store.delete(nkey, Precondition::None).await.unwrap();
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1, "gone");
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1, "gone");
         assert!(store.get(&ikey("b")).await.unwrap().is_none());
         assert!(op_done(&store, op).await);
         store.shutdown().await.unwrap();
@@ -406,7 +417,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
         assert!(store.get(&ikey("a")).await.unwrap().is_some());
         assert!(store.get(&ikey("b")).await.unwrap().is_none());
         assert!(op_done(&store, good).await);
@@ -447,7 +458,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0, "not decided");
+        assert_eq!(
+            finish_deletes_once(ctl.sched()).await.unwrap(),
+            0,
+            "not decided"
+        );
         store
             .put(
                 keys::operation(op).unwrap(),
@@ -456,7 +471,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
         assert!(store.get(&ikey("a")).await.unwrap().is_none());
         store.shutdown().await.unwrap();
     }
@@ -515,7 +530,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(finish_deletes_once(&ctl(&first)).await.unwrap(), 0);
+        assert_eq!(finish_deletes_once(ctl(&first).sched()).await.unwrap(), 0);
         // The node's report, through the same leader.
         first
             .put(
@@ -531,7 +546,7 @@ mod tests {
         let end = tokio::time::Instant::now() + Duration::from_secs(30);
         // Until the new leader serves (its first reads can be refused while it takes over).
         loop {
-            match finish_deletes_once(&ctl(&next)).await {
+            match finish_deletes_once(ctl(&next).sched()).await {
                 Ok(1) => break,
                 r => assert!(tokio::time::Instant::now() < end, "never finished: {r:?}"),
             }
