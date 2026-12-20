@@ -5,10 +5,14 @@
 //! Each runs to its end in a task of its own and holds its place among the calls in flight until
 //! its answer is sent, also when its caller went away (Q413 a): a join, a removal or a key's
 //! release is never cut half-done by a caller that left. A refusal is inside the answer
-//! (`OpFailure`), never a status: `FAILED_PRECONDITION` is the protocol number's refusal only,
-//! which the client takes as a fault its program ends on
+//! (`OpFailure`), never a status: `FAILED_PRECONDITION` is the gate's refusal of the protocol
+//! number or of the store only, which the client takes as a fault its program ends on
 //! (`no_operation_answers_failed_precondition_as_a_status`). An answer that holds a volume's key
 //! erases it when dropped, sent or not (`torngat_proto::seam::v1::VolumeKeyAnswer`).
+//!
+//! The eight of S2-3c (#144 S2-5d: the six on member records, `AdminKeys.Replace`, `Level.Hold`)
+//! are plain functions of the handle like the three of S2-2: no rule and no list here, and no time
+//! taken from the request (the handle stamps the controller program's clock).
 //!
 //! `Backup.Make` is one at a time on the socket ([`crate::bounds::BACKUPS`]): a second is
 //! answered `failed { conflict }` with the API's own text ([`crate::BACKUP_BUSY`]). Its task holds
@@ -201,6 +205,90 @@ impl v1::operations_server::Operations for Ops {
                     .await
                     .to_wire()
             },
+        )
+        .await
+    }
+
+    async fn members_create(
+        &self,
+        r: Request<v1::MemberCreateRequest>,
+    ) -> Result<Response<v1::MemberIdAnswer>, Status> {
+        self.op(r, Wire::from_wire, |seam, (node, kind)| async move {
+            seam.member_create(&node, kind).await.to_wire()
+        })
+        .await
+    }
+
+    async fn members_mark_removing(
+        &self,
+        r: Request<v1::MemberKindRequest>,
+    ) -> Result<Response<v1::MemberRecordAnswer>, Status> {
+        self.op(r, Wire::from_wire, |seam, (id, kind)| async move {
+            seam.member_mark_removing(id, kind).await.to_wire()
+        })
+        .await
+    }
+
+    async fn members_renew(
+        &self,
+        r: Request<v1::NodeRequest>,
+    ) -> Result<Response<v1::MemberRenewAnswer>, Status> {
+        self.op(r, wire::node_from_wire, |seam, node| async move {
+            seam.member_renew(&node).await.to_wire()
+        })
+        .await
+    }
+
+    async fn members_set_address(
+        &self,
+        r: Request<v1::MemberAddressRequest>,
+    ) -> Result<Response<v1::MemberRecordAnswer>, Status> {
+        self.op(r, Wire::from_wire, |seam, (id, address)| async move {
+            seam.member_set_address(id, address).await.to_wire()
+        })
+        .await
+    }
+
+    async fn members_make_controller(
+        &self,
+        r: Request<v1::MemberRequest>,
+    ) -> Result<Response<v1::MemberRecordAnswer>, Status> {
+        self.op(
+            r,
+            |m| Ok(m.id),
+            |seam, id| async move { seam.member_make_controller(id).await.to_wire() },
+        )
+        .await
+    }
+
+    async fn members_end_wait(
+        &self,
+        r: Request<v1::MemberEndWaitRequest>,
+    ) -> Result<Response<v1::MemberEndWaitAnswer>, Status> {
+        self.op(r, Wire::from_wire, |seam, (node, id, ending)| async move {
+            seam.member_end_wait(&node, id, ending).await.to_wire()
+        })
+        .await
+    }
+
+    async fn admin_keys_replace(
+        &self,
+        r: Request<v1::AdminKeysReplaceRequest>,
+    ) -> Result<Response<v1::OpAnswer>, Status> {
+        self.op(r, Wire::from_wire, |seam, (keys, revision)| async move {
+            seam.replace_admin_keys(&keys, revision).await.to_wire()
+        })
+        .await
+    }
+
+    async fn level_hold(
+        &self,
+        r: Request<v1::LevelHoldRequest>,
+    ) -> Result<Response<v1::LevelAnswer>, Status> {
+        self.op(
+            r,
+            |m| Ok(m.hold),
+            |seam, hold| async move { seam.set_level_hold(hold).await.to_wire() },
         )
         .await
     }

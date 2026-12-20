@@ -4,13 +4,14 @@
 //! It holds no list and no rule of its own: every call becomes a call of the handle it is given
 //! ([`Seam`]), whose checks are the ones a call in one process meets
 //! (`the_server_holds_no_list_and_no_rule`). What it adds is the socket's: the caller made at the
-//! edge (the socket, the kernel's credentials: [`Socket`]); the protocol number and the calls the
-//! caller may make, both checked before a body is decoded ([`Gate`]); the bounds per caller
-//! ([`crate::bounds`]), each call's place held until its answer is sent ([`Place`]); the watch's
-//! ordering ([`watch`]); and the rule for a call whose caller went away (owner's decision Q413 a):
-//! a write or an operation runs to its end and holds its place until then; a read stops.
+//! edge (the socket, the kernel's credentials: [`Socket`]); the protocol number, the calls the
+//! caller may make and the store the client was described, all checked before a body is decoded
+//! ([`Gate`]); the bounds per caller ([`crate::bounds`]), each call's place held until its answer
+//! is sent ([`Place`]); the watch's ordering ([`watch`]); and the rule for a call whose caller went
+//! away (owner's decision Q413 a): a write or an operation runs to its end and holds its place
+//! until then; a read stops.
 //!
-//! The scheduling caller, its calls and its socket are S2-5d's.
+//! The scheduling caller, its calls and its socket come after S2-4, which gives it its lists.
 
 mod operations;
 mod socket;
@@ -34,7 +35,10 @@ use torngat_members::leader::{ReadIndexed, Records};
 use torngat_proto::http2::{
     MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS, MAX_PENDING_ACCEPT_RESETS,
 };
-use torngat_proto::seam::{MAX_MESSAGE_BYTES, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, v1};
+use torngat_proto::seam::{
+    MAX_MESSAGE_BYTES, OTHER_STORE, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, SEAM_STORE_HEADER,
+    store_header, v1,
+};
 use torngat_store::{ClusterUid, Key, Prefix, StoreError, Unconfirmed};
 
 pub use socket::{DIRECTORY_MODE, SOCKET_MODE, SOCKET_NAME, Socket};
@@ -89,11 +93,19 @@ pub const SERVING_CALLS: &[&[&str]] = &[
         "ServerCertificate",
         "VolumeKey",
         "BackupMake",
+        "MembersCreate",
+        "MembersMarkRemoving",
+        "MembersRenew",
+        "MembersSetAddress",
+        "MembersMakeController",
+        "MembersEndWait",
+        "AdminKeysReplace",
+        "LevelHold",
     ],
 ];
 
 /// The calls the scheduling program will make (`seam.proto`; its socket and its own calls come
-/// in S2-5d): no serving-only call of `Store`, no operation.
+/// after S2-4): no serving-only call of `Store`, no operation.
 pub const SCHEDULING_CALLS: &[&[&str]] = &[SHARED_CALLS];
 
 /// The calls a caller may make, by gRPC path.
@@ -351,7 +363,10 @@ impl Server {
         stop: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), tonic::transport::Error> {
         let mut stopped = self.stopping.subscribe();
-        let gate = Gate { calls: self.calls };
+        let gate = Gate {
+            calls: self.calls,
+            store: store_header(self.cluster.as_bytes(), self.seam.view().id()).into(),
+        };
         let grace = self.grace;
         let call_within = self.call_within;
         let bound = socket.bound();
@@ -373,7 +388,10 @@ impl Server {
             .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
             .timeout(call_within)
             .max_concurrent_streams(STREAMS)
-            .layer(tower::layer::layer_fn(move |inner| Gated { inner, gate }))
+            .layer(tower::layer::layer_fn(move |inner| Gated {
+                inner,
+                gate: gate.clone(),
+            }))
             .add_service(service)
             .add_service(operations)
             .serve_with_incoming_shutdown(incoming, async move {
@@ -409,22 +427,31 @@ impl Server {
     }
 }
 
-/// The checks made on a call's head, before its body is decoded: the protocol number
-/// (`FAILED_PRECONDITION` with the server's number) and a call the caller may make
-/// (`PERMISSION_DENIED`).
-#[derive(Debug, Clone, Copy)]
+/// The one call made before the client knows the store: it names none.
+const DESCRIBE: &str = "/torngat.seam.v1.Store/Describe";
+
+/// The checks made on a call's head, before its body is decoded, in this order: the protocol
+/// number (`FAILED_PRECONDITION` with the server's number), a call the caller may make
+/// (`PERMISSION_DENIED`), and, on every call but `Describe`, the store the client was described
+/// (`FAILED_PRECONDITION`, its message beginning with [`OTHER_STORE`]).
+#[derive(Debug, Clone)]
 struct Gate {
     calls: &'static [&'static [&'static str]],
+    /// This server's store, as [`store_header`] writes it.
+    store: Arc<str>,
+}
+
+/// A refusal the client's program ends on (the protocol number's, the store's): the one status
+/// of this code the server gives (`no_operation_answers_failed_precondition_as_a_status`).
+fn ends_the_client(message: String) -> Status {
+    Status::failed_precondition(message)
 }
 
 impl Gate {
     fn refusal<B>(&self, request: &http::Request<B>) -> Option<Status> {
-        let number = request
-            .headers()
-            .get(SEAM_PROTOCOL_HEADER)
-            .and_then(|v| v.to_str().ok());
-        if number != Some(SEAM_PROTOCOL.to_string().as_str()) {
-            return Some(Status::failed_precondition(format!(
+        let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
+        if header(SEAM_PROTOCOL_HEADER) != Some(SEAM_PROTOCOL.to_string().as_str()) {
+            return Some(ends_the_client(format!(
                 "this seam server speaks protocol {SEAM_PROTOCOL} only"
             )));
         }
@@ -433,6 +460,12 @@ impl Gate {
             return Some(Status::permission_denied(
                 "a call this socket's caller may not make",
             ));
+        }
+        if path != DESCRIBE && header(SEAM_STORE_HEADER) != Some(&*self.store) {
+            return Some(ends_the_client(format!(
+                "{OTHER_STORE}this seam server serves {}",
+                self.store
+            )));
         }
         None
     }
@@ -616,6 +649,7 @@ impl v1::store_server::Store for Handler {
             node: self.0.seam.node().map(ToString::to_string),
             ca_certificate_pem: self.0.ca_certificate_pem.clone(),
             election_timeout_max_ms: millis(view.election_timeout_max()),
+            signs: self.0.seam.renews_certificates().is_ok(),
         }))
     }
 

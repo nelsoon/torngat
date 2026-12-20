@@ -2793,11 +2793,12 @@ fn the_scan_reads_every_root() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Spec test 4, H12 (#144 S2-5c): the methods of the seam's `Operations` service are exactly the
-/// operations on the wire, each one of [`OPERATIONS`] (`Join.*` stands for the join's five); and
-/// what [`OPERATIONS`] has that the wire does not is exactly the list below, each with the step
-/// that adds it. The names on the wire are `crates/proto/tests/seam_protocol.rs`'s pinned list,
-/// which also refuses a call that names voters, learners, the lead or a snapshot.
+/// Spec test 4, H12 (#144 S2-5c, S2-5d): the methods of the seam's `Operations` service are exactly
+/// the operations on the wire, each one of [`OPERATIONS`] (`Join.*` stands for the join's five,
+/// `Members.*` for the six on member records); and what [`OPERATIONS`] has that the wire does not
+/// is exactly the list below, each with the step that adds it. The names on the wire are
+/// `crates/proto/tests/seam_protocol.rs`'s pinned list, which also refuses a call that names
+/// voters, learners, the lead or a snapshot.
 #[test]
 fn the_list_of_operations_is_pinned() {
     const ON_THE_WIRE: &[&str] = &[
@@ -2814,14 +2815,17 @@ fn the_list_of_operations_is_pinned() {
         "Server.Certificate",
         "Volume.Key",
         "Backup.Make",
+        "Members.Create",
+        "Members.MarkRemoving",
+        "Members.Renew",
+        "Members.SetAddress",
+        "Members.MakeController",
+        "Members.EndWait",
+        "AdminKeys.Replace",
+        "Level.Hold",
     ];
     /// Not on the wire yet, and the step that puts each there.
-    const NOT_YET: &[(&str, &str)] = &[
-        ("AdminKeys.Replace", "S2-5d"),
-        ("Level.Hold", "S2-5d"),
-        ("Members.*", "S2-5d"),
-        ("Node.ProveBoot", "after S2-4, a service of its own"),
-    ];
+    const NOT_YET: &[(&str, &str)] = &[("Node.ProveBoot", "after S2-4, a service of its own")];
     let proto = std::fs::read_to_string(root().join("crates/proto/proto/seam.proto")).unwrap();
     let start = proto.find("service Operations {").unwrap();
     let body = &proto[start..start + proto[start..].find("\n}").unwrap()];
