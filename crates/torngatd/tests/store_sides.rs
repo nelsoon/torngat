@@ -533,9 +533,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 // digest of a public key), and it writes no
 // identity (a renewal token and a node's deletion are `Node.RenewalToken` and `Node.Remove`).
 // The scheduling side's are what the code does today, not what the seam will allow (S2-4 moves
-// its calls): it reads `keys/volumes` (whether a volume's key was destroyed) and writes
-// `platform/providernetworks` (address allocations). `platform/volumetypes` in SCHEDULING_WRITES
-// is the scan's over-count (read only, in functions that write).
+// its calls): it reads `keys/volumes` (whether a volume's key was destroyed). Since #144 S2-4n it
+// writes no provider network: an address is given in the network's allocation record, under
+// `network/`, and the provider network's key is only in the transaction's condition, made by a
+// function that reads (`interfaces::pool_of`). `platform/volumetypes` in SCHEDULING_WRITES is the
+// scan's over-count (read only, in functions that write).
 
 /// Functions of the serving or the scheduling side that call a method of the store that touches
 /// keys and name no key: the key comes from a parameter or a value, or the call reads every key,
@@ -748,7 +750,6 @@ const SCHEDULING_WRITES: &[&str] = &[
     "network",
     "ops",
     "platform/nodes",
-    "platform/providernetworks",
     "platform/roleremovals",
     "platform/storagepools",
     "platform/volumetypes",

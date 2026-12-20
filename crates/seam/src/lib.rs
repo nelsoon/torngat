@@ -49,6 +49,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod allocations;
 pub mod bounds;
 pub mod client;
 mod fence;

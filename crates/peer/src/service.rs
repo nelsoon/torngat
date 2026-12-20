@@ -1,7 +1,9 @@
 //! The handlers of the peer listener. Each one runs after [`crate::auth::Gate`] authorized its
 //! caller; it checks the envelope ([`Authority::check_envelope`]), then that the openraft request
-//! names the caller as its leader or candidate, then (an append, a snapshot) what Raft would
-//! assert on or the store would refuse, before Raft sees it.
+//! names the caller as its leader or candidate, with a vote at most [`Limits::term_jump`] above
+//! this replica's term, any from its named or introduced leader while it is joining
+//! ([`crate::trust::request_term`]), then (an append, a snapshot) what Raft would assert on or the
+//! store would refuse, before Raft sees it.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -26,7 +28,8 @@ use torngat_proto::peer::v1::{
 };
 use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 
-use crate::auth::{Authority, Caller, Refusal};
+use crate::auth::{Authority, Call, Caller, Refusal};
+use crate::conn::PeerConnectInfo;
 use crate::listen::Stats;
 use crate::{Form, Limits, LogLimit, Who};
 
@@ -164,6 +167,21 @@ impl PeerService {
         self.authority.store().raft()
     }
 
+    /// `vote`'s term is at most [`Limits::term_jump`] above this replica's own, read from Raft's
+    /// metrics; any from `caller` when it is the named or introduced leader of this replica while
+    /// it is joining (it has not applied its own addition: [`Authority::leads_joining`]), never
+    /// because the metrics show term 0, as they do before Raft's core has read the stored vote
+    /// ([`crate::trust::request_term`]).
+    fn term_ok(&self, caller: &Caller, vote: &VoteOf<TypeConfig>) -> Result<(), Status> {
+        let own = self.raft().metrics().borrow_watched().current_term;
+        let leads = || self.authority.leads_joining(caller);
+        if crate::trust::request_term(leads, own, vote.leader_id.term, self.limits.term_jump) {
+            Ok(())
+        } else {
+            Err(Status::invalid_argument(crate::trust::REQUEST_TERM_TOO_FAR))
+        }
+    }
+
     /// The caller, the protocol to answer in and the body of a checked request.
     fn open(&self, req: Request<RaftRequest>) -> Result<(Caller, u32, Vec<u8>), Status> {
         let caller = caller(&req)?;
@@ -235,6 +253,7 @@ impl PeerService {
         let rpc: T = decode(Form::of(protocol), &body)?;
         let v = vote(&rpc);
         sent_by(&caller, v.leader_id.node_id)?;
+        self.term_ok(&caller, v)?;
         if v.committed != leader {
             return Err(Status::invalid_argument(if leader {
                 "a hand-over whose vote is not a leader's"
@@ -259,6 +278,7 @@ impl PeerService {
         // The entries are decoded: their encoded form is not kept while Raft writes them.
         drop(body);
         sent_by(&caller, rpc.vote.leader_id.node_id)?;
+        self.term_ok(&caller, &rpc.vote)?;
         let committed = self.raft().metrics().borrow_watched().local_committed;
         crate::append::check(&rpc, committed.as_ref())?;
         let answer = self
@@ -402,6 +422,12 @@ impl PeerService {
         req: Request<Streaming<SnapshotChunk>>,
     ) -> Result<Response<RaftReply>, Status> {
         let caller = caller(&req)?;
+        // Set by the server for every connection, as the gate's caller is: refused without it.
+        let (certs, close) = req
+            .extensions()
+            .get::<PeerConnectInfo>()
+            .map(|i| (i.tls.peer_certs(), i.close.clone()))
+            .ok_or_else(|| Status::internal("call not authorized"))?;
         let mut stream = req.into_inner();
         let started = tokio::time::Instant::now();
         let first = self
@@ -434,6 +460,7 @@ impl PeerService {
         // Decoded only now, holding the slot: its membership bounded while decoding.
         let (vote, meta) = decode_head(Form::of(protocol), &first.head)?;
         sent_by(&caller, vote.leader_id.node_id)?;
+        self.term_ok(&caller, &vote)?;
         let deadline = started + self.limits.snapshot_time(total);
         // Allocated once, at the declared length.
         let mut data = Vec::with_capacity(total);
@@ -465,6 +492,19 @@ impl PeerService {
             return Err(Status::invalid_argument(
                 "a snapshot whose SHA-256 is not the one declared",
             ));
+        }
+        // The caller judged again, as the gate would judge a snapshot now: a transfer begun
+        // before its member was removed (whose connection a listener may keep, Q461 c) is not
+        // installed after. Only a removal refuses it: the gate judges a call once, when it starts
+        // (#141 spec §2.4, §4.4), so a transfer begun under an introduction that ended since runs
+        // to its end.
+        let again = self
+            .authority
+            .admit(certs.as_deref().map(Vec::as_slice), Call::Snapshot);
+        if let Err(Refusal::Removed) = again {
+            // Heard as the gate's refusal is: the kept connection then goes at the next check.
+            close.heard_removed();
+            return Err(Refusal::Removed.status());
         }
         // Read just before the install: what can move unseen is the handover to Raft's core.
         let committed = self.raft().metrics().borrow_watched().local_committed;

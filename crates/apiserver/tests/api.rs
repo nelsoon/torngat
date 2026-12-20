@@ -1792,6 +1792,149 @@ async fn call_raw(
     (status, bytes.to_vec())
 }
 
+/// Q452 a (#257): a body the API cannot read (not JSON, a value of the wrong type, an unknown
+/// variant or field, the node update's own reader) is refused `400 INVALID_ARGUMENT` with one fixed
+/// message, which repeats nothing of the body: no value, no key, no parser text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_does_not_read_is_refused_without_repeating_it() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    // Shaped as a line of a private key; not a real one.
+    let secret = "o8hBaJm3nWq7fXr2Kd9LpE5ZsYtU1vGcHx4iMbN6eQ";
+    let create = format!("{BASE}?instance_id=v");
+    let pool = format!("{POOLS}?storage_pool_id=p");
+    let cases: Vec<(&str, &str, String)> = vec![
+        ("POST", &create, format!(r#"{{"spec": "{secret}"}}"#)),
+        (
+            "POST",
+            &create,
+            format!(r#"{{"spec": {{"vcpus": "{secret}"}}}}"#),
+        ),
+        (
+            "POST",
+            &create,
+            format!(r#"{{"{secret}": 1, "spec": {{}}}}"#),
+        ),
+        // The strict reader of the stored kinds (`crud::known_only`): a valid spec and one key
+        // more.
+        (
+            "POST",
+            &pool,
+            format!(
+                r#"{{"spec": {{"node": "n1", "driver": "lvm", "source": "data", "{secret}": 1}}}}"#
+            ),
+        ),
+        ("POST", &create, format!(r#"{{"spec": {secret}"#)),
+        ("PUT", STREAMS, format!(r#"{{"streams": "{secret}"}}"#)),
+        (
+            "PUT",
+            "/v1/platform/settings/tpm",
+            format!(r#"{{"required": "{secret}"}}"#),
+        ),
+        (
+            "PATCH",
+            "/v1/platform/nodes/n1",
+            format!(r#"{{"spec": {{"roles": ["{secret}"]}}}}"#),
+        ),
+        (
+            "PATCH",
+            "/v1/platform/nodes/n1",
+            format!(r#"{{"spec": {{"{secret}": 1}}}}"#),
+        ),
+        (
+            "PATCH",
+            "/v1/platform/nodes/n1",
+            format!(r#"{{"spec": "{secret}"}}"#),
+        ),
+    ];
+    for (method, uri, body) in cases {
+        let (s, answer) = call_raw(&e.app, method, uri, body.clone().into_bytes(), true).await;
+        let v: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{method} {uri} {body}: {v}");
+        assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{v}");
+        assert_eq!(
+            v["error"]["message"],
+            "invalid request body: it is not the JSON this request takes (what was sent is not \
+             repeated)",
+            "{method} {uri} {body}"
+        );
+        // No part of the body, of 6 bytes or more, is in the answer.
+        let shown = String::from_utf8_lossy(&answer);
+        for part in body.as_bytes().windows(6) {
+            let part = String::from_utf8_lossy(part);
+            assert!(!shown.contains(&*part), "{body} answered {part:?}: {shown}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The answer of a body refused with axum's own text (no JSON content type, over the size
+/// limit, `handlers::body`): `400 INVALID_ARGUMENT`, and no part of `secret` in it (#257).
+async fn refused_without(app: &Router, req: Request<Body>, secret: &str) -> String {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let shown = String::from_utf8_lossy(&bytes).into_owned();
+    for part in secret.as_bytes().windows(6) {
+        let part = String::from_utf8_lossy(part);
+        assert!(!shown.contains(&*part), "answered {part:?}: {shown}");
+    }
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{v}");
+    v["error"]["message"].as_str().unwrap().to_owned()
+}
+
+/// #257: the two body refusals that keep axum's text (a body without the JSON content type, a
+/// body over `MAX_BODY`) repeat nothing of the body either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_refused_for_its_type_or_size_is_not_repeated() {
+    let e = env().await;
+    let secret = "o8hBaJm3nWq7fXr2Kd9LpE5ZsYtU1vGcHx4iMbN6eQ";
+    let uri = format!("{BASE}?instance_id=v");
+    let request = |content_type: &str, body: String| {
+        Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .extension(testing::admin())
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let body =
+        format!(r#"{{"spec": {{"vcpus": 2, "memory_mib": 2048}}, "labels": {{"k": "{secret}"}}}}"#);
+    let said = refused_without(&e.app, request("text/plain", body), secret).await;
+    assert!(said.contains("Content-Type"), "{said}");
+    let big = format!(
+        r#"{{"spec": {{"vcpus": 2, "memory_mib": 2048}}, "labels": {{"k": "{}"}}}}"#,
+        secret.repeat(torngat_apiserver::MAX_BODY / secret.len() + 1)
+    );
+    let said = refused_without(&e.app, request("application/json", big), secret).await;
+    assert!(said.starts_with("invalid request body:"), "{said}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// #257: a boot setting that lists a SHA-256 twice is refused, and the answer does not repeat it
+/// (it may be a key in hex sent by mistake).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_boot_signer_listed_twice_is_not_repeated() {
+    let e = env().await;
+    let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let body = json!({"required": false, "pk": [], "kek": [], "db": [hex, hex], "boot": []});
+    let (s, answer) = call_raw(
+        &e.app,
+        "PUT",
+        "/v1/platform/settings/boot",
+        body.to_string().into_bytes(),
+        true,
+    )
+    .await;
+    let shown = String::from_utf8_lossy(&answer);
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{shown}");
+    assert!(shown.contains("listed twice"), "{shown}");
+    assert!(!shown.contains(&hex[..16]), "{shown}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Where the setting is stored: the key the controllers' node index reads.
 fn node_streams_key() -> torngat_store::Key {
     torngat_store::Key::new("platform", ["settings", "nodestreams"]).unwrap()
@@ -2826,18 +2969,28 @@ async fn only_an_admin_sets_the_target_host_version() {
     assert!(v["spec"].get("host_version").is_none(), "{v}");
 
     // `null` is not "clear": the strict reader refuses the key as unknown (to clear, send the
-    // empty string).
+    // empty string). The message names no field since Q452 a (#257): it repeats nothing of the
+    // body.
     let spec = json!({"roles": ["compute"], "host_version": null});
     let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec)), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("unknown field \"host_version\""),
+    assert_eq!(
+        v["error"]["message"],
+        "invalid request body: it is not the JSON this request takes (what was sent is not \
+         repeated)",
         "{v}"
     );
+    // The control: the same change without `"host_version": null` reads.
+    let (s, v) = call(
+        &e.app,
+        "PATCH",
+        uri,
+        Some(json!({"spec": {"roles": ["compute"]}})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     // Without an etag a change of the target is refused, and the node is as it was.
     let no_etag = |spec: Value| json!({"spec": spec});
     let (s, v) = call(&e.app, "PATCH", uri, Some(no_etag(ok.clone())), true).await;
@@ -6963,6 +7116,201 @@ async fn adding_and_removing_an_admin_key_logs_the_callers_fingerprint_and_never
         .filter(|l| l.len() > 20 && !l.starts_with("---"))
     {
         assert!(!text.contains(l), "a line of the key file is in the log");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+// ---------- provider networks' allocation records (#144 S2-4n) ----------
+
+/// Makes the provider network `name` (a pool of its own `/24`) and returns it.
+async fn make_provider_network(e: &Env, name: &str, net: u8) -> Value {
+    let pool = json!({"scope": "external", "cidr": format!("198.51.{net}.0/24"),
+                      "gateway": format!("198.51.{net}.1"), "first": format!("198.51.{net}.10"),
+                      "last": format!("198.51.{net}.20")});
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        &format!("/v1/platform/providerNetworks?provider_network_id={name}"),
+        Some(json!({"spec": {"physnet": "physnet1", "vlan": u16::from(net) + 100, "pool": pool}})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+/// The allocation record of the provider network `name`, by its literal key.
+fn allocations_key(name: &str) -> torngat_store::Key {
+    torngat_store::Key::new("network", ["allocations", "provider", name]).unwrap()
+}
+
+async fn put_allocations(e: &Env, name: &str, record: Value) {
+    e.store
+        .put(
+            allocations_key(name),
+            serde_json::to_vec(&record).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+/// F: a provider network whose record holds an address is not deleted; its object (which holds
+/// none) is not what is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_network_with_addresses_in_use_is_not_deleted() {
+    let e = env().await;
+    let pn = make_provider_network(&e, "public", 100).await;
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": pn["metadata"]["uid"],
+               "allocations": {"198.51.100.10": uuid::Uuid::now_v7()}}),
+    )
+    .await;
+    let one = "/v1/platform/providerNetworks/public";
+    let (s, v) = call(&e.app, "DELETE", one, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    assert_eq!(v["error"]["message"], "public has 1 addresses in use");
+    assert_eq!(call(&e.app, "GET", one, None, true).await.0, StatusCode::OK);
+    // A record that cannot be read: refused too.
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 2, "network_uid": pn["metadata"]["uid"], "allocations": {}}),
+    )
+    .await;
+    let (s, v) = call(&e.app, "DELETE", one, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "the addresses given on public cannot be read"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// A provider network is deleted with its record, in one write: its own empty record, or the
+/// record of a network of that name deleted before (another uid), goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_provider_network_leaves_no_record() {
+    let e = env().await;
+    let pn = make_provider_network(&e, "public", 100).await;
+    make_provider_network(&e, "other", 101).await;
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": pn["metadata"]["uid"], "allocations": {}}),
+    )
+    .await;
+    put_allocations(
+        &e,
+        "other",
+        json!({"v": 1, "network_uid": uuid::Uuid::now_v7(),
+               "allocations": {"198.51.101.10": uuid::Uuid::now_v7()}}),
+    )
+    .await;
+    for name in ["public", "other"] {
+        let one = format!("/v1/platform/providerNetworks/{name}");
+        let (s, v) = call(&e.app, "DELETE", &one, None, true).await;
+        assert_eq!(s, StatusCode::OK, "{name}: {v}");
+        assert!(
+            e.store.get(&allocations_key(name)).await.unwrap().is_none(),
+            "{name}"
+        );
+        assert_eq!(
+            call(&e.app, "GET", &one, None, true).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// F: a record sits under `network/`, beside the projects' networks: a provider network's delete,
+/// which looks for the projects' networks that name it, does not read it as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_under_network_is_not_read_as_a_network_by_the_api() {
+    let e = env().await;
+    let pn = make_provider_network(&e, "public", 100).await;
+    make_provider_network(&e, "other", 101).await;
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": pn["metadata"]["uid"], "allocations": {}}),
+    )
+    .await;
+    let (s, v) = call(
+        &e.app,
+        "DELETE",
+        "/v1/platform/providerNetworks/other",
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A provider network shows in `status.allocations` its record's addresses, on a get, a list and
+/// the answer to a change; never those its stored object may still hold (where they were kept
+/// before), nor those of a record of another uid; a record that cannot be read shows none and
+/// says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_network_shows_its_allocations_from_the_record() {
+    let e = env().await;
+    let pn = make_provider_network(&e, "public", 100).await;
+    let uid = pn["metadata"]["uid"].clone();
+    let one = "/v1/platform/providerNetworks/public";
+    let list = "/v1/platform/providerNetworks";
+    // Addresses in the stored object only: not shown.
+    edit(&e.store, &["providernetworks", "public"], "platform", |v| {
+        v["status"]["allocations"] = json!({"198.51.100.15": uuid::Uuid::now_v7()});
+    })
+    .await;
+    let (_, got) = call(&e.app, "GET", one, None, true).await;
+    assert_eq!(got["status"].get("allocations"), None, "{got}");
+    let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    let shown = json!({"198.51.100.10": a, "198.51.100.11": b});
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": uid, "allocations": shown}),
+    )
+    .await;
+    let (_, got) = call(&e.app, "GET", one, None, true).await;
+    assert_eq!(got["status"]["allocations"], shown, "{got}");
+    let (_, all) = call(&e.app, "GET", list, None, true).await;
+    assert_eq!(all["items"][0]["status"]["allocations"], shown, "{all}");
+    let mut spec = got["spec"].clone();
+    spec["tenants"] = json!(true);
+    let (s, changed) = call(&e.app, "PATCH", one, Some(json!({"spec": spec})), true).await;
+    assert_eq!(s, StatusCode::OK, "{changed}");
+    assert_eq!(changed["status"]["allocations"], shown, "{changed}");
+    // Of a network deleted before: none.
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 1, "network_uid": uuid::Uuid::now_v7(), "allocations": shown}),
+    )
+    .await;
+    let (_, got) = call(&e.app, "GET", one, None, true).await;
+    assert_eq!(got["status"].get("allocations"), None, "{got}");
+    // Unreadable: none, and said.
+    put_allocations(
+        &e,
+        "public",
+        json!({"v": 2, "network_uid": uid, "allocations": shown}),
+    )
+    .await;
+    for got in [
+        call(&e.app, "GET", one, None, true).await.1,
+        call(&e.app, "GET", list, None, true).await.1["items"][0].clone(),
+    ] {
+        assert_eq!(got["status"].get("allocations"), None, "{got}");
+        assert_eq!(
+            got["status"]["message"],
+            "the addresses given on this network cannot be read"
+        );
     }
     e.store.shutdown().await.unwrap();
 }

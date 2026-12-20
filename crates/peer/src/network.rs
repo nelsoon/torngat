@@ -5,10 +5,12 @@
 //! openraft's own bound for it (`RPCOption::hard_ttl`); a snapshot is streamed in chunks of at
 //! most [`MAX_SNAPSHOT_CHUNK_BYTES`], its first message carrying the data's length and SHA-256.
 //! Every answer's envelope is checked (this cluster, from the target, to this member, in the
-//! number of the request) before its body is decoded. Every failure is reported to openraft as
+//! number of the request) before its body is decoded; then the vote an answer carries is bounded
+//! by the request's term, and an append's answer is checked against its request
+//! ([`crate::trust`]), before openraft sees them. Every failure is reported to openraft as
 //! "unreachable", which backs off before it tries again; those no retry repairs (a snapshot over
-//! the bound, this member refused as removed, a protocol number the other does not support) are
-//! also logged at error ([`Dialer::report`]).
+//! the bound, this member refused as removed, a protocol number the other does not support, an
+//! answer these checks refuse) are also logged at error ([`Dialer::report`]).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -37,6 +39,7 @@ use torngat_store::{Node, NodeId, TypeConfig};
 use crate::auth::Call;
 use crate::dial::{CallError, Dialer};
 use crate::service::{AppendAnswer, decode, encode};
+use crate::trust;
 use crate::{
     Form, MAX_ELECTION_MESSAGE_BYTES, MAX_MESSAGE_BYTES, MAX_REPLY_BYTES, MAX_SNAPSHOT_BYTES,
     MAX_SNAPSHOT_CHUNK_BYTES,
@@ -155,6 +158,30 @@ impl PeerConn {
         self.open(sent, answer.into_inner())
     }
 
+    /// `check` of an answer that arrived, a refusal reported as a failed call's is.
+    fn checked<A>(&self, answer: A, check: Result<(), &'static str>) -> Result<A, CallError> {
+        let r = check
+            .map(|()| answer)
+            .map_err(|why| CallError::Answer(self.target, why));
+        if let Err(e) = &r {
+            self.dialer.report(e);
+        }
+        r
+    }
+
+    /// A vote answer (to a vote or a pre-vote): its vote within the term bound of the request's.
+    async fn vote_call(
+        &self,
+        call: Call,
+        rpc: VoteRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RpcError> {
+        let answer: VoteResponse<TypeConfig> =
+            self.call(call, &rpc, &option).await.map_err(unreachable)?;
+        let check = trust::answer_term(&rpc.vote, &answer.vote, self.dialer.term_jump());
+        Ok(self.checked(answer, check).map_err(unreachable)?)
+    }
+
     fn open<A: DeserializeOwned>(&self, sent: u32, reply: RaftReply) -> Result<A, CallError> {
         self.dialer
             .check_answer(self.target, sent, reply.envelope.as_ref())?;
@@ -182,7 +209,10 @@ impl PeerConn {
             .install_snapshot(Request::new(tokio_stream::iter(messages)))
             .await
             .map_err(|s| CallError::status(id, &s))?;
-        self.open(sent, reply.into_inner())
+        let answer: SnapshotResponse<TypeConfig> = self.open(sent, reply.into_inner())?;
+        trust::answer_term(&vote, &answer.vote, self.dialer.term_jump())
+            .map_err(|why| CallError::Answer(id, why))?;
+        Ok(answer)
     }
 }
 
@@ -198,7 +228,19 @@ impl RaftNetworkV2<TypeConfig> for PeerConn {
             .call(Call::Append, &rpc, &option)
             .await
             .map_err(unreachable)?;
-        Ok(answer.into())
+        let last = rpc
+            .entries
+            .last()
+            .map(|e| &e.log_id)
+            .or(rpc.prev_log_id.as_ref());
+        let check = trust::check_append_answer(
+            rpc.prev_log_id.as_ref(),
+            last,
+            &rpc.vote,
+            self.dialer.term_jump(),
+            &answer,
+        );
+        Ok(self.checked(answer, check).map_err(unreachable)?.into())
     }
 
     async fn vote(
@@ -206,10 +248,7 @@ impl RaftNetworkV2<TypeConfig> for PeerConn {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RpcError> {
-        Ok(self
-            .call(Call::Vote, &rpc, &option)
-            .await
-            .map_err(unreachable)?)
+        self.vote_call(Call::Vote, rpc, option).await
     }
 
     /// Carried for real: openraft's default grants every pre-vote, which would let a member that
@@ -219,10 +258,7 @@ impl RaftNetworkV2<TypeConfig> for PeerConn {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RpcError> {
-        Ok(self
-            .call(Call::PreVote, &rpc, &option)
-            .await
-            .map_err(unreachable)?)
+        self.vote_call(Call::PreVote, rpc, option).await
     }
 
     /// Carried for real: openraft's default refuses it, and moving leadership off a member before
