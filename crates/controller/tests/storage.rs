@@ -2700,14 +2700,21 @@ async fn ready_volumes(e: &Env, names: &[&str]) -> Vec<Uuid> {
     uids
 }
 
-/// Whether node `n1` applied every message sent on its open stream, for half a second (the
-/// controller derives a stream's changes from the store a moment after a write); bounded at 3 s.
-async fn caught_up(e: &Env, beat: &impl Fn() -> torngat_proto::v1::HeartbeatRequest) -> bool {
+/// Whether node `n1` applied every message sent on its open stream, for half a second, and,
+/// with `since`, at least one message past it (the controller derives a stream's changes from
+/// the store a moment after a write: quiet at the mark is not yet the write); bounded at 3 s.
+async fn caught_up(
+    e: &Env,
+    beat: &impl Fn() -> torngat_proto::v1::HeartbeatRequest,
+    since: Option<&torngat_proto::v1::HeartbeatRequest>,
+) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     let mut for_ = 0;
     loop {
         let b = beat();
-        if e.ctl.sync_stream_of(&n("n1")) == Some(b.stream)
+        let past = since.is_none_or(|m| b.stream != m.stream || b.seq > m.seq);
+        if past
+            && e.ctl.sync_stream_of(&n("n1")) == Some(b.stream)
             && e.ctl.sync_quiet_seq_of(&n("n1")) == Some(b.seq)
         {
             for_ += 1;
@@ -2722,6 +2729,16 @@ async fn caught_up(e: &Env, beat: &impl Fn() -> torngat_proto::v1::HeartbeatRequ
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+}
+
+/// Where node `n1` is on its stream once it applied every message sent: the mark to take before
+/// a write, for [`caught_up`].
+async fn mark(
+    e: &Env,
+    beat: &impl Fn() -> torngat_proto::v1::HeartbeatRequest,
+) -> torngat_proto::v1::HeartbeatRequest {
+    assert!(caught_up(e, beat, None).await, "caught up before the write");
+    beat()
 }
 
 /// T5 of #503, a guard (it passes before PR 2s too): a step decides on one view, the newest when
@@ -2745,8 +2762,12 @@ async fn a_step_decides_on_one_view() {
         e.ctl.key_answers_held() == 1
     })
     .await;
+    let since = mark(&e, &beat).await;
     set_status(&e, "v1", "format_started", true).await;
-    assert!(caught_up(&e, &beat).await, "the node took the record in");
+    assert!(
+        caught_up(&e, &beat, Some(&since)).await,
+        "the node took the record in"
+    );
     keys_held.add_permits(1000);
     // That step ends on its own view: a blank device, waiting for its record (its report is the
     // last one until the format below ends, which is held).
@@ -2809,6 +2830,7 @@ async fn a_volume_no_longer_listed_mid_pass_is_not_deleted() {
     // that in while its pass is held.
     std::fs::remove_dir(&file).unwrap();
     std::fs::rename(&aside, &file).unwrap();
+    let since = mark(&e, &beat).await;
     e.store
         .delete(
             keys::volume(&scope(), &n("v2")).unwrap(),
@@ -2816,7 +2838,10 @@ async fn a_volume_no_longer_listed_mid_pass_is_not_deleted() {
         )
         .await
         .unwrap();
-    assert!(caught_up(&e, &beat).await, "the node took the removal in");
+    assert!(
+        caught_up(&e, &beat, Some(&since)).await,
+        "the node took the removal in"
+    );
     keys_held.add_permits(1000);
     until("the held step of v1 ended", || async {
         status_flag(&e, "v1", "format_started").await
@@ -2861,6 +2886,7 @@ async fn no_key_is_asked_for_a_volume_the_newest_view_calls_formatted_elsewhere(
         e.ctl.key_answers_held() == 1
     })
     .await;
+    let since = mark(&e, &beat).await;
     set_status(&e, "v1", "formatted", true).await;
     instance(&e, "i1", "n1", &["v1"]).await;
     until("attached", || async {
@@ -2872,7 +2898,10 @@ async fn no_key_is_asked_for_a_volume_the_newest_view_calls_formatted_elsewhere(
             .is_some()
     })
     .await;
-    assert!(caught_up(&e, &beat).await, "the node took the change in");
+    assert!(
+        caught_up(&e, &beat, Some(&since)).await,
+        "the node took the change in"
+    );
     keys_held.add_permits(1000);
     let gone = "the encryption header is gone";
     until("v1 has its error", || async {
