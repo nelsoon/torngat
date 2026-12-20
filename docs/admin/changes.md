@@ -26,6 +26,22 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A busy node keeps up with its controller
+
+- A node reads what its controller sends while it starts, stops or formats. Before, a node busy
+  for more than a few seconds read nothing meanwhile: its controller logged "a node and the
+  controller disagree: it compares again" and sent it everything again, and the node then acted on
+  each change it had missed one after the other, which took minutes on a node with many instances
+  or volumes.
+- Changes that come while the node is busy are acted on together, as soon as the work in hand
+  ends. That work is not cut: an instance being stopped is stopped, then started again if it was
+  asked to run meanwhile.
+- When its controller asks it for a new comparison, the node starts it at once, also while it is
+  busy, and its log says "the controller asked for a new comparison: a new stream in this
+  session". When the connection is lost or the leading controller changes, the node connects
+  again once the work in hand ends.
+- Nothing to do on update.
+
 ## Many requests at once from one address are no longer held back
 
 - More than about ten requests at once from one address, with a valid key, no longer get `429` ("too many failed

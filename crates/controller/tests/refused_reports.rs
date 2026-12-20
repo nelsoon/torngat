@@ -1038,9 +1038,11 @@ async fn a_refused_report_holds_reports_and_never_the_stream() {
     };
     stop(one_key.clone()).await;
     stop(two_key.clone()).await;
-    until("a report refused, a stop held", Duration::from_secs(10), || async {
-        fake.reports().iter().skip(sent).any(|r| r.1) && runtime.holding() == 1
-    })
+    until(
+        "a report refused, a stop held",
+        Duration::from_secs(10),
+        || async { fake.reports().iter().skip(sent).any(|r| r.1) && runtime.holding() == 1 },
+    )
     .await;
     let refused = fake.reports().iter().skip(sent).find(|r| r.1).unwrap().0;
     let applied = beat().seq;
@@ -1057,7 +1059,10 @@ async fn a_refused_report_holds_reports_and_never_the_stream() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    assert!(taken_in, "the change is not taken in while the stop is held");
+    assert!(
+        taken_in,
+        "the change is not taken in while the stop is held"
+    );
     assert_eq!(runtime.holding(), 1, "the stop is still held");
     hold.add_permits(100);
     until("all stopped", Duration::from_secs(10), || async {
@@ -1065,13 +1070,21 @@ async fn a_refused_report_holds_reports_and_never_the_stream() {
     })
     .await;
     assert!(runtime.stops(three) >= 1);
-    until("reported after the hint", Duration::from_secs(20), || async {
-        status(&e, &two_key).await.0 == "stopped" && status(&e, &three_key).await.0 == "stopped"
-    })
+    until(
+        "reported after the hint",
+        Duration::from_secs(20),
+        || async {
+            status(&e, &two_key).await.0 == "stopped" && status(&e, &three_key).await.0 == "stopped"
+        },
+    )
     .await;
     for (at, was_refused) in fake.reports().iter().skip(sent) {
         if !was_refused {
-            assert!(*at - refused >= HINT, "{:?}: before the hint", *at - refused);
+            assert!(
+                *at - refused >= HINT,
+                "{:?}: before the hint",
+                *at - refused
+            );
         }
     }
     assert!(!s.is_finished());

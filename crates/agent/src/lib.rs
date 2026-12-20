@@ -1844,7 +1844,9 @@ impl Kept {
     /// applied the controller's messages). `None` while a session holds what the node keeps of
     /// the stream: taken before the agent runs, it follows every session.
     #[doc(hidden)]
-    pub fn heartbeats(&self) -> Option<impl Fn() -> HeartbeatRequest + Send + Sync + 'static + use<>> {
+    pub fn heartbeats(
+        &self,
+    ) -> Option<impl Fn() -> HeartbeatRequest + Send + Sync + 'static + use<>> {
         self.0.synced.try_lock().ok().map(|s| s.heartbeats())
     }
 
@@ -2221,6 +2223,10 @@ struct View {
     /// Whether the node runs its guest paths is to change ([`Kept::must_restart`]): the worker
     /// empties its datapath's tables ([`left`]) before anything else, and the session ends.
     restart: bool,
+    /// What the leader tells the node of its membership of the store (JSON of
+    /// `torngat_api::node::MemberInstruction`, `None` for nothing); `None` on a voter's stream,
+    /// whose word is not taken for it. Acted on by the worker after the restart above, as before.
+    member: Option<Option<Vec<u8>>>,
 }
 
 /// What wakes the session's worker (#503): one kind of event, whatever its source.
@@ -2306,7 +2312,6 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     synced.set_speaks(speaks);
     let result = async {
         let step_done = importer.notifier();
-        storage.new_session();
         let mut client = connector.connect().await?;
         let mut status = inventory::collect(env!("CARGO_PKG_VERSION"));
         status.inventory.devices = kept.disks();
@@ -2569,19 +2574,6 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         let assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
                         });
-                        // Its membership of the store, on a stream from the leader only: a
-                        // voter's word is taken neither by the controller program (the hook,
-                        // which acts on it) nor for its streams (Q175 a). Told to join, its
-                        // streams are the leader's from the next session on (Q206 b), until the
-                        // agent starts again (a daemon start reads the member section then); a
-                        // comparison without the instruction (a join cancelled, or not sent for
-                        // a while) does not undo that.
-                        if voter.is_none() {
-                            kept.told(lists.member.as_deref());
-                            if let Some(hook) = &cfg.member {
-                                hook(lists.member.clone());
-                            }
-                        }
                         // Not held, or undecodable: the networks stay as they are.
                         if let Some(n) = &lists.networks {
                             match serde_json::from_slice(n) {
@@ -2595,6 +2587,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             assigned,
                             networks: networks.clone(),
                             restart,
+                            member: voter.is_none().then_some(lists.member),
                         })));
                     }
                     // The voter's comparison is late: given up at the loop's top.
@@ -2661,12 +2654,14 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     Ok(fresh) => fresh || wake == Wake::View,
                 };
                 if fresh {
-                    let fresh = view.borrow_and_update().clone();
-                    match fresh {
+                    // Out of the holder first: its guard is not held across an await.
+                    let latest = view.borrow_and_update().clone();
+                    match latest {
                         None => (current, waiting) = (None, false),
                         Some(v) => {
-                            // A new stream: its reports are sent again, as in a new session (the
-                            // controller may not hold them: a comparison after a restore).
+                            // A new stream (the session's first included): its reports are sent
+                            // again, as in a new session (the controller may not hold them: a
+                            // comparison after a restore).
                             if v.stream != stream_of_view {
                                 stream_of_view = v.stream;
                                 reported = Reported::new();
@@ -2680,6 +2675,19 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                                 return Ok(());
                             }
                             kept.mark_ready();
+                            // Its membership of the store, on a stream from the leader only: a
+                            // voter's word is taken neither by the controller program (the hook,
+                            // which acts on it) nor for its streams (Q175 a). Told to join, its
+                            // streams are the leader's from the next session on (Q206 b), until
+                            // the agent starts again (a daemon start reads the member section
+                            // then); a comparison without the instruction (a join cancelled, or
+                            // not sent for a while) does not undo that.
+                            if let Some(member) = &v.member {
+                                kept.told(member.as_deref());
+                                if let Some(hook) = &cfg.member {
+                                    hook(member.clone());
+                                }
+                            }
                             changed = true;
                             current = Some(v);
                         }

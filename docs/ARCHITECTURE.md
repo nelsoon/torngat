@@ -467,6 +467,30 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `crates/controller/src/sync_plan.rs` (controller) and `crates/agent/src/sync.rs` (node), the
   wiring in `crates/controller/src/sync_service.rs` and `crates/controller/src/node_index/sync.rs`.
   The agent's handlers act on lists built from what it holds (`crates/agent/src/synced.rs`).
+- The agent's session (`session` in `crates/agent/src/lib.rs`, #503) runs two parts beside each
+  other in one task, with its answers to the controller's requests. The **reader** owns the
+  stream: it applies each message as it comes, so the heartbeats carry the last message really
+  applied, also while a pass runs. It does what is not an action on storage, instances or
+  networks (the list of controllers, the fence, the roles kept, the lists decoded), and publishes
+  one whole **view** (instances, storage, networks, the leader's word on the node's membership of
+  the store, and whether a restart for the roles is due), built from one complete comparison and
+  the changes after it, never
+  patched; while a stream's comparison is not complete it publishes "no view". Only the newest
+  view is kept (a `watch`). The **worker** owns storage, images, the runtime's reports, the
+  network and the write budget's hold: it wakes on one kind of event (a new view, the retry tick,
+  an image step's end, the end of a hold of its reports, a forced sweep's end) and runs one pass
+  on the newest view; several changes that come during a pass are one wake-up. In this release a
+  pass keeps the view it started with to its end (each step on the newest view comes with the
+  next change of #503). The worker takes each new view in the order a message was taken before:
+  a restart for the roles first (it ends the session), then the ready marker, then the member
+  hook, then the pass.
+  A stream that ends while the connection works (a voter's, or the leader's asking for a new
+  comparison, at most once per 15 s as a new session would) is opened again at once in the same
+  session: the pass in flight goes on, no pass begins before the new stream's `Compared`, and
+  the worker sends its reports again as in a new session. **Stated limit until the dispatcher
+  (D1):** a lost connection, a leader that changed or a refusal ends the session, and the next
+  one opens only once the worker stops: at its next report, which fails or is refused on that
+  connection, or at the end of its pass. No step is cut.
 - The controller serves these streams from a per-node index kept in memory: one watch on its
   store, read in full at start and again whenever the watch lagged or a snapshot was installed.
   A change recomputes only the nodes it touches, and queues on each open stream what changed for

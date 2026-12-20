@@ -2625,13 +2625,14 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
     .await;
     let asks: Vec<u32> = uids.iter().map(|u| e.ctl.volume_key_asks(*u)).collect();
     assert!(asks.iter().all(|a| *a <= 2), "keys asked {asks:?}");
-    let s = crypt.state();
-    assert_eq!((s.wipes, s.formats), (0, 3));
-    for uid in &uids {
-        let file = root.path().join("data").join(format!("{uid}.img"));
-        assert_eq!(s.open.get(&mapping(*uid)), Some(&file), "opened");
-        assert!(s.formatted.contains_key(&file));
+    {
+        let s = crypt.state();
+        assert_eq!((s.wipes, s.formats), (0, 3));
+        for uid in &uids {
+            let file = root.path().join("data").join(format!("{uid}.img"));
+            assert_eq!(s.open.get(&mapping(*uid)), Some(&file), "opened");
+            assert!(s.formatted.contains_key(&file));
+        }
     }
-    drop(s);
     e.store.shutdown().await.unwrap();
 }
