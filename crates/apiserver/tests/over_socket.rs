@@ -96,10 +96,16 @@ async fn the_administrator_keys_are_replaced_and_read_from_the_copy_over_the_soc
         ..st
     });
     let key = |b: u8| ClientKey(Some(AdminFingerprint([b; 32])));
+    // Taken: past the check, a controller that runs no services sends the request to the leader,
+    // and this one knows no leader's address.
     let (s, v) = call(&copy, "GET", KEYS, None, key(1)).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert!(
-        s != StatusCode::UNAUTHORIZED && s != StatusCode::SERVICE_UNAVAILABLE,
-        "{s} {v}"
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no controller leads the cluster now"),
+        "{v}"
     );
     let (s, v) = call(&copy, "GET", KEYS, None, key(9)).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
