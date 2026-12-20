@@ -799,8 +799,8 @@ async fn a_joining_replica_bounds_the_term_of_a_voter_that_is_not_its_named_lead
     assert_eq!(send_at(&c, 3, 2, u64::MAX, true).await, far, "a vote");
     assert_eq!(send_at(&c, 3, 2, u64::MAX, false).await, far, "an append");
     assert_eq!(term(), 1, "the term moved");
-    // Inside the bound, member 3's vote reaches Raft (the gate admits it).
-    assert_ne!(send_at(&c, 3, 2, 4, true).await, far);
+    // Inside the bound, member 3's vote reaches Raft (the gate admits it), which answers it.
+    assert_eq!(send_at(&c, 3, 2, 4, true).await, None);
     c.stop_all().await;
 }
 
@@ -854,19 +854,6 @@ async fn a_joined_replica_bounds_its_named_leaders_term() {
         crate::wired::applied_own_addition(&store.raft().metrics().borrow_watched())
     })
     .await;
-    // The first call the listener admits after the addition ends bootstrap there for good (its
-    // latch is not reachable from here): wait, bounded, for two more admitted calls (the first
-    // may have been judged just before the addition was applied).
-    let stats = c.stats(2);
-    let before = get(&stats.admitted_calls);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while get(&stats.admitted_calls) < before + 2 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no call admitted after the addition"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     let term = || store.raft().metrics().borrow_watched().current_term;
     let t = term();
     assert_eq!(
@@ -903,7 +890,10 @@ async fn a_joining_replica_takes_any_term_from_its_introduced_leader_under_its_k
         &c.creds[&2].spki(),
     )
     .unwrap());
-    assert!(send_at_with(&c, &config, 3, 2, 1 << 40).await.is_some());
+    assert_eq!(
+        send_at_with(&c, &config, 3, 2, 1 << 40).await,
+        Some(Refusal::KeyChanged.to_string())
+    );
     assert_eq!(term(), 0, "taken under another key");
     // The rule itself, whatever the gate does first: the introduced id under another key does
     // not lead this joining replica.

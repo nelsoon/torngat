@@ -251,42 +251,23 @@ impl Dialer {
     }
 
     /// Logs at error, once a minute per cause and member, a failure Raft sees only as
-    /// "unreachable" but that no retry repairs: a snapshot over the bound, this member refused
-    /// as removed, a protocol number the other member does not support, an answer whose vote is
-    /// too far above the request's term, or an append's answer that does not answer its request
-    /// ([`crate::trust`]).
+    /// "unreachable" but that no retry repairs ([`lasting`]).
     pub(crate) fn report(&self, e: &CallError) {
-        use crate::trust::{
-            ACCEPTED_OUTSIDE, ANSWER_TERM_TOO_FAR, CONFLICT_ELSEWHERE, VOTE_NOT_HIGHER,
+        let Some((cause, who)) = lasting(e) else {
+            return;
         };
-        let (cause, who) = match e {
-            CallError::Answer(id, ANSWER_TERM_TOO_FAR) => {
-                if let Some(held) = self.log.due("term", Who::Member(*id)) {
-                    tracing::error!(
-                        error = %e,
-                        held,
-                        "a member's term is too far from this one's: if this member was away for \
-                         long, take its role away and give it back"
-                    );
-                }
-                return;
-            }
-            CallError::Answer(id, ACCEPTED_OUTSIDE | CONFLICT_ELSEWHERE | VOTE_NOT_HIGHER) => {
-                ("answer", Who::Member(*id))
-            }
-            CallError::TooLarge(..) => ("too large", Who::Unknown),
-            CallError::Status { id, code, message } if crate::read::is_removed(*code, message) => {
-                ("removed", Who::Member(*id))
-            }
-            CallError::Status { id, code, message }
-                if *code == tonic::Code::FailedPrecondition
-                    && message.starts_with("peer protocol") =>
-            {
-                ("protocol", Who::Member(*id))
-            }
-            _ => return,
+        let Some(held) = self.log.due(cause, who.clone()) else {
+            return;
         };
-        if let Some(held) = self.log.due(cause, who) {
+        if cause == TERM {
+            tracing::error!(
+                error = %e,
+                ?who,
+                held,
+                "a member's term is too far from this one's: if this member was away for long, \
+                 take its role away and give it back"
+            );
+        } else {
             tracing::error!(error = %e, held, "a call to another member cannot succeed as it is");
         }
     }
@@ -366,4 +347,41 @@ pub(crate) async fn tcp_connect(
         .map_err(|_| timed_out("TCP connection to a member"))??;
     tcp.set_nodelay(true)?;
     Ok(tcp)
+}
+
+/// The cause [`Dialer::report`] logs for a term too far from the other member's.
+const TERM: &str = "term";
+
+/// Whether a failed call is one that no retry repairs, and its cause and member for
+/// [`Dialer::report`]: a snapshot over the bound, this member refused as removed, a protocol
+/// number the other member does not support, an answer whose vote is too far above the request's
+/// term or a request refused for a term too far above the other member's ([`TERM`]: on a leader
+/// whose member was away for long, or a standby's), or an append's answer that does not answer
+/// its request ([`crate::trust`]).
+pub(crate) fn lasting(e: &CallError) -> Option<(&'static str, Who)> {
+    use crate::trust::{
+        ACCEPTED_OUTSIDE, ANSWER_TERM_TOO_FAR, CONFLICT_ELSEWHERE, REQUEST_TERM_TOO_FAR,
+        VOTE_NOT_HIGHER,
+    };
+    Some(match e {
+        CallError::Answer(id, ANSWER_TERM_TOO_FAR) => (TERM, Who::Member(*id)),
+        CallError::Status {
+            id,
+            code: tonic::Code::InvalidArgument,
+            message,
+        } if message == REQUEST_TERM_TOO_FAR => (TERM, Who::Member(*id)),
+        CallError::Answer(id, ACCEPTED_OUTSIDE | CONFLICT_ELSEWHERE | VOTE_NOT_HIGHER) => {
+            ("answer", Who::Member(*id))
+        }
+        CallError::TooLarge(..) => ("too large", Who::Unknown),
+        CallError::Status { id, code, message } if crate::read::is_removed(*code, message) => {
+            ("removed", Who::Member(*id))
+        }
+        CallError::Status { id, code, message }
+            if *code == tonic::Code::FailedPrecondition && message.starts_with("peer protocol") =>
+        {
+            ("protocol", Who::Member(*id))
+        }
+        _ => return None,
+    })
 }

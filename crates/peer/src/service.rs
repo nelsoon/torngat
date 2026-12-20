@@ -173,7 +173,7 @@ impl PeerService {
     /// ([`crate::trust::request_term`]).
     fn term_ok(&self, caller: &Caller, vote: &VoteOf<TypeConfig>) -> Result<(), Status> {
         let own = self.raft().metrics().borrow_watched().current_term;
-        let leads = self.authority.leads_joining(caller);
+        let leads = || self.authority.leads_joining(caller);
         if crate::trust::request_term(leads, own, vote.leader_id.term, self.limits.term_jump) {
             Ok(())
         } else {

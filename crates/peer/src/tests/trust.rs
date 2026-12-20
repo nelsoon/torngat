@@ -521,11 +521,11 @@ async fn a_refused_pre_vote_inside_the_bound_raises_the_candidates_term_and_one_
 fn a_restarted_replica_whose_metrics_show_term_0_takes_no_term_past_the_bound() {
     let jump = 3;
     let n = 100;
-    assert!(!trust::request_term(false, 0, n + jump + 1, jump));
-    assert!(!trust::request_term(false, 0, jump + 1, jump));
-    assert!(trust::request_term(false, 0, jump, jump));
-    assert!(trust::request_term(true, 0, u64::MAX, jump));
-    assert!(trust::request_term(true, n, u64::MAX, jump));
+    assert!(!trust::request_term(|| false, 0, n + jump + 1, jump));
+    assert!(!trust::request_term(|| false, 0, jump + 1, jump));
+    assert!(trust::request_term(|| false, 0, jump, jump));
+    assert!(trust::request_term(|| true, 0, u64::MAX, jump));
+    assert!(trust::request_term(|| true, n, u64::MAX, jump));
 }
 
 /// `term_within`: at most the bound above, no exemption at term 0, no overflow.
@@ -547,4 +547,27 @@ fn a_term_is_within_the_bound_and_never_overflows() {
         1 + crate::MAX_TERM_JUMP,
         crate::MAX_TERM_JUMP
     ));
+}
+
+/// #205 pre-PR: a request the other member refused for a term too far above its own is a lasting
+/// failure, logged at error naming that member (the leader's line for a standby that was away,
+/// which never votes), as an answer too far above the request's term is; another refusal of the
+/// same code is not.
+#[test]
+fn a_request_refused_for_its_term_is_reported_as_a_term() {
+    use crate::dial::{CallError, lasting};
+    let refused = |message: &str| CallError::Status {
+        id: 3,
+        code: tonic::Code::InvalidArgument,
+        message: message.to_owned(),
+    };
+    assert_eq!(
+        lasting(&refused(trust::REQUEST_TERM_TOO_FAR)),
+        Some(("term", crate::Who::Member(3)))
+    );
+    assert_eq!(
+        lasting(&CallError::Answer(3, trust::ANSWER_TERM_TOO_FAR)),
+        Some(("term", crate::Who::Member(3)))
+    );
+    assert_eq!(lasting(&refused("malformed body")), None);
 }

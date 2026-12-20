@@ -976,7 +976,8 @@ instance's link cleared (one transaction).
   recorded key, and that member is in Raft's membership with the role the call needs (a standby
   never votes nor leads); an append is then checked entry by entry before Raft sees it. A vote's
   term is bounded on both sides (at most 2^20 above the listener's own term, or above the term of
-  the request an answer answers), and an append's answer is checked against its request, before
+  the request an answer answers; a joining replica takes any term from its named or introduced
+  leader, under the key it was named or introduced with), and an append's answer is checked against its request, before
   Raft sees them (`crates/peer/src/trust.rs`). The member
   records it reads come through a `Roster`: in a running member `StoredRoster`
   (`crates/peer/src/stored.rs`), the records as this replica applied them, read again at each

@@ -469,7 +469,11 @@ impl Authority {
     /// with. Whatever the gate admits: once this replica knows voters, every voter of its
     /// membership is admitted for its calls while it is still joining.
     pub(crate) fn leads_joining(&self, caller: &Caller) -> bool {
-        if !self.joining() {
+        // Joining read from the latch and from Raft's metrics now: no caller once this replica
+        // has applied its own addition, even before any call has ended bootstrap.
+        let added =
+            crate::wired::applied_own_addition(&self.store.raft().metrics().borrow_watched());
+        if self.bootstrap.is_none() || self.ended.ends(added) {
             return false;
         }
         let is = |m: &Member| {

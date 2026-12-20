@@ -39,8 +39,14 @@ pub(crate) fn term_within(own: u64, theirs: u64, jump: u64) -> bool {
 /// and the caller is its named or introduced leader, whose term may be far ahead of its own:
 /// [`crate::auth::Authority::leads_joining`]), else [`term_within`]. Never inferred from
 /// `own == 0`: a restarted voter shows 0 until its core has started.
-pub(crate) fn request_term(leads_joining: bool, own: u64, theirs: u64, jump: u64) -> bool {
-    leads_joining || term_within(own, theirs, jump)
+pub(crate) fn request_term(
+    leads_joining: impl FnOnce() -> bool,
+    own: u64,
+    theirs: u64,
+    jump: u64,
+) -> bool {
+    // The bound first: whether the caller leads a joining replica is read only past it.
+    term_within(own, theirs, jump) || leads_joining()
 }
 
 /// An append's answer, checked against the request it answers: its previous log id `prev`, its
