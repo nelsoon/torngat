@@ -9,7 +9,9 @@ use torngat_api::node::Node;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
-use torngat_seam::{KeyFuture, OpError, PlatformKeyOperations, VolumeKeyAnswer};
+use torngat_seam::{
+    KeyFuture, OpError, PlatformKeyOperations, QuestionFuture, SchedulingQuestions, VolumeKeyAnswer,
+};
 use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -396,4 +398,39 @@ pub(crate) async fn is_destroyed(store: &Store, uid: Uuid) -> Result<bool, Sched
             .unwrap_or(true),
         None => false,
     })
+}
+
+/// The controller program's answers to the scheduling code (#144 S2-4a, owner's decision Q459 a),
+/// given to the scheduling caller's handle (`Seam::with_scheduling_questions`): whether a volume's
+/// key was destroyed, by [`is_destroyed`] (a linearizable read of its key record, true when the
+/// record holds no wrapped key or does not decode). One bit goes back; no key, no record.
+pub struct VolumeKeyQuestions {
+    store: Store,
+}
+
+impl std::fmt::Debug for VolumeKeyQuestions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeKeyQuestions").finish_non_exhaustive()
+    }
+}
+
+impl VolumeKeyQuestions {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+impl SchedulingQuestions for VolumeKeyQuestions {
+    fn volume_key_destroyed(&self, volume: Uuid) -> QuestionFuture<'_> {
+        Box::pin(async move {
+            is_destroyed(&self.store, volume)
+                .await
+                .map_err(|e| match e {
+                    ScheduleError::Store(e) => e,
+                    // A uuid always makes a key, and a record that does not decode is an answer:
+                    // nothing else can come; kept as an error, never as an answer.
+                    e => StoreError::Io(std::io::Error::other(e.to_string())),
+                })
+        })
+    }
 }

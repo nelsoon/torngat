@@ -64,6 +64,15 @@ pub const WATCH_QUEUE: usize = 64;
 /// `WatchLagged`, as the store's own watch does past its buffer.
 pub const CLIENT_WATCH_QUEUE: usize = 4096;
 
+/// The scheduler's placements written and not answered yet (#157, owner's decision Q297 a+; its
+/// `WINDOW`): one of the two windows the scheduling caller's bounds are taken from (S2-5d-3,
+/// spec-144-s2-4 P8). The lab run of #157 picks the value.
+pub const PLACE_WINDOW: usize = 64;
+
+/// The scheduler's completions of operations in flight (#157 PR B2; its `COMPLETE_WINDOW`): the
+/// other window.
+pub const COMPLETE_WINDOW: usize = 64;
+
 /// The streams HTTP/2 lets one connection open at once: every bound above, so that it is the
 /// server's refusals that bound a client, not HTTP/2's queue.
 pub const STREAMS: u32 = (CALLS_IN_FLIGHT + WATCHES + VIEWS + FULL_READINGS) as u32;

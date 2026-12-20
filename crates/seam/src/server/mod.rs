@@ -112,7 +112,23 @@ pub const SCHEDULING_CALLS: &[&[&str]] = &[SHARED_CALLS];
 fn calls(caller: Caller) -> &'static [&'static [&'static str]] {
     match caller {
         Caller::Serving => SERVING_CALLS,
+        Caller::Scheduling => SCHEDULING_CALLS,
     }
+}
+
+/// The start of the gRPC path of each call of the `Store` service (as `store_calls!` makes them).
+pub(crate) const STORE: &str = "/torngat.seam.v1.Store/";
+
+/// The start of the gRPC path of each call of the `Operations` service (as `operations!`).
+pub(crate) const OPERATIONS: &str = "/torngat.seam.v1.Operations/";
+
+/// Whether `caller` may make the call `name` of `service` ([`STORE`] or [`OPERATIONS`]): the
+/// list its socket serves, which the handle's first form checks too.
+pub(crate) fn may_call(caller: Caller, service: &str, name: &str) -> bool {
+    calls(caller)
+        .iter()
+        .flat_map(|list| list.iter())
+        .any(|path| path.strip_prefix(service) == Some(name))
 }
 
 /// One connection's state: its places for calls, watches and views, and the revision of its last

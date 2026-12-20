@@ -692,3 +692,26 @@ async fn leadership_moves_with_the_hold_on_and_each_instance_is_placed_once() {
     assert!(placers.len() >= 2, "placed by {placers:?} only");
     three.stop().await;
 }
+
+/// #144 S2-4a (owner's decision Q459 a): the scheduling caller's question is read behind the
+/// leader's confirmation, as `is_destroyed` reads today: asked of a member that does not lead, it
+/// answers `NotLeader` and nothing; asked of the leader, the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_question_reads_behind_a_confirmation() {
+    use torngat_controller::volume_keys::VolumeKeyQuestions;
+    let mut three = Three::form().await;
+    let leader = three.leader().await;
+    let follower = (1..=3)
+        .map(|id| three.store(id).clone())
+        .find(|s| s.id() != leader.id())
+        .unwrap();
+    let asking = |s: &Store| {
+        torngat_seam::Seam::scheduling(s.clone())
+            .with_scheduling_questions(Arc::new(VolumeKeyQuestions::new(s.clone())))
+    };
+    let uid = uuid::Uuid::new_v4();
+    let r = asking(&follower).volume_key_destroyed(uid).await;
+    assert!(matches!(r, Err(StoreError::NotLeader { .. })), "{r:?}");
+    assert!(!asking(&leader).volume_key_destroyed(uid).await.unwrap());
+    three.stop().await;
+}

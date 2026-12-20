@@ -2508,6 +2508,51 @@ async fn an_agent_restarted_during_a_restore_stops_and_deletes_nothing_on_disk()
     );
 }
 
+/// #144 S2-4a (owner's decision Q459 a): the scheduling caller asks whether a volume's key was
+/// destroyed and the controller program answers from the key record as the placement read it:
+/// no record (a volume whose key was never made) and a live key are not; a tombstone and a record
+/// that does not decode are. One bit, through the scheduling caller's handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_scheduling_question_is_answered_from_the_key_record() {
+    // Without the controller's passes, which would destroy a key whose volume does not exist.
+    let e = env_with(Vec::new(), false, false).await;
+    let seam = torngat_seam::Seam::scheduling(e.store.clone()).with_scheduling_questions(
+        std::sync::Arc::new(volume_keys::VolumeKeyQuestions::new(e.store.clone())),
+    );
+    let (none, live, tomb, bad) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let record = |wrapped: serde_json::Value| json!({"scope": scope(), "name": "v", "project_key": Uuid::nil(), "wrapped": wrapped});
+    put(
+        &e.store,
+        keys::volume_key(live).unwrap(),
+        &record(json!("00ab")),
+    )
+    .await;
+    put(
+        &e.store,
+        keys::volume_key(tomb).unwrap(),
+        &record(json!(null)),
+    )
+    .await;
+    e.store
+        .put(
+            keys::volume_key(bad).unwrap(),
+            b"not a record".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let asked = |uid| seam.volume_key_destroyed(uid);
+    assert!(!asked(none).await.unwrap(), "no record");
+    assert!(!asked(live).await.unwrap(), "a live key");
+    assert!(asked(tomb).await.unwrap(), "a tombstone");
+    assert!(asked(bad).await.unwrap(), "a record that does not decode");
+}
+
 /// Three blank volumes of an instance, while the node is busy (#503): the pass that asks their keys
 /// and reports their format started is held at a start after its storage, while their records are
 /// stored and sent. The next pass reads every record: each volume is formatted once, opens with
