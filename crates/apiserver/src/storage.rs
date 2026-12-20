@@ -16,7 +16,7 @@ use torngat_api::{Name, Object, Scope};
 use torngat_store::{Key, Precondition, StoreError};
 use uuid::Uuid;
 
-use crate::crud::{Input, Kind, Params, Update, any, invalid};
+use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, project_scope, query,
     store_key,
@@ -464,7 +464,10 @@ async fn undo(
     uid: Uuid,
     created: OffsetDateTime,
 ) -> Result<Option<Volume>, ApiError> {
-    for _ in 0..8 {
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
         let Some(cur) = st.seam.get(&VOLUMES.key(scope, n)?).await? else {
             return Ok(None);
         };

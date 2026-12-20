@@ -49,6 +49,30 @@ port, and listeners that bind with `SO_REUSEADDR` (tokio's `TcpListener::bind`, 
 controller program fails and is started again every 2 s on the same ports, so a test waiting for
 its API waits in vain.
 
+Other causes of tests that failed only on a loaded machine (#139), and what the tests do instead:
+
+- A replica that just became leader may lose the election's aftermath to another one, and refuses
+  a membership change until an entry of its term is committed: a test acts on a leader once it has
+  committed a write (`settle` in the store's tests, `settled_leader` in the controller's).
+- A bound shorter than the store's, given to a store handle to make a step time out, applies to
+  that handle only: the test's own writes and reads go through a handle with the store's bounds.
+- A window asserted "not before" a bound is measured from the instant the code measures it from
+  (an index's last identity read, not the cut that came after it), and a floor of work done is
+  reached by running until it is, with a deadline, not by counting what a fixed time allowed.
+- A test that reads on paused tokio time until a connection ends has no process started in its
+  test program: a process started holds a copy of every descriptor until it executes its own, so
+  the end comes late in real time, and the idle runtime moves its clock to the test's next timer
+  meanwhile (`crates/local/tests/stdin_socket.rs` runs the one test that starts processes).
+- A test that captures log lines sets one subscriber for its whole program and captures per
+  thread (`logged` in `crates/controller/tests/operations.rs`): tracing caches each callsite's
+  interest, and a callsite first reached on another thread while a subscriber of this thread
+  alone was set can be cached as of no interest, its line lost.
+- A race between two sides asserted to be won by each side at least once gives the slower side a
+  lead that grows while it loses, and runs rounds until each side won one, with a limit.
+- A test that writes beside background tasks of its own (a reconciler it paused, whose last
+  proposal can still land) retries a compare-and-swap it lost, when the code it stands in for
+  writes alone.
+
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
 ports the system picks), so that the listener's check of source addresses is real: Linux routes
@@ -137,7 +161,7 @@ with no test says `Not yet enforced (#N)`. `scripts/test-notes-map.sh` checks ea
   is a `Type::item`, the code under test; the other words there are prose.
 
 The script fails when a name is missing and, without `--lenient`, when a sub-point has neither a
-citation nor the marker; CI runs it with `--lenient` until every sub-point carries one of the two.
+citation nor the marker; CI runs it without `--lenient`, so every sub-point carries one of the two.
 It finds tests by reading the sources line by line (rustfmt layout), not by compiling them.
 `scripts/test-notes-map-test.sh` tests the script. The labels of the release workflow entry are
 checked by `scripts/test-release-workflow.sh`.

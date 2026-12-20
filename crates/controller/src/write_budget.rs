@@ -154,6 +154,9 @@ pub struct Summary {
     /// Charges that found the bucket empty: refused in [`Mode::Enforce`], served in
     /// [`Mode::CountOnly`].
     pub over: u64,
+    /// Those of `over` that were refused, by the mode in effect at each charge (a mode changed
+    /// inside the interval splits `over`: the rest were served).
+    pub refused: u64,
     /// Distinct nodes among them.
     pub nodes_over: usize,
     /// The lowest level any bucket reached since the last summary (of the burst in effect).
@@ -163,11 +166,15 @@ pub struct Summary {
     pub lowest_level_not_over: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Each counter on its own: a summary loads them one after the other while charges go on, so
+/// no count may be derived from two of them (#158). `over` is `refused` plus `served_over`: a
+/// charge counted in one of them is counted whole, in this summary or the next.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Totals {
     charged: u64,
     exempt: u64,
-    over: u64,
+    refused: u64,
+    served_over: u64,
 }
 
 /// The write budget of every node, by the node's id.
@@ -177,11 +184,17 @@ pub struct WriteBudget {
     state: Mutex<State>,
     charged: AtomicU64,
     exempt: AtomicU64,
-    over: AtomicU64,
+    /// Charges over the budget refused ([`Mode::Enforce`]).
+    refused: AtomicU64,
+    /// Charges over the budget served all the same ([`Mode::CountOnly`]).
+    served_over: AtomicU64,
     /// The totals at the last summary.
     logged: Mutex<Totals>,
     /// The nodes named in the log for being over, at most once a minute each.
     named: Faults<u64>,
+    /// Run once by [`WriteBudget::take_summary`] between its loads of the counters (the tests').
+    #[cfg(test)]
+    between_loads: Mutex<Option<fn(&WriteBudget)>>,
 }
 
 /// The product's budget, until it reads its setting: [`MODE`], [`BURST`], [`EVERY`], which are the
@@ -216,9 +229,12 @@ impl WriteBudget {
             }),
             charged: AtomicU64::new(0),
             exempt: AtomicU64::new(0),
-            over: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            served_over: AtomicU64::new(0),
             logged: Mutex::default(),
             named: Faults::default().spaced(name_every),
+            #[cfg(test)]
+            between_loads: Mutex::default(),
         }
     }
 
@@ -319,18 +335,20 @@ impl WriteBudget {
         st.over.insert(node);
         st.reached(node, 0);
         drop(st);
-        self.over.fetch_add(1, Ordering::Relaxed);
-        // Any value that changes with the count: the node is named once per interval, not once.
-        let say = self
-            .named
-            .note_at(node, Some(self.over.load(Ordering::Relaxed)), now);
-        match mode {
+        let verdict = match mode {
             Mode::CountOnly => {
+                self.served_over.fetch_add(1, Ordering::Relaxed);
                 self.charged.fetch_add(1, Ordering::Relaxed);
-                (Ok(()), say)
+                Ok(())
             }
-            Mode::Enforce => (Err(wait), say),
-        }
+            Mode::Enforce => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                Err(wait)
+            }
+        };
+        // Any value that changes with the count: the node is named once per interval, not once.
+        let over = self.refused.load(Ordering::Relaxed) + self.served_over.load(Ordering::Relaxed);
+        (verdict, self.named.note_at(node, Some(over), now))
     }
 
     /// Takes one token of `node` for a write that is never refused, if there is one.
@@ -364,7 +382,12 @@ impl WriteBudget {
         let now = Totals {
             charged: self.charged.load(Ordering::Relaxed),
             exempt: self.exempt.load(Ordering::Relaxed),
-            over: self.over.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+            served_over: {
+                #[cfg(test)]
+                self.run_between_loads();
+                self.served_over.load(Ordering::Relaxed)
+            },
         };
         let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
         let before = std::mem::replace(&mut *logged, now);
@@ -384,16 +407,28 @@ impl WriteBudget {
             .filter(|(n, _)| !over.contains(n))
             .map(|(_, l)| *l)
             .min();
-        let moved =
-            now.charged != before.charged || now.exempt != before.exempt || now.over != before.over;
-        moved.then(|| Summary {
+        let refused = now.refused - before.refused;
+        (now != before).then(|| Summary {
             charged: now.charged - before.charged,
             exempt: now.exempt - before.exempt,
-            over: now.over - before.over,
+            over: refused + (now.served_over - before.served_over),
+            refused,
             nodes_over: over.len(),
             lowest_level,
             lowest_level_not_over,
         })
+    }
+
+    #[cfg(test)]
+    fn run_between_loads(&self) {
+        let hook = self
+            .between_loads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
 
     /// How many nodes it remembers.
@@ -475,15 +510,13 @@ pub(crate) fn log_every_minute(budget: &std::sync::Arc<WriteBudget>) {
                     charged = s.charged,
                     exempt = s.exempt,
                     over = s.over,
+                    refused = s.refused,
+                    served_over = s.over.saturating_sub(s.refused),
                     nodes_over = s.nodes_over,
                     lowest_level = s.lowest_level,
                     lowest_level_not_over = s.lowest_level_not_over,
                     burst = p.burst,
                     every = ?p.every,
-                    mode = match p.mode {
-                        Mode::Enforce => "enforce: `over` were refused",
-                        Mode::CountOnly => "count only: nothing is refused",
-                    },
                     "node write budget"
                 );
             }
@@ -801,6 +834,64 @@ mod tests {
         let s = b.take_summary().unwrap();
         assert_eq!((s.charged, s.over, s.nodes_over), (5, 3, 1));
         assert_eq!(s.lowest_level, 0);
+    }
+
+    /// #158: the minute's counts say what was done to the writes they count, whatever the mode is
+    /// when the line is written: a mode changed inside the minute splits `over` into `refused`
+    /// and the rest, served.
+    #[test]
+    fn a_mode_changed_inside_the_interval_splits_over_into_refused_and_served() {
+        let b = budget(Mode::CountOnly, 1, 10);
+        let n = Uuid::from_u128(7);
+        let t = Instant::now();
+        for _ in 0..4 {
+            let _ = b.charge_at(n, t);
+        }
+        let mut p = b.params();
+        p.mode = Mode::Enforce;
+        b.set_at(p, t);
+        for _ in 0..2 {
+            let _ = b.charge_at(n, t);
+        }
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.over, s.refused), (5, 2));
+        assert_eq!(s.over - s.refused, 3, "served over their budget");
+    }
+
+    /// #158: a charge counted while a summary loads the counters is counted whole in that summary
+    /// or the next one: never more refused than over in a summary (the log line's `served_over`
+    /// is their difference), and none lost. Deterministic: the charge runs between the loads.
+    #[test]
+    fn a_charge_while_a_summary_loads_the_counters_is_counted_whole_once() {
+        // No token comes back within the test (an hour each).
+        let b = WriteBudget::with(
+            Mode::Enforce,
+            1,
+            Duration::from_secs(3600),
+            10,
+            Duration::from_secs(60),
+        );
+        let n = Uuid::from_u128(7);
+        let _ = b.charge_at(n, Instant::now());
+        *b.between_loads.lock().unwrap() = Some(|b| {
+            assert!(b.charge_at(Uuid::from_u128(7), Instant::now()).0.is_err());
+        });
+        let first = b.take_summary();
+        assert!(b.between_loads.lock().unwrap().is_none(), "the hook ran");
+        assert!(b.charge_at(n, Instant::now()).0.is_err());
+        let summaries: Vec<Summary> = [first, b.take_summary()].into_iter().flatten().collect();
+        for s in &summaries {
+            assert!(s.refused <= s.over, "{s:?}");
+        }
+        let total = |f: fn(&Summary) -> u64| summaries.iter().map(f).sum::<u64>();
+        assert_eq!(
+            (
+                total(|s| s.charged),
+                total(|s| s.over),
+                total(|s| s.refused)
+            ),
+            (1, 2, 2)
+        );
     }
 
     #[test]

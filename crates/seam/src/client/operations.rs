@@ -20,13 +20,19 @@ use std::future::Future;
 use std::net::SocketAddr;
 
 use tonic::{Response, Status};
+use torngat_api::node::MemberKind;
 use torngat_api::{Name, Scope};
+use torngat_members::Record;
+use torngat_members::cleared::Mark;
+use torngat_members::level::Stored as LevelStored;
 use torngat_pki::{RenewalTokenRecord, ServerRole};
 use torngat_proto::seam::v1;
+use torngat_store::NodeId;
 use uuid::Uuid;
 
 use super::{Client, OpsRpc, StoreError, over_bound, place};
 use crate::wire::{BackupFirst, Wire, backup_first};
+use crate::{AdminKeys, EndWait};
 use crate::{
     BackupFuture, BackupOperations, Certificate, Challenge, FileKeyJoin, FirstCertificates,
     KeyFuture, OpError, OpFuture, Operations, PlatformKeyOperations, Secret, TpmAnswer, TpmJoin,
@@ -102,6 +108,92 @@ impl Client {
             request,
             |mut rpc, r| async move { rpc.node_remove(r).await },
         )
+        .await
+    }
+
+    /// `Members.Create`, as [`crate::Seam::member_create`]: the new record's id.
+    pub async fn member_create(&self, node: &Name, kind: MemberKind) -> Result<NodeId, OpError> {
+        let request = (node.clone(), kind).to_wire();
+        self.operation(
+            request,
+            |mut rpc, r| async move { rpc.members_create(r).await },
+        )
+        .await
+    }
+
+    /// `Members.MarkRemoving`, as [`crate::Seam::member_mark_removing`]: the record as written.
+    pub async fn member_mark_removing(
+        &self,
+        id: NodeId,
+        kind: MemberKind,
+    ) -> Result<Record, OpError> {
+        self.operation((id, kind).to_wire(), |mut rpc, r| async move {
+            rpc.members_mark_removing(r).await
+        })
+        .await
+    }
+
+    /// `Members.Renew`, as [`crate::Seam::member_renew`]: the record's id and the record.
+    pub async fn member_renew(&self, node: &Name) -> Result<(NodeId, Record), OpError> {
+        let request = v1::NodeRequest {
+            node: node.as_str().to_owned(),
+        };
+        self.operation(
+            request,
+            |mut rpc, r| async move { rpc.members_renew(r).await },
+        )
+        .await
+    }
+
+    /// `Members.SetAddress`, as [`crate::Seam::member_set_address`]: the record as written.
+    pub async fn member_set_address(
+        &self,
+        id: NodeId,
+        address: SocketAddr,
+    ) -> Result<Record, OpError> {
+        self.operation((id, address).to_wire(), |mut rpc, r| async move {
+            rpc.members_set_address(r).await
+        })
+        .await
+    }
+
+    /// `Members.MakeController`, as [`crate::Seam::member_make_controller`]: the record as
+    /// written.
+    pub async fn member_make_controller(&self, id: NodeId) -> Result<Record, OpError> {
+        self.operation(v1::MemberRequest { id }, |mut rpc, r| async move {
+            rpc.members_make_controller(r).await
+        })
+        .await
+    }
+
+    /// `Members.EndWait`, as [`crate::Seam::member_end_wait`]: the record and the mark as stored.
+    pub async fn member_end_wait(
+        &self,
+        node: &Name,
+        id: NodeId,
+        ending: EndWait,
+    ) -> Result<(Record, Mark), OpError> {
+        let request = (node.clone(), id, ending).to_wire();
+        self.operation(request, |mut rpc, r| async move {
+            rpc.members_end_wait(r).await
+        })
+        .await
+    }
+
+    /// `AdminKeys.Replace`, as [`crate::Seam::replace_admin_keys`].
+    pub async fn replace_admin_keys(&self, keys: &AdminKeys, revision: u64) -> Result<(), OpError> {
+        let request = (keys.clone(), revision).to_wire();
+        self.operation(request, |mut rpc, r| async move {
+            rpc.admin_keys_replace(r).await
+        })
+        .await
+    }
+
+    /// `Level.Hold`, as [`crate::Seam::set_level_hold`]: what is stored after.
+    pub async fn set_level_hold(&self, hold: bool) -> Result<LevelStored, OpError> {
+        self.operation(v1::LevelHoldRequest { hold }, |mut rpc, r| async move {
+            rpc.level_hold(r).await
+        })
         .await
     }
 }

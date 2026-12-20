@@ -175,7 +175,7 @@ impl Launch {
                 .enable_all()
                 .build()
                 .expect("a runtime");
-            let inbox = controller_half::Inbox::spawn(input, false);
+            let inbox = controller_half::Inbox::spawn(input, None);
             let _ = rt.block_on(controller_half::serve(&cdata, inbox, &mut output, shared));
         }))
     }

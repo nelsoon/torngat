@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::Query;
@@ -21,7 +22,40 @@ use crate::handlers::{
 use crate::revision::{check_etag, etag};
 use crate::{ApiError, AppState};
 
-pub(crate) const CAS_RETRIES: usize = 8;
+pub(crate) const CAS_RETRIES: usize = 10;
+
+/// The wait before the first retry of a compare-and-swap that lost; it doubles with each failure.
+const RETRY_BASE: Duration = Duration::from_millis(10);
+/// The doublings: from the fifth failure on the wait stops growing (160 ms), so the nine waits
+/// of [`CAS_RETRIES`] attempts total at most 950 ms.
+const RETRY_STEPS: u32 = 5;
+
+/// The longest wait after the `failed`-th failure (1 for the first): [`RETRY_BASE`] doubled per
+/// failure, up to [`RETRY_STEPS`] steps (as Kubernetes' `RetryOnConflict`).
+fn retry_bound(failed: usize) -> Duration {
+    let step =
+        u32::try_from(failed.saturating_sub(1)).map_or(RETRY_STEPS, |s| s.min(RETRY_STEPS - 1));
+    RETRY_BASE * 2u32.pow(step)
+}
+
+/// The wait after the `failed`-th failure for a random `jitter`: between half the bound and the
+/// bound, so concurrent writers that lost together do not retry together.
+fn retry_delay(failed: usize, jitter: u64) -> Duration {
+    let bound = retry_bound(failed);
+    let half = bound / 2;
+    half + half.mul_f64(jitter as f64 / u64::MAX as f64)
+}
+
+/// Waits, with jitter, before a compare-and-swap that lost to another writer is tried again.
+/// `failed` counts the failures so far (1 after the first). The jitter is std's per-instance
+/// random hash seed: no dependency for it.
+pub(crate) async fn retry_wait(failed: usize) {
+    use std::hash::{BuildHasher, Hasher};
+    let jitter = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    tokio::time::sleep(retry_delay(failed, jitter)).await;
+}
 /// Objects can be large; a scan holds one page at a time.
 const SCAN_PAGE: usize = 100;
 
@@ -243,7 +277,10 @@ impl Kind {
         let mut obj = new_object((scope, n, uid), input, status(Uuid::nil()))?;
         let first = read.0.metadata.uid;
         let mut read = Some(read);
-        for _ in 0..CAS_RETRIES {
+        for failed in 0..CAS_RETRIES {
+            if failed > 0 {
+                retry_wait(failed).await;
+            }
             let (record, revision) = match read.take() {
                 Some(r) => r,
                 None => crate::handlers::require_node(st, node).await?,
@@ -369,7 +406,9 @@ impl Kind {
                     new.metadata.etag = Some(etag(st.cluster, rev));
                     return Ok(Json(new));
                 }
-                Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {}
+                Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {
+                    retry_wait(CAS_RETRIES - attempts).await;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -500,6 +539,50 @@ where
         }
     }
 }
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// The wait grows with each failure up to the cap, and every wait lies between half the bound
+    /// and the bound, whatever the jitter; all the waits of one request total under a second.
+    #[test]
+    fn the_retry_wait_grows_and_stays_inside_its_bound() {
+        let mut worst = Duration::ZERO;
+        for failed in 1..CAS_RETRIES {
+            let bound = retry_bound(failed);
+            assert!(bound >= retry_bound(failed - 1).max(RETRY_BASE));
+            for jitter in [0, 1, u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+                let d = retry_delay(failed, jitter);
+                assert!(d >= bound / 2 && d <= bound, "{failed} {jitter}: {d:?}");
+            }
+            worst += bound;
+        }
+        assert_eq!(retry_bound(1), RETRY_BASE);
+        assert_eq!(retry_bound(CAS_RETRIES), retry_bound(RETRY_STEPS as usize));
+        assert_eq!(worst, Duration::from_millis(950));
+        assert!(worst < Duration::from_secs(1));
+    }
+
+    /// `retry_wait` really waits (at least half the first bound), and not past the bound by much.
+    #[tokio::test]
+    async fn the_retry_waits_between_attempts() {
+        let t = std::time::Instant::now();
+        retry_wait(1).await;
+        assert!(t.elapsed() >= RETRY_BASE / 2, "{:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        retry_wait(CAS_RETRIES).await;
+        assert!(
+            t.elapsed() >= retry_bound(CAS_RETRIES) / 2,
+            "{:?}",
+            t.elapsed()
+        );
+        // Real time (tokio's clock cannot be paused here): the bound that matters, the longest wait,
+        // is checked on `retry_delay` above; this only says the wait ends, at a size no loaded
+        // machine reaches.
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    }
+}
+
 #[cfg(all(test, feature = "test-util"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
