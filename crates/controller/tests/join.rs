@@ -1358,3 +1358,129 @@ async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
     );
     e.store.shutdown().await.unwrap();
 }
+
+/// No read index across this test's seam: its join reads the store through the handle.
+struct NoReadIndex;
+
+impl torngat_members::leader::ReadIndexed for NoReadIndex {
+    fn apply_read_index(
+        &self,
+        _: tokio::time::Instant,
+    ) -> torngat_members::leader::Answer<'_, u64> {
+        Box::pin(async { Err(torngat_store::StoreError::Unavailable.into()) })
+    }
+
+    fn read_prefixes(
+        &self,
+        _: Vec<torngat_store::Prefix>,
+        _: tokio::time::Instant,
+    ) -> torngat_members::leader::Answer<'_, torngat_members::leader::Read> {
+        Box::pin(async { Err(torngat_store::StoreError::Unavailable.into()) })
+    }
+}
+
+/// #144 S2-5c (spec test 19, owner's decision Q413 a): a join asked of the controller program
+/// across the seam's socket (`Join.FileKey`) by a caller that goes away before the join has
+/// proposed its write (its stream reset while the join waits at its token's read): the controller
+/// program runs the operation to its end all the same, so the token is spent, the identity and
+/// the record are there, and joining again succeeds. Without the run to its end, the join would
+/// stop at that read and write nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_dropped_across_the_socket_leaves_all_of_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use openraft::async_runtime::WatchReceiver;
+    use torngat_proto::seam::{SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, v1};
+    use torngat_seam::server::{DIRECTORY_MODE, Server, Socket};
+
+    let e = Arc::new(common::env_with(Vec::new(), false, false).await);
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("serve");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
+    let me = std::fs::metadata(&dir).unwrap();
+    let socket = Socket::bind(&dir, me.gid(), me.uid()).unwrap();
+    let path = socket.path().to_owned();
+    let server = Server::new(
+        e.ctl.seam.clone(),
+        Arc::new(NoReadIndex),
+        Arc::new(|_| None),
+        torngat_store::ClusterUid::from_bytes([1; 16]),
+        e.ca.cert_pem().to_owned(),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(server.serve(socket, async {
+        let _ = stopped.await;
+    }));
+    // A caller of the generated code: the seam's client never goes away from an operation.
+    let channel = tonic::transport::Endpoint::from_static("http://seam.invalid")
+        .connect_with_connector_lazy(tower::service_fn(move |_: tonic::codegen::http::Uri| {
+            let path = path.clone();
+            async move {
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                    tokio::net::UnixStream::connect(path).await?,
+                ))
+            }
+        }));
+    let mut ops = v1::operations_client::OperationsClient::new(channel);
+
+    let text = e.token(None, DAY, None).await;
+    let key = fresh_key();
+    let (t, _) = JoinToken::parse(&text).unwrap();
+    let mut request = tonic::Request::new(v1::FileKeyJoinRequest {
+        node: "n2".into(),
+        token_id: t.id().into(),
+        token_secret: t.secret().to_vec(),
+        csr_der: NodeKey::File(key.as_bytes().to_vec()).csr().unwrap(),
+        peer: None,
+    });
+    request.metadata_mut().insert(
+        SEAM_PROTOCOL_HEADER,
+        SEAM_PROTOCOL.to_string().parse().unwrap(),
+    );
+    let committed = || {
+        let m = e.store.raft().metrics();
+        let m = m.borrow_watched();
+        m.cluster_committed.as_ref().map_or(0, |l| l.index)
+    };
+    let (reached, release) = e.store.pause_next_get(keys::join_token(t.id()).unwrap());
+    let call = tokio::spawn(async move { ops.join_file_key(request).await });
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the join reads its token")
+        .unwrap();
+    let before = committed();
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    // Time for the reset to reach the server: a join that stopped with its caller is gone by the
+    // time the read goes on.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        committed(),
+        before,
+        "the join wrote before its caller went away"
+    );
+    drop(release);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (token, enrolled) = loop {
+        let (token, enrolled) = token_and_identity(&e, &text, "n2").await;
+        if enrolled || tokio::time::Instant::now() >= deadline {
+            break (token, enrolled);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let recorded = record(&e, "n2").await;
+    assert!(enrolled, "the join stopped with its caller");
+    assert!(!token, "the token was not spent");
+    assert_eq!(
+        recorded.map(|r| r.status.phase),
+        Some(torngat_api::node::NodePhase::Joining),
+        "the identity without its record"
+    );
+    join_with(&e.join, &text, &n("n2"), &key, true)
+        .await
+        .unwrap();
+    let _ = stop.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(40), served).await;
+    e.store.shutdown().await.unwrap();
+}

@@ -1,8 +1,12 @@
 //! What one caller can make the seam's server hold (#144 S2-5b, spec H4), in one place: the server
 //! refuses a call over a bound at once (`RESOURCE_EXHAUSTED`), never queues it; the client holds
-//! the same numbers and queues on its side, so that a write of a client of this version is never
-//! refused (a read its caller cancels gives the client's place back before the server has seen
-//! the reset, so a call sent in that moment can be).
+//! the same numbers and queues on its side, so that a write of a client of this version is not
+//! refused while the server's places and the client's are given back together. They are not
+//! always: a read its caller cancels gives the client's place back before the server has seen
+//! the reset; a call the server's [`CALL_WITHIN`] cuts gives the client's place back while the
+//! server's task still holds its own until the call ends; and the calls of a connection that was
+//! cut run on, among [`RUNNING`], while the client sends on a new one. A call sent then can be
+//! refused (`Unavailable` to its caller).
 //!
 //! A starting judgement, not the result of a load run: S2-7 sets the values from its runs, with
 //! the classes of calls and the write rate, which are not here. The scheduling caller's bounds
@@ -17,15 +21,34 @@ pub const CONNECTIONS: usize = 2;
 /// its place until it ends, also after its caller went away.
 pub const CALLS_IN_FLIGHT: usize = 1024;
 
+/// Writes and operations running on one socket, every connection together, also those of a
+/// connection that was cut or of a call whose time ran out: each runs to its end (Q413 a) and
+/// holds one of these places until then. As many as the connections' calls in flight together;
+/// one more is refused (`RESOURCE_EXHAUSTED`) until one ends, so a client that reconnects gets
+/// no new room past them. A server that stops waits for them, within its grace.
+pub const RUNNING: usize = CONNECTIONS * CALLS_IN_FLIGHT;
+
 /// Watches open on one connection.
 pub const WATCHES: usize = 16;
 
 /// View streams open on one connection.
 pub const VIEWS: usize = 2;
 
-/// Full readings in flight on one socket, all its connections together: `ReadPrefixes` and
-/// `ReadBehindLeader`.
+/// Full readings in flight on one socket, all its connections together: `ReadPrefixes`,
+/// `ReadBehindLeader` and `Backup.Make` (S2-5c).
 pub const FULL_READINGS: usize = 4;
+
+/// Backups in flight on one socket, among its full readings: one at a time, as the API makes
+/// them; a second is answered `conflict` (`torngat_seam::BACKUP_BUSY`), not refused by status.
+pub const BACKUPS: usize = 1;
+
+/// A backup's parts queued to be sent: the server sends the answer's head at once and the parts
+/// as the backup is made, so that it holds the sealed backup and at most these parts and one
+/// more being sent besides, not a second copy of it. A part not queued within [`CALL_WITHIN`],
+/// or the last parts not taken from the queue within [`CALL_WITHIN`] more, end the sending (the
+/// bound is each part's, not the whole backup's): the parts queued are dropped and the backup's
+/// places are given back.
+pub const BACKUP_PARTS_QUEUED: usize = 2;
 
 /// The time a call has to answer, as the control endpoint's (`crates/controller/src/lib.rs`). A
 /// time a call names that is longer (`within_ms`, `ConfirmWithin`) is cut to it.

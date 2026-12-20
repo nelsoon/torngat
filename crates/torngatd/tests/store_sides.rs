@@ -2792,3 +2792,59 @@ fn the_scan_reads_every_root() {
     assert_eq!(found, want);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Spec test 4, H12 (#144 S2-5c): the methods of the seam's `Operations` service are exactly the
+/// operations on the wire, each one of [`OPERATIONS`] (`Join.*` stands for the join's five); and
+/// what [`OPERATIONS`] has that the wire does not is exactly the list below, each with the step
+/// that adds it. The names on the wire are `crates/proto/tests/seam_protocol.rs`'s pinned list,
+/// which also refuses a call that names voters, learners, the lead or a snapshot.
+#[test]
+fn the_list_of_operations_is_pinned() {
+    const ON_THE_WIRE: &[&str] = &[
+        "Volume.DestroyKey",
+        "Node.RenewalToken",
+        "Node.Remove",
+        "Node.RenewCertificate",
+        "Member.FirstCertificates",
+        "Join.FileKey",
+        "Join.Begin",
+        "Join.Finish",
+        "Join.Resume",
+        "Join.RenewWithToken",
+        "Server.Certificate",
+        "Volume.Key",
+        "Backup.Make",
+    ];
+    /// Not on the wire yet, and the step that puts each there.
+    const NOT_YET: &[(&str, &str)] = &[
+        ("AdminKeys.Replace", "S2-5d"),
+        ("Level.Hold", "S2-5d"),
+        ("Members.*", "S2-5d"),
+        ("Node.ProveBoot", "after S2-4, a service of its own"),
+    ];
+    let proto = std::fs::read_to_string(root().join("crates/proto/proto/seam.proto")).unwrap();
+    let start = proto.find("service Operations {").unwrap();
+    let body = &proto[start..start + proto[start..].find("\n}").unwrap()];
+    let rpcs: Vec<String> = body
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("rpc "))
+        .map(|l| l.split('(').next().unwrap().to_owned())
+        .collect();
+    let wire: Vec<String> = ON_THE_WIRE.iter().map(|o| o.replace('.', "")).collect();
+    assert_eq!(rpcs, wire);
+    let entry = |op: &str| {
+        OPERATIONS
+            .iter()
+            .find(|e| **e == op || e.strip_suffix('*').is_some_and(|p| op.starts_with(p)))
+            .copied()
+    };
+    for op in ON_THE_WIRE {
+        assert!(entry(op).is_some(), "{op} is no entry of OPERATIONS");
+    }
+    let off: Vec<&str> = OPERATIONS
+        .iter()
+        .copied()
+        .filter(|e| !ON_THE_WIRE.iter().any(|op| entry(op) == Some(*e)))
+        .collect();
+    assert_eq!(off, NOT_YET.iter().map(|(op, _)| *op).collect::<Vec<_>>());
+}

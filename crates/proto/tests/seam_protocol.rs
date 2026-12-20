@@ -277,3 +277,26 @@ fn no_seam_field_is_a_cluster_key() {
         BTreeSet::from(["ca_certificate_pem".to_owned(), "chain_pem".to_owned()])
     );
 }
+
+/// Protocol 3 (#144 S2-5c): the encoding of the operations' answers that S2-5c gives a meaning:
+/// a backup's length, a second backup's `conflict`, and a volume's key with its count of writes.
+/// Added beside the vectors above, which are never edited.
+#[test]
+fn seam_operations_encode_as_known_answers() {
+    use v1::backup_part::Part;
+    let length = v1::BackupPart {
+        part: Some(Part::Length(300)),
+    };
+    assert_eq!(length.encode_to_vec(), [0x08, 0xac, 0x02]); // length: 300
+    let busy = v1::BackupPart {
+        part: Some(Part::Failed(v1::OpFailure {
+            kind: Some(v1::op_failure::Kind::Conflict("b".into())),
+        })),
+    };
+    assert_eq!(busy.encode_to_vec(), [0x1a, 3, 0x1a, 1, b'b']); // failed { conflict: "b" }
+    let key = v1::VolumeKeyAnswer {
+        writes: 2,
+        answer: Some(v1::volume_key_answer::Answer::Key(vec![7, 7])),
+    };
+    assert_eq!(key.encode_to_vec(), [0x08, 2, 0x12, 2, 7, 7]); // writes: 2, key: [7, 7]
+}

@@ -29,6 +29,17 @@ go green. CI and `scripts/ci-local.sh` set `TORNGAT_REQUIRE_TPM=1`; `scripts/tes
 checks that they do. The rule is one file, `crates/agent/tests/support/tpm_env.rs`, included by
 each TPM test program.
 
+`scripts/swtpm.sh` runs one software TPM per port (`SWTPM_PORT`, default 2321). `start` refuses, with a
+message naming the port and the pid, when that port's swtpm still runs, and prints
+`TORNGAT_SWTPM_OWNER` with the other exports. `stop` ends only a swtpm whose owner it is given, so
+`out=$(scripts/swtpm.sh start) && eval "$out"` and the `stop` in the same shell work, and a second
+agent on the same port cannot stop the first one's TPM (it is refused, naming the pid). A swtpm
+left by a killed run is stopped by its exact PID, which the refusal names. `swtpm` is started with
+every descriptor above 2 closed, so it never holds a build slot's lock. Take a slot with
+`flock -o <lock> <command>` (`-o` closes the lock's descriptor before the command runs, so only
+`flock` holds it); a slot's agents still share its port, so wrap start, tests and stop in one
+command under the lock.
+
 A test that needs an address before something listens there (a member's recorded peer address, a
 port given to the real program) does not pick a port and let it go: another test can take it in
 between. It keeps a socket bound there with `SO_REUSEADDR` that does not listen (`free()` in
@@ -97,7 +108,12 @@ line to add. The same file checks that every message of a seam call has a bound 
 table (`every_seam_message_has_a_bound`), that the calls are the pinned list
 (`the_seam_s_calls_are_the_pinned_list`), that no field is a cluster key
 (`no_seam_field_is_a_cluster_key`), and the encoding by known answers: a vector is never edited
-or deleted, and a new protocol number adds new ones.
+or deleted, and a new protocol number adds new ones. The operations on the wire are also pinned
+against the controller program's named operations, with the ones not on the wire yet listed
+(`the_list_of_operations_is_pinned`, `crates/torngatd/tests/store_sides.rs`), and the seam's
+server, client and wire are scanned for the cluster keys' names
+(`no_seam_message_carries_the_cluster_keys`) and the server for a `FAILED_PRECONDITION` other
+than the protocol number's (`no_operation_answers_failed_precondition_as_a_status`).
 
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).

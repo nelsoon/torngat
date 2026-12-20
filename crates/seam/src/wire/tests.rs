@@ -738,3 +738,388 @@ fn the_most_prefixes_of_the_longest_key_fit_their_bounds() {
         behind.encoded_len() <= seam::max_bytes::<v1::ReadBehindLeaderRequest>().expect("bound")
     );
 }
+
+/// The operations' arguments and answers on the wire (#144 S2-5c).
+mod operations {
+    use std::net::SocketAddr;
+
+    use time::OffsetDateTime;
+    use torngat_api::{Name, Scope};
+    use torngat_pki::{RenewalTokenRecord, ServerRole};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::SealedBackup;
+    use crate::wire::{BackupFirst, backup_first, backup_parts};
+    use crate::{
+        BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, Secret, TpmAnswer,
+        TpmJoin, VolumeKeyAnswer,
+    };
+
+    fn n(s: &str) -> Name {
+        Name::new(s).unwrap()
+    }
+
+    fn at(seconds: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(seconds).unwrap()
+    }
+
+    const PEER: Option<SocketAddr> = Some(SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 7)),
+        7445,
+    ));
+
+    fn scopes() -> Vec<Scope> {
+        vec![
+            Scope::Platform,
+            Scope::Organization { org: n("o") },
+            Scope::Project {
+                org: n("o"),
+                project: n("p"),
+            },
+        ]
+    }
+
+    fn certificate() -> Certificate {
+        Certificate {
+            chain_pem: "-----BEGIN CERTIFICATE-----".into(),
+            not_after: at(2_000_000_000),
+        }
+    }
+
+    /// `make()` there and back is `make()`, as `Debug` shows them (the answers are not `PartialEq`).
+    fn same<T: Wire + std::fmt::Debug>(make: impl Fn() -> T)
+    where
+        T::Message: Message + Default,
+    {
+        assert_eq!(format!("{:?}", round(make())), format!("{:?}", make()));
+    }
+
+    /// Every operation's arguments come back as they went, a node's secret among them.
+    #[test]
+    fn every_operation_s_arguments_cross_as_themselves() {
+        let uid = Uuid::now_v7();
+        for scope in scopes() {
+            let volume = (scope, n("v"), uid);
+            assert_eq!(round(volume.clone()), volume);
+            assert_eq!(
+                round((n("n1"), uid, volume.clone())),
+                (n("n1"), uid, volume)
+            );
+        }
+        let record = RenewalTokenRecord {
+            secret_sha256: "ab".repeat(32),
+            create_time: at(1),
+            expire_time: at(2),
+        };
+        let (node, back) = round((n("n1"), record.clone()));
+        assert_eq!(
+            (node, back.secret_sha256, back.create_time, back.expire_time),
+            (n("n1"), record.secret_sha256, at(1), at(2))
+        );
+        assert_eq!(
+            round((n("n1"), uid, vec![1, 2])),
+            (n("n1"), uid, vec![1, 2])
+        );
+        assert_eq!(
+            round((n("n1"), vec![1], vec![2], vec![])),
+            (n("n1"), vec![1], vec![2], vec![])
+        );
+        for peer in [PEER, None] {
+            assert_eq!(round((n("n1"), vec![3], peer)), (n("n1"), vec![3], peer));
+            let (token, csr, back) = round((Secret::new(b"tok".to_vec()), vec![4], peer));
+            assert_eq!((token.expose(), csr, back), (&b"tok"[..], vec![4], peer));
+            let join = round(FileKeyJoin {
+                node: n("n2"),
+                token_id: "t1".into(),
+                token_secret: Secret::new(b"s1".to_vec()),
+                csr_der: vec![5],
+                peer,
+            });
+            assert_eq!(join.token_secret.expose(), b"s1");
+            assert_eq!(
+                (join.node, join.token_id, join.csr_der, join.peer),
+                (n("n2"), "t1".into(), vec![5], peer)
+            );
+        }
+        for role in [ServerRole::Controller, ServerRole::Api] {
+            let (back, csr) = round((role, vec![6]));
+            assert_eq!((format!("{back:?}"), csr), (format!("{role:?}"), vec![6]));
+        }
+        let join = round(TpmJoin {
+            node: n("n3"),
+            token_id: "t2".into(),
+            token_secret: Secret::new(b"s2".to_vec()),
+            csr_der: vec![1],
+            ek_cert_der: vec![2],
+            ak_public: vec![3],
+            node_key_public: vec![4],
+            root_disk: -3,
+        });
+        assert_eq!(join.token_secret.expose(), b"s2");
+        assert_eq!(
+            (
+                join.node,
+                join.token_id,
+                join.csr_der,
+                join.ek_cert_der,
+                join.ak_public,
+                join.node_key_public,
+                join.root_disk
+            ),
+            (n("n3"), "t2".into(), vec![1], vec![2], vec![3], vec![4], -3)
+        );
+        for boot in [true, false] {
+            let answer = round(TpmAnswer {
+                challenge_id: "c".into(),
+                activated_secret: Secret::new(b"a".to_vec()),
+                certify_attest: vec![1],
+                certify_signature: vec![2],
+                boot: boot.then(|| BootQuote {
+                    quote: vec![3],
+                    signature: vec![4],
+                    pcr7: vec![5],
+                    pcr11: vec![6],
+                    event_log: vec![7],
+                }),
+                peer: PEER,
+            });
+            assert_eq!(answer.activated_secret.expose(), b"a");
+            let quote = answer
+                .boot
+                .map(|b| (b.quote, b.signature, b.pcr7, b.pcr11, b.event_log));
+            assert_eq!(
+                (
+                    answer.challenge_id,
+                    answer.certify_attest,
+                    answer.certify_signature,
+                    answer.peer,
+                    quote
+                ),
+                (
+                    "c".into(),
+                    vec![1],
+                    vec![2],
+                    PEER,
+                    boot.then(|| (vec![3], vec![4], vec![5], vec![6], vec![7]))
+                )
+            );
+        }
+    }
+
+    /// Every operation's answer comes back as itself: what it gives, or its error (each error as
+    /// `every_operation_error_crosses_as_itself` has them).
+    #[test]
+    fn every_operation_s_answer_crosses_as_itself() {
+        let refused = || OpError::Refused("no".into());
+        same::<Result<(), OpError>>(|| Ok(()));
+        same::<Result<(), OpError>>(|| Err(refused()));
+        same::<Result<bool, OpError>>(|| Ok(true));
+        same::<Result<bool, OpError>>(|| Ok(false));
+        same::<Result<bool, OpError>>(|| Err(refused()));
+        same::<Result<Certificate, OpError>>(|| Ok(certificate()));
+        same::<Result<Certificate, OpError>>(|| Err(refused()));
+        for controller in [true, false] {
+            same::<Result<FirstCertificates, OpError>>(|| {
+                Ok(FirstCertificates {
+                    member: 7,
+                    peer: certificate(),
+                    controller: controller.then(certificate),
+                })
+            });
+        }
+        same::<Result<FirstCertificates, OpError>>(|| Err(refused()));
+        let challenge = round::<Result<Challenge, OpError>>(Ok(Challenge {
+            challenge_id: "c".into(),
+            id_object: vec![1],
+            encrypted_secret: vec![2],
+            nonce: vec![3],
+        }))
+        .unwrap();
+        assert_eq!(
+            (
+                challenge.challenge_id,
+                challenge.id_object,
+                challenge.encrypted_secret,
+                challenge.nonce
+            ),
+            ("c".into(), vec![1], vec![2], vec![3])
+        );
+        same::<Result<Challenge, OpError>>(|| Err(refused()));
+        let key = torngat_keys::Secret::generate().unwrap();
+        let bytes = *key.expose();
+        let back = round(VolumeKeyAnswer {
+            writes: 2,
+            key: Ok(key),
+        });
+        assert_eq!((back.writes, *back.key.unwrap().expose()), (2, bytes));
+        for writes in 0..=2 {
+            same(|| VolumeKeyAnswer {
+                writes,
+                key: Err(OpError::Lost("gone".into())),
+            });
+        }
+    }
+
+    /// A volume whose scope is unset is refused, never read as the platform's scope
+    /// (docs/SECURITY-NOTES.md, the seam's contract), alone or inside `Volume.Key`'s request; so is a
+    /// scope whose kind is unset, and a key request without its volume.
+    #[test]
+    fn a_volume_whose_scope_is_unset_is_refused() {
+        let volume = v1::VolumeRequest {
+            scope: None,
+            name: "v".into(),
+            uid: Uuid::now_v7().as_bytes().to_vec(),
+        };
+        assert!(<(Scope, Name, Uuid)>::from_wire(volume.clone()).is_err());
+        let asked = |volume| v1::VolumeKeyRequest {
+            node: "n1".into(),
+            caller: Uuid::now_v7().as_bytes().to_vec(),
+            volume,
+        };
+        assert!(
+            <(Name, Uuid, (Scope, Name, Uuid))>::from_wire(asked(Some(volume.clone()))).is_err()
+        );
+        assert!(<(Name, Uuid, (Scope, Name, Uuid))>::from_wire(asked(None)).is_err());
+        let unset_kind = v1::VolumeRequest {
+            scope: Some(v1::Scope { kind: None }),
+            ..volume.clone()
+        };
+        assert!(<(Scope, Name, Uuid)>::from_wire(unset_kind).is_err());
+        // Set, it is the scope sent.
+        let platform = v1::VolumeRequest {
+            scope: Some(Scope::Platform.to_wire()),
+            ..volume
+        };
+        assert_eq!(
+            <(Scope, Name, Uuid)>::from_wire(platform).unwrap().0,
+            Scope::Platform
+        );
+    }
+
+    /// What is not one is refused: a peer that is not an address, a name that is not one, a time or
+    /// a certificate left unset, a server role not known, a count of writes above 2, a key that is
+    /// not 32 bytes, an answer left unset.
+    #[test]
+    fn an_operation_s_message_that_does_not_convert_is_refused() {
+        type Resume = (Name, Vec<u8>, Option<SocketAddr>);
+        let join = |peer: &str, node: &str| v1::JoinResumeRequest {
+            node: node.into(),
+            csr_der: vec![],
+            peer: Some(peer.into()),
+        };
+        assert!(Resume::from_wire(join("10.0.0.7:1", "n1")).is_ok());
+        assert!(Resume::from_wire(join("not-an-address", "n1")).is_err());
+        assert!(Resume::from_wire(join("10.0.0.7:1", "N/1")).is_err());
+        let token = v1::RenewalTokenRequest {
+            node: "n1".into(),
+            secret_sha256: String::new(),
+            create_time: None,
+            expire_time: Some(at(1).to_wire()),
+        };
+        assert!(<(Name, RenewalTokenRecord)>::from_wire(token).is_err());
+        assert!(Certificate::from_wire(v1::Certificate::default()).is_err());
+        assert!(FirstCertificates::from_wire(v1::FirstCertificates::default()).is_err());
+        let role = v1::ServerCertificateRequest {
+            role: 3,
+            csr_der: vec![],
+        };
+        assert!(<(ServerRole, Vec<u8>)>::from_wire(role).is_err());
+        let key = |writes, bytes: usize| v1::VolumeKeyAnswer {
+            writes,
+            answer: Some(v1::volume_key_answer::Answer::Key(vec![1; bytes])),
+        };
+        assert!(VolumeKeyAnswer::from_wire(key(2, 32)).is_ok());
+        assert!(VolumeKeyAnswer::from_wire(key(3, 32)).is_err());
+        assert!(VolumeKeyAnswer::from_wire(key(257, 32)).is_err());
+        assert!(VolumeKeyAnswer::from_wire(key(1, 31)).is_err());
+        assert!(VolumeKeyAnswer::from_wire(key(1, 33)).is_err());
+        assert!(VolumeKeyAnswer::from_wire(v1::VolumeKeyAnswer::default()).is_err());
+        assert!(<Result<(), OpError>>::from_wire(v1::OpAnswer::default()).is_err());
+        assert!(
+            <Result<Certificate, OpError>>::from_wire(v1::CertificateAnswer::default()).is_err()
+        );
+    }
+
+    /// The parts of `Backup.Make`'s stream add up to the backup, in chunks of at most 1 MiB; a chunk
+    /// past the announced length, a stream that ends short of it, a chunk first or a part left unset
+    /// is refused: a backup crosses whole or not at all.
+    #[test]
+    fn a_backup_s_parts_add_up_to_its_length() {
+        let chunk = torngat_proto::seam::MAX_BACKUP_CHUNK;
+        let sealed: Vec<u8> = (0..chunk * 2 + 17).map(|i| i as u8).collect();
+        let parts: Vec<_> = backup_parts(Ok(Some(SealedBackup::new(sealed.clone())))).collect();
+        assert_eq!(parts.len(), 4);
+        let assemble = |parts: Vec<v1::BackupPart>| {
+            let mut parts = parts.into_iter();
+            let BackupFirst::Follows(mut a) = backup_first(parts.next().unwrap())? else {
+                panic!("a backup follows");
+            };
+            for p in parts {
+                a.push(p)?;
+            }
+            a.finish()
+        };
+        assert_eq!(assemble(parts.clone()).unwrap().into_bytes(), sealed);
+        let extra = v1::BackupPart {
+            part: Some(v1::backup_part::Part::Chunk(vec![0])),
+        };
+        let mut longer = parts.clone();
+        longer.push(extra.clone());
+        assert!(assemble(longer).is_err());
+        // Refused when it comes, not gathered and refused at the end.
+        let BackupFirst::Follows(mut a) = backup_first(parts[0].clone()).unwrap() else {
+            panic!("a backup follows");
+        };
+        for p in &parts[1..] {
+            a.push(p.clone()).unwrap();
+        }
+        assert!(a.push(extra).is_err());
+        let mut shorter = parts.clone();
+        shorter.pop();
+        assert!(assemble(shorter).is_err());
+        assert!(backup_first(parts[1].clone()).is_err());
+        assert!(backup_first(v1::BackupPart::default()).is_err());
+        let mut unset = parts;
+        unset.insert(2, v1::BackupPart::default());
+        assert!(assemble(unset).is_err());
+        let none: Vec<_> = backup_parts(Ok(None)).collect();
+        assert_eq!(none.len(), 1);
+        assert!(matches!(
+            backup_first(none[0].clone()),
+            Ok(BackupFirst::Done(Ok(None)))
+        ));
+        let refused: Vec<_> =
+            backup_parts(Err(OpError::Conflict(crate::BACKUP_BUSY.into()))).collect();
+        assert_eq!(refused.len(), 1);
+        let Ok(BackupFirst::Done(Err(e))) = backup_first(refused[0].clone()) else {
+            panic!("a refusal");
+        };
+        assert_eq!(
+            format!("{e:?}"),
+            format!("Conflict({:?})", crate::BACKUP_BUSY)
+        );
+    }
+
+    /// A sealed backup, the first part that announces one and the chunks gathered show only their
+    /// name in `Debug`, as `BackupPart` does: no byte of the backup and no length.
+    #[test]
+    fn a_backup_shows_only_its_name() {
+        let sealed = SealedBackup::new(vec![0xab; 40]);
+        assert_eq!(format!("{sealed:?}"), "SealedBackup(<redacted>)");
+        assert_eq!(
+            format!("{:?}", Some(sealed.clone())),
+            "Some(SealedBackup(<redacted>))"
+        );
+        let mut parts = backup_parts(Ok(Some(sealed)));
+        let first = backup_first(parts.next().unwrap()).unwrap();
+        assert_eq!(format!("{first:?}"), "BackupFirst(<redacted>)");
+        let BackupFirst::Follows(mut a) = first else {
+            panic!("a backup follows");
+        };
+        a.push(parts.next().unwrap()).unwrap();
+        assert_eq!(format!("{a:?}"), "BackupAssembly(<redacted>)");
+        let done = backup_first(backup_parts(Ok(None)).next().unwrap()).unwrap();
+        assert_eq!(format!("{done:?}"), "BackupFirst(<redacted>)");
+    }
+}
