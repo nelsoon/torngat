@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::*;
 
-mod members;
+pub(crate) mod members;
 
 /// Whether `text` names `word` as a whole word (not a part of a longer name).
 pub(crate) fn names(text: &str, word: &str) -> bool {

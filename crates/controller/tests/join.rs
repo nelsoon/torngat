@@ -1390,7 +1390,9 @@ async fn a_join_dropped_across_the_socket_leaves_all_of_it() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use openraft::async_runtime::WatchReceiver;
-    use torngat_proto::seam::{SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, v1};
+    use torngat_proto::seam::{
+        SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, SEAM_STORE_HEADER, store_header, v1,
+    };
     use torngat_seam::server::{DIRECTORY_MODE, Server, Socket};
 
     let e = Arc::new(common::env_with(Vec::new(), false, false).await);
@@ -1401,11 +1403,14 @@ async fn a_join_dropped_across_the_socket_leaves_all_of_it() {
     let me = std::fs::metadata(&dir).unwrap();
     let socket = Socket::bind(&dir, me.gid(), me.uid()).unwrap();
     let path = socket.path().to_owned();
+    let cluster = [1; 16];
+    // The store as `Describe` names it (#144 S2-5d), which every other call carries.
+    let store = store_header(&cluster, e.ctl.seam.view().id());
     let server = Server::new(
         e.ctl.seam.clone(),
         Arc::new(NoReadIndex),
         Arc::new(|_| None),
-        torngat_store::ClusterUid::from_bytes([1; 16]),
+        torngat_store::ClusterUid::from_bytes(cluster),
         e.ca.cert_pem().to_owned(),
     );
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -1438,6 +1443,9 @@ async fn a_join_dropped_across_the_socket_leaves_all_of_it() {
         SEAM_PROTOCOL_HEADER,
         SEAM_PROTOCOL.to_string().parse().unwrap(),
     );
+    request
+        .metadata_mut()
+        .insert(SEAM_STORE_HEADER, store.parse().unwrap());
     let committed = || {
         let m = e.store.raft().metrics();
         let m = m.borrow_watched();
