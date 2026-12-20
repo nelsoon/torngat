@@ -462,7 +462,8 @@ impl Current {
     /// not undo a newer one. So a confirmation keeps the latest start recorded (an older one does
     /// not age it); a definite "not the leader" answer to one that started before the last
     /// confirmation is ignored (it does not end the lead that one confirmed); and a confirmation
-    /// clears a loss only if it started at or after the loss's start.
+    /// clears a loss only if it started at or after the loss's start. Of two outcomes with the
+    /// same start, the one recorded last stands.
     pub fn record(&self, at: Instant, outcome: &Result<(), Unconfirmed>) -> (Lead, Lead) {
         let mut held = self.held();
         let before = self.lead_of(&held);
