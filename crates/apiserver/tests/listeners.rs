@@ -13,7 +13,7 @@ use rustls::pki_types::pem::PemObject;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use torngat_apiserver::admin_keys::{AdminKey, AdminKeys};
-use torngat_apiserver::auth::MAX_REFUSALS;
+use torngat_apiserver::auth::{MAX_CHECKS_IN_FLIGHT, MAX_REFUSALS};
 use torngat_apiserver::{HEAD_TIMEOUT, Listener, MAX_HEAD, serve_tls, testing};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_pki::{Ca, ServerRole};
@@ -301,6 +301,35 @@ async fn the_loopback_listener_has_no_refusal_limit() {
         );
     }
     assert_eq!(s.send(admin(), GET).await.unwrap(), "HTTP/1.1 200 OK");
+    s.store.shutdown().await.unwrap();
+}
+
+/// #157: nor a cap on key checks in flight. More than [`MAX_CHECKS_IN_FLIGHT`] requests with the
+/// administrator's key, held in their check at once (the administrator keys' read waits), are
+/// all served once it ends; on the network listener the one past the cap would get `429`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_loopback_listener_has_no_in_flight_cap() {
+    let s = server(Listener::Loopback).await;
+    let key = torngat_apiserver::admin_keys::admin_keys_key().unwrap();
+    let (reached, release) = s.store.pause_next_get(key);
+    let mut conns = Vec::new();
+    for _ in 0..=MAX_CHECKS_IN_FLIGHT {
+        let mut c = s.connect(admin()).await;
+        c.write_all(GET).await.unwrap();
+        conns.push(c);
+    }
+    reached.await.unwrap();
+    // Time for the server to take every request: a slow one can only make this pass without
+    // proving it, never fail it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    release.send(()).unwrap();
+    for (i, c) in conns.iter_mut().enumerate() {
+        assert_eq!(
+            status_line(c).await.unwrap(),
+            "HTTP/1.1 200 OK",
+            "request {i}"
+        );
+    }
     s.store.shutdown().await.unwrap();
 }
 

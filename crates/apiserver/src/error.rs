@@ -7,7 +7,8 @@ use serde_json::json;
 use torngat_seam::OpError;
 use torngat_store::StoreError;
 
-/// What `Retry-After` says when no leader is known, in seconds: about an election's length.
+/// What `Retry-After` says when nothing was done and the request may be sent again, in seconds:
+/// about an election's length when no leader is known.
 const RETRY_AFTER: &str = "1";
 
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +20,11 @@ pub enum ApiError {
     /// Too many refused requests from the caller's address ([`crate::auth::RefusalLimit`]).
     #[error("too many failed authentications from this address: wait a minute")]
     TooManyRefusals,
+    /// Too many requests from the caller's address are having their key checked at once
+    /// ([`crate::auth::MAX_CHECKS_IN_FLIGHT`], #157): `429` with `Retry-After`, the connection
+    /// kept. Nothing was judged or counted.
+    #[error("too many requests from this address are being authenticated at once: retry")]
+    TooManyInFlight,
     #[error("{0} not found")]
     NotFound(String),
     #[error("{0} already exists")]
@@ -52,7 +58,9 @@ impl ApiError {
         match self {
             ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
-            ApiError::TooManyRefusals => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
+            ApiError::TooManyRefusals | ApiError::TooManyInFlight => {
+                (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
+            }
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             ApiError::AlreadyExists(_) => (StatusCode::CONFLICT, "ALREADY_EXISTS"),
             ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
@@ -161,7 +169,10 @@ impl IntoResponse for ApiError {
         // Nothing was done: the client may send the request elsewhere, or again after a second.
         if matches!(
             self,
-            ApiError::NoLeader | ApiError::NotCaughtUp | ApiError::KeyUnchecked
+            ApiError::NoLeader
+                | ApiError::NotCaughtUp
+                | ApiError::KeyUnchecked
+                | ApiError::TooManyInFlight
         ) {
             resp.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
@@ -216,6 +227,44 @@ mod tests {
         assert_eq!(
             ApiError::NoLeader.to_string(),
             "no controller leads the cluster now: retry"
+        );
+    }
+
+    /// #157: a request over its address's cap on key checks in flight is `429`, a message of its
+    /// own, `Retry-After: 1`, and keeps its connection (nothing was judged); a full count of
+    /// refusals is `429` as before, and closes it.
+    #[test]
+    fn the_two_429s() {
+        use axum::http::{HeaderValue, header};
+        let resp = ApiError::TooManyInFlight.into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            ApiError::TooManyInFlight.parts().1,
+            "RESOURCE_EXHAUSTED",
+            "status"
+        );
+        assert_eq!(
+            resp.headers().get(header::RETRY_AFTER),
+            Some(&HeaderValue::from_static("1"))
+        );
+        assert!(resp.headers().get(header::CONNECTION).is_none());
+        assert_eq!(
+            ApiError::TooManyInFlight.to_string(),
+            "too many requests from this address are being authenticated at once: retry"
+        );
+        let resp = ApiError::TooManyRefusals.into_response();
+        assert_eq!(
+            ApiError::TooManyRefusals.parts(),
+            (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
+        );
+        assert_eq!(
+            resp.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
+        );
+        assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+        assert_eq!(
+            ApiError::TooManyRefusals.to_string(),
+            "too many failed authentications from this address: wait a minute"
         );
     }
 }

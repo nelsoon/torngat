@@ -159,10 +159,12 @@ pub enum ServeError {
 /// Which of the API's two listeners connections come to. Both take TLS connections only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listener {
-    /// On the network: refused requests are limited per source ([`auth::RefusalLimit`]).
+    /// On the network: refused requests, and requests whose key is being checked at once, are
+    /// limited per source ([`auth::RefusalLimit`]).
     Network,
-    /// On a loopback address, the operator's way in on the controller itself: no refusal limit,
-    /// and a connection from any other address is closed at once.
+    /// On a loopback address, the operator's way in on the controller itself: no refusal limit
+    /// and no cap on key checks in flight, and a connection from any other address is closed at
+    /// once.
     Loopback,
 }
 
@@ -179,10 +181,10 @@ impl Listener {
 
 /// Serves the API on TLS connections (handshake done, by the caller) until `incoming` ends: only
 /// TLS streams are taken, so there is no way to fall back to plain HTTP. On the [`Network`]
-/// listener refused requests are limited per address ([`auth::RefusalLimit`]); the [`Loopback`]
-/// one serves loopback callers only. Each request carries the key its connection's client proved
-/// in the handshake ([`ClientKey`]): the server's TLS must check that proof
-/// ([`torngat_pki::admin::AdminVerifier`]).
+/// listener refused requests, and key checks in flight, are limited per address
+/// ([`auth::RefusalLimit`]); the [`Loopback`] one serves loopback callers only. Each request
+/// carries the key its connection's client proved in the handshake ([`ClientKey`]): the server's
+/// TLS must check that proof ([`torngat_pki::admin::AdminVerifier`]).
 ///
 /// [`Network`]: Listener::Network
 /// [`Loopback`]: Listener::Loopback

@@ -62,11 +62,12 @@ no option to skip the check.
   tries them in order, and goes on to the next one only when nothing was done at one: it cannot be reached (within 10
   seconds) or its certificate does not check, the leader it sent the client to cannot be reached, it answers `503`
   with `Retry-After` (no controller leads at that moment, it cannot check your key at that moment, or it cannot
-  reach the leader), `429` (your
-  address is held back after too many refused
-  requests: try another controller), `503` to a read, or 3 redirects in a row (below). When every address failed in
-  one of these ways and one said `Retry-After`, the client waits that long (at most 2 seconds) and tries the list once
-  more. Any other answer is the answer, a `503` to a change included: that change may have been made (see below).
+  reach the leader), `429` (your address is held back after too many refused requests, or has too many requests
+  being authenticated at once there: nothing was done, try another controller), `503` to a read, or 3 redirects in
+  a row (below). When every address failed in one of these ways and a `503` said `Retry-After`, the client waits
+  that long (at most 2 seconds) and tries the list once more. It does not wait for the `Retry-After` of a `429`: when
+  every address answered `429`, the command fails with the server's message; run it again a second later. Any other
+  answer is the answer, a `503` to a change included: that change may have been made (see below).
   Any controller sends the request on to the one that leads; the client follows at most 3 such redirects, only to
   `https://` at an IP address (never to a name) where the API's certificate checks as above, proves your key there
   again, and sends the request there (its body too). Your machine must reach port 8443 of every controller: if the
