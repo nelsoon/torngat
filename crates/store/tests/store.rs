@@ -855,15 +855,26 @@ fn closing_brace(body: &str) -> Option<usize> {
     })
 }
 
-/// `text` without its `#[cfg(test)] mod <name> { … }` blocks (other attributes may stand between
-/// the two), found by matching braces; the rest is kept, other `#[cfg(test)]` items and an
-/// unbalanced module included (judged as code).
+/// `text` without its `#[cfg(test)] mod <name> { … }` blocks (the attribute at the start of a
+/// line, whitespace only before it; other attributes may stand between the two), found by
+/// matching braces; the rest is kept, other `#[cfg(test)]` items and an unbalanced module
+/// included (judged as code). Comments and strings are not parsed: a block comment whose line
+/// starts with the attribute and a module would be taken out too.
 fn without_test_modules(text: &str) -> String {
     const ATTR: &str = "#[cfg(test)]";
     let mut out = String::new();
     let mut rest = text;
     while let Some(i) = rest.find(ATTR) {
         let after = &rest[i + ATTR.len()..];
+        let line_start = rest[..i]
+            .rsplit('\n')
+            .next()
+            .is_some_and(|before| before.trim().is_empty());
+        if !line_start {
+            out.push_str(&rest[..i + ATTR.len()]);
+            rest = after;
+            continue;
+        }
         let mut head = after.trim_start();
         while let Some(attr) = head.strip_prefix("#[") {
             head = attr
@@ -916,6 +927,13 @@ fn the_hook_scan_sees_code_after_a_test_module() {
     assert!(uses(&without_test_modules(declared), hook));
     let allowed = "#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod t { fn e() { s.refuse_confirmations(true); } }\nfn f() {}\n";
     assert!(!uses(&without_test_modules(allowed), hook));
+    // Not at a line's start (after code, or in a line comment): not a test module.
+    let mid = "fn g() {} #[cfg(test)] mod m { fn h() { s.refuse_confirmations(true); } }\n";
+    assert!(uses(&without_test_modules(mid), hook));
+    let commented = "// #[cfg(test)] mod m { fn h() { s.refuse_confirmations(true); } }\n";
+    assert!(uses(&without_test_modules(commented), hook));
+    let indented = "  #[cfg(test)]\n  mod m { fn h() { s.refuse_confirmations(true); } }\n";
+    assert!(!uses(&without_test_modules(indented), hook));
 }
 
 /// `Store::refuse_confirmations` (test-util) makes a leader refuse its confirmations: only tests

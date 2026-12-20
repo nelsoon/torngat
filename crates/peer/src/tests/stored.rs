@@ -897,6 +897,81 @@ async fn a_read_that_never_returns_does_not_hold_later_misses() {
     store.shutdown().await.unwrap();
 }
 
+/// #205 C2c, round 1: while a read that never returns runs, later misses are not held by the
+/// wait for the membership either. The store never reports its membership applied (each refresh
+/// would wait its whole bound, here 2 s, before it reads); the first miss waits that, starts the
+/// read, which never returns, and ends at its bound. Three misses then, at once, each return at
+/// once, decided from the copy, and no read starts. Before, each waited the whole bound in turn
+/// on the lock (6 s for the third), with no overall bound as more came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_still_running_holds_no_later_miss_for_its_wait() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n9) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n9", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let real = StoredRoster::local_read(store.clone());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let blocked = Arc::new(AtomicBool::new(false));
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Arc::new(std::sync::Mutex::new(wait));
+    let read: crate::stored::Read = {
+        let (reads, blocked) = (reads.clone(), blocked.clone());
+        Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            if blocked.load(Ordering::SeqCst) {
+                let _ = wait.lock().unwrap().recv();
+            }
+            real()
+        })
+    };
+    let never: crate::stored::CaughtUp = Arc::new(|| Box::pin(futures::future::pending()));
+    let bound = crate::stored::CATCH_UP;
+    let quiet = store.watch(torngat_store::Prefix::new("compute", ["nothing"]).unwrap());
+    let roster =
+        StoredRoster::start_reading_with(Some(quiet), read, Duration::ZERO, Some((never, bound)));
+    shows(&roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let gate =
+        Arc::new(Authority::new(store.clone(), c.uid, roster.clone()).with_clock(c.skew.clock()));
+    let n9_certs = certs(&c, &n9);
+    blocked.store(true, Ordering::SeqCst);
+    let from = reads.load(Ordering::SeqCst);
+    let miss = |g: Arc<Authority>, certs: Vec<CertificateDer<'static>>| async move {
+        let mut who = crate::Who::Unknown;
+        g.admit_refreshing(Some(&certs), Call::ReadIndex, &mut who)
+            .await
+    };
+    assert_eq!(
+        miss(gate.clone(), n9_certs.clone()).await,
+        Err(Refusal::NotMember)
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), from + 1, "the read started");
+    let started = Instant::now();
+    let later: Vec<_> = (0..3)
+        .map(|_| tokio::spawn(miss(gate.clone(), n9_certs.clone())))
+        .collect();
+    for m in later {
+        assert_eq!(
+            m.await.unwrap(),
+            Err(Refusal::NotMember),
+            "decided from the copy"
+        );
+    }
+    assert!(
+        started.elapsed() < bound,
+        "the later misses waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        from + 1,
+        "no read while one runs"
+    );
+    release.send(()).unwrap();
+    store.shutdown().await.unwrap();
+}
+
 /// The bootstrap latch is one per replica: a listener made again for a replica whose latch has
 /// closed takes no bootstrap leader, even while the replica knows no voter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

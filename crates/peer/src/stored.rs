@@ -150,13 +150,16 @@ impl Roster for StoredRoster {
     /// still running, its caller gone, keeps any other from starting. It first waits, at most
     /// `catch_up`, for the store to apply its membership (starting no read). Nothing once the
     /// keeping task has ended, also when it ends during the wait. A failed read leaves the copy as
-    /// it is, and is logged. The read is waited for at most [`REFRESH_READ_WAIT`]: past it the copy
-    /// stays, the refresh ends (a later miss then waits for no lock held by it) and the read,
-    /// which cannot be stopped, keeps any other from starting until it returns.
+    /// it is, and is logged.
     fn refresh_soon(self: Arc<Self>) {
         self.start_refresh();
     }
 
+    /// The read is waited for at most [`REFRESH_READ_WAIT`]: past it the copy stays, the refresh
+    /// ends and the read, which cannot be stopped, keeps any other from starting until it returns.
+    /// A later miss waits at most for the refresh in progress (its wait, and its read's bound),
+    /// then decides from the copy: once it holds the lock, it returns at once while that read runs,
+    /// before its own wait for the membership.
     fn refresh(&self) -> futures::future::BoxFuture<'_, ()> {
         Box::pin(async move {
             let Some(read) = self.read.get().cloned() else {
@@ -166,6 +169,9 @@ impl Roster for StoredRoster {
                 return;
             }
             let mut last = self.refreshed.lock().await;
+            if self.reading.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             if last.is_some_and(|t| t.elapsed() < self.every) {
                 return;
             }
@@ -239,9 +245,9 @@ pub(crate) type CaughtUp = Arc<dyn Fn() -> futures::future::BoxFuture<'static, (
 /// The longest a refresh waits for the store to apply its membership before it reads anyway.
 pub const CATCH_UP: Duration = Duration::from_secs(2);
 
-/// The longest a refresh waits for its read of the records (the value of [`CATCH_UP`]): past it
-/// the copy is kept and the refresh ends; the read goes on, and no other starts until it returns.
-pub const REFRESH_READ_WAIT: Duration = Duration::from_secs(2);
+/// The longest a refresh waits for its read of the records ([`CATCH_UP`]): past it the copy is
+/// kept and the refresh ends; the read goes on, and no other starts until it returns.
+pub const REFRESH_READ_WAIT: Duration = CATCH_UP;
 
 /// Least time between two reads a refresh starts: what a caller with no record calling in a loop
 /// can make this replica read (ten views a second at most, whether or not it waits for them).
