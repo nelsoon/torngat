@@ -166,7 +166,17 @@ findings as advisory and back them with deterministic checks.
     tools anyway, and the hand-back tool is not documented as kept under a list, so a list
     could break the report. Tightening them by a list is not safe today (open item; no
     `disallowedTools` is set either). `architect` has Write by design and is not covered by
-    the read-only rules.
+    the read-only rules. It has no web access; web research goes to `researcher` (owner,
+    2026-12-19), which has `WebSearch` and `WebFetch` and nothing else: no Read, Bash or Write,
+    so a page that tries to steer it cannot make it read a file, run a command or reach the
+    repository. It can still send what its brief holds to a URL, or return false or steering
+    text, which the architect and the orchestrator read as data. The architect lists the facts it wants checked, as general questions with nothing from the
+    repository; the orchestrator runs `researcher` on them and sends the answers back. No
+    setting or hook checks a web call: what goes into a search or a URL is held by the
+    researcher's file and by its brief carrying no project detail; the orchestrator reads the
+    architect's questions before passing them on. Not yet seen in a run: that its report
+    comes back under a tools list of web tools only, and that no MCP tool reaches it (checked
+    at its first run).
 - Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
   and `cargo test` on touched crates (agent can't finish while red).
 
