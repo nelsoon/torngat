@@ -6,11 +6,14 @@
 //! key: when the record changes (its key, its name or its address), the configuration and the
 //! connection are made again. The connection leaves from this member's own recorded address, so
 //! that the other members' listeners, which take connections only from members' addresses, see
-//! that one.
+//! that one. A connection kept past its age ([`DIAL_CONNECTION_AGE`] ±10%) is replaced: a new one
+//! is made in the background, eagerly, and taken in its place once it is up, so that no call waits
+//! for a handshake; the new one presents the certificate held then (a renewed one).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tonic::transport::{Channel, Endpoint};
 use torngat_api::Name;
@@ -20,8 +23,8 @@ use torngat_store::{ClusterUid, NodeId};
 
 use crate::members::{Member, Records, Roster};
 use crate::{
-    CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, Limits, LogLimit,
-    Protocol, Who,
+    CONNECT_TIMEOUT, DIAL_CONNECTION_AGE, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT,
+    Limits, LogLimit, Protocol, RENEW_RETRY, Who,
 };
 
 /// Why a call to a member was not made or not answered. Its text names no secret, and nothing a
@@ -60,13 +63,22 @@ impl CallError {
     }
 }
 
-/// A connection made for a member's record as it was.
+/// A connection made for a member's record as it was, when its replacement is due (at its age,
+/// jittered; after a failed replacement, [`RENEW_RETRY`] later), and whether its replacement is
+/// being made.
 #[derive(Debug)]
 struct Dialed {
     member: Member,
     source: Option<IpAddr>,
     channel: Channel,
+    renew_at: Instant,
+    renewing: bool,
 }
+
+type DialedMap = Arc<Mutex<HashMap<NodeId, Dialed>>>;
+
+/// A source of samples for the jitter of a connection's age ([`crate::jittered`]).
+pub(crate) type Jitter = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Dials the other members, as this member (`own`), presenting its peer certificate.
 pub struct Dialer {
@@ -76,8 +88,14 @@ pub struct Dialer {
     ca_der: Vec<u8>,
     cert: Arc<PeerCert>,
     roster: Arc<dyn Roster>,
-    dialed: Mutex<HashMap<NodeId, Dialed>>,
+    dialed: DialedMap,
     log: LogLimit,
+    connection_age: Duration,
+    jitter: Jitter,
+    renew_retry: Duration,
+    /// How long a replacement waits before it connects (tests: a slow replacement).
+    #[cfg(test)]
+    renew_delay: Duration,
     term_jump: u64,
 }
 
@@ -104,10 +122,44 @@ impl Dialer {
             ca_der: ca_der.to_vec(),
             cert,
             roster,
-            dialed: Mutex::default(),
+            dialed: Arc::default(),
             log: LogLimit::default(),
+            connection_age: DIAL_CONNECTION_AGE,
+            jitter: Arc::new(crate::jitter_sample),
+            renew_retry: RENEW_RETRY,
+            #[cfg(test)]
+            renew_delay: Duration::ZERO,
             term_jump: Limits::DEFAULT.term_jump,
         }
+    }
+
+    /// Replaces a connection at `age` ±10% (by default [`DIAL_CONNECTION_AGE`]; tests shorten it).
+    #[cfg(test)]
+    pub(crate) fn with_connection_age(mut self, age: Duration) -> Self {
+        self.connection_age = age;
+        self
+    }
+
+    /// Draws the jitter of each connection's age from `jitter` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_jitter(mut self, jitter: Jitter) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
+    /// Tries a failed replacement again after `retry` (by default [`RENEW_RETRY`]; tests shorten
+    /// it).
+    #[cfg(test)]
+    pub(crate) fn with_renew_retry(mut self, retry: Duration) -> Self {
+        self.renew_retry = retry;
+        self
+    }
+
+    /// Waits `delay` before each replacement connects (tests).
+    #[cfg(test)]
+    pub(crate) fn with_renew_delay(mut self, delay: Duration) -> Self {
+        self.renew_delay = delay;
+        self
     }
 
     /// The bounds `limits` the listener of this member also uses: here how far above the term of
@@ -120,6 +172,11 @@ impl Dialer {
 
     pub(crate) fn term_jump(&self) -> u64 {
         self.term_jump
+    }
+
+    /// The age of a connection made now.
+    pub(crate) fn age(&self) -> Duration {
+        crate::jittered(self.connection_age, (self.jitter)())
     }
 
     /// The member's protocol numbers (by default [`Protocol::current`]): requests go in its
@@ -191,10 +248,13 @@ impl Dialer {
             .by_id(self.own)
             .filter(|m| !m.removed)
             .map(|m| m.address.ip());
-        if let Some(d) = dialed.get(&target)
+        if let Some(d) = dialed.get_mut(&target)
             && d.member == member
             && d.source == source
         {
+            if !d.renewing && Instant::now() >= d.renew_at {
+                d.renewing = self.renew(target, &member, source);
+            }
             return Ok(d.channel.clone());
         }
         let channel = self.connect(&member, source)?;
@@ -204,9 +264,65 @@ impl Dialer {
                 member,
                 source,
                 channel: channel.clone(),
+                renew_at: Instant::now() + self.age(),
+                renewing: false,
             },
         );
         Ok(channel)
+    }
+
+    /// Starts the replacement of the connection to `target` (kept for `member` from `source`): a
+    /// new connection made at once in the background, within [`CONNECT_TIMEOUT`] and
+    /// [`HANDSHAKE_TIMEOUT`], put in the old one's place once it is up if the record there is
+    /// still the same; the old one serves meanwhile, and its calls in progress end on it. On a
+    /// failure the old one stays and a call tries again [`RENEW_RETRY`] later. Whether it was started (not
+    /// without a runtime, nor without a TLS configuration).
+    fn renew(&self, target: NodeId, member: &Member, source: Option<IpAddr>) -> bool {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let Ok((endpoint, connector)) = self.endpoint(member, source) else {
+            return false;
+        };
+        let dialed = self.dialed.clone();
+        let member = member.clone();
+        let age = self.age();
+        let retry = self.renew_retry;
+        #[cfg(test)]
+        let delay = self.renew_delay;
+        handle.spawn(async move {
+            #[cfg(test)]
+            tokio::time::sleep(delay).await;
+            let made = tokio::time::timeout(
+                CONNECT_TIMEOUT + HANDSHAKE_TIMEOUT,
+                endpoint.connect_with_connector(connector),
+            )
+            .await;
+            let mut dialed = dialed.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(d) = dialed
+                .get_mut(&target)
+                .filter(|d| d.member == member && d.source == source)
+            else {
+                return;
+            };
+            d.renewing = false;
+            let wait = match made {
+                Ok(Ok(channel)) => {
+                    d.channel = channel;
+                    age
+                }
+                Ok(Err(e)) => {
+                    tracing::debug!(member = target, error = %e, "a connection's replacement failed");
+                    retry
+                }
+                Err(_) => {
+                    tracing::debug!(member = target, "a connection's replacement timed out");
+                    retry
+                }
+            };
+            d.renew_at = Instant::now() + wait;
+        });
+        true
     }
 
     /// The record of `target` here, if it has one that is not removed.
@@ -272,6 +388,16 @@ impl Dialer {
         }
     }
 
+    /// Whether the connection kept to `target` is being replaced (tests).
+    #[cfg(test)]
+    pub(crate) fn renewing(&self, target: NodeId) -> bool {
+        self.dialed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&target)
+            .is_some_and(|d| d.renewing)
+    }
+
     /// The members with a connection kept (tests).
     #[cfg(test)]
     pub(crate) fn dialed(&self) -> Vec<NodeId> {
@@ -289,6 +415,24 @@ impl Dialer {
     /// A new connection (made at its first call) to `member`, verified for its name and recorded
     /// key, with a TLS configuration of its own.
     fn connect(&self, member: &Member, source: Option<IpAddr>) -> Result<Channel, CallError> {
+        let (endpoint, connector) = self.endpoint(member, source)?;
+        Ok(endpoint.connect_with_connector_lazy(connector))
+    }
+
+    /// The endpoint and the connector of a new connection to `member` from `source`.
+    fn endpoint(
+        &self,
+        member: &Member,
+        source: Option<IpAddr>,
+    ) -> Result<
+        (
+            Endpoint,
+            impl tower::Service<http::Uri, Response = Io, Error = std::io::Error, Future: Send>
+            + Send
+            + 'static,
+        ),
+        CallError,
+    > {
         let tls_err = |e: String| CallError::Tls(member.id, e);
         let mut config = torngat_pki::member::peer_client_config(
             &self.ca_der,
@@ -311,14 +455,17 @@ impl Dialer {
                 Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
             }
         });
-        Ok(Endpoint::from_static("http://peer.invalid")
+        let endpoint = Endpoint::from_static("http://peer.invalid")
             .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-            .keep_alive_while_idle(true)
-            .connect_with_connector_lazy(connector))
+            .keep_alive_while_idle(true);
+        Ok((endpoint, connector))
     }
 }
+
+/// A connection to a member as it is made: TCP from its source, then TLS.
+type Io = hyper_util::rt::TokioIo<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
 
 fn server_name(node: &Name) -> Result<rustls::pki_types::ServerName<'static>, String> {
     rustls::pki_types::ServerName::try_from(torngat_pki::member::peer_dns_name(node))

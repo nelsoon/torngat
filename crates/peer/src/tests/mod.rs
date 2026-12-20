@@ -9,6 +9,7 @@ mod append;
 mod cluster;
 mod keys;
 mod leader;
+mod places;
 mod recovered;
 mod renew;
 mod roles;

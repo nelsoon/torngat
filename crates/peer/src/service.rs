@@ -28,7 +28,8 @@ use torngat_proto::peer::v1::{
 };
 use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 
-use crate::auth::{Authority, Caller, Refusal};
+use crate::auth::{Authority, Call, Caller, Refusal};
+use crate::conn::PeerConnectInfo;
 use crate::listen::Stats;
 use crate::{Form, Limits, LogLimit, Who};
 
@@ -421,6 +422,12 @@ impl PeerService {
         req: Request<Streaming<SnapshotChunk>>,
     ) -> Result<Response<RaftReply>, Status> {
         let caller = caller(&req)?;
+        // Set by the server for every connection, as the gate's caller is: refused without it.
+        let (certs, close) = req
+            .extensions()
+            .get::<PeerConnectInfo>()
+            .map(|i| (i.tls.peer_certs(), i.close.clone()))
+            .ok_or_else(|| Status::internal("call not authorized"))?;
         let mut stream = req.into_inner();
         let started = tokio::time::Instant::now();
         let first = self
@@ -485,6 +492,19 @@ impl PeerService {
             return Err(Status::invalid_argument(
                 "a snapshot whose SHA-256 is not the one declared",
             ));
+        }
+        // The caller judged again, as the gate would judge a snapshot now: a transfer begun
+        // before its member was removed (whose connection a listener may keep, Q461 c) is not
+        // installed after. Only a removal refuses it: the gate judges a call once, when it starts
+        // (#141 spec §2.4, §4.4), so a transfer begun under an introduction that ended since runs
+        // to its end.
+        let again = self
+            .authority
+            .admit(certs.as_deref().map(Vec::as_slice), Call::Snapshot);
+        if let Err(Refusal::Removed) = again {
+            // Heard as the gate's refusal is: the kept connection then goes at the next check.
+            close.heard_removed();
+            return Err(Refusal::Removed.status());
         }
         // Read just before the install: what can move unseen is the handover to Raft's core.
         let committed = self.raft().metrics().borrow_watched().local_committed;
