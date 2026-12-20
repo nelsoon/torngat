@@ -64,7 +64,8 @@ pub struct Starts {
     /// Starts begun and not ended.
     in_flight: AtomicU64,
     /// A start was cut (its pass dropped before it ended): what it spawned may still make a unit
-    /// after a sweep listed them. The next sweep that looks is not clean, once.
+    /// after a sweep listed them. The next sweep that looks is not clean, once; a cut start's
+    /// spawned `systemd-run` is taken to end before the next sweep lists the units.
     cut: AtomicBool,
 }
 

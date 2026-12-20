@@ -46,7 +46,8 @@ struct Refusing {
     /// The same for the node's `Requests` stream.
     cut_requests: Arc<tokio::sync::watch::Sender<Option<tonic::Status>>>,
     /// Set once the node ended what it sends on a `Sync` stream (its reader dropped its side):
-    /// its request body read to its end, apart from what the controller reads of it.
+    /// its request body read to its end, apart from what the controller reads of it. Sticky:
+    /// never reset, so it says that some `Sync` stream ended, not the latest one.
     sync_up_ended: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
