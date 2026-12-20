@@ -5,8 +5,10 @@
 //! hours old.
 //!
 //! - `offline` once the leader has heard no heartbeat of the node for
-//!   [`REACHABILITY_OFFLINE_AFTER`], and has itself led for at least as long: a new leader starts
-//!   with an empty liveness table and must not call the whole fleet offline. Written with
+//!   [`REACHABILITY_OFFLINE_AFTER`], and has itself led, its liveness source listening without a
+//!   break, for at least as long (`listening_since`, #144 S2-4c, owner's decision Q311 a): a new
+//!   leader starts with an empty liveness table and must not call the whole fleet offline, nor
+//!   may a source that just opened. Written with
 //!   `last_seen`, the last heartbeat heard in this lead (absent when it heard none).
 //! - `online` at the node's next `Register`, in that same write ([`online`]), or at the pass after
 //!   its next heartbeat heard in this lead.
@@ -48,15 +50,15 @@ pub(crate) fn online(stored: Option<&Reachability>, now: OffsetDateTime) -> Reac
 
 /// What the pass writes for a node whose stored reachability is `stored` and that this controller
 /// last heard at `heard`, at `now` (this process's clock and the wall clock), this controller
-/// leading since `led_since`; `None`: nothing changes. Only a heartbeat heard in this lead counts,
-/// for either state: one of an earlier lead may be hours old.
+/// leading and listening since `since`; `None`: nothing changes. Only a heartbeat heard since
+/// then counts, for either state: one of an earlier lead may be hours old.
 fn change(
     stored: Option<&Reachability>,
     heard: Option<Instant>,
-    led_since: Instant,
+    since: Instant,
     now: (Instant, OffsetDateTime),
 ) -> Option<Reachability> {
-    let heard = heard.filter(|t| *t >= led_since);
+    let heard = heard.filter(|t| *t >= since);
     let state = stored.map(|r| r.state);
     let ago = heard.map(|t| now.0.saturating_duration_since(t));
     if ago.is_some_and(|a| a < REACHABILITY_OFFLINE_AFTER) {
@@ -65,7 +67,7 @@ fn change(
         return (state.is_some() && state != Some(ReachabilityState::Online))
             .then(|| online(None, now.1));
     }
-    let led = now.0.saturating_duration_since(led_since);
+    let led = now.0.saturating_duration_since(since);
     (led >= REACHABILITY_OFFLINE_AFTER && state != Some(ReachabilityState::Offline)).then(|| {
         Reachability {
             state: ReachabilityState::Offline,
@@ -78,11 +80,12 @@ fn change(
 }
 
 /// One pass on the leader: writes the reachability of each `active` node whose state changed
-/// (see the module). Returns how many it wrote. A record changed meanwhile (its write's condition
-/// fails) is left to the next pass.
+/// (see the module), this controller leading and its liveness source listening since `since`
+/// (`listening_since`, the later of the two). Returns how many it wrote. A record changed
+/// meanwhile (its write's condition fails) is left to the next pass.
 pub async fn reachability_once(
     s: &Sched,
-    led_since: Instant,
+    since: Instant,
     now: (Instant, OffsetDateTime),
 ) -> Result<usize, ScheduleError> {
     let mut written = 0;
@@ -96,7 +99,7 @@ pub async fn reachability_once(
         }
         let heard = s.live.last_heard(node.metadata.uid);
         let stored = node.status.reachability.as_ref();
-        let Some(to) = change(stored, heard, led_since, now) else {
+        let Some(to) = change(stored, heard, since, now) else {
             continue;
         };
         let state = to.state.name();

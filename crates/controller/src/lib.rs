@@ -89,11 +89,39 @@ pub const REACHABILITY_OFFLINE_AFTER: Duration = Duration::from_secs(60);
 /// ([`Controller::with_placement_hold`]); a controller made with [`Controller::new`] has none.
 pub const PLACEMENT_HOLD: Duration = Duration::from_secs(20);
 
+/// Where the scheduling code reads liveness (#144 S2-4c, spec-144-s2-4 5.1, owner's decision
+/// Q311 a): when each node was last heard, and since when the source has listened without a
+/// break. In the controller's process the source is the serving side's table ([`Liveness`]); once
+/// the programs are apart it is fed from the serving program (S2-8). The scheduling code only
+/// reads it, and counts nothing heard before [`Heard::since`]: a source that just opened, or
+/// cannot tell, delays `offline` and placements and widens nothing (`listening_since`).
+pub trait Heard: Send + Sync + std::fmt::Debug {
+    /// Whether the node of id `node` was heard within [`LIVENESS_TIMEOUT`].
+    fn is_live(&self, node: Uuid) -> bool;
+    /// When the node of id `node` was last heard, if it was.
+    fn last_heard(&self, node: Uuid) -> Option<Instant>;
+    /// Since when this source has listened without a break; `None` while it cannot tell.
+    fn since(&self) -> Option<Instant>;
+}
+
 /// In-memory liveness table, by node id (#181): a node removed and joined again under its name is
 /// a new node, heard only once it sends its own heartbeat. Rebuilt from heartbeats after a
-/// controller restart or failover.
-#[derive(Debug, Clone, Default)]
-pub struct Liveness(Arc<Mutex<HashMap<Uuid, Instant>>>);
+/// controller restart or failover. Clones share the table and its opening.
+#[derive(Debug, Clone)]
+pub struct Liveness {
+    heard: Arc<Mutex<HashMap<Uuid, Instant>>>,
+    /// When the table was made: it has listened since then, without a break ([`Heard::since`]).
+    opened: Instant,
+}
+
+impl Default for Liveness {
+    fn default() -> Self {
+        Self {
+            heard: Arc::default(),
+            opened: Instant::now(),
+        }
+    }
+}
 
 impl Liveness {
     /// Counts a heartbeat (or a registration) of the authenticated node `n`, now: by the id of
@@ -105,7 +133,7 @@ impl Liveness {
     /// Counts a heartbeat of the node of id `node` as heard at `at`. For tests (a heartbeat on a
     /// controlled clock): the service counts with [`Liveness::touch`], now.
     pub fn touch_at(&self, node: Uuid, at: Instant) {
-        self.0
+        self.heard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(node, at);
@@ -120,11 +148,27 @@ impl Liveness {
     /// When this controller last counted a heartbeat (or a registration) of the node of id
     /// `node`, if it did.
     pub fn last_heard(&self, node: Uuid) -> Option<Instant> {
-        self.0
+        self.heard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&node)
             .copied()
+    }
+}
+
+/// The table of the controller's own process: it has listened since it was made (the
+/// controller's start, never later than a lead it confirmed).
+impl Heard for Liveness {
+    fn is_live(&self, node: Uuid) -> bool {
+        Liveness::is_live(self, node)
+    }
+
+    fn last_heard(&self, node: Uuid) -> Option<Instant> {
+        Liveness::last_heard(self, node)
+    }
+
+    fn since(&self) -> Option<Instant> {
+        Some(self.opened)
     }
 }
 
@@ -135,12 +179,16 @@ pub struct Controller {
     /// service and the node index reach the store through, each call checked against the
     /// serving program's lists.
     pub seam: torngat_seam::Seam,
-    /// The liveness table, written by the serving side's heartbeats (`service.rs`). The source:
-    /// the scheduling code's [`Sched`] holds a clone of it, which shares its one table (a
-    /// [`Liveness`] is an `Arc`), and only reads it.
+    /// The liveness table, written by the serving side's heartbeats (`service.rs`). The source
+    /// the scheduling code reads, as its [`Heard`] (#144 S2-4c): its [`Sched`] holds a clone of
+    /// it, which shares its one table, and only reads it.
     pub live: Liveness,
     /// Requests to the nodes connected to this controller.
     pub links: links::Links,
+    /// What carries a boot proof's nonce to its node and the quote back (#144 S2-4c,
+    /// [`boot::BootRelay`]): [`Controller::links`] in this process. The boot proof's code names
+    /// no link; it makes the nonce and checks the quote itself.
+    boot_relay: Arc<dyn boot::BootRelay>,
     /// The platform key: for the keys it gives a controller member (`controller_keys`). The
     /// control service reaches volume keys only through the operation that uses it, on
     /// [`Controller::seam`] (`Volume.Key`: [`volume_keys::VolumeKeys`], given by
@@ -216,10 +264,12 @@ impl Controller {
         let scheduling = torngat_seam::Seam::scheduling(store.clone())
             .with_scheduling_questions(Arc::new(questions));
         let live = Liveness::default();
+        let links = links::Links::default();
         Self {
-            sched: Sched::new(scheduling, live.clone()),
+            sched: Sched::new(scheduling, Arc::new(live.clone())),
             live,
-            links: links::Links::default(),
+            boot_relay: Arc::new(links.clone()),
+            links,
             platform_key,
             uploads: None,
             ca: None,
@@ -503,6 +553,55 @@ fn led_since<L: Copy + PartialEq>(
     }
 }
 
+/// A liveness source of a test (#144 S2-4c): the heartbeats of `table`, and the opening the test
+/// sets (`None`: it cannot tell), as a source fed from another program would give them.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct OpenedAt {
+    table: Liveness,
+    since: Mutex<Option<Instant>>,
+}
+
+#[cfg(test)]
+impl OpenedAt {
+    /// The heartbeats `table` counts, opened at `since`.
+    pub(crate) fn new(table: &Liveness, since: Option<Instant>) -> Arc<Self> {
+        Arc::new(Self {
+            table: table.clone(),
+            since: Mutex::new(since),
+        })
+    }
+
+    /// Opened again at `since` (`None`: it can no longer tell).
+    pub(crate) fn set(&self, since: Option<Instant>) {
+        *self.since.lock().unwrap_or_else(PoisonError::into_inner) = since;
+    }
+}
+
+#[cfg(test)]
+impl Heard for OpenedAt {
+    fn is_live(&self, node: Uuid) -> bool {
+        self.table.is_live(node)
+    }
+
+    fn last_heard(&self, node: Uuid) -> Option<Instant> {
+        self.table.last_heard(node)
+    }
+
+    fn since(&self) -> Option<Instant> {
+        *self.since.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Since when this controller both leads and hears its nodes without a break (#144 S2-4c, owner's
+/// decision Q311 a): the later of `led`, the start of its lead, and `heard`, the opening of its
+/// liveness source ([`Heard::since`]); `None` while either cannot tell. The reachability pass
+/// counts its minute from it, and the placement hold its time: a source that opened after the lead
+/// only delays both.
+pub(crate) fn listening_since(led: Option<Instant>, heard: Option<Instant>) -> Option<Instant> {
+    Some(led?.max(heard?))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod led_tests {
@@ -526,6 +625,23 @@ mod led_tests {
         // The quorum back in the same term: the minute starts again.
         let back = led_since(None, Ok(4), later + Duration::from_secs(1));
         assert_eq!(back, Some((4, later + Duration::from_secs(1))));
+    }
+
+    /// #144 S2-4c: the later of the lead's start and the liveness source's opening, and nothing
+    /// while either cannot tell.
+    #[test]
+    fn listening_since_is_the_later_of_the_two() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(listening_since(Some(t0), Some(t1)), Some(t1));
+        assert_eq!(listening_since(Some(t1), Some(t0)), Some(t1));
+        assert_eq!(listening_since(Some(t0), Some(t0)), Some(t0));
+        assert_eq!(listening_since(None, Some(t0)), None);
+        assert_eq!(listening_since(Some(t0), None), None);
+        assert_eq!(listening_since(None, None), None);
+        // This process's table has listened since it was made.
+        let live = Liveness::default();
+        assert!(Heard::since(&live).is_some_and(|t| t >= t0 && t <= Instant::now()));
     }
 
     /// #205 C3b: confirmations that keep failing are warned of at the first failure, then once
@@ -609,6 +725,58 @@ mod led_tests {
         assert_eq!(term(), first, "the same term");
         // Its last heartbeat was before this lead: not shown.
         assert_eq!(reachability().await.last_seen, None);
+        s.shutdown().await.unwrap();
+    }
+
+    /// #144 S2-4c (spec-144-s2-4 5.1, owner's decision Q311 a; fails first: the pass counted the
+    /// minute from the lead alone): a liveness source that opened after the lead began, as one fed
+    /// from another program that started again, has heard nothing before its opening. A leader
+    /// that has led two minutes, its source opened a second ago, calls no silent node `offline`
+    /// before the source has listened a minute.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_liveness_source_that_just_opened_calls_no_node_offline() {
+        use torngat_api::node::Node;
+        use torngat_api::node::ReachabilityState::{Offline, Online};
+        let (_dir, s) = crate::node_index::tests::store().await;
+        let mut ctl = Controller::new(
+            s.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let key = keys::node(&torngat_api::Name::new("n1").unwrap()).unwrap();
+        let node = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": Uuid::now_v7()},
+            "spec": {"roles": []},
+            "status": {"phase": "active",
+                       "reachability": {"state": "online", "since": "2026-12-14T10:00:00Z"}}});
+        let value = serde_json::to_vec(&node).unwrap();
+        s.put(key.clone(), value, torngat_store::Precondition::Absent)
+            .await
+            .unwrap();
+        let state = || async {
+            let v = s.get(&key).await.unwrap().unwrap();
+            let node: Node = serde_json::from_slice(&v.value).unwrap();
+            node.status.reachability.unwrap().state
+        };
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let source = OpenedAt::new(&ctl.live, Some(t0));
+        ctl.sched.live = source.clone();
+        let clock = Mutex::new(t0);
+        let now = || *clock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rounds = sched::Rounds::default();
+        // The lead begins at 0; the source opens again at 119 s (the node silent throughout).
+        // The ticks are at least the pass's 5 s apart.
+        for (secs, opened, want) in [
+            (0, 0, Online),
+            (119, 119, Online),
+            (125, 119, Online),
+            (178, 119, Online),
+            (184, 119, Offline),
+        ] {
+            *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
+            source.set(Some(at(opened)));
+            sched::tick(&ctl.sched, &mut rounds, &now).await;
+            assert_eq!(state().await, want, "{secs} s");
+        }
         s.shutdown().await.unwrap();
     }
 }

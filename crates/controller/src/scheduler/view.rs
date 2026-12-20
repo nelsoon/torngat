@@ -374,10 +374,14 @@ pub(crate) enum HoldLine {
 pub(crate) struct Lead {
     token: LeadToken,
     pub(crate) hold: Hold,
+    /// The opening of the liveness source last seen in this lead (#144 S2-4c,
+    /// [`crate::Heard::since`]); `None` while it could not tell.
+    pub(crate) opened: Option<Instant>,
 }
 
 /// The hold after a new lead: since when the lead is, on the leader's clock (its first
-/// confirmation of it), and whether the hold is over.
+/// confirmation of it, or the later opening of the liveness source, #144 S2-4c), and whether the
+/// hold is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Hold {
     pub(crate) since: Instant,
@@ -501,15 +505,21 @@ impl Memory {
         (counts != PassCounts::default()).then(|| (counts, now.saturating_duration_since(began)))
     }
 
-    /// The pass confirmed `token` at `now`: a lead other than the one kept starts now, its hold
-    /// not over, and the answer is true. The same lead keeps its start (also after a failed
-    /// confirmation between).
-    pub(crate) fn confirmed(&mut self, token: &LeadToken, now: Instant) -> bool {
+    /// The pass confirmed `token` at `now`, the liveness source open since `opened`: a lead other
+    /// than the one kept starts now, its hold not over, and the answer is true. The same lead
+    /// keeps its start (also after a failed confirmation between).
+    pub(crate) fn confirmed(
+        &mut self,
+        token: &LeadToken,
+        now: Instant,
+        opened: Option<Instant>,
+    ) -> bool {
         let new = self.lead.as_ref().is_none_or(|l| l.token != *token);
         if new {
             self.lead = Some(Lead {
                 token: *token,
                 hold: Hold::new(now),
+                opened,
             });
         }
         new

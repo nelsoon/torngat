@@ -250,7 +250,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `REACHABILITY_OFFLINE_AFTER` (60 s, at least three times the agent's longest backoff between ordinary attempts, so
   a controller restart or a change of leader shows no node offline) and has itself led as long (`led_since`, kept
   by the scheduling round, `crates/controller/src/sched.rs`: one term; the minute restarts after any failed confirmation, as a heartbeat counts only once a
-  quorum confirmed the leader for it), with `last_seen` from that table; `online` at the pass after the next
+  quorum confirmed the leader for it), and its liveness source has listened as long without a break
+  (`listening_since`, the later of the two: a source that cannot tell runs no pass; #144 S2-4c, Q311 a),
+  with `last_seen` from that table; `online` at the pass after the next
   heartbeat, or in the node's next `Register` write. Only a heartbeat heard in this lead counts for either. Two
   writes per outage, none while nothing changes; each is a conditioned write of the node record, so it moves the
   record's revision like `Register` (an etag read before is refused; RR-6's conditioned writes meet it as they meet
@@ -736,7 +738,11 @@ After a new lead (a restart, a change of leader) its liveness table is empty: pl
 would put everything on the first nodes back. So the loop places nothing until every `active`
 node that takes instances (`Node::takes_instances`) was heard since its first confirmation of
 the lead, or for 20 s, the agent's longest wait between connection attempts (`PLACEMENT_HOLD`,
-#157 PR B2; off in `Controller::new`, set by `torngatd`). Meanwhile it is paused with the reason
+#157 PR B2; off in `Controller::new`, set by `torngatd`). Both count from the later of that
+confirmation and the opening of the liveness source the scheduling code reads (`Heard::since`,
+`listening_since`, #144 S2-4c): in one process the table's making, never later than a lead, so
+nothing changes; a source that opened again later starts the hold again, and one that cannot
+tell holds it. Meanwhile it is paused with the reason
 `waiting_for_nodes`; the hold is over for the rest of the lead once it ends. The same pass
 completes the operations of instances that reached their state, from its view (which keeps them
 as due), up to 256 a pass, 64 in flight in a window of their own beside the placements' (whose
@@ -797,7 +803,9 @@ instance's link cleared (one transaction).
   Boot on; PK, KEK and db holding only accepted certificates; every boot component verified by a
   certificate accepted for boot) against the cluster's setting (`platform/settings/boot`). It is
   done at join (a cluster that requires it refuses a node that cannot prove its boot) and when the
-  controller asks (`boot::prove_boot`, over the node's `Requests` stream). The last check of each
+  controller asks (`boot::prove_boot`, over the node's `Requests` stream, carried by a
+  `boot::BootRelay` that decides nothing: the boot proof's code makes the nonce and checks the quote,
+  #144 S2-4c). The last check of each
   node is recorded and shown in its status (`status.boot`). A proof asked for the call, never the
   record of an earlier one, is what lets a controller member take the keys (below).
 - Every TLS connection offers the hybrid key exchange X25519 + ML-KEM-768 first, then the
@@ -1273,9 +1281,12 @@ no (Q459 a; `SchedulingQuestions`, answered by `torngat_controller::volume_keys`
 operation and the read behind the leader check the caller's list of calls (the one its socket
 serves) in the first form too, so a scheduling handle is refused each. Since S2-4b the
 scheduling code runs on that handle: its passes are given a context of their own
-(`torngat_controller::Sched`: the scheduling handle, the liveness table, the scheduler's run, its
+(`torngat_controller::Sched`: the scheduling handle, the liveness source, the scheduler's run, its
 placements in flight and its views), not the controller; it holds no store, no key, no CA and no
-link. The scheduling caller's socket comes with S2-5d-3.
+link. Since S2-4c it reads liveness through an interface, `Heard` (when each node was last heard,
+and since when the source has listened without a break), which the serving side's table fills in
+one process; the boot proof reaches a node through another, `boot::BootRelay`, which the
+serving code's links fill, so that the boot proof's code names no link. The scheduling caller's socket comes with S2-5d-3.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
