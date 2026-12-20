@@ -163,7 +163,8 @@ enum Cmd {
         /// `torngat admin-key new` made and printed on the administrator's own machine: the key
         /// the API takes, kept as `admin`. No secret is made or written here.
         // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
-        // the fingerprint check refuses without echoing it: clap would echo it whole.
+        // the fingerprint check refuses without echoing it: clap would echo it whole. `armoured`
+        // refuses armour first, before parsing; keep `allow_hyphen_values` for what it lets pass.
         #[arg(long, allow_hyphen_values = true)]
         admin_key: String,
         /// Whether nodes must hold their key in an attested TPM.

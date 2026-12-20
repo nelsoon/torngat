@@ -45,6 +45,7 @@ fn key_armour_is_refused_in_every_argument_before_parsing() {
             ],
             vec!["init", "--tpm-device", text],
             vec!["restore", "--keep-standby", text],
+            vec!["restore", "--backup", text],
             vec!["set-controller", text],
             vec!["set-admin-key", text],
             vec!["set-admin-key", "--name", text, "fp"],
@@ -68,6 +69,25 @@ fn key_armour_is_refused_in_every_argument_before_parsing() {
         }
     }
     assert!(!std::path::Path::new(data).exists());
+}
+
+/// An argument that is not UTF-8 and holds armour is refused as well.
+#[cfg(unix)]
+#[test]
+fn armour_in_an_argument_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"x\xff-----BEGIN PRIVATE KEY-----\xfe");
+    let o = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["init", "--name"])
+        .arg(bad)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        said.contains("PEM armour") && !said.contains("BEGIN"),
+        "{said}"
+    );
 }
 
 #[test]

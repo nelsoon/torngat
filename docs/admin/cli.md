@@ -213,7 +213,7 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
 - If a key file, or a line of one, is pasted by mistake into an option, no error or other message of `torngat` repeats
   any part of it. PEM armour (`-----`, the dashes around `BEGIN PRIVATE KEY`) in any argument, or in
   `TORNGAT_API`, `TORNGAT_PROJECT`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
-  a message that shows none of it, and nothing is sent (exit code 2). `torngatd` does the same for its own arguments: PEM armour in any of them is refused, shown nowhere, with nothing done (exit code 2). Where a
+  a message that shows none of it, and nothing is sent (exit code 2). Where a
   path or `--label` goes, text that is clearly a key is refused with `this looks like key text, not a file path`: a
   line break or other control character, a space at either end, or more than 1024 bytes. A single line of a
   key without these is taken as a file name: reading it fails, but an option that writes (`--out`, `--new-key-file`,
@@ -230,6 +230,8 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   checksum, URL or description, a pool's source) is shown in its answer, like any value it stores. A body the API
   cannot read (not JSON, or not of the form the request takes) is refused with one fixed message that repeats none
   of it: `invalid request body: it is not the JSON this request takes (what was sent is not repeated)`.
+- `torngatd` also refuses PEM armour (`-----`) in any of its own arguments, before anything else, with a message that
+  shows none of it and nothing done (exit code 2).
 - A lost key while another is kept: add a new key with the other one, and remove the lost one. Every key lost: on a
   controller that is the only voter, stop `torngatd` and set one ([Set the administrator's key on the
   node](changes.md#set-the-administrators-key-on-the-node)); with several voters, only a [restore](backup.md#restore) with `--admin-key` brings one back.
