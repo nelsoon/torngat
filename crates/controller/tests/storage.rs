@@ -2523,6 +2523,7 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
     let runtime = torngat_agent::FakeRuntime::default();
     let kept = torngat_agent::Kept::default();
     let beat = kept.heartbeats().unwrap();
+    let held = kept.held().unwrap();
     let _agent = tokio::spawn(torngat_agent::run_kept(
         kept,
         node_cfg(&e, "n1", "active").await,
@@ -2615,10 +2616,20 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
     })
     .await;
     until("a start held", || async { runtime.holding() == 1 }).await;
-    assert!(
-        caught_up().await,
-        "the node did not take in its stream during the second hold"
-    );
+    // The node takes in its stream during the second hold: it holds each record at least as
+    // stored once its format started.
+    let mut stored = Vec::new();
+    for name in ["v1", "v2", "v3"] {
+        let key = keys::volume(&scope(), &n(name)).unwrap();
+        stored.push(e.store.get(&key).await.unwrap().unwrap().revision);
+    }
+    until("the records held", || async {
+        uids.iter().zip(&stored).all(|(uid, rev)| {
+            held(torngat_proto::v1::Kind::Volume, &uid.to_string()).is_some_and(|h| h >= *rev)
+        })
+    })
+    .await;
+    assert_eq!(runtime.holding(), 1, "the start is still held");
     hold.add_permits(100);
     until("formatted", || async {
         for name in ["v1", "v2", "v3"] {

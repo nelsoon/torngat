@@ -71,6 +71,9 @@ struct Beat {
 pub struct Synced {
     state: SyncState,
     beat: Arc<Mutex<Beat>>,
+    /// The revision of each object held, as of the last message applied (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    held: Arc<Mutex<std::collections::BTreeMap<(Kind, String), u64>>>,
 }
 
 impl Synced {
@@ -152,6 +155,26 @@ impl Synced {
             seq: self.state.seq(),
             digest: self.state.digest(),
         };
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = self
+                .state
+                .iter()
+                .map(|(kind, id, o)| ((kind, id.to_owned()), o.revision))
+                .collect();
+        }
+    }
+
+    /// The revision of the object of `kind` and `id` the node holds, read when called (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn held(&self) -> impl Fn(Kind, &str) -> Option<u64> + Send + Sync + 'static + use<> {
+        let held = self.held.clone();
+        move |kind, id| {
+            held.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&(kind, id.to_owned()))
+                .copied()
+        }
     }
 
     /// What the heartbeat task sends, read when it sends.

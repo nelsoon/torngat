@@ -4010,7 +4010,18 @@ async fn a_join_read_during_a_pass_keeps_a_reopened_stream_at_the_leader() {
         }
     }));
     // Its first session has no list, so its stream is at the leader; the list is kept there.
-    let a = run_node(cfg, &runtime, None);
+    // What its heartbeats say of its stream: how far it applied the leader's messages.
+    let kept = torngat_agent::Kept::default();
+    let beat = kept.heartbeats().unwrap();
+    let a = tokio::spawn(torngat_agent::run_kept(
+        kept,
+        cfg,
+        runtime.clone(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    ));
     until(
         "the kept list marks the voters",
         Duration::from_secs(20),
@@ -4026,15 +4037,19 @@ async fn a_join_read_during_a_pass_keeps_a_reopened_stream_at_the_leader() {
     .await;
     let accepted = three.member(v.follower).gate.accepted();
     let leader = &three.member(v.leader).ctl;
-    let sent = leader.sync_quiet_seq_of(&n(&name));
+    let quiet = || leader.sync_quiet_seq_of(&n(&name));
+    let sent = quiet().expect("its stream at the leader, nothing queued on it");
     write_learner(&three, &name).await;
     // The instruction sent on the leader's stream (nothing else moves while the pass is held),
-    // then a margin for the node to read it.
+    // then read: the node applied every message sent.
     until("the instruction sent", Duration::from_secs(20), || async {
-        leader.sync_quiet_seq_of(&n(&name)) > sent
+        quiet().is_some_and(|q| q > sent)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    until("the instruction read", Duration::from_secs(20), || async {
+        quiet().is_some_and(|q| beat().seq >= q)
+    })
+    .await;
     let first = leader.sync_stream_of(&n(&name));
     assert!(leader.end_sync_stream_of(&n(&name), tonic::Status::aborted("compare again")));
     until(

@@ -1862,6 +1862,16 @@ impl Kept {
         self.0.synced.try_lock().ok().map(|s| s.heartbeats())
     }
 
+    /// The revision of the object of a kind and id the node holds from its stream, read when
+    /// called (tests). `None` while a session holds the stream, as [`Kept::heartbeats`].
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn held(
+        &self,
+    ) -> Option<impl Fn(torngat_proto::v1::Kind, &str) -> Option<u64> + Send + Sync + 'static + use<>>
+    {
+        self.0.synced.try_lock().ok().map(|s| s.held())
+    }
+
     /// How many looks the refresh finished (tests and diagnostics).
     pub fn looks(&self) -> u64 {
         self.0.looks.load(std::sync::atomic::Ordering::SeqCst)
@@ -2778,21 +2788,23 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         };
         // The reader ended (its stream lost, or the session's connection): no other pass begins.
         // With the requests link ended, the pass in flight is dropped at the step it is in;
-        // otherwise it ends at its next report that fails, or at its end. The worker ended (a
-        // report that failed, or a restart for the roles): the reader with it.
-        let work = async {
-            tokio::pin!(reader, worker);
-            tokio::select! {
-                r = &mut reader => {
-                    let w = worker.await;
-                    r.and(w)
-                }
-                w = &mut worker => w,
-            }
-        };
+        // otherwise it ends at its next report that fails, or at its end. Either way the session
+        // ends with the reader's result first: a refusal that names the leader is not lost. The
+        // worker ended (a report that failed, or a restart for the roles), or the requests link
+        // while the reader runs: the session with it.
+        let answering =
+            answer_requests(runtime, &cfg.key, &client_for_requests, requests.as_mut(), &answers);
+        tokio::pin!(reader, worker, answering);
         tokio::select! {
-            r = work => r,
-            r = answer_requests(runtime, &cfg.key, &client_for_requests, requests.as_mut(), &answers) => r,
+            r = &mut reader => {
+                let rest = tokio::select! {
+                    w = &mut worker => w,
+                    a = &mut answering => a,
+                };
+                r.and(rest)
+            }
+            w = &mut worker => w,
+            a = &mut answering => a,
         }
     }
     .await;
