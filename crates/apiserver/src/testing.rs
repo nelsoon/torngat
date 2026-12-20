@@ -161,8 +161,17 @@ pub async fn state_over_socket(
     store: &Store,
     dir: &Path,
 ) -> (AppState, torngat_seam::testing::OverSocket) {
+    state_over_socket_of(store, dir, torngat_seam::Seam::serving(store.clone(), None)).await
+}
+
+/// [`state_over_socket`], the server's handle `here` (one on `store`).
+pub async fn state_over_socket_of(
+    store: &Store,
+    dir: &Path,
+    here: torngat_seam::Seam,
+) -> (AppState, torngat_seam::testing::OverSocket) {
     let over = torngat_seam::testing::over_socket(
-        torngat_seam::Seam::serving(store.clone(), None),
+        here,
         Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
         Arc::new(|_| None),
         cluster(),

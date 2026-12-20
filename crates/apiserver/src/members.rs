@@ -700,7 +700,13 @@ pub(crate) async fn follow_roles(
                         // ask's write may still land, so the roles stay as stored (`controller`)
                         // and nothing is undone: whichever write lands, record and roles agree.
                         if asked_again {
-                            return Err(not_made_controller(n, id, &why));
+                            return Err(ApiError::FailedPrecondition(format!(
+                                "{why}; this request did not make node {node} a controller, and \
+                                 the roles of node {node} were stored. An earlier ask of this \
+                                 request lost its answer, so member record {id} may still become \
+                                 a controller's (the first write may still land): `torngat \
+                                 member list` shows which"
+                            )));
                         }
                         let Some(u) = undo.filter(|u| u.generation == n.metadata.generation) else {
                             return Err(not_made_controller(n, id, &why));
@@ -2084,12 +2090,22 @@ mod tests {
     /// Node `n1`, a standby with a `ready` record; an update whose check passes gives it
     /// `controller` and writes it; then, over the seam's socket, `follow_roles` with the update's
     /// undo, the boot setting with `signers` when `Members.MakeController` runs (none: it
-    /// refuses), and the answers of the first `lost` operations dropped after they arrived.
-    async fn make_controller_over_socket(signers: bool, lost: usize) -> LostAnswers {
+    /// refuses), and the answers of the first `lost` operations dropped after they arrived. With
+    /// `held`, the server's first `Members.MakeController` is held until `held` has a permit, and
+    /// answers at once that no answer came.
+    async fn make_controller_over_socket(
+        signers: bool,
+        lost: usize,
+        held: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    ) -> LostAnswers {
         let dir = tempfile::TempDir::new().unwrap();
         let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
         boot_setting(&store, true).await;
-        let (st, over) = crate::testing::state_over_socket(&store, dir.path()).await;
+        let mut here = torngat_seam::Seam::serving(store.clone(), None);
+        if let Some(go) = held {
+            here = here.with_held_make_controller(go);
+        }
+        let (st, over) = crate::testing::state_over_socket_of(&store, dir.path(), here).await;
         let n1 = Name::new("n1").unwrap();
         let now = OffsetDateTime::now_utc();
         let id = torngat_members::create(
@@ -2145,7 +2161,7 @@ mod tests {
     /// answer is lost: the update reads again, finds a controller's record, and answers as done.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_make_controller_whose_answer_is_lost_is_asked_again() {
-        let r = make_controller_over_socket(true, 1).await;
+        let r = make_controller_over_socket(true, 1, None).await;
         let members = r.answer.as_ref().unwrap();
         let (_, _, record) = members.current(&Name::new("n1").unwrap()).unwrap().unwrap();
         assert_eq!(record.kind, MemberKind::Controller);
@@ -2159,11 +2175,16 @@ mod tests {
     /// controller.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refusal_after_a_lost_answer_keeps_the_roles() {
-        let r = make_controller_over_socket(false, 1).await;
+        let r = make_controller_over_socket(false, 1, None).await;
         assert!(
             matches!(&r.answer, Err(ApiError::FailedPrecondition(m))
                 if m.contains("cannot be made a controller now")
-                    && m.contains("the roles of node n1 were stored")),
+                    && m.contains("the roles of node n1 were stored")
+                    && m.contains("this request did not make node n1 a controller")
+                    && m.contains("may still become a controller's")
+                    && m.contains("the first write may still land")
+                    && m.contains("`torngat member list` shows which")
+                    && !m.contains("still a standby controller's")),
             "{:?}",
             r.answer.as_ref().err()
         );
@@ -2173,19 +2194,30 @@ mod tests {
     }
 
     /// S2-5d, owner's decision Q456 a (the race of round 1's review): the first ask's write lands
-    /// after the second ask was refused. Made here once the update answered: holding the write
-    /// inside the controller program's operation would need a hook in the seam's operations. The
-    /// node's roles and its record agree then: a controller's record, the role `controller`.
+    /// after the second ask was refused. The server holds the first `Members.MakeController` and
+    /// answers that no answer came; the second ask is refused (no signer); the held one is then
+    /// let go, with the boot setting it passed when it was asked, and makes the record a
+    /// controller's. The node's roles and its record agree then: the role `controller`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_first_ask_that_lands_after_a_refusal_agrees_with_the_roles() {
-        let r = make_controller_over_socket(false, 1).await;
-        assert!(r.answer.is_err());
-        let members = torngat_members::read(&r.store).await.unwrap();
-        let (id, _, _) = members.current(&Name::new("n1").unwrap()).unwrap().unwrap();
+        let go = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let r = make_controller_over_socket(false, 0, Some(go.clone())).await;
+        assert!(
+            matches!(&r.answer, Err(ApiError::FailedPrecondition(m))
+                if m.contains("may still become a controller's")),
+            "{:?}",
+            r.answer.as_ref().err()
+        );
+        assert_eq!(r.record().await, r.record, "nothing landed yet");
         // The first ask's write, landing late.
-        torngat_members::make_controller(&r.store, id, OffsetDateTime::now_utc())
-            .await
-            .unwrap();
+        boot_setting(&r.store, true).await;
+        go.add_permits(1);
+        for _ in 0..500 {
+            if record_of(&r.store).await.contains("Controller") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert!(record_of(&r.store).await.contains("Controller"));
         assert_eq!(
             r.node().await.spec.roles,
@@ -2199,7 +2231,7 @@ mod tests {
     /// as stored and the record as it was: nothing is undone on an unknown outcome.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_second_lost_answer_is_unavailable_and_undoes_nothing() {
-        let r = make_controller_over_socket(false, 2).await;
+        let r = make_controller_over_socket(false, 2, None).await;
         assert!(
             matches!(&r.answer, Err(ApiError::Unavailable)),
             "{:?}",

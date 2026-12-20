@@ -1758,3 +1758,18 @@ async fn a_fault_met_by_a_call_ends_the_client_s_view() {
     drop(over);
     store.shutdown().await.unwrap();
 }
+
+/// S2-5d round 2: only a lost answer (`Store(Unavailable)`) is asked again (Q450 b). The other
+/// unknown outcomes (`Closed`, `Raft`, `Io`) and `OpError::Unavailable` are not, on purpose.
+#[test]
+fn only_a_store_that_did_not_answer_is_a_lost_answer() {
+    assert!(OpError::Store(StoreError::Unavailable).is_lost_answer());
+    for e in [
+        OpError::Store(StoreError::Closed),
+        OpError::Store(StoreError::Raft("raft stopped".into())),
+        OpError::Store(StoreError::Io(std::io::Error::other("disk"))),
+        OpError::Unavailable("no answer now".into()),
+    ] {
+        assert!(!e.is_lost_answer(), "{e:?}");
+    }
+}
