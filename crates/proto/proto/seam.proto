@@ -847,7 +847,7 @@ message MemberEndWaitRequest {
   // Unset: not said.
   optional MemberKind kind = 4;
   // The administrator's key fingerprint (SHA-256, 32 bytes): public. Unset: none.
-  optional bytes by = 5;
+  optional bytes by_sha256 = 5;
   bool drop_report_time = 6;
 }
 
@@ -885,7 +885,7 @@ message ClearedMark {
   Time time = 2;
   // The administrator's key fingerprint (SHA-256, 32 bytes), on an administrator's end only.
   // Unset: none.
-  optional bytes by = 3;
+  optional bytes by_sha256 = 3;
 }
 
 message MemberIdAnswer {

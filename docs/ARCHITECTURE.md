@@ -1252,11 +1252,11 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   a write of a client of this version is not refused while both sides give their places back
   together; an operation likewise (S2-5c), each refusal inside its answer, never a status (no
   operation answers `FAILED_PRECONDITION`, the refusal of the protocol number or of the store, on
-  which the client's program ends). They do not always: a read its caller cancels gives the client's place back
-  before the server has seen the stream reset; a call the server's 30 s cuts gives the client's
-  place back while the server's task holds its own until the call ends; and the calls of a cut
-  connection run on while the client sends on a new one. A call sent then can be refused
-  (`RESOURCE_EXHAUSTED`, `Unavailable` to its caller). A lost answer of an operation is
+  which the client's program ends). They do not always: a read its caller cancels gives the
+  client's place back before the server has seen the stream reset; a call the server's 30 s cuts
+  gives the client's place back while the server's task holds its own until the call ends; and
+  the calls of a cut connection run on while the client sends on a new one. A call sent then can
+  be refused (`RESOURCE_EXHAUSTED`, `Unavailable` to its caller). A lost answer of an operation is
   `OpError::Store(Unavailable)`, `Volume.Key`'s counted 2 writes, also when the call never left
   (the client cannot tell). A request over its message's bound is refused by the client unsent
   (`OpError::Invalid`): the join endpoint's bounds are below it, but the control service's CSR

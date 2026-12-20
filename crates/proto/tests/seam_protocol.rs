@@ -285,7 +285,7 @@ fn no_seam_field_is_a_cluster_key() {
         "key",
         "chunk",
         // Fingerprints of administrator keys: public.
-        "by",
+        "by_sha256",
         "sha256",
     ]
     .into_iter()
@@ -336,7 +336,7 @@ fn seam_member_operations_encode_as_known_answers() {
         id: 2,
         how: v1::EndedHow::Forced.into(),
         kind: Some(v1::MemberKind::NonVoting.into()),
-        by: Some(vec![9]),
+        by_sha256: Some(vec![9]),
         drop_report_time: true,
     };
     assert_eq!(
@@ -346,7 +346,7 @@ fn seam_member_operations_encode_as_known_answers() {
             0x10, 2, // id
             0x18, 4, // how: FORCED
             0x20, 2, // kind: NON_VOTING
-            0x2a, 1, 9, // by
+            0x2a, 1, 9, // by_sha256
             0x30, 1 // drop_report_time
         ]
     );
