@@ -1675,6 +1675,126 @@ async fn a_new_lead_places_nothing_until_its_nodes_are_heard() {
     ctl.store.shutdown().await.unwrap();
 }
 
+/// #144 S2-4c (spec-144-s2-4 5.1, owner's decision Q311 a; fails first: the hold counted from the
+/// lead's first confirmation alone): a liveness source that opens again after the lead began (one
+/// fed from another program that started again) has heard nothing before its new opening, so the
+/// hold counts from it. The lead begins at 0 with n1 not heard; n1 is heard at 1 s and the source
+/// opens again at 2 s: n1 is not heard since, so nothing is placed (before, n1 counted as heard and
+/// the hold ended), until the hold has run from the opening.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hold_counts_from_the_liveness_source_s_opening() {
+    let s = |n| Duration::from_secs(n);
+    let (_dir, st) = store().await;
+    let mut ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    let t0 = Instant::now();
+    let source = crate::OpenedAt::new(&ctl.live, Some(t0));
+    ctl.sched.live = source.clone();
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0);
+    assert_eq!(ctl.scheduler_state(), waiting(t0), "n1 not heard");
+    ctl.live.touch_at(node_uid("n1"), t0 + s(1));
+    source.set(Some(t0 + s(2)));
+    assert_eq!(loop_pass(&ctl, t0 + s(3)).await.unwrap(), 0);
+    assert_eq!(
+        ctl.scheduler_state(),
+        waiting(t0 + s(2)),
+        "since the opening"
+    );
+    assert_eq!(loop_pass(&ctl, t0 + s(2) + HOLD - s(1)).await.unwrap(), 0);
+    assert_eq!(on(&ctl, "a").await, None);
+    assert_eq!(loop_pass(&ctl, t0 + s(2) + HOLD).await.unwrap(), 1);
+    assert_eq!(on(&ctl, "a").await, Some(n("n1")));
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #144 S2-4c (spec-144-s2-4 5.1 and 7, "the liveness source broke"): while the liveness source
+/// cannot tell since when it listens, the hold holds, past its time too, and the reachability
+/// pass writes nothing; once it answers again, the hold counts from its new opening (a node heard
+/// before it is not heard) and the pass's minute too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_liveness_source_that_cannot_tell_holds_placements_and_writes_no_offline() {
+    let s = |n| Duration::from_secs(n);
+    let (_dir, st) = store().await;
+    let mut ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    let t0 = Instant::now();
+    ctl.live.touch_at(node_uid("n1"), t0);
+    let source = crate::OpenedAt::new(&ctl.live, None);
+    ctl.sched.live = source.clone();
+    // Placements: held, within the hold and past it.
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0);
+    assert_eq!(ctl.scheduler_state(), waiting(t0));
+    assert_eq!(loop_pass(&ctl, t0 + HOLD + s(30)).await.unwrap(), 0);
+    assert_eq!(on(&ctl, "a").await, None);
+    // Answering again at 60 s: n1's heartbeat at 0 is before it; heard again, it is placed.
+    source.set(Some(t0 + s(60)));
+    assert_eq!(loop_pass(&ctl, t0 + s(61)).await.unwrap(), 0);
+    assert_eq!(ctl.scheduler_state(), waiting(t0 + s(60)));
+    ctl.live.touch_at(node_uid("n1"), t0 + s(61));
+    assert_eq!(loop_pass(&ctl, t0 + s(62)).await.unwrap(), 1);
+    // Reachability, through the scheduling round's ticks: n1 is silent from now on.
+    let key = keys::node(&n("n1")).unwrap();
+    let reachability = || async {
+        let v = plain(&ctl).get(&key).await.unwrap().unwrap();
+        let node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+        node.status.reachability
+    };
+    source.set(None);
+    let clock = std::sync::Mutex::new(t0);
+    let now = || *clock.lock().unwrap();
+    let mut rounds = crate::sched::Rounds::default();
+    for secs in [100, 200] {
+        *clock.lock().unwrap() = t0 + s(secs);
+        crate::sched::tick(&ctl.sched, &mut rounds, &now).await;
+        assert_eq!(reachability().await, None, "{secs} s: nothing written");
+    }
+    // It can tell again, since 200 s: a minute later, n1 is offline.
+    source.set(Some(t0 + s(200)));
+    for (secs, offline) in [(205, false), (260, true)] {
+        *clock.lock().unwrap() = t0 + s(secs);
+        crate::sched::tick(&ctl.sched, &mut rounds, &now).await;
+        let state = reachability().await.map(|r| r.state);
+        let want = offline.then_some(torngat_api::node::ReachabilityState::Offline);
+        assert_eq!(state, want, "{secs} s");
+    }
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #144 S2-4c, round 1 (F4): a hold that holds because the liveness source cannot tell warns
+/// once when the source stops telling and says once when it tells again, not at every pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hold_warns_once_when_the_source_cannot_tell() {
+    let (_dir, st) = store().await;
+    let mut ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    let t0 = Instant::now();
+    let source = crate::OpenedAt::new(&ctl.live, Some(t0));
+    ctl.sched.live = source.clone();
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0);
+    let mut memory = ctl.sched.views.pass().await;
+    let at = move || t0;
+    let mut look = || {
+        logged(|| {
+            super::super::held(&ctl.sched, &mut memory, u64::MAX, &at);
+        })
+    };
+    let warning = "cannot tell since when it listens";
+    let again = "tells again since when it listens";
+    assert!(!look().contains(warning), "it tells");
+    source.set(None);
+    let first = look();
+    assert!(first.contains("WARN") && first.contains(warning), "{first}");
+    assert!(!look().contains(warning), "once, not at every pass");
+    source.set(Some(t0 + Duration::from_secs(1)));
+    let back = look();
+    assert!(back.contains(again) && !back.contains(warning), "{back}");
+    assert!(!look().contains(again), "once");
+    drop(memory);
+    ctl.store.shutdown().await.unwrap();
+}
+
 /// #157 PR B2: once the hold of a lead is over it stays over: a node that takes instances and is
 /// not heard (added after the hold ended) holds nothing in the same lead, and neither does a pass
 /// whose confirmation failed between.
@@ -2150,6 +2270,30 @@ fn logged(f: impl FnOnce()) -> String {
         .finish();
     tracing::subscriber::with_default(subscriber, f);
     String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+/// #144 S2-4b, promised fix (fails first: a pause for a refused fence said "the store answers no
+/// barrier or read in time"): the line a pause logs says what its reason means. A refused fence
+/// names the refusal and not a slow store; a store that does not answer keeps its words.
+#[test]
+fn a_pause_line_says_what_its_reason_means() {
+    let settles = Settles::default();
+    let paused = |reason| logged(|| super::super::log(Line::Paused { tries: 1 }, reason, &settles));
+    let fence = paused(FENCE_REFUSED);
+    assert!(fence.contains("fence_refused"), "{fence}");
+    assert!(
+        fence.contains("refused a call of the view's confirmation or build"),
+        "{fence}"
+    );
+    assert!(
+        !fence.contains("answers no barrier or read in time"),
+        "{fence}"
+    );
+    let store = paused(STORE_UNANSWERED);
+    assert!(
+        store.contains("the store answers no barrier or read in time"),
+        "{store}"
+    );
 }
 
 /// #157: the passes' counts reach the log as one line, at most one a minute and only when

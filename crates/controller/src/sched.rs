@@ -10,6 +10,7 @@
 //! the keys a controller member needs made `ready`, the cluster level, certificate warnings) are
 //! the controller's own loop's ([`crate::housekeeping`]), on its own store.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use torngat_seam::{Run, Seam};
@@ -17,8 +18,8 @@ use torngat_store::{LeadToken, StoreError};
 
 use crate::scheduler::{Placing, Views};
 use crate::{
-    Liveness, Unanswered, deletes, disks, images, interfaces, led_since, membership, reachability,
-    removals, storage,
+    Heard, Unanswered, deletes, disks, images, interfaces, led_since, listening_since, membership,
+    reachability, removals, storage,
 };
 
 /// All the scheduling code may hold (#144 S2-4b, spec-144-s2-4 4.2): the scheduling caller's
@@ -28,9 +29,10 @@ use crate::{
 pub struct Sched {
     /// `Seam::scheduling`, with the controller program's answer to its one question.
     pub(crate) seam: Seam,
-    /// When each node was last heard: a clone of [`crate::Controller::live`], sharing its table
-    /// (the serving side counts heartbeats there; this side only reads).
-    pub(crate) live: Liveness,
+    /// When each node was last heard, and since when that is known without a break (#144 S2-4c,
+    /// [`Heard`]): in this process [`crate::Controller::live`], sharing its table (the serving
+    /// side counts heartbeats there; this side only reads).
+    pub(crate) live: Arc<dyn Heard>,
     /// This scheduler's run: every barrier and placement carries it, with its view's number
     /// (the fence, owner's decision Q402 a). Made once, here, for the controller value: its loops
     /// started again keep it, and its view numbers keep growing ([`Views`] is shared by clones).
@@ -46,7 +48,7 @@ pub struct Sched {
 impl Sched {
     /// The context of the scheduling code on `seam` (a scheduling caller's handle), reading
     /// `live`: a new run, no placement in flight, no view, no hold.
-    pub(crate) fn new(seam: Seam, live: Liveness) -> Self {
+    pub(crate) fn new(seam: Seam, live: Arc<dyn Heard>) -> Self {
         Self {
             seam,
             live,
@@ -172,10 +174,14 @@ async fn round(
         return;
     }
     let at = clock();
-    if reachability_last.is_none_or(|t| at.saturating_duration_since(t) >= reachability::EVERY) {
+    // Counted from when it both leads and hears without a break (#144 S2-4c): a liveness source
+    // that cannot tell runs no pass, and is asked again at the next round.
+    if let Some(listening) = listening_since(Some(led_since), s.live.since())
+        && reachability_last.is_none_or(|t| at.saturating_duration_since(t) >= reachability::EVERY)
+    {
         let now = (at, time::OffsetDateTime::now_utc());
         *reachability_last = Some(at);
-        if let Err(e) = reachability::reachability_once(s, led_since, now).await {
+        if let Err(e) = reachability::reachability_once(s, listening, now).await {
             tracing::warn!(error = %e, "reachability pass failed");
         }
     }

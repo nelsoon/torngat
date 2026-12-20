@@ -2543,6 +2543,25 @@ fn the_scheduling_side_names_no_key_no_ca_and_no_link() {
     );
 }
 
+/// #144 S2-4c (spec-144-s2-4 5.2; fails first: `boot.rs` asked `ctl.links.prove_boot` and
+/// `controller_keys.rs` compared `ctl.links.stream_of`): the boot proof's code, which makes the
+/// nonce and checks the quote, names no link (`.links`, [`names_a_key_a_ca_or_a_link`], without
+/// comments and tests). It reaches the node only through the relay the controller is given
+/// (`BootRelay`), which the serving code fills; a source check, so a link reached under another
+/// name would pass it.
+#[test]
+fn the_boot_proof_names_no_link() {
+    let files = read_files(&root());
+    for path in [
+        "crates/controller/src/boot.rs",
+        "crates/controller/src/controller_keys.rs",
+    ] {
+        let file = files.iter().find(|f| f.path == path).unwrap();
+        let words = names_a_key_a_ca_or_a_link(&file.toks);
+        assert!(!words.contains(".links"), "{path} names a link");
+    }
+}
+
 /// #144 S2-4b (spec-144-s2-4 4.4 test 3; fails first: the controller's round and its tick were
 /// listed with two sides, the controller program's and the scheduling program's): each of the two
 /// rounds has one side. The scheduling round (`sched.rs`, `tick` and `round`) is the scheduling

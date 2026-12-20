@@ -10,10 +10,15 @@
 //!   quotes over a fresh nonce with the attestation key its identity records; the answer is
 //!   checked and recorded.
 //!
+//! The controller makes the nonce, takes it once and checks the quote, here; what carries the
+//! nonce to the node's `Requests` stream and the quote back is a [`BootRelay`] (#144 S2-4c), which
+//! decides nothing: a quote over another nonce, or by another key, fails here as from the node.
+//!
 //! The last check of each node is kept in its [`BootRecord`] (`platform/bootchecks/<node>`), which
 //! node status shows (`status.boot`); nothing decides from that record. A failure does nothing
 //! else here.
 
+use std::pin::Pin;
 use std::time::Instant;
 
 use time::OffsetDateTime;
@@ -28,6 +33,22 @@ use torngat_store::{Precondition, Store, StoreError};
 use crate::Controller;
 use crate::keys;
 use crate::links::LinkError;
+
+/// What [`BootRelay::prove`] answers, later: the node's quote and the `Requests` stream it came on.
+pub type RelayFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(BootQuote, u64), LinkError>> + Send + 'a>>;
+
+/// What carries a boot proof's request to a node and its answer back (#144 S2-4c, spec-144-s2-4
+/// 5.2): the serving code's, [`crate::links::Links`] in this process (`Node.ProveBoot` across the
+/// programs, S2-6). It decides nothing: the nonce is made, taken once and checked against the
+/// quote by the boot proof's code ([`prove_boot`]); what it answers is the node's, untrusted.
+pub trait BootRelay: Send + Sync + std::fmt::Debug {
+    /// Sends `nonce` to the node of id `node` on its `Requests` stream: its quote, and the stream
+    /// it came on.
+    fn prove<'a>(&'a self, node: uuid::Uuid, nonce: &'a [u8]) -> RelayFuture<'a>;
+    /// The id of the node's open `Requests` stream, if it has one.
+    fn stream_of(&self, node: uuid::Uuid) -> Option<u64>;
+}
 
 /// The cluster's boot policy; without a record, [`BootPolicy::missing`] (as required as TPMs are,
 /// nothing accepted).
@@ -186,7 +207,7 @@ pub async fn prove_boot(ctl: &Controller, node: &Name) -> Result<BootCheck, Prov
 }
 
 /// [`prove_boot`], with the node's `Requests` stream that carried the answer (the id
-/// [`crate::links::Links::stream_of`] gives while it is open), when one came: a caller that acts
+/// [`BootRelay::stream_of`] gives while it is open), when one came: a caller that acts
 /// on a passed proof checks afterwards that the node's stream is still that one.
 pub async fn prove_boot_on(
     ctl: &Controller,
@@ -233,7 +254,7 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<(BootCheck, Option<u
     // Asked of the node this identity admits, by its id (#181); an identity without one admits
     // no node, so no node of it is connected.
     let answer = match ident.node_uid {
-        Some(uid) => ctl.links.prove_boot(uid, &nonce).await,
+        Some(uid) => ctl.boot_relay.prove(uid, &nonce).await,
         None => Err(LinkError::NotConnected),
     };
     // Taken whatever came back: a nonce is used once.
@@ -415,6 +436,55 @@ mod tests {
         // Each request has its own nonce: a second one passes too.
         let again = prove_boot(&ctl, &n("n1")).await.unwrap();
         assert_eq!(again.result, BootResult::Passed);
+    }
+
+    /// A relay that carries the first answer it gets, then answers that same quote to every later
+    /// request: an earlier, genuine quote replayed by what carries the proof.
+    #[derive(Debug)]
+    struct Replaying {
+        links: crate::links::Links,
+        kept: std::sync::Mutex<Option<(BootQuote, u64)>>,
+    }
+
+    impl BootRelay for Replaying {
+        fn prove<'a>(&'a self, node: uuid::Uuid, nonce: &'a [u8]) -> RelayFuture<'a> {
+            Box::pin(async move {
+                let kept = self.kept.lock().unwrap().clone();
+                if let Some(kept) = kept {
+                    return Ok(kept);
+                }
+                let answer = self.links.prove(node, nonce).await?;
+                *self.kept.lock().unwrap() = Some(answer.clone());
+                Ok(answer)
+            })
+        }
+
+        fn stream_of(&self, node: uuid::Uuid) -> Option<u64> {
+            self.links.stream_of(node)
+        }
+    }
+
+    /// #144 S2-4c (spec-144-s2-4 5.2): the relay decides nothing. One that answers a request with
+    /// the quote of an earlier one, by the node's own key on its own stream, gets the proof
+    /// refused for its nonce: the nonce is made and compared by the boot proof's code, here.
+    #[tokio::test]
+    async fn a_relay_that_answers_another_nonce_s_quote_is_refused() {
+        let (_dir, mut ctl) = controller().await;
+        let ak = Arc::new(SoftAk::new());
+        enroll(&ctl, &n("n1"), KeyStorage::Tpm, Some(&ak)).await;
+        serve(&ctl, &n("n1"), quoting(ak.clone(), None, BOOT_LOG));
+        ctl.boot_relay = Arc::new(Replaying {
+            links: ctl.links.clone(),
+            kept: std::sync::Mutex::default(),
+        });
+        let first = prove_boot(&ctl, &n("n1")).await.unwrap();
+        assert_eq!((first.result, first.reason), (BootResult::Passed, None));
+        let again = prove_boot(&ctl, &n("n1")).await.unwrap();
+        assert_eq!(
+            (again.result, again.reason, again.pcr7.as_deref()),
+            (BootResult::Failed, Some(BootReason::Nonce), None)
+        );
+        assert_eq!(recorded(&ctl, &n("n1")).await, Some(again));
     }
 
     #[tokio::test]

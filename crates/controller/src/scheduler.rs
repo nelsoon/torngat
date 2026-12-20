@@ -385,7 +385,7 @@ async fn pass_counted(
         }
     };
     let confirmed = Instant::now();
-    if memory.confirmed(&lead, clock()) {
+    if memory.confirmed(&lead, clock(), s.live.since()) {
         restart_counts(&mut memory);
     }
     let number = settled_view(s, &lead, index, &mut memory, clock).await?;
@@ -440,16 +440,43 @@ async fn pass_counted(
 /// pass: the controller has a hold, it is not over for the lead, and some `active` node of the
 /// view `number` that takes instances was not heard since the lead began, which was less than
 /// the hold ago. Since when it holds, if it does. It delays placements, never widens them.
+///
+/// The lead's start is the later of its first confirmation and the liveness source's opening
+/// (`listening_since`, #144 S2-4c, owner's decision Q311 a): an opening seen at that confirmation
+/// is never later than it, so only one seen since, later, starts the hold again from the later of
+/// the two; while the source cannot tell, the hold holds.
 fn held(
     s: &Sched,
     memory: &mut Memory,
     number: u64,
     clock: &(dyn Fn() -> Instant + Sync),
 ) -> Option<Instant> {
-    let (Some(limit), Some(hold)) = (s.placement_hold, memory.lead.as_mut().map(|l| &mut l.hold))
-    else {
+    let (Some(limit), Some(lead)) = (s.placement_hold, memory.lead.as_mut()) else {
         return None;
     };
+    let hold = &mut lead.hold;
+    let Some(opened) = s.live.since() else {
+        if !std::mem::replace(&mut lead.blind, true) {
+            tracing::warn!(
+                reason = view::WAITING_FOR_NODES,
+                "the liveness source cannot tell since when it listens: the scheduler places \
+                 nothing until it can"
+            );
+        }
+        return Some(hold.since);
+    };
+    if std::mem::take(&mut lead.blind) {
+        tracing::info!(
+            "the liveness source tells again since when it listens: the hold counts from it"
+        );
+    }
+    if lead.opened.is_none_or(|seen| opened > seen) {
+        lead.opened = Some(opened);
+        // The later of the two: only a later start restarts it.
+        if opened > hold.since {
+            *hold = view::Hold::new(opened);
+        }
+    }
     if hold.is_over() {
         return None;
     }
@@ -671,8 +698,8 @@ fn paused(s: &Sched, memory: &mut Memory, now: Instant, e: StoreError) -> Schedu
         if matches!(e, StoreError::Refused(_)) {
             log(line, view::FENCE_REFUSED, &memory.settles);
             tracing::warn!(error = %e,
-                "the scheduling handle refused the view's barrier: its fence (run replaced, or a \
-                 later barrier asked) or its lists");
+                "the scheduling handle refused a call of the view's confirmation or build: its \
+                 fence (run replaced or a later view asked), or a call off its lists");
         } else {
             log(line, view::STORE_UNANSWERED, &memory.settles);
             tracing::warn!(error = %e, "the scheduler's view could not be built");
@@ -681,9 +708,19 @@ fn paused(s: &Sched, memory: &mut Memory, now: Instant, e: StoreError) -> Schedu
     ScheduleError::NotSettled(e)
 }
 
-/// Logs `line` of a pause for `reason`, with the builds of the view so far.
+/// Logs `line` of a pause for `reason`, with the builds of the view so far. The first line says
+/// what the reason means: a call of the view's confirmation or build that the scheduling handle
+/// refused (any `StoreError::Refused`: its fence, or its lists) is not a slow store.
 fn log(line: view::Line, reason: &str, settles: &view::Settles) {
     match line {
+        view::Line::Paused { tries } if reason == view::FENCE_REFUSED => tracing::warn!(
+            reason,
+            tries,
+            %settles,
+            "the scheduler is paused: the scheduling handle refused a call of the view's \
+             confirmation or build (its fence: run replaced or a later view asked; or a call off \
+             its lists), nothing is placed until a view is built again"
+        ),
         view::Line::Paused { tries } => tracing::warn!(
             reason,
             tries,

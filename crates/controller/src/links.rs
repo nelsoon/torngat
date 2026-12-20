@@ -294,6 +294,18 @@ impl Links {
     }
 }
 
+/// The relay of this process (#144 S2-4c): the request goes down the node's open `Requests`
+/// stream, the answer comes back as the node sent it.
+impl crate::boot::BootRelay for Links {
+    fn prove<'a>(&'a self, node: Uuid, nonce: &'a [u8]) -> crate::boot::RelayFuture<'a> {
+        Box::pin(self.prove_boot(node, nonce))
+    }
+
+    fn stream_of(&self, node: Uuid) -> Option<u64> {
+        Links::stream_of(self, node)
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
