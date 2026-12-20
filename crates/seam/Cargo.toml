@@ -1,6 +1,6 @@
 [package]
 name = "torngat-seam"
-description = "Torngat's seam between the controller program and the serving program: the handle the serving code reaches the store through, under its lists of key prefixes, and the controller program's named operations."
+description = "Torngat's seam between the controller program and the serving program: the handle the serving code reaches the store through, under its lists of key prefixes, the controller program's named operations, and the server and client that speak it over a Unix socket."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,18 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { version = "1.35", features = ["sync", "time"] }
+tokio = { version = "1.35", features = ["net", "rt", "sync", "time"] }
 tracing = "0.1"
+# The seam on a Unix socket (#144 S2-5b): the server, the client, and the client's connector.
+hyper-util = { version = "0.1", features = ["tokio"] }
+# A call's place held by its answer's body until the body is sent.
+http-body = "1"
+prost = "0.14"
+# The server's own user, which the socket's directory must belong to.
+rustix = { version = "1.1", features = ["process"] }
+tokio-stream = "0.1"
+tonic = { version = "0.14", default-features = false, features = ["transport", "server", "router", "channel", "codegen"] }
+tower = { version = "0.5", features = ["util"] }
 uuid.workspace = true
 # The join's secrets, erased when dropped (the version `crates/pki` uses).
 zeroize = "1.9"
@@ -28,9 +38,8 @@ torngat-proto = { path = "../proto" }
 torngat-store = { path = "../store" }
 
 [dev-dependencies]
-prost = "0.14"
 tempfile = "3.4"
-tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 torngat-store = { path = "../store", features = ["test-util"] }
 
 [lints]

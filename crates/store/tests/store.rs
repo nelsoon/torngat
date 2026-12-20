@@ -750,16 +750,20 @@ fn files_using(ident: &str) -> Vec<String> {
 #[test]
 fn local_get_is_called_only_where_allowed() {
     // The definition, this test file (which tests it), the peer transport's file that reads the
-    // stored level, the API's administrator keys, and the serving program's handle the API calls
-    // it through, with its tests. A caller is added here by name in the change that adds it, and
-    // nothing else.
-    const ALLOWED: [&str; 6] = [
+    // stored level, the API's administrator keys, the serving program's handle the API calls
+    // it through, with its tests, and the seam's server and client (#144 S2-5b: the handle's
+    // `local_get` spoken over the seam's socket), with the server's tests. A caller is added here
+    // by name in the change that adds it, and nothing else.
+    const ALLOWED: [&str; 9] = [
         "crates/store/src/lib.rs",
         "crates/store/tests/store.rs",
         "crates/peer/src/stored.rs",
         "crates/apiserver/src/admin_keys.rs",
         "crates/seam/src/lib.rs",
         "crates/seam/src/tests.rs",
+        "crates/seam/src/server/mod.rs",
+        "crates/seam/src/server/tests.rs",
+        "crates/seam/src/client/mod.rs",
     ];
     let found = files_using("local_get");
     assert!(
@@ -2213,9 +2217,16 @@ fn local_list_is_called_only_where_allowed() {
 
 /// `wait_applied` makes a member's copy at least as new as a position a client names, after
 /// which only a local read follows: only the callers the design allows, by file, as `local_list`.
+/// The seam's server and client (#144 S2-5b) name its call `WaitApplied`, which the server
+/// answers from the store's view of what is applied (`applied_up_to`), not through this method.
 #[test]
 fn wait_applied_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/store/tests/store.rs"];
+    const ALLOWED: [&str; 4] = [
+        "crates/store/src/lib.rs",
+        "crates/store/tests/store.rs",
+        "crates/seam/src/server/mod.rs",
+        "crates/seam/src/client/mod.rs",
+    ];
     let found = files_using("wait_applied");
     assert!(
         found.iter().all(|f| ALLOWED.contains(&f.as_str())),
@@ -2250,10 +2261,13 @@ fn wait_applied_is_called_only_where_allowed() {
 /// `Node.Remove` (`crates/seam/src/operations/remove.rs`, the API's node deletion of #240 RR-6
 /// moved to the controller program's side) and the scheduler view's tests
 /// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1: a change of two keys in one
-/// entry reaches the view whole). A change that adds a caller adds its file here by name.
+/// entry reaches the view whole), and the seam's server and client (`crates/seam/src/server/mod.rs`,
+/// `crates/seam/src/client/mod.rs`, #144 S2-5b: the handle's `transact` spoken over the seam's
+/// socket) with the server's tests (`crates/seam/src/server/tests.rs`). A change that adds a
+/// caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 14] = [
+    const ALLOWED: [&str; 17] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2268,6 +2282,9 @@ fn transact_is_called_only_where_allowed() {
         "crates/seam/src/operations/remove.rs",
         "crates/seam/src/tests.rs",
         "crates/controller/src/scheduler/view/tests/mod.rs",
+        "crates/seam/src/server/mod.rs",
+        "crates/seam/src/client/mod.rs",
+        "crates/seam/src/server/tests.rs",
     ];
     let found = files_using("transact");
     assert!(
@@ -2305,7 +2322,9 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/controller/src/node_index/tests.rs`), the leader's operation pass
 /// (`crates/controller/src/ops.rs`, #157, likewise), `Node.Remove`
 /// (`crates/seam/src/operations/remove.rs`, #144 S2-2, likewise), the serving program's
-/// handle's tests (`crates/seam/src/tests.rs`) and the scheduler view's tests
+/// handle's tests (`crates/seam/src/tests.rs`), the seam's server's tests
+/// (`crates/seam/src/server/tests.rs`, #144 S2-5b: transactions sent over the socket to the
+/// handle) and the scheduler view's tests
 /// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1). (A struct literal or
 /// a decoded entry is not caught by a name: those are for tests and the decoders.)
 #[test]
@@ -2326,6 +2345,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/controller/src/ops.rs"
             || f == "crates/seam/src/operations/remove.rs"
             || f == "crates/seam/src/tests.rs"
+            || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {

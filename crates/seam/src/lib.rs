@@ -28,13 +28,18 @@
 //! the handle for them takes and answers plain data: no store, no closure, no key. No method of
 //! the handle gives the store or Raft itself.
 //!
-//! In one process until S2-5 puts the seam on a Unix socket: the checks here are the ones the
-//! controller program's server will run for each call that comes in.
+//! In one process until S2-6 runs the programs apart. The seam's store calls can already be
+//! spoken over a Unix socket (S2-5b): [`server`] answers each call that comes in by a call of
+//! this handle, so the checks here are the server's, and [`client`] gives the serving code the
+//! same calls on the other side.
 
 #![forbid(unsafe_code)]
 
+pub mod bounds;
+pub mod client;
 mod on_node;
 pub mod operations;
+pub mod server;
 pub mod wire;
 
 use std::net::SocketAddr;
@@ -47,6 +52,7 @@ use torngat_api::node::MemberKind;
 use torngat_api::{Name, Scope};
 use torngat_members::Record;
 use torngat_members::cleared::Mark;
+use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_store::{
     GroupView, Key, Kv, Leadership, LocalRead, NodeId, Precondition, Prefix, Rows, Store,
@@ -389,6 +395,28 @@ impl Seam {
     /// `ConfirmLeader`: as [`Store::confirm_leader`].
     pub async fn confirm_leader(&self) -> Result<(), StoreError> {
         self.store.confirm_leader().await
+    }
+
+    /// `ConfirmLeader`: as [`Store::confirm_leader_index`], the read index of the confirmation.
+    pub async fn confirm_leader_index(&self) -> Result<u64, StoreError> {
+        self.store.confirm_leader_index().await
+    }
+
+    /// `ReadBehindLeader`: `source`'s read behind a read index of the leader
+    /// ([`ReadIndexed::read_prefixes`]), every prefix checked against the read list first, as
+    /// [`Seam::read_prefixes`] does. A refusal is the store's ([`StoreError::Refused`]), boxed.
+    /// Across the seam's socket it crosses as `unavailable`, as every failure of that call
+    /// (`seam.proto`); the reason stays in the server's log.
+    pub async fn read_behind_leader(
+        &self,
+        source: &dyn ReadIndexed,
+        prefixes: Vec<Prefix>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Read, ReadIndexError> {
+        for p in &prefixes {
+            self.may_read_prefix(p)?;
+        }
+        source.read_prefixes(prefixes, deadline).await
     }
 
     /// `ConfirmLeader`: as [`Store::confirm_leader_index_within`].
