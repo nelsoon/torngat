@@ -128,7 +128,7 @@ fn init_takes_a_key_fingerprint_and_writes_no_secret() {
         &["--admin-key", &KEY.1["torngatk1-".len()..]],
         &["--admin-key", &upper],
         &["--admin-key", &KEY.0],
-        // Without base64 padding before the key: nothing cuts what clap would echo.
+        // Armour alone, without base64 around it: refused before clap sees it (#257).
         &["--admin-key", "-----BEGIN PRIVATE KEY-----"],
     ] {
         let o = init(extra);

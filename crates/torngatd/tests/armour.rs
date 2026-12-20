@@ -7,6 +7,10 @@ mod common;
 
 use std::process::Command;
 
+/// All that `torngatd` prints for an argument with armour: `ARMOUR_REFUSED` in `src/main.rs`.
+const REFUSED: &str = "error: an argument holds PEM armour (five dashes): it is key text, not \
+     shown, and nothing was done. Give a file by its path, and a key by its fingerprint\n";
+
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args(args)
@@ -56,16 +60,8 @@ fn key_armour_is_refused_in_every_argument_before_parsing() {
         for argv in cases {
             let o = run(&argv);
             assert_eq!(o.status.code(), Some(2), "{argv:?}");
-            let said = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            assert!(said.contains("PEM armour"), "{said}");
-            assert!(
-                !said.contains("BEGIN") && !said.contains("PRIVATE"),
-                "{said}"
-            );
+            assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{argv:?}");
+            assert_eq!(String::from_utf8_lossy(&o.stderr), REFUSED, "{argv:?}");
         }
     }
     assert!(!std::path::Path::new(data).exists());
@@ -83,11 +79,8 @@ fn armour_in_an_argument_that_is_not_utf8_is_refused() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
-    let said = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        said.contains("PEM armour") && !said.contains("BEGIN"),
-        "{said}"
-    );
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "");
+    assert_eq!(String::from_utf8_lossy(&o.stderr), REFUSED);
 }
 
 #[test]
@@ -101,4 +94,28 @@ fn an_argument_with_dashes_is_not_refused() {
         assert!(!said.contains("PEM armour"), "{argv:?}: {said}");
         assert!(said.contains("required arguments"), "{argv:?}: {said}");
     }
+}
+
+/// `torngatd`'s parser reads no variable of the environment, so armour reaches it only through its
+/// arguments: no `#[arg(…)]` of its command line (all in `src/main.rs`) has an `env`.
+#[test]
+fn torngatds_parser_reads_no_variable() {
+    let src = include_str!("../src/main.rs");
+    assert!(!src.contains("#[clap("));
+    let mut attrs = 0;
+    for (at, _) in src.match_indices("#[arg(") {
+        let rest = &src[at + "#[arg(".len()..];
+        let attr: String = rest[..rest.find(")]").unwrap()]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            !attr
+                .split([',', '('])
+                .any(|k| k == "env" || k.starts_with("env=")),
+            "#[arg({attr})]"
+        );
+        attrs += 1;
+    }
+    assert!(attrs > 20, "only {attrs} #[arg(…)] found");
 }
