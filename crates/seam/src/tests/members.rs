@@ -1,6 +1,7 @@
 //! The operations of S2-3c on the store alone (#144): the six on member records,
 //! `AdminKeys.Replace` and `Level.Hold`, each checking again on its own reads; the races between
-//! the API's read and the operation's; the stated limit (S2-N7), pinned.
+//! the API's read and the operation's; the stated limit (S2-N7), pinned. Its helpers also prepare
+//! the store a test serves over the seam's socket (`crate::server`'s tests, #144 S2-5d).
 
 use std::net::SocketAddr;
 
@@ -18,13 +19,13 @@ use crate::operations::{AdminKey, AdminKeys, admin_keys_key};
 use crate::{EndWait, OpError, Seam};
 
 /// The address a candidate's spec asks for.
-const ADDRESS: &str = "10.0.0.5:7445";
+pub(crate) const ADDRESS: &str = "10.0.0.5:7445";
 /// The key of a candidate's identity.
 fn identity_key() -> String {
     "cd".repeat(32)
 }
 
-fn addr(s: &str) -> SocketAddr {
+pub(crate) fn addr(s: &str) -> SocketAddr {
     s.parse().unwrap()
 }
 
@@ -44,8 +45,15 @@ async fn put(store: &Store, key: Key, v: Value) {
 async fn env() -> (TempDir, Store, Seam) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
+    prepare(&store).await;
+    let seam = Seam::serving(store.clone(), None);
+    (dir, store, seam)
+}
+
+/// `store` as [`env`] prepares it.
+pub(crate) async fn prepare(store: &Store) {
     torngat_members::init_first(
-        &store,
+        store,
         torngat_members::NewMember {
             node: n("c0"),
             kind: MemberKind::Controller,
@@ -56,10 +64,8 @@ async fn env() -> (TempDir, Store, Seam) {
     )
     .await
     .unwrap();
-    tpm_required(&store, false).await;
-    boot_signers(&store, true).await;
-    let seam = Seam::serving(store.clone(), None);
-    (dir, store, seam)
+    tpm_required(store, false).await;
+    boot_signers(store, true).await;
 }
 
 async fn tpm_required(store: &Store, required: bool) {
@@ -92,11 +98,17 @@ fn node_value(node: &str, roles: Value, phase: &str, peer: Option<&str>) -> Valu
     })
 }
 
-async fn set_node(store: &Store, node: &str, roles: Value, phase: &str, peer: Option<&str>) {
+pub(crate) async fn set_node(
+    store: &Store,
+    node: &str,
+    roles: Value,
+    phase: &str,
+    peer: Option<&str>,
+) {
     put(store, node_key(node), node_value(node, roles, phase, peer)).await;
 }
 
-async fn enroll(store: &Store, node: &str, storage: &str) {
+pub(crate) async fn enroll(store: &Store, node: &str, storage: &str) {
     put(
         store,
         Key::new("platform", ["nodeidentities", node]).unwrap(),
@@ -107,7 +119,7 @@ async fn enroll(store: &Store, node: &str, storage: &str) {
 }
 
 /// A node that passes a standby's grant: active, enrolled with `storage`, with the role.
-async fn standby(store: &Store, node: &str, storage: &str) {
+pub(crate) async fn standby(store: &Store, node: &str, storage: &str) {
     set_node(
         store,
         node,
@@ -130,7 +142,7 @@ async fn counter(store: &Store) -> u64 {
 }
 
 /// Node `node`'s record that is not removed, as stored.
-async fn current(store: &Store, node: &str) -> Option<(u64, torngat_members::Record)> {
+pub(crate) async fn current(store: &Store, node: &str) -> Option<(u64, torngat_members::Record)> {
     torngat_members::read(store)
         .await
         .unwrap()
@@ -140,7 +152,7 @@ async fn current(store: &Store, node: &str) -> Option<(u64, torngat_members::Rec
 }
 
 /// A record for `node` made straight in the store, in state `state`.
-async fn record(store: &Store, node: &str, kind: MemberKind, state: MemberState) -> u64 {
+pub(crate) async fn record(store: &Store, node: &str, kind: MemberKind, state: MemberState) -> u64 {
     let now = OffsetDateTime::now_utc();
     let id = torngat_members::create(
         store,
@@ -162,7 +174,7 @@ async fn record(store: &Store, node: &str, kind: MemberKind, state: MemberState)
     id
 }
 
-async fn record_bytes(store: &Store, id: u64) -> Vec<u8> {
+pub(crate) async fn record_bytes(store: &Store, id: u64) -> Vec<u8> {
     store
         .get(&torngat_members::record_key(id).unwrap())
         .await
@@ -674,7 +686,7 @@ async fn the_wait_is_not_ended_for_a_node_with_two_current_records() {
     store.shutdown().await.unwrap();
 }
 
-fn admin(name: &str, b: u8) -> AdminKey {
+pub(crate) fn admin(name: &str, b: u8) -> AdminKey {
     AdminKey {
         name: n(name),
         fingerprint: AdminFingerprint([b; 32]),

@@ -1760,21 +1760,28 @@ mod tests {
                     .expect("a leader")
                 }
             };
-            let first = leader(None).await;
+            let first = crate::node_index::tests::settled_leader(&stores, None).await;
+            let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
+            // The nodes and instances are written with the store's own bounds (#139: through
+            // the 2 s below, a put on a loaded machine failed `Unavailable`).
+            let setup = Controller::new(first.clone(), key.clone());
+            for (name, mem) in BURST_NODES {
+                put_node_of(&setup, name, mem).await;
+            }
+            for i in 0..BURST {
+                let name = format!("i{i:03}");
+                put_instance(&setup, &name, instance(&name, None, &[])).await;
+            }
             // Its writes give up after 2 s, so that the deposed pass ends within the test.
             let old = Controller::new(
                 first.clone().with_timeouts(
                     std::time::Duration::from_secs(2),
                     std::time::Duration::from_secs(2),
                 ),
-                Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+                key,
             );
-            for (name, mem) in BURST_NODES {
-                put_node_of(&old, name, mem).await;
-            }
-            for i in 0..BURST {
-                let name = format!("i{i:03}");
-                put_instance(&old, &name, instance(&name, None, &[])).await;
+            for (name, _) in BURST_NODES {
+                old.live.touch(&crate::node_index::tests::caller(name));
             }
             // A replica that keeps a majority, whichever of the two leads next.
             let follower = stores.iter().find(|s| s.id() != first.id()).unwrap();

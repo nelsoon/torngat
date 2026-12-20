@@ -22,7 +22,7 @@ use crate::{NodeConfig, Res};
 /// `torngatd controller-half`, on the controller's directory `data`.
 pub(crate) async fn main(data: PathBuf) -> Res<()> {
     crate::program::refuse_root()?;
-    let inbox = Inbox::spawn(std::io::stdin(), true);
+    let inbox = Inbox::spawn(std::io::stdin(), Some(gone));
     if serve(&data, inbox, &mut std::io::stdout(), false)
         .await
         .is_err()
@@ -33,16 +33,21 @@ pub(crate) async fn main(data: PathBuf) -> Res<()> {
     Ok(())
 }
 
+/// The program's end when its input closes before it answered: as if killed.
+fn gone() -> ! {
+    std::process::exit(1)
+}
+
 /// The node half's messages, read by a thread of their own: the half ends at once when its input
-/// closes before it answered (`exit`), whatever it is doing; without `exit` (a half in a test's
-/// process) the next read fails instead.
+/// closes before it answered (`gone`, the program's `exit`), whatever it is doing; without it (a
+/// half in a test's process) the next read fails instead.
 pub(crate) struct Inbox {
     frames: std::sync::mpsc::Receiver<Incoming<ToHalf>>,
     answered: Arc<AtomicBool>,
 }
 
 impl Inbox {
-    pub(crate) fn spawn(mut input: impl Read + Send + 'static, exit: bool) -> Self {
+    pub(crate) fn spawn(mut input: impl Read + Send + 'static, gone: Option<fn() -> !>) -> Self {
         let (tx, frames) = std::sync::mpsc::channel();
         let answered = Arc::new(AtomicBool::new(false));
         let done = answered.clone();
@@ -53,10 +58,15 @@ impl Inbox {
                     return;
                 }
             }
-            drop(tx);
-            if exit && !done.load(Ordering::SeqCst) {
-                std::process::exit(1);
+            // The end comes first, the sender still held (#139): a read waiting meanwhile is not
+            // woken with an error, on which the half would go on and undo what it made (a
+            // recovery's copy, removed by its clean-up) while the end runs.
+            if let Some(gone) = gone
+                && !done.load(Ordering::SeqCst)
+            {
+                gone();
             }
+            drop(tx);
         });
         Self { frames, answered }
     }
@@ -519,6 +529,31 @@ mod tests {
         }
     }
 
+    /// #139: an input that closes before the half answered ends the half before anything else is
+    /// done: a read waiting meanwhile is not woken with an error (on which a recovery removed its
+    /// copy before the process ended, a cut recovery then left nothing to finish). The end here
+    /// never returns, as the program's `exit` does not.
+    #[test]
+    fn a_closed_input_ends_the_half_before_a_waiting_read_fails() {
+        use super::*;
+        fn never() -> ! {
+            loop {
+                std::thread::park();
+            }
+        }
+        let (r, w) = std::io::pipe().unwrap();
+        let inbox = Inbox::spawn(r, Some(never));
+        drop(w);
+        let read = inbox
+            .frames
+            .recv_timeout(std::time::Duration::from_millis(500));
+        assert!(
+            matches!(read, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "the read went on: {:?}",
+            read.map(|_| "a frame")
+        );
+    }
+
     /// B2 (#144 step 1, S1-7b): a backup larger than a frame crosses whole, after the code, in
     /// frames of at most 64 KiB; one whose end does not count the bytes that crossed is refused as
     /// a damaged backup, and one whose node half is gone before its end is refused too.
@@ -529,7 +564,7 @@ mod tests {
         let backup: Vec<u8> = (0..3 * MAX_FRAME + 7).map(|i| (i % 251) as u8).collect();
         let half = |write: &dyn Fn(&mut std::io::PipeWriter)| {
             let (r, mut w) = std::io::pipe().unwrap();
-            let inbox = Inbox::spawn(r, false);
+            let inbox = Inbox::spawn(r, None);
             write(&mut w);
             drop(w);
             let mut out = Vec::new();

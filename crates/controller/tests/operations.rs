@@ -69,7 +69,7 @@ fn denied(r: Result<impl std::fmt::Debug, OpError>, message: &str) {
 /// answer that holds no private key (a chain and a time only).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_renewal_reads_the_identity_itself() {
-    let e = env_with(Vec::new(), false, false).await;
+    let e = env().await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let before = identity(&e, "n1").await;
     let seam = &e.ctl.seam;
@@ -140,7 +140,7 @@ async fn the_renewal_reads_the_identity_itself() {
 /// enrollment: the order of the control service's checks before the operation (#144 S2-3a-1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_decommissioned_node_gets_no_renewal_from_the_operation() {
-    let e = env_with(Vec::new(), false, false).await;
+    let e = env().await;
     let cfg = node_cfg(&e, "n1", "active").await;
     set_phase(&e, "n1", "decommissioned").await;
     let before = identity(&e, "n1").await;
@@ -168,7 +168,7 @@ async fn a_decommissioned_node_gets_no_renewal_from_the_operation() {
 /// other writer left it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_identity_changed_between_the_operation_s_read_and_its_write_gives_no_certificate() {
-    let e = env_with(Vec::new(), false, false).await;
+    let e = env().await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let (reached, release) = e.store.pause_next_get(keys::node(&n("n1")).unwrap());
     let seam = e.ctl.seam.clone();
@@ -250,7 +250,7 @@ async fn pinned(e: &Env, id: u64) -> Option<String> {
 /// refusal is the store's (`UNAVAILABLE` to the node). Confirmed again, both sign.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_operations_sign_only_for_the_confirmed_leader() {
-    let e = env_with(Vec::new(), false, false).await;
+    let e = env().await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let cert = node_cert();
     first_member(&e, &cert).await;
@@ -289,7 +289,7 @@ async fn the_operations_sign_only_for_the_confirmed_leader() {
 /// pin as it was (`PERMISSION_DENIED` to the node, the message of today).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_certificates_pin_before_they_sign_through_the_operation() {
-    let e = env_with(Vec::new(), false, false).await;
+    let e = env().await;
     let cert = node_cert();
     first_member(&e, &cert).await;
     let (k1, h1) = member_csr();
@@ -358,28 +358,60 @@ fn tbs_without_serial(der: &[u8]) -> Vec<u8> {
     tbs
 }
 
+thread_local! {
+    /// What this thread logged since [`logged`] began to capture it; `None`: not capturing.
+    static CAPTURED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The log's writer: to this thread's capture, if it captures; else nowhere.
+struct ThisThread;
+
+impl std::io::Write for ThisThread {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        CAPTURED.with_borrow_mut(|c| {
+            if let Some(c) = c {
+                c.extend_from_slice(b);
+            }
+        });
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Sets this program's one subscriber, once, before its test logs anything ([`env`]): torngat's
+/// lines, written to the capture of the thread that logs ([`ThisThread`]). tracing caches each
+/// callsite's interest when it is first reached; with a subscriber of the test's thread alone
+/// (`with_default` in [`logged`]) a callsite first reached on another thread meanwhile could be
+/// cached as of no interest, and the test's line was lost (3 runs of 20 under load, #139). This
+/// subscriber's interest does not depend on the thread, and it is there before any callsite.
+fn subscriber() {
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt;
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(|| ThisThread)
+            .with_filter(tracing_subscriber::EnvFilter::new("torngat=trace"));
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
+            .unwrap();
+    });
+}
+
+/// The test environment, after the program's subscriber ([`subscriber`]).
+async fn env() -> Env {
+    subscriber();
+    env_with(Vec::new(), false, false).await
+}
+
 /// What is written to the log while `f` runs on this thread.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-    #[derive(Clone)]
-    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let buf = Buf(Default::default());
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("torngat=trace"))
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let out = tracing::subscriber::with_default(subscriber, f);
-    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    subscriber();
+    CAPTURED.set(Some(Vec::new()));
+    let out = f();
+    let text = String::from_utf8(CAPTURED.take().unwrap()).unwrap();
     (out, text)
 }
 
@@ -395,7 +427,7 @@ const ROLES: [torngat_pki::ServerRole; 2] = [
 /// one log line names the role and the key's digest, and holds no PEM.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_certificate_is_signed_for_the_csr_s_key_under_the_role_s_name() {
-    let e = env_with(Vec::new(), false, false).await;
+    let e = env().await;
     for role in ROLES {
         let key = torngat_pki::ca::node_key().unwrap();
         let csr = torngat_pki::ca::node_csr(&key).unwrap();
@@ -466,7 +498,7 @@ fn body<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
 /// the same state, is refused. A source check of both its bodies: neither names a store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_voter_that_does_not_lead_gets_its_server_certificates() {
-    let e = env_with(Vec::new(), false, false).await;
+    let e = env().await;
     let cfg = node_cfg(&e, "n1", "active").await;
     e.store.refuse_confirmations(true);
     let r = e
@@ -508,7 +540,7 @@ async fn a_voter_that_does_not_lead_gets_its_server_certificates() {
 /// `Invalid` (`INVALID_ARGUMENT`, as a renewal's CSR): nothing is signed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_server_certificate_s_refusals() {
-    let e = env_with(Vec::new(), false, false).await;
+    let e = env().await;
     let ed = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
     let ed_csr = rcgen::CertificateParams::new(Vec::<String>::new())
         .unwrap()
@@ -530,7 +562,7 @@ async fn the_server_certificate_s_refusals() {
 /// role are both signed, and the first key again for the other role.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_operation_signs_for_any_key_its_caller_proves() {
-    let e = env_with(Vec::new(), false, false).await;
+    let e = env().await;
     let (first, second) = (fresh_csr(), fresh_csr());
     let seam = &e.ctl.seam;
     let role = torngat_pki::ServerRole::Controller;
