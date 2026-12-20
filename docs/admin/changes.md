@@ -26,6 +26,20 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Provider network addresses are kept apart from the network (breaking)
+
+- The addresses given on a provider network are kept in a record of their own, no longer in the provider network
+  itself. `status.allocations` of a provider network shows them as before, on a get, a list and the answer to a
+  change.
+- A provider network whose addresses cannot be read (a record written by a later version) shows none, says so in
+  `status.message`, gives and frees no address, and cannot be deleted until the version that wrote it is running
+  again.
+- No migration: the addresses a provider network held before the update are no longer read. On a cluster updated in
+  place, every address on a provider network is given again, from the lowest free one, at the first pass: an
+  instance's address on a provider network, and a node's NAT address on the egress network, can change, and a guest
+  keeps its old one until its DHCP lease is renewed. Reinstall instead of updating in place when instances use
+  provider networks. Private networks are not touched.
+
 ## A busy node keeps up with its controller
 
 - A node reads what its controller sends while it starts, stops or formats. Before, a node busy
