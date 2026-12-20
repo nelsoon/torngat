@@ -1,8 +1,9 @@
 //! The handlers of the peer listener. Each one runs after [`crate::auth::Gate`] authorized its
 //! caller; it checks the envelope ([`Authority::check_envelope`]), then that the openraft request
 //! names the caller as its leader or candidate, with a vote at most [`Limits::term_jump`] above
-//! this replica's term, any while it is joining ([`crate::trust::request_term`]), then (an
-//! append, a snapshot) what Raft would assert on or the store would refuse, before Raft sees it.
+//! this replica's term, any from its named or introduced leader while it is joining
+//! ([`crate::trust::request_term`]), then (an append, a snapshot) what Raft would assert on or the
+//! store would refuse, before Raft sees it.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -166,13 +167,14 @@ impl PeerService {
     }
 
     /// `vote`'s term is at most [`Limits::term_jump`] above this replica's own, read from Raft's
-    /// metrics; any while this replica is joining (it has not applied its own addition), never
+    /// metrics; any from `caller` when it is the named or introduced leader of this replica while
+    /// it is joining (it has not applied its own addition: [`Authority::leads_joining`]), never
     /// because the metrics show term 0, as they do before Raft's core has read the stored vote
     /// ([`crate::trust::request_term`]).
-    fn term_ok(&self, vote: &VoteOf<TypeConfig>) -> Result<(), Status> {
+    fn term_ok(&self, caller: &Caller, vote: &VoteOf<TypeConfig>) -> Result<(), Status> {
         let own = self.raft().metrics().borrow_watched().current_term;
-        let joining = self.authority.joining();
-        if crate::trust::request_term(joining, own, vote.leader_id.term, self.limits.term_jump) {
+        let leads = self.authority.leads_joining(caller);
+        if crate::trust::request_term(leads, own, vote.leader_id.term, self.limits.term_jump) {
             Ok(())
         } else {
             Err(Status::invalid_argument(crate::trust::REQUEST_TERM_TOO_FAR))
@@ -250,7 +252,7 @@ impl PeerService {
         let rpc: T = decode(Form::of(protocol), &body)?;
         let v = vote(&rpc);
         sent_by(&caller, v.leader_id.node_id)?;
-        self.term_ok(v)?;
+        self.term_ok(&caller, v)?;
         if v.committed != leader {
             return Err(Status::invalid_argument(if leader {
                 "a hand-over whose vote is not a leader's"
@@ -275,7 +277,7 @@ impl PeerService {
         // The entries are decoded: their encoded form is not kept while Raft writes them.
         drop(body);
         sent_by(&caller, rpc.vote.leader_id.node_id)?;
-        self.term_ok(&rpc.vote)?;
+        self.term_ok(&caller, &rpc.vote)?;
         let committed = self.raft().metrics().borrow_watched().local_committed;
         crate::append::check(&rpc, committed.as_ref())?;
         let answer = self
@@ -451,7 +453,7 @@ impl PeerService {
         // Decoded only now, holding the slot: its membership bounded while decoding.
         let (vote, meta) = decode_head(Form::of(protocol), &first.head)?;
         sent_by(&caller, vote.leader_id.node_id)?;
-        self.term_ok(&vote)?;
+        self.term_ok(&caller, &vote)?;
         let deadline = started + self.limits.snapshot_time(total);
         // Allocated once, at the declared length.
         let mut data = Vec::with_capacity(total);

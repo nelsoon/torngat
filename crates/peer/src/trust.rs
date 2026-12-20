@@ -3,8 +3,9 @@
 //!
 //! - A vote's term is bounded ([`term_within`], [`crate::MAX_TERM_JUMP`]): on the listener
 //!   against this replica's own term, on the dialer against the term of the request an answer
-//!   answers; any on the listener of a replica that is joining. So no voter can bring the term
-//!   of a member that has joined to its end with one message.
+//!   answers; any on the listener of a replica that is joining, from its named or introduced
+//!   leader alone (another voter it already knows is bounded). So no voter can bring the term of
+//!   a replica that has joined to its end with one message.
 //! - An append's answer is checked against the request it answers ([`check_append_answer`]):
 //!   openraft 0.10.2 asserts on an acknowledgement outside the request only in debug builds, and
 //!   unwraps on a conflict answered to a heartbeat without a previous log id (its heartbeat task
@@ -34,12 +35,12 @@ pub(crate) fn term_within(own: u64, theirs: u64, jump: u64) -> bool {
 }
 
 /// Whether the listener takes a request at the term `theirs` on a replica whose metrics show the
-/// term `own`: any while it is `joining` (it has not applied its own addition, so only its named
-/// or introduced leader reaches it, and its own term may be far behind the cluster's), else
-/// [`term_within`]. Never inferred from `own == 0`: a restarted voter shows 0 until its core has
-/// started.
-pub(crate) fn request_term(joining: bool, own: u64, theirs: u64, jump: u64) -> bool {
-    joining || term_within(own, theirs, jump)
+/// term `own`: any when its caller `leads_joining` (the replica has not applied its own addition
+/// and the caller is its named or introduced leader, whose term may be far ahead of its own:
+/// [`crate::auth::Authority::leads_joining`]), else [`term_within`]. Never inferred from
+/// `own == 0`: a restarted voter shows 0 until its core has started.
+pub(crate) fn request_term(leads_joining: bool, own: u64, theirs: u64, jump: u64) -> bool {
+    leads_joining || term_within(own, theirs, jump)
 }
 
 /// An append's answer, checked against the request it answers: its previous log id `prev`, its
