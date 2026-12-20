@@ -2417,15 +2417,15 @@ fn the_scheduling_side_calls_no_store_but_through_the_seam() {
         "crates/x/src/lib.rs",
         "torngat_x",
         "crate",
-        "fn a(seam: &Seam) { seam.raft(); } fn b(seam: &Seam) { seam.local_list(&k); }",
+        "fn a(seam: &Seam) { seam.raft(); } fn b(seam: &Seam) { seam.local_peek(&k); }",
     )];
     let m: BTreeMap<String, Method> = [
         ("raft".into(), Method::default()),
-        ("local_list".into(), Method::default()),
+        ("local_peek".into(), Method::default()),
     ]
     .into();
     let sites = analyze(&files, &m, &m);
-    for (g, want) in [("a", "raft"), ("b", "local_list")] {
+    for (g, want) in [("a", "raft"), ("b", "local_peek")] {
         let s = sites.get(&("crates/x/src/lib.rs".into(), g.to_string()));
         assert!(s.is_some_and(|s| s.methods.contains(want)), "{g}");
     }
