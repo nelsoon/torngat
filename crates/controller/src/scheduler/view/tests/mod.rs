@@ -320,10 +320,11 @@ async fn a_fenced_placement_gives_its_room_back_and_unsettles_the_view() {
 }
 
 /// #144 S2-4b (spec-144-s2-4 4.4 test 6): the scheduler's barrier and its placements carry its run
-/// and its view's number. After a pass that built its view and placed, the handle's current pair is
-/// that run and that view: another handle on the store is let in with exactly that pair, and
-/// refused with the view before it or with another run; and the pass's placement landed, which the
-/// fence lets in only with that pair.
+/// and its view's number. After a pass that built its view and placed, and a second one that built
+/// it again (so that the view before it is one the scheduler took a barrier of), the handle's
+/// current pair is that run and that view: another handle on the store is let in with exactly
+/// that pair, and refused with the view before it, the view after it or another run; and the
+/// passes' placements landed, which the fence lets in only with their pair.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_scheduler_s_barrier_and_placements_carry_its_run_and_view() {
     use torngat_seam::{Fence, Run, Seam};
@@ -332,7 +333,14 @@ async fn the_scheduler_s_barrier_and_placements_carry_its_run_and_view() {
     put_instance(&ctl, "a", instance("a", None, &[])).await;
     assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 1);
     assert_eq!(on(&ctl, "a").await, Some(n("n1")));
+    let (first, ..) = ctl.sched.views.current().unwrap();
+    // A second view, built behind a barrier of its own, places the next instance.
+    ctl.sched.views.unsettle(first, Why::Behind);
+    put_instance(&ctl, "b", instance("b", None, &[])).await;
+    assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 1);
+    assert_eq!(on(&ctl, "b").await, Some(n("n1")));
     let (number, ..) = ctl.sched.views.current().unwrap();
+    assert!(number > first, "{first} then {number}");
     let other = Seam::scheduling(plain(&ctl));
     other.confirm_leader().await.unwrap();
     let lead = other.lead_token().await.unwrap();
@@ -351,7 +359,11 @@ async fn the_scheduler_s_barrier_and_placements_carry_its_run_and_view() {
     };
     let run = ctl.sched.run;
     assert!(matches!(
-        probe(number.wrapping_sub(1), run).await,
+        probe(number - 1, run).await,
+        Err(StoreError::Refused(_))
+    ));
+    assert!(matches!(
+        probe(number + 1, run).await,
         Err(StoreError::Refused(_))
     ));
     assert!(matches!(

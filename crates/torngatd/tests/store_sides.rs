@@ -140,7 +140,8 @@ const SIDES: &[(&str, &[Side])] = &[
     // operation is its own; what is on a node is checked by the API and again by `Node.Remove`.
     ("crates/seam/src/lib.rs", &[Controller]),
     // The fence's table of each store (#144 S2-4b): the handle's, behind the scheduling caller's
-    // calls; it knows a store by its Raft's settings, and calls nothing of it.
+    // calls. `Table::of` calls `store.raft().config()`, only to know a store by its Raft's
+    // settings (the `Arc` openraft keeps): no read, no write, no other call of the store.
     ("crates/seam/src/fence.rs", &[Controller]),
     // The seam's server (S2-5b): the controller program's side of the socket; every store call
     // it makes is a call of the handle it is given (`the_server_holds_no_list_and_no_rule`).
@@ -2366,6 +2367,10 @@ fn seam_returns(src: &str) -> Vec<(String, Vec<String>)> {
 /// readable and not writable on the scheduling caller's lists.
 const SCHEDULING_READ_ONLY: &[&str] = &["platform/volumetypes"];
 
+/// Families on the scheduling caller's lists that its code does not use yet (#144 S2-4b round 1,
+/// M1): none. `platform/hostnetworks` is not here: it is on neither list (no pass reads it).
+const SCHEDULING_LISTED_UNUSED: &[&str] = &[];
+
 /// The sites of the scheduling side.
 fn scheduling_sites() -> Vec<(&'static (String, String), &'static Site)> {
     SCAN.sites
@@ -2432,18 +2437,26 @@ fn the_scheduling_side_calls_no_store_but_through_the_seam() {
 }
 
 /// The words of `t` (code without comments and tests) that name a key, the CA or a link: the
-/// platform key (`platform_key`), the PKI, attestation and boot trust crates (`torngat_pki`,
-/// `torngat_attest`, `torngat_boottrust`), a field `links` or `ca` (`.links`, `.ca`), and the boot
-/// proofs' nonces (`boot_nonces`).
+/// platform key (`platform_key`, `PlatformKey`), the keys, PKI, attestation and boot trust crates
+/// (`torngat_keys`, `torngat_pki`, `torngat_attest`, `torngat_boottrust`), the controller's key
+/// modules as paths (`volume_keys::`, `controller_keys::`), the controller itself, which holds
+/// them all (`Controller`, but a tuple variant of that name: `PlaceError::Controller(..)`), a
+/// field `links` or `ca` (`.links`, `.ca`), and the boot proofs' nonces (`boot_nonces`).
 fn names_a_key_a_ca_or_a_link(t: &[Tok]) -> BTreeSet<&'static str> {
     const WORDS: &[&str] = &[
         "platform_key",
+        "PlatformKey",
+        "torngat_keys",
         "torngat_pki",
         "torngat_attest",
         "torngat_boottrust",
         "boot_nonces",
     ];
     const FIELDS: &[(&str, &str)] = &[("links", ".links"), ("ca", ".ca")];
+    const PATHS: &[(&str, &str)] = &[
+        ("volume_keys", "volume_keys::"),
+        ("controller_keys", "controller_keys::"),
+    ];
     let mut out = BTreeSet::new();
     for (i, x) in t.iter().enumerate() {
         if let Tok::Ident(w) = x {
@@ -2453,19 +2466,29 @@ fn names_a_key_a_ca_or_a_link(t: &[Tok]) -> BTreeSet<&'static str> {
                 && let Some((_, f)) = FIELDS.iter().find(|(k, _)| *k == w.as_str())
             {
                 out.insert(*f);
+            } else if is_punct(t.get(i + 1), ':')
+                && is_punct(t.get(i + 2), ':')
+                && let Some((_, p)) = PATHS.iter().find(|(k, _)| *k == w.as_str())
+            {
+                out.insert(*p);
+            } else if w == "Controller" && !is_punct(t.get(i + 1), '(') {
+                out.insert("Controller");
             }
         }
     }
     out
 }
 
-/// #144 S2-4b (spec-144-s2-4 4.4 test 2; fails first: the scheduling side was given the whole
-/// `Controller`, its links and CA in it, though no pass named them): the files of the scheduling
-/// side (the paths of [`SIDES`] with that side), without their comments and tests, name no key,
-/// no CA and no link ([`names_a_key_a_ca_or_a_link`]). A source check of the sentence in
-/// docs/ARCHITECTURE.md ("The scheduling code holds no store, no key, no CA and no link"): a
-/// key reached under another name would pass it; the handle's lists at run time are the
-/// boundary, and the context the code is given ([`torngat_controller::Sched`]) holds none of them.
+/// #144 S2-4b (spec-144-s2-4 4.4 test 2): the files of the scheduling side (the paths of [`SIDES`]
+/// with that side), without their comments and tests, name no key, no CA, no link and not the
+/// `Controller` ([`names_a_key_a_ca_or_a_link`]). A regression guard: before S2-4b the passes were
+/// given the whole `Controller` (its keys, links and CA in it), but named none of the words it
+/// checks then, so it failed first only because the context's file (`sched.rs`) did not exist; a
+/// pass that names one now (`s.links`, `controller_keys::`, the `Controller`) fails it. A source
+/// check of the sentence in docs/ARCHITECTURE.md ("The scheduling code holds no store, no key, no
+/// CA and no link"): a key reached under another name would pass it; the handle's lists at run
+/// time are the boundary, and the context the code is given ([`torngat_controller::Sched`]) holds
+/// none of them.
 #[test]
 fn the_scheduling_side_names_no_key_no_ca_and_no_link() {
     let files = read_files(&root());
@@ -2491,10 +2514,17 @@ fn the_scheduling_side_names_no_key_no_ca_and_no_link() {
     // The matcher itself: each form is seen, and only as itself.
     let seen = names_a_key_a_ca_or_a_link(&lex(
         "self.platform_key; use torngat_pki::Ca; torngat_attest::boot::Nonces; \
-         use torngat_boottrust::x; ctl.links.prove_boot(); ctl.ca.clone(); ctl.boot_nonces",
+         use torngat_boottrust::x; ctl.links.prove_boot(); ctl.ca.clone(); ctl.boot_nonces; \
+         use torngat_keys::PlatformKey; crate::volume_keys::is_destroyed(); \
+         controller_keys::ready_once(); fn f(c: &Controller) {}",
     ));
     let all: BTreeSet<&str> = [
         "platform_key",
+        "PlatformKey",
+        "torngat_keys",
+        "volume_keys::",
+        "controller_keys::",
+        "Controller",
         "torngat_pki",
         "torngat_attest",
         "torngat_boottrust",
@@ -2506,7 +2536,8 @@ fn the_scheduling_side_names_no_key_no_ca_and_no_link() {
     assert_eq!(seen, all);
     assert!(
         names_a_key_a_ca_or_a_link(&lex(
-            "links::Links; let ca = 1; caller.uid; s.cancel(); \"the ca\"; my_platform_keys"
+            "links::Links; let ca = 1; caller.uid; s.cancel(); \"the ca\"; my_platform_keys; \
+             let volume_keys = 1; PlaceError::Controller(e); enum E { Controller(X) }"
         ))
         .is_empty()
     );
@@ -2557,7 +2588,12 @@ fn each_round_has_one_side() {
 /// before S2-4n, wrote `platform/providernetworks`): the keys the scan finds on the scheduling side
 /// are on the scheduling caller's lists, the ones its handle enforces
 /// (`torngat_seam::SCHEDULING_READS`, `SCHEDULING_WRITES`), but what the scan counts as written and
-/// the code only reads ([`SCHEDULING_READ_ONLY`]: on the read list, not on the write list).
+/// the code only reads ([`SCHEDULING_READ_ONLY`]: on the read list, not on the write list). And
+/// the reverse (#144 S2-4b round 1, M1): each family on the handle's lists is in the scan's pinned
+/// lists ([`SCHEDULING_READS`], [`SCHEDULING_WRITES`], which
+/// `the_key_prefixes_of_each_side_are_pinned` holds to what the scan finds), but a family listed
+/// for the scheduling program that its code does not use yet ([`SCHEDULING_LISTED_UNUSED`], by
+/// name): a family added to the handle's lists fails here until the code uses it or it is stated.
 #[test]
 fn the_scheduling_side_s_keys_are_on_the_seam_s_lists() {
     let (reads, writes) = families(Scheduling);
@@ -2593,6 +2629,42 @@ fn the_scheduling_side_s_keys_are_on_the_seam_s_lists() {
     // The check itself: a key record is on neither list.
     assert!(!torngat_seam::SCHEDULING_READS.holds_prefix("keys/volumes"));
     assert!(!torngat_seam::SCHEDULING_WRITES.holds_prefix("keys/volumes"));
+    // The reverse: what the handle allows, the code uses (or it is stated).
+    for (list, pinned, what) in [
+        (&torngat_seam::SCHEDULING_READS, SCHEDULING_READS, "read"),
+        (
+            &torngat_seam::SCHEDULING_WRITES,
+            SCHEDULING_WRITES,
+            "written",
+        ),
+    ] {
+        assert!(
+            list.but.is_empty(),
+            "a `but` on the {what} list: {:?}",
+            list.but
+        );
+        let unused: Vec<&str> = list
+            .allowed
+            .iter()
+            .filter(|f| !pinned.contains(*f) && !SCHEDULING_LISTED_UNUSED.contains(*f))
+            .copied()
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "on the handle's {what} list, not {what} by the scheduling code: {unused:?}"
+        );
+    }
+    for fam in SCHEDULING_LISTED_UNUSED {
+        assert!(
+            !SCHEDULING_READS.contains(fam) && !SCHEDULING_WRITES.contains(fam),
+            "{fam}: used now, no longer to be stated"
+        );
+        assert!(
+            torngat_seam::SCHEDULING_READS.allowed.contains(fam)
+                || torngat_seam::SCHEDULING_WRITES.allowed.contains(fam),
+            "{fam}: on neither list"
+        );
+    }
 }
 
 /// S2-2: the keys the scan finds on the serving side are on the serving program's lists, the ones

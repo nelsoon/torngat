@@ -660,12 +660,18 @@ async fn settled_view(
 }
 
 /// A build of the view (or the confirmation before it) failed with `e` at `now`: the scheduler
-/// is paused, and says so when a line is due.
+/// is paused, and says so when a line is due. A refusal of the handle (`StoreError::Refused`) is
+/// its fence's, not a store that does not answer (#144 S2-4b): it is paused the same way, and its
+/// line says so.
 fn paused(s: &Sched, memory: &mut Memory, now: Instant, e: StoreError) -> ScheduleError {
     memory.settles.failed += 1;
     let (state, line) = memory.pause.failed(now);
     s.views.set_state(state, now);
-    if let Some(line) = line {
+    if line.is_some() && matches!(e, StoreError::Refused(_)) {
+        tracing::warn!(error = %e, settles = %memory.settles,
+            "the scheduler's view could not be built: the fence refused its barrier (this \
+             scheduler's run was replaced, or a barrier of a newer view was asked)");
+    } else if let Some(line) = line {
         log(line, view::STORE_UNANSWERED, &memory.settles);
         tracing::warn!(error = %e, "the scheduler's view could not be built");
     }

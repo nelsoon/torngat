@@ -28,10 +28,12 @@ use crate::{
 pub struct Sched {
     /// `Seam::scheduling`, with the controller program's answer to its one question.
     pub(crate) seam: Seam,
-    /// When each node was last heard (the serving side counts heartbeats; this side reads).
+    /// When each node was last heard: a clone of [`crate::Controller::live`], sharing its table
+    /// (the serving side counts heartbeats there; this side only reads).
     pub(crate) live: Liveness,
     /// This scheduler's run: every barrier and placement carries it, with its view's number
-    /// (the fence, owner's decision Q402 a).
+    /// (the fence, owner's decision Q402 a). Made once, here, for the controller value: its loops
+    /// started again keep it, and its view numbers keep growing ([`Views`] is shared by clones).
     pub(crate) run: Run,
     /// The scheduler's placements in flight ([`Placing`]).
     pub(crate) placing: Placing,

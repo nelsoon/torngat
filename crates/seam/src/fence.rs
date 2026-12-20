@@ -21,7 +21,12 @@ use tokio::time::Instant;
 use torngat_store::StoreError;
 use uuid::Uuid;
 
-/// One run of the scheduling code: made once when its loop starts. Not a secret.
+/// One run of the scheduling code: made once per controller value (`torngat_controller::Sched::new`,
+/// in `Controller::new`, #144 S2-4b), not each time its loops start. Safe because the view
+/// numbers of one run only grow, across its loops' restarts and leads alike (the clones of its
+/// context share one counter), so a later barrier of the same run is never an older view; and a
+/// second controller value on the same store makes a new run, which fences the first's. Not a
+/// secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Run(Uuid);
 

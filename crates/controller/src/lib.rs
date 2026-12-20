@@ -135,6 +135,9 @@ pub struct Controller {
     /// service and the node index reach the store through, each call checked against the
     /// serving program's lists.
     pub seam: torngat_seam::Seam,
+    /// The liveness table, written by the serving side's heartbeats (`service.rs`). The source:
+    /// the scheduling code's [`Sched`] holds a clone of it, which shares its one table (a
+    /// [`Liveness`] is an `Arc`), and only reads it.
     pub live: Liveness,
     /// Requests to the nodes connected to this controller.
     pub links: links::Links,
