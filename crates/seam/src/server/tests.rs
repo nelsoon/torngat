@@ -1511,6 +1511,8 @@ struct Fake {
     hold: Option<Arc<Pause>>,
     ended: AtomicUsize,
     backup: std::sync::Mutex<Option<Vec<u8>>>,
+    /// The next backup's making panics.
+    backup_panics: std::sync::atomic::AtomicBool,
 }
 
 fn n(s: &str) -> Name {
@@ -1681,6 +1683,9 @@ impl crate::BackupOperations for Fake {
             .unwrap()
             .clone()
             .map(crate::SealedBackup::new);
+        if self.backup_panics.swap(false, Ordering::SeqCst) {
+            return Box::pin(async { panic!("a backup's making panics (a test's)") });
+        }
         Box::pin(self.answer("backup".into(), backup))
     }
 }
@@ -2329,8 +2334,8 @@ async fn an_operation_keeps_its_places_after_its_caller_went_away() {
 
 /// F4, H4: `Backup.Make` answers its head at once and its parts as the backup is made, so that
 /// the call's time bound (300 ms here) does not cut a backup that takes longer; it holds a full
-/// reading's place while it is made and after, until its last part is sent, not only until it
-/// is made; then the place is given back.
+/// reading's place and a running call's while it is made and after, while its parts wait to be
+/// taken, not only until it is made; then the places are given back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_is_sent_as_it_is_made_and_holds_a_full_reading_until_its_last_part() {
     let chunk = torngat_proto::seam::MAX_BACKUP_CHUNK;
@@ -2369,21 +2374,19 @@ async fn a_backup_is_sent_as_it_is_made_and_holds_a_full_reading_until_its_last_
     else {
         panic!("a backup follows");
     };
-    // Its task ended once its last parts are queued; they are not all sent yet.
-    let mut read = 0;
-    while s.running.available_permits() < RUNNING {
-        assembly
-            .push(parts.message().await.unwrap().unwrap())
-            .unwrap();
-        read += 1;
-        assert!(read <= sealed.len().div_ceil(chunk), "its task never ended");
-    }
+    // Made, its parts waiting to be taken (more than the queue and the transport hold): the
+    // places are held.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(s.readings.available_permits(), FULL_READINGS - 1);
+    assert_eq!(s.running.available_permits(), RUNNING - 1);
     while let Some(part) = parts.message().await.unwrap() {
         assembly.push(part).unwrap();
     }
     assert_eq!(assembly.finish().unwrap().into_bytes(), sealed);
-    eventually(async || s.readings.available_permits() == FULL_READINGS).await;
+    eventually(async || {
+        s.readings.available_permits() == FULL_READINGS && s.running.available_permits() == RUNNING
+    })
+    .await;
     s.stop().await;
 }
 
@@ -2426,11 +2429,12 @@ async fn a_backup_whose_caller_went_away_runs_to_its_end() {
     );
     s.stop().await;
 }
+
 /// A backup whose caller keeps its stream open and never reads it gives its places back (the
 /// one backup, the full reading, the running call) once a part has waited longer than a call may
 /// (300 ms here), not when the connection drops: the next backup is made meanwhile. Its queue
 /// (the parts waiting) is dropped then too; the answer still holds its place among its
-/// connection's calls until the caller drops it.
+/// connection's calls until the caller drops it, and once read it ends, short of the backup.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_not_read_gives_its_places_back_within_the_call_s_bound() {
     use crate::BackupOperations as _;
@@ -2463,15 +2467,128 @@ async fn a_backup_not_read_gives_its_places_back_within_the_call_s_bound() {
         .upgrade()
         .expect("the answer, kept");
     assert!(
-        queue.lock().unwrap().is_none(),
+        queue.lock().unwrap().parts.is_none(),
         "the parts waiting are kept"
     );
     assert_eq!(free_calls(&s), [CALLS_IN_FLIGHT - 1]);
     let c = s.client().await;
     assert_eq!(
         c.make_backup().await.unwrap(),
-        Some(crate::SealedBackup::new(sealed))
+        Some(crate::SealedBackup::new(sealed.clone()))
+    );
+    // Read now, it ends: what the transport took before the task gave up, then the end.
+    let mut unread = unread.into_inner();
+    let read = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut read = 0;
+        while let Ok(Some(_)) = unread.message().await {
+            read += 1;
+        }
+        read
+    })
+    .await
+    .expect("the answer ends once read");
+    assert!(
+        read <= sealed.len().div_ceil(chunk),
+        "{read} parts: the whole backup"
     );
     drop((unread, ops, queue));
     s.stop().await;
+}
+
+/// A server of `f`'s operations with a call bound of 300 ms that serves no socket: its operations
+/// are called in this process, so that an answer can be held and never read at all, as by a
+/// peer that does not read its socket (a client of the generated code reads what its window
+/// takes, which a small backup fits in).
+async fn unserved(f: &Arc<Fake>) -> (TempDir, Arc<Server>) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("store")).unwrap();
+    let store = open(&root.path().join("store")).await;
+    let source = Arc::new(Source {
+        store: store.clone(),
+        entered: AtomicUsize::new(0),
+        hold: None,
+    });
+    let seam = Seam::serving(store, Some(n("n1"))).with_backup_operations(f.clone());
+    let server = Server::new(
+        seam,
+        source,
+        Arc::new(|_| None),
+        ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .with_call_within(Duration::from_millis(300));
+    (root, Arc::new(server))
+}
+
+/// A `Backup.Make` request as the server receives it, on a connection of its own.
+fn backup_request() -> tonic::Request<v1::BackupRequest> {
+    let mut r = tonic::Request::new(v1::BackupRequest {});
+    let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
+    r.extensions_mut().insert(Arc::new(Conn::new(socket)));
+    r
+}
+
+/// A backup that fits in its queue (its length and one chunk), or one whose making panics, whose
+/// answer is never read gives its places back (the one backup, the full reading, the running
+/// call) within the call's bound (300 ms here), not when its answer is dropped: the next backup
+/// is made meanwhile. Until then a backup made and queued whole still holds them: they are given
+/// back once its parts are taken, or the bound passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_or_failed_backup_not_read_gives_its_places_back() {
+    use tokio_stream::StreamExt as _;
+    use v1::operations_server::Operations as _;
+    for panics in [false, true] {
+        let f = Arc::new(Fake {
+            backup: std::sync::Mutex::new(Some(vec![1; 10])),
+            ..Default::default()
+        });
+        f.backup_panics.store(panics, Ordering::SeqCst);
+        let (_root, server) = unserved(&f).await;
+        let ops = operations::Ops(server.clone());
+        let unread = ops.backup_make(backup_request()).await.unwrap();
+        if !panics {
+            // Made and queued whole, not taken: held for the bound's time, not given back yet.
+            eventually(async || f.ended() == 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(server.readings.available_permits(), FULL_READINGS - 1);
+        }
+        eventually(async || {
+            server.backups.available_permits() == crate::bounds::BACKUPS
+                && server.readings.available_permits() == FULL_READINGS
+                && server.running.available_permits() == RUNNING
+        })
+        .await;
+        let mut next = ops
+            .backup_make(backup_request())
+            .await
+            .unwrap()
+            .into_inner();
+        let first = next.next().await.unwrap().unwrap();
+        assert!(
+            matches!(
+                crate::wire::backup_first(first),
+                Ok(crate::wire::BackupFirst::Follows(_))
+            ),
+            "panics: {panics}"
+        );
+        drop((unread, next));
+    }
+}
+
+/// The reader of an answer waiting on its empty queue is woken when the task gives up, and the
+/// answer ends: no wake-up is lost when the queue is dropped under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_waiting_when_its_task_gives_up_ends() {
+    use tokio_stream::StreamExt as _;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let call = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut parts = operations::Parts::new(rx, call);
+    let queue = Arc::downgrade(&parts.queue);
+    let read = tokio::spawn(async move { parts.next().await.is_none() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!read.is_finished());
+    operations::given_up(&queue);
+    let ended = tokio::time::timeout(Duration::from_secs(5), read).await;
+    assert!(ended.expect("woken").unwrap(), "ended");
+    drop(tx);
 }

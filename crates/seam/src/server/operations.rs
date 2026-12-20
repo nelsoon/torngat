@@ -11,20 +11,22 @@
 //! erases it when dropped, sent or not (`torngat_proto::seam::v1::VolumeKeyAnswer`).
 //!
 //! `Backup.Make` is one at a time on the socket ([`crate::bounds::BACKUPS`]): a second is
-//! answered `failed { conflict }` with the API's own text ([`crate::BACKUP_BUSY`]). It holds a
-//! full reading's place too, and both until its last chunk is sent, and a place among the
-//! running calls until it ends. Its answer's head is sent at once and its parts as the backup is
-//! made ([`crate::bounds::BACKUP_PARTS_QUEUED`] waiting at most), so that the call's time bound,
-//! which ends at the head, does not cut a backup; it runs to its end when its caller went away.
-//! A part that waits longer than that bound to be queued (a caller that does not read) ends the
-//! sending: the parts queued are dropped, the answer ends when it is next read, and the backup's
-//! places are given back then. The answer holds a place among its connection's calls until it is
-//! dropped, so that answers left unread are bounded with the calls in flight.
+//! answered `failed { conflict }` with the API's own text ([`crate::BACKUP_BUSY`]). Its task holds
+//! that place, a full reading's and one among the running calls until every part has left its
+//! queue for the transport, or it ends otherwise (its caller went away, the backup panicked).
+//! Its answer's head is sent at once and its parts as the backup is made
+//! ([`crate::bounds::BACKUP_PARTS_QUEUED`] queued at most), so that the call's time bound, which
+//! ends at the head, does not cut a backup; it runs to its end when its caller went away. A part
+//! not queued, or the last parts not taken from the queue, within that bound (a caller that does
+//! not read) end the sending: the parts queued are dropped, the answer ends when it is next read
+//! (or at once, if it is being read), and the task gives the places back. The answer holds only
+//! a place among its connection's calls until it is dropped, so that answers left unread are
+//! bounded with the calls in flight.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::Receiver;
@@ -213,13 +215,11 @@ impl v1::operations_server::Operations for Ops {
             for part in wire::backup_parts(busy) {
                 let _ = tx.try_send(Ok(part));
             }
-            return Ok(Response::new(Parts::new(rx, Arc::new(()), call)));
+            return Ok(Response::new(Parts::new(rx, call)));
         };
         let reading = place(&self.0.readings, "full readings")?;
         let running = self.0.running()?;
-        // Held by the task until it ends and by the answer's queue until its last part is read.
-        let places: Arc<dyn Send + Sync> = Arc::new((backup, reading));
-        let parts = Parts::new(rx, places.clone(), call);
+        let parts = Parts::new(rx, call);
         let queue = Arc::downgrade(&parts.queue);
         #[cfg(test)]
         {
@@ -232,56 +232,77 @@ impl v1::operations_server::Operations for Ops {
         let seam = self.0.seam.clone();
         let within = self.0.call_within;
         tokio::spawn(async move {
+            // The places: the task's alone, so that they go with it, also when it panics.
+            let _places = (backup, reading, running);
             let made = seam.make_backup().await;
+            let mut taken = true;
             for part in wire::backup_parts(made) {
                 if tx.send_timeout(Ok(part), within).await.is_err() {
-                    // The caller went away, or does not read: the backup was made all the same;
-                    // its queue (the parts waiting) and its places are not kept for a reader
-                    // that never comes.
-                    given_up(&queue);
+                    taken = false;
                     break;
                 }
             }
-            drop((running, places));
+            // Every part out of the queue: all of its room free again, within the same bound.
+            if taken {
+                let all = tokio::time::timeout(within, tx.reserve_many(BACKUP_PARTS_QUEUED));
+                taken = matches!(all.await, Ok(Ok(_)));
+            }
+            if !taken {
+                // The caller went away, or does not read: the backup was made all the same; its
+                // parts waiting are not kept for a reader that never comes.
+                given_up(&queue);
+            }
         });
         Ok(Response::new(parts))
     }
 }
 
-/// What a backup's answer reads from: the parts its task queues and the backup's places, until
-/// the task gives up on a reader that does not read (then nothing).
-pub(super) type Queue = Mutex<
-    Option<(
-        Receiver<Result<v1::BackupPart, Status>>,
-        Arc<dyn Send + Sync>,
-    )>,
->;
+/// What a backup's answer reads from: the parts its task queues, until the task gives up on a
+/// reader that does not read (then nothing), and the reader waiting on it, to wake it then.
+#[derive(Debug, Default)]
+pub(super) struct Waiting {
+    pub(super) parts: Option<Receiver<Result<v1::BackupPart, Status>>>,
+    reader: Option<Waker>,
+}
+
+pub(super) type Queue = Mutex<Waiting>;
 
 /// `Backup.Make`'s answer: the parts of its queue, and the end once the queue is gone. It holds
 /// a place among its connection's calls until it is dropped.
 pub(super) struct Parts {
-    queue: Arc<Queue>,
+    pub(super) queue: Arc<Queue>,
     _call: OwnedSemaphorePermit,
 }
 
 impl Parts {
-    fn new(
+    pub(super) fn new(
         rx: Receiver<Result<v1::BackupPart, Status>>,
-        places: Arc<dyn Send + Sync>,
         call: OwnedSemaphorePermit,
     ) -> Self {
+        let waiting = Waiting {
+            parts: Some(rx),
+            reader: None,
+        };
         Self {
-            queue: Arc::new(Mutex::new(Some((rx, places)))),
+            queue: Arc::new(Mutex::new(waiting)),
             _call: call,
         }
     }
 }
 
-/// The queue of an answer, dropped: its parts and the backup's places go now, and the answer
-/// ends when it is next read. Nothing if the answer itself is gone.
-fn given_up(queue: &Weak<Queue>) {
-    if let Some(q) = queue.upgrade() {
-        q.lock().unwrap_or_else(PoisonError::into_inner).take();
+/// The queue of an answer, dropped: its parts go now, and the answer ends when it is next read,
+/// or at once if its reader waits on it. Nothing if the answer itself is gone.
+pub(super) fn given_up(queue: &Weak<Queue>) {
+    let Some(q) = queue.upgrade() else {
+        return;
+    };
+    let reader = {
+        let mut waiting = q.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.parts = None;
+        waiting.reader.take()
+    };
+    if let Some(reader) = reader {
+        reader.wake();
     }
 }
 
@@ -289,14 +310,15 @@ impl tokio_stream::Stream for Parts {
     type Item = Result<v1::BackupPart, Status>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self
-            .queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
-            Some((rx, _)) => rx.poll_recv(cx),
-            None => Poll::Ready(None),
+        let mut waiting = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(parts) = waiting.parts.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let next = parts.poll_recv(cx);
+        if next.is_pending() {
+            // Woken by a part, or by the task giving up (`given_up`).
+            waiting.reader = Some(cx.waker().clone());
         }
+        next
     }
 }
