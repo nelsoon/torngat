@@ -265,6 +265,9 @@ pub struct Authority {
     /// The leader introduced to this replica, if any (#141): shared by every authority of one
     /// replica ([`Authority::with_introductions`]).
     introductions: Arc<crate::leader::Introductions>,
+    /// The hand-overs this replica has noted (#205 205-A), shared with its dialer
+    /// ([`Authority::with_hand_overs`]).
+    hand_overs: Arc<crate::trust::HandOvers>,
 }
 
 /// A one-way latch: once a replica has applied its own addition
@@ -406,6 +409,7 @@ impl Authority {
             protocol: Protocol::current(),
             formers: false,
             introductions: Arc::default(),
+            hand_overs: Arc::default(),
         }
     }
 
@@ -436,6 +440,18 @@ impl Authority {
     pub fn with_introductions(mut self, introductions: Arc<crate::leader::Introductions>) -> Self {
         self.introductions = introductions;
         self
+    }
+
+    /// The replica's noted hand-overs, its dialer's ([`crate::dial::Dialer::hand_overs`]): the
+    /// leader notes the hand-overs it sends there. Without it, an authority holds its own, which
+    /// its listener alone fills.
+    pub fn with_hand_overs(mut self, hand_overs: Arc<crate::trust::HandOvers>) -> Self {
+        self.hand_overs = hand_overs;
+        self
+    }
+
+    pub(crate) fn hand_overs(&self) -> &crate::trust::HandOvers {
+        &self.hand_overs
     }
 
     /// Another clock than the system's (tests).
