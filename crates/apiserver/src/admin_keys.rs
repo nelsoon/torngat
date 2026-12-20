@@ -162,15 +162,13 @@ impl KeyCache {
 }
 
 /// The keys as this replica has applied them (`Store::local_get`, a blocking point read of its
-/// database, made off the async threads): `None` when it holds none yet, `500` when they cannot be
-/// read as keys.
+/// database, which the handle makes off the async threads): `None` when it holds none yet, `500`
+/// when they cannot be read as keys.
 async fn local_keys(seam: &Seam) -> Result<Option<AdminKeys>, ApiError> {
     let key = admin_keys_key().map_err(|e| ApiError::Internal(e.to_string()))?;
-    let seam = seam.clone();
-    let read = tokio::task::spawn_blocking(move || seam.local_get(&key))
-        .await
-        .map_err(|e| ApiError::Internal(format!("reading the administrator keys: {e}")))??;
-    read.into_stale_value()
+    seam.local_get(&key)
+        .await?
+        .into_stale_value()
         .map(|v| AdminKeys::decode(&v.value).ok_or_else(missing))
         .transpose()
 }

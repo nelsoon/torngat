@@ -3355,3 +3355,176 @@ async fn an_unreadable_setting_enforces_the_defaults() {
     );
     store.shutdown().await.unwrap();
 }
+// ---------- Over the handle's second form (#144 S2-5d) ----------
+
+/// The handle over a socket of `store` (its second form), the server's handle the first form.
+/// Node `n1`'s record is written first, of the id its instances carry (#181).
+async fn over_socket(store: &Store) -> torngat_seam::testing::OverSocket {
+    store
+        .put(
+            keys::node(&n("n1")).unwrap(),
+            node_record("n1", node_uid("n1")),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    torngat_seam::testing::over_socket(
+        Seam::serving(store.clone(), None),
+        Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
+        Arc::new(|_| None),
+        torngat_store::ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await
+}
+
+/// Waits until `f` holds, at most 20 s.
+async fn until(mut f: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// S2-5d C1: built from a handle of the second form, the index becomes ready, and a later write
+/// of a node's object reaches its stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_index_builds_and_follows_over_the_socket() {
+    let (_dir, store) = store().await;
+    store
+        .put(
+            ikey("a"),
+            instance("a", Some("n1"), &[]),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let over = over_socket(&store).await;
+    let index = NodeIndex::start_on(over.seam.clone(), Arc::default());
+    assert!(index.sync().await);
+    assert_eq!(index.set_for(&n("n1")).unwrap().instances.unwrap().len(), 1);
+    let mut w = index.watch(&n("n1"));
+    w.seen();
+    store
+        .put(
+            ikey("b"),
+            instance("b", Some("n1"), &[]),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let woke = tokio::time::timeout(Duration::from_secs(10), w.changed()).await;
+    assert!(woke.is_ok(), "the stream is woken");
+    assert!(index.sync().await);
+    assert_eq!(
+        index.set_for(&n("n1")),
+        Some(oracle::set_for(&store, &n("n1")).await.unwrap())
+    );
+    assert_eq!(index.set_for(&n("n1")).unwrap().instances.unwrap().len(), 2);
+    drop(index);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// S2-5d C2: the seam's server stops while the index is ready (the connection is lost): the
+/// index is unavailable meanwhile, its task tries again, and once the server is back it is
+/// ready again, with what was written meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_index_builds_again_after_the_seam_s_connection_was_lost() {
+    let (_dir, store) = store().await;
+    store
+        .put(
+            ikey("a"),
+            instance("a", Some("n1"), &[]),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let mut over = over_socket(&store).await;
+    let index = NodeIndex::start_on(over.seam.clone(), Arc::default());
+    assert!(index.sync().await);
+    over.stop_server().await;
+    // Rebuilt first (being built), then unavailable while its reads fail, with no sets.
+    until(|| {
+        matches!(index.view(&caller("n1"), b"cert"), View::Unavailable)
+            && index.set_for(&n("n1")).is_none()
+    })
+    .await;
+    store
+        .put(
+            ikey("b"),
+            instance("b", Some("n1"), &[]),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    // Longer than a retry: the task is still there, trying.
+    tokio::time::sleep(RETRY * 2).await;
+    assert!(!index._task.0.is_finished(), "the index's task goes on");
+    over.start_server();
+    until(|| index.set_for(&n("n1")).is_some()).await;
+    assert!(index.sync().await);
+    assert_eq!(
+        index.set_for(&n("n1")),
+        Some(oracle::set_for(&store, &n("n1")).await.unwrap())
+    );
+    assert_eq!(index.set_for(&n("n1")).unwrap().instances.unwrap().len(), 2);
+    drop(index);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// S2-5d C3: a prefix off the serving program's read list still ends the index's task, in both
+/// forms of the handle: a refusal is a fault of the build, not a read that failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prefix_off_the_list_still_ends_the_node_index_s_task() {
+    let (_dir, store) = store().await;
+    let over = over_socket(&store).await;
+    for (form, seam) in [
+        ("first", Seam::serving(store.clone(), None)),
+        ("second", over.seam.clone()),
+    ] {
+        let faults = Arc::new(Faults::default());
+        faults.off_list.store(true, SeqCst);
+        let index = NodeIndex::start_on(seam, faults);
+        until(|| index._task.0.is_finished()).await;
+        assert!(
+            matches!(index.view(&caller("n1"), b"cert"), View::Unavailable),
+            "{form}"
+        );
+        assert!(!index.sync().await, "{form}");
+    }
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// S2-5d round 1: a store that closed ends the index's task when its watch cannot be opened
+/// again, as when its read fails: a watch refused `Closed`, or one that cannot be opened (over
+/// the seam's socket, a lost connection) once Raft stopped. Not tried again forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_closed_ends_the_node_index_s_task_at_its_watch() {
+    // Refused `Closed`.
+    let (_dir, closed) = store().await;
+    let faults = Arc::new(Faults::default());
+    let index = NodeIndex::start_on(Seam::serving(closed.clone(), None), faults.clone());
+    assert!(index.sync().await);
+    *faults.watch_fails.lock().unwrap() = Some(|| StoreError::Closed);
+    faults.lag();
+    until(|| index._task.0.is_finished()).await;
+    drop(index);
+    closed.shutdown().await.unwrap();
+
+    // Not opened while Raft stopped.
+    let (_dir2, store2) = store().await;
+    let faults = Arc::new(Faults::default());
+    let index = NodeIndex::start_on(Seam::serving(store2.clone(), None), faults.clone());
+    assert!(index.sync().await);
+    *faults.watch_fails.lock().unwrap() = Some(|| StoreError::Unavailable);
+    faults.lag();
+    until(|| matches!(index.view(&caller("n1"), b"cert"), View::Unavailable)).await;
+    store2.shutdown().await.unwrap();
+    until(|| index._task.0.is_finished()).await;
+}

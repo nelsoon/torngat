@@ -3668,6 +3668,7 @@ dependencies = [
  "torngat-members",
  "torngat-pki",
  "torngat-proto",
+ "torngat-seam",
  "torngat-store",
  "tower",
  "tracing",

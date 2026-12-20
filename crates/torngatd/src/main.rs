@@ -2785,7 +2785,8 @@ async fn start_services(
         .with_cluster(*uid)
         .with_leader(leader.clone())
         .with_placement_hold(torngat_controller::PLACEMENT_HOLD);
-    let backup_seam = torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone()))
+    // The API's one handle (#144 S2-5d): it carries the controller program's backup.
+    let api_seam = torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone()))
         .with_backup_operations(Arc::new(backup::Backups {
             store: store.clone(),
             platform_key,
@@ -2816,21 +2817,13 @@ async fn start_services(
         current: ctl.current.clone(),
         scheduler: ctl.scheduler_status(),
         uploads: Some(uploads.clone()),
-        seam: torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone())),
+        seam: api_seam.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
         ca_hash: ca.hash(),
         cluster: *uid,
-        // `Backup.Make`, the controller program's operation (#144 S2-5c, Q383 c), through a
-        // handle given it.
-        backup: torngat_apiserver::Backup::new(move || {
-            let seam = backup_seam.clone();
-            async move {
-                seam.make_backup()
-                    .await
-                    .map(|made| made.map(torngat_seam::SealedBackup::into_bytes))
-                    .map_err(torngat_apiserver::ApiError::from)
-            }
-        }),
+        // `Backup.Make`, the controller program's operation (#144 S2-5c, Q383 c), through the
+        // API's one handle.
+        backup: torngat_apiserver::Backup::through(api_seam),
         runs: torngat_apiserver::Runs::Services,
     };
     let local_api = api_listener(at.api, api_slot.clone(), state.clone(), Listener::Loopback)?;

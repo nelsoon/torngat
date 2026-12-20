@@ -2346,7 +2346,7 @@ struct Cut;
 /// change before it answers its writer). The queue is bounded by [`FEED_CHANGES`] and
 /// [`FEED_BYTES`]: past them it reports a lag, as the watch would.
 struct Feed {
-    watch: torngat_store::Watch,
+    watch: torngat_seam::Watch,
     hooks: Hooks,
     queue: std::collections::VecDeque<Result<Event, StoreError>>,
     bytes: usize,
@@ -2355,9 +2355,9 @@ struct Feed {
 }
 
 impl Feed {
-    fn new(watch: torngat_store::Watch, hooks: Hooks) -> Self {
+    fn new(watch: impl Into<torngat_seam::Watch>, hooks: Hooks) -> Self {
         Self {
-            watch,
+            watch: watch.into(),
             hooks,
             queue: Default::default(),
             bytes: 0,
@@ -2642,6 +2642,29 @@ async fn supervise(shared: Arc<Shared>, sync_rx: mpsc::Receiver<oneshot::Sender<
     }
 }
 
+/// A read of the index's keys that failed (its watch not opened, or its read): counted and logged
+/// at the first, then at 2, 4, 8...; the index unavailable and the syncs refused for [`RETRY`],
+/// after which the task tries again.
+async fn failed(
+    shared: &Shared,
+    failed_reads: &mut u32,
+    waiting: &mut Vec<oneshot::Sender<()>>,
+    sync_rx: &mut mpsc::Receiver<oneshot::Sender<()>>,
+    as_leader: bool,
+    e: &str,
+) {
+    *failed_reads += 1;
+    if failed_reads.is_power_of_two() {
+        tracing::warn!(error = %e, failed_reads = *failed_reads, as_leader,
+            "the node index cannot be read: sync streams end until it is");
+    }
+    shared.set_status(Status::Unavailable);
+    waiting.clear();
+    // Syncs meanwhile are refused.
+    let refuse = async { while sync_rx.recv().await.is_some() {} };
+    let _ = tokio::time::timeout(RETRY, refuse).await;
+}
+
 async fn run(
     shared: Arc<Shared>,
     sync_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<oneshot::Sender<()>>>>,
@@ -2655,7 +2678,7 @@ async fn run(
             return;
         }
     };
-    let prefixes = layout.all();
+    let prefixes = shared.hooks.watched(layout.all());
     // Syncs that came while it was being built: answered once it is ready.
     let mut waiting: Vec<oneshot::Sender<()>> = Vec::new();
     // Rebuilds in a row that never reached ready: logged when they repeat.
@@ -2675,15 +2698,35 @@ async fn run(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Opened before the read, and drained from then on: nothing written after the read is
         // missed, and the store's buffer does not run over while the index reads and builds.
-        let watch = match shared.seam.watch_any(prefixes.clone()) {
+        let opened = shared.seam.watch_any(prefixes.clone()).await;
+        let watch = match shared.hooks.opened(opened) {
             Ok(w) => w,
             // A prefix off the serving program's read list: a fault of this build, not of the
             // store; nothing the index could serve. The task ends here without a panic, so
             // `supervise` does not start it again and the index stays unavailable: `Sync` streams
             // are refused `UNAVAILABLE` and heartbeats read the store, until the process restarts.
-            Err(e) => {
+            Err(e @ StoreError::Refused(_)) => {
                 tracing::error!(error = %e, "the node index cannot watch its keys");
                 return;
+            }
+            // A store that closed ends it, as a read does below: nothing will be read again.
+            Err(StoreError::Closed) => return,
+            Err(_) if shared.seam.view().changes().stopped() => return,
+            // Any other error is a read that failed (over the seam's socket, a lost connection:
+            // the handle's second form, #144 S2-5d): tried again after `RETRY`, as below. In the
+            // first form only a refusal comes.
+            Err(e) => {
+                let as_leader = shared.believes_leader();
+                failed(
+                    &shared,
+                    &mut failed_reads,
+                    &mut waiting,
+                    &mut sync_rx,
+                    as_leader,
+                    &e.to_string(),
+                )
+                .await;
+                continue;
             }
         };
         let mut feed = Feed::new(watch, shared.hooks.clone());
@@ -2721,16 +2764,15 @@ async fn run(
                 return;
             }
             Err(Some(e)) => {
-                failed_reads += 1;
-                if failed_reads.is_power_of_two() {
-                    tracing::warn!(error = %e, failed_reads, as_leader,
-                        "the node index cannot be read: sync streams end until it is");
-                }
-                shared.set_status(Status::Unavailable);
-                waiting.clear();
-                // Syncs meanwhile are refused.
-                let refuse = async { while sync_rx.recv().await.is_some() {} };
-                let _ = tokio::time::timeout(RETRY, refuse).await;
+                failed(
+                    &shared,
+                    &mut failed_reads,
+                    &mut waiting,
+                    &mut sync_rx,
+                    as_leader,
+                    &e,
+                )
+                .await;
                 continue;
             }
         };
@@ -2931,6 +2973,11 @@ pub(crate) struct Faults {
     /// index is busy, nor as they come (as by an index that fell behind). They wait in the
     /// store's buffer.
     pub hold_pump: std::sync::atomic::AtomicBool,
+    /// The task watches a prefix off the serving program's read list besides its own (as a build
+    /// whose layout went past the list would).
+    pub off_list: std::sync::atomic::AtomicBool,
+    /// The task's watches fail to open with this error, as over the seam's socket they can.
+    pub watch_fails: Mutex<Option<fn() -> StoreError>>,
     /// Makes the next confirmation wait this long before it asks the store.
     pub slow_once: Mutex<Option<Duration>>,
     /// The timing of confirmations, instead of the constants.
@@ -3049,6 +3096,34 @@ impl Hooks {
         }
     }
 
+    /// The prefixes the task watches and reads: `prefixes`, and one off the read list when a test
+    /// asks ([`Faults::off_list`]).
+    fn watched(&self, prefixes: Vec<Prefix>) -> Vec<Prefix> {
+        #[cfg(test)]
+        if let Some(f) = &self.0
+            && f.off_list.load(std::sync::atomic::Ordering::SeqCst)
+            && let Ok(k) = torngat_store::Key::new("keys", ["volumes"])
+        {
+            return prefixes.into_iter().chain([Prefix::from(&k)]).collect();
+        }
+        prefixes
+    }
+
+    /// The opening of the task's watch, or the error a test makes it fail with
+    /// ([`Faults::watch_fails`]).
+    fn opened(
+        &self,
+        opened: Result<torngat_seam::Watch, StoreError>,
+    ) -> Result<torngat_seam::Watch, StoreError> {
+        #[cfg(test)]
+        if let Some(f) = &self.0
+            && let Some(e) = *f.watch_fails.lock().unwrap_or_else(PoisonError::into_inner)
+        {
+            return Err(e());
+        }
+        opened
+    }
+
     fn hold_pump(&self) -> bool {
         #[cfg(test)]
         if let Some(f) = &self.0 {
@@ -3163,6 +3238,12 @@ impl Hooks {
 impl NodeIndex {
     pub(crate) fn start_faulty(store: Store, faults: Arc<Faults>) -> Self {
         let seam = Seam::serving(store, None);
+        let current = Current::new(seam.clone());
+        Self::start_with(seam, current, Hooks(Some(faults)), None)
+    }
+
+    /// The index through `seam` (either form of the handle), with `faults`.
+    pub(crate) fn start_on(seam: Seam, faults: Arc<Faults>) -> Self {
         let current = Current::new(seam.clone());
         Self::start_with(seam, current, Hooks(Some(faults)), None)
     }
