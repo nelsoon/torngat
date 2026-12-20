@@ -1232,12 +1232,13 @@ async fn no_answer_to_another_caller_names_a_controller() {
 }
 /// What a node does with console sessions, for one controller: whether it is reachable, how many
 /// sessions were opened, and the node's ends of each (what the client typed; where the guest
-/// writes).
+/// writes); and why that controller's sessions ended, as it logs it.
 #[derive(Default)]
 struct Node {
     unreachable: std::sync::atomic::AtomicBool,
     opened: std::sync::atomic::AtomicUsize,
     ends: std::sync::Mutex<Vec<Ends>>,
+    ended: std::sync::Mutex<Vec<&'static str>>,
 }
 
 /// The node's ends of a session: what the client typed, and where the guest writes.
@@ -1266,6 +1267,7 @@ fn consoles(nodes: &Nodes) -> impl Fn(torngat_store::NodeId) -> torngat_apiserve
     let nodes = nodes.clone();
     move |id| {
         let node = nodes[&id].clone();
+        let of = node.clone();
         Consoles::new(
             |_, _, _| async { Ok(b"console of vm-1".to_vec()) },
             move |_, _, _| {
@@ -1282,6 +1284,7 @@ fn consoles(nodes: &Nodes) -> impl Fn(torngat_store::NodeId) -> torngat_apiserve
                 }
             },
         )
+        .with_ended(move |why| of.ended.lock().unwrap().push(why))
     }
 }
 
@@ -1695,6 +1698,71 @@ async fn a_client_that_pings_but_does_not_read_does_not_hold_a_session() {
         sent += 1;
         assert!(sent < 1_000, "the buffers never filled");
     }
+    released((typed, guest)).await;
+    three.shutdown().await;
+}
+
+/// #262: the memory of a session whose client pings and never reads is bounded. The pong owed to
+/// a ping queues in the socket's write buffer once the sockets are full; past its bound (128 KiB)
+/// a pong waits and the next piece of the guest's output cannot be queued: the session ends at
+/// once ("client not reading", as the controller logs it) and the node's side is released, though
+/// the send bound is 30 s. The client is not asked why: the close frame may not fit in the full
+/// write buffer, and is then lost.
+/// The client pings past what the sockets can hold (the kernel's largest TCP buffers, with a
+/// margin), then types a byte: once the node has it, the relay has read every ping before it, so
+/// the write buffer is full when the piece comes, whatever the machine's buffers. With no bound
+/// the piece is queued after the pongs and its send waits for the 30 s: the session is still held
+/// 15 s after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_pings_and_never_reads_does_not_grow_the_write_buffer_without_end() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    // The most a TCP socket buffers (the third field), to send and to receive: what the pongs fill
+    // before they wait in the write buffer. A pong is 127 bytes, more in TLS.
+    let most = |f: &str| -> usize {
+        let s = std::fs::read_to_string(format!("/proc/sys/net/ipv4/{f}")).unwrap();
+        s.split_whitespace().nth(2).unwrap().parse().unwrap()
+    };
+    let held = most("tcp_rmem") + most("tcp_wmem");
+    // A quarter more, and 1 MiB for TLS and the write buffer itself.
+    let pings = (held + held / 4 + (1 << 20)) / 127;
+    let (three, nodes) = Three::with_consoles(LONG).await;
+    let leader = three.leader_id().await;
+    let mut ws = three.session(three.api(leader), CONSOLE).await.unwrap();
+    let (mut typed, guest) = nodes[&leader].last();
+    for _ in 0..pings {
+        // 125 bytes is the largest payload of a ping; each owes a pong of the same size.
+        ws.send(Message::Ping(vec![0; 125].into())).await.unwrap();
+    }
+    ws.send(Message::Binary(b"x".to_vec().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(60), typed.recv()).await;
+    assert_eq!(
+        got,
+        Ok(Some(b"x".to_vec())),
+        "the relay did not read the pings"
+    );
+    guest.send(vec![b'x'; 1024]).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(15), guest.closed()).await;
+    assert!(
+        ended.is_ok(),
+        "the session was still held 15 s after the piece"
+    );
+    // Why it ended, recorded once the close frame went or was given up (`CLOSE_WITHIN`, 1 s).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let why = loop {
+        let last = nodes[&leader].ended.lock().unwrap().last().copied();
+        if let Some(why) = last {
+            break why;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the session's end was not recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(why, "client not reading");
     released((typed, guest)).await;
     three.shutdown().await;
 }
