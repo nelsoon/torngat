@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Fails if the diff against a base ref weakens tests: fewer tests or asserts, a test name that is in
-# the base's .rs files the diff touches and no longer in them (a removed or renamed test, even when
-# another is added), new #[ignore] outside
-# crates/agent/tests (also as cfg_attr(…, ignore), on one line or several), new
-# #[should_panic]/todo!/unimplemented!, new cfg(any())/cfg(not(all()))/cfg(false) (code and tests
-# that never compile), deleted test files, changed or deleted known-answer vectors (fixtures,
-# testdata, vectors*/ directories, vectors.rs, long hex strings), or fewer default
-# store-simulation seeds.
+# the code the base compiles for tests in the crates the diff touches and no longer at HEAD (a
+# removed or renamed test, even when another is added; a test under a cfg that is off, or behind a
+# `mod x;` that is off or removed), new #[ignore] outside crates/agent/tests (also as
+# cfg_attr(…, ignore), on one line or several), new #[should_panic]/todo!/unimplemented!, new
+# cfg(any())/cfg(not(all()))/cfg(false) (code and tests that never compile), a new feature its
+# crate does not declare, a new unexpected_cfgs, a new `test`, `harness` or `autotests = false` in
+# a Cargo.toml, deleted test files, changed or deleted known-answer vectors (fixtures, testdata,
+# vectors*/ directories, vectors.rs, long hex strings), or fewer default store-simulation seeds.
 # Usage: scripts/test-integrity.sh [base-ref]  (default origin/main)
 # CI runs the base branch's copy of this script (.github/workflows/test-integrity.yml), so a PR
 # cannot weaken the checker that checks it; a change here takes effect for the PRs after it.
@@ -22,56 +23,74 @@ for p in '#\[(tokio::)?test' 'assert(_eq|_ne|_matches)?!' 'prop_assert'; do
   (( r > a )) && fail+=("net $((r - a)) fewer matches of '$p'")
 done
 # By name: the count above passes a test removed and another added. The names of the `#[test]` and
-# `#[…::test]` fns of every .rs file the diff adds, changes or deletes, at the base and at HEAD, as
-# multisets (a test moved to another touched or a new file, or in a renamed file, is the same name;
-# a name in two modules counts twice). Each line is first cut down to its code: comments (`//`,
-# and `/* … */` nested and over several lines) are cut out, so a test wrapped in one is gone at
-# HEAD; the text of string literals (over several lines too, raw strings `r#"…"#` with their hash
-# count, byte and C strings) and of char literals (`'"'`, `'\"'`, `'\u{…}'`, non-ASCII) is cut
-# to `""` and `''`, so nothing in a literal opens a comment or reads as an attribute. An
-# attribute runs until its brackets balance; a test attribute may follow another on its line,
-# and the fn may follow it there. A test in code that `cargo test --all-features` does not compile
-# on Linux is not listed, so it is gone at HEAD like a deleted one: the item (or the block, for an
-# inner `#![cfg(…)]`) that a `cfg(…)` off covers is skipped up to its closing brace or its `;`.
+# `#[…::test]` fns at the base and at HEAD, as multisets (a test moved to another file, or in a
+# renamed file, is the same name; a name in two modules counts twice), of the files that
+# `cargo test --all-features` compiles in each crate the diff touches (one of its .rs files, or
+# its Cargo.toml): the module tree from each root file of the crate (src/lib.rs, src/main.rs,
+# src/bin/*, tests/*, benches/*, examples/*, build.rs) through every `mod x;` whose cfg is on (to
+# x.rs or x/mod.rs, under the directory of a mod.rs or root file, or of a non-mod.rs file's own
+# name, and of the inline modules around it; or its `#[path]`). A `mod x;` that is off or removed
+# so takes all the tests of its files out at HEAD, touched or not. A touched .rs file that neither
+# tree reaches (an `include!`, a target with its own `path` in the Cargo.toml) counts as compiled.
+# Each line is first cut down to its code: comments (`//`, and `/* … */` nested and over several
+# lines) are cut out, so a test wrapped in one is gone at HEAD; the text of string literals (over
+# several lines too, raw strings `r#"…"#` with their hash count, byte and C strings) and of char
+# literals (`'"'`, `'\"'`, `'\u{…}'`, non-ASCII) is cut to `""` and `''`, so nothing in a literal
+# opens a comment or reads as an attribute. An attribute runs until its brackets balance; a test
+# attribute may follow another on its line, and the fn (or any item) may follow it there. A test
+# in code that `cargo test --all-features` does not compile on the CI runner (x86_64 Linux, gnu)
+# is not listed, so it is gone at HEAD like a deleted one: the item (or the block, for an inner
+# `#![cfg(…)]`) that a `cfg(…)` off covers is skipped up to its closing brace or its `;`.
 # A cfg is off by this table: `feature = "x"` is on only when the crate of the file (the nearest
-# Cargo.toml) declares x; `test`, `unix`, `debug_assertions`, `true`, `target_os = "linux"`,
-# `target_family = "unix"`, `target_pointer_width = "64"` and `target_endian = "little"` are on; any
-# other bare name (`windows`, `never`, `miri`, …) is off; any other `name = "…"` is on; `any`,
-# `all` and `not` combine. A cfg that cannot be read is off. Limit: a `mod x;` under an off cfg
-# hides the file x.rs only if that file is touched too (the file's own tests are not followed).
-# A file that ends inside a comment or a string, or a char literal that cannot be read, fails the
-# function, as does a failure of git or awk (and so the check): a list that could not be made is
-# never read as an empty one, or a short one.
-# In `features` mode the function lists instead every `feature = "x"` of the code (not of
-# comments or literals; `cfg!(…)` too) that the crate of the file does not declare.
+# Cargo.toml) declares x; `test`, `unix`, `debug_assertions`, `true` and the `name = "…"` in `on`
+# below are on; any other bare name (`windows`, `never`, `miri`, …) and any other `name = "…"`
+# (`target_arch = "aarch64"`, `panic = "abort"`, `target_has_atomic = "64"`, …) are off; `any`,
+# `all` and `not` combine. A cfg that cannot be read is off. Limits: a `#[path]` on an inline
+# module and a `cfg_attr(…, path = …)` are not followed (the default path is); an item on the line
+# that closes an attribute over several lines is not read (rustfmt puts it on the next). A file
+# that ends inside a comment or a string, or a char literal that cannot be read, fails the scan, as
+# does a failure of git or awk (and so the check): a list that could not be made is never read as
+# an empty one, or a short one.
+# The scan lists too every `feature = "x"` of the code (not of comments or literals; `cfg!(…)` too)
+# that the crate of the file does not declare.
 feat_awk='
+    /^[[:space:]]*#/ { next }
     /^\[/ {
       f = ($0 == "[features]"); d = ($0 ~ /dependencies\]$/); t = ""
       if (match($0, /dependencies\.[A-Za-z0-9_-]+\]$/)) t = substr($0, RSTART + 13, RLENGTH - 14)
     }
-    (f || d && /optional[[:space:]]*=[[:space:]]*true/) && /^[A-Za-z0-9_-]+[[:space:]]*=/ {
-      sub(/[[:space:]]*=.*/, ""); print
+    # An optional dependency is an implicit feature, unless a feature names it as "dep:NAME".
+    f {
+      for (s = $0; match(s, /"dep:[A-Za-z0-9_-]+"/); s = substr(s, RSTART + RLENGTH))
+        hid[substr(s, RSTART + 5, RLENGTH - 6)] = 1
     }
-    t != "" && /^optional[[:space:]]*=[[:space:]]*true/ { print t }'
-crate_features() { # REF FILE: the features the crate of FILE declares at REF, one per line
-  local d p
-  d=$(dirname "$2")
-  while :; do
-    p=$d/Cargo.toml; [[ $d == . ]] && p=Cargo.toml
-    if git cat-file -e "$1:$p" 2>/dev/null; then git show "$1:$p" | awk "$feat_awk"; return; fi
-    [[ $d == . || $d == / ]] && return 0
-    d=$(dirname "$d")
+    (f || d && /optional[[:space:]]*=[[:space:]]*true/) && /^[A-Za-z0-9_-]+[[:space:]]*=/ {
+      k = $0; sub(/[[:space:]]*=.*/, "", k); if (f) print k; else opt[k] = 1
+    }
+    t != "" && /^optional[[:space:]]*=[[:space:]]*true/ { opt[t] = 1 }
+    END { for (k in opt) if (!(k in hid)) print k }'
+crate_of() { # REF PATH: the directory of the nearest Cargo.toml above PATH at REF (. for the top)
+  local d=$2 p
+  while [[ $d != . && $d != / ]]; do
+    d=$(dirname "$d"); p=$d/Cargo.toml; [[ $d == . ]] && p=Cargo.toml
+    if git cat-file -e "$1:$p" 2>/dev/null; then echo "$d"; return; fi
   done
 }
-scan() { # MODE REF FILE...: one name per line (MODE names or features)
-  local mode=$1 ref=$2 f feats; shift 2
-  for f in "$@"; do
-    git cat-file -e "$ref:$f" 2>/dev/null || continue
-    feats=" $(crate_features "$ref" "$f" | tr '\n' ' ') " || return 1
-    git show "$ref:$f" | awk -v mode="$mode" -v feats="$feats" '
+crate_features() { # REF DIR: the features the crate in DIR declares at REF, one per line
+  local p=$2/Cargo.toml; [[ $2 == . ]] && p=Cargo.toml
+  [[ -z $2 ]] || git show "$1:$p" | awk "$feat_awk"
+}
+declare -A isroot # the root files of the crate that walk is in
+scan() { # REF FEATS FILE: a line per test name, `+PATH` per file a `mod x;` that is on may bring in,
+  # `?NAME` per feature of the code its crate does not declare (FEATS: the declared ones)
+  local ref=$1 feats=" $2 " f=$3 dir=. name=${3##*/}
+  [[ $f != */* ]] || dir=${f%/*}
+  local mdir=$dir
+  [[ -n ${isroot[$f]-} || $name == mod.rs ]] || mdir=$dir/${name%.rs}
+  git show "$ref:$f" | awk -v feats="$feats" -v mdir="$mdir" -v pdir="$dir" '
       # Comment depth `blk`, string state `str` (1 a string, 2 a raw string closed by `"` and
       # `hashes` hashes) carry over from line to line. A string is kept as `"N"`: S[N] is its text
-      # (a raw string: empty), for the features of a cfg.
+      # (a raw string: empty), for the features of a cfg and a `#[path]`.
       function strip(s,    out, i, n, c, j) {
         out = ""; n = length(s)
         for (i = 1; i <= n; i++) {
@@ -80,7 +99,7 @@ scan() { # MODE REF FILE...: one name per line (MODE names or features)
             if (substr(s, i, 2) == "*/") { blk--; i++ } else if (substr(s, i, 2) == "/*") { blk++; i++ }
           } else if (str == 1) {
             if (c == "\\") { cur = cur substr(s, i, 2); i++ }
-            else if (c == "\"") { str = 0; S[curi] = substr(cur, 1, 64) } else cur = cur c
+            else if (c == "\"") { str = 0; S[curi] = substr(cur, 1, 256) } else cur = cur c
           } else if (str == 2) {
             if (c == "\"" && substr(s, i + 1, hashes) == hashpat) { str = 0; i += hashes }
           } else if (c == "\"") { str = 1; cur = ""; curi = ++ns; S[ns] = ""; out = out "\"" ns "\""
@@ -110,13 +129,24 @@ scan() { # MODE REF FILE...: one name per line (MODE names or features)
         return p !~ /[A-Za-z0-9_]|[^\001-\177]/
       }
       function nesting(s) { return gsub(/[[(]/, "", s) - gsub(/[])]/, "", s) }
+      # The text after the attributes at the start of s ("" when there is none).
+      function item(s,    i, n, d) {
+        while (match(s, /^#!?\[/)) {
+          n = length(s); d = 0
+          for (i = RLENGTH; i <= n; i++) {
+            if (substr(s, i, 1) == "[") d++; else if (substr(s, i, 1) == "]" && !--d) break
+          }
+          s = substr(s, i + 1); sub(/^[[:space:]]+/, "", s)
+        }
+        return s
+      }
       # The features of the code that the crate does not declare (a name, or `(raw string)`).
       function refs(s,    k, v) {
         while (match(s, /(^|[^_A-Za-z0-9])feature[[:space:]]*=[[:space:]]*"[0-9]+"/)) {
           k = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
           sub(/^[^"]*"/, "", k); sub(/"$/, "", k); v = S[k]
           if (v == "") v = "(raw string)"
-          if (!index(feats, " " v " ")) print v
+          if (!index(feats, " " v " ")) print "?" v
         }
       }
       # The cfg predicate in P at pp: 1 when it is on, 0 when off; perr is set when it cannot be read.
@@ -143,17 +173,17 @@ scan() { # MODE REF FILE...: one name per line (MODE names or features)
           if (!match(substr(P, pp), /^"[0-9]+"/)) { perr = 1; return 0 }
           k = substr(P, pp + 1, RLENGTH - 2); pp += RLENGTH; v = S[k]
           if (id == "feature") return index(feats, " " v " ") > 0 ? 1 : 0
-          if (id == "target_os") return v == "linux"
-          if (id == "target_family") return v == "unix"
-          if (id == "target_pointer_width") return v == "64"
-          if (id == "target_endian") return v == "little"
-          return 1
+          return ((id "=" v) in on) ? 1 : 0
         }
         return (id == "test" || id == "unix" || id == "debug_assertions" || id == "true") ? 1 : 0
       }
       # An attribute (all its text, strings as `"N"`): a `cfg(…)` that is off marks the next item
-      # dead (pdead), or for `#![cfg(…)]` the block it is in.
-      function cfg_attr_check(t,    off, rest) {
+      # dead (pdead), or for `#![cfg(…)]` the block it is in; a `#[path = "…"]` is the file of
+      # the next `mod x;` (mpath).
+      function attr_check(t,    off, rest, k) {
+        if (match(t, /^#\[[[:space:]]*path[[:space:]]*=[[:space:]]*"[0-9]+"/)) {
+          k = substr(t, RSTART, RLENGTH); sub(/^[^"]*"/, "", k); sub(/"$/, "", k); mpath = S[k]
+        }
         off = 0; rest = t
         while (match(rest, /(^|[^_A-Za-z0-9])cfg[[:space:]]*\(/)) {
           P = substr(rest, RSTART + RLENGTH); pp = 1; perr = 0
@@ -177,36 +207,129 @@ scan() { # MODE REF FILE...: one name per line (MODE names or features)
           else if (c == ";" && dead && !dseen && pl == deadpl) dead = 0
         }
       }
-      BEGIN { fnre = "(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+" }
-      { $0 = strip($0); sub(/^[[:space:]]+/, "") }
-      mode == "features" { refs($0); next }
-      adepth > 0 { atxt = atxt " " $0; adepth += nesting($0); if (adepth <= 0) cfg_attr_check(atxt); next }
+      # A path without its `.` parts; a `..` takes away the part before it.
+      function norm(p,    a, o, n, i, k) {
+        n = split(p, a, "/"); k = 0
+        for (i = 1; i <= n; i++) {
+          if (a[i] == "" || a[i] == ".") continue
+          if (a[i] == ".." && k && o[k] != "..") k--; else o[++k] = a[i]
+        }
+        p = o[1]; for (i = 2; i <= k; i++) p = p "/" o[i]
+        return p
+      }
+      BEGIN {
+        bd = pl = ni = 0 # numbers from the start (busybox awk compares an unset one as a string)
+        fnre = "(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+"
+        modre = "(^|[^A-Za-z0-9_])mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*[;{]"
+        # The `name = "…"` cfgs that are on, on the CI runner (x86_64-unknown-linux-gnu).
+        n = split("target_os=linux target_family=unix target_pointer_width=64 target_endian=little " \
+          "target_arch=x86_64 target_env=gnu target_vendor=unknown panic=unwind " \
+          "target_feature=fxsr target_feature=sse target_feature=sse2", a, " ")
+        for (k = 1; k <= n; k++) on[a[k]] = 1
+      }
+      { $0 = strip($0); sub(/^[[:space:]]+/, ""); refs($0) }
+      adepth > 0 { atxt = atxt " " $0; adepth += nesting($0); if (adepth <= 0) attr_check(atxt); next }
       $0 == "" { next }
       /^#!?\[/ {
         if ($0 ~ /(^|[]][[:space:]]*)#\[([A-Za-z_]+::)*test([](]|$)/) pending = 1
         atxt = $0; adepth = nesting($0)
         if (adepth > 0) next
-        cfg_attr_check(atxt)
-        if ($0 !~ fnre) next
+        attr_check(atxt)
+        if (item($0) == "") next
       }
       pdead { if (!dead) { dead = 1; deadd = bd; dseen = 0; deadpl = pl }; pdead = 0 }
       !dead && pending && match($0, fnre) {
         n = substr($0, RSTART, RLENGTH); sub(/.*fn /, "", n); print n
       }
-      { pending = 0; scan_line($0) }
-      END { if (blk || str) exit 1 }' || return 1
+      # A `mod x;` that is on: the files it may bring in. An inline `mod x {` is a directory
+      # for the ones in it, up to its closing brace.
+      match($0, modre) {
+        n = substr($0, RSTART, RLENGTH); c = substr(n, length(n)); sub(/[[:space:]]*.$/, "", n)
+        sub(/.*mod[[:space:]]+/, "", n)
+        if (c == "{") { im[++ni] = n; imd[ni] = bd }
+        else if (!dead) {
+          d = mdir; for (k = 1; k <= ni; k++) d = d "/" im[k]
+          if (mpath != "") print "+" norm((ni ? d : pdir) "/" mpath)
+          else { print "+" norm(d "/" n ".rs"); print "+" norm(d "/" n "/mod.rs") }
+        }
+      }
+      { pending = 0; mpath = ""; scan_line($0); while (ni && bd <= imd[ni]) ni-- }
+      END { if (blk || str) exit 1 }'
+}
+# The root files of a crate's targets, under its directory.
+root_re='^/?(src/(lib|main)\.rs|(src/bin|tests|benches|examples)/[^/]+(\.rs|/main\.rs)|build\.rs)$'
+walk() { # REF OUT DIR...: the files of the module trees of the crates in DIR... at REF to OUT.files
+  # (NUL-separated), the lines scan gives for them to OUT.scan
+  local ref=$1 out=$2 d f l feats; shift 2
+  local -A seen=() here
+  local -a queue
+  : >"$out.files"; : >"$out.scan"
+  for d in "$@"; do
+    feats=$(crate_features "$ref" "$d" | tr '\n' ' ') || return 1
+    git ls-tree -r -z --name-only "$ref" -- "$d" >"$tmp/ls" || return 1
+    queue=(); isroot=(); here=()
+    while IFS= read -r -d '' f; do
+      here[$f]=1
+      [[ ${f#"${d#.}"} =~ $root_re ]] || continue
+      queue+=("$f"); isroot[$f]=1
+    done <"$tmp/ls"
+    while (( ${#queue[@]} )); do
+      f=${queue[0]}; queue=("${queue[@]:1}")
+      [[ -z ${seen[$f]-} ]] || continue
+      seen[$f]=1
+      [[ -n ${here[$f]-} ]] || git cat-file -e "$ref:$f" 2>/dev/null || continue
+      printf '%s\0' "$f" >>"$out.files"
+      scan "$ref" "$feats" "$f" >"$tmp/one" || return 1
+      cat "$tmp/one" >>"$out.scan"
+      while IFS= read -r l; do [[ $l != +* ]] || queue+=("${l#+}"); done <"$tmp/one"
+    done
   done
 }
 # A list made by a process substitution would be empty when git fails: it goes through a file.
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-git diff -z --no-renames --name-only --diff-filter=AMD "$base" HEAD -- '*.rs' >"$tmp/touched"
-mapfile -d '' -t touched <"$tmp/touched"
-if (( ${#touched[@]} )); then
-  if names_base=$(scan names "$base" "${touched[@]}") && names_head=$(scan names HEAD "${touched[@]}"); then
-    gone_tests=$(comm -23 <(sort <<<"$names_base") <(sort <<<"$names_head") | tr '\n' ' ')
+git diff -z --no-renames --name-only --diff-filter=AMD "$base" HEAD -- '*.rs' '*Cargo.toml' >"$tmp/touched"
+mapfile -d '' -t changed <"$tmp/touched"
+touched=()
+for f in "${changed[@]}"; do [[ $f != *.rs ]] || touched+=("$f"); done
+lists() { # REF OUT: walk for the crates of the changed files at REF
+  local f crates
+  : >"$tmp/crates"
+  for f in "${changed[@]}"; do crate_of "$1" "$f" >>"$tmp/crates" || return 1; done
+  sort -u -o "$tmp/crates" "$tmp/crates" || return 1
+  mapfile -t crates <"$tmp/crates"
+  walk "$1" "$2" "${crates[@]}"
+}
+declare -A placed
+alone() { # REF OUT: the touched .rs files that neither tree reaches, scanned alone into OUT.scan
+  local f feats
+  for f in "${touched[@]}"; do
+    [[ -z ${placed[$f]-} ]] && git cat-file -e "$1:$f" 2>/dev/null || continue
+    feats=$(crate_features "$1" "$(crate_of "$1" "$f")" | tr '\n' ' ') || return 1
+    scan "$1" "$feats" "$f" >>"$2.scan" || return 1
+  done
+}
+place() { local f; while IFS= read -r -d '' f; do placed[$f]=1; done <"$1"; }
+if (( ${#changed[@]} )); then
+  if lists "$base" "$tmp/b" && lists HEAD "$tmp/h" && place "$tmp/b.files" && place "$tmp/h.files" &&
+    alone "$base" "$tmp/b" && alone HEAD "$tmp/h"; then
+    for r in b h; do
+      grep -v '^[+?]' "$tmp/$r.scan" | sort >"$tmp/$r.names" || true
+      grep '^?' "$tmp/$r.scan" | cut -c2- | sort >"$tmp/$r.feats" || true
+    done
+    gone_tests=$(comm -23 "$tmp/b.names" "$tmp/h.names" | tr '\n' ' ')
     [[ -n "${gone_tests// /}" ]] && fail+=("removes or renames tests: $gone_tests")
+    # A `feature = "name"` its crate's Cargo.toml does not declare (`feature = "never"`, a feature
+    # of another crate, or one the Cargo.toml no longer has) is never on. Declared are the keys
+    # under [features] and the optional dependencies that no feature names as "dep:name" (an
+    # implicit feature each; one written `{ …, optional = true }` on its line, or as a
+    # `[…dependencies.name]` table). Only the code is read (not comments or string literals: a
+    # test that holds another crate's code in a string, crates/torngatd/tests/store_sides.rs,
+    # names that crate's features); the check is of the references that HEAD has and the base
+    # did not.
+    unknown=$(comm -13 "$tmp/b.feats" "$tmp/h.feats" | sort -u | tr '\n' ' ')
+    [[ -n "${unknown// /}" ]] && fail+=("adds cfg(feature = …) for features its crate does not declare: $unknown")
   else
-    fail+=("could not list the test names (git or awk failed)")
+    fail+=("could not list the test names and features (git or awk failed)")
   fi
 fi
 for p in '#\[should_panic' 'todo!\(' 'unimplemented!\('; do
@@ -232,18 +355,11 @@ cfg_diff=$(git diff -U0 "$base" HEAD -- '*.rs' '*Cargo.toml' '.cargo/*')
 allow=$(grep -E '^\+[^+]' <<<"$cfg_diff" | grep -vE '^\+[[:space:]]*(//|#[[:space:]])' \
   | grep -cE '(^|[^_A-Za-z])unexpected_cfgs' || true)
 (( allow > 0 )) && fail+=("adds $allow mention(s) of unexpected_cfgs")
-# A `feature = "name"` its crate's Cargo.toml does not declare (`feature = "never"`, or a feature of
-# another crate) is never on. Declared are the keys under [features] and the optional dependencies
-# (an implicit feature each; one written `{ …, optional = true }` on its line, or as a
-# `[…dependencies.name]` table). Only the code is read (not comments or string literals: a test
-# that holds another crate's code in a string, crates/torngatd/tests/store_sides.rs, names that
-# crate's features); the check is of the references that HEAD has and the base did not.
-if refs_base=$(scan features "$base" "${touched[@]}") && refs_head=$(scan features HEAD "${touched[@]}"); then
-  unknown=$(comm -13 <(sort <<<"$refs_base") <(sort <<<"$refs_head") | sort -u | tr '\n' ' ')
-  [[ -n "${unknown// /}" ]] && fail+=("adds cfg(feature = …) for features its crate does not declare: $unknown")
-else
-  fail+=("could not list the features of the code (git or awk failed)")
-fi
+# A Cargo.toml key that turns a target's tests off, on its line or in an inline table.
+toml_diff=$(git diff -U0 "$base" HEAD -- '*Cargo.toml')
+targets_off=$(grep -E '^\+[^+]' <<<"$toml_diff" | grep -oE '(^\+|[{,])[[:space:]]*(test|harness|autotests)[[:space:]]*=[[:space:]]*false' \
+  | sed -E 's/^[+{,][[:space:]]*//' | sort -u | tr '\n' ',' || true)
+[[ -n "$targets_off" ]] && fail+=("turns tests off in a Cargo.toml: ${targets_off%,}")
 # Known-answer vectors are only ever added to: no changed or deleted fixture file, and no removed
 # line that holds a long hex string, a known-answer or vector test name, or any line of a
 # vectors.rs, unless the same line is added back (a move; leading and trailing blanks do not count,

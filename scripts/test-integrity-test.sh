@@ -8,8 +8,12 @@
 # byte and `r` before `#"`; a file that ends inside a comment; a feature its crate does not declare
 # (also one only another crate declares), and features of optional dependencies; tests under a cfg
 # that is off (`windows`, `not(feature = "x")`, `target_os`, on an item, a module, a file or an
-# inner attribute) and the cfgs that are on; `unexpected_cfgs`; text that only looks like a feature
-# (comments, literals, `target_feature`); and an awk or a git that fails.
+# inner attribute) and the cfgs that are on, also `name = "…"` cfgs of other targets (`target_arch`,
+# `panic`, …); a `mod x;` that is off or removed, which hides its files (a mod.rs, a module of an
+# inline module, a #[path], a test crate's module), and one moved; a Cargo.toml alone that removes
+# a feature or adds `test`, `harness` or `autotests = false`; an optional dependency that a `dep:`
+# hides; `unexpected_cfgs`; text that only looks like a feature (comments, literals,
+# `target_feature`); and an awk or a git that fails.
 # Usage: scripts/test-integrity-test.sh [SCRIPT] (SCRIPT defaults to scripts/test-integrity.sh;
 # pass the previous copy to see the cases it misses.)
 set -euo pipefail
@@ -99,6 +103,31 @@ printf '[package]\nname = "y"\n\n[features]\nonly_y = []\n' >crates/y/Cargo.toml
 echo 'fn y() {}' >crates/y/src/lib.rs
 echo 'fn other() {}' >crates/x/src/other.rs
 printf '#[test]\nfn keeps_utf8() {}\n' >crates/x/src/ünï.rs
+# Crate m: tests in files that only a `mod x;` brings in (in a mod.rs, under an inline module, by a
+# #[path], in a test crate's module), a test under a feature, and an optional dependency whose
+# implicit feature a `dep:` hides.
+mkdir -p crates/m/src/a crates/m/src/b crates/m/src/outer crates/m/src/p crates/m/tests/common
+printf '[package]\nname = "m"\n\n[features]\nmf = []\nusedep = [\n    "dep:optdep",\n]\n\n[dependencies]\noptdep = { version = "1", optional = true }\n' >crates/m/Cargo.toml
+cat >crates/m/src/lib.rs <<'RS'
+mod a;
+pub mod b;
+mod outer {
+    mod deep;
+}
+#[path = "p/q.rs"]
+mod pq;
+#[cfg(feature = "mf")]
+#[test]
+fn under_mf() {}
+RS
+printf 'mod inner;\n#[test]\nfn in_a() {}\n' >crates/m/src/a.rs
+printf '#[test]\nfn in_inner() {}\n' >crates/m/src/a/inner.rs
+printf 'mod c;\n#[test]\nfn in_b() {}\n' >crates/m/src/b/mod.rs
+printf '#[test]\nfn in_c() {}\n' >crates/m/src/b/c.rs
+printf '#[test]\nfn in_deep() {}\n' >crates/m/src/outer/deep.rs
+printf '#[test]\nfn in_pq() {}\n' >crates/m/src/p/q.rs
+printf 'mod common;\n#[test]\nfn in_it() {}\n' >crates/m/tests/it.rs
+printf '#[test]\nfn in_common() {}\n' >crates/m/tests/common/mod.rs
 git add -A && git commit -qm base
 
 pass=0 fail=0 n=0
@@ -235,6 +264,57 @@ sub 's/^}$/    \/* cfg(feature = "zzz") *\/\n}/'
 check 0 "a feature in a block comment" 'test-integrity: ok'
 sub 's/^}$/    mod m { fn f() { if cfg!(feature = "zzz") {} } }\n}/'
 check 1 "cfg!(feature = ...) on a feature no Cargo.toml declares" 'features its crate does not declare: zzz'
+# A `name = "…"` cfg is on only for the values of the CI runner (x86_64 Linux, gnu).
+for pred in 'target_arch = "aarch64"' 'target_env = "msvc"' 'target_vendor = "apple"' 'panic = "abort"' \
+  'target_has_atomic = "64"' 'target_feature = "avx512f"'; do
+  gate "$pred"
+  check 1 "a test under cfg($pred)" 'removes or renames tests: keeps_one'
+done
+for pred in 'target_arch = "x86_64"' 'target_env = "gnu"' 'target_vendor = "unknown"' 'panic = "unwind"'; do
+  gate "$pred"
+  check 0 "a test under cfg($pred), which is on" 'test-integrity: ok'
+done
+# A `mod x;` that is off or removed hides the files it brings in, touched or not.
+m() { sed -i "$1" crates/m/src/lib.rs; }
+m 's/^mod a;/#[cfg(windows)]\n&/'
+check 1 "a module file under a cfg that is off" 'removes or renames tests: in_a in_inner'
+m 's/^mod a;/#[cfg(windows)] &/'
+check 1 "a module file under a cfg that is off, on one line" 'removes or renames tests: in_a in_inner'
+m '/^mod a;/d'
+check 1 "a removed mod x;" 'removes or renames tests: in_a in_inner'
+m 's/^mod a;/#[cfg(windows)]\n&/'
+echo '// touched' >>crates/m/src/a.rs
+check 1 "a module file under a cfg that is off, the file touched too" 'removes or renames tests: in_a in_inner'
+sed -i 's/^mod inner;/#[cfg(windows)]\n&/' crates/m/src/a.rs
+check 1 "a module of a module file under a cfg that is off" 'removes or renames tests: in_inner'
+m 's/^pub mod b;/#[cfg(windows)]\n&/'
+check 1 "a mod.rs under a cfg that is off" 'removes or renames tests: in_b in_c'
+m 's/^    mod deep;/    #[cfg(windows)]\n&/'
+check 1 "a module file of an inline module under a cfg that is off" 'removes or renames tests: in_deep'
+m 's/^#\[path/#[cfg(windows)]\n&/'
+check 1 "a #[path] module under a cfg that is off" 'removes or renames tests: in_pq'
+sed -i 's/^mod common;/#[cfg(windows)] &/' crates/m/tests/it.rs
+check 1 "a test crate's module under a cfg that is off" 'removes or renames tests: in_common $'
+m 's/^mod a;/#[cfg(test)]\n&/'
+check 0 "a module file under a cfg that is on" 'test-integrity: ok'
+m '/^mod a;/d' && echo 'mod a;' >>crates/m/src/lib.rs
+check 0 "a mod x; moved in its file" 'test-integrity: ok'
+git mv crates/m/src/a.rs crates/m/src/a/mod.rs
+check 0 "a module file moved to x/mod.rs" 'test-integrity: ok'
+# Cargo.toml alone: a feature removed, test targets turned off.
+sed -i '/^mf = /d' crates/m/Cargo.toml
+check 1 "a feature removed from Cargo.toml alone" 'removes or renames tests: under_mf'
+printf '\n[lib]\ntest = false\n' >>crates/m/Cargo.toml
+check 1 "test = false in Cargo.toml" 'test = false'
+printf '\n[[test]]\nname = "it"\nharness = false\n' >>crates/m/Cargo.toml
+check 1 "harness = false in Cargo.toml" 'harness = false'
+sed -i 's/^name = "m"/&\nautotests = false/' crates/m/Cargo.toml
+check 1 "autotests = false in Cargo.toml" 'autotests = false'
+# An optional dependency that a `dep:` names has no implicit feature.
+m 's/^mod a;/#[cfg(feature = "optdep")]\nmod od {}\n&/'
+check 1 "a cfg on an optional dependency hidden by dep:" 'features its crate does not declare: optdep'
+m 's/^mod a;/#[cfg(feature = "usedep")]\nmod ud {}\n&/'
+check 0 "a cfg on the feature that names dep:" 'test-integrity: ok'
 # Fail closed: a failing git or awk is never an empty list.
 sub 's/fn keeps_one()/fn renamed_one()/'
 PATH="$bin:$PATH" FAKE_GIT_FAIL=show check 1 "a failed read of a file at a ref" 'could not list the test names'
