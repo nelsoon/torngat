@@ -161,8 +161,12 @@ impl Kind {
     pub(crate) fn all(&self) -> Result<Prefix, ApiError> {
         debug_assert_ne!(self.keyspace, "platform");
         // `network/` holds the provider networks' allocation records beside the projects'
-        // networks (#144 S2-4n): read those under `network/orgs`.
-        debug_assert_ne!(self.keyspace, "network");
+        // networks (#144 S2-4n): those are read under `network/orgs`, never the whole keyspace.
+        if self.keyspace == "network" {
+            return Err(ApiError::Internal(
+                "the network keyspace is not read whole".into(),
+            ));
+        }
         Prefix::new(self.keyspace, []).map_err(|e| ApiError::Internal(e.to_string()))
     }
 

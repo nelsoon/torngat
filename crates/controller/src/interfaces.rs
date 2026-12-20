@@ -226,10 +226,11 @@ async fn release_private(
 /// read it at (or wrote it at) when the pass listed it, `None` when the owner is in no list.
 type Gone = (Ipv4Addr, Uuid, Option<(Key, u64)>);
 
-/// Removes from the record of the provider network `network` each address of `gone` that its
-/// owner there still holds, in one transaction conditioned on the record as read and on each
-/// owner as the pass had it (not on the provider network: one being deleted must still be
-/// emptied). An owner whose condition failed changed since (it may list the network again): it
+/// Removes from the record of the provider network `network` (of the uid `uid`, as the pass read
+/// it: a record of another uid is of a network made since, and nothing is freed from it) each
+/// address of `gone` that its owner there still holds, in one transaction conditioned on the
+/// record as read and on each owner as the pass had it (not on the provider network: one being
+/// deleted must still be emptied). An owner whose condition failed changed since (it may list the network again): it
 /// keeps its address, and the others are tried again. At most [`MAX_CONDITIONS`] - 1 owners with
 /// a condition are freed in one transaction; the rest at the next pass. The last address freed
 /// leaves an empty record, not a deleted key. A record gone or that cannot be read frees nothing.
@@ -237,6 +238,7 @@ type Gone = (Ipv4Addr, Uuid, Option<(Key, u64)>);
 async fn release_provider(
     kv: &impl Kv,
     network: &Name,
+    uid: Uuid,
     mut gone: Vec<Gone>,
 ) -> Result<usize, PlaceError> {
     let key = keys::provider_allocations(network)?;
@@ -247,6 +249,9 @@ async fn release_provider(
         let Ok(mut record) = Allocations::decode(&v.value) else {
             return Ok(0);
         };
+        if record.of_network(uid).is_none() {
+            return Ok(0);
+        }
         let mut conditions = vec![as_read(&key, Some(&v))];
         // The owner of each condition after the record's.
         let mut owners: Vec<Uuid> = Vec::new();
@@ -396,6 +401,9 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
     // Where each instance's interfaces have their addresses (by the key they are kept under), to
     // keep them: all of them, even if one of its interfaces cannot have one now.
     let mut wanted: BTreeSet<(Key, Uuid)> = BTreeSet::new();
+    // Instances that name a network this pass did not read (made after it): which provider
+    // network it is on is not known, so none of their provider addresses is freed in this pass.
+    let mut unknown: BTreeSet<Uuid> = BTreeSet::new();
     for (inst, _) in &instances {
         for iref in &inst.spec.interfaces {
             let key = match nets
@@ -406,7 +414,10 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                     keys::network(&inst.metadata.scope, &iref.network)
                 }
                 Some(NetworkSpec::Provider { network }) => keys::provider_allocations(network),
-                None => continue,
+                None => {
+                    unknown.insert(inst.metadata.uid);
+                    continue;
+                }
             };
             wanted.insert((key?, inst.metadata.uid));
         }
@@ -500,11 +511,14 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         .await;
         match r {
             Ok(out) if out != inst.status.interfaces => {
-                let w = write_interfaces(store, inst, &out).await;
-                if let Ok(Some(revision)) = w {
-                    written.insert(inst.metadata.uid, revision);
-                }
-                count += changed(w)?;
+                count += match write_interfaces(store, inst, &out).await {
+                    Ok(Some(revision)) => {
+                        written.insert(inst.metadata.uid, revision);
+                        1
+                    }
+                    Ok(None) => 0,
+                    e => changed(e)?,
+                };
             }
             Ok(_) | Err(None) => {}
             Err(Some(problem)) => count += tell(ctl, inst, &problem).await?,
@@ -599,11 +613,11 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         let gone: Vec<Gone> = record
             .allocations
             .iter()
-            .filter(|(_, u)| unwanted(&key, u))
+            .filter(|(_, u)| !unknown.contains(*u) && unwanted(&key, u))
             .map(|(ip, u)| (*ip, *u, listed.get(u).cloned()))
             .collect();
         if !gone.is_empty() {
-            count += match release_provider(store, &p.metadata.name, gone).await {
+            count += match release_provider(store, &p.metadata.name, p.metadata.uid, gone).await {
                 Ok(n) => n,
                 e => changed(e)?,
             };
@@ -1044,6 +1058,274 @@ mod tests {
             0,
             "a release that freed nothing is no change"
         );
+    }
+
+    /// F (round 2): an instance whose interfaces change between the pass's read and its write of
+    /// the instance's status is not written, and the pass counts no change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_changed_under_the_pass_counts_no_change() {
+        let (_dir, store) = store().await;
+        let ctl = controller(&store);
+        public(&store, Uuid::now_v7(), 11).await;
+        on_wan(&store, "x").await;
+        let key = keys::instance(&project(), &n("x")).unwrap();
+        let (reached, go) = store.pause_next_get(key.clone());
+        let meanwhile = async {
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .expect("the pass reads the instance to write its status")
+                .unwrap();
+            store
+                .put(key.clone(), instance("x", None, &[]), Precondition::None)
+                .await
+                .unwrap();
+            go.send(()).unwrap();
+        };
+        let (pass, ()) = tokio::join!(interfaces_once(&ctl), meanwhile);
+        assert_eq!(pass.unwrap(), 0, "a write not made is no change");
+        assert!(instance_of(&store, "x").await.status.interfaces.is_empty());
+    }
+
+    /// Round 1: a provider network that changed since the pass read it is left for the rest of
+    /// the pass: the instance after the one that found it changed does not read its record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_provider_network_is_skipped_by_the_rest_of_the_pass() {
+        let (_dir, store) = store().await;
+        let ctl = controller(&store);
+        let net = Uuid::now_v7();
+        public(&store, net, 11).await;
+        on_wan(&store, "a").await;
+        on_wan(&store, "b").await;
+        let (reached, go) = store.pause_next_get(record_key());
+        let mut again = None;
+        let meanwhile = async {
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .expect("the pass reads the record for a")
+                .unwrap();
+            public(&store, net, 11).await;
+            // A read of the record for b would wait here until the end of the test.
+            again = Some(store.pause_next_get(record_key()));
+            go.send(()).unwrap();
+        };
+        let (pass, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), interfaces_once(&ctl)),
+            meanwhile
+        );
+        pass.expect("b does not read the record").unwrap();
+        let (mut reached, go) = again.unwrap();
+        assert!(reached.try_recv().is_err(), "b read the record");
+        // The next read of the record (the test's own) does not wait.
+        drop(go);
+        for name in ["a", "b"] {
+            assert_eq!(address(&instance_of(&store, name).await), None);
+        }
+        assert_eq!(record(&store).await, None);
+    }
+
+    /// Round 1: the same in the nodes' NAT loop: the node after the one that found the egress
+    /// network changed does not read its record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_egress_network_is_skipped_by_the_rest_of_the_nat_loop() {
+        let (_dir, store) = store().await;
+        let ctl = controller(&store);
+        let net = Uuid::now_v7();
+        let egress = json!({"metadata": {"name": "public", "scope": Scope::Platform, "uid": net, "generation": 1},
+            "spec": {"physnet": "physnet1", "egress": true,
+                     "pool": {"scope": "external", "cidr": "203.0.113.0/24",
+                              "gateway": "203.0.113.1", "first": "203.0.113.10",
+                              "last": "203.0.113.11"}},
+            "status": {}});
+        put(&store, public_key(), &egress).await;
+        put(
+            &store,
+            keys::network(&project(), &n("lan")).unwrap(),
+            &json!({"metadata": {"name": "lan", "scope": project(), "uid": Uuid::now_v7(), "generation": 1},
+                    "spec": {"private": {"cidr": "10.9.0.0/29"}}, "status": {}}),
+        )
+        .await;
+        for (node, inst) in [("n1", "a"), ("n2", "b")] {
+            store
+                .put(
+                    keys::node(&n(node)).unwrap(),
+                    node_record(node, node_uid(node)),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+            store
+                .put(
+                    keys::instance(&project(), &n(inst)).unwrap(),
+                    instance(inst, Some(node), &["lan"]),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+        }
+        let (reached, go) = store.pause_next_get(record_key());
+        let mut again = None;
+        let meanwhile = async {
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .expect("the pass reads the record for n1")
+                .unwrap();
+            put(&store, public_key(), &egress).await;
+            again = Some(store.pause_next_get(record_key()));
+            go.send(()).unwrap();
+        };
+        let (pass, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), interfaces_once(&ctl)),
+            meanwhile
+        );
+        pass.expect("n2 does not read the record").unwrap();
+        let (mut reached, go) = again.unwrap();
+        assert!(
+            reached.try_recv().is_err(),
+            "n2's NAT address read the record"
+        );
+        drop(go);
+        assert_eq!(record(&store).await, None);
+    }
+
+    /// Round 1: an address is freed on the condition that its owner is as read; with more owners
+    /// to free than one transaction has conditions for, the rest are freed at the next pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn more_owners_than_conditions_are_freed_over_two_passes() {
+        let (_dir, store) = store().await;
+        let ctl = controller(&store);
+        let net = Uuid::now_v7();
+        public(&store, net, 40).await;
+        let names: Vec<String> = (0..MAX_CONDITIONS + 1).map(|i| format!("i{i}")).collect();
+        let mut entries = serde_json::Map::new();
+        for (i, name) in names.iter().enumerate() {
+            // Listed, on no network: each address is unwanted, and freed on a condition.
+            store
+                .put(
+                    keys::instance(&project(), &n(name)).unwrap(),
+                    instance(name, None, &[]),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+            entries.insert(format!("203.0.113.{}", 10 + i), json!(uid_of(name)));
+        }
+        put(
+            &store,
+            record_key(),
+            &json!({"v": 1, "network_uid": net, "allocations": entries}),
+        )
+        .await;
+        assert_eq!(interfaces_once(&ctl).await.unwrap(), 1);
+        let (r, _) = record(&store).await.unwrap();
+        assert_eq!(r["allocations"].as_object().unwrap().len(), 2);
+        assert_eq!(interfaces_once(&ctl).await.unwrap(), 1);
+        let (r, _) = record(&store).await.unwrap();
+        assert_eq!(r, json!({"v": 1, "network_uid": net, "allocations": {}}));
+    }
+
+    /// Round 1: an owner whose condition fails (it changed since the pass read it) keeps its
+    /// address, and the others are freed in the same pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_changed_meanwhile_does_not_hold_back_the_others() {
+        let (_dir, store) = store().await;
+        let ctl = controller(&store);
+        let net = Uuid::now_v7();
+        public(&store, net, 11).await;
+        for name in ["a", "b"] {
+            store
+                .put(
+                    keys::instance(&project(), &n(name)).unwrap(),
+                    instance(name, None, &[]),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+        }
+        put(
+            &store,
+            record_key(),
+            &json!({"v": 1, "network_uid": net,
+                    "allocations": {"203.0.113.10": uid_of("a"), "203.0.113.11": uid_of("b")}}),
+        )
+        .await;
+        let (reached, go) = store.pause_next_get(record_key());
+        let meanwhile = async {
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .expect("the pass reads the record to free the addresses")
+                .unwrap();
+            store
+                .put(
+                    keys::instance(&project(), &n("a")).unwrap(),
+                    instance("a", None, &[]),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+            go.send(()).unwrap();
+        };
+        let (pass, ()) = tokio::join!(interfaces_once(&ctl), meanwhile);
+        assert_eq!(pass.unwrap(), 1);
+        let (r, _) = record(&store).await.unwrap();
+        assert_eq!(
+            r,
+            json!({"v": 1, "network_uid": net, "allocations": {"203.0.113.10": uid_of("a")}})
+        );
+    }
+
+    /// F (pre-PR): a release frees nothing from a record of another uid than the network the
+    /// pass read (one deleted and made again since, whose record a node's or instance's entry
+    /// may name again).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_release_frees_nothing_from_a_record_of_another_uid() {
+        let (_dir, store) = store().await;
+        let (old, net) = (Uuid::now_v7(), Uuid::now_v7());
+        let owner = node_uid("n1");
+        let made_again =
+            json!({"v": 1, "network_uid": net, "allocations": {"203.0.113.10": owner}});
+        let rev = put(&store, record_key(), &made_again).await;
+        // The pass read the network of the uid `old`.
+        let freed = release_provider(
+            &store,
+            &n("public"),
+            old,
+            vec![(ip("203.0.113.10"), owner, None)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(freed, 0);
+        assert_eq!(record(&store).await, Some((made_again, rev)));
+    }
+
+    /// F (pre-PR): an instance that names a network the pass did not read (made after it) keeps
+    /// its provider addresses in that pass: they are not judged unwanted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_naming_a_network_not_read_keeps_its_addresses() {
+        let (_dir, store) = store().await;
+        let ctl = controller(&store);
+        let net = Uuid::now_v7();
+        public(&store, net, 11).await;
+        store
+            .put(
+                keys::instance(&project(), &n("x")).unwrap(),
+                instance("x", None, &["later"]),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let held =
+            json!({"v": 1, "network_uid": net, "allocations": {"203.0.113.10": uid_of("x")}});
+        let rev = put(&store, record_key(), &held).await;
+        // Twice: the first pass also writes the instance's message ("there is no network later"),
+        // which alone would make its release's condition fail; the second writes nothing.
+        for _ in 0..2 {
+            interfaces_once(&ctl).await.unwrap();
+        }
+        assert_eq!(
+            instance_of(&store, "x").await.status.message.as_deref(),
+            Some("there is no network later")
+        );
+        assert_eq!(record(&store).await, Some((held, rev)));
     }
 
     /// Two passes at once (two controllers that each think they lead), over many instances and

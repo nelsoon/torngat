@@ -252,29 +252,22 @@ pub async fn list_provider_networks(
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<ProviderNetwork>>, ApiError> {
     let Json(mut page) = PROVIDER_NETWORKS.list(&st, &Scope::Platform, q).await?;
-    // The page's objects read again with their records, from one view, as `get` reads one; one
+    // The page's objects read again with their records, from one view of every provider network
+    // and record (two prefixes: one per item would pass the seam's limit), as `get` reads one; one
     // deleted since the page was read is left out.
-    let mut keys = Vec::new();
-    for pn in &page.items {
-        let n = &pn.metadata.name;
-        keys.push((
-            PROVIDER_NETWORKS.key(&Scope::Platform, n)?,
-            allocations_key(n)?,
-        ));
-    }
-    let prefixes: Vec<Prefix> = keys
-        .iter()
-        .flat_map(|(k, r)| [Prefix::from(k), Prefix::from(r)])
-        .collect();
+    let prefixes = [
+        PROVIDER_NETWORKS.prefix(&Scope::Platform)?,
+        allocations::prefix().map_err(|e| ApiError::Internal(e.to_string()))?,
+    ];
     let (rows, _) = st.seam.read_prefixes(&prefixes).await?;
     let mut rows: std::collections::BTreeMap<Key, Versioned> = rows.into_iter().collect();
     let mut items = Vec::new();
-    for (key, rkey) in &keys {
-        let Some(obj) = rows.remove(key) else {
+    for n in page.items.iter().map(|pn| &pn.metadata.name) {
+        let Some(obj) = rows.remove(&PROVIDER_NETWORKS.key(&Scope::Platform, n)?) else {
             continue;
         };
         let mut pn: ProviderNetwork = decode(&st, obj)?;
-        with_allocations(&mut pn, rows.get(rkey));
+        with_allocations(&mut pn, rows.get(&allocations_key(n)?));
         items.push(pn);
     }
     page.items = items;
