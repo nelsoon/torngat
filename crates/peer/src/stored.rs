@@ -63,9 +63,10 @@ pub struct StoredRoster {
     read: std::sync::OnceLock<Read>,
     /// Waits until the store has applied its effective membership, once the roster follows one.
     caught_up: std::sync::OnceLock<CaughtUp>,
-    /// When a refresh last started (its wait, then its read); held while it waits and reads (at
-    /// most [`CATCH_UP`] and [`REFRESH_READ_WAIT`]), so that misses at once wait for that one.
-    refreshed: tokio::sync::Mutex<Option<std::time::Instant>>,
+    /// When a refresh last started (its wait, then its read) and when its read last started;
+    /// held while it waits and reads (at most [`CATCH_UP`] and [`REFRESH_READ_WAIT`]), so that
+    /// misses at once wait for that one.
+    refreshed: tokio::sync::Mutex<Refreshed>,
     /// The least time between two refreshes that start ([`MIN_REFRESH`]; tests set another).
     every: Duration,
     /// The longest a refresh waits for the store to apply its membership ([`CATCH_UP`]).
@@ -157,10 +158,13 @@ impl Roster for StoredRoster {
 
     /// The read is waited for at most [`REFRESH_READ_WAIT`]: past it the copy stays, the refresh
     /// ends and the read, which cannot be stopped, keeps any other from starting until it returns.
-    /// A later miss waits for the refresh in progress (its wait, and its read's bound), then
-    /// decides from the copy: once it holds the lock it returns at once while that read runs, and
-    /// within `every` of that refresh's end (a refresh's end counts as its start does), before its
-    /// own wait for the membership.
+    /// A later miss waits for the refresh in progress (its wait, and its read's bound). Once it
+    /// holds the lock it returns at once, deciding from the copy, while that read runs, or when a
+    /// read began after it asked (that read saw every record applied before it asked). Otherwise
+    /// (the read began before it asked) it starts a refresh of its own, unless one started less
+    /// than `every` ago: so it waits at most for the refresh in progress and one more, its own.
+    /// A refresh whose caller gave up before its read began counts by its start alone, so a
+    /// miss's wait is bounded per refresh ahead of it in the queue.
     fn refresh(&self) -> futures::future::BoxFuture<'_, ()> {
         Box::pin(async move {
             let Some(read) = self.read.get().cloned() else {
@@ -169,25 +173,28 @@ impl Roster for StoredRoster {
             if self.ended() {
                 return;
             }
+            let asked = std::time::Instant::now();
             let mut last = self.refreshed.lock().await;
             if self.reading.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            if last.is_some_and(|t| t.elapsed() < self.every) {
+            // A read begun since this miss asked saw every record applied before it: its copy
+            // answers the miss, which starts no wait or read of its own.
+            if last.read.is_some_and(|r| r >= asked) {
                 return;
             }
-            *last = Some(std::time::Instant::now());
-            self.wait_and_read(read).await;
-            // Its end counts too: a miss that waited on the lock for this refresh is answered by
-            // it (from the copy it left), and does not start another wait and read in turn.
-            *last = Some(std::time::Instant::now());
+            if last.started.is_some_and(|t| t.elapsed() < self.every) {
+                return;
+            }
+            last.started = Some(std::time::Instant::now());
+            self.wait_and_read(read, &mut last.read).await;
         })
     }
 }
 
 impl StoredRoster {
     /// A refresh's wait for the membership (starting no read), then its read, bounded.
-    async fn wait_and_read(&self, read: Read) {
+    async fn wait_and_read(&self, read: Read, read_started: &mut Option<std::time::Instant>) {
         // Starts no read: the records the membership names are there to read once applied.
         if let Some(caught_up) = self.caught_up.get() {
             let _ = tokio::time::timeout(self.catch_up, caught_up()).await;
@@ -202,6 +209,7 @@ impl StoredRoster {
             let _reading = reading;
             read()
         };
+        *read_started = Some(std::time::Instant::now());
         let failed = match tokio::time::timeout(
             REFRESH_READ_WAIT,
             tokio::task::spawn_blocking(read),
@@ -260,6 +268,15 @@ pub const CATCH_UP: Duration = Duration::from_secs(2);
 /// kept and the refresh ends; the read goes on, and no other starts until it returns.
 pub const REFRESH_READ_WAIT: Duration = CATCH_UP;
 
+/// A refresh's times ([`StoredRoster::refresh`]).
+#[derive(Default)]
+struct Refreshed {
+    /// When a refresh last started (its wait, then its read).
+    started: Option<std::time::Instant>,
+    /// When a refresh's read last started.
+    read: Option<std::time::Instant>,
+}
+
 /// Least time between two reads a refresh starts: what a caller with no record calling in a loop
 /// can make this replica read (ten views a second at most, whether or not it waits for them).
 pub const MIN_REFRESH: Duration = Duration::from_millis(100);
@@ -291,7 +308,7 @@ impl StoredRoster {
             held: RwLock::default(),
             read: std::sync::OnceLock::new(),
             caught_up: std::sync::OnceLock::new(),
-            refreshed: tokio::sync::Mutex::new(None),
+            refreshed: tokio::sync::Mutex::new(Refreshed::default()),
             every,
             catch_up: CATCH_UP,
             reading: Arc::default(),

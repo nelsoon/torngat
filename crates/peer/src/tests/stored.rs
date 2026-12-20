@@ -1006,7 +1006,7 @@ async fn misses_at_once_are_answered_by_one_refresh() {
         })
     };
     let never: crate::stored::CaughtUp = Arc::new(|| Box::pin(futures::future::pending()));
-    let bound = Duration::from_millis(400);
+    let bound = Duration::from_secs(1);
     let quiet = store.watch(torngat_store::Prefix::new("compute", ["nothing"]).unwrap());
     let roster = StoredRoster::start_reading_with(
         Some(quiet),
@@ -1043,6 +1043,75 @@ async fn misses_at_once_are_answered_by_one_refresh() {
         started.elapsed()
     );
     assert_eq!(reads.load(Ordering::SeqCst), from + 1, "one read for all");
+    store.shutdown().await.unwrap();
+}
+
+/// #205 C2c, round 3: a miss that asks after a refresh's read began is not answered by that read,
+/// which may not hold a record applied before the miss asked: it starts a refresh of its own and
+/// is taken. The first read takes its rows at once, then is held 300 ms (more than
+/// `MIN_REFRESH`); member 2 is made meanwhile, and its miss asks then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_miss_after_a_read_began_reads_again() {
+    use crate::Who;
+    use crate::stored::MIN_REFRESH;
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2, n9) = (
+        Cred::new(&c.ca, "c1", now),
+        Cred::new(&c.ca, "n2", now),
+        Cred::new(&c.ca, "n9", now),
+    );
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let real = StoredRoster::local_read(store.clone());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(AtomicBool::new(false));
+    let read: crate::stored::Read = {
+        let (reads, held) = (reads.clone(), held.clone());
+        Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let rows = real();
+            if held.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            rows
+        })
+    };
+    let quiet = store.watch(torngat_store::Prefix::new("compute", ["nothing"]).unwrap());
+    let roster = StoredRoster::start_reading(Some(quiet), read);
+    shows(&roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let gate =
+        Arc::new(Authority::new(store.clone(), c.uid, roster.clone()).with_clock(c.skew.clock()));
+    tokio::time::sleep(MIN_REFRESH).await;
+    held.store(true, Ordering::SeqCst);
+    let from = reads.load(Ordering::SeqCst);
+    let first = {
+        let (g, certs) = (gate.clone(), certs(&c, &n9));
+        tokio::spawn(async move {
+            let mut who = Who::Unknown;
+            g.admit_refreshing(Some(&certs), Call::ReadIndex, &mut who)
+                .await
+        })
+    };
+    reads_reach(&reads, from + 1).await;
+    let id2 = torngat_members::create(&store, &new(&n2, MemberKind::NonVoting, 2), at(1))
+        .await
+        .unwrap();
+    torngat_members::pin(&store, id2, &n2.spki()).await.unwrap();
+    store
+        .raft()
+        .add_learner(id2, Node::default(), false)
+        .await
+        .unwrap();
+    let mut who = Who::Unknown;
+    let caller = gate
+        .admit_refreshing(Some(&certs(&c, &n2)), Call::ReadIndex, &mut who)
+        .await
+        .map(|c| c.id);
+    assert_eq!(caller, Ok(2), "taken after a read of its own");
+    assert_eq!(first.await.unwrap(), Err(Refusal::NotMember));
+    assert_eq!(reads.load(Ordering::SeqCst), from + 2);
     store.shutdown().await.unwrap();
 }
 
