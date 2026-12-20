@@ -297,7 +297,7 @@ Items found in reviews that a later chunk must enforce.
   - Decrypted volumes are named `torngat-vol-<uid>`; `59-torngat-volumes.rules` keeps udev from probing, linking or activating them (`crates/agent/tests/luks.rs` checks it, with a control). Tools run by hand still can.
   - The agent (`crates/agent/src/storage`) opens a volume only while an instance assigned to its node uses it, and closes every other `torngat-vol-*` mapping, also ones left by an agent that stopped. When storage cannot be read or an entry does not decode, it changes nothing.
   - A driver's device must be a block device at an absolute path; other kinds are refused.
-  - The agent asks for a key each time it formats, opens or grows a volume, keeps it zeroed-on-drop, and passes it to `cryptsetup` on standard input. Keys are not in the agent's files or arguments; the kernel holds the open volume's key.
+  - The agent asks for a key each time it formats, opens or grows a volume, and, once per pass, for a blank device whose format record it does not have yet (the controller makes the key record then, before the node reports `format_started`; #503, a correction of this text to the code, not a change of behaviour), keeps it zeroed-on-drop, and passes it to `cryptsetup` on standard input. Keys are not in the agent's files or arguments; the kernel holds the open volume's key.
   - `--fake-storage` uses files and loop devices: tests only.
   - Volume status has the pool's name, and image status the node's, for operators: hide them from tenants when IAM comes.
   - A volume type or pool name in a stored object may no longer exist, or be another one: compare the uid.
