@@ -1847,13 +1847,32 @@ async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
             last.index,
             &dump,
         );
-        let written = s
+        // The invariant is that the copy takes a write, not that it answers within the store's
+        // write bound: that bound is the clients' (`STORE_WRITE_TIMEOUT`), and the clock driver
+        // turns a slow fsync into virtual time, so a loaded disk makes this write answer
+        // `Unavailable`, an unknown outcome, before it is applied (#139). So `Unavailable` is
+        // settled by the copy's own state, within the bound it had to lead.
+        let took = match s
             .put(key("recovered"), b"1".to_vec(), Precondition::None)
-            .await;
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(StoreError::Unavailable) => {
+                match applied_later(&s, &key("recovered"), CONVERGE_TIMEOUT).await {
+                    Some(v) if v.value == b"1" => Ok(()),
+                    Some(v) => Err(format!("Unavailable, then another value applied: {v:?}")),
+                    None => Err(format!(
+                        "Unavailable, and not applied within {CONVERGE_TIMEOUT:?}"
+                    )),
+                }
+            }
+            Err(e) => Err(format!("{e:?}")),
+        };
         ensure!(
             seed,
-            written.is_ok(),
-            "the forced copy of {id} took no write: {written:?}"
+            took.is_ok(),
+            "the forced copy of {id} took no write: {}",
+            took.err().unwrap_or_default()
         );
         s.shutdown().await.unwrap();
         recovered = Some(Recovered {
@@ -1885,6 +1904,22 @@ async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
              voter in every membership it held, beside another voter"
         )
     })
+}
+
+/// The value `s` has applied for `key` once it shows up there, polled until `within` of virtual
+/// time has passed; `None` if it never does.
+async fn applied_later(s: &Store, key: &Key, within: Duration) -> Option<Versioned> {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let dump = s.local_dump().unwrap();
+        if let Some((_, v)) = dump.into_iter().find(|(k, _)| k == key) {
+            return Some(v);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(TICK).await;
+    }
 }
 
 /// Verifies the state of a survivor's forced copy, once it applied its whole log (`durable` is
