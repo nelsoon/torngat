@@ -297,10 +297,12 @@ const NODE_CLOSE_LOOK: Duration = Duration::from_millis(50);
 
 /// Whether this controller still leads, for a session opened at `since`: its replica takes itself
 /// for the leader (no longer: the session ends at the next check), and it has not lost the lead
-/// ([`torngat_members::leader::Current::lost_since`]). Until a confirmation started after the
-/// opening is recorded, no loss (one recorded before the opening or after it, a definite answer
-/// included) counts before the grace from the opening; once one is recorded, a loss counts at
-/// once. So a session ends at most the grace and one look after the later of its last
+/// ([`torngat_members::leader::Current::lost_since`]). Until a confirmation started at or after
+/// the opening is recorded (one that succeeded, or one answered definitely "not the leader"), no
+/// loss (one recorded before the opening, or after it from a confirmation that started before it)
+/// counts before the grace from the opening; once one is recorded, a loss counts at once, so a
+/// definite answer to a confirmation started at or after the opening ends the session at the next
+/// look. So a session ends at most the grace and one look after the later of its last
 /// confirmation and its opening. From what the API already holds: no store read.
 fn leads(st: &AppState, since: std::time::Instant) -> bool {
     st.leader.leading() == torngat_members::leader::Leading::Me && !st.current.lost_since(since)
