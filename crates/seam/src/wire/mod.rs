@@ -107,6 +107,17 @@ pub fn prefixes(prefixes: Vec<String>) -> Result<Vec<Prefix>, WireError> {
     prefixes.into_iter().map(Prefix::from_wire).collect()
 }
 
+/// A Raft id: as it is.
+impl Wire for u64 {
+    type Message = u64;
+    fn to_wire(self) -> u64 {
+        self
+    }
+    fn from_wire(id: u64) -> Result<Self, WireError> {
+        Ok(id)
+    }
+}
+
 impl Wire for uuid::Uuid {
     type Message = Vec<u8>;
     fn to_wire(self) -> Vec<u8> {

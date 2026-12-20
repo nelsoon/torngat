@@ -1302,7 +1302,7 @@ mod members {
             id: 2,
             how: 3,
             kind: None,
-            by: None,
+            by_sha256: None,
             drop_report_time: false,
         };
         assert!(<(Name, u64, EndWait)>::from_wire(end.clone()).is_ok());
@@ -1320,11 +1320,11 @@ mod members {
                 ..end.clone()
             },
             v1::MemberEndWaitRequest {
-                by: Some(vec![1; 31]),
+                by_sha256: Some(vec![1; 31]),
                 ..end.clone()
             },
             v1::MemberEndWaitRequest {
-                by: Some(vec![1; 33]),
+                by_sha256: Some(vec![1; 33]),
                 ..end.clone()
             },
         ] {
@@ -1388,7 +1388,7 @@ mod members {
         let mark = v1::ClearedMark {
             how: 4,
             time: time(0),
-            by: Some(vec![2; 32]),
+            by_sha256: Some(vec![2; 32]),
         };
         assert!(Mark::from_wire(mark.clone()).is_ok());
         for wrong in [
@@ -1405,7 +1405,7 @@ mod members {
                 ..mark.clone()
             },
             v1::ClearedMark {
-                by: Some(vec![2; 16]),
+                by_sha256: Some(vec![2; 16]),
                 ..mark.clone()
             },
             // An administrator's key on the node's own report, on a never-joined end, on a

@@ -107,27 +107,37 @@ pub enum ConnectError {
     Unavailable(String),
 }
 
-/// Adds the protocol number to every call, and the store `Describe` gave, when it is known: to
-/// every call but `Describe`.
-#[derive(Debug, Clone)]
-struct Version(Option<tonic::metadata::AsciiMetadataValue>);
+/// Adds the protocol number to `Describe`, the one call that names no store: it is what names it.
+#[derive(Debug, Clone, Copy)]
+struct Describing;
 
-impl Interceptor for Version {
+impl Interceptor for Describing {
     fn call(&mut self, mut request: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
-        let metadata = request.metadata_mut();
-        metadata.insert(
+        request.metadata_mut().insert(
             SEAM_PROTOCOL_HEADER,
             tonic::metadata::MetadataValue::from(SEAM_PROTOCOL),
         );
-        if let Some(store) = &self.0 {
-            metadata.insert(SEAM_STORE_HEADER, store.clone());
-        }
         Ok(request)
     }
 }
 
-type Rpc = v1::store_client::StoreClient<InterceptedService<Channel, Version>>;
-type OpsRpc = v1::operations_client::OperationsClient<InterceptedService<Channel, Version>>;
+/// Adds the protocol number and the store `Describe` gave to every other call: every client the
+/// [`Client`] keeps is built with it, so none can send a call without the store.
+#[derive(Debug, Clone)]
+struct Named(tonic::metadata::AsciiMetadataValue);
+
+impl Interceptor for Named {
+    fn call(&mut self, request: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
+        let mut request = Describing.call(request)?;
+        request
+            .metadata_mut()
+            .insert(SEAM_STORE_HEADER, self.0.clone());
+        Ok(request)
+    }
+}
+
+type Rpc = v1::store_client::StoreClient<InterceptedService<Channel, Named>>;
+type OpsRpc = v1::operations_client::OperationsClient<InterceptedService<Channel, Named>>;
 
 /// The view as the last `ViewState` said.
 #[derive(Debug, Clone, Default)]
@@ -311,11 +321,6 @@ impl Client {
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true)
             .connect_with_connector_lazy(connector);
-        let store_client = |version| {
-            v1::store_client::StoreClient::with_interceptor(channel.clone(), version)
-                .max_decoding_message_size(MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(MAX_MESSAGE_BYTES)
-        };
         let unavailable = |s: &Status, fault: &tokio::sync::watch::Sender<Option<Fault>>| {
             lost(fault, s);
             match fault.borrow().clone() {
@@ -323,21 +328,25 @@ impl Client {
                 None => ConnectError::Unavailable(s.message().to_owned()),
             }
         };
-        // The one call without the store: it is what names it.
-        let described = store_client(Version(None))
-            .describe(v1::DescribeRequest {})
-            .await
-            .map_err(|s| unavailable(&s, &fault))?
-            .into_inner();
+        let described =
+            v1::store_client::StoreClient::with_interceptor(channel.clone(), Describing)
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES)
+                .describe(v1::DescribeRequest {})
+                .await
+                .map_err(|s| unavailable(&s, &fault))?
+                .into_inner();
         let described = Described::from_wire(described).ok_or_else(|| {
             ConnectError::Unavailable("a description this version cannot read".into())
         })?;
         let store = store_header(described.cluster.as_bytes(), described.id)
             .parse()
             .map_err(|_| ConnectError::Unavailable("a store that cannot be named".into()))?;
-        let version = Version(Some(store));
-        let rpc = store_client(version.clone());
-        let ops = v1::operations_client::OperationsClient::with_interceptor(channel, version)
+        let named = Named(store);
+        let rpc = v1::store_client::StoreClient::with_interceptor(channel.clone(), named.clone())
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let ops = v1::operations_client::OperationsClient::with_interceptor(channel, named)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let (seen, view) = tokio::sync::watch::channel(None);

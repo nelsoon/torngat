@@ -23,17 +23,6 @@ use super::operations::answer;
 use super::{Wire, WireError, refused, required, unknown};
 use crate::{AdminKey, AdminKeys, EndWait, OpError};
 
-/// A Raft id: as it is.
-impl Wire for u64 {
-    type Message = u64;
-    fn to_wire(self) -> u64 {
-        self
-    }
-    fn from_wire(id: u64) -> Result<Self, WireError> {
-        Ok(id)
-    }
-}
-
 /// A key's fingerprint: exactly 32 bytes, or refused.
 impl Wire for AdminFingerprint {
     type Message = Vec<u8>;
@@ -86,12 +75,12 @@ impl Wire for Mark {
         v1::ClearedMark {
             how: self.how.to_wire(),
             time: Some(self.time.to_wire()),
-            by: self.by.map(Wire::to_wire),
+            by_sha256: self.by.map(Wire::to_wire),
         }
     }
     fn from_wire(m: v1::ClearedMark) -> Result<Self, WireError> {
         let how = How::from_wire(m.how)?;
-        let by = m.by.map(AdminFingerprint::from_wire).transpose()?;
+        let by = m.by_sha256.map(AdminFingerprint::from_wire).transpose()?;
         if by.is_some() && !how.by_administrator() {
             return Err(refused(
                 "an administrator's key on an end that is not one's",
@@ -205,7 +194,7 @@ impl Wire for (Name, NodeId, EndWait) {
             id,
             how: e.how.to_wire(),
             kind: e.kind.map(Wire::to_wire),
-            by: e.by.map(Wire::to_wire),
+            by_sha256: e.by.map(Wire::to_wire),
             drop_report_time: e.drop_report_time,
         }
     }
@@ -216,7 +205,7 @@ impl Wire for (Name, NodeId, EndWait) {
             EndWait {
                 how: How::from_wire(m.how)?,
                 kind: m.kind.map(MemberKind::from_wire).transpose()?,
-                by: m.by.map(AdminFingerprint::from_wire).transpose()?,
+                by: m.by_sha256.map(AdminFingerprint::from_wire).transpose()?,
                 drop_report_time: m.drop_report_time,
             },
         ))
