@@ -278,6 +278,10 @@ pub const CONNECTION_CHECK_EVERY: Duration = Duration::from_secs(5);
 /// connection's age is this ±10% ([`jittered`]), so that connections made together are not all
 /// replaced together (gRPC's gRFC A9). #205 item 3, P205-Q4 a.
 pub const DIAL_CONNECTION_AGE: Duration = Duration::from_secs(60 * 60);
+/// How long a dialer waits after a replacement of a connection failed before it tries again (the
+/// old connection serves meanwhile): without it, each call past the age (a heartbeat every
+/// 150 ms) would start a handshake while the listener sheds them.
+pub const RENEW_RETRY: Duration = Duration::from_secs(5);
 /// The age at which the listener closes a connection (gracefully: calls in progress get
 /// [`CONNECTION_AGE_GRACE`] more): twice the dialer's, so that an honest dialer has replaced its
 /// connection before. ±10% per listener ([`jittered`]; tonic sets one age for all of a server's
@@ -326,6 +330,7 @@ pub struct Limits {
     pub connections: usize,
     pub streams_per_connection: u32,
     pub handshakes_per_address: usize,
+    /// How often the listener sweeps its connections (at least 10 ms: 0 is taken as that).
     pub connection_check: Duration,
     pub connection_age: Duration,
     pub connection_age_grace: Duration,

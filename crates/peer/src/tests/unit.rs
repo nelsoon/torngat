@@ -92,6 +92,8 @@ fn the_bounds_are_pinned() {
     assert_eq!(crate::append::MAX_MEMBERSHIP_NODES, 64);
     assert_eq!(CONNECTION_CHECK_EVERY, Duration::from_secs(5));
     assert_eq!(DIAL_CONNECTION_AGE, Duration::from_secs(3600));
+    assert_eq!(RENEW_RETRY, Duration::from_secs(5));
+    assert!(RENEW_RETRY < DIAL_CONNECTION_AGE);
     assert_eq!(MAX_CONNECTION_AGE, Duration::from_secs(7200));
     assert_eq!(CONNECTION_AGE_GRACE, Duration::from_secs(90));
     assert_eq!(MAX_HANDSHAKES_PER_ADDRESS, 4);

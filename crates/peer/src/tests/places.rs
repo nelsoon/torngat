@@ -161,13 +161,16 @@ async fn no_call_waits_for_a_replaced_connection() {
 
 /// A replacement that fails (every handshake place of the dialer's address held, so the listener
 /// closes it before TLS) keeps the old connection, which serves, and is tried again at a later
-/// call; once the places are free, it is made.
+/// call (here 50 ms after the failure); once the places are free, it is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_that_fails_keeps_the_connection_and_is_tried_again() {
     let mut c = solo(Limits::DEFAULT).await;
     let stats = c.nodes[&1].stats.clone();
     let to = c.record(1).address;
-    let d = c.dialer(2).with_connection_age(ms(200));
+    let d = c
+        .dialer(2)
+        .with_connection_age(ms(200))
+        .with_renew_retry(ms(50));
     authorized(ask(&c, d.channel(1).unwrap()).await);
     let mut held = Vec::new();
     for _ in 0..MAX_HANDSHAKES_PER_ADDRESS {
@@ -189,14 +192,47 @@ async fn a_replacement_that_fails_keeps_the_connection_and_is_tried_again() {
     }
 }
 
+/// A failed replacement is not tried again at once: calls every 50 ms after it (a heartbeat's
+/// pace) start no handshake until [`crate::RENEW_RETRY`] has passed, and go on the old connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_replacement_is_not_tried_again_at_once() {
+    let mut c = solo(Limits::DEFAULT).await;
+    let stats = c.nodes[&1].stats.clone();
+    let to = c.record(1).address;
+    let d = c.dialer(2).with_connection_age(ms(200));
+    authorized(ask(&c, d.channel(1).unwrap()).await);
+    let mut held = Vec::new();
+    for _ in 0..MAX_HANDSHAKES_PER_ADDRESS {
+        held.push(connect_from(2, to).await);
+    }
+    tokio::time::sleep(ms(250)).await;
+    authorized(ask(&c, d.channel(1).unwrap()).await);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while d.renewing(1) || get(&stats.shed) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replacement never failed"
+        );
+        tokio::time::sleep(ms(10)).await;
+    }
+    for _ in 0..20 {
+        authorized(ask(&c, d.channel(1).unwrap()).await);
+        assert!(!d.renewing(1), "tried again at once");
+        tokio::time::sleep(ms(50)).await;
+    }
+    assert_eq!(get(&stats.shed), 1, "one handshake shed, not one per call");
+    assert_eq!(handshakes(&c, 1), 1);
+    drop(held);
+}
+
 /// #205 item 3 (c): the listener closes a connection at its age (±10%): an idle one is gone (the
 /// channel's next call needs a new handshake); a call in progress at the age ends normally
 /// within the grace; one still in progress at the age and the grace is cut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_listener_closes_a_connection_at_its_age() {
     let c = solo(Limits {
-        connection_age: ms(300),
-        connection_age_grace: ms(400),
+        connection_age: ms(500),
+        connection_age_grace: ms(1000),
         connection_check: ms(100),
         ..Limits::DEFAULT
     })
@@ -204,20 +240,21 @@ async fn the_listener_closes_a_connection_at_its_age() {
     let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
     authorized(ask(&c, ch.clone()).await);
     assert_eq!(handshakes(&c, 1), 1);
-    tokio::time::sleep(ms(600)).await;
+    tokio::time::sleep(ms(1000)).await;
     authorized(ask(&c, ch.clone()).await);
     assert_eq!(handshakes(&c, 1), 2, "closed at its age");
-    // A transfer of 400 ms on a new connection: past the age (at most 330 ms), within the grace.
+    // A transfer of 800 ms on a new connection: past the age (at most 550 ms), within the age and
+    // the grace (at least 1450 ms).
     let s = snapshots(&c)
-        .install_snapshot(Request::new(transfer(&c.uid, &[1, 1, 1, 1], ms(100))))
+        .install_snapshot(Request::new(transfer(&c.uid, &[1; 8], ms(100))))
         .await
         .unwrap_err();
     assert_eq!(s.code(), Code::InvalidArgument, "{s:?}");
     assert!(s.message().contains("snapshot"), "{s:?}");
-    // A transfer of 1.5 s: past the age and the grace (at most 730 ms), cut.
+    // A transfer of 3 s: past the age and the grace (at most 1550 ms), cut.
     let closed_before = get(&c.stats(1).closed_connections);
     let s = snapshots(&c)
-        .install_snapshot(Request::new(transfer(&c.uid, &[1; 10], ms(150))))
+        .install_snapshot(Request::new(transfer(&c.uid, &[1; 20], ms(150))))
         .await
         .unwrap_err();
     assert_ne!(s.code(), Code::InvalidArgument, "not cut: {s:?}");
@@ -225,7 +262,8 @@ async fn the_listener_closes_a_connection_at_its_age() {
 }
 
 /// A connection of which some call would be taken keeps its place over ten checks: a voter's,
-/// and the bootstrap leader's on a joining replica.
+/// and the bootstrap leader's on a joining replica. (A standby's, whose read index alone is
+/// taken, needs a leader to add it as a learner, which this cluster has not: not covered here.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_whose_calls_would_be_taken_keeps_its_place() {
     let mut c = solo(Limits {
@@ -285,8 +323,58 @@ async fn nothing_is_closed_while_the_records_cannot_be_read() {
         Arc::new(Unreadable),
     );
     assert_eq!(
-        authority.keeps(&chain(&ca, &cred.issued)).await,
-        Keeps::Unknown
+        authority.keeps(&[&chain(&ca, &cred.issued)]).await,
+        [Keeps::Unknown]
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// Records of which one could not be read (`LeftOut::unreadable`): none is held.
+#[derive(Debug)]
+struct PartlyUnreadable;
+
+impl Roster for PartlyUnreadable {
+    fn members(&self) -> Option<Arc<Vec<Member>>> {
+        Some(Arc::default())
+    }
+
+    fn members_with_left_out(&self) -> Option<(Arc<Vec<Member>>, Arc<LeftOut>)> {
+        Some((Arc::default(), Arc::new(LeftOut { unreadable: true })))
+    }
+}
+
+/// While a member record cannot be read, a connection that no record names keeps its place (its
+/// record may be the one left out: a named or introduced leader, a member), and only its
+/// certificate is judged: an expired one is still closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_cannot_be_read_closes_only_what_the_certificate_refuses() {
+    let ca = Ca::generate().unwrap();
+    let now = OffsetDateTime::now_utc();
+    let current = Cred::new(&ca, "m2", now);
+    let expired = Cred::new(&ca, "m3", now - time::Duration::days(400));
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(
+        dir.path(),
+        1,
+        torngat_store::default_config(),
+        torngat_store::nonet::NoNetwork,
+    )
+    .await
+    .unwrap();
+    lead_alone(&store).await;
+    let authority = Authority::new(
+        store.clone(),
+        ClusterUid::from_bytes([1; 16]),
+        Arc::new(PartlyUnreadable),
+    );
+    let judged = authority
+        .keeps(&[&chain(&ca, &current.issued), &chain(&ca, &expired.issued)])
+        .await;
+    assert_eq!(judged[0], Keeps::Unknown);
+    assert!(
+        matches!(judged[1], Keeps::No(Refusal::Expired, _)),
+        "{:?}",
+        judged[1]
     );
     store.shutdown().await.unwrap();
 }

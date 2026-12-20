@@ -24,7 +24,7 @@ use torngat_store::{ClusterUid, NodeId};
 use crate::members::{Member, Records, Roster};
 use crate::{
     CONNECT_TIMEOUT, DIAL_CONNECTION_AGE, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT,
-    LogLimit, Protocol, Who,
+    LogLimit, Protocol, RENEW_RETRY, Who,
 };
 
 /// Why a call to a member was not made or not answered. Its text names no secret, and nothing a
@@ -63,15 +63,15 @@ impl CallError {
     }
 }
 
-/// A connection made for a member's record as it was, when it was made, the age at which it is
-/// replaced (jittered), and whether its replacement is being made.
+/// A connection made for a member's record as it was, when its replacement is due (at its age,
+/// jittered; after a failed replacement, [`RENEW_RETRY`] later), and whether its replacement is
+/// being made.
 #[derive(Debug)]
 struct Dialed {
     member: Member,
     source: Option<IpAddr>,
     channel: Channel,
-    made: Instant,
-    age: Duration,
+    renew_at: Instant,
     renewing: bool,
 }
 
@@ -92,6 +92,7 @@ pub struct Dialer {
     log: LogLimit,
     connection_age: Duration,
     jitter: Jitter,
+    renew_retry: Duration,
     /// How long a replacement waits before it connects (tests: a slow replacement).
     #[cfg(test)]
     renew_delay: Duration,
@@ -124,6 +125,7 @@ impl Dialer {
             log: LogLimit::default(),
             connection_age: DIAL_CONNECTION_AGE,
             jitter: Arc::new(crate::jitter_sample),
+            renew_retry: RENEW_RETRY,
             #[cfg(test)]
             renew_delay: Duration::ZERO,
         }
@@ -140,6 +142,14 @@ impl Dialer {
     #[cfg(test)]
     pub(crate) fn with_jitter(mut self, jitter: Jitter) -> Self {
         self.jitter = jitter;
+        self
+    }
+
+    /// Tries a failed replacement again after `retry` (by default [`RENEW_RETRY`]; tests shorten
+    /// it).
+    #[cfg(test)]
+    pub(crate) fn with_renew_retry(mut self, retry: Duration) -> Self {
+        self.renew_retry = retry;
         self
     }
 
@@ -228,7 +238,7 @@ impl Dialer {
             && d.member == member
             && d.source == source
         {
-            if !d.renewing && d.made.elapsed() >= d.age {
+            if !d.renewing && Instant::now() >= d.renew_at {
                 d.renewing = self.renew(target, &member, source);
             }
             return Ok(d.channel.clone());
@@ -240,8 +250,7 @@ impl Dialer {
                 member,
                 source,
                 channel: channel.clone(),
-                made: Instant::now(),
-                age: self.age(),
+                renew_at: Instant::now() + self.age(),
                 renewing: false,
             },
         );
@@ -252,7 +261,7 @@ impl Dialer {
     /// new connection made at once in the background, within [`CONNECT_TIMEOUT`] and
     /// [`HANDSHAKE_TIMEOUT`], put in the old one's place once it is up if the record there is
     /// still the same; the old one serves meanwhile, and its calls in progress end on it. On a
-    /// failure the old one stays and the next call tries again. Whether it was started (not
+    /// failure the old one stays and a call tries again [`RENEW_RETRY`] later. Whether it was started (not
     /// without a runtime, nor without a TLS configuration).
     fn renew(&self, target: NodeId, member: &Member, source: Option<IpAddr>) -> bool {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -264,6 +273,7 @@ impl Dialer {
         let dialed = self.dialed.clone();
         let member = member.clone();
         let age = self.age();
+        let retry = self.renew_retry;
         #[cfg(test)]
         let delay = self.renew_delay;
         handle.spawn(async move {
@@ -282,15 +292,21 @@ impl Dialer {
                 return;
             };
             d.renewing = false;
-            match made {
+            let wait = match made {
                 Ok(Ok(channel)) => {
                     d.channel = channel;
-                    d.made = Instant::now();
-                    d.age = age;
+                    age
                 }
-                Ok(Err(e)) => tracing::debug!(member = target, error = %e, "a connection's replacement failed"),
-                Err(_) => tracing::debug!(member = target, "a connection's replacement timed out"),
-            }
+                Ok(Err(e)) => {
+                    tracing::debug!(member = target, error = %e, "a connection's replacement failed");
+                    retry
+                }
+                Err(_) => {
+                    tracing::debug!(member = target, "a connection's replacement timed out");
+                    retry
+                }
+            };
+            d.renew_at = Instant::now() + wait;
         });
         true
     }

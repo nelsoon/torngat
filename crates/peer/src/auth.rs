@@ -560,20 +560,24 @@ impl Authority {
         }
     }
 
-    /// Whether a connection whose client presented `certs` keeps its place: it does while the gate
-    /// would take at least one call of it ([`Self::admit_as`] for each of [`Call::ALL`], the
-    /// bootstrap leader and an introduced leader included), and as the gate does, the records are
-    /// read again once when no record names it and this replica knows voters. Silent: the caller
-    /// logs.
-    pub(crate) async fn keeps(&self, certs: &[CertificateDer<'_>]) -> Keeps {
-        let k = self.judge(certs);
-        if matches!(k, Keeps::No(Refusal::NotMember, _))
-            && self.view(None, None).is_some_and(|v| v.knows_voters)
-        {
+    /// Whether each connection whose client presented `all[i]` keeps its place: it does while the
+    /// gate would take at least one call of it ([`Self::admit_as`] for each of [`Call::ALL`], the
+    /// bootstrap leader and an introduced leader included). As the gate does, the records are read
+    /// again when no record names one and this replica knows voters: once for the whole sweep.
+    /// While Raft or a member record cannot be read, only the certificate itself is judged (none,
+    /// not a peer's, expired): every other refusal is [`Keeps::Unknown`]. Silent: the caller logs.
+    pub(crate) async fn keeps(&self, all: &[&[CertificateDer<'_>]]) -> Vec<Keeps> {
+        let mut judged: Vec<Keeps> = all.iter().map(|certs| self.judge(certs)).collect();
+        let no_record = |k: &Keeps| matches!(k, Keeps::No(Refusal::NotMember, _));
+        if judged.iter().any(no_record) && self.view(None, None).is_some_and(|v| v.knows_voters) {
             self.roster.refresh().await;
-            return self.judge(certs);
+            for (k, certs) in judged.iter_mut().zip(all) {
+                if no_record(k) {
+                    *k = self.judge(certs);
+                }
+            }
         }
-        k
+        judged
     }
 
     fn judge(&self, certs: &[CertificateDer<'_>]) -> Keeps {
@@ -588,7 +592,21 @@ impl Authority {
                 }
             }
         }
-        first.map_or(Keeps::Unknown, |(r, who)| Keeps::No(r, who))
+        match first {
+            Some((r @ (Refusal::NoCertificate | Refusal::NotPeer | Refusal::Expired), who)) => {
+                Keeps::No(r, who)
+            }
+            Some(_) if self.records_unreadable() => Keeps::Unknown,
+            Some((r, who)) => Keeps::No(r, who),
+            None => Keeps::Unknown,
+        }
+    }
+
+    /// Whether a member record could not be read in the roster's last reading.
+    fn records_unreadable(&self) -> bool {
+        self.roster
+            .members_with_left_out()
+            .is_none_or(|(_, left_out)| left_out.unreadable)
     }
 
     /// Who may make `call` with the client certificate chain `certs`: checks 1 to 5 of the

@@ -464,11 +464,16 @@ impl Drop for Handshaking {
     }
 }
 
-/// Every `every`, until the server has gone (`tx` closed), judges each established connection as
-/// the gate would judge its calls ([`Authority::keeps`]) and closes those of which none would be
-/// taken; counted, and logged at info once a minute per cause and member. Also closes, without
-/// waiting for its calls, a connection older than `forced` (its age and grace: the server asked
-/// it to close at its age, and a call that has not ended by then is cut).
+/// The shortest pause between two sweeps of the connections: a [`Limits::connection_check`] of 0
+/// is taken as this.
+const MIN_CONNECTION_CHECK: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Every `every` (at least [`MIN_CONNECTION_CHECK`]), until the server has gone (`tx` closed),
+/// judges each established connection as the gate would judge its calls ([`Authority::keeps`])
+/// and closes those of which none would be taken; counted, and logged at info once a minute per
+/// cause and member. Also closes, without waiting for its calls, a connection older than `forced`
+/// (its age and grace: the server asked it to close at its age, and a call that has not ended by
+/// then is cut).
 async fn check_connections<T>(
     tx: tokio::sync::mpsc::Sender<T>,
     connections: Arc<Connections>,
@@ -478,19 +483,24 @@ async fn check_connections<T>(
     forced: std::time::Duration,
 ) {
     let log = LogLimit::default();
+    let every = every.max(MIN_CONNECTION_CHECK);
     loop {
         tokio::select! {
             () = tokio::time::sleep(every) => {}
             () = tx.closed() => return,
         }
-        for open in connections.open() {
-            if open.made.elapsed() >= forced {
-                open.close.close();
-                Stats::count(&stats.closed_connections);
-                tracing::debug!("peer connection closed: past its age and grace");
-                continue;
-            }
-            let Keeps::No(refusal, who) = authority.keeps(&open.certs).await else {
+        let (old, open): (Vec<_>, Vec<_>) = connections
+            .open()
+            .into_iter()
+            .partition(|o| o.made.elapsed() >= forced);
+        for o in old {
+            o.close.close();
+            Stats::count(&stats.closed_connections);
+            tracing::debug!("peer connection closed: past its age and grace");
+        }
+        let certs: Vec<&[_]> = open.iter().map(|o| o.certs.as_slice()).collect();
+        for (open, keeps) in open.iter().zip(authority.keeps(&certs).await) {
+            let Keeps::No(refusal, who) = keeps else {
                 continue;
             };
             open.close.close();
