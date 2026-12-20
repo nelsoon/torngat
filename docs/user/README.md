@@ -38,6 +38,11 @@ asks that the request be answered current, never from data a few seconds old, an
 answers some reads from such data. Any other value of `consistency`, an empty one, or the parameter given twice is
 refused with `400 INVALID_ARGUMENT`.
 
+A request body that is not JSON, or not of the form the request takes (a value of the wrong type, an unknown field or
+value), is refused with `400 INVALID_ARGUMENT` and one fixed message, `invalid request body: it is not the JSON this
+request takes (what was sent is not repeated)`: the answer repeats nothing you sent. Check the body against the
+request's form.
+
 To read something at least as new as a change you made, give `min_revision` with the `etag` the change answered,
 without its quotes: the answer then holds that change and everything before it. The `etag` is opaque: copy it as you
 got it. One that is not an `etag` of this platform (one from before the platform was restored from a backup, for

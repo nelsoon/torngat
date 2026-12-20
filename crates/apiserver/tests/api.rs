@@ -1792,6 +1792,71 @@ async fn call_raw(
     (status, bytes.to_vec())
 }
 
+/// Q452 a (#257): a body the API cannot read (not JSON, a value of the wrong type, an unknown
+/// variant or field, the node update's own reader) is refused `400 INVALID_ARGUMENT` with one fixed
+/// message, which repeats nothing of the body: no value, no key, no parser text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_does_not_read_is_refused_without_repeating_it() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    // Shaped as a line of a private key; not a real one.
+    let secret = "o8hBaJm3nWq7fXr2Kd9LpE5ZsYtU1vGcHx4iMbN6eQ";
+    let create = format!("{BASE}?instance_id=v");
+    let cases: Vec<(&str, &str, String)> = vec![
+        ("POST", &create, format!(r#"{{"spec": "{secret}"}}"#)),
+        (
+            "POST",
+            &create,
+            format!(r#"{{"spec": {{"vcpus": "{secret}"}}}}"#),
+        ),
+        (
+            "POST",
+            &create,
+            format!(r#"{{"{secret}": 1, "spec": {{}}}}"#),
+        ),
+        ("POST", &create, format!(r#"{{"spec": {secret}"#)),
+        ("PUT", STREAMS, format!(r#"{{"streams": "{secret}"}}"#)),
+        (
+            "PUT",
+            "/v1/platform/settings/tpm",
+            format!(r#"{{"required": "{secret}"}}"#),
+        ),
+        (
+            "PATCH",
+            "/v1/platform/nodes/n1",
+            format!(r#"{{"spec": {{"roles": ["{secret}"]}}}}"#),
+        ),
+        (
+            "PATCH",
+            "/v1/platform/nodes/n1",
+            format!(r#"{{"spec": {{"{secret}": 1}}}}"#),
+        ),
+        (
+            "PATCH",
+            "/v1/platform/nodes/n1",
+            format!(r#"{{"spec": "{secret}"}}"#),
+        ),
+    ];
+    for (method, uri, body) in cases {
+        let (s, answer) = call_raw(&e.app, method, uri, body.clone().into_bytes(), true).await;
+        let v: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{method} {uri} {body}: {v}");
+        assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{v}");
+        assert_eq!(
+            v["error"]["message"],
+            "invalid request body: it is not the JSON this request takes (what was sent is not \
+             repeated)",
+            "{method} {uri} {body}"
+        );
+        // No part of the body, of 6 bytes or more, is in the answer.
+        let shown = String::from_utf8_lossy(&answer);
+        for part in body.as_bytes().windows(6) {
+            let part = String::from_utf8_lossy(part);
+            assert!(!shown.contains(&*part), "{body} answered {part:?}: {shown}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
 /// Where the setting is stored: the key the controllers' node index reads.
 fn node_streams_key() -> torngat_store::Key {
     torngat_store::Key::new("platform", ["settings", "nodestreams"]).unwrap()
@@ -2826,7 +2891,8 @@ async fn only_an_admin_sets_the_target_host_version() {
     assert!(v["spec"].get("host_version").is_none(), "{v}");
 
     // `null` is not "clear": the strict reader refuses the key as unknown (to clear, send the
-    // empty string).
+    // empty string). The message names no field since Q452 a (#257): it repeats nothing of the
+    // body.
     let spec = json!({"roles": ["compute"], "host_version": null});
     let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec)), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
@@ -2835,7 +2901,7 @@ async fn only_an_admin_sets_the_target_host_version() {
         v["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("unknown field \"host_version\""),
+            .starts_with("invalid request body: it is not the JSON this request takes"),
         "{v}"
     );
     // Without an etag a change of the target is refused, and the node is as it was.

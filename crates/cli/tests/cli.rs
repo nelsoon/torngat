@@ -1341,8 +1341,9 @@ async fn over_tls_no_request_is_sent_without_a_verified_handshake() {
     e.store.shutdown().await.unwrap();
 }
 
-/// `torngat boot add-signer` / `remove-signer` (key rotation): a certificate file (PEM or DER) or
-/// its SHA-256, into or out of one list of the boot setting; the other lists are kept.
+/// `torngat boot add-signer` / `remove-signer` (key rotation): a certificate file (PEM or DER)
+/// into one list of the boot setting, a certificate file or its SHA-256 out of one; the other
+/// lists are kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn boot_signers_are_added_and_removed() {
     let e = Env::new().await;
@@ -1352,7 +1353,10 @@ async fn boot_signers_are_added_and_removed() {
     let der = e.dir.path().join("signer.der");
     std::fs::write(&der, ca.cert_der()).unwrap();
     let hash = torngat_pki::hex_sha256(ca.cert_der());
-    let other = "ab".repeat(32);
+    let other_ca = torngat_pki::Ca::generate().unwrap();
+    let other_pem = e.dir.path().join("other.pem");
+    std::fs::write(&other_pem, other_ca.cert_pem()).unwrap();
+    let other = torngat_pki::hex_sha256(other_ca.cert_der());
 
     // No setting yet: required (as TPMs are), nothing accepted, said plainly.
     let o = e.run(&["boot", "show"]).await;
@@ -1379,7 +1383,13 @@ async fn boot_signers_are_added_and_removed() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.json()["db"], json!([hash]));
     let o = e
-        .run(&["boot", "add-signer", "boot", "--sha256", &other])
+        .run(&[
+            "boot",
+            "add-signer",
+            "boot",
+            "--cert",
+            other_pem.to_str().unwrap(),
+        ])
         .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.json()["boot"], json!([other]));
@@ -1390,7 +1400,8 @@ async fn boot_signers_are_added_and_removed() {
         .await;
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("already accepted"), "{}", o.stderr);
-    // A file that is not a certificate, a hash that is not one.
+    // A file that is not a certificate; a hash that is not one (`remove-signer`; `add-signer`
+    // takes no hash: `add_signer_takes_only_a_certificate_file`).
     let junk = e.dir.path().join("junk");
     std::fs::write(&junk, b"junk").unwrap();
     let o = e
@@ -1404,9 +1415,10 @@ async fn boot_signers_are_added_and_removed() {
         .await;
     assert_ne!(o.code, 0);
     let o = e
-        .run(&["boot", "add-signer", "kek", "--sha256", "AB"])
+        .run(&["boot", "remove-signer", "kek", "--sha256", "AB"])
         .await;
     assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("64 lowercase hex"), "{}", o.stderr);
     // Removed by its DER file.
     let o = e
         .run(&[
@@ -1424,8 +1436,10 @@ async fn boot_signers_are_added_and_removed() {
         .await;
     assert!(o.stderr.contains("is not accepted"), "{}", o.stderr);
     // Required again once every list accepts what boots.
-    for (list, h) in [("pk", &hash), ("kek", &hash), ("db", &other)] {
-        let o = e.run(&["boot", "add-signer", list, "--sha256", h]).await;
+    for (list, cert) in [("pk", &pem), ("kek", &der), ("db", &other_pem)] {
+        let o = e
+            .run(&["boot", "add-signer", list, "--cert", cert.to_str().unwrap()])
+            .await;
         assert_eq!(o.code, 0, "{}", o.stderr);
     }
     let o = e.run(&["boot", "set-required", "true"]).await;
@@ -1435,6 +1449,70 @@ async fn boot_signers_are_added_and_removed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A certificate made with openssl for these tests (P-256, self-signed, `CN=torngat test signer`),
+/// and the SHA-256 of its DER encoding as `openssl x509 -outform DER | sha256sum` gives it.
+const KNOWN_SIGNER: &str = "-----BEGIN CERTIFICATE-----
+MIIBlDCCATmgAwIBAgIUShMH57M+NhLXqtWTD7z7IxHMEykwCgYIKoZIzj0EAwIw
+HjEcMBoGA1UEAwwTdG9ybmdhdCB0ZXN0IHNpZ25lcjAgFw0yNjEyMjAxMDA0MzFa
+GA8yMTI2MTEyNjEwMDQzMVowHjEcMBoGA1UEAwwTdG9ybmdhdCB0ZXN0IHNpZ25l
+cjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMebyqgit9r25v0VshVqbUvx5NKS
+5+YVjcRmZBqQTc6Twa68xj+Zk+GvK8+TUXmGsUJz1sWKUp0N5gBg9axjz3GjUzBR
+MB0GA1UdDgQWBBQeo6IzLVPAGsqGZCcce+DgS5NqOzAfBgNVHSMEGDAWgBQeo6Iz
+LVPAGsqGZCcce+DgS5NqOzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kA
+MEYCIQDF2ovQ+Tww9kcGI/u1NBQmChkaX8nb3Zyp31YSy4NrGwIhAM8Jsrvr0fgU
+jo+n7VGJLW2UV6npcIl8UX6QlMqDfdQ5
+-----END CERTIFICATE-----
+";
+const KNOWN_SIGNER_SHA256: &str =
+    "1d28603033d34a85f0ae850ffb7534a70c30448b6319c393d72df29f4c8c6b6e";
+
+/// Q451 c (#257): `torngat boot add-signer` takes a certificate file only and lists it by the
+/// SHA-256 of its DER encoding, computed by the CLI (PEM and DER give the same); `--sha256` is an
+/// unknown argument, refused by the parser (exit 2) before anything is sent, its value not shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn add_signer_takes_only_a_certificate_file() {
+    let e = Env::new().await;
+    let pem = e.dir.path().join("known.pem");
+    std::fs::write(&pem, KNOWN_SIGNER).unwrap();
+    let der = e.dir.path().join("known.der");
+    let [der_bytes] =
+        <[Vec<u8>; 1]>::try_from(torngat_pki::pem_certs(KNOWN_SIGNER.as_bytes()).unwrap()).unwrap();
+    std::fs::write(&der, der_bytes).unwrap();
+    e.ok(&["boot", "set-required", "false"]).await;
+    let o = e
+        .ok(&["boot", "add-signer", "db", "--cert", pem.to_str().unwrap()])
+        .await;
+    assert_eq!(o.json()["db"], json!([KNOWN_SIGNER_SHA256]));
+    let o = e
+        .ok(&["boot", "add-signer", "kek", "--cert", der.to_str().unwrap()])
+        .await;
+    assert_eq!(o.json()["kek"], json!([KNOWN_SIGNER_SHA256]));
+
+    // A SHA-256 given: refused by the parser, nothing sent, the value never printed.
+    let got = counter();
+    let api = counting(e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes(), got.clone()).await;
+    let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let command = ["boot", "add-signer", "boot"].map(String::from);
+    for given in [
+        vec!["--sha256".into(), hex.into()],
+        vec![format!("--sha256={hex}")],
+    ] {
+        let args = [&command[..], &given].concat();
+        let o = exec_with(&e, &api, &args, None, b"").await;
+        assert_eq!(o.code, 2, "{args:?}: {}", o.stderr);
+        assert!(o.stderr.contains("unexpected argument"), "{}", o.stderr);
+        let said = format!("{}{}", o.stdout, o.stderr).to_lowercase();
+        assert!(!said.contains(hex), "{args:?} printed the value: {said}");
+    }
+    assert_eq!(count(&got), 0, "sent to the API");
+    // Without --cert: refused, a certificate file is required.
+    let o = e.run(&["boot", "add-signer", "boot"]).await;
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(o.stderr.contains("--cert"), "{}", o.stderr);
+    let o = e.ok(&["boot", "show"]).await;
+    assert_eq!(o.json()["boot"], json!([]), "nothing added");
+    e.store.shutdown().await.unwrap();
+}
 /// Writes `bytes` to a new private file (0600), as `torngat admin-key new` does.
 fn write_private(path: &Path, bytes: &[u8]) {
     use std::os::unix::fs::PermissionsExt;
@@ -2623,9 +2701,9 @@ async fn pasted_key_text_is_never_printed() {
         &["network", "create", "n", "--kind", "provider", "--cidr=@"],
         &["admin-key", "replace", "--name=@", "--new-key-file", "x"],
         &["admin-key", "new", "--label=@"],
-        // A key in hex passes for a SHA-256: never repeated (a boot signer that is not accepted,
-        // or refused by the API while boot proof is required with no signer; a CA fingerprint
-        // that the API's chain does not have).
+        // A key in hex passes for a SHA-256: never repeated (a boot signer that is not accepted;
+        // `add-signer`'s `--sha256`, an unknown argument since Q451 c; a CA fingerprint that the
+        // API's chain does not have).
         &["boot", "remove-signer", "db", "--sha256=@"],
         &["boot", "add-signer", "db", "--sha256=@"],
         &["trust", "--ca-fingerprint=sha256:@"],
@@ -2713,17 +2791,36 @@ async fn pasted_key_text_is_never_printed() {
             never_printed(&o, pos, text);
         }
     }
-    // A key in hex already accepted as a boot signer (boot proof not required, so the API takes
-    // the first): the CLI's own refusal of the second does not repeat it (#257).
+    // A key in hex that the boot setting holds (put there through the API: `add-signer` takes
+    // none since Q451 c): `add-signer --sha256` with it (an unknown argument) and `remove-signer`
+    // of a certificate not accepted do not repeat it (#257).
     let hex = lines[3];
     e.ok(&["boot", "set-required", "false"]).await;
-    e.ok(&["boot", "add-signer", "db", &format!("--sha256={hex}")])
-        .await;
+    let mut setting = e.ok(&["boot", "show"]).await.json();
+    setting["db"] = json!([hex]);
+    let body = e.dir.path().join("boot.json");
+    std::fs::write(&body, setting.to_string()).unwrap();
+    e.ok(&[
+        "api",
+        "PUT",
+        "/v1/platform/settings/boot",
+        "--data",
+        body.to_str().unwrap(),
+    ])
+    .await;
     let pos = ["boot", "add-signer", "db", "--sha256=@"];
     let o = run(&pos, hex).await;
-    assert_ne!(o.code, 0, "{}", o.stdout);
-    assert!(o.stderr.contains("already accepted"), "{}", o.stderr);
+    assert_eq!(o.code, 2, "{}", o.stdout);
     never_printed(&o, &pos, hex);
+    let signer = e.dir.path().join("signer.pem");
+    std::fs::write(&signer, KNOWN_SIGNER).unwrap();
+    let pos = ["boot", "remove-signer", "db", "--cert=@"];
+    let o = run(&pos, signer.to_str().unwrap()).await;
+    assert_ne!(o.code, 0, "{}", o.stdout);
+    assert!(o.stderr.contains("is not accepted"), "{}", o.stderr);
+    never_printed(&o, &pos, hex);
+    let o = e.ok(&["boot", "show"]).await;
+    assert_eq!(o.json()["db"], json!([hex]), "nothing changed");
     e.store.shutdown().await.unwrap();
 }
 
@@ -2758,7 +2855,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["admin-key", "add", "x", "@"],
         vec!["admin-key", "remove", "x", "--fingerprint=@"],
         vec!["admin-key", "new", "--label=@"],
-        vec!["boot", "add-signer", "db", "--sha256=@"],
+        vec!["boot", "remove-signer", "db", "--sha256=@"],
         image(&["--description=@", "--sha256", "ab"]),
         image(&["--sha256=@"]),
         image(&["--sha512=@"]),

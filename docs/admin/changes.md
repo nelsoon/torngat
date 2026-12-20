@@ -26,6 +26,22 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## `torngat boot add-signer` takes a certificate file only
+
+- `torngat boot add-signer` no longer takes `--sha256`: give the certificate with `--cert <file>` (PEM or DER), and the
+  client computes its SHA-256 itself. `--sha256` is now refused as an unknown argument (exit code 2) and nothing is
+  sent. So a key in hex pasted by mistake can no longer become a signer that the setting keeps and shows.
+- `torngat boot remove-signer` still takes `--sha256 <hex>`, the value `torngat boot show` lists.
+- Update scripts that call `add-signer --sha256`.
+
+## A request body the API cannot read is refused with a fixed message
+
+- A body that is not JSON, or not of the form the request takes, is refused with `400 INVALID_ARGUMENT` and the one
+  message `invalid request body: it is not the JSON this request takes (what was sent is not repeated)`. Before, the
+  message repeated the parser's text, which could hold values and field names from the body.
+- Find what is wrong by checking the body against the request's form in the documentation.
+- Nothing to do on update.
+
 ## Many requests at once from one address are no longer held back
 
 - More than about ten requests at once from one address, with a valid key, no longer get `429` ("too many failed
