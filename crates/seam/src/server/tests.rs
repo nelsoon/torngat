@@ -260,6 +260,24 @@ fn free_calls(s: &Served) -> Vec<usize> {
 }
 
 /// Retries `f` until it is true, at most 10 s.
+/// The answer of `call` once the client is connected again: after a cut, a call the client
+/// sends before it has seen the cut is an unknown outcome (`Store(Unavailable)`), as any lost
+/// connection; anything else, or no answer in 10 s, fails the test.
+async fn once_reconnected<T: std::fmt::Debug>(
+    mut call: impl AsyncFnMut() -> Result<T, OpError>,
+) -> T {
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match call().await {
+            Ok(answer) => return answer,
+            Err(OpError::Store(StoreError::Unavailable)) if tokio::time::Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 async fn eventually(mut f: impl AsyncFnMut() -> bool) {
     let until = tokio::time::Instant::now() + Duration::from_secs(10);
     while !f().await {
@@ -1937,8 +1955,7 @@ async fn a_join_whose_answer_is_lost_runs_to_its_end_and_is_resumed() {
     assert_eq!(f.ended(), 0);
     pause.go.add_permits(1);
     eventually(async || f.ended() == 1).await;
-    let resumed = c.join_resume(n("n2"), vec![1, 2], PEER).await;
-    assert!(resumed.is_ok(), "{resumed:?}");
+    once_reconnected(async || c.join_resume(n("n2"), vec![1, 2], PEER).await).await;
     assert_eq!(c.fault(), None);
     s.stop().await;
 }
@@ -1973,10 +1990,14 @@ async fn a_volume_key_whose_answer_is_lost_is_charged_two_writes() {
     pause.go.add_permits(1);
     eventually(async || f.ended() == 1).await;
     // Answered, it counts what the operation counted.
-    let given = c
-        .volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid)
-        .await;
-    assert_eq!((given.writes, *given.key.unwrap().expose()), (1, KEY));
+    let given = once_reconnected(async || {
+        let given = c
+            .volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid)
+            .await;
+        given.key.map(|key| (given.writes, *key.expose()))
+    })
+    .await;
+    assert_eq!(given, (1, KEY));
     s.stop().await;
 }
 
