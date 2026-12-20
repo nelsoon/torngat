@@ -307,10 +307,20 @@ async fn a_replica_sees_a_change_only_once_it_applied_it() {
         .initialize((1..=3).map(|id| (id, Node::default())).collect())
         .await
         .unwrap();
+    // The leader once it has committed a write of its own term: a leader just elected may lose
+    // the election's aftermath to another one and answer its first write `NotLeader { leader:
+    // None }` on a loaded machine (#139).
+    let settled = torngat_store::Key::new("test", ["settled"]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
     let leader = loop {
-        if let Some(l) = stores.iter().find(|s| s.raft().is_leader()) {
+        if let Some(l) = stores.iter().find(|s| s.raft().is_leader())
+            && l.put(settled.clone(), b"1".to_vec(), Precondition::None)
+                .await
+                .is_ok()
+        {
             break l.clone();
         }
+        assert!(Instant::now() < deadline, "no leader commits a write");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     torngat_members::init_first(&leader, new(&c1, MemberKind::Controller, 1), at(0))

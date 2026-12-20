@@ -475,12 +475,19 @@ fn ip(k: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(127, 0, 0, k))
 }
 
-/// A free port on `ip`, picked once.
-async fn address(ip: IpAddr) -> SocketAddr {
-    let tcp = tokio::net::TcpListener::bind(SocketAddr::new(ip, 0))
-        .await
-        .unwrap();
-    tcp.local_addr().unwrap()
+/// A free port on `ip`, kept for this test program until it ends, as `tests/common::free` keeps
+/// one: a socket bound there with `SO_REUSEADDR` that does not listen. A port picked and let go
+/// could be given to another test (a member's listener, or a dial's source port on the same
+/// address), above all while a leader is stopped, and its next bind failed (#139). The member's
+/// listener (tokio's `TcpListener::bind`, `SO_REUSEADDR` too) still binds it.
+fn address(ip: IpAddr) -> SocketAddr {
+    static KEPT: std::sync::Mutex<Vec<tokio::net::TcpSocket>> = std::sync::Mutex::new(Vec::new());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(SocketAddr::new(ip, 0)).unwrap();
+    let address = socket.local_addr().unwrap();
+    KEPT.lock().unwrap().push(socket);
+    address
 }
 
 /// A member's own peer key (#144 S1-3), and the SHA-256 of its public key (its record's here,
@@ -926,14 +933,14 @@ async fn join_and_start(
 async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     let ca = Arc::new(Ca::generate().unwrap());
     let (old_uid, new_uid) = (uid(7), uid(8));
-    let standby_at = address(ip(2)).await;
-    let mut old = Leader::open(&ca, old_uid, address(ip(1)).await, &member_key()).await;
+    let standby_at = address(ip(2));
+    let mut old = Leader::open(&ca, old_uid, address(ip(1)), &member_key()).await;
     old.init().await;
     let (key, spki) = member_key();
     let old_id = standby_record(old.store(), &spki, standby_at).await;
     // Another standby, which the restore will not keep (off: it never joins).
     let (_, spki3) = member_key();
-    standby_record_of(old.store(), "s3", &spki3, address(ip(4)).await).await;
+    standby_record_of(old.store(), "s3", &spki3, address(ip(4))).await;
     old.reconcile();
     let data = tempfile::tempdir().unwrap();
     let d = data.path();
@@ -945,7 +952,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     old.pause();
     let at = OffsetDateTime::now_utc();
     let (_, spki4) = member_key();
-    let s4 = standby_record_of(old.store(), "s4", &spki4, address(ip(5)).await).await;
+    let s4 = standby_record_of(old.store(), "s4", &spki4, address(ip(5))).await;
     torngat_members::set_state(
         old.store(),
         s4,
@@ -956,7 +963,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     .await
     .unwrap();
     let (_, spki5) = member_key();
-    let s5 = standby_record_of(old.store(), "s5", &spki5, address(ip(6)).await).await;
+    let s5 = standby_record_of(old.store(), "s5", &spki5, address(ip(6))).await;
     for (from, to) in [
         (MemberState::Adding, MemberState::Removing),
         (MemberState::Removing, MemberState::Removed),
@@ -984,7 +991,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     // The checks `restore` makes before its prompt, then its fill.
     let checked = crate::backup::check(&backup, &name("c1"), &keep).unwrap();
     let restored_id = checked.restorable.id;
-    let new_at = address(ip(3)).await;
+    let new_at = address(ip(3));
     let new_key = member_key();
     let mut restored = Leader::open_as(restored_id, &ca, new_uid, new_at, &new_key).await;
     let s = restored.store().clone();
@@ -1350,7 +1357,9 @@ async fn renewed(leader: &Store, node: &str, old: NodeId) -> NodeId {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "no new member after {old}"
+            "no new member after {old}: {:?}, {:?}",
+            m.records().collect::<Vec<_>>(),
+            leader.group()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1374,7 +1383,7 @@ impl Renewal {
     async fn new() -> Self {
         let ca = Arc::new(Ca::generate().unwrap());
         let cluster = uid(7);
-        let (leader_at, standby_at) = (address(ip(1)).await, address(ip(2)).await);
+        let (leader_at, standby_at) = (address(ip(1)), address(ip(2)));
         let mut leader = Leader::open(&ca, cluster, leader_at, &member_key()).await;
         leader.init().await;
         let (key, spki) = member_key();
@@ -1771,9 +1780,25 @@ async fn recovered(r: &mut Renewal, keep: &BTreeSet<Name>) {
     )
     .await
     .unwrap();
-    crate::backup::set_roles(s, &name("c1"), keep, (vec![name("s2")], vec![]), None)
-        .await
-        .unwrap();
+    // Again on a lost compare-and-swap (its edits are idempotent): a write of a task paused
+    // above, proposed before it was stopped, or the standby's own report can land between a
+    // read and its write (#139). `recover-store` writes while the daemon is stopped, alone.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match crate::backup::set_roles(s, &name("c1"), keep, (vec![name("s2")], vec![]), None).await
+        {
+            Ok(_) => break,
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<torngat_store::StoreError>(),
+                    Some(torngat_store::StoreError::PreconditionFailed { .. })
+                ) =>
+            {
+                assert!(tokio::time::Instant::now() < deadline, "{e}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
     r.leader.reconcile();
 }
 
@@ -1838,9 +1863,9 @@ async fn after_a_recovery_a_standby_not_kept_is_told_to_leave() {
 async fn a_member_renews_on_its_peer_connection_while_its_certificate_is_valid() {
     let ca = Arc::new(Ca::generate().unwrap());
     let cluster = uid(7);
-    let mut leader = Leader::open(&ca, cluster, address(ip(1)).await, &member_key()).await;
+    let mut leader = Leader::open(&ca, cluster, address(ip(1)), &member_key()).await;
     leader.init().await;
-    let standby_at = address(ip(2)).await;
+    let standby_at = address(ip(2));
     let (key, spki) = member_key();
     let id = standby_record(leader.store(), &spki, standby_at).await;
     leader.reconcile();
@@ -1983,7 +2008,7 @@ async fn standby_with_api(
     at: crate::standby_api::At,
     before: impl FnOnce(&Path),
 ) -> (member::Standby, member::tests::Node) {
-    let standby_at = address(ip(2)).await;
+    let standby_at = address(ip(2));
     let (key, spki) = member_key();
     let id = standby_record(leader.store(), &spki, standby_at).await;
     member::write_section(data, &node(None, Role::Agent), None).unwrap();
@@ -2002,8 +2027,8 @@ async fn standby_with_api(
 /// The API's two addresses for a standby, on two loopback addresses of their own.
 async fn api_at() -> crate::standby_api::At {
     crate::standby_api::At {
-        loopback: address(ip(1)).await,
-        network: address(ip(3)).await,
+        loopback: address(ip(1)),
+        network: address(ip(3)),
         retry: Duration::from_millis(100),
     }
 }
@@ -2058,7 +2083,7 @@ async fn api_up(
 async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     let ca = Arc::new(Ca::generate().unwrap());
     let cluster = uid(7);
-    let mut leader = Leader::open(&ca, cluster, address(ip(1)).await, &member_key()).await;
+    let mut leader = Leader::open(&ca, cluster, address(ip(1)), &member_key()).await;
     leader.init().await;
     let admin = administrator(&leader).await;
     leader.reconcile();
@@ -2116,7 +2141,7 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
 async fn a_standby_presents_its_renewed_api_certificate() {
     let ca = Arc::new(Ca::generate().unwrap());
     let cluster = uid(7);
-    let mut leader = Leader::open(&ca, cluster, address(ip(1)).await, &member_key()).await;
+    let mut leader = Leader::open(&ca, cluster, address(ip(1)), &member_key()).await;
     leader.init().await;
     let admin = administrator(&leader).await;
     leader.reconcile();

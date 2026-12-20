@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -38,13 +38,9 @@ impl Drop for Running {
 }
 
 fn run(data: &Path) -> Running {
-    let free = || {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string()
-    };
+    // Kept bound for this program (#139: a port picked and let go was taken by another test's
+    // daemon, whose API answered with another CA, or by nothing once the daemon gave up on it).
+    let free = || common::free().to_string();
     let (api, control, join, api_tls) = (free(), free(), free(), free());
     let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([

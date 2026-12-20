@@ -54,6 +54,31 @@ fn the_version_s_refusal_is_a_fault() {
     );
 }
 
+/// S2-5d: a `FAILED_PRECONDITION` whose text starts with [`OTHER_STORE`] is the store's refusal,
+/// [`Fault::OtherStore`]; any other is the version's, [`Fault::Version`]; both an unknown outcome.
+#[test]
+fn the_store_s_refusal_is_a_fault_of_its_own() {
+    let text = format!("{OTHER_STORE}this seam server serves 07.1");
+    for (message, want) in [
+        (text.clone(), Fault::OtherStore(text)),
+        (
+            format!("protocol 4 only; {OTHER_STORE}"),
+            Fault::Version(format!("protocol 4 only; {OTHER_STORE}")),
+        ),
+        (
+            "another stor".to_owned(),
+            Fault::Version("another stor".into()),
+        ),
+    ] {
+        let fault = tokio::sync::watch::Sender::new(None);
+        assert!(matches!(
+            lost(&fault, &Status::failed_precondition(message)),
+            StoreError::Unavailable
+        ));
+        assert_eq!(*fault.borrow(), Some(want));
+    }
+}
+
 /// The client's files reach no store: every answer comes from the server, whose handle holds the
 /// lists (the server's side: `the_server_holds_no_list_and_no_rule`). Outside comments, no file
 /// names `torngat_store::Store`, `Store::` or `.raft()`, and no import from `torngat_store`

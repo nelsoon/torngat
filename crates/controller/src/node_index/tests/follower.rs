@@ -907,9 +907,14 @@ async fn an_identity_written_during_the_read_is_no_difference() {
             .unwrap(),
     )
     .unwrap();
+    // At least 3 s, and on until both floors below are passed (#139: in a fixed 3 s a loaded
+    // machine made 60 to 96 writes); the deadline only keeps a hang from running forever.
     let started = std::time::Instant::now();
     let mut writes = 0;
-    while started.elapsed() < Duration::from_secs(3) {
+    while started.elapsed() < Duration::from_secs(3)
+        || ((writes <= 100 || faults.identity_reads.load(SeqCst) <= 20)
+            && started.elapsed() < Duration::from_secs(60))
+    {
         for name in ["n1", "n2", "n3"] {
             let key = keys::node_identity(&n(name)).unwrap();
             store
