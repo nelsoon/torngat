@@ -27,7 +27,7 @@ use crate::scheduler::{ScheduleError, list_all};
 use crate::{Controller, keys, volume_keys};
 
 /// Retries for compare-and-swap loops.
-const CAS_RETRIES: usize = 8;
+pub(crate) const CAS_RETRIES: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlaceError {

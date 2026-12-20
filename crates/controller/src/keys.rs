@@ -162,9 +162,20 @@ pub fn network(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
     Key::new("network", scoped(scope, "networks", name))
 }
 
-/// Every network of every project.
+/// Every network of every project (`network/orgs`): not the whole keyspace, which holds the
+/// provider networks' allocation records too ([`provider_allocations`]).
 pub fn all_networks() -> Result<Prefix, KeyError> {
-    Prefix::new("network", [])
+    Prefix::new("network", ["orgs"])
+}
+
+/// The address allocations of the provider network `name` ([`torngat_seam::allocations`]).
+pub fn provider_allocations(name: &Name) -> Result<Key, KeyError> {
+    torngat_seam::allocations::key(name)
+}
+
+/// Every provider network's allocation record.
+pub fn all_provider_allocations() -> Result<Prefix, KeyError> {
+    torngat_seam::allocations::prefix()
 }
 
 pub fn provider_network(name: &Name) -> Result<Key, KeyError> {

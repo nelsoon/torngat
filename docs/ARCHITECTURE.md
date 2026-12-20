@@ -751,6 +751,14 @@ instance's link cleared (one transaction).
 - Network interfaces are resources with a binding type (virtio, vhost-user, SR-IOV VF, vDPA,
   passthrough, InfiniBand VF). Features such as security groups and live migration depend on it.
 - Scale-out by zone, with BGP/EVPN integration to the physical network.
+- Addresses (`crates/controller/src/interfaces.rs`): a private network's are kept in its own status; a provider
+  network's in a record of their own, `network/allocations/provider/<name>` (#144 S2-4n,
+  `crates/seam/src/allocations.rs`: version 1, the network's uid, address to owner), never in the provider network's
+  object, so that the scheduling code reads provider networks and writes none. The interface pass gives an address in
+  one transaction conditioned on the record and on the provider network as it read them, and frees those no instance
+  or node wants in one transaction conditioned on the record and on each instance as it read (or wrote) it; the API shows the record as the network's `status.allocations` and
+  deletes it with the network, in one transaction; the node index sends each node its own NAT address from the egress
+  network's record. The projects' networks are read under `network/orgs`, never the whole keyspace.
 
 ## Storage
 
@@ -1576,7 +1584,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 |---|---|---|---|---|
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
-| `platform/providernetworks/` | read, write | read, write | read | **read, write** (address allocations) |
+| `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |
 | `platform/noderegistrations/`, `platform/jointokens/`, `platform/synchistory` | read, write | read, write | no | no |
