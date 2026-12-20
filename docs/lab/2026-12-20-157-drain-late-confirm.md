@@ -104,3 +104,6 @@ Notes:
   does not follow a new leader, so its nodes and checks lose the cluster at a change of leader;
   #158 L2 (a `Register` refused at a session start and retried on the same connection): the load
   tool ends the session on a refused `Register`, so only a real agent can show it.
+- Outcome: fix a was not merged (owner's decision Q454 a: the measurements show no gain). Next
+  (Q455 a): the load tool reads its stream while a report is pending and follows a new leader,
+  why reports take seconds is traced, and the items not run above are run again.
