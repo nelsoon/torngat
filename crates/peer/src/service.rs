@@ -473,10 +473,15 @@ impl PeerService {
         }
         // The caller judged again, as the gate would judge a snapshot now: a transfer begun
         // before its member was removed (whose connection a listener may keep, Q461 c) is not
-        // installed after.
-        self.authority
-            .admit(certs.as_deref().map(Vec::as_slice), Call::Snapshot)
-            .map_err(|r| r.status())?;
+        // installed after. Only a removal refuses it: the gate judges a call once, when it starts
+        // (#141 spec §2.4, §4.4), so a transfer begun under an introduction that ended since runs
+        // to its end.
+        let again = self
+            .authority
+            .admit(certs.as_deref().map(Vec::as_slice), Call::Snapshot);
+        if let Err(Refusal::Removed) = again {
+            return Err(Refusal::Removed.status());
+        }
         // Read just before the install: what can move unseen is the handover to Raft's core.
         let committed = self.raft().metrics().borrow_watched().local_committed;
         check_snapshot(&meta, &vote, &data, committed.as_ref())?;
