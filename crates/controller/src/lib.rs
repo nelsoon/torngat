@@ -94,7 +94,8 @@ pub const PLACEMENT_HOLD: Duration = Duration::from_secs(20);
 /// break. In the controller's process the source is the serving side's table ([`Liveness`]); once
 /// the programs are apart it is fed from the serving program (S2-8). The scheduling code only
 /// reads it, and counts nothing heard before [`Heard::since`]: a source that just opened, or
-/// cannot tell, delays `offline` and placements and widens nothing (`listening_since`).
+/// cannot tell, delays `offline` and placements, with the placement hold, and widens nothing
+/// (`listening_since`).
 pub trait Heard: Send + Sync + std::fmt::Debug {
     /// Whether the node of id `node` was heard within [`LIVENESS_TIMEOUT`].
     fn is_live(&self, node: Uuid) -> bool;

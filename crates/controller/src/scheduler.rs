@@ -698,8 +698,8 @@ fn paused(s: &Sched, memory: &mut Memory, now: Instant, e: StoreError) -> Schedu
         if matches!(e, StoreError::Refused(_)) {
             log(line, view::FENCE_REFUSED, &memory.settles);
             tracing::warn!(error = %e,
-                "the scheduling handle refused the view's barrier: its fence (run replaced, or a \
-                 later barrier asked) or its lists");
+                "the scheduling handle refused a call of the view's confirmation or build: its \
+                 fence (run replaced or a later view asked), or a call off its lists");
         } else {
             log(line, view::STORE_UNANSWERED, &memory.settles);
             tracing::warn!(error = %e, "the scheduler's view could not be built");
@@ -709,16 +709,17 @@ fn paused(s: &Sched, memory: &mut Memory, now: Instant, e: StoreError) -> Schedu
 }
 
 /// Logs `line` of a pause for `reason`, with the builds of the view so far. The first line says
-/// what the reason means: a fence that refused the view's barrier is not a slow store.
+/// what the reason means: a call of the view's confirmation or build that the scheduling handle
+/// refused (any `StoreError::Refused`: its fence, or its lists) is not a slow store.
 fn log(line: view::Line, reason: &str, settles: &view::Settles) {
     match line {
         view::Line::Paused { tries } if reason == view::FENCE_REFUSED => tracing::warn!(
             reason,
             tries,
             %settles,
-            "the scheduler is paused: the scheduling handle refused its barrier (its run was \
-             replaced, a later view asked, or a call off its lists), nothing is placed until a \
-             view is built again"
+            "the scheduler is paused: the scheduling handle refused a call of the view's \
+             confirmation or build (its fence: run replaced or a later view asked; or a call off \
+             its lists), nothing is placed until a view is built again"
         ),
         view::Line::Paused { tries } => tracing::warn!(
             reason,

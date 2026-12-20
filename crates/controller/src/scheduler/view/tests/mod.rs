@@ -2281,7 +2281,10 @@ fn a_pause_line_says_what_its_reason_means() {
     let paused = |reason| logged(|| super::super::log(Line::Paused { tries: 1 }, reason, &settles));
     let fence = paused(FENCE_REFUSED);
     assert!(fence.contains("fence_refused"), "{fence}");
-    assert!(fence.contains("refused its barrier"), "{fence}");
+    assert!(
+        fence.contains("refused a call of the view's confirmation or build"),
+        "{fence}"
+    );
     assert!(
         !fence.contains("answers no barrier or read in time"),
         "{fence}"
