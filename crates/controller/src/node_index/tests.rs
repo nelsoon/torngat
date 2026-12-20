@@ -74,6 +74,30 @@ impl Rng {
     }
 }
 
+/// The replica of `stores` (other than `not`) that leads, once it has committed a write of its
+/// own term, within 30 s. A leader just elected may lose the election's aftermath to another one
+/// and answer its first write `NotLeader { leader: None }` on a loaded machine (#139):
+/// `believes_leader` alone is not "ready to be acted on". As `settle` in the store's tests.
+pub(crate) async fn settled_leader(stores: &[Store], not: Option<u64>) -> Store {
+    let key = torngat_store::Key::new("test", ["settled"]).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(s) = stores
+                .iter()
+                .find(|s| s.believes_leader() && Some(s.id()) != not)
+                && s.put(key.clone(), b"1".to_vec(), Precondition::None)
+                    .await
+                    .is_ok()
+            {
+                return s.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a leader that commits a write")
+}
+
 pub(crate) async fn store() -> (TempDir, Store) {
     let (dir, store) = bare_store().await;
     // As `torngatd init` makes it.
@@ -1963,16 +1987,7 @@ async fn a_cut_off_leader_stops_serving() {
         )
         .await
         .unwrap();
-    let leader = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if let Some(s) = stores.iter().find(|s| s.believes_leader()) {
-                return s.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("a leader");
+    let leader = settled_leader(&stores, None).await;
     let ca = torngat_pki::Ca::generate().unwrap();
     let cert = enrolled(&leader, &ca, "n1").await;
     // The real quorum and apply bounds, shorter windows: 1 s to serve, 4 s of grace.

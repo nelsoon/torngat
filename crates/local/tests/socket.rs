@@ -1,5 +1,10 @@
 //! The agent's socket as a process sees it: who is admitted, the order of requests, the bounds,
 //! the relays, the CA pin.
+//!
+//! No test here starts a process: a process started holds a copy of every descriptor of this
+//! program until it executes its own, so the end of a connection the agent closed comes late, and
+//! a test that reads on paused time to that end sees the clock jump to its next timer meanwhile
+//! (#139). The socket passed as standard input is tested in `stdin_socket.rs`.
 
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -995,65 +1000,5 @@ async fn a_passed_socket_is_refused_unless_it_is_the_one_the_agent_would_make() 
     std::fs::remove_file(&cfg.path)?;
     let l = made_by_systemd(dir.path(), 0o660)?;
     assert!(Server::inherited(l.into(), &cfg).is_ok());
-    Ok(())
-}
-
-/// Q58 b: the socket systemd passes as standard input is taken, and standard input becomes
-/// `/dev/null`, so that no program the agent starts inherits it; the descriptor taken is
-/// close-on-exec. Standard input that is not a listening socket is left alone. Run in a child
-/// process of this test (standard input is the process's).
-#[test]
-fn the_socket_passed_as_standard_input_is_taken_and_not_inherited() -> Res {
-    const CHILD: &str = "TORNGAT_TEST_STDIN_SOCKET";
-    const NAME: &str = "the_socket_passed_as_standard_input_is_taken_and_not_inherited";
-    if let Some(want) = std::env::var_os(CHILD) {
-        let taken = torngat_local::server::take_stdin_socket()?;
-        if want == "none" || want == "connected" {
-            assert!(taken.is_none());
-            // Left as it was: a connected socket (SSH gives one) stays standard input.
-            let stdin = rustix::net::sockopt::socket_type(std::io::stdin());
-            assert_eq!(stdin.is_ok(), want == "connected");
-            return Ok(());
-        }
-        let taken = taken.ok_or("no socket taken")?;
-        let flags = rustix::io::fcntl_getfd(&taken)?;
-        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
-        assert!(rustix::net::sockopt::socket_acceptconn(&taken)?);
-        let stdin = std::fs::metadata("/proc/self/fd/0")?;
-        assert!(
-            stdin.file_type().is_char_device()
-                && stdin.rdev() == std::fs::metadata("/dev/null")?.rdev(),
-            "standard input is not /dev/null"
-        );
-        return Ok(());
-    }
-    let dir = private_tempdir()?;
-    let l = made_by_systemd(dir.path(), 0o660)?;
-    for (stdin, want) in [
-        (
-            std::process::Stdio::from(std::os::fd::OwnedFd::from(l)),
-            "socket",
-        ),
-        (std::process::Stdio::null(), "none"),
-        (
-            std::process::Stdio::from(std::os::fd::OwnedFd::from(
-                std::os::unix::net::UnixStream::pair()?.0,
-            )),
-            "connected",
-        ),
-    ] {
-        let out = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
-            .env(CHILD, want)
-            .stdin(stdin)
-            .output()?;
-        let said = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "{want}: {said}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(said.contains("1 passed"), "{want}: {said}");
-    }
     Ok(())
 }
