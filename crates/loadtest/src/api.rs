@@ -1,8 +1,15 @@
 //! A small client of the real API: HTTP/1.1 over TLS, the server verified as `api.torngat`
 //! against the cluster CA, the client authenticated with the administrator's key file
 //! (`torngat admin-key new`; never printed). Connections are kept open and reused.
+//!
+//! It is given one address or more (`--api`, repeated: each controller's). A call goes to the
+//! address that served the last one; if it cannot connect there, or is answered with a redirect
+//! (`307`: that controller does not lead), it tries the next address, never the redirect's
+//! `Location`. A call served that way is counted and timed as `api.<what>.moved`, apart from
+//! `api.<what>`, so that those keep the timings of a leader's own answers.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,21 +31,37 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// Most reads and writes of an object that changed in between (as the CLI's `RMW_TRIES`).
 const RMW_TRIES: u32 = 4;
 
+/// One HTTP/1.1 connection's sending side.
+type Sender = SendRequest<Full<Bytes>>;
+
 #[derive(Clone)]
 pub struct Api {
-    addr: String,
+    addrs: Arc<[String]>,
+    /// The address that served the last call: the next starts there.
+    current: Arc<AtomicUsize>,
     tls: tokio_rustls::TlsConnector,
-    idle: Arc<Mutex<Vec<SendRequest<Full<Bytes>>>>>,
+    /// Idle connections, per address.
+    idle: Arc<[Mutex<Vec<Sender>>]>,
     stats: Arc<Stats>,
 }
 
-/// Its address only: never the key.
+/// Its addresses only: never the key.
 impl std::fmt::Debug for Api {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Api")
-            .field("addr", &self.addr)
+            .field("addrs", &self.addrs)
             .finish_non_exhaustive()
     }
+}
+
+/// Why a call was not served at one address.
+enum Miss {
+    /// Not there: no connection could be made, or a redirect (that controller does not lead).
+    /// The next address is tried.
+    Elsewhere(ApiError),
+    /// Its answer, or an error once the request may have been sent: not tried elsewhere (it
+    /// may have been done).
+    Failed(ApiError),
 }
 
 /// An API answer that is not a success: its status (0 without one) and text.
@@ -58,10 +81,11 @@ fn local(e: impl std::fmt::Display) -> ApiError {
 }
 
 impl Api {
-    /// The API at `addr` (`host:port`), trusting only the CA certificate in `ca_file`, as the
-    /// administrator whose key file (certificate, then key, PEM) is `key_file`.
+    /// The API at `addrs` (`host:port` each, tried in turn), trusting only the CA certificate
+    /// in `ca_file`, as the administrator whose key file (certificate, then key, PEM) is
+    /// `key_file`.
     pub fn new(
-        addr: &str,
+        addrs: &[String],
         ca_file: &Path,
         key_file: &Path,
         stats: Arc<Stats>,
@@ -91,18 +115,20 @@ impl Api {
             .with_client_auth_cert(vec![cert], key)
             .map_err(|e| format!("{}: {e}", key_file.display()))?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        if addrs.is_empty() {
+            return Err("no API address".into());
+        }
         Ok(Self {
-            addr: addr.to_owned(),
+            addrs: addrs.into(),
+            current: Arc::default(),
             tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
-            idle: Arc::default(),
+            idle: addrs.iter().map(|_| Mutex::default()).collect(),
             stats,
         })
     }
 
-    async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, ApiError> {
-        let tcp = tokio::net::TcpStream::connect(&self.addr)
-            .await
-            .map_err(local)?;
+    async fn connect(&self, addr: &str) -> Result<Sender, ApiError> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.map_err(local)?;
         let name = ServerName::try_from(torngat_pki::API_NAME).map_err(local)?;
         let tls = self.tls.connect(name, tcp).await.map_err(local)?;
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
@@ -112,7 +138,8 @@ impl Api {
         Ok(sender)
     }
 
-    /// Sends a request and times it as `api.<what>`; the body of a success.
+    /// Sends a request and times it as `api.<what>`, or as `api.<what>.moved` (also counted)
+    /// when the address that served the last call did not serve it; the body of a success.
     pub async fn call(
         &self,
         what: &str,
@@ -121,66 +148,108 @@ impl Api {
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
         let started = Instant::now();
-        let r = tokio::time::timeout(TIMEOUT, self.send(method, path, body))
+        let r = tokio::time::timeout(TIMEOUT, self.send_any(method, path, body))
             .await
             .unwrap_or_else(|_| Err(local("timed out")));
         match &r {
-            Ok(_) => self.stats.time(&format!("api.{what}"), started.elapsed()),
+            Ok((_, false)) => self.stats.time(&format!("api.{what}"), started.elapsed()),
+            Ok((_, true)) => {
+                let moved = format!("api.{what}.moved");
+                self.stats.count(&moved);
+                self.stats.time(&moved, started.elapsed());
+            }
             Err(e) => self.stats.count(&format!("api.{what}.err.{}", e.0)),
         }
-        r
+        r.map(|(body, _)| body)
     }
 
-    async fn send(
+    /// Sends the request to each address in turn from the current one, until one serves it (or
+    /// fails it where it was sent); its body, and whether it moved to another address.
+    async fn send_any(
         &self,
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
-    ) -> Result<Vec<u8>, ApiError> {
+    ) -> Result<(Vec<u8>, bool), ApiError> {
+        let json = body.is_some();
+        let body = Bytes::from(body.unwrap_or_default());
+        let first = self.current.load(Ordering::Relaxed);
+        let mut last = None;
+        for k in 0..self.addrs.len() {
+            let at = (first + k) % self.addrs.len();
+            match self
+                .send(at, method.clone(), path, json, body.clone())
+                .await
+            {
+                Ok(b) => {
+                    if k > 0 {
+                        self.current.store(at, Ordering::Relaxed);
+                    }
+                    return Ok((b, k > 0));
+                }
+                Err(Miss::Failed(e)) => return Err(e),
+                Err(Miss::Elsewhere(e)) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| local("no API address")))
+    }
+
+    async fn send(
+        &self,
+        at: usize,
+        method: Method,
+        path: &str,
+        json: bool,
+        body: Bytes,
+    ) -> Result<Vec<u8>, Miss> {
+        fn failed(e: impl std::fmt::Display) -> Miss {
+            Miss::Failed(local(e))
+        }
         let mut req = Request::builder()
             .method(method)
             .uri(path)
             .header(HOST, "api.torngat");
-        if body.is_some() {
+        if json {
             req = req.header(CONTENT_TYPE, "application/json");
         }
-        let req = req
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(local)?;
-        let idle = self
-            .idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop();
+        let req = req.body(Full::new(body)).map_err(failed)?;
+        let pool = &self.idle[at];
+        let idle = pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
         let mut sender = match idle {
             Some(s) if !s.is_closed() => s,
-            _ => self.connect().await?,
+            _ => self
+                .connect(&self.addrs[at])
+                .await
+                .map_err(Miss::Elsewhere)?,
         };
-        sender.ready().await.map_err(local)?;
-        let resp = sender.send_request(req).await.map_err(local)?;
+        // Nothing sent yet: another address may serve it.
+        sender
+            .ready()
+            .await
+            .map_err(|e| Miss::Elsewhere(local(e)))?;
+        let resp = sender.send_request(req).await.map_err(failed)?;
         let status = resp.status();
-        let bytes = resp.into_body().collect().await.map_err(local)?.to_bytes();
+        let bytes = resp.into_body().collect().await.map_err(failed)?.to_bytes();
         if !sender.is_closed() {
-            self.idle
-                .lock()
+            pool.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(sender);
         }
         if status.is_success() {
             Ok(bytes.to_vec())
         } else if status == http::StatusCode::TEMPORARY_REDIRECT {
-            // Not followed: the timings are of the controller given.
-            Err(ApiError(
+            // Not followed: the next address given is tried.
+            Err(Miss::Elsewhere(ApiError(
                 status.as_u16(),
-                "this controller does not lead: give the leader's API (`torngat member list` \
-                 shows it)"
+                "no controller given leads: give every controller's API (`torngat member list` \
+                 shows them)"
                     .into(),
-            ))
+            )))
         } else {
-            Err(ApiError(
+            Err(Miss::Failed(ApiError(
                 status.as_u16(),
                 String::from_utf8_lossy(&bytes).chars().take(300).collect(),
-            ))
+            )))
         }
     }
 
@@ -293,4 +362,59 @@ struct Meta {
 #[derive(Deserialize, Default)]
 struct Status {
     node: Option<String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::fake::{Pki, api};
+
+    /// #156, Q455 a (option b): a call tries the next address where it cannot connect or is
+    /// redirected, never the redirect's target; served elsewhere, it is counted and timed as
+    /// moved, and the calls after it go straight to the address that served it, timed as the
+    /// leader's own.
+    #[tokio::test]
+    async fn a_call_moves_to_the_next_address_and_is_timed_apart() {
+        let pki = Pki::new();
+        let dir = std::env::temp_dir().join(format!("loadtest-api-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ca, key) = pki.admin_files(&dir);
+        // Nothing listens there.
+        let closed = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let (follower, redirected) = api(&pki, 307).await;
+        let (leader, served) = api(&pki, 200).await;
+        let stats = Arc::new(Stats::default());
+        let addrs = [closed, follower, leader].map(|a| a.to_string());
+        let api = Api::new(&addrs, &ca, &key, stats.clone()).unwrap();
+        let lost = Api::new(&addrs[..2], &ca, &key, stats.clone()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            api.call("get", Method::GET, "/x", None).await.unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            api.call("get", Method::GET, "/x", None).await.unwrap(),
+            b"{}"
+        );
+        assert_eq!(redirected.load(Ordering::SeqCst), 1);
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+        let phase = stats.rotate("next");
+        assert_eq!(phase.counts.get("api.get.moved"), Some(&1));
+        assert_eq!(phase.hists["api.get.moved"].count, 1);
+        assert_eq!(
+            phase.hists["api.get"].count, 1,
+            "only the leader's own answer"
+        );
+        // No address leads: the call fails with the redirect, never followed, and is not timed.
+        let e = lost.call("get", Method::GET, "/x", None).await.unwrap_err();
+        assert_eq!(e.0, 307);
+        assert_eq!(redirected.load(Ordering::SeqCst), 2);
+        let phase = stats.rotate("next");
+        assert_eq!(phase.counts.get("api.get.err.307"), Some(&1));
+        assert!(phase.hists.is_empty(), "{:?}", phase.hists.keys());
+    }
 }

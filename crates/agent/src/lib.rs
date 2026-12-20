@@ -765,45 +765,50 @@ pub async fn run_kept<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 }
                 break;
             }
-            let refused = match &ended.result {
-                Err(AgentError::Rpc(s)) => controllers::refusal(s, loopback),
+            let status = match &ended.result {
+                Err(AgentError::Rpc(s)) => Some(s),
                 _ => None,
             };
-            // The leader a hint named cannot serve yet (just after it took over): dialed again
-            // within its retry hint, before the other candidates (the old leader among them).
-            if refused.is_none()
-                && let Err(AgentError::Rpc(s)) = &ended.result
-                && let Some(wait) =
-                    round.retry_hinted(&addr, s, std::time::Instant::now(), backoff::spread_seed())
-            {
-                tracing::info!(controller = %addr, ?wait,
-                    "the leader a hint named cannot serve yet: it is dialed again");
-                tokio::time::sleep(wait).await;
-                continue;
-            }
-            if let Some(n) = named.as_mut()
-                && n.1.to_string() == addr
-                && refused.is_none()
-            {
-                n.2 = Some(match &ended.result {
-                    Err(AgentError::Transport(e)) => {
-                        format!("cannot be reached from this node ({e})")
-                    }
-                    Err(e) => format!("was reached, but gave this node no session ({e})"),
-                    Ok(()) => "was reached, but ended the session before its comparison".into(),
-                });
-            }
-            match refused {
-                Some(r) => {
+            let next = round.after_session(
+                &addr,
+                status,
+                loopback,
+                std::time::Instant::now(),
+                backoff::spread_seed(),
+            );
+            match next {
+                // The leader a hint named cannot serve yet (just after it took over): dialed again
+                // within its retry hint, before the other candidates (the old leader among them).
+                controllers::AfterSession::Again(wait) => {
+                    tracing::info!(controller = %addr, ?wait,
+                        "the leader a hint named cannot serve yet: it is dialed again");
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                controllers::AfterSession::Refused {
+                    refusal: r,
+                    followed,
+                } => {
                     tracing::debug!(controller = %addr, leader = ?r.leader, address = ?r.address,
                         "this controller does not lead");
-                    if let Some(a) = r.address
-                        && round.follow(a)
-                    {
+                    if let (true, Some(a)) = (followed, r.address) {
                         named = Some((r.leader, a, None));
                     }
                 }
-                None => {
+                controllers::AfterSession::Next => {
+                    if let Some(n) = named.as_mut()
+                        && n.1.to_string() == addr
+                    {
+                        n.2 = Some(match &ended.result {
+                            Err(AgentError::Transport(e)) => {
+                                format!("cannot be reached from this node ({e})")
+                            }
+                            Err(e) => format!("was reached, but gave this node no session ({e})"),
+                            Ok(()) => {
+                                "was reached, but ended the session before its comparison".into()
+                            }
+                        });
+                    }
                     if let Err(e) = ended.result {
                         tracing::info!(error = %e, controller = %addr,
                             "no session with this controller: the next one is tried");
