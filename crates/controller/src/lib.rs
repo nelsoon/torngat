@@ -372,7 +372,7 @@ impl Controller {
         rounds.led = led_since(rounds.led, confirmed.as_ref().map(|()| term), clock());
         match confirmed {
             Ok(()) => {
-                if std::mem::take(&mut rounds.unanswered) {
+                if rounds.unanswered.take().is_some() {
                     tracing::info!("confirmed as the leader again: scheduler rounds resume");
                 }
                 // The lead as of this round's start (its confirmation), for the whole round.
@@ -382,8 +382,8 @@ impl Controller {
             // Another controller leads, or none does yet; or this one is stopping.
             Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
             Err(e) => {
-                if !std::mem::replace(&mut rounds.unanswered, true) {
-                    tracing::warn!(error = %e,
+                if let Some(for_) = Unanswered::due(&mut rounds.unanswered, clock()) {
+                    tracing::warn!(error = %e, for_s = for_.as_secs(),
                         "not confirmed as the leader: no scheduler round until it is");
                 }
             }
@@ -567,6 +567,29 @@ mod led_tests {
         assert_eq!(back, Some((4, later + Duration::from_secs(1))));
     }
 
+    /// #205 C3b: confirmations that keep failing are warned of at the first failure, then once
+    /// a minute with how long they have failed (ticks every 5 s for 130 s: three lines, at 0,
+    /// 60 and 120 s); the first success after them gives the one "resume" line.
+    #[test]
+    fn a_confirmation_that_keeps_failing_is_warned_of_once_a_minute() {
+        let t0 = Instant::now();
+        let mut unanswered = None;
+        let lines: Vec<u64> = (0..=26)
+            .filter_map(|i| Unanswered::due(&mut unanswered, t0 + Duration::from_secs(5 * i)))
+            .map(|d| d.as_secs())
+            .collect();
+        assert_eq!(lines, [0, 60, 120]);
+        // The success: `scheduler_tick` logs "resume" when it takes a failure, once.
+        assert!(unanswered.take().is_some());
+        assert!(unanswered.take().is_none());
+        // A new failure after it starts again from 0.
+        let later = t0 + Duration::from_secs(200);
+        assert_eq!(
+            Unanswered::due(&mut unanswered, later),
+            Some(Duration::ZERO)
+        );
+    }
+
     /// #167 PR 7, round 2: the scheduler's ticks, on a controlled clock, keep the lead as
     /// [`led_since`] says. A leader that has led 70 s with a node silent since its 50th second has
     /// one confirmation refused, then confirmed again in the same term: the node is not called
@@ -639,12 +662,44 @@ const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
 #[derive(Debug, Default)]
 struct Rounds {
     last: Housekeeping,
-    /// Whether the last confirmation failed for want of an answer: logged once until it succeeds
-    /// again, not at every tick.
-    unanswered: bool,
+    /// Since when the confirmations have failed for want of an answer, if the last one did:
+    /// logged at the first, then once a minute until one succeeds, not at every tick.
+    unanswered: Option<Unanswered>,
     /// Since when this controller leads, by its term: the reachability pass calls no node offline
     /// before it has led for `REACHABILITY_OFFLINE_AFTER` (its table starts empty).
     led: Option<(u64, Instant)>,
+}
+
+/// Confirmations that keep failing for want of an answer: since when, and when it was last
+/// logged.
+#[derive(Debug)]
+struct Unanswered {
+    since: Instant,
+    logged: Instant,
+}
+
+impl Unanswered {
+    /// How often the warning is given again while confirmations keep failing.
+    const AGAIN_EVERY: Duration = Duration::from_secs(60);
+
+    /// A failure at `now`: how long confirmations have failed, when a line is due (the first
+    /// failure, then once a minute).
+    fn due(state: &mut Option<Self>, now: Instant) -> Option<Duration> {
+        match state {
+            None => {
+                *state = Some(Self {
+                    since: now,
+                    logged: now,
+                });
+                Some(Duration::ZERO)
+            }
+            Some(u) if now.saturating_duration_since(u.logged) >= Self::AGAIN_EVERY => {
+                u.logged = now;
+                Some(now.saturating_duration_since(u.since))
+            }
+            Some(_) => None,
+        }
+    }
 }
 
 /// When the scheduler's periodic passes last ran.

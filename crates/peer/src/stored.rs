@@ -63,8 +63,8 @@ pub struct StoredRoster {
     read: std::sync::OnceLock<Read>,
     /// Waits until the store has applied its effective membership, once the roster follows one.
     caught_up: std::sync::OnceLock<CaughtUp>,
-    /// When a refresh last started (its wait, then its read); held while it waits and reads, so
-    /// that misses at once wait for that one.
+    /// When a refresh last started (its wait, then its read); held while it waits and reads (at
+    /// most [`CATCH_UP`] and [`REFRESH_READ_WAIT`]), so that misses at once wait for that one.
     refreshed: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// The least time between two refreshes that start ([`MIN_REFRESH`]; tests set another).
     every: Duration,
@@ -77,19 +77,20 @@ pub struct StoredRoster {
     log: crate::LogLimit,
 }
 
-/// Holds [`StoredRoster::reading`] for the life of one read, released when the read ends, whether
-/// or not its caller still waits for it.
-struct Reading(Arc<std::sync::atomic::AtomicBool>);
+/// Holds a flag for the life of one task, released when it ends however it ends (its caller
+/// gone, a panic): [`StoredRoster::reading`] for one read, [`StoredRoster::soon`] for one
+/// refresh of the source filter.
+struct Busy(Arc<std::sync::atomic::AtomicBool>);
 
-impl Reading {
-    /// The place of the one read, if no read is running.
+impl Busy {
+    /// The flag's place, if nothing holds it.
     fn start(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
         let busy = flag.swap(true, std::sync::atomic::Ordering::SeqCst);
         (!busy).then(|| Self(flag.clone()))
     }
 }
 
-impl Drop for Reading {
+impl Drop for Busy {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::SeqCst);
     }
@@ -149,7 +150,9 @@ impl Roster for StoredRoster {
     /// still running, its caller gone, keeps any other from starting. It first waits, at most
     /// `catch_up`, for the store to apply its membership (starting no read). Nothing once the
     /// keeping task has ended, also when it ends during the wait. A failed read leaves the copy as
-    /// it is, and is logged.
+    /// it is, and is logged. The read is waited for at most [`REFRESH_READ_WAIT`]: past it the copy
+    /// stays, the refresh ends (a later miss then waits for no lock held by it) and the read,
+    /// which cannot be stopped, keeps any other from starting until it returns.
     fn refresh_soon(self: Arc<Self>) {
         self.start_refresh();
     }
@@ -174,21 +177,33 @@ impl Roster for StoredRoster {
             if self.ended() {
                 return;
             }
-            let Some(reading) = Reading::start(&self.reading) else {
+            let Some(reading) = Busy::start(&self.reading) else {
                 return;
             };
             let read = move || {
                 let _reading = reading;
                 read()
             };
-            let failed = match tokio::task::spawn_blocking(read).await {
-                Ok(Ok((rows, index))) => {
-                    self.set_view(rows, index);
-                    return;
-                }
-                Ok(Err(e)) => e,
-                Err(e) => e.to_string(),
-            };
+            let failed =
+                match tokio::time::timeout(REFRESH_READ_WAIT, tokio::task::spawn_blocking(read))
+                    .await
+                {
+                    Ok(Ok(Ok((rows, index)))) => {
+                        self.set_view(rows, index);
+                        return;
+                    }
+                    Ok(Ok(Err(e))) => e,
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => {
+                        if let Some(held) = self.log.due("refresh timed out", crate::Who::Unknown) {
+                            tracing::warn!(
+                                held,
+                                "member records could not be read again in time: the copy is kept"
+                            );
+                        }
+                        return;
+                    }
+                };
             if let Some(held) = self.log.due("refresh failed", crate::Who::Unknown) {
                 tracing::warn!(error = %failed, held,
                     "member records cannot be read again on a miss: the copy is kept");
@@ -202,19 +217,16 @@ impl StoredRoster {
     /// accept loop must not wait), at most one at a time; the connection is decided from the copy
     /// as it is, and a dialer that is refused tries again.
     fn start_refresh(self: &Arc<Self>) {
-        let busy = self.soon.swap(true, std::sync::atomic::Ordering::SeqCst);
-        if busy || self.ended() {
-            if !busy {
-                self.soon.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
+        let Some(soon) = Busy::start(&self.soon) else {
+            return;
+        };
+        if self.ended() {
             return;
         }
         let roster = self.clone();
         tokio::spawn(async move {
+            let _soon = soon;
             roster.refresh().await;
-            roster
-                .soon
-                .store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 }
@@ -226,6 +238,10 @@ pub(crate) type CaughtUp = Arc<dyn Fn() -> futures::future::BoxFuture<'static, (
 
 /// The longest a refresh waits for the store to apply its membership before it reads anyway.
 pub const CATCH_UP: Duration = Duration::from_secs(2);
+
+/// The longest a refresh waits for its read of the records (the value of [`CATCH_UP`]): past it
+/// the copy is kept and the refresh ends; the read goes on, and no other starts until it returns.
+pub const REFRESH_READ_WAIT: Duration = Duration::from_secs(2);
 
 /// Least time between two reads a refresh starts: what a caller with no record calling in a loop
 /// can make this replica read (ten views a second at most, whether or not it waits for them).
