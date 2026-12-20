@@ -9,11 +9,11 @@
 //! - Each applied change updates the rows it changes and wakes the streams of the nodes whose
 //!   set it can change: an instance's node (before and after), a pool's node, the node of a
 //!   volume's pool, an image's node, a host network's node, every node with an instance on a
-//!   network, the nodes whose own egress address a provider network's allocations change. A
-//!   change to what every node may get (a volume type, the image settings, a provider network
-//!   other than its allocations) or to an object that does not decode wakes every stream. A
-//!   change that leaves what nodes get of a network, provider network, volume type or the
-//!   settings as it was (their status, etag, update time) wakes none.
+//!   network, the nodes whose own egress address a provider network's allocation record changes
+//!   (`torngat_seam::allocations`, #144 S2-4n). A change to what every node may get (a volume
+//!   type, the image settings, a provider network) or to an object or record that does not
+//!   decode wakes every stream. A change that leaves what nodes get of a network, provider
+//!   network, volume type or the settings as it was (their status, etag, update time) wakes none.
 //! - [`NodeIndex::sync`] answers after a confirmation started after it was called, once the
 //!   index has applied its own queue and everything still in the store's buffer for its watch:
 //!   every write this controller answered before the call is in it (the store queues a change
@@ -55,6 +55,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,7 @@ use torngat_api::{Name, Object, Scope};
 use torngat_api::settings::{NodeStreams, NodeWrites, StreamsFrom};
 use torngat_members::leader::{Current, Follow, Lead, Wants};
 use torngat_seam::Seam;
+use torngat_seam::allocations::Allocations;
 #[cfg(test)]
 use torngat_store::Store;
 use torngat_store::{
@@ -211,6 +213,9 @@ enum Kind {
     Image,
     Network,
     Provider,
+    /// A provider network's address allocations (`torngat_seam::allocations`, #144 S2-4n): of
+    /// them a node gets only its own NAT address on the egress network.
+    Allocations,
     Host,
     Node,
     Identity,
@@ -256,6 +261,7 @@ impl Layout {
                 (Kind::Image, keys::all_images()?),
                 (Kind::Network, keys::all_networks()?),
                 (Kind::Provider, keys::provider_networks()?),
+                (Kind::Allocations, keys::all_provider_allocations()?),
                 (Kind::Host, keys::host_networks()?),
                 (Kind::Node, keys::nodes()?),
                 (Kind::Identity, keys::node_identities()?),
@@ -511,6 +517,8 @@ pub(crate) struct World {
     networks: Table<Network>,
     networks_named: Groups<(Scope, Name)>,
     providers: Table<ProviderNetwork>,
+    /// The provider networks' allocation records, by key.
+    allocations: Table<Allocations>,
     hosts: Table<HostNetwork>,
     hosts_on: Groups<NodeRef>,
     /// The node records.
@@ -787,26 +795,42 @@ impl World {
                 let row = self.noted(key, revision, row);
                 let old = self.providers.replace(key, row);
                 match (old, self.providers.rows.get(key)) {
-                    (Some(Ok(a)), Some(Ok(b))) if visible(&a) == visible(b) => {
-                        // Only its addresses changed: of those, nodes get their own egress
-                        // address only. The nodes whose entry changed are woken.
-                        let (a, b) = (&a.status.allocations, &b.status.allocations);
-                        let changed: BTreeSet<Uuid> = a
-                            .iter()
-                            .chain(b)
-                            .filter(|(ip, u)| a.get(ip) != Some(u) || b.get(ip) != Some(u))
-                            .map(|(_, u)| *u)
-                            .collect();
-                        for u in changed {
-                            for k in self.nodes_by_uid.get(&u) {
-                                t.node(self.nodes.ok(k).map(|r| &r.name));
-                            }
-                        }
-                    }
+                    // Its status: nothing nodes get (its addresses are in its record).
+                    (Some(Ok(a)), Some(Ok(b))) if visible(&a) == visible(b) => {}
                     (None, None) => {}
                     // Made, removed, changed in what nodes get, or not decoding: it can be any
                     // node's egress network or named by any node's networks.
                     _ => t.all = true,
+                }
+            }
+            Kind::Allocations => {
+                let row = value.map(|v| Allocations::decode(v).map_err(|_| ((), Category::Data)));
+                let row = self.noted(key, revision, row);
+                let old = self.allocations.replace(key, row);
+                let new = self.allocations.rows.get(key);
+                if matches!(old, Some(Err(()))) || matches!(new, Some(Err(()))) {
+                    // As an object that does not decode: it holds every node's networks back.
+                    t.all = true;
+                } else {
+                    // Of a record, nodes get their own egress address only: the owners of the
+                    // entries given, moved or taken are woken (every entry is taken when the
+                    // record changes network).
+                    let entries = |r: Option<&Allocations>| -> BTreeSet<(Uuid, Ipv4Addr, Uuid)> {
+                        r.into_iter()
+                            .flat_map(|r| {
+                                r.allocations.iter().map(|(ip, u)| (r.network_uid, *ip, *u))
+                            })
+                            .collect()
+                    };
+                    let a = entries(old.as_ref().and_then(|r| r.as_ref().ok()));
+                    let b = entries(new.and_then(|r| r.as_ref().ok()));
+                    let changed: BTreeSet<Uuid> =
+                        a.symmetric_difference(&b).map(|(_, _, u)| *u).collect();
+                    for u in changed {
+                        for k in self.nodes_by_uid.get(&u) {
+                            t.node(self.nodes.ok(k).map(|r| &r.name));
+                        }
+                    }
                 }
             }
             Kind::Host => {
@@ -1401,6 +1425,7 @@ impl World {
         let bad = self.instances.bad
             + self.networks.bad
             + self.providers.bad
+            + self.allocations.bad
             + self.hosts.bad
             + self.nodes.bad;
         if bad > 0 {
@@ -1443,7 +1468,12 @@ impl World {
             .filter_map(|k| self.hosts.ok(k))
             .cloned()
             .collect();
-        interfaces::node_networks(networks, provider_networks, host_networks, me).ok()
+        let record = |n: &Name| {
+            keys::provider_allocations(n)
+                .ok()
+                .and_then(|k| self.allocations.ok(&k))
+        };
+        interfaces::node_networks(networks, provider_networks, host_networks, me, record).ok()
     }
 
     /// The unique id of the node record of `node` (the one under its key, as the guarded writes

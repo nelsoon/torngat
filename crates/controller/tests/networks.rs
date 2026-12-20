@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,9 @@ use serde::Serialize;
 use serde_json::json;
 use torngat_api::Scope;
 use torngat_api::compute::Instance;
-use torngat_api::network::{Network, NodeNetworks, ProviderNetwork};
+use torngat_api::network::{Network, NodeNetworks};
 use torngat_controller::keys;
+use torngat_seam::allocations::Allocations;
 use torngat_store::{Key, Precondition};
 use uuid::Uuid;
 
@@ -44,6 +46,15 @@ fn object(name: &str, scope: &Scope, spec: serde_json::Value) -> serde_json::Val
 
 fn ip(s: &str) -> Ipv4Addr {
     s.parse().unwrap()
+}
+
+/// The addresses given on the provider network `network`: its allocation record's (#144 S2-4n).
+async fn allocations(e: &Env, network: &str) -> BTreeMap<Ipv4Addr, Uuid> {
+    let key = keys::provider_allocations(&n(network)).unwrap();
+    match e.store.get(&key).await.unwrap() {
+        Some(v) => Allocations::decode(&v.value).unwrap().allocations,
+        None => BTreeMap::new(),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -142,10 +153,9 @@ async fn interfaces_get_addresses() {
         .await
         .unwrap();
     until("b's address freed", || async {
-        let pn: ProviderNetwork = read(&e, keys::provider_network(&n("public")).unwrap())
+        !allocations(&e, "public")
             .await
-            .unwrap();
-        !pn.status.allocations.contains_key(&ip("203.0.113.11"))
+            .contains_key(&ip("203.0.113.11"))
     })
     .await;
     assert_eq!(inst("a").await.status.interfaces.len(), 1);
@@ -234,11 +244,11 @@ async fn a_deleting_instance_keeps_its_address_until_its_node_stopped_it() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(read::<Instance>(&e, ka.clone()).await.is_some());
     assert_eq!(ip_of(kc.clone()).await, None);
-    let pn: ProviderNetwork = read(&e, keys::provider_network(&n("public")).unwrap())
-        .await
-        .unwrap();
     let a_uid = read::<Instance>(&e, ka.clone()).await.unwrap().metadata.uid;
-    assert_eq!(pn.status.allocations.get(&ip("203.0.113.10")), Some(&a_uid));
+    assert_eq!(
+        allocations(&e, "public").await.get(&ip("203.0.113.10")),
+        Some(&a_uid)
+    );
 
     // Stopped at the delete's generation: a goes, and its address to c.
     common::reported(&e.store, &ka, "stopped", 2).await;
@@ -431,10 +441,7 @@ async fn nodes_get_their_networks() {
     vm.spec.interfaces.retain(|f| f.network.as_str() == "wan");
     put(&e, key, &vm).await;
     until("the node's address released", || async {
-        let out: ProviderNetwork = read(&e, keys::provider_network(&n("out")).unwrap())
-            .await
-            .unwrap();
-        out.status.allocations.is_empty()
+        allocations(&e, "out").await.is_empty()
     })
     .await;
     // Released after the stream opened, whatever the runner's speed: the open stream is sent a
