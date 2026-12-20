@@ -42,16 +42,22 @@
 // Callers. Each call says which caller may make it: the serving program, the scheduling program,
 // or both (no word: both). The server holds an allow-list of calls per socket and refuses a call
 // of another caller's with `PERMISSION_DENIED`, before its body is decoded (after the protocol
-// number's check). The scheduling caller's own calls come after S2-4, under a later number.
+// number's check). Since protocol 5 (#144 S2-5d-3) the scheduling caller's four calls of its own
+// (`LeadToken`, `Barrier`, `TransactIn`, `VolumeKeyDestroyed`) are answered on its socket only:
+// the serving socket refuses them by name. `Describe` names the caller the client is, and the
+// server answers the caller its socket serves: a client that finds another caller's socket ends,
+// as on another number (`torngat_seam::client::Fault::OtherCaller`).
 //
 // Answers. A call's own answer is `ok` or a typed failure inside the message (`StoreFailure`,
 // `OpFailure`), so that every error crosses as the variant and the text it had in one process.
 // gRPC's status is kept for what is not the call's answer: the version, a caller not allowed the
 // method, a bound, a message that does not decode, a server that stops.
 //
-// Unknown outcomes. For a write (`Put`, `Delete`, `Transact`) or an operation, every gRPC status
-// in place of its answer, and a connection lost before it, is an unknown outcome to the client,
-// never a refusal: the write or the operation may have been applied. So are a write's failures
+// Unknown outcomes. For a write (`Put`, `Delete`, `Transact`, `TransactIn`, `Barrier`) or an
+// operation, every gRPC status in place of its answer, and a connection lost before it, is an
+// unknown outcome to the client, never a refusal: the write or the operation may have been
+// applied. The client never sends a `TransactIn` or a `Barrier` again on its own: the next barrier
+// orders what the lost one did. So are a write's failures
 // `unavailable`, `closed`, `raft` and `io`. So that a refusal given in one process stays that
 // refusal and does not become a status, the client checks the sizes of values, transactions and
 // CSRs before it encodes them, and gives the refusal the store or the operation gives in one
@@ -121,6 +127,22 @@ service Store {
   // The serving caller only: a read behind a read index of the leader, in pages. Its failure is
   // always `unavailable` (why it failed is for the server's log only).
   rpc ReadBehindLeader(ReadBehindLeaderRequest) returns (stream RowsPage);
+  // The scheduling caller only: the lead this replica holds now (`Lead`), `failed { not_leader }`
+  // on one that does not lead. Take it right after a confirmation.
+  rpc LeadToken(LeadTokenRequest) returns (LeadAnswer);
+  // The scheduling caller only: a barrier behind the fence (owner's decision Q402 a), for the pair
+  // of its run and its view (`Fence`): a run replaced by a later one, or an older view of the
+  // current run, is refused; otherwise the pinned writes of every other pair are refused from
+  // then on, those let in before are waited for, and then a blank entry is appended and applied.
+  // Its answer is that entry's index. It runs to its end as a write does and sends no mark.
+  rpc Barrier(BarrierRequest) returns (BarrierAnswer);
+  // The scheduling caller only: `Transact` pinned to a lead (`Lead`, `failed { not_leader }` under
+  // any other) and behind the fence: refused unless its pair is the one of the last barrier
+  // answered, before anything is sent to Raft. A write in all else: its marks, its outcomes.
+  rpc TransactIn(TransactInRequest) returns (WriteAnswer);
+  // The scheduling caller only (owner's decision Q459 a): whether a volume's key was destroyed,
+  // the controller program's answer. One bit: no key and no part of the key record crosses.
+  rpc VolumeKeyDestroyed(VolumeKeyDestroyedRequest) returns (VolumeKeyDestroyedAnswer);
 }
 
 // The controller program's named operations, for the serving caller only. The scheduling program
@@ -171,7 +193,17 @@ message Unit {}
 
 // ---- Store ----
 
-message DescribeRequest {}
+// Which program's calls a socket serves.
+enum Caller {
+  CALLER_UNSTATED = 0;
+  CALLER_SERVING = 1;
+  CALLER_SCHEDULING = 2;
+}
+
+message DescribeRequest {
+  // The caller the client is (protocol 5). The server answers its own in `Description.caller`.
+  Caller caller = 1;
+}
 
 message Description {
   // This replica's Raft id.
@@ -186,6 +218,8 @@ message Description {
   // Whether this controller program has the operations that sign (`Node.RenewCertificate`,
   // `Member.FirstCertificates`, the join's, `Server.Certificate`).
   bool signs = 6;
+  // The caller this socket serves (protocol 5): a client of another ends.
+  Caller caller = 7;
 }
 
 message KeyRequest {
@@ -418,6 +452,62 @@ message ApplyReadIndexAnswer {
 message ReadBehindLeaderRequest {
   repeated string prefixes = 1;
   uint64 within_ms = 2;
+}
+
+// ---- The scheduling caller's own calls (protocol 5, #144 S2-5d-3) ----
+
+message LeadTokenRequest {}
+
+// One lead of one replica, whole: openraft's committed leader id, its term and the replica's Raft
+// id. Not a secret and not a capability: a write pinned to it lands only while the replica's
+// committed leader id is this one, so a lead made up can get a write refused and nothing else.
+message Lead {
+  uint64 term = 1;
+  uint64 node = 2;
+}
+
+message LeadAnswer {
+  oneof answer {
+    Lead lead = 1;
+    StoreFailure failed = 2;
+  }
+}
+
+// What a barrier and a pinned write carry (owner's decision Q402 a): the scheduling run, a random
+// id of 16 bytes made once when its loop starts, and the number of the view.
+message Fence {
+  bytes run = 1;
+  uint64 view = 2;
+}
+
+message BarrierRequest {
+  Fence fence = 1;
+}
+
+message BarrierAnswer {
+  oneof answer {
+    // The blank entry's log index.
+    uint64 index = 1;
+    StoreFailure failed = 2;
+  }
+}
+
+message TransactInRequest {
+  Lead lead = 1;
+  Fence fence = 2;
+  Transaction transaction = 3;
+}
+
+message VolumeKeyDestroyedRequest {
+  // The volume's uid: 16 bytes.
+  bytes volume = 1;
+}
+
+message VolumeKeyDestroyedAnswer {
+  oneof answer {
+    bool destroyed = 1;
+    StoreFailure failed = 2;
+  }
 }
 
 message FailedCondition {

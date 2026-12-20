@@ -9,10 +9,14 @@
 //! refused (`Unavailable` to its caller).
 //!
 //! A starting judgement, not the result of a load run: S2-7 sets the values from its runs, with
-//! the classes of calls and the write rate, which are not here. The scheduling caller's bounds
-//! come with its caller, after S2-4.
+//! the classes of calls and the write rate, which are not here. The constants below without a
+//! caller's name are the serving caller's ([`SERVING`]); the scheduling caller's differ in its
+//! calls in flight and its watches ([`SCHEDULING`], S2-5d-3). The connections, the full
+//! readings, the backups and the watch's queues are the same for both.
 
 use std::time::Duration;
+
+use crate::Caller;
 
 /// Connections of the one admitted user at once, on one socket; one more is closed at once.
 pub const CONNECTIONS: usize = 2;
@@ -73,6 +77,63 @@ pub const PLACE_WINDOW: usize = 64;
 /// other window.
 pub const COMPLETE_WINDOW: usize = 64;
 
-/// The streams HTTP/2 lets one connection open at once: every bound above, so that it is the
-/// server's refusals that bound a client, not HTTP/2's queue.
-pub const STREAMS: u32 = (CALLS_IN_FLIGHT + WATCHES + VIEWS + FULL_READINGS) as u32;
+/// The scheduling caller's calls in flight on one connection (S2-5d-3, spec-144-s2-4 P8): a
+/// placement of each place of its window and a completion of each place of the other, written at
+/// once by the scheduler's two windows, and 64 more for the round's passes beside them (their
+/// reads, their own writes, a barrier, a confirmation, the question on a volume's key).
+pub const SCHEDULING_CALLS_IN_FLIGHT: usize = PLACE_WINDOW + COMPLETE_WINDOW + 64;
+
+/// The scheduling caller's watches open on one connection: the scheduler's view watches one set of
+/// prefixes, and a view is built again (a new watch) before the last one's is dropped.
+pub const SCHEDULING_WATCHES: usize = 8;
+
+/// The bounds of one caller's connections, which its server refuses past and its client queues at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    /// Calls in flight on one connection, the streams aside.
+    pub calls_in_flight: usize,
+    /// Watches open on one connection.
+    pub watches: usize,
+    /// View streams open on one connection.
+    pub views: usize,
+    /// Full readings in flight on one socket.
+    pub full_readings: usize,
+}
+
+/// The serving caller's: [`CALLS_IN_FLIGHT`], [`WATCHES`], [`VIEWS`], [`FULL_READINGS`].
+pub const SERVING: Bounds = Bounds {
+    calls_in_flight: CALLS_IN_FLIGHT,
+    watches: WATCHES,
+    views: VIEWS,
+    full_readings: FULL_READINGS,
+};
+
+/// The scheduling caller's: [`SCHEDULING_CALLS_IN_FLIGHT`], [`SCHEDULING_WATCHES`], [`VIEWS`],
+/// [`FULL_READINGS`].
+pub const SCHEDULING: Bounds = Bounds {
+    calls_in_flight: SCHEDULING_CALLS_IN_FLIGHT,
+    watches: SCHEDULING_WATCHES,
+    views: VIEWS,
+    full_readings: FULL_READINGS,
+};
+
+impl Bounds {
+    /// The bounds of `caller`'s socket.
+    pub const fn of(caller: Caller) -> Self {
+        match caller {
+            Caller::Serving => SERVING,
+            Caller::Scheduling => SCHEDULING,
+        }
+    }
+
+    /// Writes and operations running on one socket, every connection together: as [`RUNNING`].
+    pub const fn running(self) -> usize {
+        CONNECTIONS * self.calls_in_flight
+    }
+
+    /// The streams HTTP/2 lets one connection open at once: every bound of the caller, so that it
+    /// is the server's refusals that bound a client, not HTTP/2's queue.
+    pub const fn streams(self) -> u32 {
+        (self.calls_in_flight + self.watches + self.views + self.full_readings) as u32
+    }
+}

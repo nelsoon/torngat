@@ -1700,6 +1700,7 @@ async fn a_client_that_finds_another_store_stops_following_it() {
     let client = Client::connect(Config {
         path: dir.join(crate::server::SOCKET_NAME),
         server_uid: uid,
+        caller: Caller::Serving,
     })
     .await
     .unwrap();

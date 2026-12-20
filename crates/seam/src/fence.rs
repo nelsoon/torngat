@@ -30,6 +30,19 @@ impl Run {
     }
 }
 
+impl Run {
+    /// The run of id `id`, as the seam's socket carries it (`torngat_seam::wire`): a run made up
+    /// only fences the scheduling caller's own placements.
+    pub(crate) fn from_uuid(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    /// Its id, for the seam's socket.
+    pub(crate) fn uuid(self) -> Uuid {
+        self.0
+    }
+}
+
 /// A new run ([`Run::new`]).
 impl Default for Run {
     fn default() -> Self {
