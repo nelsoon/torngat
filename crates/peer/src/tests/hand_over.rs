@@ -232,7 +232,8 @@ async fn a_claim_of_a_hand_over_to_another_member_is_dropped() {
 }
 
 /// A vote that claims the hand-over its leader sent this replica, naming its caller, holds; a
-/// hand-over under another member's vote is refused before it is noted.
+/// hand-over under another member's vote is refused before it is noted. The proof is
+/// `unordered_transfers == 0`, not the grant: `f`'s lease is already off after the hand-over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_named_candidate_is_granted_after_the_hand_over() {
     let (mut c, leader, x, f) = three().await;
@@ -253,7 +254,8 @@ async fn the_named_candidate_is_granted_after_the_hand_over() {
 }
 
 /// F3: a voter that sends hand-overs of its own, more than the notes hold, writes only its own
-/// entry: the leader's note for the candidate it named is kept and honoured.
+/// entry: the leader's note for the candidate it named is kept and honoured. The proof is
+/// `unordered_transfers == 0`, not the grant: `f`'s lease is already off after the hand-over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_voter_cannot_empty_another_leaders_note() {
     let (mut c, leader, x, f) = three().await;
