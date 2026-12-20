@@ -154,6 +154,28 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
     }
 }
 
+/// [`state`], its handle the second form (#144 S2-5d): the seam's client of a server, on a socket
+/// in a temporary directory, of the first form's handle on `store` (no operation of its own). The
+/// server stops when the [`torngat_seam::testing::OverSocket`] is dropped.
+pub async fn state_over_socket(
+    store: &Store,
+    dir: &Path,
+) -> (AppState, torngat_seam::testing::OverSocket) {
+    let over = torngat_seam::testing::over_socket(
+        torngat_seam::Seam::serving(store.clone(), None),
+        Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
+        Arc::new(|_| None),
+        cluster(),
+        "the CA's certificate".into(),
+    )
+    .await;
+    let st = AppState {
+        seam: over.seam.clone(),
+        ..state(store, dir)
+    };
+    (st, over)
+}
+
 /// [`crate::serve_tls`] of `app`: [`crate::router`] with a layer of the test's around it (one that
 /// makes chosen requests fail, for example), each request still carrying the key its connection's
 /// client proved.

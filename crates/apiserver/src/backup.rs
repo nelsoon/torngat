@@ -39,6 +39,20 @@ impl Backup {
             one: Arc::new(Semaphore::new(1)),
         }
     }
+
+    /// Backups made by `Backup.Make` on `seam`, the API's one handle, which carries the
+    /// controller program's backup (#144 S2-5d): no second handle is made for it.
+    pub fn through(seam: torngat_seam::Seam) -> Self {
+        Self::new(move || {
+            let seam = seam.clone();
+            async move {
+                seam.make_backup()
+                    .await
+                    .map(|made| made.map(torngat_seam::SealedBackup::into_bytes))
+                    .map_err(ApiError::from)
+            }
+        })
+    }
 }
 
 pub async fn get_backup(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {

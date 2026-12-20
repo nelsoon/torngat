@@ -1,0 +1,142 @@
+//! The handle's second form over a real Unix socket, for tests (feature `test-util`, never in a
+//! release build; #144 S2-5d): a server of a handle of the first form, in a temporary directory,
+//! and a client of it as the test's own user, held as a [`Seam`].
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use torngat_members::leader::{Answer, Read, ReadIndexed, Records};
+use torngat_store::{ClusterUid, Prefix, Store};
+
+use crate::Seam;
+use crate::client::{Client, Config};
+use crate::server::{DIRECTORY_MODE, Server, Socket};
+
+/// The read index source of a store of one replica that leads: its confirmations and its reads.
+#[derive(Debug, Clone)]
+pub struct LeaderReads(pub Store);
+
+impl ReadIndexed for LeaderReads {
+    fn apply_read_index(&self, _: tokio::time::Instant) -> Answer<'_, u64> {
+        Box::pin(async move { Ok(self.0.confirm_leader_index().await?) })
+    }
+
+    fn read_prefixes(&self, prefixes: Vec<Prefix>, _: tokio::time::Instant) -> Answer<'_, Read> {
+        Box::pin(async move { Ok(self.0.read_prefixes(&prefixes).await?) })
+    }
+}
+
+/// What a server is made of, to make it again.
+struct Serves {
+    here: Seam,
+    source: Arc<dyn ReadIndexed>,
+    records: Records,
+    cluster: ClusterUid,
+    ca_pem: String,
+    dir: PathBuf,
+}
+
+/// A server running, stopped when its sender is dropped.
+struct Running {
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+}
+
+impl Serves {
+    fn start(&self) -> Running {
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        let socket = Socket::bind(&self.dir, gid, uid).unwrap();
+        let server = Server::new(
+            self.here.clone(),
+            self.source.clone(),
+            self.records.clone(),
+            self.cluster,
+            self.ca_pem.clone(),
+        );
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.serve(socket, async {
+            let _ = stopped.await;
+        }));
+        Running { stop, task }
+    }
+}
+
+/// A handle of the second form ([`OverSocket::seam`]) over a server of a handle of the first. The
+/// server stops when this is dropped.
+pub struct OverSocket {
+    /// The handle over the socket.
+    pub seam: Seam,
+    serves: Serves,
+    server: Option<Running>,
+    _root: tempfile::TempDir,
+}
+
+impl std::fmt::Debug for OverSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverSocket")
+            .field("serving", &self.server.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Serves `here` (a handle of the first form) on a socket in a new directory (mode 2750, the
+/// test's own group), with the controller program's read index `source`, its member `records`,
+/// the store's `cluster` uid and the CA's certificate `ca_pem`; connects a client as the test's
+/// own user; returns once `Describe` and the first view arrived.
+pub async fn over_socket(
+    here: Seam,
+    source: Arc<dyn ReadIndexed>,
+    records: Records,
+    cluster: ClusterUid,
+    ca_pem: String,
+) -> OverSocket {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("seam");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
+    let serves = Serves {
+        here,
+        source,
+        records,
+        cluster,
+        ca_pem,
+        dir,
+    };
+    let server = serves.start();
+    let client = Client::connect(Config {
+        path: serves.dir.join(crate::server::SOCKET_NAME),
+        server_uid: rustix::process::geteuid().as_raw(),
+    })
+    .await
+    .unwrap();
+    OverSocket {
+        seam: Seam::connected(client),
+        serves,
+        server: Some(server),
+        _root: root,
+    }
+}
+
+impl OverSocket {
+    /// Stops the server and waits until it ended: the client's connection is lost.
+    pub async fn stop_server(&mut self) {
+        if let Some(r) = self.server.take() {
+            let _ = r.stop.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(40), r.task).await;
+        }
+    }
+
+    /// Starts the server again on the same socket: the client connects again when a call needs
+    /// it, its view's stream after its back-off.
+    pub fn start_server(&mut self) {
+        if self.server.is_none() {
+            self.server = Some(self.serves.start());
+        }
+    }
+}

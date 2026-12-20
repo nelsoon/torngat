@@ -159,7 +159,10 @@ impl AdminKeys {
 /// (that it is still held, never the one removed) are the API's, which has the connection.
 ///
 /// Not covered (S2-N7): the serving program's word is taken for the list, so a taken-over serving
-/// program can replace the keys with any list that keeps the rules, its own key included.
+/// program can replace the keys with any list that keeps the rules, its own key included. Each
+/// replacement is logged here, in the controller program's journal, with the number of keys and
+/// their fingerprints (each the SHA-256 of a public key: no secret), so that one asked over the
+/// seam's socket leaves a trace on this side too.
 pub async fn replace_admin_keys(
     store: &Store,
     keys: &AdminKeys,
@@ -173,7 +176,19 @@ pub async fn replace_admin_keys(
         )
         .await
     {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            let fingerprints: Vec<String> = keys
+                .keys()
+                .iter()
+                .map(|k| k.fingerprint.to_string())
+                .collect();
+            tracing::info!(
+                keys = fingerprints.len(),
+                ?fingerprints,
+                "administrator keys replaced"
+            );
+            Ok(())
+        }
         Err(StoreError::PreconditionFailed { .. }) => Err(OpError::Conflict(
             "the administrator keys changed meanwhile: read them again and retry".into(),
         )),

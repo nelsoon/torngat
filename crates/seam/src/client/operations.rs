@@ -69,6 +69,9 @@ impl Client {
             .to_its_end(place, send(self.ops(), request))
             .await
             .map_err(|_| lost())?;
+        if self.loses_answer() {
+            return Err(lost());
+        }
         <Result<T, OpError>>::from_wire(answer).unwrap_or_else(|_| Err(lost()))
     }
 

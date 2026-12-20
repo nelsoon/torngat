@@ -578,11 +578,17 @@ async fn mark_removing(
 /// refuses the update that wrote it: `undo` (that update's write) is undone, the node's spec put
 /// back as it was before it, if nothing changed the spec since (its generation is the one written);
 /// otherwise only its address is set back to the record's.
+///
+/// A `Members.MakeController` whose answer is lost (an unknown outcome: a store that does not
+/// answer in time, or across the seam's socket a connection or an answer lost) is read again and
+/// asked once more in this request (owner's decision Q450 b on #144), so that a refusal still
+/// undoes the update; a second unknown outcome is answered `503`, roles stored, never undone.
 pub(crate) async fn follow_roles(
     st: &AppState,
     node: &Name,
     undo: Option<&Undo>,
 ) -> Result<Members, ApiError> {
+    let mut asked_again = false;
     for _ in 0..ROUNDS {
         let (n, rev): (Option<Node>, u64) = match st.seam.get(&node_key(node)?).await? {
             Some(v) => (Some(serde_json::from_slice(&v.value)?), v.revision),
@@ -715,6 +721,12 @@ pub(crate) async fn follow_roles(
                             }
                             Err(e) => return Err(e),
                         }
+                    }
+                    // An unknown outcome (Q450 b): read again, and ask once more if the record is
+                    // still a standby's. Made already, the next round finds a controller's; not
+                    // made, the operation answers for good. Never undone on it.
+                    Err(OpError::Store(torngat_store::StoreError::Unavailable)) if !asked_again => {
+                        asked_again = true;
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -1873,5 +1885,317 @@ mod tests {
         );
         r.record_kept().await;
         r.store.shutdown().await.unwrap();
+    }
+    // ---------- Over the handle's second form (#144 S2-5d) ----------
+
+    /// The boot setting, with `signers` (none: a controller's checks refuse).
+    async fn boot_setting(store: &torngat_store::Store, signers: bool) {
+        let list: Vec<String> = if signers {
+            vec!["ab".repeat(32)]
+        } else {
+            vec![]
+        };
+        let key = torngat_store::Key::new(
+            torngat_pki::BOOT_POLICY_KEY.0,
+            torngat_pki::BOOT_POLICY_KEY.1,
+        )
+        .unwrap();
+        let value = serde_json::to_vec(&serde_json::json!({"version": 1, "required": false,
+            "pk": list, "kek": list, "db": list, "boot": list}))
+        .unwrap();
+        store
+            .put(key, value, torngat_store::Precondition::None)
+            .await
+            .unwrap();
+    }
+
+    /// Writes node `n1`'s spec: `roles`, its peer address `address`.
+    async fn set_spec(store: &torngat_store::Store, roles: serde_json::Value, address: &str) {
+        let key = node_key(&Name::new("n1").unwrap()).unwrap();
+        let v = store.get(&key).await.unwrap().unwrap();
+        let mut n: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
+        n["spec"] = serde_json::json!({"roles": roles, "peer_address": address});
+        store
+            .put(
+                key,
+                serde_json::to_vec(&n).unwrap(),
+                torngat_store::Precondition::Revision(v.revision),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Node `n1`'s current member record as the store holds it: its id, kind, state and address
+    /// (`none` without one).
+    async fn record_of(store: &torngat_store::Store) -> String {
+        let members = torngat_members::read(store).await.unwrap();
+        match members.current(&Name::new("n1").unwrap()).unwrap() {
+            Some((id, _, r)) => format!("{id} {:?} {:?} {:?}", r.kind, r.state, r.address),
+            None => "none".into(),
+        }
+    }
+
+    /// The member updates of the API on a fresh store, through the first form of the handle or,
+    /// `over`, the second: what each step answers and what the store holds after it.
+    async fn member_updates(over: bool) -> Vec<String> {
+        let mut trace = vec![];
+        // A role given (a record made), its peer address set, a renewal.
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
+        let (st, socket) = match over {
+            true => {
+                let (st, s) = crate::testing::state_over_socket(&store, dir.path()).await;
+                (st, Some(s))
+            }
+            false => (crate::testing::state(&store, dir.path()), None),
+        };
+        let n1 = Name::new("n1").unwrap();
+        trace.push(format!(
+            "{:?}",
+            follow_roles(&st, &n1, None).await.map(drop)
+        ));
+        trace.push(record_of(&store).await);
+        set_spec(
+            &store,
+            serde_json::json!(["standby-controller"]),
+            "10.0.0.6:7445",
+        )
+        .await;
+        trace.push(format!(
+            "{:?}",
+            follow_roles(&st, &n1, None).await.map(drop)
+        ));
+        trace.push(record_of(&store).await);
+        let renewed = st.seam.member_renew(&n1).await;
+        trace.push(format!(
+            "{:?}",
+            renewed.map(|(id, r)| (id, r.kind, r.state, r.address))
+        ));
+        drop((st, socket));
+        store.shutdown().await.unwrap();
+        // A standby made a controller, then the role taken away (the record marked).
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
+        boot_setting(&store, true).await;
+        let (st, socket) = match over {
+            true => {
+                let (st, s) = crate::testing::state_over_socket(&store, dir.path()).await;
+                (st, Some(s))
+            }
+            false => (crate::testing::state(&store, dir.path()), None),
+        };
+        follow_roles(&st, &n1, None).await.unwrap();
+        let (id, _, _) = torngat_members::read(&store)
+            .await
+            .unwrap()
+            .current(&n1)
+            .unwrap()
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        torngat_members::set_state(&store, id, &[MemberState::Adding], MemberState::Ready, now)
+            .await
+            .unwrap();
+        set_spec(&store, serde_json::json!(["controller"]), "10.0.0.5:7445").await;
+        trace.push(format!(
+            "{:?}",
+            follow_roles(&st, &n1, None).await.map(drop)
+        ));
+        trace.push(record_of(&store).await);
+        set_spec(&store, serde_json::json!([]), "10.0.0.5:7445").await;
+        trace.push(format!(
+            "{:?}",
+            follow_roles(&st, &n1, None).await.map(drop)
+        ));
+        let members = torngat_members::read(&store).await.unwrap();
+        let (_, r) = members.records().find(|(i, _)| *i == id).unwrap();
+        trace.push(format!("{id} {:?} {:?}", r.kind, r.state));
+        drop((st, socket));
+        store.shutdown().await.unwrap();
+        trace
+    }
+
+    /// S2-5d A1: the API's member updates run over the seam's socket: a role given (a record
+    /// made), a peer address set, a renewal, a standby made a controller, a role taken away (the
+    /// record marked); each answers, and leaves the store, as the same updates do through the
+    /// first form.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_api_s_member_updates_run_over_the_socket() {
+        let here = member_updates(false).await;
+        let there = member_updates(true).await;
+        assert_eq!(here, there);
+        // What the steps are, so that the comparison is not of failures.
+        assert!(
+            here[1].contains("NonVoting Adding Some(10.0.0.5:7445)"),
+            "{here:?}"
+        );
+        assert!(
+            here[3].contains("NonVoting Adding Some(10.0.0.6:7445)"),
+            "{here:?}"
+        );
+        assert!(
+            here[4].contains("Ok(") && here[4].contains("Removing"),
+            "{here:?}"
+        );
+        assert!(here[6].contains("Controller Learner"), "{here:?}");
+        assert!(here[8].contains("Controller Removing"), "{here:?}");
+        for step in [0, 2, 5, 7] {
+            assert_eq!(here[step], "Ok(())", "{here:?}");
+        }
+    }
+
+    /// What [`make_controller_over_socket`] leaves.
+    struct LostAnswers {
+        _dir: tempfile::TempDir,
+        _over: torngat_seam::testing::OverSocket,
+        store: torngat_store::Store,
+        old: Node,
+        record_key: torngat_store::Key,
+        record: Vec<u8>,
+        answer: Result<Members, ApiError>,
+    }
+
+    impl LostAnswers {
+        async fn node(&self) -> Node {
+            let key = node_key(&Name::new("n1").unwrap()).unwrap();
+            serde_json::from_slice(&self.store.get(&key).await.unwrap().unwrap().value).unwrap()
+        }
+
+        async fn record(&self) -> Vec<u8> {
+            self.store
+                .get(&self.record_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+        }
+    }
+
+    /// Node `n1`, a standby with a `ready` record; an update whose check passes gives it
+    /// `controller` and writes it; then, over the seam's socket, `follow_roles` with the update's
+    /// undo, the boot setting with `signers` when `Members.MakeController` runs (none: it
+    /// refuses), and the answers of the first `lost` operations dropped after they arrived.
+    async fn make_controller_over_socket(signers: bool, lost: usize) -> LostAnswers {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
+        boot_setting(&store, true).await;
+        let (st, over) = crate::testing::state_over_socket(&store, dir.path()).await;
+        let n1 = Name::new("n1").unwrap();
+        let now = OffsetDateTime::now_utc();
+        let id = torngat_members::create(
+            &store,
+            &NewMember {
+                node: n1.clone(),
+                kind: MemberKind::NonVoting,
+                address: Some("10.0.0.5:7445".parse().unwrap()),
+                spki_sha256: "cd".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        torngat_members::set_state(&store, id, &[MemberState::Adding], MemberState::Ready, now)
+            .await
+            .unwrap();
+        let record_key = torngat_members::record_key(id).unwrap();
+        let record = store.get(&record_key).await.unwrap().unwrap().value;
+        let key = node_key(&n1).unwrap();
+        let v = store.get(&key).await.unwrap().unwrap();
+        let old: Node = serde_json::from_slice(&v.value).unwrap();
+        let mut new = old.clone();
+        new.spec.roles = [Role::Controller].into();
+        check_roles(&st, &old, &new.spec).await.unwrap();
+        new.metadata.generation += 1;
+        store
+            .put(
+                key,
+                serde_json::to_vec(&new).unwrap(),
+                torngat_store::Precondition::Revision(v.revision),
+            )
+            .await
+            .unwrap();
+        let undo = Undo {
+            before: old.spec.clone(),
+            generation: new.metadata.generation,
+        };
+        boot_setting(&store, signers).await;
+        over.seam.client().unwrap().lose_answers(lost);
+        let answer = follow_roles(&st, &n1, Some(&undo)).await;
+        LostAnswers {
+            _dir: dir,
+            _over: over,
+            store,
+            old,
+            record_key,
+            record,
+            answer,
+        }
+    }
+
+    /// S2-5d A2 (i), owner's decision Q450 b: `Members.MakeController` made the record and its
+    /// answer is lost: the update reads again, finds a controller's record, and answers as done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_make_controller_whose_answer_is_lost_is_asked_again() {
+        let r = make_controller_over_socket(true, 1).await;
+        let members = r.answer.as_ref().unwrap();
+        let (_, _, record) = members.current(&Name::new("n1").unwrap()).unwrap().unwrap();
+        assert_eq!(record.kind, MemberKind::Controller);
+        assert_eq!(r.node().await.spec.roles, [Role::Controller].into());
+        r.store.shutdown().await.unwrap();
+    }
+
+    /// S2-5d A2 (ii), Q450 b with Q414 b: the operation refused and its answer was lost: asked
+    /// again, it refuses for good, and the update is undone as after a refusal answered at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_after_a_lost_answer_still_undoes_the_update() {
+        let r = make_controller_over_socket(false, 1).await;
+        assert!(
+            matches!(&r.answer, Err(ApiError::FailedPrecondition(m))
+                if m.contains("cannot be made a controller now")
+                    && m.contains("nothing of this update")),
+            "{:?}",
+            r.answer.as_ref().err()
+        );
+        assert_eq!(
+            r.node().await.spec,
+            r.old.spec,
+            "the roles as before the update"
+        );
+        assert_eq!(r.record().await, r.record, "the record as it was");
+        r.store.shutdown().await.unwrap();
+    }
+
+    /// S2-5d A2 (iii), Q450 b: asked once more at most: a second answer lost is `503`, the roles
+    /// as stored and the record as it was: nothing is undone on an unknown outcome.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_lost_answer_is_unavailable_and_undoes_nothing() {
+        let r = make_controller_over_socket(false, 2).await;
+        assert!(
+            matches!(&r.answer, Err(ApiError::Unavailable)),
+            "{:?}",
+            r.answer.as_ref().err()
+        );
+        assert_eq!(r.node().await.spec.roles, [Role::Controller].into());
+        assert_eq!(r.record().await, r.record, "the record as it was");
+        r.store.shutdown().await.unwrap();
+    }
+
+    /// S2-5d, Q450 b: only `Members.MakeController` is asked again; a lost answer of another of
+    /// the eight (here `Members.Create`, for a role given) is `503` at once, as before. The
+    /// operation itself ran (its record is there).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_answer_of_another_member_operation_is_unavailable_at_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
+        let (st, over) = crate::testing::state_over_socket(&store, dir.path()).await;
+        over.seam.client().unwrap().lose_answers(1);
+        let answer = follow_roles(&st, &Name::new("n1").unwrap(), None).await;
+        assert!(
+            matches!(&answer, Err(ApiError::Unavailable)),
+            "{:?}",
+            answer.as_ref().err()
+        );
+        assert!(record_of(&store).await.contains("NonVoting Adding"));
+        drop((st, over));
+        store.shutdown().await.unwrap();
     }
 }
