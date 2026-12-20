@@ -111,7 +111,7 @@ impl BootSettings {
                     ));
                 }
                 if list[..i].contains(h) {
-                    return Err(format!("{name}: {h} is listed twice"));
+                    return Err(format!("{name}: a SHA-256 is listed twice"));
                 }
             }
         }
@@ -992,6 +992,24 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// #257: a SHA-256 listed twice is refused by its list, never by its value (it may be a key
+    /// in hex sent by mistake).
+    #[test]
+    fn a_boot_signer_listed_twice_is_refused_without_its_value() {
+        let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let s = BootSettings {
+            required: false,
+            pk: vec![],
+            kek: vec![],
+            db: vec![hex.into(), hex.into()],
+            boot: vec![],
+            etag: None,
+        };
+        let e = s.validate().err().unwrap_or_default();
+        assert!(e.contains("listed twice"), "{e}");
+        assert!(!e.contains(hex), "{e}");
     }
 
     #[test]
