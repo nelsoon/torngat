@@ -87,10 +87,11 @@ async fn a_removed_member_loses_its_places_within_the_check() {
     drop((a, b));
 }
 
-/// #205 item 3 (a), option (a) of the reset test's finding: on a listener that takes no former
-/// address (a plain listener; a voter's while a recovery waits for an old voter), a removed member
-/// could not connect again (closed before TLS as no member's address), so the check does not close
-/// its open connection: its next call on it is refused as removed (its leave guard's evidence).
+/// #205 item 3 (a), Q461 c: on a listener that takes no former address (a plain listener; a
+/// voter's while a recovery waits for an old voter), a removed member could not connect again
+/// (closed before TLS as no member's address), so the check does not close its open connection
+/// before a call on it is refused as removed (its leave guard's evidence), nor before
+/// `removed_grace` (here the default, 60 s).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_member_keeps_its_connection_where_its_address_is_not_taken_again() {
     let c = solo(Limits {
@@ -115,6 +116,84 @@ async fn a_removed_member_keeps_its_connection_where_its_address_is_not_taken_ag
             .is_err()
     );
     until("closed before TLS", || get(&stats.refused_source) == 1).await;
+    drop(ch);
+}
+
+/// #205 item 3 (a), Q461 c: on a listener that takes no former address, a removed member's call
+/// on its kept connection is answered "removed", and that connection is then closed within the
+/// next checks (at least one check after the refusal, at most two): the refusal reached the client
+/// before the close, and the connection's next call fails without an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_hears_its_refusal_then_loses_its_connection() {
+    let every = ms(100);
+    let c = solo(Limits {
+        connection_check: every,
+        ..Limits::DEFAULT
+    })
+    .await;
+    let stats = c.stats(1);
+    let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
+    authorized(ask(&c, ch.clone()).await);
+    let made = handshakes(&c, 1);
+    c.change(2, |m| m.removed = true);
+    tokio::time::sleep(every * 4).await;
+    assert_eq!(
+        get(&stats.closed_connections),
+        0,
+        "closed before its refusal"
+    );
+    refused_with(ask(&c, ch.clone()).await, Refusal::Removed);
+    let heard = Instant::now();
+    assert_eq!(handshakes(&c, 1), made, "heard on another connection");
+    until("closed after its refusal", || {
+        get(&stats.closed_connections) == 1
+    })
+    .await;
+    assert!(
+        heard.elapsed() < every * 2 + ms(400),
+        "closed {:?} after its refusal",
+        heard.elapsed()
+    );
+    let after = ask(&c, ch.clone()).await;
+    assert!(
+        after
+            .as_ref()
+            .err()
+            .is_some_and(|s| s.message() != Refusal::Removed.to_string()),
+        "answered on a closed connection: {after:?}"
+    );
+    drop(ch);
+}
+
+/// #205 item 3 (a), Q461 c: on a listener that takes no former address, a removed member that makes
+/// no call on its kept connection loses it at `removed_grace` (here 600 ms) after the check first
+/// judged it removed, not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_that_makes_no_call_loses_its_connection_at_the_grace() {
+    let (every, grace) = (ms(100), ms(600));
+    let c = solo(Limits {
+        connection_check: every,
+        removed_grace: grace,
+        ..Limits::DEFAULT
+    })
+    .await;
+    let stats = c.stats(1);
+    let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
+    authorized(ask(&c, ch.clone()).await);
+    c.change(2, |m| m.removed = true);
+    let removed = Instant::now();
+    tokio::time::sleep(grace / 2).await;
+    assert_eq!(get(&stats.closed_connections), 0, "closed before the grace");
+    until("closed at the grace", || {
+        get(&stats.closed_connections) == 1
+    })
+    .await;
+    let after = removed.elapsed();
+    assert!(after >= grace, "closed {after:?} after its removal");
+    assert!(
+        after < grace + every * 2 + ms(400),
+        "closed {after:?} after its removal"
+    );
     drop(ch);
 }
 

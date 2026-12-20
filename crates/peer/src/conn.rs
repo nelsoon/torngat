@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::task::AtomicWaker;
 use rustls::pki_types::CertificateDer;
@@ -41,17 +41,42 @@ pub(crate) struct Open {
 }
 
 /// The flag that closes a connection: once set, its reads and writes fail, and an idle one is
-/// woken to see it.
+/// woken to see it. Also what a removed member's connection has been through on a listener that
+/// takes no former address (Q461 c): when the check first judged it removed, and when a call on it
+/// was refused as removed.
 #[derive(Debug, Default)]
 pub(crate) struct Close {
     set: AtomicBool,
     reader: AtomicWaker,
+    removed: Mutex<Removed>,
+}
+
+/// When a connection was first judged removed, and when a call on it was refused as removed.
+#[derive(Debug, Default)]
+struct Removed {
+    since: Option<Instant>,
+    heard: Option<Instant>,
 }
 
 impl Close {
     pub(crate) fn close(&self) {
         self.set.store(true, Ordering::SeqCst);
         self.reader.wake();
+    }
+
+    /// A call on this connection was refused as removed (its answer is made now).
+    pub(crate) fn heard_removed(&self) {
+        let mut r = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
+        r.heard.get_or_insert_with(Instant::now);
+    }
+
+    /// The check judges this connection removed now (on a listener that takes no former address):
+    /// whether to close it, once a call on it was refused as removed at least `answered` ago (its
+    /// answer has had that long to be written), or `grace` after it was first judged removed.
+    pub(crate) fn removed_due(&self, answered: Duration, grace: Duration) -> bool {
+        let mut r = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
+        let since = *r.since.get_or_insert_with(Instant::now);
+        r.heard.is_some_and(|t| t.elapsed() >= answered) || since.elapsed() >= grace
     }
 
     fn is_set(&self) -> bool {
@@ -166,11 +191,22 @@ impl Counted {
     }
 }
 
+/// What the gate learns of a call's connection: its TLS details (the client's certificates) and
+/// its [`Close`], on which a refusal as removed is noted (Q461 c).
+#[derive(Debug, Clone)]
+pub(crate) struct PeerConnectInfo {
+    pub tls: TlsConnectInfo<TcpConnectInfo>,
+    pub close: Arc<Close>,
+}
+
 impl Connected for Counted {
-    type ConnectInfo = TlsConnectInfo<TcpConnectInfo>;
+    type ConnectInfo = PeerConnectInfo;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.inner.connect_info()
+        PeerConnectInfo {
+            tls: self.inner.connect_info(),
+            close: self.place.close.clone(),
+        }
     }
 }
 

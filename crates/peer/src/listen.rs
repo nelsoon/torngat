@@ -19,8 +19,10 @@
 //! [`Limits::connections`]; its places go when it closes. Every [`Limits::connection_check`], each
 //! established connection is judged as the gate judges a call, for every call
 //! ([`Authority::keeps`]), and closed when none would be taken (nothing is closed while the
-//! records or Raft cannot be read; a removed member's connection is kept on a listener that takes
-//! no former address, so that it hears its refusal there); and the server closes a connection at
+//! records or Raft cannot be read; on a listener that takes no former address, a removed
+//! member's connection is kept until a call on it has been refused as removed, then closed at a
+//! check, or closed [`Limits::removed_grace`] after it was first judged removed without one:
+//! Q461 c); and the server closes a connection at
 //! [`Limits::connection_age`] (±10% per listener), its calls in progress given
 //! [`Limits::connection_age_grace`] more.
 //!
@@ -49,7 +51,7 @@ use torngat_proto::peer::v1::election_server::ElectionServer;
 use torngat_proto::peer::v1::replication_server::ReplicationServer;
 use torngat_proto::peer::v1::snapshot_server::SnapshotServer;
 
-use crate::auth::{Authority, Gate, Keeps};
+use crate::auth::{Authority, Gate, Keeps, Refusal};
 use crate::conn::{Connections, Counted};
 use crate::service::{Answers, ClusterService, PeerService};
 use crate::{
@@ -299,6 +301,7 @@ fn incoming(
         stats.clone(),
         limits.connection_check,
         age + limits.connection_age_grace,
+        limits.removed_grace,
     ));
     tokio::spawn(async move {
         loop {
@@ -471,9 +474,10 @@ const MIN_CONNECTION_CHECK: std::time::Duration = std::time::Duration::from_mill
 
 /// Every `every` (at least [`MIN_CONNECTION_CHECK`]), until the server has gone (`tx` closed),
 /// judges each established connection as the gate would judge its calls ([`Authority::keeps`])
-/// and closes those of which none would be taken (not a removed member's where it could not connect
-/// again, [`Keeps::ToHearRemoval`]); counted, and logged at info once a minute per
-/// cause and member. Also closes, without waiting for its calls, a connection older than `forced`
+/// and closes those of which none would be taken (a removed member's where it could not connect
+/// again once a call on it was refused as removed at least `every` ago, or `removed_grace` after
+/// it was first judged removed: [`Keeps::ToHearRemoval`], Q461 c); counted, and logged at info
+/// once a minute per cause and member. Also closes, without waiting for its calls, a connection older than `forced`
 /// (its age and grace: the server asked it to close at its age, and a call that has not ended by
 /// then is cut).
 async fn check_connections<T>(
@@ -483,6 +487,7 @@ async fn check_connections<T>(
     stats: Arc<Stats>,
     every: std::time::Duration,
     forced: std::time::Duration,
+    removed_grace: std::time::Duration,
 ) {
     let log = LogLimit::default();
     let every = every.max(MIN_CONNECTION_CHECK);
@@ -502,8 +507,12 @@ async fn check_connections<T>(
         }
         let certs: Vec<&[_]> = open.iter().map(|o| o.certs.as_slice()).collect();
         for (open, keeps) in open.iter().zip(authority.keeps(&certs).await) {
-            let Keeps::No(refusal, who) = keeps else {
-                continue;
+            let (refusal, who) = match keeps {
+                Keeps::No(refusal, who) => (refusal, who),
+                Keeps::ToHearRemoval(who) if open.close.removed_due(every, removed_grace) => {
+                    (Refusal::Removed, who)
+                }
+                _ => continue,
             };
             open.close.close();
             Stats::count(&stats.closed_connections);

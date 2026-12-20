@@ -271,7 +271,9 @@ pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
 /// judge a call ([`auth::Authority::keeps`]), and closes those of which no call would be taken: a
 /// member whose certificate ended, or a removed member on a listener that takes former addresses,
 /// holds a place at most this long after this replica knows it (#205 item 3, P205-Q4 a). On a
-/// listener that takes none, a removed member's connection is kept so that it hears its refusal.
+/// listener that takes none, a removed member's connection is kept until a call on it has been
+/// refused as removed (then closed at a check at least this long after the refusal), or
+/// [`REMOVED_GRACE`] without one (Q461 c).
 pub const CONNECTION_CHECK_EVERY: Duration = Duration::from_secs(5);
 /// The age at which a dialer replaces a connection it keeps, making the new one first and moving
 /// to it once it is up (so that no call waits for a handshake): a renewed certificate is on every
@@ -292,6 +294,10 @@ pub const MAX_CONNECTION_AGE: Duration = Duration::from_secs(2 * 60 * 60);
 /// longest call, a snapshot transfer of [`MAX_SNAPSHOT_BYTES`] at [`MIN_SNAPSHOT_RATE`] (64 s).
 /// Not jittered (gRFC A9).
 pub const CONNECTION_AGE_GRACE: Duration = Duration::from_secs(90);
+/// How long a removed member's connection is kept, on a listener that takes no former address,
+/// for a call on it to be refused as removed (it could not connect again there to hear it): past
+/// it, without such a call, it is closed at the next check (Q461 c, owner's decision).
+pub const REMOVED_GRACE: Duration = Duration::from_secs(60);
 /// TLS handshakes in progress at once from one address on the peer listener, among its
 /// [`MAX_HANDSHAKES`]: an honest member has at most a kept connection, its replacement, a probe
 /// and one meeting call in a handshake at once. One address taken on the segment then holds 4
@@ -335,6 +341,8 @@ pub struct Limits {
     pub connection_check: Duration,
     pub connection_age: Duration,
     pub connection_age_grace: Duration,
+    /// [`REMOVED_GRACE`].
+    pub removed_grace: Duration,
 }
 
 impl Limits {
@@ -357,6 +365,7 @@ impl Limits {
         connection_check: CONNECTION_CHECK_EVERY,
         connection_age: MAX_CONNECTION_AGE,
         connection_age_grace: CONNECTION_AGE_GRACE,
+        removed_grace: REMOVED_GRACE,
     };
 
     /// How long a snapshot transfer of `len` bytes may take in all.
