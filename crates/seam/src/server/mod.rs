@@ -11,7 +11,10 @@
 //! away (owner's decision Q413 a): a write or an operation runs to its end and holds its place
 //! until then; a read stops.
 //!
-//! The scheduling caller, its calls and its socket come after S2-4, which gives it its lists.
+//! A server serves one caller, the one of the handle it is given: the serving program's or, since
+//! S2-5d-3, the scheduling program's, with its own list of calls ([`SCHEDULING_CALLS`]: the store's
+//! shared calls and its four of its own) and its own bounds ([`crate::bounds::Bounds::of`]). The
+//! fence of its barriers and pinned writes is the handle's, as every rule.
 
 mod operations;
 mod socket;
@@ -43,9 +46,7 @@ use torngat_store::{ClusterUid, Key, Prefix, StoreError, Unconfirmed};
 
 pub use socket::{DIRECTORY_MODE, SOCKET_MODE, SOCKET_NAME, Socket};
 
-use crate::bounds::{
-    CALL_WITHIN, CALLS_IN_FLIGHT, FULL_READINGS, RUNNING, STREAMS, VIEWS, WATCHES,
-};
+use crate::bounds::{Bounds, CALL_WITHIN};
 use crate::wire::{self, Wire, WireError};
 use crate::{Caller, Seam, View};
 
@@ -104,9 +105,12 @@ pub const SERVING_CALLS: &[&[&str]] = &[
     ],
 ];
 
-/// The calls the scheduling program will make (`seam.proto`; its socket and its own calls come
-/// after S2-4): no serving-only call of `Store`, no operation.
-pub const SCHEDULING_CALLS: &[&[&str]] = &[SHARED_CALLS];
+/// The calls the scheduling program may make (`seam.proto`): the shared calls of `Store` and its
+/// four of its own (S2-5d-3), no serving-only call of `Store`, no operation.
+pub const SCHEDULING_CALLS: &[&[&str]] = &[
+    SHARED_CALLS,
+    store_calls!["LeadToken", "Barrier", "TransactIn", "VolumeKeyDestroyed"],
+];
 
 /// The calls a caller may make, by gRPC path.
 fn calls(caller: Caller) -> &'static [&'static [&'static str]] {
@@ -145,11 +149,12 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
-    fn new(socket: std::os::unix::net::UnixStream) -> Self {
+    /// A connection of a caller of `bounds`.
+    fn new(socket: std::os::unix::net::UnixStream, bounds: Bounds) -> Self {
         Self {
-            calls: Arc::new(Semaphore::new(CALLS_IN_FLIGHT)),
-            watches: Arc::new(Semaphore::new(WATCHES)),
-            views: Arc::new(Semaphore::new(VIEWS)),
+            calls: Arc::new(Semaphore::new(bounds.calls_in_flight)),
+            watches: Arc::new(Semaphore::new(bounds.watches)),
+            views: Arc::new(Semaphore::new(bounds.views)),
             written: Arc::new(tokio::sync::watch::Sender::new(0)),
             socket,
         }
@@ -260,8 +265,11 @@ pub struct Server {
     cluster: ClusterUid,
     ca_certificate_pem: String,
     calls: &'static [&'static [&'static str]],
+    /// Its caller's bounds.
+    bounds: Bounds,
     readings: Arc<Semaphore>,
-    /// The writes and operations running on the socket, of every connection ([`RUNNING`]).
+    /// The writes and operations running on the socket, of every connection
+    /// ([`Bounds::running`]).
     running: Arc<Semaphore>,
     /// `Backup.Make`'s place: one at a time ([`crate::bounds::BACKUPS`]).
     backups: Arc<Semaphore>,
@@ -274,6 +282,10 @@ pub struct Server {
     /// Tests: each watch waits here just before its store's watch is made.
     #[cfg(test)]
     pause_watch: Option<Arc<tests::Pause>>,
+    /// Tests: while it holds `true`, each watch's task sends no group of its own accord, only
+    /// those a mark drains.
+    #[cfg(test)]
+    hold_groups: Option<tokio::sync::watch::Receiver<bool>>,
     /// Tests: the queue of the last backup's answer, to see it dropped.
     #[cfg(test)]
     last_backup: Arc<std::sync::Mutex<std::sync::Weak<operations::Queue>>>,
@@ -301,6 +313,7 @@ impl Server {
         ca_certificate_pem: String,
     ) -> Self {
         let calls = calls(seam.caller());
+        let bounds = Bounds::of(seam.caller());
         Self {
             seam,
             source,
@@ -308,8 +321,9 @@ impl Server {
             cluster,
             ca_certificate_pem,
             calls,
-            readings: Arc::new(Semaphore::new(FULL_READINGS)),
-            running: Arc::new(Semaphore::new(RUNNING)),
+            bounds,
+            readings: Arc::new(Semaphore::new(bounds.full_readings)),
+            running: Arc::new(Semaphore::new(bounds.running())),
             backups: Arc::new(Semaphore::new(crate::bounds::BACKUPS)),
             stopping: tokio::sync::watch::Sender::new(false),
             conns: Conns::default(),
@@ -317,6 +331,8 @@ impl Server {
             call_within: CALL_WITHIN,
             #[cfg(test)]
             pause_watch: None,
+            #[cfg(test)]
+            hold_groups: None,
             #[cfg(test)]
             last_backup: Arc::default(),
         }
@@ -354,6 +370,14 @@ impl Server {
         self
     }
 
+    /// The same, each watch's task sending no group of its own accord while `hold` is `true`
+    /// (tests).
+    #[cfg(test)]
+    fn with_hold_groups(mut self, hold: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.hold_groups = Some(hold);
+        self
+    }
+
     /// The same, each watch waiting at `pause` before its store's watch is made (tests).
     #[cfg(test)]
     fn with_pause_watch(mut self, pause: Arc<tests::Pause>) -> Self {
@@ -388,6 +412,7 @@ impl Server {
         };
         let grace = self.grace;
         let call_within = self.call_within;
+        let bounds = self.bounds;
         let bound = socket.bound();
         let running = self.running.clone();
         let shared = Arc::new(self);
@@ -400,13 +425,13 @@ impl Server {
         let service = v1::store_server::StoreServer::new(Handler(shared))
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        let incoming = ReceiverStream::new(socket.incoming(conns.clone()));
+        let incoming = ReceiverStream::new(socket.incoming(conns.clone(), bounds));
         let serve = tonic::transport::Server::builder()
             .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
             .http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESETS))
             .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
             .timeout(call_within)
-            .max_concurrent_streams(STREAMS)
+            .max_concurrent_streams(bounds.streams())
             .layer(tower::layer::layer_fn(move |inner| Gated {
                 inner,
                 gate: gate.clone(),
@@ -430,13 +455,18 @@ impl Server {
                 .await
                 .unwrap_or(Ok(())),
         };
-        const { assert!(RUNNING <= u32::MAX as usize) };
-        if tokio::time::timeout_at(until, running.acquire_many(RUNNING as u32))
+        const {
+            assert!(
+                crate::bounds::SERVING.running() <= u32::MAX as usize
+                    && crate::bounds::SCHEDULING.running() <= u32::MAX as usize
+            )
+        };
+        if tokio::time::timeout_at(until, running.acquire_many(bounds.running() as u32))
             .await
             .is_err()
         {
             tracing::warn!(
-                running = RUNNING.saturating_sub(running.available_permits()),
+                running = bounds.running().saturating_sub(running.available_permits()),
                 "seam server stopped with writes or operations still running: they end on their own"
             );
         }
@@ -553,7 +583,7 @@ fn stream(pages: Vec<v1::RowsPage>, place: OwnedSemaphorePermit) -> Response<Pag
 }
 
 impl Server {
-    /// A place among the writes and operations running on the socket ([`RUNNING`]).
+    /// A place among the writes and operations running on the socket ([`Bounds::running`]).
     fn running(&self) -> Result<OwnedSemaphorePermit, Status> {
         place(&self.running, "writes and operations running")
     }
@@ -656,10 +686,21 @@ fn view_state(view: &View, records: &Records, stopped: bool) -> v1::ViewState {
 impl v1::store_server::Store for Handler {
     async fn describe(
         &self,
-        _: Request<v1::DescribeRequest>,
+        r: Request<v1::DescribeRequest>,
     ) -> Result<Response<v1::Description>, Status> {
+        // The client ends on a caller other than the one it is; the server answers its own.
+        let asked = Caller::from_wire(r.into_inner().caller).map_err(invalid)?;
+        let caller = self.0.seam.caller();
+        if asked != caller {
+            tracing::warn!(
+                ?asked,
+                ?caller,
+                "a client of another caller asked this seam socket"
+            );
+        }
         let view = self.view();
         Ok(Response::new(v1::Description {
+            caller: caller.to_wire(),
             id: view.id(),
             cluster: self.0.cluster.to_wire(),
             node: self.0.seam.node().map(ToString::to_string),
@@ -838,6 +879,8 @@ impl v1::store_server::Store for Handler {
                         view: self.view(),
                         stopping: self.0.stopping.subscribe(),
                         _place: place,
+                        #[cfg(test)]
+                        hold_groups: self.0.hold_groups.clone(),
                     }
                     .run(),
                 );
@@ -953,5 +996,78 @@ impl v1::store_server::Store for Handler {
             }
         };
         Ok(stream(pages, place))
+    }
+
+    async fn lead_token(
+        &self,
+        r: Request<v1::LeadTokenRequest>,
+    ) -> Result<Response<v1::LeadAnswer>, Status> {
+        let place = place(&conn(&r)?.calls, "calls")?;
+        use v1::lead_answer::Answer;
+        let answer = match self.0.seam.lead_token().await {
+            Ok(lead) => Answer::Lead(lead.to_wire()),
+            Err(e) => Answer::Failed(e.to_wire()),
+        };
+        Ok(holding(
+            v1::LeadAnswer {
+                answer: Some(answer),
+            },
+            place,
+        ))
+    }
+
+    /// Runs to its end as a write does ([`Server::to_its_end`]); it changes no key, so it marks
+    /// no watch.
+    async fn barrier(
+        &self,
+        r: Request<v1::BarrierRequest>,
+    ) -> Result<Response<v1::BarrierAnswer>, Status> {
+        let conn = conn(&r)?;
+        let fence = wire::required(r.into_inner().fence, "a barrier's fence").map_err(invalid)?;
+        let seam = self.0.seam.clone();
+        self.0
+            .to_its_end(&conn, async move {
+                use v1::barrier_answer::Answer;
+                v1::BarrierAnswer {
+                    answer: Some(match seam.barrier(fence).await {
+                        Ok(index) => Answer::Index(index),
+                        Err(e) => Answer::Failed(e.to_wire()),
+                    }),
+                }
+            })
+            .await
+    }
+
+    async fn transact_in(
+        &self,
+        r: Request<v1::TransactInRequest>,
+    ) -> Result<Response<v1::WriteAnswer>, Status> {
+        let conn = conn(&r)?;
+        let (lead, fence, txn) = wire::transact_in_from_wire(r.into_inner()).map_err(invalid)?;
+        let seam = self.0.seam.clone();
+        self.write(
+            &conn,
+            async move { seam.transact_in(&lead, fence, txn).await },
+        )
+        .await
+    }
+
+    async fn volume_key_destroyed(
+        &self,
+        r: Request<v1::VolumeKeyDestroyedRequest>,
+    ) -> Result<Response<v1::VolumeKeyDestroyedAnswer>, Status> {
+        let place = place(&conn(&r)?.calls, "calls")?;
+        let volume = uuid::Uuid::from_wire(r.into_inner().volume).map_err(invalid)?;
+        use v1::volume_key_destroyed_answer::Answer;
+        let answer = match self.0.seam.volume_key_destroyed(volume).await {
+            Ok(destroyed) => Answer::Destroyed(destroyed),
+            Err(e) => Answer::Failed(e.to_wire()),
+        };
+        Ok(holding(
+            v1::VolumeKeyDestroyedAnswer {
+                answer: Some(answer),
+            },
+            place,
+        ))
     }
 }

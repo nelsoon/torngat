@@ -26,7 +26,10 @@ use crate::codec::BoundedDecoder;
 /// operation (#144 S2-5c).
 /// 4: the eight operations of member records, administrator keys and the level's hold; the store
 /// named in every call; `Describe` says whether the operations that sign are there (#144 S2-5d).
-pub const SEAM_PROTOCOL: u32 = 4;
+/// 5: the scheduling caller's four calls (its lead, a barrier and a write pinned to the lead, each
+/// of the last two with its fence, and whether a volume's key was destroyed); `Describe` names
+/// the caller on both sides (#144 S2-5d-3).
+pub const SEAM_PROTOCOL: u32 = 5;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
@@ -141,6 +144,10 @@ bounds! {
     MemberEndWaitRequest => FRAME,
     AdminKeysReplaceRequest => FRAME,
     LevelHoldRequest => FRAME,
+    LeadTokenRequest => FRAME,
+    BarrierRequest => FRAME,
+    TransactInRequest => MAX_STORED_BYTES + FRAME,
+    VolumeKeyDestroyedRequest => FRAME,
     // Answers.
     Description => FRAME,
     GetAnswer => MAX_STORED_BYTES + FRAME,
@@ -164,6 +171,9 @@ bounds! {
     MemberRenewAnswer => FRAME,
     MemberEndWaitAnswer => FRAME,
     LevelAnswer => FRAME,
+    LeadAnswer => FRAME,
+    BarrierAnswer => FRAME,
+    VolumeKeyDestroyedAnswer => FRAME,
 }
 
 /// prost's codec, with [`max_bytes`] checked before decoding: the codec of the seam's services.

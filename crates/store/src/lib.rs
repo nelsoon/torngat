@@ -1653,6 +1653,26 @@ impl std::fmt::Debug for LocalRead {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LeadToken(openraft::alias::CommittedLeaderIdOf<TypeConfig>);
 
+impl LeadToken {
+    /// Its two parts, the term and the replica's Raft id: the whole of it (openraft's
+    /// `leader_id_adv`, whose committed leader id is the leader id), for the seam's socket
+    /// (#144 S2-5d-3).
+    pub fn parts(&self) -> (u64, NodeId) {
+        (self.0.term, self.0.node_id)
+    }
+
+    /// The token of `term` and `node` ([`LeadToken::parts`]). A token made from parts is no
+    /// capability: it only pins a write ([`Store::transact_in`]), which is refused (`NotLeader`)
+    /// unless it is the replica's committed leader id, that is, the real lead: a lead from parts is
+    /// never more than [`Store::lead_token`] gives.
+    pub fn from_parts(term: u64, node: NodeId) -> Self {
+        Self(openraft::impls::leader_id_adv::LeaderId {
+            term,
+            node_id: node,
+        })
+    }
+}
+
 /// Shows the term and the replica: neither is secret.
 impl std::fmt::Debug for LeadToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

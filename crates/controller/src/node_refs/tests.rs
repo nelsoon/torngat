@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use torngat_api::Scope;
 use torngat_proto::v1::Kind as K;
-use torngat_store::Precondition;
+use torngat_store::{Precondition, Store};
 
 use super::*;
 use crate::Controller;
@@ -301,8 +301,8 @@ async fn a_reference_without_a_node_uid_is_on_no_node_and_says_so() {
         &pool("p-gone", Some(old())),
     )
     .await;
-    crate::disks::disks_once(&ctl).await.unwrap();
-    crate::storage::storage_once(&ctl).await.unwrap();
+    crate::disks::disks_once(&ctl.sched).await.unwrap();
+    crate::storage::storage_once(&ctl.sched).await.unwrap();
     let message = async |key: Key| -> (Option<String>, Value) {
         let v: Value =
             serde_json::from_slice(&store.get(&key).await.unwrap().unwrap().value).unwrap();
@@ -355,8 +355,8 @@ async fn a_reference_whose_node_record_does_not_decode_is_neither_on_it_nor_gone
         }),
     )
     .await;
-    crate::disks::disks_once(&ctl).await.unwrap();
-    crate::storage::storage_once(&ctl).await.unwrap();
+    crate::disks::disks_once(&ctl.sched).await.unwrap();
+    crate::storage::storage_once(&ctl.sched).await.unwrap();
     for key in [ikey("a"), pool] {
         let v: Value =
             serde_json::from_slice(&store.get(&key).await.unwrap().unwrap().value).unwrap();

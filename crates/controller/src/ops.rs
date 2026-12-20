@@ -18,10 +18,12 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::operation::{Operation, OperationError};
-use torngat_store::{Condition, Key, Operation as Write, Precondition, StoreError, Transaction};
+use torngat_store::{
+    Condition, Key, Kv, Operation as Write, Precondition, StoreError, Transaction,
+};
 
 use crate::scheduler::ScheduleError;
-use crate::{Controller, keys};
+use crate::{Sched, keys};
 
 /// Most completions in flight on a pass (#157 PR B2): a window of their own, never the
 /// placements' (whose gate means "every placement call ended"). The lab run of #157 picks it.
@@ -70,10 +72,10 @@ const TRIES: usize = 8;
 
 /// Writes the operation as done (creating it if missing). Idempotent. Whether it is done now:
 /// `false` if other writers kept it from being written (the next pass tries again).
-pub(crate) async fn finish(ctl: &Controller, op: Operation) -> Result<bool, ScheduleError> {
+pub(crate) async fn finish(kv: &impl Kv, op: Operation) -> Result<bool, ScheduleError> {
     let key = keys::operation(op.id)?;
     for _ in 0..TRIES {
-        let cur = ctl.store.get(&key).await?;
+        let cur = kv.get(&key).await?;
         let pre = match &cur {
             Some(v) => {
                 let existing: Operation = serde_json::from_slice(&v.value)?;
@@ -84,11 +86,7 @@ pub(crate) async fn finish(ctl: &Controller, op: Operation) -> Result<bool, Sche
             }
             None => Precondition::Absent,
         };
-        match ctl
-            .store
-            .put(key.clone(), serde_json::to_vec(&op)?, pre)
-            .await
-        {
+        match kv.put(key.clone(), serde_json::to_vec(&op)?, pre).await {
             Ok(_) => return Ok(true),
             Err(StoreError::PreconditionFailed { .. }) => continue,
             Err(e) => return Err(e.into()),
@@ -98,8 +96,8 @@ pub(crate) async fn finish(ctl: &Controller, op: Operation) -> Result<bool, Sche
 }
 
 /// Whether the operation `id` is recorded as done.
-pub(crate) async fn is_done(ctl: &Controller, id: uuid::Uuid) -> Result<bool, ScheduleError> {
-    Ok(match ctl.store.get(&keys::operation(id)?).await? {
+pub(crate) async fn is_done(kv: &impl Kv, id: uuid::Uuid) -> Result<bool, ScheduleError> {
+    Ok(match kv.get(&keys::operation(id)?).await? {
         Some(v) => serde_json::from_slice::<Operation>(&v.value)?.done,
         None => false,
     })
@@ -124,9 +122,9 @@ pub(crate) fn scan_due(
 /// every completion ended. Tests only: since #157 PR B2 the scheduler's loop completes them from
 /// its view, and nothing else does.
 #[cfg(test)]
-pub(crate) async fn complete_operations_once(ctl: &Controller) -> Result<usize, ScheduleError> {
-    let rows = crate::scheduler::list_all(&ctl.store, &keys::all_instances()?).await?;
-    match Completions::start(ctl, scan_due(rows)).end().await {
+pub(crate) async fn complete_operations_once(s: &Sched) -> Result<usize, ScheduleError> {
+    let rows = crate::scheduler::list_all(&s.seam, &keys::all_instances()?).await?;
+    match Completions::start(s, scan_due(rows)).end().await {
         (_, Some(e)) => Err(e),
         (n, None) => Ok(n),
     }
@@ -143,17 +141,17 @@ impl Completions {
     /// one wave, one timeout, and not one per wave; they are due again at the next pass. An error
     /// of one completion's own (a record that does not parse, a bad key) fails only that one and
     /// closes nothing (round 2), as it would fail the same way at every pass.
-    pub(crate) fn start(ctl: &Controller, due: Vec<(Key, u64, Arc<Instance>)>) -> Self {
+    pub(crate) fn start(s: &Sched, due: Vec<(Key, u64, Arc<Instance>)>) -> Self {
         let window = Arc::new(Semaphore::new(COMPLETE_WINDOW));
         let mut set = JoinSet::new();
         for (key, rev, inst) in due {
-            let (ctl, window) = (ctl.clone(), window.clone());
+            let (seam, window) = (s.seam.clone(), window.clone());
             set.spawn(async move {
                 // Closed: an earlier one failed.
                 let Ok(_permit) = window.clone().acquire_owned().await else {
                     return Ok(false);
                 };
-                let done = complete_due(&ctl, (key, rev), &inst).await;
+                let done = complete_due(&seam, (key, rev), &inst).await;
                 // A store error: an unknown answer arrives as one too (`store_outcome`).
                 if let Err(ScheduleError::Store(_)) = done {
                     window.close();
@@ -185,7 +183,7 @@ impl Completions {
 /// Completes the due operation of `inst`, read at `rev` under `key` ([`complete`]). Whether it
 /// was written.
 async fn complete_due(
-    ctl: &Controller,
+    kv: &impl Kv,
     at: (Key, u64),
     inst: &Instance,
 ) -> Result<bool, ScheduleError> {
@@ -202,7 +200,7 @@ async fn complete_due(
     let mut inst = inst.clone();
     inst.status.pending_operation = None;
     inst.metadata.etag = None;
-    complete(ctl, at, &inst, &op).await
+    complete(kv, at, &inst, &op).await
 }
 
 /// Writes `op` done (creating it if the API server has not written it yet) and `inst`, its link
@@ -212,7 +210,7 @@ async fn complete_due(
 /// is not written again. Whether it was written: `false` if the instance changed (the next pass
 /// sees it again) or other writers kept changing the operation.
 async fn complete(
-    ctl: &Controller,
+    kv: &impl Kv,
     (key, rev): (Key, u64),
     inst: &Instance,
     op: &Operation,
@@ -220,7 +218,7 @@ async fn complete(
     let op_key = keys::operation(op.id)?;
     let (inst, op) = (serde_json::to_vec(inst)?, serde_json::to_vec(op)?);
     for _ in 0..TRIES {
-        let (read, done) = match ctl.store.get(&op_key).await? {
+        let (read, done) = match kv.get(&op_key).await? {
             Some(v) => (
                 Condition::Revision {
                     key: op_key.clone(),
@@ -249,11 +247,7 @@ async fn complete(
             key: key.clone(),
             revision: rev,
         };
-        match ctl
-            .store
-            .transact(Transaction::new(vec![at, read], writes))
-            .await
-        {
+        match kv.transact(Transaction::new(vec![at, read], writes)).await {
             Ok(_) => return Ok(true),
             // The instance changed: the next pass.
             Err(StoreError::ConditionFailed { failed })
@@ -277,6 +271,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::Controller;
     use crate::node_index::tests::{ikey, instance, store};
 
     /// Instance `vm`, running on `n1` as its node reported, its create's operation `op` pending.
@@ -322,7 +317,11 @@ mod tests {
                 .await
                 .unwrap();
             let writes = store.op_counts().1;
-            assert_eq!(complete_operations_once(&ctl).await.unwrap(), 1, "{stored}");
+            assert_eq!(
+                complete_operations_once(ctl.sched()).await.unwrap(),
+                1,
+                "{stored}"
+            );
             assert_eq!(store.op_counts().1 - writes, 1, "{stored}");
             let op = store.get(&okey).await.unwrap().unwrap();
             assert!(serde_json::from_slice::<Operation>(&op.value).unwrap().done);
@@ -330,7 +329,7 @@ mod tests {
             let inst: Instance = serde_json::from_slice(&inst.value).unwrap();
             assert_eq!(inst.status.pending_operation, None, "{stored}");
             let writes = store.op_counts().1;
-            assert_eq!(complete_operations_once(&ctl).await.unwrap(), 0);
+            assert_eq!(complete_operations_once(ctl.sched()).await.unwrap(), 0);
             assert_eq!(store.op_counts().1, writes, "{stored}: nothing more");
             store.shutdown().await.unwrap();
         }
@@ -361,7 +360,11 @@ mod tests {
             .put(ikey("vm"), running(id), Precondition::None)
             .await
             .unwrap();
-        assert!(!complete(&ctl, (ikey("vm"), rev), &inst, &op).await.unwrap());
+        assert!(
+            !complete(&ctl.sched().seam, (ikey("vm"), rev), &inst, &op)
+                .await
+                .unwrap()
+        );
         let okey = keys::operation(id).unwrap();
         assert!(store.get(&okey).await.unwrap().is_none());
         let now = store.get(&ikey("vm")).await.unwrap().unwrap();

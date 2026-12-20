@@ -432,7 +432,10 @@ async fn leadership_moves_while_instances_are_placed_and_each_is_placed_once() {
 }
 
 /// A controller that is not the leader runs no round of its scheduler: its store is asked for no
-/// read and no write (its confirmation reads no key), while the leader's scheduler places.
+/// read and no write (its confirmation reads no key), while the leader's scheduler places. Since
+/// #144 S2-4b `run_scheduler` starts three loops, each with its own confirmation: the scheduling
+/// round, the scheduler's own loop, and the controller's own loop (`housekeeping::run`); none of
+/// them reads or writes here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_runs_no_leader_only_work() {
     let mut three = Three::form().await;
@@ -476,7 +479,7 @@ async fn a_member_that_does_not_lead_writes_no_reachability() {
     let at = (led + Duration::from_secs(600), OffsetDateTime::now_utc());
     let before = follower.op_counts().1;
     let ctl = Controller::new(follower.clone(), platform_key.clone());
-    let r = reachability_once(&ctl, led, at).await;
+    let r = reachability_once(ctl.sched(), led, at).await;
     assert!(
         matches!(
             r,
@@ -492,7 +495,7 @@ async fn a_member_that_does_not_lead_writes_no_reachability() {
     assert_eq!(stored["status"]["reachability"]["state"], "online");
     // The same pass on the leader writes it.
     let ctl = Controller::new(leader.clone(), platform_key);
-    assert_eq!(reachability_once(&ctl, led, at).await.unwrap(), 1);
+    assert_eq!(reachability_once(ctl.sched(), led, at).await.unwrap(), 1);
     three.stop().await;
 }
 

@@ -50,7 +50,9 @@ async fn state(e: &Env, node: &str) -> Option<ReachabilityState> {
 /// One pass of `ctl` as the leader at `at` (and the wall clock `wall`), having led since `led`:
 /// how many records it wrote.
 async fn pass_of(ctl: &Controller, led: Instant, at: Instant, wall: OffsetDateTime) -> usize {
-    reachability_once(ctl, led, (at, wall)).await.unwrap()
+    reachability_once(ctl.sched(), led, (at, wall))
+        .await
+        .unwrap()
 }
 
 /// [`pass_of`] by the test's controller, at the wall clock's now.
@@ -241,7 +243,8 @@ fn the_offline_threshold_is_three_times_the_agents_longest_wait() {
 
 /// Spec 5.5: no decision reads `status.reachability`. Outside comments, only these files name it:
 /// its type (`api/src/node.rs`), the view (`api/src/node/health.rs`, in `shown_health` alone), the
-/// leader's pass and its wiring (`crates/controller/src/reachability.rs`, `lib.rs`), `Register`,
+/// leader's pass and its wiring (`crates/controller/src/reachability.rs`, `lib.rs`, and since #144
+/// S2-4b `sched.rs`, the scheduling round that runs it), `Register`,
 /// which writes it (`service.rs`, in `register` alone), the agent's report, which leaves it out
 /// (`inventory.rs`), and the CLI's column (`output.rs`). Test files are not scanned. A source check:
 /// a signal, not a proof.
@@ -253,6 +256,7 @@ fn reachability_decides_nothing() {
         "api/src/node/health.rs",
         "crates/controller/src/reachability.rs",
         "crates/controller/src/lib.rs",
+        "crates/controller/src/sched.rs",
         "crates/controller/src/service.rs",
         "crates/agent/src/inventory.rs",
         "crates/cli/src/output.rs",

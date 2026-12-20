@@ -6,20 +6,27 @@
 //! answer was lost is in the view behind the barrier or never lands.
 //!
 //! The order is the table's own: a run is older because the table saw a later one, not by any
-//! number the scheduler chose, and the lead token plays no part. One table per handle made by
-//! [`crate::Seam::scheduling`]; its clones share it. Limits: one scheduling handle per store per
-//! process is assumed (two would have two tables); the last [`REMEMBERED_RUNS`] runs replaced are
-//! remembered, an older one is taken for a new run; the table is memory and does not outlive the
-//! controller program, whose log orders what it sent.
+//! number the scheduler chose, and the lead token plays no part. One table per store in a process
+//! ([`Table::of`], #144 S2-4b): every handle [`crate::Seam::scheduling`] makes on a store while
+//! another lives shares it, clones and handles made apart alike. Limits: the last
+//! [`REMEMBERED_RUNS`] runs replaced are remembered, an older one is taken for a new run; the table
+//! is memory and does not outlive the controller program, whose log orders what it sent, nor the
+//! last handle of its store.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tokio::sync::watch;
 use tokio::time::Instant;
 use torngat_store::StoreError;
 use uuid::Uuid;
 
-/// One run of the scheduling code: made once when its loop starts. Not a secret.
+/// One run of the scheduling code: made once per controller value (`torngat_controller::Sched::new`,
+/// in `Controller::new`, #144 S2-4b), not each time its loops start. Safe because the view
+/// numbers of one run only grow, across its loops' restarts and leads alike (the clones of its
+/// context share one counter), so a later barrier of the same run is never an older view; and a
+/// second controller value on the same store makes a new run, which fences the first's. Not a
+/// secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Run(Uuid);
 
@@ -27,6 +34,17 @@ impl Run {
     /// A new run: a random (v4) uuid, as the repo's uids.
     pub fn new() -> Self {
         Self(Uuid::new_v4())
+    }
+
+    /// The run of id `id`, as the seam's socket carries it (`torngat_seam::wire`): a run made up
+    /// only fences the scheduling caller's own placements.
+    pub(crate) fn from_uuid(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    /// Its id, for the seam's socket.
+    pub(crate) fn uuid(self) -> Uuid {
+        self.0
     }
 }
 
@@ -71,6 +89,33 @@ pub(crate) struct Table(watch::Sender<State>);
 impl Default for Table {
     fn default() -> Self {
         Self(watch::Sender::new(State::default()))
+    }
+}
+
+/// The tables of the process, each by the store it fences: a store is known by its Raft's
+/// settings, one `Arc` that every clone of the store shares and no other store does. Both are
+/// held weakly: an entry whose table is gone is dropped, and a weak hold keeps the settings'
+/// allocation, so its address cannot name another store while the entry is here.
+type Tables = Vec<(Weak<openraft::Config>, Weak<Table>)>;
+
+static TABLES: Mutex<Tables> = Mutex::new(Vec::new());
+
+impl Table {
+    /// The table of `store` in this process: the one a live scheduling handle of it holds, or a
+    /// new one, then held for it.
+    pub(crate) fn of(store: &torngat_store::Store) -> Arc<Table> {
+        let key = store.raft().config();
+        let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
+        tables.retain(|(_, t)| t.strong_count() > 0);
+        let held = tables
+            .iter()
+            .find(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(key)))
+            .and_then(|(_, t)| t.upgrade());
+        held.unwrap_or_else(|| {
+            let table = Arc::new(Table::default());
+            tables.push((Arc::downgrade(key), Arc::downgrade(&table)));
+            table
+        })
     }
 }
 
@@ -187,6 +232,12 @@ impl Table {
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.0.borrow().in_flight.values().sum()
+    }
+
+    /// The pair of the last barrier taken (tests).
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> Option<Fence> {
+        self.0.borrow().current
     }
 }
 
