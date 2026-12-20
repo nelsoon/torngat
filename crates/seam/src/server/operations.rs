@@ -17,8 +17,9 @@
 //! Its answer's head is sent at once and its parts as the backup is made
 //! ([`crate::bounds::BACKUP_PARTS_QUEUED`] queued at most), so that the call's time bound, which
 //! ends at the head, does not cut a backup; it runs to its end when its caller went away. A part
-//! not queued, or the last parts not taken from the queue, within that bound (a caller that does
-//! not read) end the sending: the parts queued are dropped, the answer ends when it is next read
+//! not queued within that bound, or the last parts not taken from the queue within that bound
+//! more (each part has its own: no bound on the whole; a caller that does not read), end the
+//! sending: the parts queued are dropped, the answer ends when it is next read
 //! (or at once, if it is being read), and the task gives the places back. The answer holds only
 //! a place among its connection's calls until it is dropped, so that answers left unread are
 //! bounded with the calls in flight.

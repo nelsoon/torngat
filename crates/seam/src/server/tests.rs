@@ -2333,9 +2333,10 @@ async fn an_operation_keeps_its_places_after_its_caller_went_away() {
 }
 
 /// F4, H4: `Backup.Make` answers its head at once and its parts as the backup is made, so that
-/// the call's time bound (300 ms here) does not cut a backup that takes longer; it holds a full
-/// reading's place and a running call's while it is made and after, while its parts wait to be
-/// taken, not only until it is made; then the places are given back.
+/// the call's time bound (2 s here, so that a part waits well within it) does not cut a backup
+/// that takes longer; it holds a full reading's place and a running call's while it is made and
+/// after, while its parts wait to be taken, not only until it is made; then the places are given
+/// back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_is_sent_as_it_is_made_and_holds_a_full_reading_until_its_last_part() {
     let chunk = torngat_proto::seam::MAX_BACKUP_CHUNK;
@@ -2350,7 +2351,7 @@ async fn a_backup_is_sent_as_it_is_made_and_holds_a_full_reading_until_its_last_
     });
     let s = serve(With {
         ops: Some(f.clone()),
-        call_within: Some(Duration::from_millis(300)),
+        call_within: Some(Duration::from_secs(2)),
         ..Default::default()
     })
     .await;
@@ -2365,7 +2366,7 @@ async fn a_backup_is_sent_as_it_is_made_and_holds_a_full_reading_until_its_last_
     .into_inner();
     pause.reached.notified().await;
     // Past the call's time bound, still being made: one full reading's place taken.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(2300)).await;
     assert_eq!(s.readings.available_permits(), FULL_READINGS - 1);
     pause.go.add_permits(1);
     eventually(async || f.ended() == 1).await;

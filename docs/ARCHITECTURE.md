@@ -1260,8 +1260,9 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   full readings until its last part has left the server's queue for the transport. Its head is
   sent at once and its parts as the backup is made (2 queued and 1 being sent at most), so the
   call's 30 s does not cut a backup, and the server holds the sealed backup once, not a second
-  copy in parts. The places are the backup's task's alone: a part not queued, or the last parts
-  not taken, within 30 s (a caller that does not read, also of a small backup), a caller gone or
+  copy in parts. The places are the backup's task's alone: a part not queued within 30 s, or the
+  last parts not taken within 30 s more (each part has its own 30 s, the whole backup no bound;
+  a caller that does not read, also of a small backup), a caller gone or
   a backup that panics ends the task, which drops the parts queued, ends the answer (at once if
   it is being read) and gives the places back; the answer itself holds only a place among its
   connection's calls until it is dropped. The server's HTTP/2 limits are the

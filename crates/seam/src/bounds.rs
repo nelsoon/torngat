@@ -44,9 +44,10 @@ pub const BACKUPS: usize = 1;
 
 /// A backup's parts queued to be sent: the server sends the answer's head at once and the parts
 /// as the backup is made, so that it holds the sealed backup and at most these parts and one
-/// more being sent besides, not a second copy of it. A part not queued, or the last parts not
-/// taken from the queue, within [`CALL_WITHIN`] end the sending: the parts queued are dropped
-/// and the backup's places are given back.
+/// more being sent besides, not a second copy of it. A part not queued within [`CALL_WITHIN`],
+/// or the last parts not taken from the queue within [`CALL_WITHIN`] more, end the sending (the
+/// bound is each part's, not the whole backup's): the parts queued are dropped and the backup's
+/// places are given back.
 pub const BACKUP_PARTS_QUEUED: usize = 2;
 
 /// The time a call has to answer, as the control endpoint's (`crates/controller/src/lib.rs`). A
