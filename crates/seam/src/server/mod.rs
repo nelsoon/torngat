@@ -246,6 +246,9 @@ pub struct Server {
     /// Tests: each watch waits here just before its store's watch is made.
     #[cfg(test)]
     pause_watch: Option<Arc<tests::Pause>>,
+    /// Tests: the queue of the last backup's answer, to see it dropped.
+    #[cfg(test)]
+    last_backup: Arc<std::sync::Mutex<std::sync::Weak<operations::Queue>>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -283,6 +286,8 @@ impl Server {
             call_within: CALL_WITHIN,
             #[cfg(test)]
             pause_watch: None,
+            #[cfg(test)]
+            last_backup: Arc::default(),
         }
     }
 
@@ -296,6 +301,12 @@ impl Server {
     #[cfg(test)]
     fn places(&self) -> (Arc<Semaphore>, Arc<Semaphore>) {
         (self.running.clone(), self.readings.clone())
+    }
+
+    /// Where the queue of its last backup's answer is kept, for a test to see it dropped.
+    #[cfg(test)]
+    fn last_backup(&self) -> Arc<std::sync::Mutex<std::sync::Weak<operations::Queue>>> {
+        self.last_backup.clone()
     }
 
     /// The same, with `grace` in place of [`CALL_WITHIN`] once it stops (tests).
@@ -382,8 +393,8 @@ impl Server {
                 .await
                 .unwrap_or(Ok(())),
         };
-        let all = u32::try_from(RUNNING).unwrap_or(u32::MAX);
-        if tokio::time::timeout_at(until, running.acquire_many(all))
+        const { assert!(RUNNING <= u32::MAX as usize) };
+        if tokio::time::timeout_at(until, running.acquire_many(RUNNING as u32))
             .await
             .is_err()
         {

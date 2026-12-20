@@ -92,6 +92,8 @@ struct Served {
     /// The server's places among the running calls ([`RUNNING`]) and the full readings.
     running: Arc<Semaphore>,
     readings: Arc<Semaphore>,
+    /// The queue of the server's last backup's answer.
+    last_backup: Arc<std::sync::Mutex<std::sync::Weak<operations::Queue>>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
 }
@@ -180,6 +182,7 @@ async fn serve(with: With) -> Served {
     }
     let conns = server.conns();
     let (running, readings) = server.places();
+    let last_backup = server.last_backup();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(server.serve(socket, async {
         let _ = stopped.await;
@@ -192,6 +195,7 @@ async fn serve(with: With) -> Served {
         conns,
         running,
         readings,
+        last_backup,
         stop: Some(stop),
         task,
     }
@@ -2424,7 +2428,9 @@ async fn a_backup_whose_caller_went_away_runs_to_its_end() {
 }
 /// A backup whose caller keeps its stream open and never reads it gives its places back (the
 /// one backup, the full reading, the running call) once a part has waited longer than a call may
-/// (300 ms here), not when the connection drops: the next backup is made meanwhile.
+/// (300 ms here), not when the connection drops: the next backup is made meanwhile. Its queue
+/// (the parts waiting) is dropped then too; the answer still holds its place among its
+/// connection's calls until the caller drops it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_not_read_gives_its_places_back_within_the_call_s_bound() {
     use crate::BackupOperations as _;
@@ -2450,11 +2456,22 @@ async fn a_backup_not_read_gives_its_places_back_within_the_call_s_bound() {
         s.readings.available_permits() == FULL_READINGS && s.running.available_permits() == RUNNING
     })
     .await;
+    let queue = s
+        .last_backup
+        .lock()
+        .unwrap()
+        .upgrade()
+        .expect("the answer, kept");
+    assert!(
+        queue.lock().unwrap().is_none(),
+        "the parts waiting are kept"
+    );
+    assert_eq!(free_calls(&s), [CALLS_IN_FLIGHT - 1]);
     let c = s.client().await;
     assert_eq!(
         c.make_backup().await.unwrap(),
         Some(crate::SealedBackup::new(sealed))
     );
-    drop((unread, ops));
+    drop((unread, ops, queue));
     s.stop().await;
 }

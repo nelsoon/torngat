@@ -22,7 +22,8 @@ use crate::codec::BoundedDecoder;
 /// 2: zero counts and times as the store takes them, the callers' split enforced per call, the
 /// server's marks after a write (#144 S2-5b).
 /// 3: the operations served: run to their end, refusals inside the answer only, one backup at a
-/// time with the second answered `conflict` (#144 S2-5c).
+/// time with the second answered `conflict` and streamed as it is made, no mark after an
+/// operation (#144 S2-5c).
 pub const SEAM_PROTOCOL: u32 = 3;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
