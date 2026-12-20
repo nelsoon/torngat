@@ -114,7 +114,7 @@ impl Counters {
         c.fetch_add(n, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn get(c: &AtomicU64) -> u64 {
         c.load(Ordering::Relaxed)
     }
@@ -959,9 +959,15 @@ impl NodeIndex {
             .is_some()
     }
 
+    /// How many streams were ended with "compare again" (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn compares_ordered(&self) -> u64 {
+        Counters::get(&self.shared.counters.compare_again)
+    }
+
     /// The `seq` of the last message of `node`'s open stream, if no change is queued on it (none
     /// without a stream). Tests: when to stop waiting for messages.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn quiet_seq(&self, node: &Name) -> Option<u64> {
         let st = self.shared.read();
         let slot = st.sync.slots.get(node)?;

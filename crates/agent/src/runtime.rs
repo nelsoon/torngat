@@ -79,7 +79,8 @@ pub trait Runtime: Send + Sync + 'static {
 /// In-memory runtime for tests: the running instances and the disks each started with, the
 /// instances whose state it keeps (every one started, until [`Runtime::forget`] drops it), and how
 /// many times each was started and a stop of it was tried (failed ones count). Instances named `fail-*` fail to start, and those named
-/// `nostop-*` fail to stop (they run on).
+/// `nostop-*` fail to stop (they run on). A test may hold its starts and stops ([`Self::hold_starts`],
+/// [`Self::hold_stops`]) and count the agent's passes over its instances ([`Self::looks`]).
 #[derive(Debug, Clone, Default)]
 pub struct FakeRuntime(
     Arc<Mutex<BTreeMap<Uuid, Vec<Disk>>>>,
@@ -87,9 +88,59 @@ pub struct FakeRuntime(
     Arc<Mutex<BTreeMap<Uuid, u32>>>,
     Arc<Mutex<std::collections::BTreeSet<Uuid>>>,
     Arc<Mutex<BTreeMap<Uuid, u32>>>,
+    Arc<FakeHolds>,
 );
 
+/// What a test holds of a [`FakeRuntime`], and what it counts.
+#[derive(Debug, Default)]
+pub struct FakeHolds {
+    /// While set, a start, or a stop, waits for a permit (taken for good) before it does anything
+    /// but count.
+    starts: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    stops: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Starts and stops that wait for a permit now.
+    holding: std::sync::atomic::AtomicUsize,
+    /// Calls of [`Runtime::running`]: one per pass over the instances.
+    looks: std::sync::atomic::AtomicU64,
+}
+
+impl FakeHolds {
+    async fn wait(&self, hold: &Mutex<Option<Arc<tokio::sync::Semaphore>>>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let hold = hold.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hold) = hold {
+            self.holding.fetch_add(1, SeqCst);
+            if let Ok(p) = hold.acquire().await {
+                p.forget();
+            }
+            self.holding.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
 impl FakeRuntime {
+    /// From now on, each start waits for a permit of `hold` (its count of starts moves once it
+    /// started).
+    pub fn hold_starts(&self, hold: Arc<tokio::sync::Semaphore>) {
+        *self.5.starts.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
+    }
+
+    /// From now on, each stop waits for a permit of `hold`, after its count of stops moved.
+    pub fn hold_stops(&self, hold: Arc<tokio::sync::Semaphore>) {
+        *self.5.stops.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
+    }
+
+    /// How many starts and stops wait for a permit now.
+    pub fn holding(&self) -> usize {
+        self.5.holding.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many times what runs was asked (by the agent: once per pass over its instances; a
+    /// test that asks counts too).
+    pub fn looks(&self) -> u64 {
+        self.5.looks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// How many times the instance was started (a stop and a start again counts two).
     pub fn starts(&self, uid: Uuid) -> u32 {
         self.2
@@ -146,6 +197,7 @@ impl Runtime for FakeRuntime {
     }
 
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
+        self.5.wait(&self.5.starts).await;
         if inst.metadata.name.as_str().starts_with("fail-") {
             return Err("simulated start failure".into());
         }
@@ -192,6 +244,7 @@ impl Runtime for FakeRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(uid)
             .or_default() += 1;
+        self.5.wait(&self.5.stops).await;
         if self
             .3
             .lock()
@@ -261,6 +314,9 @@ impl Runtime for FakeRuntime {
     }
 
     async fn running(&self) -> Vec<Uuid> {
+        self.5
+            .looks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

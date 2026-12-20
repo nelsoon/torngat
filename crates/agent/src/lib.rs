@@ -1840,6 +1840,14 @@ impl Kept {
         }
     }
 
+    /// What the node's heartbeats say of its stream, read when called (tests: how far the node
+    /// applied the controller's messages). `None` while a session holds what the node keeps of
+    /// the stream: taken before the agent runs, it follows every session.
+    #[doc(hidden)]
+    pub fn heartbeats(&self) -> Option<impl Fn() -> HeartbeatRequest + Send + Sync + 'static + use<>> {
+        self.0.synced.try_lock().ok().map(|s| s.heartbeats())
+    }
+
     /// How many looks the refresh finished (tests and diagnostics).
     pub fn looks(&self) -> u64 {
         self.0.looks.load(std::sync::atomic::Ordering::SeqCst)

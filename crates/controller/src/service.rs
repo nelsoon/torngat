@@ -1362,6 +1362,8 @@ impl Control for ControlService {
         let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
+        #[cfg(any(test, feature = "test-util"))]
+        self.ctl.note_key_ask(uid);
         // `Volume.Key`, the controller program's operation (#144 S2-3b). Its writes are made:
         // charged after the call, whatever its answer, and never refused (Q367 a).
         let answer = self

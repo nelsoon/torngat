@@ -993,3 +993,89 @@ async fn a_storage_report_that_gives_back_is_sent_while_held_back() {
     s.abort();
     e.store.shutdown().await.unwrap();
 }
+
+/// A report refused for the write budget while a stop is held, and an instance changed meanwhile:
+/// the change is taken in while the stop is still held (the node's applied `seq` moves), it is
+/// acted on once the stop ends, and no charged report goes before the hint (#503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_report_holds_reports_and_never_the_stream() {
+    const HINT: Duration = Duration::from_secs(6);
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    let runtime = FakeRuntime::default();
+    let (one_key, one) = placed(&e, "vm-1").await;
+    let (two_key, two) = placed(&e, "vm-2").await;
+    let (three_key, three) = placed(&e, "vm-3").await;
+    let kept = torngat_agent::Kept::default();
+    let beat = kept.heartbeats().unwrap();
+    let s = session_kept(
+        cfg,
+        &runtime,
+        torngat_agent::storage::NoDriver,
+        FakeCrypt::default(),
+        kept,
+    );
+    until("running and reported", Duration::from_secs(20), || async {
+        status(&e, &one_key).await.0 == "running"
+            && status(&e, &two_key).await.0 == "running"
+            && status(&e, &three_key).await.0 == "running"
+    })
+    .await;
+    let sent = fake.reports().len();
+    // The first stop goes through and its report is refused; the second is held.
+    let hold = Arc::new(tokio::sync::Semaphore::new(1));
+    runtime.hold_stops(hold.clone());
+    fake.refuse(1, exhausted(u64::try_from(HINT.as_millis()).unwrap()));
+    let stop = |key: torngat_store::Key| {
+        let store = &e.store;
+        async move {
+            change_instance(store, &key, |v| {
+                v["spec"]["power_state"] = json!("stopped");
+                v["metadata"]["generation"] = json!(2);
+            })
+            .await;
+        }
+    };
+    stop(one_key.clone()).await;
+    stop(two_key.clone()).await;
+    until("a report refused, a stop held", Duration::from_secs(10), || async {
+        fake.reports().iter().skip(sent).any(|r| r.1) && runtime.holding() == 1
+    })
+    .await;
+    let refused = fake.reports().iter().skip(sent).find(|r| r.1).unwrap().0;
+    let applied = beat().seq;
+    stop(three_key.clone()).await;
+    let taken_in = {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if beat().seq > applied {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    assert!(taken_in, "the change is not taken in while the stop is held");
+    assert_eq!(runtime.holding(), 1, "the stop is still held");
+    hold.add_permits(100);
+    until("all stopped", Duration::from_secs(10), || async {
+        runtime.running().await.is_empty()
+    })
+    .await;
+    assert_eq!(runtime.stops(three), 1);
+    until("reported after the hint", Duration::from_secs(20), || async {
+        status(&e, &two_key).await.0 == "stopped" && status(&e, &three_key).await.0 == "stopped"
+    })
+    .await;
+    for (at, was_refused) in fake.reports().iter().skip(sent) {
+        if !was_refused {
+            assert!(*at - refused >= HINT, "{:?}: before the hint", *at - refused);
+        }
+    }
+    assert!(runtime.stops(one) == 1 && runtime.stops(two) == 1);
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}

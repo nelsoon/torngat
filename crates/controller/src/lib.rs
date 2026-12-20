@@ -171,6 +171,9 @@ pub struct Controller {
     served_index: ServedIndex,
     #[cfg(any(test, feature = "test-util"))]
     enforced_budget: Option<(u32, Duration)>,
+    /// `GetVolumeKey` calls, per volume uid (tests only: [`Controller::volume_key_asks`]).
+    #[cfg(any(test, feature = "test-util"))]
+    key_asks: Arc<std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, u32>>>,
 }
 
 /// The node index of a controller's control service, set when the service starts (tests only).
@@ -212,6 +215,8 @@ impl Controller {
             seam,
             #[cfg(any(test, feature = "test-util"))]
             enforced_budget: None,
+            #[cfg(any(test, feature = "test-util"))]
+            key_asks: Arc::default(),
             store,
         }
     }
@@ -231,6 +236,46 @@ impl Controller {
             .0
             .get()
             .is_some_and(|index| index.end_stream_of(node, status))
+    }
+
+    /// The `seq` of the last message of `node`'s open `Sync` stream on this controller, if it
+    /// serves one and has no change queued on it (tests: how far the controller sent).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn sync_quiet_seq_of(&self, node: &torngat_api::Name) -> Option<u64> {
+        self.served_index.0.get()?.quiet_seq(node)
+    }
+
+    /// How many streams this controller ended with "compare again" (tests: a node taken for
+    /// stalled, or found to differ).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn sync_compares_ordered(&self) -> u64 {
+        self.served_index
+            .0
+            .get()
+            .map_or(0, node_index::NodeIndex::compares_ordered)
+    }
+
+    /// How many times a node asked this controller for the key of volume `uid`, whatever the
+    /// answer (tests: what a node's passes cost in key calls).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn volume_key_asks(&self, uid: uuid::Uuid) -> u32 {
+        self.key_asks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&uid)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Counts an ask for the key of volume `uid` (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn note_key_ask(&self, uid: uuid::Uuid) {
+        *self
+            .key_asks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(uid)
+            .or_default() += 1;
     }
 
     /// Notes the node index of the control service that serves this controller (tests). Only the

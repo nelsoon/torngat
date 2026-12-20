@@ -2507,3 +2507,124 @@ async fn an_agent_restarted_during_a_restore_stops_and_deletes_nothing_on_disk()
         "its header stays"
     );
 }
+
+/// Three blank volumes of an instance, while the node is busy (#503): the pass that asks their keys
+/// and reports their format started is held at a start after its storage, while their records are
+/// stored and sent. The next pass reads every record: each volume is formatted once, opens with
+/// the key it was formatted with, and its key is asked twice (once blank, once to format), not
+/// once more for each message the busy node had not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
+    use torngat_agent::storage::{FakeCrypt, FileDriver, mapping};
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("data")).unwrap();
+    let crypt = FakeCrypt::default();
+    let runtime = torngat_agent::FakeRuntime::default();
+    let kept = torngat_agent::Kept::default();
+    let beat = kept.heartbeats().unwrap();
+    let _agent = tokio::spawn(torngat_agent::run_kept(
+        kept,
+        node_cfg(&e, "n1", "active").await,
+        runtime.clone(),
+        FileDriver::new(root.path(), 8 * GIB, false),
+        crypt.clone(),
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    ));
+    pool(&e, "data", "n1").await;
+    until("pool ready", || async {
+        pool_now(&e, "data").await.unwrap().status.ready
+    })
+    .await;
+    volume_type(&e, "fast", &["data"]).await;
+    let mut uids = Vec::new();
+    for name in ["v1", "v2", "v3"] {
+        let v = pending(&e, name, 1).await;
+        place(&e, &v, Some("n1")).await.unwrap();
+        uids.extend([v.metadata.uid]);
+    }
+    until("volumes ready", || async {
+        for name in ["v1", "v2", "v3"] {
+            if volume_now(&e, name).await.unwrap().status.phase != VolumePhase::Ready {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    // Whether the node applied every message sent on its open stream: bounded, as a node that
+    // does not read its stream while busy never does.
+    let caught_up = || async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let b = beat();
+            if e.ctl.sync_stream_of(&n("n1")) == Some(b.stream)
+                && e.ctl.sync_quiet_seq_of(&n("n1")) == Some(b.seq)
+            {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    // A pass held at the start of `i0`; meanwhile the volumes' instance and `i2` are placed.
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_starts(hold.clone());
+    instance(&e, "i0", "n1", &[]).await;
+    until("a start held", || async { runtime.holding() == 1 }).await;
+    instance(&e, "i1", "n1", &["v1", "v2", "v3"]).await;
+    until("attached", || async {
+        for name in ["v1", "v2", "v3"] {
+            if volume_now(&e, name)
+                .await
+                .unwrap()
+                .status
+                .attached_to
+                .is_none()
+            {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    instance(&e, "i2", "n1", &[]).await;
+    caught_up().await;
+    // The next pass asks the keys, reports the formats started, and is held at the start of `i2`.
+    hold.add_permits(1);
+    until("formats started", || async {
+        for name in ["v1", "v2", "v3"] {
+            if !status_flag(&e, name, "format_started").await {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    until("a start held", || async { runtime.holding() == 1 }).await;
+    caught_up().await;
+    hold.add_permits(100);
+    until("formatted", || async {
+        for name in ["v1", "v2", "v3"] {
+            if !status_flag(&e, name, "formatted").await {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    let asks: Vec<u32> = uids.iter().map(|u| e.ctl.volume_key_asks(*u)).collect();
+    assert!(asks.iter().all(|a| *a <= 2), "keys asked {asks:?}");
+    let s = crypt.state();
+    assert_eq!((s.wipes, s.formats), (0, 3));
+    for uid in &uids {
+        let file = root.path().join("data").join(format!("{uid}.img"));
+        assert_eq!(s.open.get(&mapping(*uid)), Some(&file), "opened");
+        assert!(s.formatted.contains_key(&file));
+    }
+    drop(s);
+    e.store.shutdown().await.unwrap();
+}

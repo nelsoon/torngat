@@ -155,7 +155,7 @@ impl Synced {
     }
 
     /// What the heartbeat task sends, read when it sends.
-    pub fn heartbeats(&self) -> impl Fn() -> HeartbeatRequest + Send + Sync + 'static {
+    pub fn heartbeats(&self) -> impl Fn() -> HeartbeatRequest + Send + Sync + 'static + use<> {
         let beat = self.beat.clone();
         move || {
             let b = *beat.lock().unwrap_or_else(PoisonError::into_inner);
