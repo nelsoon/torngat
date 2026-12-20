@@ -171,6 +171,20 @@ pub struct Controller {
     served_index: ServedIndex,
     #[cfg(any(test, feature = "test-util"))]
     enforced_budget: Option<(u32, Duration)>,
+    /// `GetVolumeKey` calls, per volume uid (tests only: [`Controller::volume_key_asks`]).
+    #[cfg(any(test, feature = "test-util"))]
+    key_asks: Arc<std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, u32>>>,
+    /// Holds `GetVolumeKey` answers (tests only: [`Controller::hold_key_answers`]).
+    #[cfg(any(test, feature = "test-util"))]
+    key_hold: Arc<KeyHold>,
+}
+
+/// A hold of `GetVolumeKey` answers, and the answers it holds now (tests only).
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default)]
+struct KeyHold {
+    hold: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    holding: std::sync::atomic::AtomicUsize,
 }
 
 /// The node index of a controller's control service, set when the service starts (tests only).
@@ -212,6 +226,10 @@ impl Controller {
             seam,
             #[cfg(any(test, feature = "test-util"))]
             enforced_budget: None,
+            #[cfg(any(test, feature = "test-util"))]
+            key_asks: Arc::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            key_hold: Arc::default(),
             store,
         }
     }
@@ -239,6 +257,85 @@ impl Controller {
             .0
             .get()
             .is_some_and(|index| index.end_stream_of(node, status))
+    }
+
+    /// The `seq` of the last message of `node`'s open `Sync` stream on this controller, if it
+    /// serves one and has no change queued on it (tests: how far the controller sent).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn sync_quiet_seq_of(&self, node: &torngat_api::Name) -> Option<u64> {
+        self.served_index.0.get()?.quiet_seq(node)
+    }
+
+    /// How many streams this controller ended with "compare again" (tests: a node taken for
+    /// stalled, or found to differ).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn sync_compares_ordered(&self) -> u64 {
+        self.served_index
+            .0
+            .get()
+            .map_or(0, node_index::NodeIndex::compares_ordered)
+    }
+
+    /// How many times a node asked this controller for the key of volume `uid`, whatever the
+    /// answer (tests: what a node's passes cost in key calls).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn volume_key_asks(&self, uid: uuid::Uuid) -> u32 {
+        self.key_asks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&uid)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Counts an ask for the key of volume `uid` (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn note_key_ask(&self, uid: uuid::Uuid) {
+        *self
+            .key_asks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(uid)
+            .or_default() += 1;
+    }
+
+    /// From now on, each `GetVolumeKey` answered with a key waits for a permit of `hold` (taken
+    /// for good) after the key is made or read, before it is answered (tests: a node's step held
+    /// after its key call).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_key_answers(&self, hold: Arc<tokio::sync::Semaphore>) {
+        *self
+            .key_hold
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
+    }
+
+    /// How many `GetVolumeKey` answers wait for a permit now (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn key_answers_held(&self) -> usize {
+        self.key_hold
+            .holding
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits for a permit if answers are held (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) async fn key_answer_wait(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let hold = self
+            .key_hold
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold {
+            self.key_hold.holding.fetch_add(1, SeqCst);
+            if let Ok(p) = hold.acquire().await {
+                p.forget();
+            }
+            self.key_hold.holding.fetch_sub(1, SeqCst);
+        }
     }
 
     /// Notes the node index of the control service that serves this controller (tests). Only the
@@ -380,7 +477,7 @@ impl Controller {
         rounds.led = led_since(rounds.led, confirmed.as_ref().map(|()| term), clock());
         match confirmed {
             Ok(()) => {
-                if std::mem::take(&mut rounds.unanswered) {
+                if rounds.unanswered.take().is_some() {
                     tracing::info!("confirmed as the leader again: scheduler rounds resume");
                 }
                 // The lead as of this round's start (its confirmation), for the whole round.
@@ -390,8 +487,8 @@ impl Controller {
             // Another controller leads, or none does yet; or this one is stopping.
             Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
             Err(e) => {
-                if !std::mem::replace(&mut rounds.unanswered, true) {
-                    tracing::warn!(error = %e,
+                if let Some(for_) = Unanswered::due(&mut rounds.unanswered, clock()) {
+                    tracing::warn!(error = %e, for_s = for_.as_secs(),
                         "not confirmed as the leader: no scheduler round until it is");
                 }
             }
@@ -575,6 +672,29 @@ mod led_tests {
         assert_eq!(back, Some((4, later + Duration::from_secs(1))));
     }
 
+    /// #205 C3b: confirmations that keep failing are warned of at the first failure, then once
+    /// a minute with how long they have failed (ticks every 5 s for 130 s: three lines, at 0,
+    /// 60 and 120 s); the first success after them gives the one "resume" line.
+    #[test]
+    fn a_confirmation_that_keeps_failing_is_warned_of_once_a_minute() {
+        let t0 = Instant::now();
+        let mut unanswered = None;
+        let lines: Vec<u64> = (0..=26)
+            .filter_map(|i| Unanswered::due(&mut unanswered, t0 + Duration::from_secs(5 * i)))
+            .map(|d| d.as_secs())
+            .collect();
+        assert_eq!(lines, [0, 60, 120]);
+        // The success: `scheduler_tick` logs "resume" when it takes a failure, once.
+        assert!(unanswered.take().is_some());
+        assert!(unanswered.take().is_none());
+        // A new failure after it starts again from 0.
+        let later = t0 + Duration::from_secs(200);
+        assert_eq!(
+            Unanswered::due(&mut unanswered, later),
+            Some(Duration::ZERO)
+        );
+    }
+
     /// #167 PR 7, round 2: the scheduler's ticks, on a controlled clock, keep the lead as
     /// [`led_since`] says. A leader that has led 70 s with a node silent since its 50th second has
     /// one confirmation refused, then confirmed again in the same term: the node is not called
@@ -647,12 +767,44 @@ const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
 #[derive(Debug, Default)]
 struct Rounds {
     last: Housekeeping,
-    /// Whether the last confirmation failed for want of an answer: logged once until it succeeds
-    /// again, not at every tick.
-    unanswered: bool,
+    /// Since when the confirmations have failed for want of an answer, if the last one did:
+    /// logged at the first, then once a minute until one succeeds, not at every tick.
+    unanswered: Option<Unanswered>,
     /// Since when this controller leads, by its term: the reachability pass calls no node offline
     /// before it has led for `REACHABILITY_OFFLINE_AFTER` (its table starts empty).
     led: Option<(u64, Instant)>,
+}
+
+/// Confirmations that keep failing for want of an answer: since when, and when it was last
+/// logged.
+#[derive(Debug)]
+struct Unanswered {
+    since: Instant,
+    logged: Instant,
+}
+
+impl Unanswered {
+    /// How often the warning is given again while confirmations keep failing.
+    const AGAIN_EVERY: Duration = Duration::from_secs(60);
+
+    /// A failure at `now`: how long confirmations have failed, when a line is due (the first
+    /// failure, then once a minute).
+    fn due(state: &mut Option<Self>, now: Instant) -> Option<Duration> {
+        match state {
+            None => {
+                *state = Some(Self {
+                    since: now,
+                    logged: now,
+                });
+                Some(Duration::ZERO)
+            }
+            Some(u) if now.saturating_duration_since(u.logged) >= Self::AGAIN_EVERY => {
+                u.logged = now;
+                Some(now.saturating_duration_since(u.since))
+            }
+            Some(_) => None,
+        }
+    }
 }
 
 /// When the scheduler's periodic passes last ran.
