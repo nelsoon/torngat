@@ -11,9 +11,10 @@
 //!   then the slice's processes are read from the kernel. The units are listed from systemd, never
 //!   from the node's own list of instance state, and the agent goes through systemd for every
 //!   stop (it has no `CAP_KILL`). Disks, volumes, pools and keys are not touched.
-//! - **Its end:** the slice empty, the node reports the removal swept (`status.compute.swept`),
-//!   only while the roles it keeps still carry that removal forced; otherwise (processes left, or
-//!   the slice cannot be read) it reports `unfinished: units` and sweeps again after
+//! - **Its end:** the slice empty, and no start of an instance in flight when it began nor begun
+//!   until its slice was read ([`Starts`], owner's decision Q462 a), the node reports the removal
+//!   swept (`status.compute.swept`), only while the roles it keeps still carry that removal
+//!   forced; otherwise (processes left, the slice cannot be read, or a start ran) it reports `unfinished: units` and sweeps again after
 //!   [`SWEEP_RETRY`], doubled at each sweep that is not clean up to [`MAX_SWEEP_RETRY`].
 //! - **Where it runs:** a task owned by what the agent keeps across its sessions, never a wait in
 //!   the session's loop, which must keep reading the stream: a session that ends does not start
@@ -22,6 +23,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -48,6 +50,43 @@ pub trait Sweeper: std::fmt::Debug + Send + Sync + 'static {
     /// How many processes are left in the VM slice, as the kernel lists them. An error is never
     /// an empty slice.
     fn left(&self) -> Step<'_, std::io::Result<usize>>;
+}
+
+/// The node's starts of instances, counted for its sweeps (owner's decision Q462 a): a sweep is
+/// clean only if no start was in flight when it began and none began until its slice was read, so
+/// that a VM a start makes during a sweep is never taken for swept.
+#[derive(Debug, Default)]
+pub struct Starts {
+    /// Starts begun in this run of the agent.
+    begun: AtomicU64,
+    /// Starts begun and not ended.
+    in_flight: AtomicU64,
+}
+
+/// A start in flight ([`Starts::begin`]), until this goes (also when its pass is dropped).
+#[derive(Debug)]
+pub struct Begun<'a>(&'a Starts);
+
+impl Drop for Begun<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Starts {
+    /// A start begins, before it makes anything.
+    pub fn begin(&self) -> Begun<'_> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        Begun(self)
+    }
+
+    /// The starts begun, when none is in flight: the same before a sweep and after it, no start
+    /// ran during it.
+    fn quiet(&self) -> Option<u64> {
+        let begun = self.begun.load(Ordering::SeqCst);
+        (self.in_flight.load(Ordering::SeqCst) == 0).then_some(begun)
+    }
 }
 
 /// How a sweep ended.
@@ -85,6 +124,8 @@ struct State {
 #[derive(Debug)]
 pub(crate) struct Sweeps {
     sweeper: Arc<dyn Sweeper>,
+    /// The node's starts of instances: a sweep during one is not clean.
+    starts: Arc<Starts>,
     state: Arc<Mutex<State>>,
     /// The task that sweeps, aborted when this goes; set under the state's lock.
     task: Mutex<Option<crate::Aborting>>,
@@ -100,6 +141,7 @@ impl Sweeps {
     pub(crate) fn new(sweeper: Arc<dyn Sweeper>) -> Self {
         Self {
             sweeper,
+            starts: Arc::default(),
             state: Arc::default(),
             task: Mutex::default(),
             changed: Arc::default(),
@@ -137,6 +179,7 @@ impl Sweeps {
         // last step and then only returns: aborting it stops no step of a sweep.
         *slot = Some(crate::Aborting(tokio::spawn(sweep(
             self.sweeper.clone(),
+            self.starts.clone(),
             self.state.clone(),
             [self.changed.clone(), self.ended.clone(), self.wake.clone()],
         ))));
@@ -154,6 +197,11 @@ impl Sweeps {
             Some(e) if e.number == n && e.told == st.told => (e.clean.then_some(n), !e.clean),
             _ => (None, false),
         }
+    }
+
+    /// The node's starts of instances, which its sweeps look at.
+    pub(crate) fn starts(&self) -> &Starts {
+        &self.starts
     }
 
     /// Waits until what the node reports of its sweeps changed.
@@ -182,6 +230,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// roles no longer carry a removal forced. `notify`: what changed, a sweep ended, `wake`.
 async fn sweep(
     sweeper: Arc<dyn Sweeper>,
+    starts: Arc<Starts>,
     state: Arc<Mutex<State>>,
     notify: [Arc<tokio::sync::Notify>; 3],
 ) {
@@ -202,7 +251,11 @@ async fn sweep(
             let log = st.logged.replace(told) != Some(told);
             (n, told, log)
         };
-        let failure = once(sweeper.as_ref(), number, log).await;
+        let before = starts.quiet();
+        let failure = once(sweeper.as_ref(), number, log).await.or_else(|| {
+            (before.is_none() || starts.quiet() != before)
+                .then(|| "an instance was starting during the sweep".to_owned())
+        });
         // At once, later, or no more: decided under the lock that `note` takes.
         let next = {
             let mut st = lock(&state);
@@ -346,6 +399,11 @@ impl FakeSweeper {
             .iter()
             .filter(|s| matches!(s, FakeStep::Ask(_)))
             .count()
+    }
+
+    /// A unit that runs now, as systemd would list it (a VM a start made).
+    pub fn runs(&self, unit: &str) {
+        lock(&self.0).units.insert(unit.to_owned());
     }
 
     /// The units that still run.

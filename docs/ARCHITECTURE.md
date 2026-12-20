@@ -497,8 +497,10 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   opens only once the worker stops: at its next report that fails (a refusal for the write budget
   only holds reports), or at the end of its pass. Either way the session ends with the reader's
   result first, so a refusal that names the leader is kept for the next connect. A forced sweep
-  can begin during a pass, and a start in that pass may still run (the sweep's loop and the next
-  pass's hold converge it). A reopen in the session that fails uses up the 15 s allowance, so the
+  can begin during a pass: a start checks the hold right before it begins (roles kept during the
+  pass hold the next start), and a sweep is clean only when no start was in flight when it began
+  and none began until its slice was read; otherwise it sweeps again (owner's decision Q462 a).
+  A reopen in the session that fails uses up the 15 s allowance, so the
   next connect takes the usual wait.
 - The controller serves these streams from a per-node index kept in memory: one watch on its
   store, read in full at start and again whenever the watch lagged or a snapshot was installed.

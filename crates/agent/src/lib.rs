@@ -1381,7 +1381,16 @@ impl KeptRoles {
         let unkept_without = self.unkept.as_ref().is_some_and(|r| !r.compute());
         match self.guests {
             Some(roles::Guests::Held(_)) => self.on_disk != roles::OnDisk::Absent || unkept_without,
-            Some(roles::Guests::Compute) => unkept_without,
+            // Roles kept since without `compute` hold the starts at once, before the worker
+            // decides the guest paths again ([`Kept::must_restart`]).
+            Some(roles::Guests::Compute) => {
+                unkept_without
+                    || (self.on_disk != roles::OnDisk::Absent
+                        && !self
+                            .on_disk
+                            .roles()
+                            .is_some_and(torngat_api::node::NodeRoles::compute))
+            }
             Some(roles::Guests::Off) | None => false,
         }
     }
@@ -1432,6 +1441,14 @@ impl Kept {
     /// ([`sweep`]; tests).
     pub fn with_sweeper(sweeper: std::sync::Arc<dyn Sweeper>) -> Self {
         Self::with("/".into(), "/".into(), None, sweeper)
+    }
+
+    /// Like [`Kept::with_host_root`], sweeping a node's guests with `sweeper` (tests).
+    pub fn with_host_root_and_sweeper(
+        host_root: std::path::PathBuf,
+        sweeper: std::sync::Arc<dyn Sweeper>,
+    ) -> Self {
+        Self::with(host_root, "/".into(), None, sweeper)
     }
 
     /// Like [`Kept::default`], reading the disks under `disk_root` instead of `/` (tests).
@@ -2758,8 +2775,10 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 let mut restart = false;
                 if changed || waiting || disks_changed {
                     let disks = |i: &Instance| storage.disks(v.assigned.as_ref(), i);
-                    let held = leaving || kept.holds_starts();
-                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, &mut holdback).await?;
+                    // Read at each start, so that roles kept during the pass hold the next one.
+                    let restarting = leaving;
+                    let held = || restarting || kept.holds_starts();
+                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, kept.0.sweeps.starts(), &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
@@ -3084,20 +3103,23 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once
 /// `disks` has them all, and a running one gets those added or grown since; one being deleted
-/// (`metadata.delete_time`) is stopped as a stopped one is, never started. With `held` (the node's
-/// `compute` is being removed: [`Kept::holds_starts`]) none is started, each reported failed with
-/// [`crate::runtime::COMPUTE_BEING_REMOVED`], while running ones are still managed, stopped and
-/// reported. A report is sent only as `holdback` allows ([`budget`]); one the controller refuses
-/// for its write budget is sent again, at its latest state, by a later pass. Starts and stops never
-/// wait for it. Returns whether one should be looked at again soon (it waits for its disks, failed
-/// to start, or the runtime could not tell whether it runs).
+/// (`metadata.delete_time`) is stopped as a stopped one is, never started. While `held` (the
+/// node's `compute` is being removed: [`Kept::holds_starts`]), asked right before each start, none
+/// is started, each reported failed with [`crate::runtime::COMPUTE_BEING_REMOVED`], while running
+/// ones are still managed, stopped and reported. Each start is counted in `starts` while it runs
+/// ([`sweep::Starts`]). A report is sent only as `holdback` allows ([`budget`]); one the
+/// controller refuses for its write budget is sent again, at its latest state, by a later pass.
+/// Starts and stops never wait for it. Returns whether one should be looked at again soon (it
+/// waits for its disks, failed to start, or the runtime could not tell whether it runs).
+#[allow(clippy::too_many_arguments)]
 pub async fn reconcile<R: Runtime>(
     client: &mut ControlClient<Channel>,
     runtime: &R,
     assigned: &[Instance],
     disks: impl Fn(&Instance) -> Disks,
     reported: &mut Reported,
-    held: bool,
+    held: impl Fn() -> bool,
+    starts: &sweep::Starts,
     holdback: &mut budget::HeldBack,
 ) -> Result<bool, AgentError> {
     let mut waiting = false;
@@ -3149,7 +3171,7 @@ pub async fn reconcile<R: Runtime>(
             }
             // Not started while the node's `compute` is being removed; given back, the roles'
             // change makes a new pass.
-            PowerState::Running if held => {
+            PowerState::Running if held() => {
                 ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
             }
             PowerState::Running => match disks(inst) {
@@ -3159,14 +3181,19 @@ pub async fn reconcile<R: Runtime>(
                     waiting = true;
                     ("starting", e)
                 }
-                Disks { ready: d, .. } => match runtime.start(inst, &d).await {
-                    Ok(()) => ("running", String::new()),
-                    Err(e) => {
-                        tracing::warn!(%uid, error = %e, "instance failed to start");
-                        waiting = true;
-                        ("failed", e)
+                Disks { ready: d, .. } => {
+                    let begun = starts.begin();
+                    let started = runtime.start(inst, &d).await;
+                    drop(begun);
+                    match started {
+                        Ok(()) => ("running", String::new()),
+                        Err(e) => {
+                            tracing::warn!(%uid, error = %e, "instance failed to start");
+                            waiting = true;
+                            ("failed", e)
+                        }
                     }
-                },
+                }
             },
             PowerState::Stopped => match runtime.stop(uid).await {
                 Ok(()) => ("stopped", String::new()),
@@ -4291,10 +4318,11 @@ mod tests {
     /// names a storage or unit tool.
     #[test]
     fn no_drop_in_the_agent_runs_a_tool() {
-        const REVIEWED: [&str; 11] = [
+        const REVIEWED: [&str; 12] = [
             "Aborting",      // aborts a task of this process
             "Attached",      // counts a console session
             "Attestation",   // flushes TPM handles
+            "Begun",         // ends a start's count in `sweep::Starts`; runs no tool
             "Conn",          // ends this process's own tpm-helper child
             "Counted",       // counts metadata requests
             "EkReadFails",   // tests only: sets a thread-local flag back

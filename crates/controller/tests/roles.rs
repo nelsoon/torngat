@@ -959,6 +959,143 @@ async fn roles_that_arrive_during_a_start_restart_nothing_once_the_instance_runs
     e.store.shutdown().await.unwrap();
 }
 
+/// Owner's decision Q462 a (#503 PR 1): `compute` removed and its force started while a pass holds
+/// a start. The hold is read right before each start, so that pass starts nothing more. The sweep
+/// that runs meanwhile is not clean (a start was in flight): no `swept` goes out while that start
+/// may still make a VM. The next sweep, after the start ended, stops its unit and reports swept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_force_during_a_start_holds_the_next_start_and_the_swept() {
+    use torngat_members::removal::{self, Removal};
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    let first = start(&cfg, None::<FakeRuntime>);
+    e.wait_active("n2").await;
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(first).await, Stopped::Roles);
+    let runtime = FakeRuntime::default();
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_starts(hold.clone());
+    let sweeper = torngat_agent::FakeSweeper::default();
+    let kept = torngat_agent::Kept::with_host_root_and_sweeper(
+        common::host_root(&cfg),
+        std::sync::Arc::new(sweeper.clone()),
+    );
+    let held = kept.held().unwrap();
+    let agent = tokio::spawn(torngat_agent::run_kept(
+        kept,
+        cfg.clone(),
+        Some(runtime.clone()),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    ));
+    // A first pass held at the start of vm-0; vm-1 and vm-2 come meanwhile, for the next pass.
+    create_instance(&api, "vm-0").await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while runtime.holding() == 0 {
+        assert!(Instant::now() < deadline, "the start of vm-0 never began");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut later = Vec::new();
+    for id in ["vm-1", "vm-2"] {
+        create_instance(&api, id).await;
+        placed_on(&api, id, "n2").await;
+        let (s, v) = call(&api, "GET", &format!("{BASE}/{id}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let uid: uuid::Uuid = v["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while held(torngat_proto::v1::Kind::Instance, &uid.to_string()).is_none() {
+            assert!(Instant::now() < deadline, "the node never read {id}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        later.push(uid);
+    }
+    // vm-0 starts (its VM unit runs), and the next pass holds at the start of vm-1 or vm-2.
+    hold.add_permits(1);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while runtime.running().await.len() != 1 || runtime.holding() != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the second pass never held a start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sweeper.runs("torngat-vm-0.service");
+    // `compute` taken away (its removal 1 opens), and the force of that removal started.
+    let (s, v) = set_roles(&api, "n2", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let now = time::OffsetDateTime::now_utc();
+    // One step at a time, as the API (forced, no wait) and then the leader's round write them.
+    removal::change(&e.store, &n("n2"), Role::Compute, |last| {
+        last?.with_force(now, None, time::Duration::ZERO)
+    })
+    .await
+    .unwrap();
+    removal::change(&e.store, &n("n2"), Role::Compute, |last| {
+        Some(Removal {
+            force_started: Some(now),
+            ..last?.clone()
+        })
+    })
+    .await
+    .unwrap();
+    keeps(
+        data.path(),
+        r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":true}]}"#,
+    )
+    .await;
+    // The first sweep ends while the start is held: it is not clean, nothing is reported swept.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !sweeper
+        .steps()
+        .contains(&torngat_agent::sweep::FakeStep::Left)
+    {
+        assert!(Instant::now() < deadline, "the first sweep never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Its outcome reported: swept, or not finished (`units`).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let first = loop {
+        let c = stored_compute(&e, "n2").await;
+        if let Some(c) = c.filter(|c| c.swept.is_some() || c.unfinished.is_some()) {
+            break c;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the first sweep was never reported"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(first.swept, None, "swept while a start was in flight");
+    assert_eq!(first.unfinished.as_deref(), Some("units"));
+    let swept = || async { stored_compute(&e, "n2").await.and_then(|c| c.swept) };
+    assert_eq!(runtime.holding(), 1, "the start is still held");
+    // The start ends (its VM unit runs); that pass starts nothing more.
+    hold.add_permits(100);
+    sweeper.runs("torngat-vm-1.service");
+    several_passes().await;
+    several_passes().await;
+    assert_eq!(
+        later.iter().map(|u| runtime.starts(*u)).sum::<u32>(),
+        1,
+        "a start after the force in that pass"
+    );
+    // The next sweep sees no start: it stops the units, and the removal is reported swept.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while swept().await != Some(1) {
+        assert!(Instant::now() < deadline, "never swept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(sweeper.units().is_empty(), "swept with a VM unit running");
+    agent.abort();
+    e.store.shutdown().await.unwrap();
+}
+
 /// Runs the agent of a node with `compute` and an instance on `datapath`, then removes its
 /// `compute` and its instance, and waits for the agent to end for its roles.
 async fn last_instance_gone(datapath: Recording) -> Recording {
