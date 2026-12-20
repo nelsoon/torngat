@@ -2636,6 +2636,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 .await;
                 let mut changed = false;
                 match wake {
+                    // The reader ended, and its last view was taken.
                     Wake::Ended => return Ok(()),
                     Wake::View | Wake::Retry | Wake::StepDone => {}
                     // Reports held back may go again: a pass sends the latest state.
@@ -2648,14 +2649,16 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     Wake::SweepEnded => changed = current.is_some(),
                 }
                 // The newest view, if one came since the last pass (a `View` wake has marked it
-                // seen already); once the reader ended, no other pass.
-                let fresh = match view.has_changed() {
-                    Err(_) => return Ok(()),
-                    Ok(fresh) => fresh || wake == Wake::View,
+                // seen already). Once the reader ended, the last one it published is still taken,
+                // up to its pass (what the node keeps of it: the ready marker, its membership),
+                // and no other pass begins.
+                let ended = view.has_changed().is_err();
+                // Out of the holder first: its guard is not held across an await.
+                let latest = {
+                    let latest = view.borrow_and_update();
+                    (latest.has_changed() || wake == Wake::View).then(|| latest.clone())
                 };
-                if fresh {
-                    // Out of the holder first: its guard is not held across an await.
-                    let latest = view.borrow_and_update().clone();
+                if let Some(latest) = latest {
                     match latest {
                         None => (current, waiting) = (None, false),
                         Some(v) => {
@@ -2692,6 +2695,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             current = Some(v);
                         }
                     }
+                }
+                if ended {
+                    return Ok(());
                 }
                 let Some(v) = current.clone() else { continue };
                 // Storage first: it opens the disks that instances start with.

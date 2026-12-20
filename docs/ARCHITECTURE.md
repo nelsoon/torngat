@@ -483,7 +483,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   pass keeps the view it started with to its end (each step on the newest view comes with the
   next change of #503). The worker takes each new view in the order a message was taken before:
   a restart for the roles first (it ends the session), then the ready marker, then the member
-  hook, then the pass.
+  hook, then the pass. Once the reader has ended, the worker still takes its last view up to the
+  pass, and begins no pass.
   A stream that ends while the connection works (a voter's, or the leader's asking for a new
   comparison, at most once per 15 s as a new session would) is opened again at once in the same
   session: the pass in flight goes on, no pass begins before the new stream's `Compared`, and
