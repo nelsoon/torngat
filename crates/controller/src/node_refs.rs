@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 
 use torngat_api::Name;
 use torngat_api::node::Node;
-use torngat_store::{Condition, Key, LeadToken, Operation, Store, StoreError, Transaction};
+use torngat_seam::{Fence, Seam};
+use torngat_store::{Condition, Key, Kv, LeadToken, Operation, StoreError, Transaction};
 use uuid::Uuid;
 
 use crate::keys;
@@ -53,8 +54,8 @@ pub(crate) fn node_name(key: &Key) -> Option<Name> {
 }
 
 /// Every node record's id ([`NodeUids`]).
-pub(crate) async fn node_uids(store: &Store) -> Result<NodeUids, ScheduleError> {
-    Ok(list_all(store, &keys::nodes()?)
+pub(crate) async fn node_uids(kv: &impl Kv) -> Result<NodeUids, ScheduleError> {
+    Ok(list_all(kv, &keys::nodes()?)
         .await?
         .into_iter()
         .filter_map(|(k, v)| {
@@ -82,8 +83,8 @@ pub(crate) fn off(
 /// The unique id of the node record of `name`, if it has one that decodes (the tests' oracles of
 /// the node index).
 #[cfg(test)]
-pub(crate) async fn node_uid(store: &Store, name: &Name) -> Result<Option<Uuid>, ScheduleError> {
-    Ok(store
+pub(crate) async fn node_uid(kv: &impl Kv, name: &Name) -> Result<Option<Uuid>, ScheduleError> {
+    Ok(kv
         .get(&keys::node(name)?)
         .await?
         .and_then(|v| serde_json::from_slice::<Node>(&v.value).ok())
@@ -108,29 +109,33 @@ pub(crate) enum Placed {
 /// write, so a placement that read it before fails here), checks again what is on the node, then
 /// deletes it in one write.
 pub(crate) async fn place(
-    store: &Store,
+    kv: &impl Kv,
     node: &Name,
     node_rev: u64,
     at: (Key, u64),
     value: Vec<u8>,
 ) -> Result<Placed, ScheduleError> {
     let txn = guarded(keys::node(node)?, node_rev, at, value);
-    placed(store.transact(txn).await)
+    placed(kv.transact(txn).await)
 }
 
-/// [`place`] pinned to `lead` ([`Store::transact_in`], #157 PR B1, owner's decision Q340 a): the
+/// [`place`] pinned to `lead` ([`Seam::transact_in`], #157 PR B1, owner's decision Q340 a): the
 /// write lands in that lead or never; under any other lead it is refused with
-/// [`StoreError::NotLeader`] before anything is appended. The scheduler's placements of instances.
+/// [`StoreError::NotLeader`] before anything is appended. Behind the scheduling caller's fence
+/// with `fence`, its run and its view (#144 S2-4b, owner's decision Q402 a): refused
+/// ([`StoreError::Refused`]) unless that pair's barrier is the last one taken. The scheduler's
+/// placements of instances.
 pub(crate) async fn place_in(
-    store: &Store,
+    seam: &Seam,
     lead: &LeadToken,
+    fence: Fence,
     node: &Name,
     node_rev: u64,
     at: (Key, u64),
     value: Vec<u8>,
 ) -> Result<Placed, ScheduleError> {
     let txn = guarded(keys::node(node)?, node_rev, at, value);
-    placed(store.transact_in(lead, txn).await)
+    placed(seam.transact_in(lead, fence, txn).await)
 }
 
 /// The transaction of [`place`]: `value` at `key`, on the condition that the node's record (at
@@ -166,10 +171,10 @@ fn placed(answer: Result<u64, StoreError>) -> Result<Placed, ScheduleError> {
 /// The node record of `name` and its revision, as stored now (`None`: none, or one that does not
 /// decode): for a placement whose node changed, read again before its one more try.
 pub(crate) async fn read_node(
-    store: &Store,
+    kv: &impl Kv,
     name: &Name,
 ) -> Result<Option<(Node, u64)>, ScheduleError> {
-    Ok(store.get(&keys::node(name)?).await?.and_then(|v| {
+    Ok(kv.get(&keys::node(name)?).await?.and_then(|v| {
         let mut n = serde_json::from_slice::<Node>(&v.value).ok()?;
         // Named by its key, as everywhere ([`node_name`]).
         n.metadata.name = name.clone();

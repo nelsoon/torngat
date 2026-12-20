@@ -347,7 +347,7 @@ pub async fn clear(ctl: &Controller, caller: &Caller) -> Result<Cleared, NotGive
     eligible(ctl, node).await?;
     boot_lists(ctl).await?;
     // The stream of the node this identity admits, by its id (#181).
-    if after.node_uid.and_then(|u| ctl.links.stream_of(u)) != Some(stream) {
+    if after.node_uid.and_then(|u| ctl.boot_relay.stream_of(u)) != Some(stream) {
         return Err(Refusal::ConnectionChanged.into());
     }
     confirm(ctl).await?;
@@ -1310,6 +1310,48 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         unmarked(&f).await;
         drop(kept);
+    }
+
+    /// A relay that carries the proof on the node's stream, but names another stream than the one
+    /// open when asked (`other`), as a relay whose word on the stream is wrong would.
+    #[derive(Debug)]
+    struct Naming {
+        links: crate::links::Links,
+        other: bool,
+    }
+
+    impl crate::boot::BootRelay for Naming {
+        fn prove<'a>(&'a self, node: uuid::Uuid, nonce: &'a [u8]) -> crate::boot::RelayFuture<'a> {
+            crate::boot::BootRelay::prove(&self.links, node, nonce)
+        }
+
+        fn stream_of(&self, node: uuid::Uuid) -> Option<u64> {
+            let open = self.links.stream_of(node)?;
+            Some(if self.other { open + 1 } else { open })
+        }
+    }
+
+    /// #144 S2-4c (spec-144-s2-4 5.2), check 9 through the relay: a passed proof whose stream is
+    /// not the one the relay names for the node now gives no keys (`ConnectionChanged`); the same
+    /// relay naming the stream the proof came on gives them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relay_that_names_another_stream_gives_no_keys() {
+        let mut f = fixture().await;
+        let asked = serve_well(&f);
+        let links = f.ctl.links.clone();
+        let relay = move |other| {
+            Arc::new(Naming {
+                links: links.clone(),
+                other,
+            })
+        };
+        f.ctl.boot_relay = relay(true);
+        refused(pull(&f.ctl).await, Refusal::ConnectionChanged);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        unmarked(&f).await;
+        f.ctl.boot_relay = relay(false);
+        check_given(&f, pull(&f.ctl).await.unwrap());
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     /// The record given the keys between the checks and the mark (by another call): the mark is

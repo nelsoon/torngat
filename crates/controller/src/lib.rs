@@ -16,6 +16,7 @@ pub mod boot;
 pub mod controller_keys;
 mod deletes;
 mod disks;
+mod housekeeping;
 pub mod identity;
 mod images;
 mod interfaces;
@@ -34,6 +35,7 @@ mod node_refs;
 mod ops;
 pub mod reachability;
 pub mod removals;
+mod sched;
 mod scheduler;
 mod service;
 pub mod signing;
@@ -60,6 +62,7 @@ pub use disks::disks_once;
 pub use images::images_once;
 pub use join::expire_join_tokens_once;
 pub use join_service::{JoinService, serve_join};
+pub use sched::Sched;
 pub use scheduler::{ScheduleError, schedule_once};
 pub use service::{ControlService, create_first_node};
 pub use tls::CertSlot;
@@ -86,11 +89,46 @@ pub const REACHABILITY_OFFLINE_AFTER: Duration = Duration::from_secs(60);
 /// ([`Controller::with_placement_hold`]); a controller made with [`Controller::new`] has none.
 pub const PLACEMENT_HOLD: Duration = Duration::from_secs(20);
 
+/// Where the scheduling code reads liveness (#144 S2-4c, spec-144-s2-4 5.1, owner's decision
+/// Q311 a): when each node was last heard, and since when the source has listened without a
+/// break. In the controller's process the source is the serving side's table ([`Liveness`]); once
+/// the programs are apart it is fed from the serving program (S2-8). The scheduling code only
+/// reads it, and counts nothing heard before [`Heard::since`]: a source that just opened, or
+/// cannot tell, delays `offline` and placements, with the placement hold, and widens nothing
+/// (`listening_since`).
+pub trait Heard: Send + Sync + std::fmt::Debug {
+    /// Whether the node of id `node` was heard within [`LIVENESS_TIMEOUT`].
+    fn is_live(&self, node: Uuid) -> bool;
+    /// When the node of id `node` was last heard, if it was.
+    fn last_heard(&self, node: Uuid) -> Option<Instant>;
+    /// Since when this source has listened without a break; `None` while it cannot tell.
+    ///
+    /// The contract a source keeps: the opening is an instant of the reader's clock (this
+    /// process's `Instant`) and never moves back. A source that may have missed a heartbeat (a
+    /// break, or a time it could not tell, `None`) answers afterwards with an opening after that
+    /// gap, never its old one: `Some(a)`, then `None`, then `Some(a)` again would count what was
+    /// missed as heard. The readers rely on it: the hold starts again only at a later opening.
+    fn since(&self) -> Option<Instant>;
+}
+
 /// In-memory liveness table, by node id (#181): a node removed and joined again under its name is
 /// a new node, heard only once it sends its own heartbeat. Rebuilt from heartbeats after a
-/// controller restart or failover.
-#[derive(Debug, Clone, Default)]
-pub struct Liveness(Arc<Mutex<HashMap<Uuid, Instant>>>);
+/// controller restart or failover. Clones share the table and its opening.
+#[derive(Debug, Clone)]
+pub struct Liveness {
+    heard: Arc<Mutex<HashMap<Uuid, Instant>>>,
+    /// When the table was made: it has listened since then, without a break ([`Heard::since`]).
+    opened: Instant,
+}
+
+impl Default for Liveness {
+    fn default() -> Self {
+        Self {
+            heard: Arc::default(),
+            opened: Instant::now(),
+        }
+    }
+}
 
 impl Liveness {
     /// Counts a heartbeat (or a registration) of the authenticated node `n`, now: by the id of
@@ -102,7 +140,7 @@ impl Liveness {
     /// Counts a heartbeat of the node of id `node` as heard at `at`. For tests (a heartbeat on a
     /// controlled clock): the service counts with [`Liveness::touch`], now.
     pub fn touch_at(&self, node: Uuid, at: Instant) {
-        self.0
+        self.heard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(node, at);
@@ -117,11 +155,27 @@ impl Liveness {
     /// When this controller last counted a heartbeat (or a registration) of the node of id
     /// `node`, if it did.
     pub fn last_heard(&self, node: Uuid) -> Option<Instant> {
-        self.0
+        self.heard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&node)
             .copied()
+    }
+}
+
+/// The table of the controller's own process: it has listened since it was made (the
+/// controller's start, never later than a lead it confirmed).
+impl Heard for Liveness {
+    fn is_live(&self, node: Uuid) -> bool {
+        Liveness::is_live(self, node)
+    }
+
+    fn last_heard(&self, node: Uuid) -> Option<Instant> {
+        Liveness::last_heard(self, node)
+    }
+
+    fn since(&self) -> Option<Instant> {
+        Some(self.opened)
     }
 }
 
@@ -132,9 +186,19 @@ pub struct Controller {
     /// service and the node index reach the store through, each call checked against the
     /// serving program's lists.
     pub seam: torngat_seam::Seam,
+    /// The liveness table, written by the serving side's heartbeats (`service.rs`). The source
+    /// the scheduling code reads, as its [`Heard`] (#144 S2-4c): its [`Sched`] holds a clone of
+    /// it, which shares its one table, and only reads it.
     pub live: Liveness,
-    /// Requests to the nodes connected to this controller.
+    /// Requests to the nodes connected to this controller. The boot proof's relay is a clone taken
+    /// in [`Controller::new`] (`boot_relay`): do not replace it afterwards.
     pub links: links::Links,
+    /// What carries a boot proof's nonce to its node and the quote back (#144 S2-4c,
+    /// [`boot::BootRelay`]): [`Controller::links`] in this process. The boot proof's code names
+    /// no link; it makes the nonce and checks the quote itself. A clone of `links` taken in
+    /// [`Controller::new`], sharing its table: a `links` replaced later would leave the boot
+    /// proof on the old table.
+    boot_relay: Arc<dyn boot::BootRelay>,
     /// The platform key: for the keys it gives a controller member (`controller_keys`). The
     /// control service reaches volume keys only through the operation that uses it, on
     /// [`Controller::seam`] (`Volume.Key`: [`volume_keys::VolumeKeys`], given by
@@ -159,12 +223,10 @@ pub struct Controller {
     /// The control protocol numbers this controller speaks (this release's, unless a test builds
     /// a controller of another number: [`Controller::with_control_protocol`]).
     control_protocol: torngat_proto::protocol::Speaks,
-    /// The scheduler's placements in flight ([`scheduler::Placing`]).
-    placing: scheduler::Placing,
-    /// The scheduler's view, the `World` the round hands it, its state ([`scheduler::Views`]).
-    views: scheduler::Views,
-    /// The hold after a new lead ([`PLACEMENT_HOLD`]); none: the scheduler places at once.
-    placement_hold: Option<Duration>,
+    /// The scheduling code's context (#144 S2-4b): the scheduling caller's handle on
+    /// [`Controller::store`], and the scheduler's placements in flight, view and hold
+    /// ([`Sched`]).
+    pub(crate) sched: Sched,
     /// The node index of the control service serving it, once one does (tests only:
     /// [`Controller::sync_stream_of`]).
     #[cfg(any(test, feature = "test-util"))]
@@ -207,9 +269,17 @@ impl Controller {
         let release = volume_keys::VolumeKeys::new(store.clone(), platform_key.clone());
         let seam = torngat_seam::Seam::serving(store.clone(), None)
             .with_platform_key_operations(Arc::new(release));
+        // The scheduling code's handle (#144 S2-4b), with the one question it may ask (Q459 a).
+        let questions = volume_keys::VolumeKeyQuestions::new(store.clone());
+        let scheduling = torngat_seam::Seam::scheduling(store.clone())
+            .with_scheduling_questions(Arc::new(questions));
+        let live = Liveness::default();
+        let links = links::Links::default();
         Self {
-            live: Liveness::default(),
-            links: links::Links::default(),
+            sched: Sched::new(scheduling, Arc::new(live.clone())),
+            live,
+            boot_relay: Arc::new(links.clone()),
+            links,
             platform_key,
             uploads: None,
             ca: None,
@@ -218,9 +288,6 @@ impl Controller {
             leader: leader::Leader::unnamed(seam.clone()),
             current: leader::Current::new(seam.clone()),
             control_protocol: torngat_proto::protocol::Speaks::THIS_RELEASE,
-            placing: scheduler::Placing::default(),
-            views: scheduler::Views::default(),
-            placement_hold: None,
             #[cfg(any(test, feature = "test-util"))]
             served_index: ServedIndex::default(),
             seam,
@@ -395,14 +462,20 @@ impl Controller {
     /// heard in that lead, or for `hold` at most ([`PLACEMENT_HOLD`]; #157 PR B2, owner's
     /// decisions Q299 b, Q359 a). Off unless set: `torngatd` sets it.
     pub fn with_placement_hold(mut self, hold: Duration) -> Self {
-        self.placement_hold = Some(hold);
+        self.sched.placement_hold = Some(hold);
         self
     }
 
     /// The scheduler's state as the API shows it on this controller's node (`status.scheduler`,
     /// #157 PR B2): told by the scheduler while this controller leads, empty otherwise.
     pub fn scheduler_status(&self) -> torngat_seam::SchedulerStatusHandle {
-        self.views.shown()
+        self.sched.views.shown()
+    }
+
+    /// The scheduling code's context: what the passes over resources and the scheduler are
+    /// given (#144 S2-4b).
+    pub fn sched(&self) -> &Sched {
+        &self.sched
     }
 
     /// Keeps image uploads in `uploads`.
@@ -411,45 +484,52 @@ impl Controller {
         self
     }
 
-    /// Runs the reconcile loops forever: the leader's rounds (deletes, disks, storage and the other
-    /// passes, housekeeping), a round every `every`, and the scheduler's own loop
-    /// ([`scheduler::run`], #157 PR B1), which places instances and completes their operations
-    /// (#157 PR B2); each only
-    /// while this controller is the confirmed leader. A round starts only once
-    /// [`Store::confirm_leader`] has confirmed it (a quorum acknowledged it after the call), and
-    /// stops before its next pass once this replica no longer takes itself for the leader; the
+    /// Runs the reconcile loops forever, each only while this controller is the confirmed leader
+    /// (#144 S2-4b: three loops, one side each): the scheduling round ([`sched::tick`]: deletes,
+    /// disks, storage and the other passes over resources), a round every `every`; the scheduler's
+    /// own loop ([`scheduler::run`], #157 PR B1), which places instances and completes their
+    /// operations (#157 PR B2); both through the scheduling caller's handle ([`Sched`]); and the
+    /// controller's own loop ([`housekeeping::run`]: the member removals, token expiry, destroyed
+    /// volume keys, controller members' keys, the cluster level, certificate warnings), a round
+    /// every `every`, on its own store. Each round starts only once a confirmation of the lead
+    /// (`confirm_leader`: a quorum acknowledged it after the call) succeeded, its own, and stops
+    /// before its next pass once this replica no longer takes itself for the leader; the
     /// scheduler confirms before each of its passes and pins every placement to the lead it
     /// confirmed. Every pass reads linearizably (refused on a replica that does not lead) and
     /// writes with a compare-and-swap through Raft (refused on a replica that no longer leads,
     /// and never committed from one whose term has passed), so a pass still running when
     /// leadership is lost writes nothing that lands.
     ///
-    /// Both loops end when this future is dropped (its task aborted); a panic of the scheduler's
-    /// loop ends it too, as a panic of a round does.
+    /// The loops end when this future is dropped (its task aborted); a panic of the scheduler's
+    /// loop or of the controller's own ends it too, as a panic of a round does.
     pub async fn run_scheduler(self, every: Duration) {
-        /// The scheduler's loop, aborted when `run_scheduler` is dropped.
-        struct Placer(tokio::task::JoinHandle<()>);
-        impl Drop for Placer {
+        /// A loop's task, aborted when `run_scheduler` is dropped.
+        struct Loop(tokio::task::JoinHandle<()>);
+        impl Drop for Loop {
             fn drop(&mut self) {
                 self.0.abort();
             }
         }
-        let mut placer = Placer(tokio::spawn(scheduler::run(self.clone(), every)));
+        /// A loop that ended: its panic goes on.
+        fn ended(e: Result<(), tokio::task::JoinError>) {
+            if let Err(e) = e
+                && e.is_panic()
+            {
+                std::panic::resume_unwind(e.into_panic());
+            }
+        }
+        let mut placer = Loop(tokio::spawn(scheduler::run(self.sched.clone(), every)));
+        let mut own = Loop(tokio::spawn(housekeeping::run(self.clone(), every)));
         let rounds = async {
-            let mut rounds = Rounds::default();
+            let mut rounds = sched::Rounds::default();
             loop {
-                self.scheduler_tick(&mut rounds, &Instant::now).await;
+                sched::tick(&self.sched, &mut rounds, &Instant::now).await;
                 tokio::time::sleep(every).await;
             }
         };
         tokio::select! {
-            ended = &mut placer.0 => {
-                if let Err(e) = ended
-                    && e.is_panic()
-                {
-                    std::panic::resume_unwind(e.into_panic());
-                }
-            }
+            e = &mut placer.0 => ended(e),
+            e = &mut own.0 => ended(e),
             () = rounds => {}
         }
     }
@@ -458,193 +538,78 @@ impl Controller {
     /// (#157 PR B1; shown in `api/` by PR B2).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn scheduler_state(&self) -> Option<scheduler::SchedulerState> {
-        self.views.state()
-    }
-
-    /// One tick of [`Controller::run_scheduler`]: the confirmation, then a round if it succeeded.
-    /// `clock` is this process's clock (a test's: a controlled one), for the lead and the
-    /// reachability pass.
-    async fn scheduler_tick(&self, rounds: &mut Rounds, clock: &(dyn Fn() -> Instant + Sync)) {
-        use openraft::async_runtime::WatchReceiver as _;
-        let confirmed = self.store.confirm_leader().await;
-        // The term after the confirmation: one that moved during it is a new lead.
-        let term = self.store.raft().metrics().borrow_watched().current_term;
-        // The lead the round's `World` is handed with (spec #157 B, 4.6).
-        let lead = confirmed
-            .as_ref()
-            .ok()
-            .and_then(|()| self.store.lead_token().ok());
-        rounds.led = led_since(rounds.led, confirmed.as_ref().map(|()| term), clock());
-        match confirmed {
-            Ok(()) => {
-                if rounds.unanswered.take().is_some() {
-                    tracing::info!("confirmed as the leader again: scheduler rounds resume");
-                }
-                // The lead as of this round's start (its confirmation), for the whole round.
-                let since = rounds.led.map_or_else(clock, |(_, since)| since);
-                self.round(&mut rounds.last, since, lead, clock).await;
-            }
-            // Another controller leads, or none does yet; or this one is stopping.
-            Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
-            Err(e) => {
-                if let Some(for_) = Unanswered::due(&mut rounds.unanswered, clock()) {
-                    tracing::warn!(error = %e, for_s = for_.as_secs(),
-                        "not confirmed as the leader: no scheduler round until it is");
-                }
-            }
-        }
-    }
-
-    /// One round of [`Controller::run_scheduler`], started by the confirmed leader, in `lead`
-    /// (none: its token could not be taken, and no `World` is handed).
-    async fn round(
-        &self,
-        last: &mut Housekeeping,
-        led_since: Instant,
-        lead: Option<torngat_store::LeadToken>,
-        clock: &(dyn Fn() -> Instant + Sync),
-    ) {
-        let leads = || self.store.believes_leader();
-        // First, so that this round's disks and interface passes release what it held.
-        if let Err(e) = finish_deletes_once(self).await {
-            tracing::warn!(error = %e, "instance delete pass failed");
-        }
-        if !leads() {
-            return;
-        }
-        // At every round, not with the housekeeping: a renewal or a role given back waits for it.
-        let now = time::OffsetDateTime::now_utc();
-        match removals::members_once(&self.store, self.cluster.as_ref(), now).await {
-            Ok(_) | Err(membership::ReconcileError::NotLeader) => {}
-            Err(e) => tracing::warn!(error = %e, "member removal pass failed"),
-        }
-        if !leads() {
-            return;
-        }
-        // Before the disks pass: what it takes off a node is placed by the scheduler's next pass
-        // with this round's `World`.
-        match removals::compute_once(&self.store, now).await {
-            Ok(_) | Err(membership::ReconcileError::NotLeader) => {}
-            Err(e) => tracing::warn!(error = %e, "compute removal pass failed"),
-        }
-        if !leads() {
-            return;
-        }
-        let world = match disks::disks_once(self).await {
-            Ok((w, 0)) => w,
-            // What it changed (such as a boot disk it made) is read again.
-            Ok(_) => disks::World::read(&self.store).await.unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "cannot read instances and volumes");
-                None
-            }),
-            Err(e) => {
-                tracing::warn!(error = %e, "disks pass failed");
-                None
-            }
-        };
-        // Moved to the scheduler's loop, one decider for every instance (spec #157 B, 4.6, owner's
-        // decision Q342 a): its next pass takes it, if it is of its own lead.
-        if let (Some(lead), Some(world)) = (lead, world) {
-            self.views.hand_world(lead, world);
-        }
-        if !leads() {
-            return;
-        }
-        if let Err(e) = storage::storage_once(self).await {
-            tracing::warn!(error = %e, "storage pass failed");
-        }
-        if !leads() {
-            return;
-        }
-        if let Err(e) = interfaces::interfaces_once(self).await {
-            tracing::warn!(error = %e, "interface pass failed");
-        }
-        if !leads() {
-            return;
-        }
-        if let Err(e) = images::images_once(self).await {
-            tracing::warn!(error = %e, "image pass failed");
-        }
-        // Operations are completed by the scheduler's loop, from its view (#157 PR B2).
-        if !leads() {
-            return;
-        }
-        let at = clock();
-        if last
-            .reachability
-            .is_none_or(|t| at.saturating_duration_since(t) >= reachability::EVERY)
-        {
-            let now = (at, time::OffsetDateTime::now_utc());
-            last.reachability = Some(at);
-            if let Err(e) = reachability::reachability_once(self, led_since, now).await {
-                tracing::warn!(error = %e, "reachability pass failed");
-            }
-        }
-        if !leads()
-            || last
-                .housekeeping
-                .is_some_and(|t| t.elapsed() < HOUSEKEEPING_EVERY)
-        {
-            return;
-        }
-        last.housekeeping = Some(Instant::now());
-        // Expired tokens are already refused.
-        if let Err(e) = expire_join_tokens_once(&self.store).await {
-            tracing::warn!(error = %e, "join token expiry pass failed");
-        }
-        // Also so that the previous version can read those identities again.
-        let now = time::OffsetDateTime::now_utc();
-        let max = identity::MAX_TOKEN_EXPIRIES;
-        if let Err(e) = identity::expire_renewal_tokens_once(&self.store, now, max).await {
-            tracing::warn!(error = %e, "renewal token expiry pass failed");
-        }
-        if let Err(e) = destroy_volume_keys_once(&self.store).await {
-            tracing::warn!(error = %e, "volume key pass failed");
-        }
-        match controller_keys::ready_once(self, time::OffsetDateTime::now_utc()).await {
-            Ok(ids) if !ids.is_empty() => tracing::info!(?ids, "controller members ready"),
-            Ok(_) => {}
-            Err(e) => tracing::warn!(error = %e, "controller members' ready pass failed"),
-        }
-        if let Some(own) = level::own() {
-            match level::level_once(&self.store, own).await {
-                Ok(Some(to)) => tracing::info!(level = %to, "the cluster level was raised"),
-                Ok(None) => {}
-                Err(e) => tracing::warn!(error = %e, "cluster level pass failed"),
-            }
-        }
-        // Once a day: nodes whose certificate renewal has not succeeded.
-        if last
-            .certificates
-            .is_none_or(|t| t.elapsed() >= CERTIFICATES_EVERY)
-        {
-            last.certificates = Some(Instant::now());
-            let now = time::OffsetDateTime::now_utc();
-            if let Err(e) = identity::warn_expiring_once(&self.store, now).await {
-                tracing::warn!(error = %e, "certificate expiry pass failed");
-            }
-        }
+        self.sched.views.state()
     }
 }
 
-/// Since when this controller leads, after a confirmation `confirmed` (the term after it, or why
-/// it failed) at `now`, from `prev`, what it was before: the same term keeps its start, another
+/// Since when this controller leads, after a confirmation `confirmed` (the lead after it, or why
+/// it failed) at `now`, from `prev`, what it was before: the same lead keeps its start, another
 /// one starts now, and the minute restarts after any failed confirmation (the reachability pass
 /// calls no node offline before [`REACHABILITY_OFFLINE_AFTER`] of a lead). A heartbeat counts
 /// only once a quorum confirmed this leader for it (the index's sync, or the store's linearizable
-/// reads), so while confirmations fail heartbeats may have been refused, not heard.
-fn led_since(
-    prev: Option<(u64, Instant)>,
-    confirmed: Result<u64, &StoreError>,
+/// reads), so while confirmations fail heartbeats may have been refused, not heard. The scheduling
+/// round tells a lead by its token (#144 S2-4b: the term and this replica; Raft's term before).
+fn led_since<L: Copy + PartialEq>(
+    prev: Option<(L, Instant)>,
+    confirmed: Result<L, &StoreError>,
     now: Instant,
-) -> Option<(u64, Instant)> {
+) -> Option<(L, Instant)> {
     match confirmed {
-        Ok(term) => Some(match prev {
-            Some((t, since)) if t == term => (t, since),
-            _ => (term, now),
+        Ok(lead) => Some(match prev {
+            Some((l, since)) if l == lead => (l, since),
+            _ => (lead, now),
         }),
         Err(_) => None,
     }
+}
+
+/// A liveness source of a test (#144 S2-4c): the heartbeats of `table`, and the opening the test
+/// sets (`None`: it cannot tell), as a source fed from another program would give them.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct OpenedAt {
+    table: Liveness,
+    since: Mutex<Option<Instant>>,
+}
+
+#[cfg(test)]
+impl OpenedAt {
+    /// The heartbeats `table` counts, opened at `since`.
+    pub(crate) fn new(table: &Liveness, since: Option<Instant>) -> Arc<Self> {
+        Arc::new(Self {
+            table: table.clone(),
+            since: Mutex::new(since),
+        })
+    }
+
+    /// Opened again at `since` (`None`: it can no longer tell).
+    pub(crate) fn set(&self, since: Option<Instant>) {
+        *self.since.lock().unwrap_or_else(PoisonError::into_inner) = since;
+    }
+}
+
+#[cfg(test)]
+impl Heard for OpenedAt {
+    fn is_live(&self, node: Uuid) -> bool {
+        self.table.is_live(node)
+    }
+
+    fn last_heard(&self, node: Uuid) -> Option<Instant> {
+        self.table.last_heard(node)
+    }
+
+    fn since(&self) -> Option<Instant> {
+        *self.since.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Since when this controller both leads and hears its nodes without a break (#144 S2-4c, owner's
+/// decision Q311 a): the later of `led`, the start of its lead, and `heard`, the opening of its
+/// liveness source ([`Heard::since`]); `None` while either cannot tell. The reachability pass
+/// counts its minute from it, and the placement hold its time: a source that opened after the lead
+/// only delays both.
+pub(crate) fn listening_since(led: Option<Instant>, heard: Option<Instant>) -> Option<Instant> {
+    Some(led?.max(heard?))
 }
 
 #[cfg(test)]
@@ -672,6 +637,23 @@ mod led_tests {
         assert_eq!(back, Some((4, later + Duration::from_secs(1))));
     }
 
+    /// #144 S2-4c: the later of the lead's start and the liveness source's opening, and nothing
+    /// while either cannot tell.
+    #[test]
+    fn listening_since_is_the_later_of_the_two() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(listening_since(Some(t0), Some(t1)), Some(t1));
+        assert_eq!(listening_since(Some(t1), Some(t0)), Some(t1));
+        assert_eq!(listening_since(Some(t0), Some(t0)), Some(t0));
+        assert_eq!(listening_since(None, Some(t0)), None);
+        assert_eq!(listening_since(Some(t0), None), None);
+        assert_eq!(listening_since(None, None), None);
+        // This process's table has listened since it was made.
+        let live = Liveness::default();
+        assert!(Heard::since(&live).is_some_and(|t| t >= t0 && t <= Instant::now()));
+    }
+
     /// #205 C3b: confirmations that keep failing are warned of at the first failure, then once
     /// a minute with how long they have failed (ticks every 5 s for 130 s: three lines, at 0,
     /// 60 and 120 s); the first success after them gives the one "resume" line.
@@ -684,7 +666,7 @@ mod led_tests {
             .map(|d| d.as_secs())
             .collect();
         assert_eq!(lines, [0, 60, 120]);
-        // The success: `scheduler_tick` logs "resume" when it takes a failure, once.
+        // The success: `sched::tick` logs "resume" when it takes a failure, once.
         assert!(unanswered.take().is_some());
         assert!(unanswered.take().is_none());
         // A new failure after it starts again from 0.
@@ -730,7 +712,7 @@ mod led_tests {
         let now = || *clock.lock().unwrap_or_else(PoisonError::into_inner);
         let term = || s.raft().metrics().borrow_watched().current_term;
         let first = term();
-        let mut rounds = Rounds::default();
+        let mut rounds = sched::Rounds::default();
         // Its last heartbeat, 50 s into the lead.
         ctl.live.touch_at(uid, t0 + Duration::from_secs(50));
         // A tick at each second given, its confirmation refused or not, and the state after it:
@@ -747,7 +729,7 @@ mod led_tests {
         ] {
             *clock.lock().unwrap_or_else(PoisonError::into_inner) = t0 + Duration::from_secs(at);
             s.refuse_confirmations(refused);
-            ctl.scheduler_tick(&mut rounds, &now).await;
+            sched::tick(&ctl.sched, &mut rounds, &now).await;
             assert_eq!(reachability().await.state, state, "{at} s");
         }
         assert_eq!(term(), first, "the same term");
@@ -755,30 +737,65 @@ mod led_tests {
         assert_eq!(reachability().await.last_seen, None);
         s.shutdown().await.unwrap();
     }
-}
 
-/// How often the scheduler's housekeeping passes run (token expiry, destroyed volume keys,
-/// controller members that hold the keys, the cluster level).
-const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
-/// How often the scheduler warns of nodes whose certificate renewal has not succeeded.
-const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
-
-/// What [`Controller::run_scheduler`] keeps from one tick to the next.
-#[derive(Debug, Default)]
-struct Rounds {
-    last: Housekeeping,
-    /// Since when the confirmations have failed for want of an answer, if the last one did:
-    /// logged at the first, then once a minute until one succeeds, not at every tick.
-    unanswered: Option<Unanswered>,
-    /// Since when this controller leads, by its term: the reachability pass calls no node offline
-    /// before it has led for `REACHABILITY_OFFLINE_AFTER` (its table starts empty).
-    led: Option<(u64, Instant)>,
+    /// #144 S2-4c (spec-144-s2-4 5.1, owner's decision Q311 a; fails first: the pass counted the
+    /// minute from the lead alone): a liveness source that opened after the lead began, as one fed
+    /// from another program that started again, has heard nothing before its opening. A leader
+    /// that has led two minutes, its source opened a second ago, calls no silent node `offline`
+    /// before the source has listened a minute.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_liveness_source_that_just_opened_calls_no_node_offline() {
+        use torngat_api::node::Node;
+        use torngat_api::node::ReachabilityState::{Offline, Online};
+        let (_dir, s) = crate::node_index::tests::store().await;
+        let mut ctl = Controller::new(
+            s.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let key = keys::node(&torngat_api::Name::new("n1").unwrap()).unwrap();
+        let node = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": Uuid::now_v7()},
+            "spec": {"roles": []},
+            "status": {"phase": "active",
+                       "reachability": {"state": "online", "since": "2026-12-14T10:00:00Z"}}});
+        let value = serde_json::to_vec(&node).unwrap();
+        s.put(key.clone(), value, torngat_store::Precondition::Absent)
+            .await
+            .unwrap();
+        let state = || async {
+            let v = s.get(&key).await.unwrap().unwrap();
+            let node: Node = serde_json::from_slice(&v.value).unwrap();
+            node.status.reachability.unwrap().state
+        };
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let source = OpenedAt::new(&ctl.live, Some(t0));
+        ctl.sched.live = source.clone();
+        let clock = Mutex::new(t0);
+        let now = || *clock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rounds = sched::Rounds::default();
+        // The lead begins at 0; the source opens again at 119 s (the node silent throughout).
+        // The ticks are at least the pass's 5 s apart.
+        for (secs, opened, want) in [
+            (0, 0, Online),
+            (119, 119, Online),
+            (125, 119, Online),
+            (178, 119, Online),
+            (184, 119, Offline),
+        ] {
+            *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
+            source.set(Some(at(opened)));
+            sched::tick(&ctl.sched, &mut rounds, &now).await;
+            assert_eq!(state().await, want, "{secs} s");
+        }
+        s.shutdown().await.unwrap();
+    }
 }
 
 /// Confirmations that keep failing for want of an answer: since when, and when it was last
-/// logged.
+/// logged. Kept by each loop [`Controller::run_scheduler`] starts that confirms (the scheduling
+/// round, the controller's own loop).
 #[derive(Debug)]
-struct Unanswered {
+pub(crate) struct Unanswered {
     since: Instant,
     logged: Instant,
 }
@@ -789,7 +806,7 @@ impl Unanswered {
 
     /// A failure at `now`: how long confirmations have failed, when a line is due (the first
     /// failure, then once a minute).
-    fn due(state: &mut Option<Self>, now: Instant) -> Option<Duration> {
+    pub(crate) fn due(state: &mut Option<Self>, now: Instant) -> Option<Duration> {
         match state {
             None => {
                 *state = Some(Self {
@@ -805,14 +822,6 @@ impl Unanswered {
             Some(_) => None,
         }
     }
-}
-
-/// When the scheduler's periodic passes last ran.
-#[derive(Debug, Default)]
-struct Housekeeping {
-    housekeeping: Option<Instant>,
-    certificates: Option<Instant>,
-    reachability: Option<Instant>,
 }
 
 /// TLS for the control endpoint.

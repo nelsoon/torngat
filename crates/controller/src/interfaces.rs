@@ -25,15 +25,15 @@ use torngat_api::node::Node;
 use torngat_api::{Name, Object, Scope};
 use torngat_seam::allocations::{Allocations, Unreadable, as_read};
 use torngat_store::{
-    Condition, Key, KeyError, Kv, MAX_CONDITIONS, Operation, Precondition, Store, StoreError,
-    Transaction, Versioned,
+    Condition, Key, KeyError, Kv, MAX_CONDITIONS, Operation, Precondition, StoreError, Transaction,
+    Versioned,
 };
 use uuid::Uuid;
 
 use crate::disks::{changed, tell};
 use crate::scheduler::{ScheduleError, list_all};
 use crate::storage::{CAS_RETRIES, PlaceError, all, modify, unreadable};
-use crate::{Controller, keys};
+use crate::{Sched, keys};
 
 /// A private network's range: its addresses are kept in its status.
 struct Range {
@@ -96,13 +96,13 @@ fn lowest_free(
 /// The lowest free address of `range` for `owner` (its own if it has one), recorded in the
 /// network's status if it is still the network `range.uid`.
 async fn allocate_private(
-    store: &Store,
+    kv: &impl Kv,
     range: &Range,
     owner: Uuid,
 ) -> Result<Option<Ipv4Addr>, PlaceError> {
     let mut got = None;
     modify(
-        store,
+        kv,
         &range.key,
         |o: &mut Object<serde_json::Value, NetworkStatus>| {
             // Again on every try: a try that lost its write recorded nothing.
@@ -200,14 +200,14 @@ async fn allocate_provider(kv: &impl Kv, pool: &Pool, owner: Uuid) -> Result<Giv
 
 /// Removes `ip` from the network at `key` if it is still `owner`'s.
 async fn release_private(
-    store: &Store,
+    kv: &impl Kv,
     key: &Key,
     ip: Ipv4Addr,
     owner: Uuid,
 ) -> Result<usize, ScheduleError> {
     changed(
         modify(
-            store,
+            kv,
             key,
             |o: &mut Object<serde_json::Value, NetworkStatus>| {
                 if o.status.allocations.get(&ip) != Some(&owner) {
@@ -345,15 +345,15 @@ struct Read {
 }
 
 /// Reads what a pass needs. Writes nothing: of provider networks it only reads.
-async fn read(store: &Store) -> Result<Read, ScheduleError> {
-    let networks = all::<Network>(store, &keys::all_networks()?)
+async fn read(kv: &impl Kv) -> Result<Read, ScheduleError> {
+    let networks = all::<Network>(kv, &keys::all_networks()?)
         .await?
         .ok_or_else(unreadable)?;
-    let providers = all::<ProviderNetwork>(store, &keys::provider_networks()?)
+    let providers = all::<ProviderNetwork>(kv, &keys::provider_networks()?)
         .await?
         .ok_or_else(unreadable)?;
     let mut records = BTreeMap::new();
-    for (k, v) in list_all(store, &keys::all_provider_allocations()?).await? {
+    for (k, v) in list_all(kv, &keys::all_provider_allocations()?).await? {
         let r = Allocations::decode(&v.value);
         if r.is_err() {
             tracing::error!(
@@ -363,11 +363,11 @@ async fn read(store: &Store) -> Result<Read, ScheduleError> {
         }
         records.insert(k, r);
     }
-    let instances = all::<Instance>(store, &keys::all_instances()?)
+    let instances = all::<Instance>(kv, &keys::all_instances()?)
         .await?
         .ok_or_else(unreadable)?;
     // After the networks too: a node made since has no address in them.
-    let nodes = all::<Node>(store, &keys::nodes()?)
+    let nodes = all::<Node>(kv, &keys::nodes()?)
         .await?
         .ok_or_else(unreadable)?;
     Ok(Read {
@@ -380,15 +380,15 @@ async fn read(store: &Store) -> Result<Read, ScheduleError> {
 }
 
 /// One pass. Returns how many objects it changed.
-pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
-    let store = &ctl.store;
+pub async fn interfaces_once(s: &Sched) -> Result<usize, ScheduleError> {
+    let kv = &s.seam;
     let Read {
         networks,
         providers,
         records,
         instances,
         nodes,
-    } = read(store).await?;
+    } = read(kv).await?;
     let nets: BTreeMap<(&Scope, &Name), &Network> = networks
         .iter()
         .map(|(n, _)| ((&n.metadata.scope, &n.metadata.name), n))
@@ -478,9 +478,9 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                 // Always through the store: an address read earlier may have been released
                 // since by another controller's pass.
                 let ip = match &src {
-                    Source::Private(range) => allocate_private(store, range, uid).await,
+                    Source::Private(range) => allocate_private(kv, range, uid).await,
                     Source::Provider(pool) if stale.contains(&pool.name) => return Err(None),
-                    Source::Provider(pool) => match allocate_provider(store, pool, uid).await {
+                    Source::Provider(pool) => match allocate_provider(kv, pool, uid).await {
                         Ok(Given::Address(ip)) => Ok(Some(ip)),
                         Ok(Given::Full) => Ok(None),
                         Ok(Given::Changed) => {
@@ -511,7 +511,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         .await;
         match r {
             Ok(out) if out != inst.status.interfaces => {
-                count += match write_interfaces(store, inst, &out).await {
+                count += match write_interfaces(kv, inst, &out).await {
                     Ok(Some(revision)) => {
                         written.insert(inst.metadata.uid, revision);
                         1
@@ -521,7 +521,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
                 };
             }
             Ok(_) | Err(None) => {}
-            Err(Some(problem)) => count += tell(ctl, inst, &problem).await?,
+            Err(Some(problem)) => count += tell(s, inst, &problem).await?,
         }
     }
 
@@ -552,7 +552,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
             if stale.contains(&e.metadata.name) {
                 continue;
             }
-            match allocate_provider(store, &pool, node.metadata.uid).await {
+            match allocate_provider(kv, &pool, node.metadata.uid).await {
                 // Unreadable: logged when read.
                 Ok(Given::Address(_) | Given::Unreadable) => {}
                 Ok(Given::Changed) => {
@@ -587,7 +587,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         let key = keys::network(&n.metadata.scope, &n.metadata.name)?;
         for (ip, u) in &n.status.allocations {
             if unwanted(&key, u) {
-                count += release_private(store, &key, *ip, *u).await?;
+                count += release_private(kv, &key, *ip, *u).await?;
             }
         }
     }
@@ -617,7 +617,7 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
             .map(|(ip, u)| (*ip, *u, listed.get(u).cloned()))
             .collect();
         if !gone.is_empty() {
-            count += match release_provider(store, &p.metadata.name, p.metadata.uid, gone).await {
+            count += match release_provider(kv, &p.metadata.name, p.metadata.uid, gone).await {
                 Ok(n) => n,
                 e => changed(e)?,
             };
@@ -630,20 +630,17 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
 /// them apart. By a full read: what the node index ([`crate::node_index`]) must always equal (its
 /// tests' oracle).
 #[cfg(test)]
-pub(crate) async fn assigned_networks(
-    store: &Store,
-    node: &Name,
-) -> Result<Vec<u8>, ScheduleError> {
-    let instances = all::<Instance>(store, &keys::all_instances()?)
+pub(crate) async fn assigned_networks(kv: &impl Kv, node: &Name) -> Result<Vec<u8>, ScheduleError> {
+    let instances = all::<Instance>(kv, &keys::all_instances()?)
         .await?
         .ok_or_else(unreadable)?;
     // As the index: a node record that does not decode could be any node's, and holds every
     // node's networks back.
-    all::<Node>(store, &keys::nodes()?)
+    all::<Node>(kv, &keys::nodes()?)
         .await?
         .ok_or_else(unreadable)?;
     // On the node by its id (#181).
-    let me = crate::node_refs::node_uid(store, node).await?;
+    let me = crate::node_refs::node_uid(kv, node).await?;
     let on = |n: Option<&Name>, u: Option<Uuid>| {
         me.is_some_and(|me| crate::node_refs::is_on(n, u, (node, me)))
     };
@@ -657,7 +654,7 @@ pub(crate) async fn assigned_networks(
                 .map(|f| (&i.metadata.scope, &f.network))
         })
         .collect();
-    let networks: Vec<Network> = all::<Network>(store, &keys::all_networks()?)
+    let networks: Vec<Network> = all::<Network>(kv, &keys::all_networks()?)
         .await?
         .ok_or_else(unreadable)?
         .into_iter()
@@ -672,7 +669,7 @@ pub(crate) async fn assigned_networks(
         })
         .collect();
     let provider_networks: Vec<ProviderNetwork> =
-        all::<ProviderNetwork>(store, &keys::provider_networks()?)
+        all::<ProviderNetwork>(kv, &keys::provider_networks()?)
             .await?
             .ok_or_else(unreadable)?
             .into_iter()
@@ -681,10 +678,10 @@ pub(crate) async fn assigned_networks(
             .collect();
     // As the index: a record that does not decode holds every node's networks back.
     let mut records = BTreeMap::new();
-    for (k, v) in list_all(store, &keys::all_provider_allocations()?).await? {
+    for (k, v) in list_all(kv, &keys::all_provider_allocations()?).await? {
         records.insert(k, Allocations::decode(&v.value).map_err(|_| unreadable())?);
     }
-    let host_networks = all::<HostNetwork>(store, &keys::host_networks()?)
+    let host_networks = all::<HostNetwork>(kv, &keys::host_networks()?)
         .await?
         .ok_or_else(unreadable)?
         .into_iter()
@@ -760,7 +757,9 @@ mod tests {
     use torngat_store::{Leadership, NodeId, Prefix, Rows};
 
     use super::*;
+    use crate::Controller;
     use crate::node_index::tests::{instance, instance_uid, n, node_record, node_uid, store};
+    use torngat_store::Store;
 
     fn project() -> Scope {
         Scope::Project {
@@ -863,7 +862,7 @@ mod tests {
         let net = Uuid::now_v7();
         let before = public(&store, net, 11).await;
         on_wan(&store, "a").await;
-        interfaces_once(&ctl).await.unwrap();
+        interfaces_once(ctl.sched()).await.unwrap();
         let a = instance_of(&store, "a").await;
         assert_eq!(address(&a), Some(ip("203.0.113.10")));
         let after = store.get(&public_key()).await.unwrap().unwrap().revision;
@@ -887,7 +886,7 @@ mod tests {
             json!({"v": 2, "network_uid": net, "allocations": {"203.0.113.11": Uuid::now_v7()}});
         let rev = put(&store, record_key(), &later).await;
         on_wan(&store, "a").await;
-        interfaces_once(&ctl).await.unwrap();
+        interfaces_once(ctl.sched()).await.unwrap();
         let a = instance_of(&store, "a").await;
         assert_eq!(address(&a), None);
         assert_eq!(
@@ -917,13 +916,13 @@ mod tests {
             public(&store, net, 11).await;
             go.send(()).unwrap();
         };
-        let (pass, ()) = tokio::join!(interfaces_once(&ctl), admin);
+        let (pass, ()) = tokio::join!(interfaces_once(ctl.sched()), admin);
         pass.unwrap();
         let a = instance_of(&store, "a").await;
         assert_eq!(address(&a), None);
         assert_eq!(a.status.message, None);
         assert_eq!(record(&store).await, None);
-        interfaces_once(&ctl).await.unwrap();
+        interfaces_once(ctl.sched()).await.unwrap();
         assert_eq!(
             address(&instance_of(&store, "a").await),
             Some(ip("203.0.113.10"))
@@ -947,7 +946,7 @@ mod tests {
         )
         .await;
         on_wan(&store, "a").await;
-        interfaces_once(&ctl).await.unwrap();
+        interfaces_once(ctl.sched()).await.unwrap();
         assert_eq!(
             address(&instance_of(&store, "a").await),
             Some(ip("203.0.113.10"))
@@ -990,7 +989,7 @@ mod tests {
             )
             .await
             .unwrap();
-        interfaces_once(&ctl).await.expect("the pass runs");
+        interfaces_once(ctl.sched()).await.expect("the pass runs");
         let index = crate::node_index::NodeIndex::start(store.clone());
         assert!(index.sync().await);
         let set = index.set_for(&n("n1")).unwrap();
@@ -1016,7 +1015,7 @@ mod tests {
         let net = Uuid::now_v7();
         public(&store, net, 11).await;
         on_wan(&store, "x").await;
-        interfaces_once(&ctl).await.unwrap();
+        interfaces_once(ctl.sched()).await.unwrap();
         assert_eq!(
             address(&instance_of(&store, "x").await),
             Some(ip("203.0.113.10"))
@@ -1039,14 +1038,14 @@ mod tests {
                 .unwrap();
             // `x` lists the network again, and another pass gives it its address back.
             on_wan(&store, "x").await;
-            interfaces_once(&other).await.unwrap();
+            interfaces_once(other.sched()).await.unwrap();
             assert_eq!(
                 address(&instance_of(&store, "x").await),
                 Some(ip("203.0.113.10"))
             );
             go.send(()).unwrap();
         };
-        let (pass, ()) = tokio::join!(interfaces_once(&ctl), meanwhile);
+        let (pass, ()) = tokio::join!(interfaces_once(ctl.sched()), meanwhile);
         let (r, _) = record(&store).await.unwrap();
         assert_eq!(
             r,
@@ -1081,7 +1080,7 @@ mod tests {
                 .unwrap();
             go.send(()).unwrap();
         };
-        let (pass, ()) = tokio::join!(interfaces_once(&ctl), meanwhile);
+        let (pass, ()) = tokio::join!(interfaces_once(ctl.sched()), meanwhile);
         assert_eq!(pass.unwrap(), 0, "a write not made is no change");
         assert!(instance_of(&store, "x").await.status.interfaces.is_empty());
     }
@@ -1109,7 +1108,7 @@ mod tests {
             go.send(()).unwrap();
         };
         let (pass, ()) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(10), interfaces_once(&ctl)),
+            tokio::time::timeout(Duration::from_secs(10), interfaces_once(ctl.sched())),
             meanwhile
         );
         pass.expect("b does not read the record").unwrap();
@@ -1174,7 +1173,7 @@ mod tests {
             go.send(()).unwrap();
         };
         let (pass, ()) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(10), interfaces_once(&ctl)),
+            tokio::time::timeout(Duration::from_secs(10), interfaces_once(ctl.sched())),
             meanwhile
         );
         pass.expect("n2 does not read the record").unwrap();
@@ -1215,10 +1214,10 @@ mod tests {
             &json!({"v": 1, "network_uid": net, "allocations": entries}),
         )
         .await;
-        assert_eq!(interfaces_once(&ctl).await.unwrap(), 1);
+        assert_eq!(interfaces_once(ctl.sched()).await.unwrap(), 1);
         let (r, _) = record(&store).await.unwrap();
         assert_eq!(r["allocations"].as_object().unwrap().len(), 2);
-        assert_eq!(interfaces_once(&ctl).await.unwrap(), 1);
+        assert_eq!(interfaces_once(ctl.sched()).await.unwrap(), 1);
         let (r, _) = record(&store).await.unwrap();
         assert_eq!(r, json!({"v": 1, "network_uid": net, "allocations": {}}));
     }
@@ -1264,7 +1263,7 @@ mod tests {
                 .unwrap();
             go.send(()).unwrap();
         };
-        let (pass, ()) = tokio::join!(interfaces_once(&ctl), meanwhile);
+        let (pass, ()) = tokio::join!(interfaces_once(ctl.sched()), meanwhile);
         assert_eq!(pass.unwrap(), 1);
         let (r, _) = record(&store).await.unwrap();
         assert_eq!(
@@ -1319,7 +1318,7 @@ mod tests {
         // Twice: the first pass also writes the instance's message ("there is no network later"),
         // which alone would make its release's condition fail; the second writes nothing.
         for _ in 0..2 {
-            interfaces_once(&ctl).await.unwrap();
+            interfaces_once(ctl.sched()).await.unwrap();
         }
         assert_eq!(
             instance_of(&store, "x").await.status.message.as_deref(),
@@ -1342,7 +1341,7 @@ mod tests {
             on_wan(&store, name).await;
         }
         for round in 0..10 {
-            let (a, b) = tokio::join!(interfaces_once(&one), interfaces_once(&two));
+            let (a, b) = tokio::join!(interfaces_once(one.sched()), interfaces_once(two.sched()));
             a.unwrap();
             b.unwrap();
             let (r, _) = record(&store).await.unwrap();
@@ -1473,7 +1472,7 @@ mod tests {
         public(&store, net, 11).await;
         on_wan(&store, "a").await;
         on_wan(&store, "b").await;
-        interfaces_once(&ctl).await.unwrap();
+        interfaces_once(ctl.sched()).await.unwrap();
         for name in ["a", "b"] {
             store
                 .delete(
@@ -1484,7 +1483,7 @@ mod tests {
                 .unwrap();
         }
         // One object changed: both addresses freed in one write.
-        assert_eq!(interfaces_once(&ctl).await.unwrap(), 1);
+        assert_eq!(interfaces_once(ctl.sched()).await.unwrap(), 1);
         let (r, _) = record(&store).await.unwrap();
         assert_eq!(r, json!({"v": 1, "network_uid": net, "allocations": {}}));
     }
