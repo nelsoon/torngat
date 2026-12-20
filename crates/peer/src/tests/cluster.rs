@@ -667,6 +667,37 @@ async fn a_vote_far_above_this_replicas_term_is_refused() {
     c.stop_all().await;
 }
 
+/// An append at the term `term`, sent as member `from` to member `to` over a connection made with
+/// `config` (another certificate than `from`'s own).
+async fn send_at_with(
+    c: &Cluster,
+    config: &std::sync::Arc<rustls::ClientConfig>,
+    from: NodeId,
+    to: NodeId,
+    term: u64,
+) -> Option<String> {
+    use openraft::alias::VoteOf;
+    use openraft::raft::AppendEntriesRequest;
+    use torngat_proto::peer::v1::RaftRequest;
+    use torngat_proto::peer::v1::replication_client::ReplicationClient;
+    use torngat_store::TypeConfig;
+
+    let rpc = AppendEntriesRequest::<TypeConfig> {
+        vote: VoteOf::<TypeConfig>::new_committed(term, from),
+        prev_log_id: None,
+        entries: vec![],
+        leader_commit: None,
+    };
+    ReplicationClient::new(dial(c, config, to, from as u8))
+        .append_entries(RaftRequest {
+            envelope: Some(envelope(&c.uid, from, to)),
+            body: crate::service::encode(Form::MsgpackOpenraft0_10, &rpc).unwrap(),
+        })
+        .await
+        .err()
+        .map(|s| s.message().to_owned())
+}
+
 /// A vote request (`vote`) or an append at the term `term`, sent by member `from` to member `to`.
 async fn send_at(c: &Cluster, from: NodeId, to: NodeId, term: u64, vote: bool) -> Option<String> {
     use openraft::alias::VoteOf;
@@ -794,7 +825,86 @@ async fn a_replica_that_is_not_joining_refuses_a_far_vote_at_a_small_term() {
     let far = Some(crate::trust::REQUEST_TERM_TOO_FAR.to_owned());
     assert_eq!(send_at(&c, 1, 2, 1 << 40, true).await, far);
     assert_eq!(term(), t, "the term moved");
-    assert_ne!(send_at(&c, 1, 2, t + 3, true).await, far);
+    // Inside the bound the vote reaches Raft, which answers it (granted or not).
+    assert_eq!(send_at(&c, 1, 2, t + 3, true).await, None);
+    c.stop_all().await;
+}
+
+/// #205 item 2, round 3: once a replica has applied its own addition, its named leader's term is
+/// bounded like any voter's: a far append from it is refused and the term does not move. Without
+/// the joining guard of `Authority::leads_joining`, it would be taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_replica_bounds_its_named_leaders_term() {
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    for id in 1..=2 {
+        c.add(id, Kind::Controller).await;
+    }
+    c.start(1, None).await;
+    lead_alone(c.store(1)).await;
+    let first = c.record(1);
+    c.start(2, Some(Bootstrap { leader: first })).await;
+    c.store(1)
+        .raft()
+        .add_learner(2, Node::default(), true)
+        .await
+        .unwrap();
+    let store = c.store(2).clone();
+    until("the replica applied its own addition", || {
+        crate::wired::applied_own_addition(&store.raft().metrics().borrow_watched())
+    })
+    .await;
+    // A heartbeat after the addition ends bootstrap on the listener for good.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let term = || store.raft().metrics().borrow_watched().current_term;
+    let t = term();
+    assert_eq!(
+        send_at(&c, 1, 2, 1 << 40, false).await,
+        Some(crate::trust::REQUEST_TERM_TOO_FAR.to_owned())
+    );
+    assert_eq!(term(), t, "the term moved");
+    c.stop_all().await;
+}
+
+/// #205 item 2, round 3: a joining replica takes any term from the leader introduced to it, under
+/// the key it was introduced with: member 3, introduced (its node and key), has its far append
+/// taken. Under another key the same id is refused (here by the gate: no record, no introduction
+/// takes that key) and its term is not taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_replica_takes_any_term_from_its_introduced_leader_under_its_key() {
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    for id in 1..=3 {
+        c.add(id, Kind::Controller).await;
+    }
+    let first = c.record(1);
+    c.start(2, Some(Bootstrap { leader: first })).await;
+    let store = c.store(2).clone();
+    let term = || store.raft().metrics().borrow_watched().current_term;
+    assert_eq!(term(), 0);
+    assert!(c.introductions.hold(c.record(3), std::time::Instant::now()));
+    // Under another key: a certificate for member 3's node, another key.
+    let other = Cred::new(&c.ca, "m3", OffsetDateTime::now_utc());
+    let config = h2(torngat_pki::member::peer_client_config(
+        c.ca.cert_der(),
+        other.cert(&c.ca),
+        &c.creds[&2].node,
+        &c.creds[&2].spki(),
+    )
+    .unwrap());
+    assert!(send_at_with(&c, &config, 3, 2, 1 << 40).await.is_some());
+    assert_eq!(term(), 0, "taken under another key");
+    // The rule itself, whatever the gate does first: the introduced id under another key does
+    // not lead this joining replica.
+    let first = c.record(1);
+    let joining = c
+        .authority(&store)
+        .with_bootstrap(Bootstrap { leader: first });
+    let as_3 = |spki_sha256: String| crate::auth::Caller { id: 3, spki_sha256 };
+    assert!(joining.leads_joining(&as_3(c.creds[&3].spki())));
+    assert!(!joining.leads_joining(&as_3(other.spki())));
+    assert_eq!(send_at(&c, 3, 2, 1 << 40, false).await, None);
+    until("the introduced leader's term taken", || term() == 1 << 40).await;
     c.stop_all().await;
 }
 
