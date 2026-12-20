@@ -20,8 +20,8 @@ use torngat_store::{ClusterUid, NodeId};
 
 use crate::members::{Member, Records, Roster};
 use crate::{
-    CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, LogLimit,
-    MAX_TERM_JUMP, Protocol, Who,
+    CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, Limits, LogLimit,
+    Protocol, Who,
 };
 
 /// Why a call to a member was not made or not answered. Its text names no secret, and nothing a
@@ -106,15 +106,15 @@ impl Dialer {
             roster,
             dialed: Mutex::default(),
             log: LogLimit::default(),
-            term_jump: MAX_TERM_JUMP,
+            term_jump: Limits::DEFAULT.term_jump,
         }
     }
 
-    /// How far above the term of a request the vote of its answer may be (by default
-    /// [`MAX_TERM_JUMP`]; tests shorten it).
+    /// The bounds `limits` the listener of this member also uses: here how far above the term of
+    /// a request the vote of its answer may be ([`Limits::term_jump`]; tests shorten it).
     #[cfg(test)]
-    pub(crate) fn with_term_jump(mut self, jump: u64) -> Self {
-        self.term_jump = jump;
+    pub(crate) fn with_limits(mut self, limits: &Limits) -> Self {
+        self.term_jump = limits.term_jump;
         self
     }
 

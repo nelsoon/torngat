@@ -383,6 +383,7 @@ static HEARTBEAT_PANICS: AtomicUsize = AtomicUsize::new(0);
 /// Counts the panics raised in openraft's heartbeat task (a panic of a spawned task fails no
 /// test by itself), then lets the hook in place before handle the panic as it did.
 fn count_heartbeat_panics() {
+    // The hook is process-wide and stays: it only counts, then hands every panic on unchanged.
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
         let before = std::panic::take_hook();
@@ -510,13 +511,31 @@ async fn a_refused_pre_vote_inside_the_bound_raises_the_candidates_term_and_one_
     }
 }
 
-/// `term_within`: at most the bound above, a party at term 0 takes any, no overflow.
+/// The listener's check of a request's term (`trust::request_term`): a replica that has not
+/// applied its own addition takes any term from its named or introduced leader; any other at
+/// most the bound above the term its metrics show, also when they still show 0. `Raft::new`
+/// publishes term 0 until its core has read the stored vote (openraft 0.10.2 `raft/mod.rs:611`),
+/// so a restarted voter at term N, asked in that window, refuses a term past N + bound (and
+/// past 0 + bound: stricter, for that window only) instead of taking any.
 #[test]
-fn a_replica_that_heard_no_leader_takes_any_term() {
+fn a_restarted_replica_whose_metrics_show_term_0_takes_no_term_past_the_bound() {
+    let jump = 3;
+    let n = 100;
+    assert!(!trust::request_term(false, 0, n + jump + 1, jump));
+    assert!(!trust::request_term(false, 0, jump + 1, jump));
+    assert!(trust::request_term(false, 0, jump, jump));
+    assert!(trust::request_term(true, 0, u64::MAX, jump));
+    assert!(trust::request_term(true, n, u64::MAX, jump));
+}
+
+/// `term_within`: at most the bound above, no exemption at term 0, no overflow.
+#[test]
+fn a_term_is_within_the_bound_and_never_overflows() {
     assert!(trust::term_within(5, 8, 3));
     assert!(!trust::term_within(5, 9, 3));
     assert!(trust::term_within(5, 1, 3));
-    assert!(trust::term_within(0, u64::MAX, 3));
+    assert!(!trust::term_within(0, 4, 3));
+    assert!(trust::term_within(0, 3, 3));
     assert!(trust::term_within(u64::MAX - 1, u64::MAX, 3));
     assert!(!trust::term_within(
         1,

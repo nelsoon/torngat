@@ -3,7 +3,8 @@
 //!
 //! - A vote's term is bounded ([`term_within`], [`crate::MAX_TERM_JUMP`]): on the listener
 //!   against this replica's own term, on the dialer against the term of the request an answer
-//!   answers. So no voter can bring the term to its end with one message.
+//!   answers; any on the listener of a replica that is joining. So no voter can bring the term
+//!   of a member that has joined to its end with one message.
 //! - An append's answer is checked against the request it answers ([`check_append_answer`]):
 //!   openraft 0.10.2 asserts on an acknowledgement outside the request only in debug builds, and
 //!   unwraps on a conflict answered to a heartbeat without a previous log id (its heartbeat task
@@ -25,11 +26,20 @@ pub(crate) const CONFLICT_ELSEWHERE: &str = "a conflict not at the request's pre
 pub(crate) const VOTE_NOT_HIGHER: &str = "a higher vote that is not higher";
 
 /// Whether a vote at the term `theirs` may be taken by a party at the term `own`: at most `jump`
-/// above it. A party at term 0 (a replica that has heard no leader: a joining member before its
-/// first data) takes any term; a request never carries term 0 (a candidate's and a pre-vote's
-/// term are its own plus one, a leader's at least 1).
+/// above it. No exemption at term 0: a request never carries term 0 (a candidate's and a
+/// pre-vote's term are its own plus one, a leader's at least 1), and a replica's metrics show 0
+/// before its core has read its stored vote.
 pub(crate) fn term_within(own: u64, theirs: u64, jump: u64) -> bool {
-    own == 0 || theirs <= own.saturating_add(jump)
+    theirs <= own.saturating_add(jump)
+}
+
+/// Whether the listener takes a request at the term `theirs` on a replica whose metrics show the
+/// term `own`: any while it is `joining` (it has not applied its own addition, so only its named
+/// or introduced leader reaches it, and its own term may be far behind the cluster's), else
+/// [`term_within`]. Never inferred from `own == 0`: a restarted voter shows 0 until its core has
+/// started.
+pub(crate) fn request_term(joining: bool, own: u64, theirs: u64, jump: u64) -> bool {
+    joining || term_within(own, theirs, jump)
 }
 
 /// An append's answer, checked against the request it answers: its previous log id `prev`, its

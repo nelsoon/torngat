@@ -1,8 +1,8 @@
 //! The handlers of the peer listener. Each one runs after [`crate::auth::Gate`] authorized its
 //! caller; it checks the envelope ([`Authority::check_envelope`]), then that the openraft request
 //! names the caller as its leader or candidate, with a vote at most [`Limits::term_jump`] above
-//! this replica's term ([`crate::trust::term_within`]), then (an append, a snapshot) what Raft
-//! would assert on or the store would refuse, before Raft sees it.
+//! this replica's term, any while it is joining ([`crate::trust::request_term`]), then (an
+//! append, a snapshot) what Raft would assert on or the store would refuse, before Raft sees it.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -166,11 +166,13 @@ impl PeerService {
     }
 
     /// `vote`'s term is at most [`Limits::term_jump`] above this replica's own, read from Raft's
-    /// metrics (which can only be behind its core: the check is then stricter); a replica at term
-    /// 0 takes any ([`crate::trust::term_within`]).
+    /// metrics; any while this replica is joining (it has not applied its own addition), never
+    /// because the metrics show term 0, as they do before Raft's core has read the stored vote
+    /// ([`crate::trust::request_term`]).
     fn term_ok(&self, vote: &VoteOf<TypeConfig>) -> Result<(), Status> {
         let own = self.raft().metrics().borrow_watched().current_term;
-        if crate::trust::term_within(own, vote.leader_id.term, self.limits.term_jump) {
+        let joining = self.authority.joining();
+        if crate::trust::request_term(joining, own, vote.leader_id.term, self.limits.term_jump) {
             Ok(())
         } else {
             Err(Status::invalid_argument(crate::trust::REQUEST_TERM_TOO_FAR))

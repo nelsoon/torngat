@@ -271,7 +271,8 @@ pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
 /// the term of the request an answer's vote may be): each message accepted moves the term by at
 /// most this, so that bringing it to its end takes 2^44 messages each saved durably, while an
 /// honest member falls outside it only after more than a million elections in its absence (#205
-/// item 2, P205-Q2 a). A replica at term 0 (it has heard no leader) takes any term.
+/// item 2, P205-Q2 a). A replica that has not applied its own addition takes any term on its
+/// listener (its named or introduced leader alone reaches it).
 pub const MAX_TERM_JUMP: u64 = 1 << 20;
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);

@@ -404,7 +404,7 @@ impl Cluster {
             self.roster.clone(),
         )
         .with_protocol(protocol)
-        .with_term_jump(self.limits.term_jump)
+        .with_limits(&self.limits)
     }
 
     /// Member `id`'s listening socket (added, not started), for a listener of the test's own.
