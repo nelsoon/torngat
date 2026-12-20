@@ -18,8 +18,9 @@
 //! is kept only while its member (by its certificate's name) has fewer than [`Limits::connections_per_member`] connections and the listener fewer than
 //! [`Limits::connections`]; its places go when it closes. Every [`Limits::connection_check`], each
 //! established connection is judged as the gate judges a call, for every call
-//! ([`Authority::keeps`]), and closed when none would be taken (nothing is closed while the
-//! records or Raft cannot be read; on a listener that takes no former address, a removed
+//! ([`Authority::keeps`]), and closed when none would be taken (while the records or Raft cannot
+//! be read only the certificate itself is judged, and while a member record cannot be read a
+//! removal of its key too; on a listener that takes no former address, a removed
 //! member's connection is kept until a call on it has been refused as removed, then closed at a
 //! check, or closed [`Limits::removed_grace`] after it was first judged removed without one:
 //! Q461 c); and the server closes a connection at

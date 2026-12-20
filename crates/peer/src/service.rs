@@ -403,10 +403,12 @@ impl PeerService {
         req: Request<Streaming<SnapshotChunk>>,
     ) -> Result<Response<RaftReply>, Status> {
         let caller = caller(&req)?;
-        let certs = req
+        // Set by the server for every connection, as the gate's caller is: refused without it.
+        let (certs, close) = req
             .extensions()
             .get::<PeerConnectInfo>()
-            .and_then(|i| i.tls.peer_certs());
+            .map(|i| (i.tls.peer_certs(), i.close.clone()))
+            .ok_or_else(|| Status::internal("call not authorized"))?;
         let mut stream = req.into_inner();
         let started = tokio::time::Instant::now();
         let first = self
@@ -480,6 +482,8 @@ impl PeerService {
             .authority
             .admit(certs.as_deref().map(Vec::as_slice), Call::Snapshot);
         if let Err(Refusal::Removed) = again {
+            // Heard as the gate's refusal is: the kept connection then goes at the next check.
+            close.heard_removed();
             return Err(Refusal::Removed.status());
         }
         // Read just before the install: what can move unseen is the handover to Raft's core.

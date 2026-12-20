@@ -569,8 +569,9 @@ impl Authority {
     /// gate would take at least one call of it ([`Self::admit_as`] for each of [`Call::ALL`], the
     /// bootstrap leader and an introduced leader included). As the gate does, the records are read
     /// again when no record names one and this replica knows voters: once for the whole sweep.
-    /// While Raft or a member record cannot be read, only the certificate itself is judged (none,
-    /// not a peer's, expired): every other refusal is [`Keeps::Unknown`]. A connection refused as
+    /// While Raft or a member record cannot be read, only the certificate itself (none, not a
+    /// peer's, expired) and a removal of its key, which is final, are judged: every other refusal
+    /// is [`Keeps::Unknown`]. A connection refused as
     /// removed on a listener that takes no former address is [`Keeps::ToHearRemoval`]: the removed
     /// member could not connect again to hear its refusal. Silent: the caller logs.
     pub(crate) async fn keeps(&self, all: &[&[CertificateDer<'_>]]) -> Vec<Keeps> {
@@ -603,8 +604,11 @@ impl Authority {
             Some((r @ (Refusal::NoCertificate | Refusal::NotPeer | Refusal::Expired), who)) => {
                 Keeps::No(r, who)
             }
-            Some(_) if self.records_unreadable() => Keeps::Unknown,
+            // A removal of the caller's own key is final ([`Records::removed_with_key`]): judged
+            // whatever else cannot be read.
             Some((Refusal::Removed, who)) if !self.takes_formers() => Keeps::ToHearRemoval(who),
+            Some((r @ Refusal::Removed, who)) => Keeps::No(r, who),
+            Some(_) if self.records_unreadable() => Keeps::Unknown,
             Some((r, who)) => Keeps::No(r, who),
             None => Keeps::Unknown,
         }

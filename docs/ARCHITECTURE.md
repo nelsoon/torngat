@@ -976,7 +976,10 @@ instance's link cleared (one transaction).
   recorded key, and that member is in Raft's membership with the role the call needs (a standby
   never votes nor leads); an append is then checked entry by entry before Raft sees it. A
   connection is closed once no call of it would be taken, and at a maximum age; a dialer replaces
-  its own before that. The member
+  its own before that. On a listener that takes no former address, a removed member's connection
+  is kept until a call on it is refused as removed, then closed about 5 s later (5 to 10 s), or
+  60 to 70 s after this replica knew of the removal without such a call (Q461 c): the member could
+  not connect again to hear its refusal. The member
   records it reads come through a `Roster`: in a running member `StoredRoster`
   (`crates/peer/src/stored.rs`), the records as this replica applied them, read again at each
   change of them, so a change of kind or a removal counts there only once this replica has applied

@@ -199,7 +199,8 @@ async fn a_removed_member_that_makes_no_call_loses_its_connection_at_the_grace()
 
 /// #205 item 3, Q461 c (security review): a snapshot transfer begun before its sender was removed
 /// is refused as removed before it is installed (its connection is kept on this listener, which
-/// takes no former address, and the stream was admitted at its first message).
+/// takes no former address, and the stream was admitted at its first message). The refusal counts
+/// as heard: the connection is closed at the next checks, not at the grace (60 s here).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_begun_before_its_senders_removal_is_not_installed() {
     let c = solo(Limits {
@@ -207,10 +208,15 @@ async fn a_snapshot_begun_before_its_senders_removal_is_not_installed() {
         ..Limits::DEFAULT
     })
     .await;
+    let stats = c.stats(1);
     let mut client = snapshots(&c);
     let stream = transfer(&c.uid, &[1; 8], ms(100));
     let (sent, ()) = tokio::join!(client.install_snapshot(Request::new(stream)), async {
-        tokio::time::sleep(ms(300)).await;
+        // Admitted by the gate before the removal: not a refusal of the call's start.
+        until("the transfer took the slot", || {
+            get(&stats.snapshots_started) == 1
+        })
+        .await;
         c.change(2, |m| m.removed = true);
     });
     let s = sent.unwrap_err();
@@ -219,6 +225,16 @@ async fn a_snapshot_begun_before_its_senders_removal_is_not_installed() {
         (s.code(), s.message()),
         (want.code(), want.message()),
         "{s:?}"
+    );
+    let heard = Instant::now();
+    until("closed after its refusal", || {
+        get(&stats.closed_connections) == 1
+    })
+    .await;
+    assert!(
+        heard.elapsed() < ms(100) * 2 + ms(400),
+        "closed {:?} after its refusal",
+        heard.elapsed()
     );
 }
 
@@ -525,6 +541,61 @@ async fn a_record_that_cannot_be_read_closes_only_what_the_certificate_refuses()
         matches!(judged[1], Keeps::No(Refusal::Expired, _)),
         "{:?}",
         judged[1]
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// Records of which one could not be read, and a removed record (#205 item 3, pre-PR review).
+#[derive(Debug)]
+struct PartlyUnreadableWith(Arc<Vec<Member>>);
+
+impl Roster for PartlyUnreadableWith {
+    fn members(&self) -> Option<Arc<Vec<Member>>> {
+        Some(self.0.clone())
+    }
+
+    fn members_with_left_out(&self) -> Option<(Arc<Vec<Member>>, Arc<LeftOut>)> {
+        Some((self.0.clone(), Arc::new(LeftOut { unreadable: true })))
+    }
+}
+
+/// While a member record cannot be read, a connection whose key a removed record pins is still
+/// judged removed (a removal of its own key is final): on a listener that takes no former address
+/// it waits to hear its refusal, and is not kept for as long as a record cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_is_judged_while_a_record_cannot_be_read() {
+    let ca = Ca::generate().unwrap();
+    let cred = Cred::new(&ca, "m2", OffsetDateTime::now_utc());
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(
+        dir.path(),
+        1,
+        torngat_store::default_config(),
+        torngat_store::nonet::NoNetwork,
+    )
+    .await
+    .unwrap();
+    lead_alone(&store).await;
+    let removed = Member {
+        id: 2,
+        node: name("m2"),
+        address: "192.0.2.2:7445".parse().unwrap(),
+        spki_sha256: cred.spki(),
+        kind: Kind::Controller,
+        removed: true,
+        learns: false,
+        removing: false,
+    };
+    let authority = Authority::new(
+        store.clone(),
+        ClusterUid::from_bytes([1; 16]),
+        Arc::new(PartlyUnreadableWith(Arc::new(vec![removed]))),
+    );
+    let judged = authority.keeps(&[&chain(&ca, &cred.issued)]).await;
+    assert!(
+        matches!(judged[0], Keeps::ToHearRemoval(_)),
+        "{:?}",
+        judged[0]
     );
     store.shutdown().await.unwrap();
 }
