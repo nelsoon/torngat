@@ -669,8 +669,8 @@ fn paused(s: &Sched, memory: &mut Memory, now: Instant, e: StoreError) -> Schedu
     s.views.set_state(state, now);
     if line.is_some() && matches!(e, StoreError::Refused(_)) {
         tracing::warn!(error = %e, settles = %memory.settles,
-            "the scheduler's view could not be built: the fence refused its barrier (this \
-             scheduler's run was replaced, or a barrier of a newer view was asked)");
+            "the scheduler's view could not be built: the fence refused its barrier, as this \
+             scheduler's run was replaced or a barrier of a newer view was asked");
     } else if let Some(line) = line {
         log(line, view::STORE_UNANSWERED, &memory.settles);
         tracing::warn!(error = %e, "the scheduler's view could not be built");
