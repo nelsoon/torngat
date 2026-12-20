@@ -1336,6 +1336,9 @@ struct KeptState {
     ready_written: std::sync::atomic::AtomicBool,
     /// What the node holds from the controller. Held by the one session that runs.
     synced: tokio::sync::Mutex<Synced>,
+    /// The `Sync` streams this run of the agent opened, counted across its sessions: a view
+    /// ([`View::stream`]) says from which it comes.
+    streams: std::sync::atomic::AtomicU64,
     /// What the node keeps of its controllers ([`controllers`]).
     controllers: std::sync::Mutex<Followed>,
     /// What the node keeps of its roles ([`roles`]).
@@ -1466,10 +1469,19 @@ impl Kept {
             ready,
             ready_written: Default::default(),
             synced: Default::default(),
+            streams: Default::default(),
             controllers: Default::default(),
             roles: Default::default(),
             sweeps: sweep::Sweeps::new(sweeper),
         }))
+    }
+
+    /// The number of a stream just opened: new in this run of the agent.
+    fn stream_opened(&self) -> u64 {
+        self.0
+            .streams
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
     }
 
     fn roles(&self) -> std::sync::MutexGuard<'_, KeptRoles> {
@@ -1784,9 +1796,9 @@ impl Kept {
         }
     }
 
-    /// Writes `fence` (what the node acted on) when it changed since the last write, at once
-    /// when `now`, otherwise at most once a second. A write that fails is logged and tried again
-    /// at the next change.
+    /// Writes `fence` (what the node applied from its stream) when it changed since the last
+    /// write, at once when `now`, otherwise at most once a second. A write that fails is logged
+    /// and tried again at the next change.
     fn keep_fence(
         &self,
         follow: &controllers::Follow,
@@ -1843,7 +1855,7 @@ impl Kept {
     /// What the node's heartbeats say of its stream, read when called (tests: how far the node
     /// applied the controller's messages). `None` while a session holds what the node keeps of
     /// the stream: taken before the agent runs, it follows every session.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn heartbeats(
         &self,
     ) -> Option<impl Fn() -> HeartbeatRequest + Send + Sync + 'static + use<>> {
@@ -2211,8 +2223,8 @@ fn no_stream_why(e: &AgentError) -> &'static str {
 /// (#503): built whole from one [`Synced::lists`] at each publication, never patched.
 #[derive(Debug)]
 struct View {
-    /// The stream it comes from, counted in the session (the first is 1): a new one has its
-    /// reports sent again.
+    /// The stream it comes from, numbered across the agent's run ([`Kept::stream_opened`]): a
+    /// new one has its reports sent again.
     stream: u64,
     instances: Vec<Instance>,
     /// `None`: storage is left alone.
@@ -2220,12 +2232,11 @@ struct View {
     /// The networks last sent that could be read; `None` until told, or while the controller
     /// cannot read them.
     networks: Option<std::sync::Arc<torngat_api::network::NodeNetworks>>,
-    /// Whether the node runs its guest paths is to change ([`Kept::must_restart`]): the worker
-    /// empties its datapath's tables ([`left`]) before anything else, and the session ends.
-    restart: bool,
     /// What the leader tells the node of its membership of the store (JSON of
     /// `torngat_api::node::MemberInstruction`, `None` for nothing); `None` on a voter's stream,
-    /// whose word is not taken for it. Acted on by the worker after the restart above, as before.
+    /// whose word is not taken for it. Taken for the node's streams by the reader
+    /// ([`Kept::told`]); its hook is called by the worker, after the restart check and the ready
+    /// marker, as before.
     member: Option<Option<Vec<u8>>>,
 }
 
@@ -2427,8 +2438,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             // The fence of changes written at most once a second, the last one within a second.
             let mut fence_tick = tokio::time::interval(FENCE_EVERY);
             fence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // The streams opened in this session, counted: a view says from which it comes.
-            let mut opened: u64 = 1;
+            // The number of the stream read now (the session's first, then each one reopened):
+            // a view says from which it comes.
+            let mut opened = kept.stream_opened();
             // The node's networks; `None` until told, or while the controller cannot read them.
             let mut networks: Option<std::sync::Arc<torngat_api::network::NodeNetworks>> = None;
             // A new stream to open in this session: on the voter at its address, or as at the
@@ -2477,7 +2489,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         take_stream(connector, kept, &mut reader_client, synced, to, &elsewhere)
                             .await?;
                     (stream, voter) = (Some(s), v);
-                    opened += 1;
+                    opened = kept.stream_opened();
                 }
                 let compare_by = Voter::compare_by(&voter);
                 tokio::select! {
@@ -2550,19 +2562,16 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         }
                         // What it keeps of its controllers: the one that served it, the list,
                         // and what it acted on (at once for a comparison, else once a second).
-                        let mut restart = false;
                         if let Some(f) = &cfg.follow {
                             if first {
                                 kept.set_last(connector.addr());
                             }
                             kept.take_list(f, lists.controllers.as_deref());
                             kept.keep_fence(f, synced.state().fence(), first);
-                            // Its roles, kept; a change of whether it runs its guest paths ends
-                            // the session, through the worker ([`left`]), before any pass acts on
-                            // this view, and before the ready marker: the agent started again
-                            // writes it.
+                            // Its roles, kept. Whether they change its guest paths is decided by
+                            // the worker when it takes this view, on the instances it has then
+                            // (a pass in flight may start one).
                             kept.take_roles(f, lists.roles.as_deref());
-                            restart = kept.must_restart(runtime);
                         }
                         // An undecodable entry (e.g. a newer controller) must not look "unassigned",
                         // or its workload would be stopped: give up on this session instead.
@@ -2581,13 +2590,24 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                                 Err(e) => tracing::error!(error = %e, "undecodable networks: left as they are"),
                             }
                         }
+                        // Its membership of the store, on a stream from the leader only: a voter's
+                        // word is taken neither by the controller program (the hook, which acts on
+                        // it) nor for its streams (Q175 a). Taken for its streams here, as read, so
+                        // that a stream reopened while a pass runs is chosen with it. Told to join,
+                        // its streams are the leader's from its next stream on (Q206 b), until the
+                        // agent starts again (a daemon start reads the member section then); a
+                        // comparison without the instruction (a join cancelled, or not sent for a
+                        // while) does not undo that.
+                        let member = voter.is_none().then_some(lists.member);
+                        if let Some(member) = &member {
+                            kept.told(member.as_deref());
+                        }
                         views.send_replace(Some(std::sync::Arc::new(View {
                             stream: opened,
                             instances,
                             assigned,
                             networks: networks.clone(),
-                            restart,
-                            member: voter.is_none().then_some(lists.member),
+                            member,
                         })));
                     }
                     // The voter's comparison is late: given up at the loop's top.
@@ -2670,26 +2690,22 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                                 reported = Reported::new();
                                 storage.new_session();
                             }
-                            // `leaving` follows the latest decision: one that no longer drops the
-                            // guest paths (`compute` given back) releases its hold.
-                            leaving = v.restart;
+                            // Whether its roles change its guest paths, decided now, on the
+                            // instances it has after the pass in flight: a change ends the session
+                            // ([`left`]) before any pass acts on this view, and before the ready
+                            // marker (the agent started again writes it). `leaving` follows the
+                            // latest decision: one that no longer drops the guest paths
+                            // (`compute` given back) releases its hold.
+                            leaving = cfg.follow.is_some() && kept.must_restart(runtime);
                             if leaving && left(network, kept).await {
                                 roles_changed = true;
                                 return Ok(());
                             }
                             kept.mark_ready();
-                            // Its membership of the store, on a stream from the leader only: a
-                            // voter's word is taken neither by the controller program (the hook,
-                            // which acts on it) nor for its streams (Q175 a). Told to join, its
-                            // streams are the leader's from the next session on (Q206 b), until
-                            // the agent starts again (a daemon start reads the member section
-                            // then); a comparison without the instruction (a join cancelled, or
-                            // not sent for a while) does not undo that.
-                            if let Some(member) = &v.member {
-                                kept.told(member.as_deref());
-                                if let Some(hook) = &cfg.member {
-                                    hook(member.clone());
-                                }
+                            // The leader's word on its membership, acted on by the controller
+                            // program (the hook) after the restart check and the ready marker.
+                            if let (Some(member), Some(hook)) = (&v.member, &cfg.member) {
+                                hook(member.clone());
                             }
                             changed = true;
                             current = Some(v);

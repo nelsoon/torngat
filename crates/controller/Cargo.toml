@@ -61,7 +61,7 @@ prost = "0.14"
 rcgen = "0.14"
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }
-torngat-agent = { path = "../agent" }
+torngat-agent = { path = "../agent", features = ["test-util"] }
 torngat-apiserver = { path = "../apiserver", features = ["test-util"] }
 torngat-attest = { path = "../attest", features = ["test-util"] }
 # Itself, for its integration tests: `test-util` on whatever features the run names.

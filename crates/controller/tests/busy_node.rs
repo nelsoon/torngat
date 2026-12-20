@@ -198,10 +198,14 @@ async fn changes_that_come_together_cost_one_pass() {
     }
     // All twenty sent (one message each) and taken in; bounded, as a node that does not read
     // its stream while busy never takes them in.
-    within_time(Duration::from_secs(3), || async {
+    let taken_in = within_time(Duration::from_secs(3), || async {
         beat().seq >= applied + 20 && caught_up(&e, &beat)
     })
     .await;
+    assert!(
+        taken_in,
+        "the twenty changes not taken in while the stop is held"
+    );
     hold.add_permits(100);
     until("all twenty started", Duration::from_secs(60), || async {
         more.iter().all(|u| runtime.starts(*u) == 1)
