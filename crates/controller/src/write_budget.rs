@@ -154,6 +154,9 @@ pub struct Summary {
     /// Charges that found the bucket empty: refused in [`Mode::Enforce`], served in
     /// [`Mode::CountOnly`].
     pub over: u64,
+    /// Those of `over` that were refused, by the mode in effect at each charge (a mode changed
+    /// inside the interval splits `over`: the rest were served).
+    pub refused: u64,
     /// Distinct nodes among them.
     pub nodes_over: usize,
     /// The lowest level any bucket reached since the last summary (of the burst in effect).
@@ -168,6 +171,7 @@ struct Totals {
     charged: u64,
     exempt: u64,
     over: u64,
+    refused: u64,
 }
 
 /// The write budget of every node, by the node's id.
@@ -178,6 +182,7 @@ pub struct WriteBudget {
     charged: AtomicU64,
     exempt: AtomicU64,
     over: AtomicU64,
+    refused: AtomicU64,
     /// The totals at the last summary.
     logged: Mutex<Totals>,
     /// The nodes named in the log for being over, at most once a minute each.
@@ -217,6 +222,7 @@ impl WriteBudget {
             charged: AtomicU64::new(0),
             exempt: AtomicU64::new(0),
             over: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
             logged: Mutex::default(),
             named: Faults::default().spaced(name_every),
         }
@@ -329,7 +335,10 @@ impl WriteBudget {
                 self.charged.fetch_add(1, Ordering::Relaxed);
                 (Ok(()), say)
             }
-            Mode::Enforce => (Err(wait), say),
+            Mode::Enforce => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                (Err(wait), say)
+            }
         }
     }
 
@@ -365,6 +374,7 @@ impl WriteBudget {
             charged: self.charged.load(Ordering::Relaxed),
             exempt: self.exempt.load(Ordering::Relaxed),
             over: self.over.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
         };
         let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
         let before = std::mem::replace(&mut *logged, now);
@@ -390,6 +400,7 @@ impl WriteBudget {
             charged: now.charged - before.charged,
             exempt: now.exempt - before.exempt,
             over: now.over - before.over,
+            refused: now.refused - before.refused,
             nodes_over: over.len(),
             lowest_level,
             lowest_level_not_over,
@@ -475,15 +486,13 @@ pub(crate) fn log_every_minute(budget: &std::sync::Arc<WriteBudget>) {
                     charged = s.charged,
                     exempt = s.exempt,
                     over = s.over,
+                    refused = s.refused,
+                    served_over = s.over - s.refused,
                     nodes_over = s.nodes_over,
                     lowest_level = s.lowest_level,
                     lowest_level_not_over = s.lowest_level_not_over,
                     burst = p.burst,
                     every = ?p.every,
-                    mode = match p.mode {
-                        Mode::Enforce => "enforce: `over` were refused",
-                        Mode::CountOnly => "count only: nothing is refused",
-                    },
                     "node write budget"
                 );
             }
@@ -801,6 +810,28 @@ mod tests {
         let s = b.take_summary().unwrap();
         assert_eq!((s.charged, s.over, s.nodes_over), (5, 3, 1));
         assert_eq!(s.lowest_level, 0);
+    }
+
+    /// #158: the minute's counts say what was done to the writes they count, whatever the mode is
+    /// when the line is written: a mode changed inside the minute splits `over` into `refused`
+    /// and the rest, served.
+    #[test]
+    fn a_mode_changed_inside_the_interval_splits_over_into_refused_and_served() {
+        let b = budget(Mode::CountOnly, 1, 10);
+        let n = Uuid::from_u128(7);
+        let t = Instant::now();
+        for _ in 0..4 {
+            let _ = b.charge_at(n, t);
+        }
+        let mut p = b.params();
+        p.mode = Mode::Enforce;
+        b.set_at(p, t);
+        for _ in 0..2 {
+            let _ = b.charge_at(n, t);
+        }
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.over, s.refused), (5, 2));
+        assert_eq!(s.over - s.refused, 3, "served over their budget");
     }
 
     #[test]
