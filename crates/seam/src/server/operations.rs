@@ -259,7 +259,6 @@ impl v1::operations_server::Operations for Ops {
 
 /// What a backup's answer reads from: the parts its task queues, until the task gives up on a
 /// reader that does not read (then nothing), and the reader waiting on it, to wake it then.
-#[derive(Debug, Default)]
 pub(super) struct Waiting {
     pub(super) parts: Option<Receiver<Result<v1::BackupPart, Status>>>,
     reader: Option<Waker>,

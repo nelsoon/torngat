@@ -139,9 +139,9 @@ service Operations {
   // length exactly: a stream that goes past it, or ends before it, is a lost answer. One at a
   // time on the server: a second asked meanwhile is answered `failed { conflict }`, with the
   // text the API gives for a backup asked while another is made. It holds a full reading's
-  // place too, until its last part is sent. The answer's head comes at once and the parts as the
-  // backup is made, so the call's time bound does not cut a backup; it runs to its end also when
-  // its caller went away.
+  // place too, until its last part has left the server's queue. The answer's head comes at once
+  // and the parts as the backup is made, so the call's time bound does not cut a backup; it runs
+  // to its end also when its caller went away.
   rpc BackupMake(BackupRequest) returns (stream BackupPart);
 }
 
