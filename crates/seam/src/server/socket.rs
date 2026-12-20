@@ -14,7 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tonic::transport::server::Connected;
 
 use super::{Conn, Conns};
-use crate::bounds::CONNECTIONS;
+use crate::bounds::{Bounds, CONNECTIONS};
 
 /// The socket's name in its directory.
 pub const SOCKET_NAME: &str = "seam.sock";
@@ -164,7 +164,11 @@ impl Socket {
     /// The connections of the client user, at most [`CONNECTIONS`] at once, each with its state;
     /// every other connection is closed before a byte is read, with a warning at most once a
     /// minute. Ends when the server stops taking them (the receiver is dropped).
-    pub(super) fn incoming(self, conns: Conns) -> mpsc::Receiver<std::io::Result<Accepted>> {
+    pub(super) fn incoming(
+        self,
+        conns: Conns,
+        bounds: Bounds,
+    ) -> mpsc::Receiver<std::io::Result<Accepted>> {
         let (tx, rx) = mpsc::channel(CONNECTIONS);
         let places = Arc::new(Semaphore::new(CONNECTIONS));
         tokio::spawn(async move {
@@ -205,7 +209,7 @@ impl Socket {
                     warn("a connection that cannot be kept", uid);
                     continue;
                 };
-                let conn = Arc::new(Conn::new(handle));
+                let conn = Arc::new(Conn::new(handle, bounds));
                 {
                     let mut all = conns.lock().unwrap_or_else(PoisonError::into_inner);
                     all.retain(|c| c.strong_count() > 0);

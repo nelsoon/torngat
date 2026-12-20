@@ -42,8 +42,11 @@
 //! get, no operation that uses a key or signs, one question to the controller program
 //! ([`SchedulingQuestions`], owner's decision Q459 a), and three calls of its own,
 //! [`Seam::lead_token`], [`Seam::barrier`] and [`Seam::transact_in`], the last two behind a fence
-//! ([`Fence`], Q402 a). The controller's scheduling code runs on it since S2-4b; its socket is
-//! S2-5d-3's.
+//! ([`Fence`], Q402 a). The controller's scheduling code runs on it since S2-4b. Since S2-5d-3
+//! (protocol 5) it has its socket too: a client is made for one caller
+//! ([`client::Config::caller`]), and the handle over it ([`Seam::connected`]) makes the scheduling
+//! caller's calls across the socket, the fence staying behind the server's handle of the first
+//! form.
 
 #![forbid(unsafe_code)]
 
@@ -298,10 +301,12 @@ impl SchedulerStatusHandle {
 /// program's ([`Seam::scheduling`]): every call checked against its caller's lists first.
 ///
 /// One type, two forms (#144 S2-5d): the store in the controller program's process (`Here`,
-/// [`Seam::serving`]), whose calls are checked here; or the seam's client ([`Seam::connected`]),
-/// which holds no store, checks no list itself and is given no operation of its own: each of its
-/// calls is checked by the first form behind the seam's server. The running controller uses the
-/// first form until S2-6.
+/// [`Seam::serving`], [`Seam::scheduling`]), whose calls are checked here; or the seam's client
+/// ([`Seam::connected`]), which holds no store, checks no list of keys itself and is given no
+/// operation of its own: each of its calls is checked by the first form behind the seam's server.
+/// Both forms check the caller's list of calls (the one its socket serves) before anything is
+/// sent, so a call of another caller's is refused alike (`Refused`) in either. The running
+/// controller uses the first form until S2-6.
 #[derive(Clone)]
 pub struct Seam {
     caller: Caller,
@@ -445,11 +450,12 @@ impl Seam {
         Self::here(Caller::Scheduling, store, None, Some(fence))
     }
 
-    /// The second form: the serving program's handle over the seam's `client`. It checks no list
-    /// and holds no operation of its own: the server's handle, the first form, does both.
+    /// The second form: the handle of the `client`'s caller over the seam's `client` (the caller
+    /// its socket serves, checked when it connected). It checks no list of keys and holds no
+    /// operation of its own: the server's handle, the first form, does both.
     pub fn connected(client: client::Client) -> Self {
         Self {
-            caller: Caller::Serving,
+            caller: client.caller(),
             form: Form::There(client),
         }
     }
@@ -606,21 +612,18 @@ impl Seam {
         self.check(self.caller.writes().holds_key(k), "write", k)
     }
 
-    /// In the first form, `Ok` when the caller's list of calls, the one its socket serves
+    /// `Ok` when the caller's list of calls, the one its socket serves
     /// ([`server::SERVING_CALLS`], [`server::SCHEDULING_CALLS`]), holds the call `name` of
-    /// `service`; its refusal otherwise, logged. Every named operation and the read behind the
-    /// leader check it, so for them one list rules both forms; the shared calls of `Store` are
-    /// on both callers' lists and check their keys instead. In the second form the
-    /// server checks. The scheduling caller's own calls (lead token, barrier, pinned write,
-    /// question) are not on it yet: [`Seam::scheduling_only`] checks them until S2-5d-3 adds them
-    /// to [`server::SCHEDULING_CALLS`].
+    /// `service`; its refusal otherwise, logged. In both forms, before anything is sent: every
+    /// call that is not on both callers' lists checks it (each named operation, the local get, the
+    /// read behind the leader, the scheduling caller's four), so for them one list rules both
+    /// forms, and across the socket the server's gate checks it again; the shared calls of `Store`
+    /// are on both lists and check their keys instead.
     fn may_call(&self, service: &str, name: &str) -> Result<(), StoreError> {
-        match self.form {
-            Form::Here(_) if !server::may_call(self.caller, service, name) => {
-                Err(self.refusal("call", &format!("{service}{name}")))
-            }
-            _ => Ok(()),
+        if server::may_call(self.caller, service, name) {
+            return Ok(());
         }
+        Err(self.refusal("call", &format!("{service}{name}")))
     }
 
     /// [`Seam::may_call`] for the operation `name` (`Operations` service), as an operation's
@@ -691,6 +694,7 @@ impl Seam {
     /// [`Caller::local_gets`] only. In the first form the blocking point read of this replica's
     /// database is made off the async threads (a task that fails is [`StoreError::Io`]).
     pub async fn local_get(&self, key: &Key) -> Result<LocalRead, StoreError> {
+        self.may_call(server::STORE, "LocalGet")?;
         match &self.form {
             Form::Here(h) => {
                 let k = key.as_str();
@@ -812,27 +816,23 @@ impl Seam {
         }
     }
 
-    /// The first form's fields and the fence of a scheduling handle, for a call that is the
-    /// scheduling caller's alone; the refusal to `what` `thing` otherwise, logged (a serving
-    /// handle in either form; the scheduling caller over the socket comes with S2-5d-3).
-    fn scheduling_only(
-        &self,
-        what: &str,
-        thing: &str,
-    ) -> Result<(&Here, &fence::Table), StoreError> {
-        if let (Caller::Scheduling, Form::Here(h)) = (self.caller, &self.form)
-            && let Some(table) = h.fence.as_deref()
-        {
-            return Ok((h, table));
-        }
-        Err(self.refusal(what, thing))
+    /// The fence of a handle of the first form: its scheduling handle's ([`Seam::scheduling`]), or
+    /// the refusal to `what` (logged) for one made without a fence.
+    fn fence_of<'a>(&self, h: &'a Here, what: &str) -> Result<&'a fence::Table, StoreError> {
+        h.fence
+            .as_deref()
+            .ok_or_else(|| self.refusal(what, "behind a fence"))
     }
 
     /// `LeadToken`, the scheduling caller's alone: as [`Store::lead_token`], the lead this replica
     /// holds now. Take it right after a confirmation; pin writes to it ([`Seam::transact_in`]).
+    /// In the second form its two parts cross ([`LeadToken::parts`]).
     pub async fn lead_token(&self) -> Result<LeadToken, StoreError> {
-        let (h, _) = self.scheduling_only("take", "a lead token")?;
-        h.store.lead_token()
+        self.may_call(server::STORE, "LeadToken")?;
+        match &self.form {
+            Form::Here(h) => h.store.lead_token(),
+            Form::There(c) => c.lead_token().await,
+        }
     }
 
     /// `Barrier`, the scheduling caller's alone: [`Store::barrier`] behind the fence (Q402 a).
@@ -841,11 +841,17 @@ impl Seam {
     /// on, and the barrier waits until those let in before have ended before it asks the store's.
     /// The pair's own pinned writes are let in only once the store's barrier answered. Refused
     /// when a later barrier, of any pair, was asked meanwhile: while it waited (nothing sent) or
-    /// once the store answered (the store's barrier was sent). Answers within one write timeout of the store
-    /// in all, the wait and the store's barrier together ([`StoreError::Unavailable`] past it;
-    /// nothing sent when the wait was the longer).
+    /// once the store answered (the store's barrier was sent). Answers within one write timeout of
+    /// the store in all, the wait and the store's barrier together ([`StoreError::Unavailable`]
+    /// past it; nothing sent when the wait was the longer). In the second form the server's
+    /// handle does all this; a lost answer is an unknown outcome, never sent again.
     pub async fn barrier(&self, fence: Fence) -> Result<u64, StoreError> {
-        let (h, table) = self.scheduling_only("ask", "a barrier")?;
+        self.may_call(server::STORE, "Barrier")?;
+        let h = match &self.form {
+            Form::Here(h) => h,
+            Form::There(c) => return c.barrier(fence).await,
+        };
+        let table = self.fence_of(h, "ask a barrier")?;
         let deadline = tokio::time::Instant::now() + h.store.write_timeout();
         let number = table.before_barrier(fence, deadline).await?;
         let index = tokio::time::timeout_at(deadline, h.store.barrier())
@@ -858,14 +864,20 @@ impl Seam {
     /// `TransactIn`, the scheduling caller's alone: [`Store::transact_in`], its conditions and
     /// operations checked against the lists as [`Seam::transact`]'s, then the fence: refused
     /// unless `fence` is the pair of the last barrier taken, before anything is sent. A write let
-    /// in is counted until the store's call returns; a barrier waits for it.
+    /// in is counted until the store's call returns; a barrier waits for it. In the second form
+    /// the server's handle checks all this; a lost answer is an unknown outcome, never sent again.
     pub async fn transact_in(
         &self,
         lead: &LeadToken,
         fence: Fence,
         txn: Transaction,
     ) -> Result<u64, StoreError> {
-        let (h, table) = self.scheduling_only("write", "pinned to a lead")?;
+        self.may_call(server::STORE, "TransactIn")?;
+        let h = match &self.form {
+            Form::Here(h) => h,
+            Form::There(c) => return c.transact_in(lead, fence, txn).await,
+        };
+        let table = self.fence_of(h, "write pinned to a lead")?;
         for c in &txn.conditions {
             self.may_read_key(c.key())?;
         }
@@ -878,15 +890,17 @@ impl Seam {
 
     /// `VolumeKeyDestroyed`, the scheduling caller's alone (owner's decision Q459 a): whether the
     /// key of the volume of uid `volume` was destroyed, the controller program's answer
-    /// ([`SchedulingQuestions`]); refused without it.
+    /// ([`SchedulingQuestions`]); refused without it. In the second form, the server's handle's.
     pub async fn volume_key_destroyed(&self, volume: Uuid) -> Result<bool, StoreError> {
-        let thing = "whether a volume's key was destroyed";
-        let (h, _) = self.scheduling_only("ask", thing)?;
-        match &h.questions {
-            Some(q) => q.volume_key_destroyed(volume).await,
-            None => Err(StoreError::Refused(format!(
-                "this handle is given no answer to {thing}"
-            ))),
+        self.may_call(server::STORE, "VolumeKeyDestroyed")?;
+        match &self.form {
+            Form::Here(h) => match &h.questions {
+                Some(q) => q.volume_key_destroyed(volume).await,
+                None => Err(StoreError::Refused(
+                    "this handle is given no answer to whether a volume's key was destroyed".into(),
+                )),
+            },
+            Form::There(c) => c.volume_key_destroyed(volume).await,
         }
     }
 

@@ -69,22 +69,18 @@ impl Watch {
     /// [`Watch::try_next_group`] gives them all; at most until `by` (owner's decision Q403 a).
     ///
     /// In the first form at once: the store queues a change for its watches before Raft records
-    /// it applied, and a read index is answered once applied. In the second form refused
-    /// ([`StoreError::Refused`]) until the client asks the server's progress mark (S2-5d-3): it
-    /// never answers as if the watch held what it may not.
+    /// it applied, and a read index is answered once applied. In the second form once the
+    /// server's progress mark of at least `index` came on the watch's own stream, behind every
+    /// change up to it ([`ClientWatch::reached`], S2-5d-3): `Unavailable` at `by`, `WatchLagged`
+    /// once the watch ended. It never answers as if the watch held what it may not.
     pub async fn reached(
         &mut self,
         index: u64,
         by: tokio::time::Instant,
     ) -> Result<(), StoreError> {
-        match &self.0 {
+        match &mut self.0 {
             Form::Here(_) => Ok(()),
-            Form::There(_) => {
-                tracing::warn!(index, ?by, "a watch's progress was asked across the socket");
-                Err(StoreError::Refused(
-                    "the seam's client does not ask a watch's progress mark yet".into(),
-                ))
-            }
+            Form::There(w) => w.reached(index, by).await,
         }
     }
 

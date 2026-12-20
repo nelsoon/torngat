@@ -35,6 +35,15 @@
 //!   store `Describe` gave once, at [`Client::connect`] (the cluster's uid and the replica's id),
 //!   and the server refuses it before the body when it serves another, so that a client never
 //!   goes on against a controller program that came back restored or joined again under it.
+//! - **Another caller's socket** is one too ([`Fault::OtherCaller`], protocol 5): a client is the
+//!   serving program's or the scheduling program's ([`Config::caller`]); `Describe` names it, the
+//!   server answers the caller it serves, and a client that finds another does not connect. Its
+//!   bounds are its caller's ([`crate::bounds::Bounds::of`]).
+//! - **The scheduling caller's calls** (S2-5d-3): its lead, a barrier and a write pinned to the
+//!   lead, each of the last two with its fence, and the question on a volume's key. A barrier or a
+//!   pinned write whose answer is lost is an unknown outcome, never sent again here: the next
+//!   barrier orders it (Q413 a). A watch's progress ([`ClientWatch::reached`]) is asked on the
+//!   watch's own stream, which stays open while the watch lives.
 
 mod operations;
 mod watch;
@@ -63,24 +72,29 @@ use torngat_proto::seam::{
     max_bytes, store_header, v1,
 };
 use torngat_store::{
-    ClusterUid, GroupView, Key, Kv, Leadership, NodeId, Precondition, Prefix, Rows, StoreError,
-    Transaction, Unconfirmed, Versioned,
+    ClusterUid, GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, Rows,
+    StoreError, Transaction, Unconfirmed, Versioned,
 };
+use uuid::Uuid;
 
 pub use watch::ClientWatch;
 
-use crate::bounds::{CALL_WITHIN, CALLS_IN_FLIGHT, FULL_READINGS, WATCHES};
+use crate::bounds::{Bounds, CALL_WITHIN, WATCH_QUEUE};
 use crate::wire::Wire;
+use crate::{Caller, Fence};
 
 /// The least and the most time between two attempts at the view's stream.
 const BACKOFF: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(2));
 
-/// Where the controller program serves the seam, and the user it must run as.
+/// Where the controller program serves the seam, the user it must run as, and the caller this
+/// client is.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub path: PathBuf,
     /// The controller program's user, which the socket's server must be.
     pub server_uid: u32,
+    /// The program this client is: the socket must serve its calls ([`Fault::OtherCaller`]).
+    pub caller: Caller,
 }
 
 /// A fault the client cannot get over: the program ends and is started again.
@@ -96,6 +110,9 @@ pub enum Fault {
     /// The socket is served by another user than the one told.
     #[error("the seam's socket is served by another user than the controller program's")]
     WrongServer,
+    /// The socket serves another caller's calls than this client's (`Describe`, protocol 5).
+    #[error("the seam's socket serves another program than this one")]
+    OtherCaller,
 }
 
 /// Why [`Client::connect`] did not connect.
@@ -190,11 +207,13 @@ struct Described {
     ca_certificate_pem: String,
     election_timeout_max: Duration,
     signs: bool,
+    caller: Caller,
 }
 
 impl Described {
     fn from_wire(m: v1::Description) -> Option<Self> {
         Some(Self {
+            caller: Caller::from_wire(m.caller).ok()?,
             id: m.id,
             cluster: ClusterUid::from_wire(m.cluster).ok()?,
             node: m.node.map(Name::new).transpose().ok()?,
@@ -290,7 +309,7 @@ fn write_answer(answer: v1::WriteAnswer) -> Result<u64, StoreError> {
     use v1::write_answer::Answer;
     match answer.answer {
         Some(Answer::Revision(r)) => Ok(r),
-        Some(Answer::Failed(f)) => Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable)),
+        Some(Answer::Failed(f)) => Err(failure(f)),
         None => Err(StoreError::Unavailable),
     }
 }
@@ -301,7 +320,11 @@ impl Client {
     pub async fn connect(config: Config) -> Result<Self, ConnectError> {
         let fault = Arc::new(tokio::sync::watch::Sender::new(None));
         let checked = fault.clone();
-        let Config { path, server_uid } = config;
+        let Config {
+            path,
+            server_uid,
+            caller,
+        } = config;
         let connector = tower::service_fn(move |_: tonic::codegen::http::Uri| {
             let path = path.clone();
             let fault = checked.clone();
@@ -332,13 +355,19 @@ impl Client {
             v1::store_client::StoreClient::with_interceptor(channel.clone(), Describing)
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES)
-                .describe(v1::DescribeRequest {})
+                .describe(v1::DescribeRequest {
+                    caller: caller.to_wire(),
+                })
                 .await
                 .map_err(|s| unavailable(&s, &fault))?
                 .into_inner();
         let described = Described::from_wire(described).ok_or_else(|| {
             ConnectError::Unavailable("a description this version cannot read".into())
         })?;
+        if described.caller != caller {
+            return Err(ConnectError::Fault(Fault::OtherCaller));
+        }
+        let bounds = Bounds::of(caller);
         let store = store_header(described.cluster.as_bytes(), described.id)
             .parse()
             .map_err(|_| ConnectError::Unavailable("a store that cannot be named".into()))?;
@@ -378,9 +407,9 @@ impl Client {
             stopped,
             fault,
             open: Mutex::default(),
-            calls: Arc::new(Semaphore::new(CALLS_IN_FLIGHT)),
-            watches: Arc::new(Semaphore::new(WATCHES)),
-            readings: Arc::new(Semaphore::new(FULL_READINGS)),
+            calls: Arc::new(Semaphore::new(bounds.calls_in_flight)),
+            watches: Arc::new(Semaphore::new(bounds.watches)),
+            readings: Arc::new(Semaphore::new(bounds.full_readings)),
             view_task,
             #[cfg(feature = "test-util")]
             lose: std::sync::atomic::AtomicUsize::new(0),
@@ -489,6 +518,11 @@ impl Client {
     /// Whether the controller program has the operations that sign, as `Describe` said.
     pub fn signs(&self) -> bool {
         self.0.described.signs
+    }
+
+    /// The caller this client is, which its socket serves (checked at [`Client::connect`]).
+    pub fn caller(&self) -> Caller {
+        self.0.described.caller
     }
 
     fn seen<T>(&self, f: impl FnOnce(&Seen) -> T, without: T) -> T {
@@ -601,7 +635,7 @@ impl Client {
             }) => Ok(i),
             Ok(v1::ConfirmAnswer {
                 answer: Some(Answer::Failed(f)),
-            }) => Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable)),
+            }) => Err(failure(f)),
             Ok(_) => Err(StoreError::Unavailable),
             Err(s) => Err(self.lost(&s)),
         }
@@ -628,9 +662,7 @@ impl Client {
                 },
                 applied_index: r.applied_index,
             }),
-            Some(Answer::Failed(f)) => {
-                Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable))
-            }
+            Some(Answer::Failed(f)) => Err(failure(f)),
             None => Err(StoreError::Unavailable),
         }
     }
@@ -645,9 +677,15 @@ impl Client {
                 prefixes: prefixes.into_iter().map(Wire::to_wire).collect(),
             })),
         };
+        // Kept open while the watch lives: its progress requests follow (`ClientWatch::reached`).
+        // Room for the subscription and as many requests as the server holds unanswered.
+        let (requests, asked) = tokio::sync::mpsc::channel(WATCH_QUEUE + 1);
+        requests
+            .try_send(subscribe)
+            .map_err(|_| StoreError::Unavailable)?;
         let mut stream = self
             .rpc()
-            .watch(tokio_stream::once(subscribe))
+            .watch(tokio_stream::wrappers::ReceiverStream::new(asked))
             .await
             .map_err(|s| self.lost(&s))?
             .into_inner();
@@ -658,11 +696,11 @@ impl Client {
             })) => {}
             Ok(Some(v1::WatchMessage {
                 message: Some(Message::Ended(f)),
-            })) => return Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable)),
+            })) => return Err(failure(f)),
             Ok(_) => return Err(StoreError::Unavailable),
             Err(s) => return Err(self.lost(&s)),
         }
-        let watch = ClientWatch::start(stream, place);
+        let watch = ClientWatch::start(stream, place, requests);
         let mut open = self.0.open.lock().unwrap_or_else(PoisonError::into_inner);
         open.retain(|w| w.strong_count() > 0);
         open.extend([Arc::downgrade(&watch.marks)]);
@@ -732,7 +770,7 @@ impl Client {
                 Err(s) => return Err(self.lost(&s)),
             };
             if let Some(f) = page.failed {
-                return Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable));
+                return Err(failure(f));
             }
             for row in page.rows {
                 rows.extend([
@@ -762,6 +800,90 @@ impl Client {
             .await;
         self.rows(answer).await
     }
+
+    /// `LeadToken` (the scheduling caller's): the lead the replica holds now, its two parts.
+    pub async fn lead_token(&self) -> Result<LeadToken, StoreError> {
+        let _place = self.call_place().await?;
+        let answer = self
+            .rpc()
+            .lead_token(v1::LeadTokenRequest {})
+            .await
+            .map_err(|s| self.lost(&s))?
+            .into_inner();
+        use v1::lead_answer::Answer;
+        match answer.answer {
+            Some(Answer::Lead(l)) => LeadToken::from_wire(l).map_err(|_| StoreError::Unavailable),
+            Some(Answer::Failed(f)) => Err(failure(f)),
+            None => Err(StoreError::Unavailable),
+        }
+    }
+
+    /// `Barrier` (the scheduling caller's), behind the server's handle's fence: the blank entry's
+    /// index. Held in a task of its own until its answer came, as a write; a lost answer is an
+    /// unknown outcome, never sent again here.
+    pub async fn barrier(&self, fence: Fence) -> Result<u64, StoreError> {
+        let place = self.call_place().await?;
+        let request = v1::BarrierRequest {
+            fence: Some(fence.to_wire()),
+        };
+        let mut rpc = self.rpc();
+        let answer = self
+            .to_its_end(place, async move { rpc.barrier(request).await })
+            .await?;
+        use v1::barrier_answer::Answer;
+        match answer.answer {
+            Some(Answer::Index(i)) => Ok(i),
+            Some(Answer::Failed(f)) => Err(failure(f)),
+            None => Err(StoreError::Unavailable),
+        }
+    }
+
+    /// `TransactIn` (the scheduling caller's): a write as `Transact`'s (its place, its marks, its
+    /// outcomes), pinned to `lead` and behind the fence of `fence`. A lost answer is an unknown
+    /// outcome, never sent again here.
+    pub async fn transact_in(
+        &self,
+        lead: &LeadToken,
+        fence: Fence,
+        txn: Transaction,
+    ) -> Result<u64, StoreError> {
+        let request = v1::TransactInRequest {
+            lead: Some(lead.to_wire()),
+            fence: Some(fence.to_wire()),
+            transaction: Some(txn.to_wire()),
+        };
+        // Over its bound, it is over the store's limits, which refuse it in one process.
+        if over_bound(&request) {
+            return Err(StoreError::TransactionTooLarge);
+        }
+        let mut rpc = self.rpc();
+        self.write(async move { rpc.transact_in(request).await })
+            .await
+    }
+
+    /// `VolumeKeyDestroyed` (the scheduling caller's): the controller program's one bit.
+    pub async fn volume_key_destroyed(&self, volume: Uuid) -> Result<bool, StoreError> {
+        let _place = self.call_place().await?;
+        let answer = self
+            .rpc()
+            .volume_key_destroyed(v1::VolumeKeyDestroyedRequest {
+                volume: volume.to_wire(),
+            })
+            .await
+            .map_err(|s| self.lost(&s))?
+            .into_inner();
+        use v1::volume_key_destroyed_answer::Answer;
+        match answer.answer {
+            Some(Answer::Destroyed(d)) => Ok(d),
+            Some(Answer::Failed(f)) => Err(failure(f)),
+            None => Err(StoreError::Unavailable),
+        }
+    }
+}
+
+/// A store failure the server sent, or the unknown outcome when it does not convert.
+fn failure(f: v1::StoreFailure) -> StoreError {
+    StoreError::from_wire(f).unwrap_or(StoreError::Unavailable)
 }
 
 /// Follows the server's view while the client lives: each state received, or `None` while there
@@ -853,9 +975,7 @@ impl Kv for Client {
                 .map(Some)
                 .map_err(|_| StoreError::Unavailable),
             Some(Answer::Absent(_)) => Ok(None),
-            Some(Answer::Failed(f)) => {
-                Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable))
-            }
+            Some(Answer::Failed(f)) => Err(failure(f)),
             None => Err(StoreError::Unavailable),
         }
     }

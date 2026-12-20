@@ -1,5 +1,7 @@
 //! A watch's client side: the groups the server sent, queued for the reader, and the marks a write
-//! waits for.
+//! and a progress request ([`ClientWatch::reached`]) wait for. One task reads the server's stream
+//! and queues each group before it takes a later mark, so a mark never overtakes a change it
+//! covers (the order etcd's progress notifications had to be given, spec-144-s2-4 10.1 fact 3).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
@@ -10,7 +12,7 @@ use tonic::Streaming;
 use torngat_proto::seam::v1::{self, watch_message::Message};
 use torngat_store::{Event, StoreError};
 
-use crate::bounds::CLIENT_WATCH_QUEUE;
+use crate::bounds::{CLIENT_WATCH_QUEUE, WATCH_QUEUE};
 use crate::wire::Wire;
 
 /// What a write waits for on a watch: the highest mark received, and whether the watch ended.
@@ -40,6 +42,11 @@ pub struct ClientWatch {
     rx: mpsc::Receiver<Result<Vec<Event>, StoreError>>,
     pending: VecDeque<Event>,
     pub(super) marks: Arc<Marks>,
+    /// The watch's request stream, open while the watch lives: dropped with it, it ends the
+    /// stream's request side, which does not end the watch on the server (its reader's end does).
+    requests: mpsc::Sender<v1::WatchRequest>,
+    /// The progress asked and not answered yet, in the order asked (rising).
+    asked: VecDeque<u64>,
 }
 
 /// Shows how many changes are held back, never a change: a value may be secret.
@@ -58,8 +65,13 @@ impl Drop for ClientWatch {
 }
 
 impl ClientWatch {
-    /// Starts reading `stream`, whose `subscribed` was received, holding `place` until it ends.
-    pub(super) fn start(stream: Streaming<v1::WatchMessage>, place: OwnedSemaphorePermit) -> Self {
+    /// Starts reading `stream`, whose `subscribed` was received, holding `place` until it ends;
+    /// `requests` is its request stream's sender.
+    pub(super) fn start(
+        stream: Streaming<v1::WatchMessage>,
+        place: OwnedSemaphorePermit,
+        requests: mpsc::Sender<v1::WatchRequest>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(CLIENT_WATCH_QUEUE);
         let marks = Arc::new(Marks {
             state: watch::Sender::new((0, false)),
@@ -71,6 +83,49 @@ impl ClientWatch {
             rx,
             pending: VecDeque::new(),
             marks,
+            requests,
+            asked: VecDeque::new(),
+        }
+    }
+
+    /// Returns once this watch's queue holds every change since it was subscribed up to `index`
+    /// (owner's decision Q403 a): once a mark of at least `index` came, which the reader takes
+    /// only after it queued every group the server sent before it, and the server sends only
+    /// after its replica applied `index` and every group of this watch up to it was sent. Asks
+    /// the server `progress(index)` unless a request for as much is still unanswered; at most
+    /// [`WATCH_QUEUE`] are, as the server holds (past them, `Unavailable` and nothing sent).
+    /// `Unavailable` at `by`; `WatchLagged` once the watch ended (list again).
+    pub async fn reached(
+        &mut self,
+        index: u64,
+        by: tokio::time::Instant,
+    ) -> Result<(), StoreError> {
+        let mut state = self.marks.state.subscribe();
+        let (at, ended) = *state.borrow_and_update();
+        if at >= index {
+            return Ok(());
+        }
+        if ended {
+            return Err(StoreError::WatchLagged);
+        }
+        self.asked.retain(|&i| i > at);
+        if self.asked.back().is_none_or(|&i| i < index) {
+            if self.asked.len() >= WATCH_QUEUE {
+                return Err(StoreError::Unavailable);
+            }
+            let progress = v1::WatchRequest {
+                request: Some(v1::watch_request::Request::Progress(index)),
+            };
+            self.requests
+                .try_send(progress)
+                .map_err(|_| StoreError::Unavailable)?;
+            self.asked.push_back(index);
+        }
+        let marked = state.wait_for(|&(at, ended)| ended || at >= index);
+        match tokio::time::timeout_at(by, marked).await {
+            Ok(Ok(s)) if s.0 >= index => Ok(()),
+            Ok(_) => Err(StoreError::WatchLagged),
+            Err(_) => Err(StoreError::Unavailable),
         }
     }
 
