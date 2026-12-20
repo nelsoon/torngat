@@ -43,6 +43,9 @@ pub(super) struct Task {
     pub(super) stopping: watch::Receiver<bool>,
     /// Its place among the connection's watches.
     pub(super) _place: OwnedSemaphorePermit,
+    /// Tests: while `true`, no group is sent but by a mark's drain ([`Task::mark`]).
+    #[cfg(test)]
+    pub(super) hold_groups: Option<watch::Receiver<bool>>,
 }
 
 type Applied = Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -122,6 +125,10 @@ impl Task {
             tokio::select! {
                 // A place first, then a group: no group is taken that has no place.
                 (place, g) = async {
+                    #[cfg(test)]
+                    if let Some(mut held) = self.hold_groups.clone() {
+                        let _ = held.wait_for(|h| !*h).await;
+                    }
                     let place = self.tx.clone().reserve_owned().await;
                     (place, self.watch.next_group().await)
                 } => group(place.map_err(|_| Ended)?, g)?,

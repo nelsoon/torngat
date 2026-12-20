@@ -282,6 +282,10 @@ pub struct Server {
     /// Tests: each watch waits here just before its store's watch is made.
     #[cfg(test)]
     pause_watch: Option<Arc<tests::Pause>>,
+    /// Tests: while it holds `true`, each watch's task sends no group of its own accord, only
+    /// those a mark drains.
+    #[cfg(test)]
+    hold_groups: Option<tokio::sync::watch::Receiver<bool>>,
     /// Tests: the queue of the last backup's answer, to see it dropped.
     #[cfg(test)]
     last_backup: Arc<std::sync::Mutex<std::sync::Weak<operations::Queue>>>,
@@ -328,6 +332,8 @@ impl Server {
             #[cfg(test)]
             pause_watch: None,
             #[cfg(test)]
+            hold_groups: None,
+            #[cfg(test)]
             last_backup: Arc::default(),
         }
     }
@@ -361,6 +367,14 @@ impl Server {
     #[cfg(test)]
     fn with_call_within(mut self, within: Duration) -> Self {
         self.call_within = within;
+        self
+    }
+
+    /// The same, each watch's task sending no group of its own accord while `hold` is `true`
+    /// (tests).
+    #[cfg(test)]
+    fn with_hold_groups(mut self, hold: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.hold_groups = Some(hold);
         self
     }
 
@@ -860,6 +874,8 @@ impl v1::store_server::Store for Handler {
                         view: self.view(),
                         stopping: self.0.stopping.subscribe(),
                         _place: place,
+                        #[cfg(test)]
+                        hold_groups: self.0.hold_groups.clone(),
                     }
                     .run(),
                 );

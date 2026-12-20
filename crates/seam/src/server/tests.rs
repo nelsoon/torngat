@@ -140,6 +140,8 @@ struct With {
     grace: Option<Duration>,
     call_within: Option<Duration>,
     pause_watch: Option<Arc<Pause>>,
+    /// While it holds `true`, each watch's task sends groups only in a mark's drain.
+    hold_groups: Option<tokio::sync::watch::Receiver<bool>>,
     /// The controller program's operations, as a test gives them (S2-5c).
     ops: Option<Arc<Fake>>,
     /// A server of the scheduling caller (S2-5d-3), its handle given these answers.
@@ -191,6 +193,9 @@ async fn serve(with: With) -> Served {
     }
     if let Some(pause) = with.pause_watch {
         server = server.with_pause_watch(pause);
+    }
+    if let Some(hold) = with.hold_groups {
+        server = server.with_hold_groups(hold);
     }
     let conns = server.conns();
     let (running, readings) = server.places();
@@ -3991,5 +3996,79 @@ async fn pinned_writes_and_progress_asks_never_exhaust_a_watch() {
     let index = c.confirm_leader_index().await.unwrap();
     let by = tokio::time::Instant::now() + Duration::from_secs(5);
     watch.reached(index, by).await.unwrap();
+    s.stop().await;
+}
+
+/// Review round 1, the order of a mark (spec test 5's rule, made certain): the watch's groups are
+/// still queued in the server's task when the progress ask comes (its task sends none of its own
+/// accord, a test hook), so only the mark's drain can send them: on the wire every change up to
+/// the index comes before the mark, and the client's `reached` returns only once each is in its
+/// queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_comes_after_every_group_still_queued_when_it_was_asked() {
+    let (hold, held) = tokio::sync::watch::channel(true);
+    let s = serve(With {
+        hold_groups: Some(held),
+        ..Default::default()
+    })
+    .await;
+    let names: Vec<String> = (0..20).map(|i| format!("compute/orgs/m{i}")).collect();
+    // On the wire.
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(subscribe("compute/orgs")).await.unwrap();
+    let mut wire = raw(&s.path)
+        .watch(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(subscribed(wire.message().await));
+    // Through the client.
+    let c = Seam::connected(s.client().await);
+    let mut watch = c.watch_any(vec![prefix("compute/orgs")]).await.unwrap();
+    let mut index = 0;
+    for name in &names {
+        index = s
+            .store
+            .put(key(name), b"1".to_vec(), Precondition::None)
+            .await
+            .unwrap();
+    }
+    tx.send(v1::WatchRequest {
+        request: Some(v1::watch_request::Request::Progress(index)),
+    })
+    .await
+    .unwrap();
+    let mut before = std::collections::BTreeSet::new();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), wire.message())
+            .await
+            .expect("a mark")
+            .unwrap()
+            .and_then(|m| m.message);
+        match m {
+            Some(v1::watch_message::Message::Group(g)) => {
+                before.extend(g.events.into_iter().map(|e| e.key));
+            }
+            Some(v1::watch_message::Message::Progress(p)) if p >= index => break,
+            Some(v1::watch_message::Message::Progress(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    for name in &names {
+        assert!(before.contains(name), "{name} after the mark");
+    }
+    let by = tokio::time::Instant::now() + Duration::from_secs(5);
+    watch.reached(index, by).await.unwrap();
+    let mut queued = std::collections::BTreeSet::new();
+    while let Some(group) = watch.try_next_group() {
+        queued.extend(group.unwrap().into_iter().map(|e| e.key));
+    }
+    for name in &names {
+        assert!(
+            queued.contains(&key(name)),
+            "{name} not queued when reached"
+        );
+    }
+    hold.send_replace(false);
     s.stop().await;
 }
