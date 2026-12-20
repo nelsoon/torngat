@@ -2205,6 +2205,67 @@ fn no_stream_why(e: &AgentError) -> &'static str {
     }
 }
 
+/// What the controller wants on this node, as the session's reader publishes it for its worker
+/// (#503): built whole from one [`Synced::lists`] at each publication, never patched.
+#[derive(Debug)]
+struct View {
+    /// The stream it comes from, counted in the session (the first is 1): a new one has its
+    /// reports sent again.
+    stream: u64,
+    instances: Vec<Instance>,
+    /// `None`: storage is left alone.
+    assigned: Option<storage::Assigned>,
+    /// The networks last sent that could be read; `None` until told, or while the controller
+    /// cannot read them.
+    networks: Option<std::sync::Arc<torngat_api::network::NodeNetworks>>,
+    /// Whether the node runs its guest paths is to change ([`Kept::must_restart`]): the worker
+    /// empties its datapath's tables ([`left`]) before anything else, and the session ends.
+    restart: bool,
+}
+
+/// What wakes the session's worker (#503): one kind of event, whatever its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wake {
+    /// The reader published: a view, or "no view".
+    View,
+    /// The retry tick ([`STORAGE_RETRY`]).
+    Retry,
+    /// An image step ended ([`import::Importer::notifier`]).
+    StepDone,
+    /// Reports held back may go again ([`budget`]).
+    HoldOver,
+    /// A forced sweep ended ([`sweep`]).
+    SweepEnded,
+    /// The reader ended: no other pass begins.
+    Ended,
+}
+
+impl Wake {
+    /// The next event for the worker: of the views it reads (`views`), the retry tick while
+    /// `retrying`, an image step's end (`step_done`), the end of a hold of its reports
+    /// (`held_until`), a forced sweep's end (`kept`).
+    async fn next(
+        views: &mut tokio::sync::watch::Receiver<Option<std::sync::Arc<View>>>,
+        retry: &mut tokio::time::Interval,
+        retrying: bool,
+        step_done: &tokio::sync::Notify,
+        held_until: Option<tokio::time::Instant>,
+        kept: &Kept,
+    ) -> Wake {
+        tokio::select! {
+            changed = views.changed() => match changed {
+                Ok(()) => Wake::View,
+                Err(_) => Wake::Ended,
+            },
+            _ = retry.tick(), if retrying => Wake::Retry,
+            () = step_done.notified() => Wake::StepDone,
+            () = tokio::time::sleep_until(held_until.unwrap_or_else(tokio::time::Instant::now)),
+                if held_until.is_some() => Wake::HoldOver,
+            () = kept.0.sweeps.ended() => Wake::SweepEnded,
+        }
+    }
+}
+
 /// How a [`session`] ended.
 #[derive(Debug)]
 pub struct Ended {
@@ -2347,36 +2408,48 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             }
             Err(s) => return Err(s.into()),
         };
-        let mut reported = Reported::new();
-        // Reports held back after the controller refused one ([`budget`]).
-        let mut holdback = budget::HeldBack::default();
-        let mut retry =
-            tokio::time::interval_at(tokio::time::Instant::now() + STORAGE_RETRY, STORAGE_RETRY);
-        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The fence of changes written at most once a second, the last one within a second.
-        let mut fence_tick = tokio::time::interval(FENCE_EVERY);
-        fence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // What the controller wants here: instances, and storage (`None` while left alone).
-        let mut instances: Vec<Instance> = vec![];
-        // `instances` are those of a complete comparison (none yet, or none since a new stream).
-        let mut known = false;
-        let mut assigned: Option<storage::Assigned> = None;
-        // The node's networks; `None` until told, or while the controller cannot read them.
-        let mut networks: Option<torngat_api::network::NodeNetworks> = None;
-        // Some instance waits for its disks or failed to start: tried again.
-        let mut waiting = false;
-        // A restart for its roles waits for its datapath's tables to be emptied ([`left`]): the
-        // node starts nothing meanwhile.
-        let mut leaving = false;
-        // What their guests get from the metadata service.
-        let mut guests = metadata::Guests::default();
-        let result = async {
+        // The newest complete view, for the worker; "no view" (`None`) until a comparison is
+        // complete. Only the latest value is kept: changes that come during a pass are one
+        // wake-up of the worker.
+        let (views, mut view) = tokio::sync::watch::channel(None::<std::sync::Arc<View>>);
+        let mut reader_client = client.clone();
+        // The reader (#503): it takes in every message as it comes, does what the node keeps of
+        // its controllers, fence and roles, and publishes the view. It never waits for a pass, and
+        // takes no action on storage, instances or networks.
+        let reader = async {
+            // Dropped with the reader: the worker then begins no other pass.
+            let views = views;
+            // The fence of changes written at most once a second, the last one within a second.
+            let mut fence_tick = tokio::time::interval(FENCE_EVERY);
+            fence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The streams opened in this session, counted: a view says from which it comes.
+            let mut opened: u64 = 1;
+            // The node's networks; `None` until told, or while the controller cannot read them.
+            let mut networks: Option<std::sync::Arc<torngat_api::network::NodeNetworks>> = None;
+            // A new stream to open in this session: on the voter at its address, or as at the
+            // session's start (`None`).
+            let mut reopen: Option<Option<std::net::SocketAddr>> = None;
+            // The leader's stream ended asking for a new comparison, on a connection that still
+            // works: a new stream at once in this session, at most once per
+            // [`controllers::QUICK_SPACING`] (otherwise the session ends, and the node comes back
+            // after its usual wait).
+            let again_here = || {
+                let here = kept.quick_at_once(true, std::time::Instant::now());
+                if here {
+                    tracing::info!(controller = %connector.addr(),
+                        "the controller asked for a new comparison: a new stream in this session");
+                }
+                here.then(|| {
+                    cfg.follow
+                        .as_ref()
+                        .and_then(|f| kept.choose(f, connector.peer()))
+                })
+            };
             loop {
                 // The voter's stream ended: a new one there, or the stream from the leader, in
-                // this session (#144 7d). Its handlers wait for the new comparison, as at the
-                // start of a session.
-                // The voter's connection and heartbeats end here, before any new stream. A voter
-                // whose comparison is not complete in time is given up the same way (Q218 a).
+                // this session (#144 7d). The voter's connection and heartbeats end here, before
+                // any new stream. A voter whose comparison is not complete in time is given up the
+                // same way (Q218 a).
                 if voter_ended.is_none()
                     && Voter::compare_by(&voter).is_some_and(|by| by <= tokio::time::Instant::now())
                 {
@@ -2386,20 +2459,23 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     && let Some(addr) = voter.take().map(|v| v.addr)
                 {
                     let again = kept.after_voter(addr, again, why) == controllers::AfterVoter::Again;
-                    let to = again.then_some(addr);
-                    // The voter's stream too (also one the node refused a message of).
-                    stream = None;
-                    let (s, v) =
-                        take_stream(connector, kept, &mut client, synced, to, &elsewhere).await?;
-                    (stream, voter) = (Some(s), v);
-                    (instances, assigned, networks, waiting, known) =
-                        (Vec::new(), None, None, false, false);
+                    reopen = Some(again.then_some(addr));
                 }
-                let mut changed = false;
+                // The new stream's handlers wait for its comparison, as at the start of a
+                // session: the worker begins no pass meanwhile (the one in flight goes on).
+                if let Some(to) = reopen.take() {
+                    // The one that ended first (also one the node refused a message of).
+                    stream = None;
+                    views.send_replace(None);
+                    networks = None;
+                    let (s, v) =
+                        take_stream(connector, kept, &mut reader_client, synced, to, &elsewhere)
+                            .await?;
+                    (stream, voter) = (Some(s), v);
+                    opened += 1;
+                }
                 let compare_by = Voter::compare_by(&voter);
-                let held_until = holdback.until();
                 tokio::select! {
-                    // The stream first: retries can take a while.
                     biased;
                     down = next_down(&mut stream) => {
                         // On a voter's stream, any end costs only that stream: a new one, there
@@ -2413,6 +2489,10 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                                 continue;
                             }
                             Ok(None) => {
+                                if let Some(to) = again_here() {
+                                    reopen = Some(to);
+                                    continue;
+                                }
                                 compare_again = true;
                                 return Ok(());
                             }
@@ -2422,7 +2502,12 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                                 continue;
                             }
                             Err(s) => {
-                                compare_again = synced::is_compare_again(&s);
+                                let again = synced::is_compare_again(&s);
+                                if again && let Some(to) = again_here() {
+                                    reopen = Some(to);
+                                    continue;
+                                }
+                                compare_again = again;
                                 return Err(s.into());
                             }
                         };
@@ -2440,11 +2525,15 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                                 voter_ended = Some((again, no_stream_why(&e)));
                                 continue;
                             }
+                            if again && let Some(to) = again_here() {
+                                reopen = Some(to);
+                                continue;
+                            }
                             compare_again = again;
                             return Err(e);
                         }
-                        // During a comparison only the state changes; the handlers run once it is
-                        // complete, and after each change.
+                        // During a comparison only the state changes; a view is published once it
+                        // is complete, and after each change.
                         let Some(lists) = synced.lists() else { continue };
                         if let Some(v) = voter.as_mut() {
                             v.compare_by = None;
@@ -2456,6 +2545,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         }
                         // What it keeps of its controllers: the one that served it, the list,
                         // and what it acted on (at once for a comparison, else once a second).
+                        let mut restart = false;
                         if let Some(f) = &cfg.follow {
                             if first {
                                 kept.set_last(connector.addr());
@@ -2463,29 +2553,20 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             kept.take_list(f, lists.controllers.as_deref());
                             kept.keep_fence(f, synced.state().fence(), first);
                             // Its roles, kept; a change of whether it runs its guest paths ends
-                            // the session before the handlers below act on this message, and
-                            // before the ready marker: the agent started again writes it.
+                            // the session, through the worker ([`left`]), before any pass acts on
+                            // this view, and before the ready marker: the agent started again
+                            // writes it.
                             kept.take_roles(f, lists.roles.as_deref());
-                            // `leaving` follows the latest decision: one that no longer drops
-                            // the guest paths (`compute` given back) releases its hold.
-                            leaving = kept.must_restart(runtime);
-                            if leaving && left(network, kept).await {
-                                roles_changed = true;
-                                return Ok(());
-                            }
-                        }
-                        if first {
-                            kept.mark_ready();
+                            restart = kept.must_restart(runtime);
                         }
                         // An undecodable entry (e.g. a newer controller) must not look "unassigned",
                         // or its workload would be stopped: give up on this session instead.
-                        instances = lists
+                        let instances = lists
                             .instances
                             .iter()
                             .map(|b| serde_json::from_slice::<Instance>(b))
                             .collect::<Result<Vec<_>, _>>()?;
-                        (changed, known) = (true, true);
-                        assigned = lists.storage.as_ref().and_then(|s| {
+                        let assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
                         });
                         // Its membership of the store, on a stream from the leader only: a
@@ -2504,36 +2585,111 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         // Not held, or undecodable: the networks stay as they are.
                         if let Some(n) = &lists.networks {
                             match serde_json::from_slice(n) {
-                                Ok(n) => networks = Some(n),
+                                Ok(n) => networks = Some(std::sync::Arc::new(n)),
                                 Err(e) => tracing::error!(error = %e, "undecodable networks: left as they are"),
                             }
                         }
+                        views.send_replace(Some(std::sync::Arc::new(View {
+                            stream: opened,
+                            instances,
+                            assigned,
+                            networks: networks.clone(),
+                            restart,
+                        })));
                     }
-                    _ = retry.tick(), if assigned.is_some() || waiting => {}
-                    () = step_done.notified() => {}
-                    // Reports held back may go again: a pass sends the latest state.
-                    () = tokio::time::sleep_until(held_until.unwrap_or_else(tokio::time::Instant::now)),
-                        if held_until.is_some() => {
-                        holdback.release();
-                        changed = known;
-                    }
-                    // A forced sweep ended ([`sweep`]): the instances are looked at again, if the
-                    // node knows which are assigned to it.
-                    () = kept.0.sweeps.ended() => changed = known,
                     // The voter's comparison is late: given up at the loop's top.
                     () = tokio::time::sleep_until(compare_by.unwrap_or_else(tokio::time::Instant::now)),
-                        if compare_by.is_some() => continue,
+                        if compare_by.is_some() => {}
                     _ = fence_tick.tick(), if cfg.follow.is_some() => {
                         if let Some(f) = &cfg.follow {
                             kept.keep_fence(f, synced.state().fence(), false);
                         }
-                        continue;
                     }
                 }
+            }
+        };
+        // The worker: every action on storage, instances and networks, one pass at a time, each
+        // on the view it started with.
+        let worker = async {
+            let mut reported = Reported::new();
+            // Reports held back after the controller refused one ([`budget`]).
+            let mut holdback = budget::HeldBack::default();
+            let mut retry = tokio::time::interval_at(
+                tokio::time::Instant::now() + STORAGE_RETRY,
+                STORAGE_RETRY,
+            );
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The view of the last pass; `None`: none, or none since a new stream (no pass).
+            let mut current: Option<std::sync::Arc<View>> = None;
+            // The stream that view comes from (`0`: none yet).
+            let mut stream_of_view = 0;
+            // Some instance waits for its disks or failed to start: tried again.
+            let mut waiting = false;
+            // A restart for its roles waits for its datapath's tables to be emptied ([`left`]):
+            // the node starts nothing meanwhile.
+            let mut leaving = false;
+            // What their guests get from the metadata service.
+            let mut guests = metadata::Guests::default();
+            loop {
+                let retrying = current.as_ref().is_some_and(|v| v.assigned.is_some()) || waiting;
+                let wake = Wake::next(
+                    &mut view,
+                    &mut retry,
+                    retrying,
+                    &step_done,
+                    holdback.until(),
+                    kept,
+                )
+                .await;
+                let mut changed = false;
+                match wake {
+                    Wake::Ended => return Ok(()),
+                    Wake::View | Wake::Retry | Wake::StepDone => {}
+                    // Reports held back may go again: a pass sends the latest state.
+                    Wake::HoldOver => {
+                        holdback.release();
+                        changed = current.is_some();
+                    }
+                    // A forced sweep ended ([`sweep`]): the instances are looked at again, if the
+                    // node knows which are assigned to it.
+                    Wake::SweepEnded => changed = current.is_some(),
+                }
+                // The newest view, if one came since the last pass (a `View` wake has marked it
+                // seen already); once the reader ended, no other pass.
+                let fresh = match view.has_changed() {
+                    Err(_) => return Ok(()),
+                    Ok(fresh) => fresh || wake == Wake::View,
+                };
+                if fresh {
+                    let fresh = view.borrow_and_update().clone();
+                    match fresh {
+                        None => (current, waiting) = (None, false),
+                        Some(v) => {
+                            // A new stream: its reports are sent again, as in a new session (the
+                            // controller may not hold them: a comparison after a restore).
+                            if v.stream != stream_of_view {
+                                stream_of_view = v.stream;
+                                reported = Reported::new();
+                                storage.new_session();
+                            }
+                            // `leaving` follows the latest decision: one that no longer drops the
+                            // guest paths (`compute` given back) releases its hold.
+                            leaving = v.restart;
+                            if leaving && left(network, kept).await {
+                                roles_changed = true;
+                                return Ok(());
+                            }
+                            kept.mark_ready();
+                            changed = true;
+                            current = Some(v);
+                        }
+                    }
+                }
+                let Some(v) = current.clone() else { continue };
                 // Storage first: it opens the disks that instances start with.
                 // A volume opened or grown since: running instances get it.
                 let mut disks_changed = false;
-                if let Some(a) = &assigned {
+                if let Some(a) = &v.assigned {
                     // Copies first: one that ended is reported in this pass.
                     importer.fill(storage.fills(a)).await;
                     let errors = |u| importer.fill_error(u).map(str::to_owned);
@@ -2561,9 +2717,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 }
                 let mut restart = false;
                 if changed || waiting || disks_changed {
-                    let disks = |i: &Instance| storage.disks(assigned.as_ref(), i);
+                    let disks = |i: &Instance| storage.disks(v.assigned.as_ref(), i);
                     let held = leaving || kept.holds_starts();
-                    waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported, held, &mut holdback).await?;
+                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
@@ -2574,9 +2730,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 // After the instances: their interfaces exist once they run. Before a restart
                 // too, so that what is left of the instances gone (their metadata, user data
                 // included) leaves the datapath.
-                if let Some(n) = &networks {
-                    guests.refresh(&mut client, &instances).await;
-                    network.apply(&instances, n, &guests).await;
+                if let Some(n) = &v.networks {
+                    guests.refresh(&mut client, &v.instances).await;
+                    network.apply(&v.instances, n, &guests).await;
                 }
                 if restart {
                     if left(network, kept).await {
@@ -2590,8 +2746,22 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 retry.reset();
             }
         };
+        // The reader ended (its stream lost, or the session's connection): the pass in flight
+        // ends, never cut mid-step, and no other begins; a report that fails on the lost
+        // connection ends it sooner. The worker ended (a report that failed, or a restart for the
+        // roles): the reader with it.
+        let work = async {
+            tokio::pin!(reader, worker);
+            tokio::select! {
+                r = &mut reader => {
+                    let w = worker.await;
+                    r.and(w)
+                }
+                w = &mut worker => w,
+            }
+        };
         tokio::select! {
-            r = result => r,
+            r = work => r,
             r = answer_requests(runtime, &cfg.key, &client_for_requests, requests.as_mut(), &answers) => r,
         }
     }

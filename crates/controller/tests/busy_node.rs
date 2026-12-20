@@ -191,20 +191,33 @@ async fn changes_that_come_together_cost_one_pass() {
         runtime.holding() == 1
     })
     .await;
+    let applied = beat().seq;
     let mut more = Vec::new();
     for i in 1..=20 {
         more.push(placed(&e, &format!("vm-{i}")).await.1);
     }
-    // Sent and taken in (bounded: a node that does not read its stream while busy never is).
-    within_time(Duration::from_secs(3), || async { caught_up(&e, &beat) }).await;
-    let before = runtime.looks();
+    // All twenty sent (one message each) and taken in; bounded, as a node that does not read
+    // its stream while busy never takes them in.
+    within_time(Duration::from_secs(3), || async {
+        beat().seq >= applied + 20 && caught_up(&e, &beat)
+    })
+    .await;
     hold.add_permits(100);
     until("all twenty started", Duration::from_secs(60), || async {
         more.iter().all(|u| runtime.starts(*u) == 1)
     })
     .await;
-    let passes = runtime.looks() - before;
-    assert!(passes <= 2, "{passes} passes for twenty changes");
+    // The passes that started them (a report's echo from the controller may wake one more, which
+    // starts nothing).
+    let passes: std::collections::BTreeSet<u64> = more
+        .iter()
+        .map(|u| runtime.look_of_start(*u).unwrap())
+        .collect();
+    assert!(
+        passes.len() <= 2,
+        "{} passes for twenty changes",
+        passes.len()
+    );
     assert!(
         !s.is_finished(),
         "the session ended: {:?}",

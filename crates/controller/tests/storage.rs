@@ -2553,16 +2553,23 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
         true
     })
     .await;
-    // Whether the node applied every message sent on its open stream: bounded, as a node that
-    // does not read its stream while busy never does.
+    // Whether the node applied every message sent on its open stream, for half a second (the
+    // controller derives a stream's changes from the store a moment after a write): bounded, as a
+    // node that does not read its stream while busy never does.
     let caught_up = || async {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut for_ = 0;
         loop {
             let b = beat();
             if e.ctl.sync_stream_of(&n("n1")) == Some(b.stream)
                 && e.ctl.sync_quiet_seq_of(&n("n1")) == Some(b.seq)
             {
-                return true;
+                for_ += 1;
+                if for_ == 10 {
+                    return true;
+                }
+            } else {
+                for_ = 0;
             }
             if std::time::Instant::now() >= deadline {
                 return false;
