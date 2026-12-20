@@ -432,6 +432,8 @@ macro_rules! answer {
     };
 }
 
+pub(super) use answer;
+
 answer!(() => OpAnswer, op_answer, Done);
 answer!(bool => RenewalTokenAnswer, renewal_token_answer, Replaced);
 answer!(Certificate => CertificateAnswer, certificate_answer, Certificate);

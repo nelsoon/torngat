@@ -216,12 +216,19 @@ fn ip(k: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(127, 0, 0, k))
 }
 
-/// A free port on `ip`, picked once.
-async fn address(ip: IpAddr) -> SocketAddr {
-    let tcp = tokio::net::TcpListener::bind(SocketAddr::new(ip, 0))
-        .await
-        .unwrap();
-    tcp.local_addr().unwrap()
+/// A free port on `ip`, kept for this test program until it ends, as `tests/common::free` keeps
+/// one: a socket bound there with `SO_REUSEADDR` that does not listen. A port picked and let go
+/// could be given to another test's member (every test's members take 127.0.0.2x), above all
+/// while this one is stopped, and its next bind failed `AddrInUse` (#139). The member's listener
+/// (tokio's `TcpListener::bind`, `SO_REUSEADDR` too) still binds it.
+fn address(ip: IpAddr) -> SocketAddr {
+    static KEPT: std::sync::Mutex<Vec<tokio::net::TcpSocket>> = std::sync::Mutex::new(Vec::new());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(SocketAddr::new(ip, 0)).unwrap();
+    let address = socket.local_addr().unwrap();
+    KEPT.lock().unwrap().push(socket);
+    address
 }
 
 /// One controller member: its state directory (`node.json`, a list naming the other controllers,
@@ -290,7 +297,7 @@ impl Member {
         let node = name(&format!("c{id}"));
         let key = crate::member_key::MemberKey::generate();
         let spki = key.spki_sha256();
-        let addr = address(ip(20 + id as u8)).await;
+        let addr = address(ip(20 + id as u8));
         let data = tempfile::tempdir().unwrap();
         let store = member::store_dir(data.path());
         crate::private_dir(&store).unwrap();
@@ -1523,6 +1530,9 @@ async fn out_of_the_membership_is_a_voter_for_a_controller_and_a_learner_for_a_s
     let (mut m, guard) = alone(&[1]).await;
     let s = m.store().clone();
     leader_of(&[&s], None).await;
+    // A membership change waits for an entry of the lead committed: on a loaded machine the
+    // leader's first one was not yet (`UncommittedLeaderLog`, #139). A write committed is one.
+    put(&[&s], "settled").await;
     s.raft()
         .add_learner(3, Node::default(), false)
         .await
@@ -2649,33 +2659,64 @@ async fn a_round_started_before_the_join_is_not_reported_after_it() {
     let mut t = Three::form().await;
     let (ca, uid) = (t.ca.clone(), t.uid);
     t.m.push(Member::new(uid, 4).await);
-    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
-    let others: Vec<NodeId> = (1..=3).filter(|i| *i != l).collect();
-    let s = t.m[l as usize - 1].store().clone();
     let record = torngat_members::Record {
         kind: MemberKind::NonVoting,
         state: MemberState::Adding,
         ..t.m[3].record()
     };
-    s.put(
-        torngat_members::record_key(4).unwrap(),
-        torngat_members::encode(&record).unwrap(),
-        Precondition::None,
-    )
-    .await
-    .unwrap();
-    torngat_members::pin(&s, 4, &t.m[3].spki).await.unwrap();
+    // Its addition, committed once a majority is back: proposed once the two others are stopped,
+    // and only while the leader's lease (1.2 s from the last answer of a majority) holds, as
+    // openraft takes no write after it (`LeaseExpired`); nor in a lead with no entry committed
+    // (`UncommittedLeaderLog`). On a loaded machine their stop took that long, the addition was
+    // refused, and nothing replicated to the standby (#139). Then all again, with them back.
     // Relies on openraft not stepping the leader down while two voters are down.
-    for i in &others {
-        t.m[*i as usize - 1].stop().await;
-    }
+    let mut refused = Vec::new();
+    let (l, others, adding) = loop {
+        assert!(refused.len() < 10, "no addition taken: {refused:?}");
+        let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+        let others: Vec<NodeId> = (1..=3).filter(|i| *i != l).collect();
+        let s = t.m[l as usize - 1].store().clone();
+        let written = s
+            .put(
+                torngat_members::record_key(4).unwrap(),
+                torngat_members::encode(&record).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .is_ok()
+            && torngat_members::pin(&s, 4, &t.m[3].spki).await.is_ok();
+        if !written {
+            refused.push("its record or pin not written".to_string());
+            continue;
+        }
+        for i in &others {
+            t.m[*i as usize - 1].stop().await;
+        }
+        let last = |s: &Store| s.raft().metrics().borrow_watched().last_log_index;
+        let before = last(&s);
+        let raft = s.raft().clone();
+        let adding = tokio::spawn(async move { raft.add_learner(4, Node::default(), false).await });
+        // Appended (taken, not committed), or refused at once.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while last(&s) == before && !adding.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the addition neither taken nor refused"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if last(&s) != before {
+            break (l, others, adding);
+        }
+        refused.push(format!("{:?}", adding.await.unwrap().map(|_| ())));
+        for i in &others {
+            t.start(*i).await;
+        }
+    };
     let answers = t.m[l as usize - 1].answers.clone();
     answers.open.send_replace(false);
     let boot = t.m[l as usize - 1].leader();
     t.m[3].start(&ca, uid, Some(&boot)).await;
-    // Its addition, committed once a majority is back.
-    let raft = s.raft().clone();
-    let adding = tokio::spawn(async move { raft.add_learner(4, Node::default(), false).await });
     let w4 = t.m[3].watch();
     let committed = |id: NodeId| w4.committed().1.contains(&id);
     within("the voters committed in its copy", || committed(l)).await;

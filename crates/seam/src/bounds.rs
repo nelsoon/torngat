@@ -10,7 +10,7 @@
 //!
 //! A starting judgement, not the result of a load run: S2-7 sets the values from its runs, with
 //! the classes of calls and the write rate, which are not here. The scheduling caller's bounds
-//! come with it (S2-5d).
+//! come with its caller, after S2-4.
 
 use std::time::Duration;
 
