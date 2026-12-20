@@ -475,8 +475,7 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   leader's word on the node's membership taken for the choice of its streams), and publishes one
   whole **view** (instances, storage, networks, the leader's word on the node's membership of the
   store), built from one complete comparison and the changes after it, never patched (the
-  networks are the last value that could be decoded: one that cannot keeps the one before, as on
-  main); while a stream's comparison is not complete it publishes "no view". Only the newest
+  networks are the last value that could be decoded: one that cannot keeps the one before); while a stream's comparison is not complete it publishes "no view". Only the newest
   view is kept (a `watch`). The **worker** owns storage, images, the runtime's reports, the
   network and the write budget's hold: it wakes on one kind of event (a new view, the retry tick,
   an image step's end, the end of a hold of its reports, a forced sweep's end) and runs one pass

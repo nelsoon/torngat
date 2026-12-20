@@ -2776,10 +2776,10 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 retry.reset();
             }
         };
-        // The reader ended (its stream lost, or the session's connection): the pass in flight
-        // ends, never cut mid-step, and no other begins; a report that fails on the lost
-        // connection ends it sooner. The worker ended (a report that failed, or a restart for the
-        // roles): the reader with it.
+        // The reader ended (its stream lost, or the session's connection): no other pass begins.
+        // With the requests link ended, the pass in flight is dropped at the step it is in;
+        // otherwise it ends at its next report that fails, or at its end. The worker ended (a
+        // report that failed, or a restart for the roles): the reader with it.
         let work = async {
             tokio::pin!(reader, worker);
             tokio::select! {
