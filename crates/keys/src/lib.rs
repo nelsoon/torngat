@@ -79,10 +79,10 @@ impl Secret {
         Ok(Self(k))
     }
 
-    /// A key made elsewhere and received whole: the seam's client takes a volume's key from the
-    /// controller program's answer (#144 S2-5c). Its bytes are moved in, not copied, and erased
-    /// with it. Makes no key: no primitive, no parameter.
-    pub fn from_bytes(bytes: Zeroizing<[u8; KEY_LEN]>) -> Self {
+    /// A key made elsewhere and received whole (the seam's volume-key answer, #144 S2-5c); makes
+    /// no key, no primitive, no parameter; erased on drop. Moving it may leave a copy on the
+    /// stack, as for any `Secret` returned by value.
+    pub fn received(bytes: Zeroizing<[u8; KEY_LEN]>) -> Self {
         Self(bytes)
     }
 
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn a_key_received_whole_is_the_same_key() {
         let key = Secret::generate().unwrap();
-        let received = Secret::from_bytes(Zeroizing::new(*key.expose()));
+        let received = Secret::received(Zeroizing::new(*key.expose()));
         assert_eq!(received.expose(), key.expose());
         let inner = Secret::generate().unwrap();
         let purpose = Purpose::Volume { volume: A };
