@@ -269,8 +269,9 @@ pub use torngat_proto::http2::{
 pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
 /// How often the listener judges each established connection's certificate as its gate would
 /// judge a call ([`auth::Authority::keeps`]), and closes those of which no call would be taken: a
-/// removed member, or one whose certificate ended, holds a place at most this long after this
-/// replica knows it (#205 item 3, P205-Q4 a).
+/// member whose certificate ended, or a removed member on a listener that takes former addresses,
+/// holds a place at most this long after this replica knows it (#205 item 3, P205-Q4 a). On a
+/// listener that takes none, a removed member's connection is kept so that it hears its refusal.
 pub const CONNECTION_CHECK_EVERY: Duration = Duration::from_secs(5);
 /// The age at which a dialer replaces a connection it keeps, making the new one first and moving
 /// to it once it is up (so that no call waits for a handshake): a renewed certificate is on every

@@ -222,6 +222,9 @@ pub(crate) enum Keeps {
     No(Refusal, Who),
     /// The records or Raft cannot be read now: no judgement.
     Unknown,
+    /// Refused as removed on a listener that takes no former address: kept, so that the removed
+    /// member hears its refusal on it (it could not connect again here).
+    ToHearRemoval,
 }
 
 /// The member a call was authorized for, set by [`Gate`] before the handler runs.
@@ -565,7 +568,9 @@ impl Authority {
     /// bootstrap leader and an introduced leader included). As the gate does, the records are read
     /// again when no record names one and this replica knows voters: once for the whole sweep.
     /// While Raft or a member record cannot be read, only the certificate itself is judged (none,
-    /// not a peer's, expired): every other refusal is [`Keeps::Unknown`]. Silent: the caller logs.
+    /// not a peer's, expired): every other refusal is [`Keeps::Unknown`]. A connection refused as
+    /// removed on a listener that takes no former address is kept ([`Keeps::ToHearRemoval`]): the
+    /// removed member could not connect again to hear its refusal. Silent: the caller logs.
     pub(crate) async fn keeps(&self, all: &[&[CertificateDer<'_>]]) -> Vec<Keeps> {
         let mut judged: Vec<Keeps> = all.iter().map(|certs| self.judge(certs)).collect();
         let no_record = |k: &Keeps| matches!(k, Keeps::No(Refusal::NotMember, _));
@@ -597,9 +602,15 @@ impl Authority {
                 Keeps::No(r, who)
             }
             Some(_) if self.records_unreadable() => Keeps::Unknown,
+            Some((Refusal::Removed, _)) if !self.takes_formers() => Keeps::ToHearRemoval,
             Some((r, who)) => Keeps::No(r, who),
             None => Keeps::Unknown,
         }
+    }
+
+    /// Whether this listener takes the address of a removed record now ([`Self::with_formers`]).
+    fn takes_formers(&self) -> bool {
+        self.formers && self.roster.with_formers().is_some()
     }
 
     /// Whether a member record could not be read in the roster's last reading.

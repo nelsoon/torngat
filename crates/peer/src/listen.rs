@@ -19,7 +19,8 @@
 //! [`Limits::connections`]; its places go when it closes. Every [`Limits::connection_check`], each
 //! established connection is judged as the gate judges a call, for every call
 //! ([`Authority::keeps`]), and closed when none would be taken (nothing is closed while the
-//! records or Raft cannot be read); and the server closes a connection at
+//! records or Raft cannot be read; a removed member's connection is kept on a listener that takes
+//! no former address, so that it hears its refusal there); and the server closes a connection at
 //! [`Limits::connection_age`] (±10% per listener), its calls in progress given
 //! [`Limits::connection_age_grace`] more.
 //!
@@ -470,7 +471,8 @@ const MIN_CONNECTION_CHECK: std::time::Duration = std::time::Duration::from_mill
 
 /// Every `every` (at least [`MIN_CONNECTION_CHECK`]), until the server has gone (`tx` closed),
 /// judges each established connection as the gate would judge its calls ([`Authority::keeps`])
-/// and closes those of which none would be taken; counted, and logged at info once a minute per
+/// and closes those of which none would be taken (not a removed member's where it could not connect
+/// again, [`Keeps::ToHearRemoval`]); counted, and logged at info once a minute per
 /// cause and member. Also closes, without waiting for its calls, a connection older than `forced`
 /// (its age and grace: the server asked it to close at its age, and a call that has not ended by
 /// then is cut).

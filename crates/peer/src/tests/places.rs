@@ -29,11 +29,26 @@ fn handshakes(c: &Cluster, id: NodeId) -> u64 {
     get(&c.stats(id).full_handshakes) + get(&c.stats(id).resumed_handshakes)
 }
 
-/// #205 item 3 (a): a removed member's idle connections (no call, pings answered) are closed
-/// within the listener's check, and their places are given back.
+/// [`solo`] on a voter's listener (`Wired::controller_listener`'s authority): it also takes the
+/// address of a removed record (Q10-2 a′).
+async fn voter_solo(limits: Limits) -> Cluster {
+    let mut c = Cluster::new();
+    c.limits = limits;
+    c.formers = true;
+    for id in 1..=3 {
+        c.add(id, Kind::Controller).await;
+    }
+    c.start(1, None).await;
+    init_voters(c.store(1), &[1, 2]).await;
+    c
+}
+
+/// #205 item 3 (a): on a voter's listener, which takes a removed member's address again (it hears
+/// its refusal on a new connection), a removed member's idle connections (no call, pings answered)
+/// are closed within the listener's check, and their places are given back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_member_loses_its_places_within_the_check() {
-    let c = solo(Limits {
+    let c = voter_solo(Limits {
         connection_check: ms(200),
         connections: 2,
         ..Limits::DEFAULT
@@ -70,6 +85,37 @@ async fn a_removed_member_loses_its_places_within_the_check() {
         Refusal::NotInMembership,
     );
     drop((a, b));
+}
+
+/// #205 item 3 (a), option (a) of the reset test's finding: on a listener that takes no former
+/// address (a plain listener; a voter's while a recovery waits for an old voter), a removed member
+/// could not connect again (closed before TLS as no member's address), so the check does not close
+/// its open connection: its next call on it is refused as removed (its leave guard's evidence).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_keeps_its_connection_where_its_address_is_not_taken_again() {
+    let c = solo(Limits {
+        connection_check: ms(100),
+        ..Limits::DEFAULT
+    })
+    .await;
+    let stats = c.stats(1);
+    let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
+    authorized(ask(&c, ch.clone()).await);
+    let made = handshakes(&c, 1);
+    c.change(2, |m| m.removed = true);
+    // Several checks pass.
+    tokio::time::sleep(ms(600)).await;
+    assert_eq!(get(&stats.closed_connections), 0, "its connection closed");
+    refused_with(ask(&c, ch.clone()).await, Refusal::Removed);
+    assert_eq!(handshakes(&c, 1), made, "heard on another connection");
+    // Its address is not taken again: a new connection never reaches the gate.
+    assert!(
+        ask(&c, dial(&c, &peer_config(&c, 2, 1), 1, 2))
+            .await
+            .is_err()
+    );
+    until("closed before TLS", || get(&stats.refused_source) == 1).await;
+    drop(ch);
 }
 
 /// #205 item 3 (a): an idle connection is closed at the first check after its certificate's end
