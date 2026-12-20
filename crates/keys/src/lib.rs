@@ -79,6 +79,13 @@ impl Secret {
         Ok(Self(k))
     }
 
+    /// A key made elsewhere and received whole: the seam's client takes a volume's key from the
+    /// controller program's answer (#144 S2-5c). Its bytes are moved in, not copied, and erased
+    /// with it. Makes no key: no primitive, no parameter.
+    pub fn from_bytes(bytes: Zeroizing<[u8; KEY_LEN]>) -> Self {
+        Self(bytes)
+    }
+
     pub fn expose(&self) -> &[u8; KEY_LEN] {
         &self.0
     }
@@ -185,6 +192,21 @@ mod tests {
             }
             .aad(),
             b"torngat/v1/project-key/00000000-0000-0000-0000-000000000001/orgs/a/projects/b"
+        );
+    }
+
+    /// A key received whole is the same key: it opens what the original wrapped.
+    #[test]
+    fn a_key_received_whole_is_the_same_key() {
+        let key = Secret::generate().unwrap();
+        let received = Secret::from_bytes(Zeroizing::new(*key.expose()));
+        assert_eq!(received.expose(), key.expose());
+        let inner = Secret::generate().unwrap();
+        let purpose = Purpose::Volume { volume: A };
+        let wrapped = key.wrap(&inner, purpose).unwrap();
+        assert_eq!(
+            received.unwrap(&wrapped, purpose).unwrap().expose(),
+            inner.expose()
         );
     }
 

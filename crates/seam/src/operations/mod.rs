@@ -28,6 +28,10 @@
 //! owner's decisions Q363 a, Q365 c, Q367 a), is implemented in `torngat_controller` too, which
 //! holds the platform key, and given to every controller's handle.
 //!
+//! The backup ([`BackupOperations`]), `Backup.Make` (S2-5c, owner's decision Q383 c), is
+//! implemented in `torngatd`, which seals it for the recovery code, and given to the handle the
+//! API asks.
+//!
 //! Not covered (S2-N7, owner's decision Q330 a): the checks read records the serving program can
 //! write itself. A taken-over serving program can mark a volume as being deleted and then have
 //! its key destroyed, or make a node look empty (decommissioned, nothing on it) and then have it
@@ -35,6 +39,7 @@
 //! and `a_serving_program_that_empties_a_node_has_it_removed`.
 
 pub mod admin_keys;
+mod backup;
 mod join;
 mod level;
 mod members;
@@ -49,6 +54,8 @@ use torngat_store::StoreError;
 pub use admin_keys::{
     AdminKey, AdminKeys, MAX_ADMIN_KEYS, admin_keys_key, former_token_key, replace_admin_keys,
 };
+pub(crate) use backup::NO_BACKUPS;
+pub use backup::{BACKUP_BUSY, BackupFuture, BackupOperations, SealedBackup};
 pub(crate) use join::NO_JOIN;
 pub use join::{BootQuote, Challenge, FileKeyJoin, Secret, TpmAnswer, TpmJoin};
 pub use level::set_level_hold;

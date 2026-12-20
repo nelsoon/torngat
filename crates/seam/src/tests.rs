@@ -35,25 +35,14 @@ pub(crate) fn names(text: &str, word: &str) -> bool {
 /// (up to its `;`, also over several lines) that names `Store` as a whole word. The files read,
 /// and what was found.
 pub(crate) fn scan(dir: &str, banned: &[&str]) -> (usize, Vec<String>) {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
-    let (mut files, mut found) = (0, vec![]);
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().is_some_and(|n| n == "tests.rs") {
-            continue;
-        }
-        files += 1;
-        let text = std::fs::read_to_string(&path).unwrap();
-        let code: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
-        for line in &code {
+    let code = code_of(dir);
+    let mut found = vec![];
+    for (path, code) in &code {
+        for line in code.lines() {
             for name in banned.iter().filter(|n| line.contains(**n)) {
                 found.extend([format!("{}: names {name}: {line}", path.display())]);
             }
         }
-        let code = code.join("\n");
         for (i, _) in code.match_indices("torngat_store::") {
             let import = code[i..].split(';').next().unwrap_or_default();
             if names(import, "Store") {
@@ -61,7 +50,42 @@ pub(crate) fn scan(dir: &str, banned: &[&str]) -> (usize, Vec<String>) {
             }
         }
     }
-    (files, found)
+    (code.len(), found)
+}
+
+/// The same files as [`scan`]'s, without comments: every line that names one of `words` as a
+/// whole word (so `PlatformKey` is found, also brought in by an import and named bare, and
+/// `PlatformKeyOperations` is not).
+pub(crate) fn scan_words(dir: &str, words: &[&str]) -> (usize, Vec<String>) {
+    let code = code_of(dir);
+    let mut found = vec![];
+    for (path, code) in &code {
+        for line in code.lines() {
+            for word in words.iter().filter(|w| names(line, w)) {
+                found.extend([format!("{}: names {word}: {line}", path.display())]);
+            }
+        }
+    }
+    (code.len(), found)
+}
+
+/// The files of `dir` (under the crate), `tests.rs` left out, each without its comment lines.
+fn code_of(dir: &str) -> Vec<(std::path::PathBuf, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+    let mut code = vec![];
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|n| n == "tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        code.extend([(path, lines.join("\n"))]);
+    }
+    code
 }
 
 /// The scan's matcher: a whole word, in a list over several lines; not a longer name.

@@ -2785,13 +2785,14 @@ async fn start_services(
         .with_cluster(*uid)
         .with_leader(leader.clone())
         .with_placement_hold(torngat_controller::PLACEMENT_HOLD);
-    let backups = Arc::new(backup::Backups {
-        store: store.clone(),
-        platform_key,
-        data: data.to_path_buf(),
-        name: node.clone(),
-        cluster: *uid,
-    });
+    let backup_seam = torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone()))
+        .with_backup_operations(Arc::new(backup::Backups {
+            store: store.clone(),
+            platform_key,
+            data: data.to_path_buf(),
+            name: node.clone(),
+            cluster: *uid,
+        }));
     // Renewed first if due (or expired), through `Server.Certificate` on the controller's handle:
     // the serving half makes and keeps the keys and asks with a CSR. A missing pair is made that
     // way too (a voter's first start, or a pair an operator removed); half a pair or a bad file
@@ -2819,15 +2820,15 @@ async fn start_services(
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
         ca_hash: ca.hash(),
         cluster: *uid,
+        // `Backup.Make`, the controller program's operation (#144 S2-5c, Q383 c), through a
+        // handle given it.
         backup: torngat_apiserver::Backup::new(move || {
-            let backups = backups.clone();
+            let seam = backup_seam.clone();
             async move {
-                // The whole store is read and encrypted: not on the threads that serve.
-                let rt = tokio::runtime::Handle::current();
-                tokio::task::spawn_blocking(move || rt.block_on(backups.make()))
+                seam.make_backup()
                     .await
-                    .map_err(|e| torngat_apiserver::ApiError::Internal(e.to_string()))?
-                    .map_err(backup::api_error)
+                    .map(|made| made.map(torngat_seam::SealedBackup::into_bytes))
+                    .map_err(torngat_apiserver::ApiError::from)
             }
         }),
         runs: torngat_apiserver::Runs::Services,
