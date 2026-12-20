@@ -1182,8 +1182,9 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The handle is called in process: no socket,
 no second program yet (S2-5, S2-6). The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 1, with its conversions in `torngat_seam::wire`);
-nothing speaks it yet. The scheduling code still calls the store itself (S2-4).
+(`crates/proto/proto/seam.proto`, protocol 2 since S2-5b, with its conversions in
+`torngat_seam::wire`), and since S2-5b a server and a client of its store calls
+(`torngat_seam::server`, `torngat_seam::client`) that only tests run yet. The scheduling code still calls the store itself (S2-4).
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1215,17 +1216,36 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   the body when another (`FAILED_PRECONDITION`, with the server's number); a bound per message,
   checked before decoding, the largest within tonic's default limit; at most 64 prefixes in a
   read or a watch; nothing unset or unknown taken as a default. Which caller may make which call
-  is written in the file only until S2-5b's server enforces it per method. For a write or an
+  is enforced by the server per call, before the body: an allow-list of calls per socket, any
+  other refused `PERMISSION_DENIED`. Zero counts and times mean what they mean to the store in
+  one process, and every call is answered within 30 s. For a write or an
   operation, any status in place of the answer, and a write's `unavailable`, `closed`, `raft` or
   `io`, is an unknown outcome to the client, never a refusal; the client checks sizes before it
   encodes, so that a refusal of one process stays that refusal. A write or an operation the
   server began runs to its end when its caller goes away (Q413 a). A watch takes progress
   requests: a mark i says every group of the watch up to entry i was sent (a lower bound, never
   going down, in the log's numbering), so that the scheduler can know its view caught up
-  (Q403 a). Its scheduler needs two calls of the store beyond reads, watches and conditional
-  writes (#157 PR B1): a barrier (`Store::barrier`) and a write pinned to the lead it confirmed
-  (`Store::lead_token`, `Store::transact_in`); the seam carries both from S2-5d, under a later
-  protocol number, each with a fence (the scheduling program's run id and the number of the view
+  (Q403 a). The server also marks each write of a connection on that connection's watches, and
+  the client returns a write only once its watches have its mark: a write's own change is in
+  each of its client's watches when it returns, as in one process. A watch's server takes a
+  group from the store's watch only once its client's queue has room, so a slow reader lags
+  where a watch in one process lags. A lost connection, or a server that stops, ends a watch
+  with `WatchLagged` (list again); without a connection the client's view knows no leader, and
+  HTTP/2's keepalive (a ping every second, three to answer) notices a server that hangs. Bounds
+  per caller (`torngat_seam::bounds`; S2-7 sets the values from load runs): 2 connections, 1,024
+  calls in flight and 16 watches and 2 views per connection, 4 full readings per socket, 64
+  progress requests waiting per watch; one over is refused at once (`RESOURCE_EXHAUSTED`), and
+  the client waits on its side. A call holds its place until its answer is sent, not only until
+  it is made; the client's write holds its own until the write ends, also when its caller goes
+  away, so that a write of a client of this version is never refused. A read is not covered: one
+  its caller cancels gives the client's place back before the server has seen the stream reset,
+  so a call sent in that moment can be refused (`RESOURCE_EXHAUSTED`). The server's HTTP/2
+  limits are the peer listener's (`torngat_proto::http2`). When the server stops it lets calls
+  end for 30 s, then cuts the connections and removes its socket's file. Its scheduler needs two
+  calls of the store beyond reads, watches and conditional writes (#157 PR B1): a barrier
+  (`Store::barrier`) and a write pinned to the lead it confirmed (`Store::lead_token`,
+  `Store::transact_in`); the seam carries both from S2-5d, under a later protocol number, each
+  with a fence (the scheduling program's run id and the number of the view
   a placement was decided from; Q402 a: at a barrier the controller program waits for the placements of an older
   fence and refuses later ones). It must also carry the
   scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program

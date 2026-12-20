@@ -688,3 +688,61 @@ fn member_from_wire(m: v1::MemberFailure) -> Result<MemberError, WireError> {
         },
     )
 }
+
+// ---- The store's calls (#144 S2-5b) ----
+
+/// `Put`'s arguments from its request: the key, the value and the precondition, which must be set
+/// ([`required`]).
+pub fn put_from_wire(m: v1::PutRequest) -> Result<(Key, Vec<u8>, Precondition), WireError> {
+    Ok((
+        Key::from_wire(m.key)?,
+        m.value,
+        required(m.precondition, "a put's precondition")?,
+    ))
+}
+
+/// `Delete`'s arguments from its request: the key and the precondition, which must be set
+/// ([`required`]).
+pub fn delete_from_wire(m: v1::DeleteRequest) -> Result<(Key, Precondition), WireError> {
+    Ok((
+        Key::from_wire(m.key)?,
+        required(m.precondition, "a delete's precondition")?,
+    ))
+}
+
+/// `Transact`'s argument from its request: the transaction, which must be set ([`required`]).
+pub fn transact_from_wire(m: v1::TransactRequest) -> Result<Transaction, WireError> {
+    required(m.transaction, "a transaction")
+}
+
+/// `rows`, in key order, as the pages of one answer: each page at most
+/// [`torngat_proto::seam::MAX_PAGE_BYTES`] of encoded rows (each row with its field's tag and
+/// length), the last one marked and carrying `index`. No rows: one last page, empty.
+pub fn pages(rows: torngat_store::Rows, index: Option<u64>) -> Vec<v1::RowsPage> {
+    let mut done = vec![];
+    let mut page = v1::RowsPage::default();
+    let mut bytes = 0;
+    for row in rows {
+        let row = row.to_wire();
+        let len = prost::encoding::message::encoded_len(1, &row);
+        if bytes + len > torngat_proto::seam::MAX_PAGE_BYTES && !page.rows.is_empty() {
+            done.extend([std::mem::take(&mut page)]);
+            bytes = 0;
+        }
+        bytes += len;
+        page.rows.extend([row]);
+    }
+    page.last = true;
+    page.index = index;
+    done.extend([page]);
+    done
+}
+
+/// A page of a read that failed: the last one, with its failure.
+pub fn failed_page(e: StoreError) -> v1::RowsPage {
+    v1::RowsPage {
+        last: true,
+        failed: Some(e.to_wire()),
+        ..Default::default()
+    }
+}

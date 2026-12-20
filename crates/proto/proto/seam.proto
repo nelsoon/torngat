@@ -19,15 +19,21 @@
 // refused (`INVALID_ARGUMENT`). Only a field marked `optional` may be left unset, and its comment
 // says what unset means. Each message has a size bound, checked on its encoded bytes before
 // decoding (`torngat_proto::seam::max_bytes`); the largest, `MAX_MESSAGE_BYTES`, is within
-// tonic's default limit of 4 MiB. A zero count or time (`ListRequest.limit`, `ConfirmWithin`'s
-// `quorum_ms` and `apply_ms`, the `within_ms` of `WaitAppliedRequest`, `ApplyReadIndexRequest`
-// and `ReadBehindLeaderRequest`) has no meaning of its own in this protocol yet: S2-5b decides
-// whether it is refused or taken as the store takes it in one process, and says so here.
+// tonic's default limit of 4 MiB.
+//
+// Zero and long. A count or a time means what it means to the store in one process, never
+// something of its own: a zero `ListRequest.limit` lists nothing (and one above the store's
+// `MAX_LIST` lists that many); a zero time (`ConfirmWithin`'s `quorum_ms` and `apply_ms`, the
+// `within_ms` of `WaitAppliedRequest`, `ApplyReadIndexRequest` and `ReadBehindLeaderRequest`) is a
+// deadline already passed, taken as the store and the read index source take one in one process:
+// what holds already is answered, what must be waited for is late at once (`quorum_late`,
+// `apply_late`, `applied = false`, `failed`, `unavailable`). Every call is answered within 30 s
+// (`torngat_seam::bounds::CALL_WITHIN`): a longer time is cut to it.
 //
 // Callers. Each call says which caller may make it: the serving program, the scheduling program,
-// or both (no word: both). The split is documented here only: nothing enforces it before S2-5b,
-// whose server holds an allow-list of methods per socket and refuses a method another caller's
-// with `PERMISSION_DENIED`, before its body is decoded.
+// or both (no word: both). The server holds an allow-list of calls per socket and refuses a call
+// of another caller's with `PERMISSION_DENIED`, before its body is decoded (after the protocol
+// number's check).
 //
 // Answers. A call's own answer is `ok` or a typed failure inside the message (`StoreFailure`,
 // `OpFailure`), so that every error crosses as the variant and the text it had in one process.
@@ -42,7 +48,7 @@
 // CSRs before it encodes them, and gives the refusal the store or the operation gives in one
 // process. An answer that decodes but does not convert into its type (an unstated or unknown
 // enum value, a `Holds` name this version does not know, any `WireError`) is an unknown outcome
-// too: never read as a refusal or as done (S2-5b's client applies it). A write or an operation
+// too: never read as a refusal or as done (`torngat_seam::client`). A write or an operation
 // the server began runs to its end even when its caller went away; a read stops.
 //
 // Secrets. Neither the cluster CA's key nor the platform key is a field of any message
@@ -90,8 +96,10 @@ service Store {
   // that waits for i waits for a mark of at least i. Group revisions and mark indexes are the
   // same numbering (the store's log index). `progress(i)` is answered once this replica has
   // applied i and every group of this watch up to i is sent; if i is not applied within a bound,
-  // the watch ends `ended { unavailable }`. The server also sends marks of its own, after this
-  // connection's writes (S2-5b).
+  // the watch ends `ended { unavailable }`. The server also sends marks of its own: after a
+  // write of this connection is answered, a mark of its revision, on every watch of the
+  // connection. A client that waits for that mark before it returns the write has the write's
+  // own group in each of its watches when it does.
   rpc Watch(stream WatchRequest) returns (stream WatchMessage);
   // This replica's Raft view, sent at each change, coalesced.
   rpc View(ViewRequest) returns (stream ViewState);
