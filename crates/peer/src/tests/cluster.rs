@@ -854,8 +854,19 @@ async fn a_joined_replica_bounds_its_named_leaders_term() {
         crate::wired::applied_own_addition(&store.raft().metrics().borrow_watched())
     })
     .await;
-    // A heartbeat after the addition ends bootstrap on the listener for good.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The first call the listener admits after the addition ends bootstrap there for good (its
+    // latch is not reachable from here): wait, bounded, for two more admitted calls (the first
+    // may have been judged just before the addition was applied).
+    let stats = c.stats(2);
+    let before = get(&stats.admitted_calls);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while get(&stats.admitted_calls) < before + 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no call admitted after the addition"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let term = || store.raft().metrics().borrow_watched().current_term;
     let t = term();
     assert_eq!(
