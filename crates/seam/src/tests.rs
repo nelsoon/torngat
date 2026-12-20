@@ -21,6 +21,60 @@ use super::*;
 
 mod members;
 
+/// Whether `text` names `word` as a whole word (not a part of a longer name).
+pub(crate) fn names(text: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(i, _)| {
+        !text[..i].chars().next_back().is_some_and(ident)
+            && !text[i + word.len()..].chars().next().is_some_and(ident)
+    })
+}
+
+/// A source scan of the files of `dir` (under the crate), `tests.rs` left out and comments
+/// left out: every line that names one of `banned`, and every `torngat_store` path or import
+/// (up to its `;`, also over several lines) that names `Store` as a whole word. The files read,
+/// and what was found.
+pub(crate) fn scan(dir: &str, banned: &[&str]) -> (usize, Vec<String>) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+    let (mut files, mut found) = (0, vec![]);
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|n| n == "tests.rs") {
+            continue;
+        }
+        files += 1;
+        let text = std::fs::read_to_string(&path).unwrap();
+        let code: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        for line in &code {
+            for name in banned.iter().filter(|n| line.contains(**n)) {
+                found.extend([format!("{}: names {name}: {line}", path.display())]);
+            }
+        }
+        let code = code.join("\n");
+        for (i, _) in code.match_indices("torngat_store::") {
+            let import = code[i..].split(';').next().unwrap_or_default();
+            if names(import, "Store") {
+                found.extend([format!("{}: names Store: {import}", path.display())]);
+            }
+        }
+    }
+    (files, found)
+}
+
+/// The scan's matcher: a whole word, in a list over several lines; not a longer name.
+#[test]
+fn the_scan_finds_store_as_a_whole_word() {
+    assert!(names("torngat_store::{\n    Key,\n    Store,\n}", "Store"));
+    assert!(names("torngat_store::{Key, Store as S}", "Store"));
+    assert!(!names(
+        "torngat_store::{StoreError, Stored, MyStore}",
+        "Store"
+    ));
+}
+
 /// A store of one node, in `dir`, with itself as leader.
 pub(crate) async fn open(dir: &std::path::Path) -> Store {
     let net = TestNet::default();

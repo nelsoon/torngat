@@ -248,14 +248,10 @@ pub const MAX_CONNECTIONS_PER_MEMBER: usize = 8;
 pub const MAX_CONNECTIONS: usize = 64;
 /// HTTP/2 streams at once on one connection to the peer listener (design §2.9).
 pub const MAX_STREAMS_PER_CONNECTION: u32 = 8;
-/// Most bytes of a request's headers (HTTP/2 `SETTINGS_MAX_HEADER_LIST_SIZE`): hyper's default,
-/// set here so that it stays. A gRPC call's headers are well under 1 KiB.
-pub const MAX_HEADER_LIST_BYTES: u32 = 16 << 10;
-/// Streams of a connection that the listener resets for the client's errors before it closes the
-/// connection (h2's default, which tonic would otherwise turn off: RUSTSEC-2024-0003).
-pub const MAX_LOCAL_ERROR_RESETS: usize = 1024;
-/// Streams a client resets before the listener takes them, kept at once (h2's default).
-pub const MAX_PENDING_ACCEPT_RESETS: usize = 20;
+/// HTTP/2's bounds on one connection, the same for the seam's server (`torngat_proto::http2`).
+pub use torngat_proto::http2::{
+    MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS, MAX_PENDING_ACCEPT_RESETS,
+};
 /// How long a leader that a round of `Cluster.Leader` agreed on stays introduced after that round
 /// ([`leader::Introductions`]): a later round that agrees on it again renews it. A member's
 /// sample without a working leader (`torngatd`'s `Watch`) takes at most about 31 s (a read behind
@@ -264,11 +260,9 @@ pub const MAX_PENDING_ACCEPT_RESETS: usize = 20;
 pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-/// HTTP/2 keepalive of a connection between members: a ping every second, and a connection whose
-/// ping is not answered within three is closed (design §2.8): a dead member is noticed well within
-/// an election timeout.
-pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
-pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// HTTP/2 keepalive of a connection between members, the same as the seam's
+/// (`torngat_proto::http2`): a dead member is noticed well within an election timeout.
+pub use torngat_proto::http2::{KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT};
 
 /// The listener's bounds. [`Limits::DEFAULT`] holds the constants above; tests shorten some.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
