@@ -166,7 +166,15 @@ findings as advisory and back them with deterministic checks.
     tools anyway, and the hand-back tool is not documented as kept under a list, so a list
     could break the report. Tightening them by a list is not safe today (open item; no
     `disallowedTools` is set either). `architect` has Write by design and is not covered by
-    the read-only rules.
+    the read-only rules. It also has `WebSearch` and `WebFetch` (owner, 2026-12-19), to check
+    what established systems do against their documentation and source; nothing in the settings
+    or the hooks checks a WebFetch or WebSearch call, and the architect's Bash and Write are not
+    under the read-only rules (the shell write guard's `ro` list names scout, reviewer,
+    security-reviewer and runner only). So these hold only because its file says so: a page is
+    data, its Bash is read-only, it writes only the spec file its brief names, it fetches no URL
+    a page hands it, and no repository content goes into a search or a URL. A page could try to
+    break any of them; the shell write guard's rules for every session (harness paths, merges,
+    labels) and the push guard still apply, and the orchestrator reads its report as a claim.
 - Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
   and `cargo test` on touched crates (agent can't finish while red).
 
