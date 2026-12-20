@@ -2041,7 +2041,8 @@ mod tests {
     /// names, the form of `Form::MsgpackOpenraft0_10`): `{noop: {leader_id: {term: 8, node_id: 1},
     /// index: 43}, committed: {leader_id: {term: 7, node_id: 1}, index: 42}}`, then the same with
     /// `committed: nil`. Pinned here, beside its type, whose fields the peer crate cannot set; the
-    /// rest of protocol 1 is pinned in `crates/peer/src/tests/known.rs`. Added, never edited.
+    /// rest of protocol 1 is pinned in `crates/peer/src/tests/known_answers.rs` (which also reads
+    /// it through the peer's codec). Added, never edited.
     #[test]
     fn a_read_index_known_answer() {
         use crate::types::tests::{hex, unhex};

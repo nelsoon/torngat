@@ -11,8 +11,9 @@
 //! or deleted.
 //!
 //! These vectors pin `Form::MsgpackOpenraft0_10` for as long as a supported protocol number uses
-//! it; when an openraft upgrade changes a byte, protocol 1 keeps these bytes through mirror types,
-//! and the vectors go only with that form, by the owner's decision in that PR.
+//! it; when an openraft upgrade changes a byte, protocol 1 keeps these bytes through mirror types.
+//! They are removed only when no supported protocol number uses this form (a peer of that number
+//! is then refused by `accepts`), and only by the owner's decision in that PR.
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -215,6 +216,35 @@ fn a_vote_request_known_answers() {
         &rpc,
         "83a4766f746582a96c65616465725f696482a47465726d08a76e6f64655f696402a9636f6d6d6974746564c2ab6c6173745f6c6f675f696482a96c65616465725f696482a47465726d07a76e6f64655f696402a5696e6465782ab86c6561646572736869705f7472616e736665725f66726f6d82a96c65616465725f696482a47465726d07a76e6f64655f696401a9636f6d6d6974746564c3",
     );
+}
+
+/// A vote request whose numbers need eight bytes (above 2^32): `{vote: {leader_id: {term:
+/// 2^33 + 1, node_id: 2}, committed: false}, last_log_id: {term 2^33, node 2, index 2^32 + 42},
+/// leadership_transfer_from: nil}`; MessagePack's `uint 64` (`cf` and eight bytes, big-endian),
+/// written by hand from the first vote request's bytes. Added, never edited.
+#[test]
+fn a_vote_request_of_wide_numbers_known_answer() {
+    let rpc = VoteRequest::<TypeConfig> {
+        vote: VoteOf::<TypeConfig>::new((1 << 33) + 1, 2),
+        last_log_id: Some(log_id(1 << 33, 2, (1 << 32) + 42)),
+        leadership_transfer_from: None,
+    };
+    known_answer(
+        &rpc,
+        "83a4766f746582a96c65616465725f696482a47465726dcf0000000200000001a76e6f64655f696402a9636f6d6d6974746564c2ab6c6173745f6c6f675f696482a96c65616465725f696482a47465726dcf0000000200000000a76e6f64655f696402a5696e646578cf000000010000002ab86c6561646572736869705f7472616e736665725f66726f6dc0",
+    );
+}
+
+/// A read index as a voter answers it, read through this crate's codec: the store's vector
+/// (`a_read_index_known_answer`, `crates/store/src/lib.rs`), `{noop: {term 8, node 1, index 43},
+/// committed: {term 7, node 1, index 42}}`, decodes to index 43 and encodes back to the same
+/// bytes (its fields are the store's: this crate cannot build one). Added, never edited.
+#[test]
+fn a_read_index_through_the_peer_codec_known_answer() {
+    let known = "82a46e6f6f7082a96c65616465725f696482a47465726d08a76e6f64655f696401a5696e6465782ba9636f6d6d697474656482a96c65616465725f696482a47465726d07a76e6f64655f696401a5696e6465782a";
+    let ri = decode::<torngat_store::ReadIndex>(FORM, &unhex(known)).unwrap();
+    assert_eq!(ri.index(), 43);
+    assert_eq!(hex(&encode(FORM, &ri).unwrap()), known);
 }
 
 /// A hand-over: `{from_leader: {leader_id: {term: 8, node_id: 1}, committed: true}, to_node_id:
