@@ -156,6 +156,11 @@ store, for example when it is cut off from the others: the API answers `503 UNAV
 be checked now: retry"; or it has not caught up with the cluster yet: "this controller has not caught up with the
 cluster yet: retry") is not a refused request and does not count: retry it, here or at another controller. The
 count clears a minute after its first refused request, and the loopback listener on the controller is not limited.
+Requests that are being authenticated do not count, however many there are at once. One address may have 128
+requests being authenticated at once on the network listener of a controller; one more gets `429 RESOURCE_EXHAUSTED`
+("too many requests from this address are being authenticated at once: retry"). That is not a refused request: it
+counts nothing, nothing was done, and you can send it again at once or after a second (it says `Retry-After: 1`).
+Machines behind one NAT or in one /64 share those 128 too. The loopback listener has no such cap.
 When you are held back (`429`), the way in is the controller that leads (`torngat member list` shows which): its loopback listener (`torngat` on
 that controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
 who can open a tunnel to it reach that listener, and they still need an administrator's key.

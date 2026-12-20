@@ -7,8 +7,10 @@
 //! [`crate::routes`]). On a listener that limits refusals (the network
 //! one: [`crate::Listener::Network`]), a caller whose address had [`MAX_REFUSALS`] requests refused
 //! within [`REFUSAL_WINDOW`] is answered `429` without its credentials being looked at, until the
-//! window has passed ([`RefusalLimit`]). The loopback listener ([`crate::Listener::Loopback`]) has
-//! no such limit: it is the operator's way in when their network address is held back.
+//! window has passed, and an address has at most [`MAX_CHECKS_IN_FLIGHT`] requests whose key is
+//! being checked at once; one more is answered `429` too, and counts nothing ([`RefusalLimit`],
+//! #157). The loopback listener ([`crate::Listener::Loopback`]) has neither limit: it is the
+//! operator's way in when their network address is held back.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -29,8 +31,13 @@ use crate::{ApiError, Gate};
 pub const MAX_REFUSALS: u32 = 10;
 /// The window refusals are counted in, from a source's first refusal.
 pub const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
+/// Requests of one source whose key is being checked at once, at most; one more gets `429`
+/// ([`ApiError::TooManyInFlight`]) and counts nothing (#157). With [`MAX_REFUSALS`], it bounds how
+/// many keys are judged per source's count (its own, or the overflow's) before it is held back:
+/// `MAX_REFUSALS + MAX_CHECKS_IN_FLIGHT - 1` a window.
+pub const MAX_CHECKS_IN_FLIGHT: u32 = 128;
 /// Sources counted one by one at most. Past that, new sources share one count (the overflow), with
-/// the same limit.
+/// the same limits.
 pub const MAX_SOURCES: usize = 4096;
 /// How often, at most, sources whose window has passed are dropped to make room (the scan is work
 /// that callers make, under the lock).
@@ -61,15 +68,15 @@ impl Source {
     }
 }
 
-/// What a source's count is kept in: its own, or the one the overflow shares.
+/// What a source's counts are kept in: its own, or the ones the overflow shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bucket {
     Own(Source),
     Overflow,
 }
 
-/// Where a request from `source` is counted: its own count while the table has room or holds it,
-/// the overflow's otherwise.
+/// Where a request from `source` is counted: its own counts while the table has room or holds
+/// them, the overflow's otherwise.
 fn bucket_of(sources: &HashMap<Source, Window>, source: Source) -> Bucket {
     if sources.len() < MAX_SOURCES || sources.contains_key(&source) {
         Bucket::Own(source)
@@ -78,7 +85,8 @@ fn bucket_of(sources: &HashMap<Source, Window>, source: Source) -> Bucket {
     }
 }
 
-/// Refused requests counted per source, for one listener (see the module's documentation).
+/// Refused requests and key checks in flight counted per source, for one listener (see the
+/// module's documentation).
 #[derive(Debug, Clone)]
 pub struct RefusalLimit(Arc<Mutex<Counts>>);
 
@@ -89,50 +97,75 @@ struct Counts {
     last_sweep: Instant,
 }
 
+impl Counts {
+    /// The counts a request from `source` would be counted in now: its own (if it has any yet),
+    /// or the overflow's when the table is full and holds none of `source`.
+    fn of(&self, source: Source) -> Option<&Window> {
+        match bucket_of(&self.sources, source) {
+            Bucket::Own(s) => self.sources.get(&s),
+            Bucket::Overflow => Some(&self.overflow),
+        }
+    }
+}
+
+/// A source's counts: its refusals in the window that started at `start`, and its key checks in
+/// flight, which belong to no window.
 #[derive(Debug, Clone, Copy)]
 struct Window {
     start: Instant,
     refused: u32,
+    in_flight: u32,
 }
 
 impl Window {
+    fn new(now: Instant) -> Self {
+        Self {
+            start: now,
+            refused: 0,
+            in_flight: 0,
+        }
+    }
+
     fn open(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.start) < REFUSAL_WINDOW
     }
 
-    /// Takes one from the window at `now` (a new window if this one has passed), unless it is
-    /// full. The start of the window it was taken from.
-    fn take(&mut self, now: Instant) -> Option<Instant> {
-        if !self.open(now) {
-            *self = Window {
-                start: now,
-                refused: 0,
-            };
-        }
-        if self.refused >= MAX_REFUSALS {
-            return None;
-        }
-        self.refused += 1;
-        Some(self.start)
+    fn full(&self, now: Instant) -> bool {
+        self.open(now) && self.refused >= MAX_REFUSALS
     }
 
-    /// Gives back what was taken from the window that started at `start`, if it still runs.
-    fn give_back(&mut self, start: Instant) {
-        if self.start == start {
-            self.refused = self.refused.saturating_sub(1);
-        }
+    /// Whether the counts hold anything worth keeping at `now`: a check in flight, or a refusal
+    /// in a window that runs.
+    fn holds(&self, now: Instant) -> bool {
+        self.in_flight > 0 || (self.open(now) && self.refused > 0)
     }
 }
 
-/// A request's place in its source's count, taken before its credentials are looked at: one
-/// check-and-count under the lock, so that parallel requests cannot pass the limit together.
-/// Given back if the request is authenticated, or its key cannot be checked now
-/// ([`RefusalLimit::release`]); kept if it is refused.
+/// A request admitted to its key check ([`RefusalLimit::admit`]), one of its source's checks in
+/// flight until it ends: with a refusal counted ([`Check::refused`]), or with nothing counted
+/// when dropped (its key matched; its key could not be checked now, #442; or the request was
+/// cancelled while its key was checked: it had no answer, so learned nothing).
 #[derive(Debug)]
 #[must_use]
-pub(crate) struct Reservation {
+pub(crate) struct Check {
+    limit: RefusalLimit,
     bucket: Bucket,
-    start: Instant,
+    /// When the request was refused, if it was.
+    refused: Option<Instant>,
+}
+
+impl Check {
+    /// The request is refused: one more in its source's count at `now` (a new window if the one
+    /// it would count in has passed), in the step that ends its check.
+    pub(crate) fn refused(mut self, now: Instant) {
+        self.refused = Some(now);
+    }
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        self.limit.end(self.bucket, self.refused);
+    }
 }
 
 impl Default for RefusalLimit {
@@ -143,20 +176,19 @@ impl Default for RefusalLimit {
 
 impl RefusalLimit {
     fn at(now: Instant) -> Self {
-        let empty = Window {
-            start: now,
-            refused: 0,
-        };
         Self(Arc::new(Mutex::new(Counts {
             sources: HashMap::new(),
-            overflow: empty,
+            overflow: Window::new(now),
             last_sweep: now,
         })))
     }
 
-    /// Takes a place for a request from `source` at `now`, or `None` if its count is full.
-    pub(crate) fn reserve(&self, source: Source, now: Instant) -> Option<Reservation> {
-        let mut c = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Admits a request from `source` at `now` to its key check, in one step under the lock:
+    /// refused `429` ([`ApiError::TooManyRefusals`]) if its count is full, `429`
+    /// ([`ApiError::TooManyInFlight`]) if it has [`MAX_CHECKS_IN_FLIGHT`] checks in flight.
+    /// Neither counts anything.
+    pub(crate) fn admit(&self, source: Source, now: Instant) -> Result<Check, ApiError> {
+        let mut c = self.lock();
         let Counts {
             sources,
             overflow,
@@ -166,49 +198,72 @@ impl RefusalLimit {
             && !sources.contains_key(&source)
             && now.saturating_duration_since(*last_sweep) >= SWEEP_EVERY
         {
-            sources.retain(|_, w| w.open(now) && w.refused > 0);
+            sources.retain(|_, w| w.holds(now));
             *last_sweep = now;
         }
         let bucket = bucket_of(sources, source);
         let window = match bucket {
-            Bucket::Own(s) => sources.entry(s).or_insert(Window {
-                start: now,
-                refused: 0,
-            }),
+            Bucket::Own(s) => sources.entry(s).or_insert(Window::new(now)),
             Bucket::Overflow => overflow,
         };
-        let start = window.take(now)?;
-        Some(Reservation { bucket, start })
-    }
-
-    /// Whether a request from `source` at `now` would be refused for a full count, taking no
-    /// place: for a request that must wait before its key is looked at (a copy that catches up),
-    /// which takes its place only then ([`RefusalLimit::reserve`]). Its own count, or the
-    /// overflow's when the table is full and holds no count of `source` (before the sweep that
-    /// [`RefusalLimit::reserve`] may make: this may say full where a sweep would free a place).
-    pub(crate) fn full(&self, source: Source, now: Instant) -> bool {
-        let c = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let window = match bucket_of(&c.sources, source) {
-            Bucket::Own(s) => c.sources.get(&s),
-            Bucket::Overflow => Some(&c.overflow),
-        };
-        window.is_some_and(|w| w.open(now) && w.refused >= MAX_REFUSALS)
-    }
-
-    /// Gives back the place of a request that was authenticated.
-    pub(crate) fn release(&self, r: Reservation) {
-        let mut c = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match r.bucket {
-            Bucket::Overflow => c.overflow.give_back(r.start),
-            Bucket::Own(source) => {
-                if let Some(w) = c.sources.get_mut(&source) {
-                    w.give_back(r.start);
-                    if w.refused == 0 {
-                        c.sources.remove(&source);
-                    }
-                }
-            }
+        if window.full(now) {
+            return Err(ApiError::TooManyRefusals);
         }
+        if window.in_flight >= MAX_CHECKS_IN_FLIGHT {
+            return Err(ApiError::TooManyInFlight);
+        }
+        window.in_flight += 1;
+        Ok(Check {
+            limit: self.clone(),
+            bucket,
+            refused: None,
+        })
+    }
+
+    /// Whether a request from `source` at `now` would be refused for a full count, admitting
+    /// nothing: for a request that must wait before its key is looked at (a copy that catches up),
+    /// which is admitted only then ([`RefusalLimit::admit`]). Its own count, or the overflow's
+    /// when the table is full and holds no count of `source` (before the sweep that
+    /// [`RefusalLimit::admit`] may make: this may say full where a sweep would free a place).
+    pub(crate) fn full(&self, source: Source, now: Instant) -> bool {
+        self.lock().of(source).is_some_and(|w| w.full(now))
+    }
+
+    /// Ends a check counted in `bucket`, with a refusal at `refused` if there is one. A source
+    /// whose counts then hold nothing is dropped; one that is gone is left so (the sweep keeps
+    /// sources with checks in flight, so it does not happen).
+    fn end(&self, bucket: Bucket, refused: Option<Instant>) {
+        let mut c = self.lock();
+        let window = match bucket {
+            Bucket::Own(s) => c.sources.get_mut(&s),
+            Bucket::Overflow => Some(&mut c.overflow),
+        };
+        let Some(w) = window else { return };
+        w.in_flight = w.in_flight.saturating_sub(1);
+        if let Some(now) = refused {
+            // The window opens at the first refusal, not when the counts were made (#157).
+            if !w.open(now) || w.refused == 0 {
+                w.start = now;
+                w.refused = 0;
+            }
+            w.refused = w.refused.saturating_add(1);
+        }
+        let now = refused.unwrap_or_else(Instant::now);
+        if let Bucket::Own(s) = bucket
+            && !w.holds(now)
+        {
+            c.sources.remove(&s);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Counts> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The checks in flight of `source`'s counts (its own, or the overflow's).
+    #[cfg(test)]
+    fn in_flight(&self, source: Source) -> u32 {
+        self.lock().of(source).map_or(0, |w| w.in_flight)
     }
 }
 
@@ -229,7 +284,9 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 
 /// Authenticates every request, then serves it here or sends it to the leader.
 ///
-/// 1. On a listener that limits refusals, a place in the caller's count is taken first.
+/// 1. On a listener that limits refusals, a caller whose count is full is answered `429` first;
+///    the others are admitted to their key check just before it, within their address's checks
+///    in flight ([`RefusalLimit::admit`]), and a refusal is counted as their check ends (#157).
 /// 2. Where its route is served ([`routes::place`]) decides how the caller's key is checked
 ///    ([`key_check`]): on the controller that leads, and for anything served off the leader but
 ///    the version, against [`crate::admin_keys::KeyCache::holds`] (a key removed is refused from
@@ -262,8 +319,8 @@ pub async fn require_admin(
     next: Next,
 ) -> Result<Response, ApiError> {
     let state = &gate.state;
-    // Only on a listener that limits refusals: checked first; a place reserved once the copy has
-    // caught up (below), before the caller's key is looked at.
+    // Only on a listener that limits refusals: checked first; the request admitted to its check
+    // once the copy has caught up (below), before the caller's key is looked at.
     let limited = req.extensions().get::<Limited>();
     if limited.is_some_and(|l| l.limit.full(l.source, Instant::now())) {
         return Err(ApiError::TooManyRefusals);
@@ -279,7 +336,7 @@ pub async fn require_admin(
     let check = key_check_on(state.runs, route, place, &leading);
     // Only a copy that follows the leader closely answers (Q102 a): one behind catches up first,
     // or answers every request `503`, a caller without a certificate included. It looked at no
-    // key, and took no place in the caller's count (Q113 a): requests waiting here do not fill it.
+    // key, and holds no place in the caller's counts (Q113 a): requests waiting here fill neither.
     // With no leader known, even a fresh copy answers so at once on a route that does not accept
     // a slightly-old read (Q121): there is no leader to catch up with.
     if check == KeyCheck::ThisCopy {
@@ -292,20 +349,15 @@ pub async fn require_admin(
             return Err(ApiError::KeyUnchecked);
         }
     }
-    let reserved = limited
-        .map(|l| {
-            l.limit
-                .reserve(l.source, Instant::now())
-                .ok_or(ApiError::TooManyRefusals)
-        })
+    let in_check = limited
+        .map(|l| l.limit.admit(l.source, Instant::now()))
         .transpose()?;
-    let place_held = Held { limited, reserved };
     // A key not in the list read at most a second ago is refused from it; one in it is confirmed
     // by a read now (of the store, or of this replica's copy). A key that cannot be checked now
     // (the store, or the copy, does not answer; or the copy holds no keys yet) is no failed
-    // authentication (#442, Q370 a, Q380 b): its place is given back, so an administrator
-    // retrying against a controller that cannot read is not held back. Any other failure keeps
-    // its place, as a refusal does.
+    // authentication (#442, Q370 a, Q380 b): its check ends and nothing is counted, so an
+    // administrator retrying against a controller that cannot read is not held back. Any other
+    // failure counts, as a refusal does. A request cancelled meanwhile counts nothing (#157).
     let checked = match presented {
         None => Ok(false),
         Some(fp) => match check {
@@ -314,21 +366,19 @@ pub async fn require_admin(
         }
         .map_err(unchecked),
     };
-    match checked {
-        Ok(true) => drop(place_held),
-        Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => {
-            drop(place_held);
-            return Err(e);
+    let refusal = match checked {
+        Ok(true) => None,
+        Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => return Err(e),
+        Ok(false) => Some(ApiError::Unauthenticated),
+        Err(e) => Some(e),
+    };
+    if let Some(e) = refusal {
+        if let Some(c) = in_check {
+            c.refused(Instant::now());
         }
-        Ok(false) => {
-            place_held.count();
-            return Err(ApiError::Unauthenticated);
-        }
-        Err(e) => {
-            place_held.count();
-            return Err(e);
-        }
+        return Err(e);
     }
+    drop(in_check);
     if let Err(e) = read_params(req.uri(), state.cluster) {
         drain(req.into_body());
         return Err(e);
@@ -343,30 +393,6 @@ pub async fn require_admin(
         Place::NoLeader => {
             drain(req.into_body());
             Err(ApiError::NoLeader)
-        }
-    }
-}
-
-/// A caller's place in its refusal count, taken before its key is looked at (after its copy
-/// caught up): given back when dropped (its key matched; its key could not be checked now, #442;
-/// or the request was cancelled while its key was checked: it had no answer, so learned nothing),
-/// unless the refusal is counted ([`Held::count`]).
-struct Held<'a> {
-    limited: Option<&'a Limited>,
-    reserved: Option<Reservation>,
-}
-
-impl Held<'_> {
-    /// The refusal counts: the place is kept.
-    fn count(mut self) {
-        self.reserved = None;
-    }
-}
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        if let (Some(l), Some(r)) = (self.limited, self.reserved.take()) {
-            l.limit.release(r);
         }
     }
 }
@@ -688,11 +714,18 @@ mod tests {
             .len()
     }
 
-    /// `n` refusals from `source` at `now`.
+    /// `n` refusals from `source` at `now`: each admitted to its check, then refused.
     fn refuse(l: &RefusalLimit, source: Source, now: Instant, n: u32) {
         for i in 0..n {
-            assert!(l.reserve(source, now).is_some(), "refusal {i}");
+            l.admit(source, now)
+                .unwrap_or_else(|e| unreachable!("refusal {i}: {e}"))
+                .refused(now);
         }
+    }
+
+    /// Whether a request from `source` at `now` is refused for a full count, before its check.
+    fn held_back(l: &RefusalLimit, source: Source, now: Instant) -> bool {
+        matches!(l.admit(source, now), Err(ApiError::TooManyRefusals))
     }
 
     #[test]
@@ -714,21 +747,20 @@ mod tests {
         let a = ip("192.0.2.1");
         let b = ip("192.0.2.2");
         for i in 0..MAX_REFUSALS {
-            let _kept = l
-                .reserve(a, t0 + Duration::from_secs(u64::from(i)))
-                .unwrap_or_else(|| unreachable!("refusal {i}"));
+            refuse(&l, a, t0 + Duration::from_secs(u64::from(i)), 1);
         }
-        assert!(l.reserve(a, t0 + Duration::from_secs(30)).is_none());
+        assert!(held_back(&l, a, t0 + Duration::from_secs(30)));
         assert!(
-            l.reserve(b, t0 + Duration::from_secs(30)).is_some(),
+            l.admit(b, t0 + Duration::from_secs(30)).is_ok(),
             "others are not held back"
         );
         // The window counts from the first refusal.
-        assert!(
-            l.reserve(a, t0 + REFUSAL_WINDOW - Duration::from_millis(1))
-                .is_none()
-        );
-        assert!(l.reserve(a, t0 + REFUSAL_WINDOW).is_some(), "a new window");
+        assert!(held_back(
+            &l,
+            a,
+            t0 + REFUSAL_WINDOW - Duration::from_millis(1)
+        ));
+        assert!(l.admit(a, t0 + REFUSAL_WINDOW).is_ok(), "a new window");
     }
 
     /// The fixes of the reviews (8d), through the gate itself: requests that wait in a catch-up of
@@ -803,17 +835,28 @@ mod tests {
         assert!(!limit.full(source, Instant::now()));
         assert_eq!(len(&limit), 0);
         // A source whose count is full is answered `429` at once: it starts no catch-up.
-        for _ in 0..MAX_REFUSALS {
-            let _kept = limit
-                .reserve(source, Instant::now())
-                .unwrap_or_else(|| unreachable!());
-        }
+        refuse(&limit, source, Instant::now(), MAX_REFUSALS);
         let r = tokio::time::timeout(Duration::from_millis(500), app.clone().oneshot(request()))
             .await
             .unwrap_or_else(|_| unreachable!("a full count waited in a catch-up"))
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(r.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
         store.shutdown().await.unwrap_or_else(|_| unreachable!());
+    }
+
+    /// `GET /v1/version` with `key`, from `source` counted in `limit`.
+    #[cfg(feature = "test-util")]
+    fn version_request(limit: &RefusalLimit, source: Source, key: ClientKey) -> Request {
+        let mut r = Request::builder()
+            .uri("/v1/version")
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| unreachable!());
+        r.extensions_mut().insert(key);
+        r.extensions_mut().insert(Limited {
+            limit: limit.clone(),
+            source,
+        });
+        r
     }
 
     /// The status of `GET /v1/version` sent to `app` with `key`, from `source` counted in `limit`.
@@ -825,20 +868,110 @@ mod tests {
         key: ClientKey,
     ) -> StatusCode {
         use tower::ServiceExt as _;
-        let mut r = Request::builder()
-            .uri("/v1/version")
-            .body(axum::body::Body::empty())
-            .unwrap_or_else(|_| unreachable!());
-        r.extensions_mut().insert(key);
-        r.extensions_mut().insert(Limited {
-            limit: limit.clone(),
-            source,
-        });
         app.clone()
-            .oneshot(r)
+            .oneshot(version_request(limit, source, key))
             .await
             .unwrap_or_else(|_| unreachable!())
             .status()
+    }
+
+    /// `n` requests [`version_request`] sent to `app` at once, each in a task of its own,
+    /// returned once each of them is answered or in its key check (counted in `limit`'s checks in
+    /// flight of `source`). Waits for that state, not for a time.
+    #[cfg(feature = "test-util")]
+    async fn send_at_once(
+        app: &axum::Router,
+        limit: &RefusalLimit,
+        source: Source,
+        key: ClientKey,
+        n: u32,
+    ) -> Vec<tokio::task::JoinHandle<Response>> {
+        use tower::ServiceExt as _;
+        let before = limit.in_flight(source);
+        let tasks: Vec<_> = (0..n)
+            .map(|_| {
+                let answer = app.clone().oneshot(version_request(limit, source, key));
+                tokio::spawn(async move { answer.await.unwrap_or_else(|_| unreachable!()) })
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let answered = tasks.iter().filter(|t| t.is_finished()).count();
+            let in_check = limit.in_flight(source).saturating_sub(before);
+            if u32::try_from(answered)
+                .unwrap_or(u32::MAX)
+                .saturating_add(in_check)
+                == n
+            {
+                return tasks;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{answered} answered, {in_check} in their check"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The answers of `tasks`, in order.
+    #[cfg(feature = "test-util")]
+    async fn answers(tasks: Vec<tokio::task::JoinHandle<Response>>) -> Vec<Response> {
+        let mut out = Vec::with_capacity(tasks.len());
+        for t in tasks {
+            out.push(t.await.unwrap_or_else(|e| unreachable!("{e}")));
+        }
+        out
+    }
+
+    /// Whether `r` is the answer over the cap on checks in flight (#157): `429` with its own
+    /// message and `Retry-After: 1`, its connection kept.
+    #[cfg(feature = "test-util")]
+    async fn is_over_the_in_flight_cap(r: Response) -> bool {
+        let (parts, body) = r.into_parts();
+        let body = axum::body::to_bytes(body, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        parts.status == StatusCode::TOO_MANY_REQUESTS
+            && parts.headers.get(header::RETRY_AFTER) == Some(&HeaderValue::from_static("1"))
+            && parts.headers.get(header::CONNECTION).is_none()
+            && String::from_utf8_lossy(&body).contains(&ApiError::TooManyInFlight.to_string())
+    }
+
+    /// A gate on a store whose administrator keys' next read can be made to wait
+    /// (`Store::pause_next_get`): requests that check a key wait for that one read (the cached
+    /// list is read by one caller at a time, the others waiting for it), so they stay in their
+    /// check until it is let go.
+    #[cfg(feature = "test-util")]
+    struct HeldGate {
+        app: axum::Router,
+        store: torngat_store::Store,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(feature = "test-util")]
+    impl HeldGate {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+            let store = crate::testing::open_store(dir.path()).await;
+            crate::testing::write_admin_key(&store).await;
+            let app = crate::router(crate::testing::state(&store, dir.path()));
+            Self {
+                app,
+                store,
+                _dir: dir,
+            }
+        }
+
+        /// Makes the next read of the administrator keys wait: its two channels.
+        fn pause(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let key = crate::admin_keys::admin_keys_key().unwrap_or_else(|_| unreachable!());
+            self.store.pause_next_get(key)
+        }
     }
 
     /// #442 (Q370 a): a key that cannot be checked now because this controller cannot read (the
@@ -976,6 +1109,154 @@ mod tests {
         store.shutdown().await.unwrap_or_else(|_| unreachable!());
     }
 
+    /// #157 (owner 2026-12-19): an administrator's requests in flight are not counted as
+    /// refusals. 64 with the administrator's key from one source, all held in their check at
+    /// once, all pass; meanwhile the count is not full, and nothing is kept after. Before, the
+    /// eleventh was `429`.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sixty_four_valid_requests_in_flight_from_one_address_all_pass() {
+        let h = HeldGate::new().await;
+        let limit = RefusalLimit::default();
+        let source = ip("192.0.2.1");
+        let (reached, release) = h.pause();
+        let tasks = send_at_once(&h.app, &limit, source, crate::testing::admin(), 64).await;
+        assert!(reached.await.is_ok());
+        let answered = tasks.iter().filter(|t| t.is_finished()).count();
+        assert_eq!(answered, 0, "answered before their key was checked");
+        assert_eq!(limit.in_flight(source), 64);
+        assert!(!limit.full(source, Instant::now()));
+        let _ = release.send(());
+        for (i, r) in answers(tasks).await.into_iter().enumerate() {
+            assert_eq!(r.status(), StatusCode::OK, "request {i}");
+        }
+        assert_eq!(len(&limit), 0);
+        h.store.shutdown().await.unwrap_or_else(|_| unreachable!());
+    }
+
+    /// #157 (owner 2026-12-19): parallel guessing is bounded by the refusals and the checks in
+    /// flight. More bad keys at once than [`MAX_CHECKS_IN_FLIGHT`]: that many are admitted and
+    /// held, the count not full; the others, and the administrator meanwhile, get the `429` of
+    /// the cap. Released: no more than [`MAX_REFUSALS`] + [`MAX_CHECKS_IN_FLIGHT`] - 1 are judged
+    /// (here exactly the cap's number, each `401`); then the administrator gets the `429` of a
+    /// full count, until the window ends.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_bad_keys_are_bounded_by_the_refusals_and_the_checks_in_flight() {
+        let h = HeldGate::new().await;
+        let limit = RefusalLimit::default();
+        let source = ip("192.0.2.1");
+        let stranger = ClientKey(Some(AdminFingerprint([9; 32])));
+        let (reached, release) = h.pause();
+        let bad = send_at_once(
+            &h.app,
+            &limit,
+            source,
+            stranger,
+            MAX_CHECKS_IN_FLIGHT + MAX_REFUSALS,
+        )
+        .await;
+        assert!(reached.await.is_ok());
+        assert!(
+            !limit.full(source, Instant::now()),
+            "checks in flight counted as refusals"
+        );
+        let probe = send_at_once(&h.app, &limit, source, crate::testing::admin(), 1).await;
+        let _ = release.send(());
+        let mut all = answers(bad).await;
+        all.extend(answers(probe).await);
+        let judged = all
+            .iter()
+            .filter(|r| r.status() == StatusCode::UNAUTHORIZED)
+            .count();
+        // The bound.
+        assert!(
+            judged <= (MAX_REFUSALS + MAX_CHECKS_IN_FLIGHT - 1) as usize,
+            "{judged} keys judged"
+        );
+        assert_eq!(judged, MAX_CHECKS_IN_FLIGHT as usize);
+        let mut shed = 0;
+        for r in all {
+            if r.status() != StatusCode::UNAUTHORIZED {
+                assert!(is_over_the_in_flight_cap(r).await);
+                shed += 1;
+            }
+        }
+        assert_eq!(shed, MAX_REFUSALS + 1);
+        // The count is full: the `429` of a full count, its connection closed.
+        let r = answers(send_at_once(&h.app, &limit, source, crate::testing::admin(), 1).await)
+            .await
+            .remove(0);
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            r.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
+        );
+        assert!(!limit.full(source, Instant::now() + REFUSAL_WINDOW));
+        h.store.shutdown().await.unwrap_or_else(|_| unreachable!());
+    }
+
+    /// #157: a request cancelled while its key is checked (its future dropped, as when the
+    /// client goes) gives its check in flight back and counts nothing: [`MAX_CHECKS_IN_FLIGHT`]
+    /// held, aborted, then as many again are admitted, and pass.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_cancelled_while_its_key_is_checked_gives_its_place_back() {
+        let h = HeldGate::new().await;
+        let limit = RefusalLimit::default();
+        let source = ip("192.0.2.1");
+        let admin = crate::testing::admin();
+        let (reached, _release) = h.pause();
+        let tasks = send_at_once(&h.app, &limit, source, admin, MAX_CHECKS_IN_FLIGHT).await;
+        assert!(reached.await.is_ok());
+        assert!(tasks.iter().all(|t| !t.is_finished()), "some were shed");
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+        assert_eq!(limit.in_flight(source), 0);
+        assert_eq!(len(&limit), 0);
+        let (reached, release) = h.pause();
+        let tasks = send_at_once(&h.app, &limit, source, admin, MAX_CHECKS_IN_FLIGHT).await;
+        assert!(reached.await.is_ok());
+        assert!(tasks.iter().all(|t| !t.is_finished()), "some were shed");
+        let _ = release.send(());
+        for (i, r) in answers(tasks).await.into_iter().enumerate() {
+            assert_eq!(r.status(), StatusCode::OK, "request {i}");
+        }
+        assert_eq!(len(&limit), 0);
+        h.store.shutdown().await.unwrap_or_else(|_| unreachable!());
+    }
+
+    /// #157, #442: a key that cannot be checked now ends its check and counts nothing: more
+    /// requests than [`MAX_CHECKS_IN_FLIGHT`], one after another, against a store that does not
+    /// answer, are all `503`, never either `429`.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_that_cannot_be_made_now_gives_its_place_back_and_counts_nothing() {
+        let h = HeldGate::new().await;
+        h.store.shutdown().await.unwrap_or_else(|_| unreachable!());
+        let limit = RefusalLimit::default();
+        let source = ip("192.0.2.1");
+        let stranger = ClientKey(Some(AdminFingerprint([9; 32])));
+        for i in 0..MAX_CHECKS_IN_FLIGHT + MAX_REFUSALS {
+            let key = if i % 2 == 0 {
+                crate::testing::admin()
+            } else {
+                stranger
+            };
+            assert_eq!(
+                send_version(&h.app, &limit, source, key).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request {i}"
+            );
+        }
+        assert_eq!(limit.in_flight(source), 0);
+        assert_eq!(len(&limit), 0);
+    }
+
     /// `full` takes no place: asked any number of times, the count is as it was; it says full
     /// once the source's count is.
     #[test]
@@ -986,11 +1267,7 @@ mod tests {
             assert!(!l.full(a, Instant::now()));
         }
         assert_eq!(len(&l), 0);
-        for _ in 0..MAX_REFUSALS {
-            let _kept = l
-                .reserve(a, Instant::now())
-                .unwrap_or_else(|| unreachable!());
-        }
+        refuse(&l, a, Instant::now(), MAX_REFUSALS);
         assert!(l.full(a, Instant::now()));
         assert!(!l.full(ip("192.0.2.2"), Instant::now()));
     }
@@ -1004,79 +1281,201 @@ mod tests {
             limit: RefusalLimit::default(),
             source: ip("192.0.2.1"),
         };
-        let hold = || Held {
-            limited: Some(&limited),
-            reserved: Some(
-                limited
-                    .limit
-                    .reserve(limited.source, Instant::now())
-                    .unwrap_or_else(|| unreachable!("refused too early")),
-            ),
+        let hold = || {
+            limited
+                .limit
+                .admit(limited.source, Instant::now())
+                .unwrap_or_else(|e| unreachable!("refused too early: {e}"))
         };
         for _ in 0..MAX_REFUSALS * 3 {
             drop(hold());
         }
         for _ in 0..MAX_REFUSALS {
-            hold().count();
+            hold().refused(Instant::now());
         }
-        assert!(
-            limited
-                .limit
-                .reserve(limited.source, Instant::now())
-                .is_none()
-        );
+        assert!(held_back(&limited.limit, limited.source, Instant::now()));
     }
 
+    /// #157 (owner 2026-12-19): a request whose key matches takes nothing from its source's
+    /// count. Before, it held a place in the count while its key was looked at; that assertion
+    /// went with the decision (see
+    /// [`valid_requests_in_flight_take_nothing_from_the_refusal_count`]).
     #[test]
     fn an_authenticated_request_gives_its_place_back() {
         let t0 = Instant::now();
         let l = RefusalLimit::at(t0);
         let a = ip("192.0.2.1");
         for _ in 0..3 * MAX_REFUSALS {
-            let r = l.reserve(a, t0).unwrap_or_else(|| unreachable!());
-            l.release(r);
+            let r = l.admit(a, t0).unwrap_or_else(|e| unreachable!("{e}"));
+            drop(r);
         }
         assert_eq!(len(&l), 0, "nothing kept for callers that were not refused");
         refuse(&l, a, t0, MAX_REFUSALS - 1);
-        let r = l.reserve(a, t0).unwrap_or_else(|| unreachable!());
-        assert!(
-            l.reserve(a, t0).is_none(),
-            "the place is taken while it is looked at"
-        );
-        l.release(r);
-        assert!(l.reserve(a, t0).is_some());
-        // A place taken in a window that has passed is not given back to the next one.
+        let r = l.admit(a, t0).unwrap_or_else(|e| unreachable!("{e}"));
+        drop(r);
+        assert!(l.admit(a, t0).is_ok());
+        // A check admitted in a window that has passed gives nothing to the next one.
         let old = l
-            .reserve(ip("192.0.2.9"), t0)
-            .unwrap_or_else(|| unreachable!());
+            .admit(ip("192.0.2.9"), t0)
+            .unwrap_or_else(|e| unreachable!("{e}"));
         let later = t0 + REFUSAL_WINDOW;
         refuse(&l, ip("192.0.2.9"), later, MAX_REFUSALS);
-        l.release(old);
-        assert!(l.reserve(ip("192.0.2.9"), later).is_none());
+        drop(old);
+        assert!(held_back(&l, ip("192.0.2.9"), later));
     }
 
+    /// #157: the successor of `parallel_requests_cannot_pass_the_limit_together`. Parallel
+    /// requests cannot pass the cap on checks in flight together: 8 threads asking
+    /// [`MAX_CHECKS_IN_FLIGHT`] admissions each, and holding them, get that many in all.
     #[test]
-    fn parallel_requests_cannot_pass_the_limit_together() {
+    fn parallel_checks_cannot_pass_the_in_flight_cap_together() {
         let l = RefusalLimit::default();
         let a = ip("192.0.2.1");
         let now = Instant::now();
-        let taken: u32 = std::thread::scope(|s| {
+        let held: Vec<Check> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
                     let l = &l;
                     s.spawn(move || {
-                        (0..MAX_REFUSALS)
-                            .filter(|_| l.reserve(a, now).is_some())
-                            .count()
+                        (0..MAX_CHECKS_IN_FLIGHT)
+                            .filter_map(|_| l.admit(a, now).ok())
+                            .collect::<Vec<_>>()
                     })
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| u32::try_from(h.join().unwrap_or(0)).unwrap_or(0))
-                .sum()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
         });
-        assert_eq!(taken, MAX_REFUSALS);
+        assert_eq!(held.len(), MAX_CHECKS_IN_FLIGHT as usize);
+        assert!(matches!(l.admit(a, now), Err(ApiError::TooManyInFlight)));
+        drop(held);
+        assert_eq!(len(&l), 0);
+    }
+
+    /// #157 (owner 2026-12-19): checks in flight take nothing from the refusal count. With
+    /// [`MAX_REFUSALS`] - 1 refusals counted, [`MAX_CHECKS_IN_FLIGHT`] checks are admitted and
+    /// held, none refused; one more real refusal then fills the count.
+    #[test]
+    fn valid_requests_in_flight_take_nothing_from_the_refusal_count() {
+        let t0 = Instant::now();
+        let l = RefusalLimit::at(t0);
+        let a = ip("192.0.2.1");
+        refuse(&l, a, t0, MAX_REFUSALS - 1);
+        let held: Vec<Check> = (0..MAX_CHECKS_IN_FLIGHT)
+            .map(|i| {
+                l.admit(a, t0)
+                    .unwrap_or_else(|e| unreachable!("check {i}: {e}"))
+            })
+            .collect();
+        assert!(!l.full(a, t0));
+        assert_eq!(l.in_flight(a), MAX_CHECKS_IN_FLIGHT);
+        let mut held = held.into_iter();
+        held.next().unwrap_or_else(|| unreachable!()).refused(t0);
+        assert!(l.full(a, t0));
+        assert!(held_back(&l, a, t0));
+        drop(held);
+        assert_eq!(l.in_flight(a), 0);
+        assert!(l.full(a, t0), "the checks that ended counted nothing back");
+    }
+
+    /// #157: past the sources counted one by one, newcomers share one cap on checks in flight as
+    /// they share one count: together [`MAX_CHECKS_IN_FLIGHT`], the next answered so; a counted
+    /// source keeps its own.
+    #[test]
+    fn the_overflow_shares_one_in_flight_cap() {
+        let t0 = Instant::now();
+        let l = RefusalLimit::at(t0);
+        for i in 0..MAX_SOURCES {
+            refuse(&l, v4(i), t0, 1);
+        }
+        let (x, y) = (v4(MAX_SOURCES), v4(MAX_SOURCES + 1));
+        let held: Vec<Check> = (0..MAX_CHECKS_IN_FLIGHT)
+            .map(|i| {
+                let s = if i % 2 == 0 { x } else { y };
+                l.admit(s, t0)
+                    .unwrap_or_else(|e| unreachable!("check {i}: {e}"))
+            })
+            .collect();
+        assert!(held.iter().all(|c| c.bucket == Bucket::Overflow));
+        for s in [x, y] {
+            assert!(matches!(l.admit(s, t0), Err(ApiError::TooManyInFlight)));
+        }
+        let own: Vec<Check> = (0..MAX_CHECKS_IN_FLIGHT)
+            .map(|i| {
+                l.admit(v4(0), t0)
+                    .unwrap_or_else(|e| unreachable!("own check {i}: {e}"))
+            })
+            .collect();
+        assert!(own.iter().all(|c| c.bucket == Bucket::Own(v4(0))));
+        assert!(matches!(l.admit(v4(0), t0), Err(ApiError::TooManyInFlight)));
+        drop(held);
+        assert!(l.admit(x, t0).is_ok());
+    }
+
+    /// #157: the sweep keeps a source with a check in flight, whatever its window; that check's
+    /// refusal is then counted in the source's own entry.
+    #[test]
+    fn the_sweep_keeps_sources_with_checks_in_flight() {
+        let t0 = Instant::now();
+        let l = RefusalLimit::at(t0);
+        let kept = v4(0);
+        let check = l.admit(kept, t0).unwrap_or_else(|e| unreachable!("{e}"));
+        for i in 1..MAX_SOURCES {
+            refuse(&l, v4(i), t0, 1);
+        }
+        assert_eq!(len(&l), MAX_SOURCES);
+        // Every window has passed: a newcomer's admission sweeps.
+        let later = t0 + REFUSAL_WINDOW + SWEEP_EVERY;
+        let x = v4(MAX_SOURCES);
+        let newcomer = l.admit(x, later).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(newcomer.bucket, Bucket::Own(x));
+        assert_eq!(len(&l), 2, "the source with a check in flight was dropped");
+        check.refused(later);
+        refuse(&l, kept, later, MAX_REFUSALS - 1);
+        assert!(
+            l.full(kept, later),
+            "the refusal was not counted in its entry"
+        );
+    }
+
+    /// #157: a source's window opens at its first refusal, however long it has had checks in
+    /// flight: refused [`MAX_REFUSALS`] times 50 s after a check it still holds began, it is held
+    /// back for a whole [`REFUSAL_WINDOW`] from that first refusal, not until a minute after the
+    /// check began. The overflow's window too.
+    #[test]
+    fn the_window_opens_at_the_first_refusal() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let l = RefusalLimit::at(t0);
+        let a = ip("192.0.2.1");
+        let _held = l.admit(a, t0).unwrap_or_else(|e| unreachable!("{e}"));
+        refuse(&l, a, at(50), MAX_REFUSALS);
+        assert!(held_back(&l, a, at(61)), "the window began with the check");
+        assert!(!held_back(&l, a, at(111)));
+
+        // The overflow, whose counts exist from the start.
+        let l = RefusalLimit::at(t0);
+        for i in 0..MAX_SOURCES {
+            refuse(&l, v4(i), at(50), 1);
+        }
+        let x = v4(MAX_SOURCES);
+        refuse(&l, x, at(50), MAX_REFUSALS);
+        assert!(
+            held_back(&l, x, at(61)),
+            "the overflow's window began at t0"
+        );
+    }
+
+    /// The limits as SECURITY-NOTES states them (#157).
+    #[test]
+    fn the_refusal_limits_are_pinned() {
+        assert_eq!(MAX_REFUSALS, 10);
+        assert_eq!(REFUSAL_WINDOW, Duration::from_secs(60));
+        assert_eq!(MAX_CHECKS_IN_FLIGHT, 128);
+        assert_eq!(MAX_SOURCES, 4096);
+        assert_eq!(SWEEP_EVERY, Duration::from_secs(1));
     }
 
     #[test]
@@ -1091,15 +1490,12 @@ mod tests {
         let (x, y) = (v4(MAX_SOURCES), v4(MAX_SOURCES + 1));
         refuse(&l, x, t0, MAX_REFUSALS / 2);
         refuse(&l, y, t0, MAX_REFUSALS - MAX_REFUSALS / 2);
-        assert!(l.reserve(x, t0).is_none() && l.reserve(y, t0).is_none());
-        assert!(
-            l.reserve(v4(0), t0).is_none(),
-            "the counted ones stay limited"
-        );
+        assert!(held_back(&l, x, t0) && held_back(&l, y, t0));
+        assert!(held_back(&l, v4(0), t0), "the counted ones stay limited");
         assert_eq!(len(&l), MAX_SOURCES);
         // Once the windows have passed, a sweep (at most once per SWEEP_EVERY) makes room.
         let later = t0 + REFUSAL_WINDOW;
-        assert!(l.reserve(x, later).is_some());
+        let _check = l.admit(x, later).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(len(&l), 1);
     }
 
@@ -1111,15 +1507,16 @@ mod tests {
             refuse(&l, v4(i), t0, 1);
         }
         let x = v4(MAX_SOURCES);
-        let bucket = |t| l.reserve(x, t).unwrap_or_else(|| unreachable!()).bucket;
+        let admit = |t| l.admit(x, t).unwrap_or_else(|e| unreachable!("{e}"));
         // Just before their windows pass: a sweep, which frees nothing.
         let t1 = t0 + REFUSAL_WINDOW - SWEEP_EVERY / 2;
-        assert_eq!(bucket(t1), Bucket::Overflow);
+        assert_eq!(admit(t1).bucket, Bucket::Overflow);
         // Their windows have passed, but the last sweep is too recent: no scan.
-        assert_eq!(bucket(t0 + REFUSAL_WINDOW), Bucket::Overflow);
+        assert_eq!(admit(t0 + REFUSAL_WINDOW).bucket, Bucket::Overflow);
         assert_eq!(len(&l), MAX_SOURCES);
         // The next one sweeps.
-        assert_eq!(bucket(t1 + SWEEP_EVERY), Bucket::Own(x));
+        let check = admit(t1 + SWEEP_EVERY);
+        assert_eq!(check.bucket, Bucket::Own(x));
         assert_eq!(len(&l), 1);
     }
 }
