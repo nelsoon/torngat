@@ -1115,6 +1115,56 @@ async fn a_miss_after_a_read_began_reads_again() {
     store.shutdown().await.unwrap();
 }
 
+/// #205 C2c, the sweep: the listener's connection check reads the records again once when a
+/// connection's certificate names no record ([`crate::auth::Authority::keeps`]), with the same
+/// bounded refresh as a miss. With a store that never reports its membership applied, the refresh
+/// waits its bound (here 400 ms) and reads; the check then judges every connection, and one whose
+/// certificate expired is closed (`Keeps::No`, expired) within the bound and the read's, not held
+/// while the store does not catch up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_whose_refresh_never_catches_up_still_closes_an_expired_connection() {
+    use crate::auth::Keeps;
+    use crate::stored::{MIN_REFRESH, REFRESH_READ_WAIT};
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n9) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n9", now));
+    let expired = Cred::new(&c.ca, "m3", now - time::Duration::days(400));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let read = StoredRoster::local_read(store.clone());
+    let never: crate::stored::CaughtUp = Arc::new(|| Box::pin(futures::future::pending()));
+    let bound = Duration::from_millis(400);
+    let quiet = store.watch(torngat_store::Prefix::new("compute", ["nothing"]).unwrap());
+    let roster =
+        StoredRoster::start_reading_with(Some(quiet), read, MIN_REFRESH, Some((never, bound)));
+    shows(&roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let gate = Authority::new(store.clone(), c.uid, roster.clone());
+    let (n9_certs, expired_certs) = (certs(&c, &n9), certs(&c, &expired));
+    let started = Instant::now();
+    let judged = tokio::time::timeout(
+        bound + REFRESH_READ_WAIT,
+        gate.keeps(&[&n9_certs, &expired_certs]),
+    )
+    .await
+    .expect("the sweep's judgement waited past its refresh's bounds");
+    assert!(
+        started.elapsed() >= bound,
+        "the refresh waited for the store"
+    );
+    assert!(
+        matches!(judged[1], Keeps::No(Refusal::Expired, _)),
+        "{:?}",
+        judged[1]
+    );
+    assert!(
+        matches!(judged[0], Keeps::No(Refusal::NotMember, _)),
+        "{:?}",
+        judged[0]
+    );
+    store.shutdown().await.unwrap();
+}
+
 /// The bootstrap latch is one per replica: a listener made again for a replica whose latch has
 /// closed takes no bootstrap leader, even while the replica knows no voter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
