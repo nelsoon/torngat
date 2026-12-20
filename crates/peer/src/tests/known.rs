@@ -9,6 +9,10 @@
 //! Fixed values: terms 7 and 8, node ids 1 and 2, log index 42 (and the two after it for the
 //! entries that follow it), cluster uid `00 01 .. 0f`. Vectors are only ever added, never edited
 //! or deleted.
+//!
+//! These vectors pin `Form::MsgpackOpenraft0_10` for as long as a supported protocol number uses
+//! it; when an openraft upgrade changes a byte, protocol 1 keeps these bytes through mirror types,
+//! and the vectors go only with that form, by the owner's decision in that PR.
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -149,6 +153,25 @@ fn a_heartbeat_append_known_answer() {
     known_append(
         &rpc,
         "84a4766f746582a96c65616465725f696482a47465726d08a76e6f64655f696401a9636f6d6d6974746564c3ab707265765f6c6f675f696482a96c65616465725f696482a47465726d07a76e6f64655f696402a5696e6465782aa7656e747269657390ad6c65616465725f636f6d6d697482a96c65616465725f696482a47465726d07a76e6f64655f696402a5696e6465782a",
+    );
+}
+
+/// An append of one blank entry, heartbeat-shaped (a new leader's first entry): `{vote: {term 8,
+/// node 1, committed: true}, prev_log_id: {term 7, node 2, index 42}, entries: [{log_id: {term 8,
+/// node 1, index 43}, payload: "Blank"}], leader_commit: {term 7, node 2, index 42}}`. The blank
+/// payload, a unit variant, is its name as a string (`a5 "Blank"`): the one payload kind no other
+/// vector pins. Added, never edited.
+#[test]
+fn an_append_of_a_blank_known_answer() {
+    let rpc = AppendEntriesRequest::<TypeConfig> {
+        vote: VoteOf::<TypeConfig>::new_committed(8, 1),
+        prev_log_id: Some(log_id(7, 2, 42)),
+        entries: vec![entry(log_id(8, 1, 43), EntryPayload::Blank)],
+        leader_commit: Some(log_id(7, 2, 42)),
+    };
+    known_append(
+        &rpc,
+        "84a4766f746582a96c65616465725f696482a47465726d08a76e6f64655f696401a9636f6d6d6974746564c3ab707265765f6c6f675f696482a96c65616465725f696482a47465726d07a76e6f64655f696402a5696e6465782aa7656e74726965739182a66c6f675f696482a96c65616465725f696482a47465726d08a76e6f64655f696401a5696e6465782ba77061796c6f6164a5426c616e6bad6c65616465725f636f6d6d697482a96c65616465725f696482a47465726d07a76e6f64655f696402a5696e6465782a",
     );
 }
 
