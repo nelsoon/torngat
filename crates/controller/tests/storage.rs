@@ -2599,7 +2599,10 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
     })
     .await;
     instance(&e, "i2", "n1", &[]).await;
-    caught_up().await;
+    assert!(
+        caught_up().await,
+        "the node did not take in its stream during the first hold"
+    );
     // The next pass asks the keys, reports the formats started, and is held at the start of `i2`.
     hold.add_permits(1);
     until("formats started", || async {
@@ -2612,7 +2615,10 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
     })
     .await;
     until("a start held", || async { runtime.holding() == 1 }).await;
-    caught_up().await;
+    assert!(
+        caught_up().await,
+        "the node did not take in its stream during the second hold"
+    );
     hold.add_permits(100);
     until("formatted", || async {
         for name in ["v1", "v2", "v3"] {

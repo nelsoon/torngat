@@ -36,10 +36,12 @@ node; without them no update can be made.
 - Changes that come while the node is busy are acted on together, as soon as the work in hand
   ends. That work is not cut: an instance being stopped is stopped, then started again if it was
   asked to run meanwhile.
-- When its controller asks it for a new comparison, the node starts it at once, also while it is
-  busy, and its log says "the controller asked for a new comparison: a new stream in this
-  session". When the connection is lost or the leading controller changes, the node connects
-  again once the work in hand ends.
+- When its controller asks it for a new comparison, the node starts it at once, at most once every
+  15 seconds; a repeat sooner is taken after the work in hand. Started at once, also while it is
+  busy, its log says "the controller asked for a new comparison: a new stream in this
+  session". When the leading controller changes, the node connects again once the work in hand
+  ends. When the connection is lost, the node leaves the work in hand where it is, as before (a
+  format goes on), connects again, and takes up the rest then.
 - Storage follows the newest word of the controller volume by volume, also in the middle of
   its work: a volume deleted, or no longer listed, while the node works on its other volumes is
   handled from its own turn on. A volume whose deletion the controller withdrew meanwhile is left

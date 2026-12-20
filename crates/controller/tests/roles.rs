@@ -898,6 +898,67 @@ async fn tables_that_cannot_be_emptied_keep_the_removal_in_progress() {
     e.store.shutdown().await.unwrap();
 }
 
+/// `compute` taken away while a pass starts the node's first instance (#503 PR 1): the restart is
+/// decided when the node acts on its roles, after that pass, not when they arrive. The instance
+/// then runs, so the node keeps its guest paths: its tables are not emptied and its agent does
+/// not end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn roles_that_arrive_during_a_start_restart_nothing_once_the_instance_runs() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    let first = start(&cfg, None::<FakeRuntime>);
+    e.wait_active("n2").await;
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(first).await, Stopped::Roles);
+    let runtime = FakeRuntime::default();
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_starts(hold.clone());
+    let datapath = Recording::default();
+    let second = tokio::spawn(torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(common::host_root(&cfg)),
+        cfg.clone(),
+        Some(runtime.clone()),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        datapath.clone(),
+    ));
+    create_instance(&api, "vm-1").await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while runtime.holding() == 0 {
+        assert!(Instant::now() < deadline, "the start of vm-1 never began");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Taken away while the start is held: the node keeps the new roles (the stream is read).
+    let (s, v) = set_roles(&api, "n2", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    keeps(
+        data.path(),
+        r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#,
+    )
+    .await;
+    assert_eq!(runtime.holding(), 1, "the start is still held");
+    hold.add_permits(100);
+    runs_one(&runtime).await;
+    several_passes().await;
+    several_passes().await;
+    assert_eq!(
+        datapath.0.lock().unwrap().clears,
+        0,
+        "tables emptied under a running instance"
+    );
+    assert!(
+        !second.is_finished(),
+        "the agent ended for its roles with an instance running"
+    );
+    assert_eq!(runtime.running().await.len(), 1);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Runs the agent of a node with `compute` and an instance on `datapath`, then removes its
 /// `compute` and its instance, and waits for the agent to end for its roles.
 async fn last_instance_gone(datapath: Recording) -> Recording {
