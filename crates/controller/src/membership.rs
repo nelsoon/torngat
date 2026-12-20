@@ -258,17 +258,12 @@ pub fn plan(
             // Only once no change is in progress: an add still in flight could commit after.
             MemberState::Removing if raft.settled => records.push(Step::Removed(id)),
             MemberState::Removing => {}
-            MemberState::Adding => {
-                if raft.has(id) {
-                    records.push(Step::Learner(id));
-                } else if r.address.is_some() && may_join(id, r) {
-                    additions.push(Step::Add(id));
-                }
-            }
-            // A learner that Raft no longer has (nothing here removes one whose record is current):
-            // added again, under the same checks as a new one; its record stays as it is, and its
-            // node takes the data it misses from the leader.
-            MemberState::Learner | MemberState::Ready if !raft.has(id) => {
+            MemberState::Adding if raft.has(id) => records.push(Step::Learner(id)),
+            // Wanted in Raft and not there: a record `adding`, or a learner that Raft no longer
+            // has (nothing here removes one whose record is current), added again under the same
+            // checks as a new one; its record stays as it is, and its node takes the data it
+            // misses from the leader.
+            _ if wanted_in_raft(r) && !raft.has(id) => {
                 if r.address.is_some() && may_join(id, r) {
                     additions.push(Step::Add(id));
                 }
@@ -473,6 +468,16 @@ enum Refused {
 static WAITS: std::sync::Mutex<BTreeSet<(NodeId, Refused)>> =
     std::sync::Mutex::new(BTreeSet::new());
 
+/// Whether the member of `r` should be in Raft's membership (as a learner, then for a
+/// controller a voter): its record is `adding`, `learner` or `ready`. Whether its address is
+/// required too differs by caller.
+fn wanted_in_raft(r: &Record) -> bool {
+    matches!(
+        r.state,
+        MemberState::Adding | MemberState::Learner | MemberState::Ready
+    )
+}
+
 /// Whether `record`'s node may become a member now: its node record exists, is active and holds
 /// the role of the record's kind, its identity holds the key the record holds, and, for a record
 /// that is `adding`, its reported
@@ -547,11 +552,7 @@ async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
     let Ok(r) = torngat_members::decode(&v.value) else {
         return Ok(false);
     };
-    let wanted = matches!(
-        r.state,
-        MemberState::Adding | MemberState::Learner | MemberState::Ready
-    ) && r.address.is_some();
-    Ok(wanted && may_join(store, &r).await?.is_ok())
+    Ok(wanted_in_raft(&r) && r.address.is_some() && may_join(store, &r).await?.is_ok())
 }
 
 /// The removals of voters refused at the last pass (none of them could be made), so that each is
@@ -617,11 +618,7 @@ pub async fn reconcile_once(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     for (id, r) in members.records() {
-        let wanted = matches!(
-            r.state,
-            MemberState::Adding | MemberState::Learner | MemberState::Ready
-        );
-        if !wanted || raft.has(id) {
+        if !wanted_in_raft(r) || raft.has(id) {
             continue;
         }
         match may_join(store, r).await? {
