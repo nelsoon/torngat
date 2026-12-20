@@ -455,8 +455,13 @@ impl Server {
                 .await
                 .unwrap_or(Ok(())),
         };
-        let all = u32::try_from(bounds.running()).unwrap_or(u32::MAX);
-        if tokio::time::timeout_at(until, running.acquire_many(all))
+        const {
+            assert!(
+                crate::bounds::SERVING.running() <= u32::MAX as usize
+                    && crate::bounds::SCHEDULING.running() <= u32::MAX as usize
+            )
+        };
+        if tokio::time::timeout_at(until, running.acquire_many(bounds.running() as u32))
             .await
             .is_err()
         {
