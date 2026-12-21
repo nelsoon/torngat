@@ -230,6 +230,8 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   checksum, URL or description, a pool's source) is shown in its answer, like any value it stores. A body the API
   cannot read (not JSON, or not of the form the request takes) is refused with one fixed message that repeats none
   of it: `invalid request body: it is not the JSON this request takes (what was sent is not repeated)`.
+- `torngatd` also refuses PEM armour (`-----`) in any of its own arguments, before anything else, with a message that
+  shows none of it and nothing done (exit code 2).
 - A lost key while another is kept: add a new key with the other one, and remove the lost one. Every key lost: on a
   controller that is the only voter, stop `torngatd` and set one ([Set the administrator's key on the
   node](changes.md#set-the-administrators-key-on-the-node)); with several voters, only a [restore](backup.md#restore) with `--admin-key` brings one back.

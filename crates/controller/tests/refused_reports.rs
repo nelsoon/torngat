@@ -45,10 +45,11 @@ struct Refusing {
     cut_sync: Arc<tokio::sync::watch::Sender<Option<tonic::Status>>>,
     /// The same for the node's `Requests` stream.
     cut_requests: Arc<tokio::sync::watch::Sender<Option<tonic::Status>>>,
-    /// Set once the node ended what it sends on a `Sync` stream (its reader dropped its side):
-    /// its request body read to its end, apart from what the controller reads of it. Sticky:
-    /// never reset, so it says that some `Sync` stream ended, not the latest one.
-    sync_up_ended: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Set once a `Sync` answer cut by `cut_sync` handed its trailers to the transport (its
+    /// body dropped after them): what the connection sends after it, the node reads after them.
+    /// Not when the node ended what it sends: its `Sync` request ends with its inventory, before
+    /// any cut (#139).
+    sync_cut_sent: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// A `Register` that arrived: when, whether it was refused, from which address, and the number
@@ -68,14 +69,26 @@ fn devices_in(body: &[u8]) -> Option<usize> {
     )
 }
 
+/// Sets its flag when dropped.
+struct SetOnDrop(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
 /// `body`, a streamed answer, ended by the status `cut` is set to: it goes in the trailers, and
-/// nothing of `body` after it.
+/// nothing of `body` after it. `sent`, if any, is set once the answer so cut is dropped, which
+/// the transport does after it queued the trailers.
 fn cut_at(
     body: tonic::body::Body,
     cut: tokio::sync::watch::Receiver<Option<tonic::Status>>,
+    sent: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 ) -> tonic::body::Body {
     use http_body_util::BodyExt as _;
-    let frames = futures::stream::unfold((Some(body), cut), |(body, mut cut)| async move {
+    let start = (Some(body), cut, sent, None::<SetOnDrop>);
+    let frames = futures::stream::unfold(start, |(body, mut cut, sent, _)| async move {
         let mut body = body?;
         // `Err`: the status it is cut with (`None` if it no longer can be).
         let next = tokio::select! {
@@ -84,7 +97,7 @@ fn cut_at(
             frame = body.frame() => Ok(frame),
         };
         let status = match next {
-            Ok(frame) => return frame.map(|f| (f, (Some(body), cut))),
+            Ok(frame) => return frame.map(|f| (f, (Some(body), cut, sent, None))),
             Err(status) => status?,
         };
         let trailers = status
@@ -92,31 +105,11 @@ fn cut_at(
             .into_parts()
             .0
             .headers;
-        Some((Ok(http_body::Frame::trailers(trailers)), (None, cut)))
-    });
-    tonic::body::Body::new(http_body_util::StreamBody::new(frames))
-}
-
-/// `body`, what a node sends on its `Sync` stream, read here to its end whatever the controller
-/// still reads of it, so that `ended` is set when the node ends it, not when the controller lets
-/// it go.
-fn watched(
-    body: tonic::body::Body,
-    ended: Arc<tokio::sync::watch::Sender<bool>>,
-) -> tonic::body::Body {
-    use http_body_util::BodyExt as _;
-    let (to, from) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let mut body = body;
-        while let Some(frame) = body.frame().await {
-            let Ok(frame) = frame else { return };
-            // The controller may have let it go: read on all the same.
-            let _ = to.send(Ok::<_, tonic::Status>(frame));
-        }
-        ended.send_replace(true);
-    });
-    let frames = futures::stream::unfold(from, |mut from| async move {
-        from.recv().await.map(|f| (f, from))
+        let on_drop = sent.map(SetOnDrop);
+        Some((
+            Ok(http_body::Frame::trailers(trailers)),
+            (None, cut, None, on_drop),
+        ))
     });
     tonic::body::Body::new(http_body_util::StreamBody::new(frames))
 }
@@ -189,21 +182,16 @@ impl tower::Service<Http<tonic::body::Body>> for Refusing {
             });
         }
         let cut = if req.uri().path().ends_with("/Sync") {
-            Some(&self.cut_sync)
+            Some((&self.cut_sync, Some(self.sync_cut_sent.clone())))
         } else if req.uri().path().ends_with("/Requests") {
-            Some(&self.cut_requests)
+            Some((&self.cut_requests, None))
         } else {
             None
         };
-        if let Some(cut) = cut {
+        if let Some((cut, sent)) = cut {
             let cut = cut.subscribe();
-            let req = if req.uri().path().ends_with("/Sync") {
-                req.map(|b| watched(b, self.sync_up_ended.clone()))
-            } else {
-                req
-            };
             let answer = self.inner.call(req);
-            return Box::pin(async move { Ok(answer.await?.map(|b| cut_at(b, cut))) });
+            return Box::pin(async move { Ok(answer.await?.map(|b| cut_at(b, cut, sent))) });
         }
         if REPORTS.iter().any(|r| req.uri().path().ends_with(r)) {
             let refusal = take(&self.rule);
@@ -265,7 +253,7 @@ async fn refusing(e: &Env) -> (Refusing, AgentConfig) {
         registers: Arc::default(),
         cut_sync: Arc::new(tokio::sync::watch::Sender::new(None)),
         cut_requests: Arc::new(tokio::sync::watch::Sender::new(None)),
-        sync_up_ended: Arc::new(tokio::sync::watch::Sender::new(false)),
+        sync_cut_sent: Arc::new(tokio::sync::watch::Sender::new(false)),
     };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
@@ -576,12 +564,12 @@ async fn a_refusal_ending_the_stream_outlives_the_requests_link_ending_during_a_
         .metadata_mut()
         .insert(LEADER_ADDRESS, leader.to_string().parse().unwrap());
     fake.cut_sync.send_replace(Some(refusal));
-    // The reader ends on it (it ends what it sends); the session waits for the pass, whose start
-    // is held.
-    let mut ended = fake.sync_up_ended.subscribe();
-    tokio::time::timeout(Duration::from_secs(20), ended.wait_for(|e| *e))
+    // The reader ends on it; the session waits for the pass, whose start is held. The requests
+    // link is cut only once the refusal is on the connection, so that the node reads it first.
+    let mut sent = fake.sync_cut_sent.subscribe();
+    tokio::time::timeout(Duration::from_secs(20), sent.wait_for(|s| *s))
         .await
-        .expect("the reader ended its stream")
+        .expect("the refusal sent")
         .unwrap();
     assert!(!s.is_finished());
     fake.cut_requests

@@ -3300,11 +3300,14 @@ async fn placed(store: &Store, name: &str) -> Option<torngat_store::Versioned> {
         .unwrap()
 }
 
-/// The answer of a call of `path` (any call, by its gRPC path) with an empty body, on a connection
-/// of its own that sends the right number and store: its status, or `Ok` when it was served.
-async fn call_by_path(path: &Path, call: &'static str) -> Result<(), Status> {
+/// The answer of `call` (any call, by its gRPC path) with an empty body, on `channel`, sending
+/// the right number and store: its status, or `Ok` when it was served. A test makes all
+/// its calls on one channel, so on one connection: a connection the client closed holds its place
+/// among [`crate::bounds::CONNECTIONS`] until the server sees it closed, and a new connection per
+/// call can find the places taken and be closed before its call is read (#139).
+async fn call_by_path(channel: &Channel, call: &'static str) -> Result<(), Status> {
     let mut grpc = tonic::client::Grpc::new(InterceptedService::new(
-        channel(path),
+        channel.clone(),
         Number(Some(number())),
     ));
     grpc.ready()
@@ -3357,8 +3360,9 @@ async fn the_scheduling_socket_answers_its_four_calls_and_the_serving_socket_ref
     s.stop().await;
 
     let s = serve(With::default()).await;
+    let one = channel(&s.path);
     for call in SCHEDULING_OWN {
-        let status = call_by_path(&s.path, call).await.unwrap_err();
+        let status = call_by_path(&one, call).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::PermissionDenied, "{call}");
     }
     let serving = Seam::connected(s.client().await);
@@ -3392,8 +3396,9 @@ async fn the_scheduling_socket_has_no_operation_and_no_local_get() {
     let operations = SERVING_CALLS[2].len();
     assert_eq!(theirs.len(), operations + 3, "{theirs:?}");
     assert!(theirs.contains(&"/torngat.seam.v1.Store/LocalGet"));
+    let one = channel(&s.path);
     for call in theirs {
-        let status = call_by_path(&s.path, call).await.unwrap_err();
+        let status = call_by_path(&one, call).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::PermissionDenied, "{call}");
     }
     assert_eq!(s.entered(), 0);
