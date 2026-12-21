@@ -372,7 +372,7 @@ async fn states() {
     assert!(k.is_ok());
     let stored = |e: &Env| {
         let at = keys::volume(&scope(), &n("a")).unwrap();
-        let store = e.store.clone();
+        let store = patient(e);
         async move {
             let v = store.get(&at).await.unwrap().unwrap();
             serde_json::from_slice::<Volume>(&v.value).unwrap()
@@ -484,7 +484,7 @@ async fn nothing_serves_a_joining_node() {
 
 async fn record(e: &Env, v: &Volume) -> VolumeKeyRecord {
     let at = keys::volume_key(v.metadata.uid).unwrap();
-    serde_json::from_slice(&e.store.get(&at).await.unwrap().unwrap().value).unwrap()
+    serde_json::from_slice(&patient(e).get(&at).await.unwrap().unwrap().value).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -579,15 +579,19 @@ const HEADER: u64 = torngat_api::storage::LUKS_HEADER_BYTES;
 /// How long a test waits for what its controller and agent bring about ([`until`]).
 const WITHIN: std::time::Duration = std::time::Duration::from_secs(25);
 
-/// The object at `key`, now. The read waits as long as [`until`] does, not the store's 5 s: a disk
-/// stalled for longer than that failed every test of this file then running, `Unavailable`, at a
-/// look at a state each had [`WITHIN`] to reach (#139).
-async fn read<T: serde::de::DeserializeOwned>(e: &Env, key: Key) -> Option<T> {
-    let store = e
-        .store
+/// The store, for the test's own looks at it: a read waits as long as [`until`] does, not the
+/// store's 5 s. A disk stalled for longer than that failed every test of this file then running,
+/// `Unavailable`, at a look at a state each had [`WITHIN`] to reach (#139). The controller and the
+/// agent under test keep the store's own bounds.
+fn patient(e: &Env) -> Store {
+    e.store
         .clone()
-        .with_timeouts(WITHIN, torngat_store::WRITE_TIMEOUT);
-    let v = store.get(&key).await.unwrap()?;
+        .with_timeouts(WITHIN, torngat_store::WRITE_TIMEOUT)
+}
+
+/// The object at `key`, now.
+async fn read<T: serde::de::DeserializeOwned>(e: &Env, key: Key) -> Option<T> {
+    let v = patient(e).get(&key).await.unwrap()?;
     Some(serde_json::from_slice(&v.value).unwrap())
 }
 
@@ -607,6 +611,11 @@ async fn until<F: Future<Output = bool>>(what: &str, mut f: impl FnMut() -> F) {
         assert!(std::time::Instant::now() < end, "never: {what}");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    // A look that began in time may end late by the store's own bound of a read, no more.
+    assert!(
+        std::time::Instant::now() < end + torngat_store::READ_TIMEOUT,
+        "late: {what}"
+    );
 }
 
 fn report(name: &str, uid: Uuid, capacity: u64) -> PoolReport {
@@ -1182,7 +1191,7 @@ async fn interrupted_placement_growth_and_deletion() {
 /// Changes an object with compare-and-swap.
 async fn change<T: Serialize + serde::de::DeserializeOwned>(e: &Env, key: Key, f: impl Fn(&mut T)) {
     loop {
-        let v = e.store.get(&key).await.unwrap().unwrap();
+        let v = patient(e).get(&key).await.unwrap().unwrap();
         let mut o: T = serde_json::from_slice(&v.value).unwrap();
         f(&mut o);
         let r = e
@@ -2143,7 +2152,7 @@ async fn instances_get_their_disks() {
 /// itself writes it offline); without, the same history as before.
 async fn gone_while_away(e: &Env, instance: &str, volume: &str, new_history: bool) {
     let key = keys::sync_history().unwrap();
-    let history = e.store.get(&key).await.unwrap().unwrap().value;
+    let history = patient(e).get(&key).await.unwrap().unwrap().value;
     e.store
         .put(key.clone(), b"{}".to_vec(), Precondition::None)
         .await
@@ -2676,7 +2685,7 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
     let mut stored = Vec::new();
     for name in ["v1", "v2", "v3"] {
         let key = keys::volume(&scope(), &n(name)).unwrap();
-        stored.push(e.store.get(&key).await.unwrap().unwrap().revision);
+        stored.push(patient(&e).get(&key).await.unwrap().unwrap().revision);
     }
     until("the records held", || async {
         uids.iter().zip(&stored).all(|(uid, rev)| {
