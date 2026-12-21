@@ -29,7 +29,10 @@ use crate::codec::BoundedDecoder;
 /// 5: the scheduling caller's four calls (its lead, a barrier and a write pinned to the lead, each
 /// of the last two with its fence, and whether a volume's key was destroyed); `Describe` names
 /// the caller on both sides (#144 S2-5d-3).
-pub const SEAM_PROTOCOL: u32 = 5;
+/// 6: `Describe` gives the mode, the controller program's run and its release; every call names
+/// the run; the boot proof's relay (`Relay.ProveBoot` on the wire; `Node.ProveBoot` in the operations list) and the serving program's state, asked the
+/// other way, on the serving socket only (#144 S2-6b).
+pub const SEAM_PROTOCOL: u32 = 6;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
@@ -42,16 +45,37 @@ pub const SEAM_STORE_HEADER: &str = "torngat-seam-store";
 /// the client's program ends on it.
 pub const OTHER_STORE: &str = "another store: ";
 
+/// The metadata key every seam call but `Describe` carries the controller program's run in, as
+/// `Describe` gave it ([`run_header`], protocol 6).
+pub const SEAM_RUN_HEADER: &str = "torngat-seam-run";
+
+/// The first words of the server's refusal of a call for another run of the controller program
+/// (`FAILED_PRECONDITION`): the client's program ends on it.
+pub const OTHER_RUN: &str = "another run: ";
+
+/// The status message a relay or state call ends with when a newer call replaced it (`ABORTED`,
+/// protocol 6): the serving program opened another, so that the older is not opened again.
+pub const REPLACED: &str = "replaced by a newer call";
+
+/// Lower-case hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The value of [`SEAM_RUN_HEADER`] for the run `run` (16 bytes): its lower-case hex. The one
+/// place that writes it.
+pub fn run_header(run: &[u8]) -> String {
+    hex(run)
+}
+
 /// The value of [`SEAM_STORE_HEADER`] for the store of cluster uid `cluster` (16 bytes) on
 /// replica `id`: the uid as lower-case hex, a dot, the id in decimal. The one place that writes it.
 pub fn store_header(cluster: &[u8], id: u64) -> String {
-    use std::fmt::Write;
-    let mut value = cluster.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    });
-    let _ = write!(value, ".{id}");
-    value
+    format!("{}.{id}", hex(cluster))
 }
 
 /// Most prefixes in one read or one watch.
@@ -84,6 +108,11 @@ const PREFIXES: usize = MAX_PREFIXES * (MAX_KEY_BYTES + 8) + FRAME;
 /// (`MAX_JOIN_REQUEST`), with room for what the serving program adds (tested in
 /// `torngat_controller`).
 pub const MAX_JOIN_FINISH_BYTES: usize = (1 << 20) + 2 * FRAME;
+
+/// Most bytes of a relay's answer (`RelayAnswer`, protocol 6): a node's boot quote with a log at
+/// its largest (`torngat_attest::boot::MAX_LOG_BYTES`) and the rest of the node's answer, as the
+/// control endpoint takes it (tested in `torngat_controller`).
+pub const MAX_RELAY_ANSWER_BYTES: usize = (1 << 20) + 2 * FRAME;
 
 /// One bound per message type of the seam: `(type, its name in seam.proto, most bytes)`.
 macro_rules! bounds {
@@ -148,6 +177,8 @@ bounds! {
     BarrierRequest => FRAME,
     TransactInRequest => MAX_STORED_BYTES + FRAME,
     VolumeKeyDestroyedRequest => FRAME,
+    RelayAnswer => MAX_RELAY_ANSWER_BYTES,
+    ServingState => FRAME,
     // Answers.
     Description => FRAME,
     GetAnswer => MAX_STORED_BYTES + FRAME,
@@ -174,6 +205,8 @@ bounds! {
     LeadAnswer => FRAME,
     BarrierAnswer => FRAME,
     VolumeKeyDestroyedAnswer => FRAME,
+    RelayRequest => FRAME,
+    StateAnswer => FRAME,
 }
 
 /// prost's codec, with [`max_bytes`] checked before decoding: the codec of the seam's services.
@@ -354,6 +387,15 @@ mod tests {
             store_header(&uid, 42),
             "ab000000000000000000000000000001.42"
         );
+    }
+
+    /// The run's name in a call (protocol 6): its 32 hex digits.
+    #[test]
+    fn the_run_header_is_the_run_in_hex() {
+        let mut run = [0; 16];
+        run[0] = 0xcd;
+        run[15] = 0x02;
+        assert_eq!(run_header(&run), "cd000000000000000000000000000002");
     }
 
     /// The largest bound (a page of rows) is within tonic's default limit (4 MiB), so a
