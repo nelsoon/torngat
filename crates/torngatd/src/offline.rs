@@ -591,9 +591,8 @@ mod tests {
             .filter(|l| !l.starts_with("ExecStartPre=+/usr/bin/install -d "))
             .filter(|l| {
                 l.strip_prefix("ReadWritePaths=").is_none_or(|paths| {
-                    let mut paths = paths.split_whitespace().peekable();
-                    paths.peek().is_none()
-                        || !paths.all(|p| {
+                    paths.trim().is_empty()
+                        || !paths.split_whitespace().all(|p| {
                             p.strip_prefix('-')
                                 .unwrap_or(p)
                                 .starts_with("/run/torngat-controller/")
