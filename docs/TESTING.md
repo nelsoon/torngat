@@ -97,7 +97,9 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A test of what the node index answers gives the index bounds out of its reach
   (`unreachable_bounds` in `crates/controller/src/node_index/tests.rs`), and a stream's first sync
   a wait to match: with the production ones, a confirmation late on a slow disk ends a new
-  stream `UNAVAILABLE` before its first set, as it should.
+  stream `UNAVAILABLE` before its first set, as it should. So does a test that holds a batch while
+  it writes (`a_node_revoked_during_a_batch_is_refused_or_ended`): the batch gave up at its bound
+  before the write was answered.
 - A write racing a clean-up that removes its directory can fail with `NotFound`: a test whose
   point is that nothing is left takes that failure as one outcome
   (`a_part_that_lands_after_the_delete_leaves_nothing`).
