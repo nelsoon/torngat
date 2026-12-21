@@ -214,7 +214,8 @@ impl Wired {
         let mut authority = Authority::new(self.store.clone(), self.cluster, self.roster.clone())
             .with_latch(self.latch.clone())
             .with_introductions(self.introductions.clone())
-            .with_protocol(self.dialer.protocol().clone());
+            .with_protocol(self.dialer.protocol().clone())
+            .with_hand_overs(self.dialer.hand_overs().clone());
         if let Some(b) = bootstrap {
             authority = authority.with_bootstrap(b);
         }
