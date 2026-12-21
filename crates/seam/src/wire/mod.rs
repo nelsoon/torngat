@@ -44,7 +44,7 @@ pub use operations::{BackupAssembly, BackupFirst, backup_first, backup_parts, no
 #[error("a seam message refused: {0}")]
 pub struct WireError(String);
 
-fn refused(what: impl Into<String>) -> WireError {
+pub(crate) fn refused(what: impl Into<String>) -> WireError {
     WireError(what.into())
 }
 
@@ -527,6 +527,16 @@ wire_enum!(
     NodeRecord
 );
 wire_enum!(crate::Caller, Caller, "a caller", Serving, Scheduling);
+wire_enum!(crate::Mode, Mode, "a mode", Services, NoServices);
+wire_enum!(
+    crate::relay::RelayFailure,
+    LinkFailure,
+    "a link's failure",
+    NotConnected,
+    Busy,
+    NoAnswer,
+    Failed
+);
 wire_enum!(
     How,
     EndedHow,

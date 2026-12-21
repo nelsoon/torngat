@@ -1278,7 +1278,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The handle is called in process: no socket,
 no second program yet (S2-5, S2-6). The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 4 since S2-5d, with its conversions in
+(`crates/proto/proto/seam.proto`, protocol 6 since S2-6b, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`), that only tests run yet. The handle has two forms since S2-5d; the
@@ -1298,8 +1298,9 @@ scheduling handle, the liveness source, the scheduler's run, its placements in f
 views), not the controller; it holds no store, no key, no CA and no link. Since S2-4c it reads
 liveness through an interface, `Heard` (when each node was last heard, and since when the source
 has listened without a break), which the serving side's table fills in one process; the boot
-proof reaches a node through another, `boot::BootRelay`, which the serving code's links fill, so
-that the boot proof's code names no link. Since S2-6a the serving code runs on a value of its own
+proof reaches a node through another, `BootRelay` (`torngat_seam::relay` since S2-6b), which the
+serving code's links fill, so that the boot proof's code names no link; across the seam it is
+`RelayOverSeam`, and the boot proof's code bounds the relay's answer itself (`PROVE_WITHIN`). Since S2-6a the serving code runs on a value of its own
 too (`torngat_controller::Serving`: the serving handle, the liveness table, the links, uploads,
 the leader, `Current`, the cluster uid and the control protocol numbers), not the controller:
 the control service and the clean-up of uploads are given it (the node index, the `Sync`
@@ -1363,7 +1364,28 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   before the body (`FAILED_PRECONDITION`), and the client's program ends on it, as on another
   protocol number, so that a client never goes on against a controller program that came back
   restored or joined again under it. `Describe` also says whether the controller program has the
-  operations that sign. Zero counts and times mean what they mean to the store in
+  operations that sign. Since S2-6b (protocol 6, owner's decision Q519 a) `Describe` also gives
+  the controller program's mode (with the services or without), its release and its run (a
+  random id made once per program start, `server::Program`): a client of another release ends
+  its program at its connection, and every call names the run it connected to
+  (`torngat-seam-run`), refused before the body when it names another or none, after the
+  store's check, so that a serving program never goes on against a controller program started
+  again (`Fault::OtherRun`), while one that reconnects to the same run goes on. Two services are
+  asked the other way, on the serving socket only (the scheduling socket refuses both by name):
+  `Relay.ProveBoot`, the boot proof's relay, whose requests the controller program sends and the
+  serving program answers with its links (`torngat_seam::relay`: `RelayOverSeam` on the
+  controller program's side, `Client::serve_relay` on the other; one call at a time, a newer one
+  replacing the older, which ends `ABORTED`, 64 requests in flight, a proof bound to the call
+  and the stream of the node's last proof it carried, by a stream number of the controller
+  program's own; the controller program makes the relay and gives it to its server,
+  `Server::with_relay`, and to its boot proof); and `Serving.State`, a stream on which the
+  serving program says whether it serves, `false` once it ends in any way (`Server::serving`).
+  Neither call is bound by the 30 s of a call (the server answers the head at once and a task
+  holds the call), and the server sends HTTP/2 keepalives, so a serving program that hangs ends
+  both. A member without the CA answers `Server.Certificate`'s
+  role `api` by asking its leader (`torngat_seam::FromLeader`) and refuses the other; across the
+  socket the client always asks the server. `Server::new` refuses a handle of the second form.
+  Nothing in a running program uses these yet (S2-6e). Zero counts and times mean what they mean to the store in
   one process, and every call is answered within 30 s. For a write or an
   operation, any status in place of the answer, and a write's `unavailable`, `closed`, `raft` or
   `io`, is an unknown outcome to the client, never a refusal; the client checks sizes before it
@@ -1489,7 +1511,7 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   implemented by `torngatd`'s `Backups` (it confirms its own leadership and seals for the
   recovery code) and given to the API's handle. On the seam's wire since S2-5c: the S2-2 three,
   the signing two, the join's five, `Server.Certificate`, `Volume.Key` and `Backup.Make`; the
-  S2-3c eight since S2-5d, `Node.ProveBoot` after S2-4 (pinned by
+  S2-3c eight since S2-5d, `Node.ProveBoot` since S2-6b in a service of its own, `Relay` (pinned by
   `the_list_of_operations_is_pinned`). It takes the serving program's word for the rest (Q286 a): a taken-over
   serving program can do what the administrator can.
 - **The operations of S2-2** (no key involved; owner's decisions Q320 a, Q322 a, Q323 a,

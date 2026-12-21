@@ -38,6 +38,15 @@ pub const WATCHES: usize = 16;
 /// View streams open on one connection.
 pub const VIEWS: usize = 2;
 
+/// Relay calls (`Relay.ProveBoot`, protocol 6) open on one connection: one, and one at a time on
+/// the socket (a newer one replaces the older, [`crate::relay::RelayOverSeam`]). Not among the
+/// calls in flight.
+pub const RELAYS: usize = 1;
+
+/// State calls (`Serving.State`, protocol 6) open on one connection: one, and one at a time on the
+/// socket (a newer one replaces the older). Not among the calls in flight.
+pub const STATES: usize = 1;
+
 /// Full readings in flight on one socket, all its connections together: `ReadPrefixes`,
 /// `ReadBehindLeader` and `Backup.Make` (S2-5c).
 pub const FULL_READINGS: usize = 4;
@@ -134,6 +143,7 @@ impl Bounds {
     /// The streams HTTP/2 lets one connection open at once: every bound of the caller, so that it
     /// is the server's refusals that bound a client, not HTTP/2's queue.
     pub const fn streams(self) -> u32 {
-        (self.calls_in_flight + self.watches + self.views + self.full_readings) as u32
+        (self.calls_in_flight + self.watches + self.views + self.full_readings + RELAYS + STATES)
+            as u32
     }
 }
