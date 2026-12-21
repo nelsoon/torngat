@@ -30,7 +30,7 @@ pub struct Sched {
     /// `Seam::scheduling`, with the controller program's answer to its one question.
     pub(crate) seam: Seam,
     /// When each node was last heard, and since when that is known without a break (#144 S2-4c,
-    /// [`Heard`]): in this process [`crate::Controller::live`], sharing its table (the serving
+    /// [`Heard`]): in this process [`crate::Serving::live`], sharing its table (the serving
     /// side counts heartbeats there; this side only reads).
     pub(crate) live: Arc<dyn Heard>,
     /// This scheduler's run: every barrier and placement carries it, with its view's number

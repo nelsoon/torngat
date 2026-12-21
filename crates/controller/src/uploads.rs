@@ -26,7 +26,7 @@ use torngat_store::{Leadership as _, Rows};
 use torngat_uploads::{Uploads, Verdict};
 use uuid::Uuid;
 
-use crate::{Controller, keys};
+use crate::{Serving, keys};
 
 /// How often each controller cleans up its uploads (owner's decision Q375 a): with the read, an
 /// upload goes within two minutes of its image being deleted, imported or failed.
@@ -149,7 +149,7 @@ where
 /// itself for the leader (refused if it does not lead), otherwise behind a read index of the
 /// leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by [`READ_WITHIN`].
 /// Never from this replica's copy as it is.
-async fn read_images(ctl: &Controller) -> Result<Rows, String> {
+async fn read_images(ctl: &Serving) -> Result<Rows, String> {
     let images = keys::all_images().map_err(|e| e.to_string())?;
     let read = if ctl.seam.believes_leader() {
         ctl.seam
@@ -170,7 +170,8 @@ async fn read_images(ctl: &Controller) -> Result<Rows, String> {
 /// ([`sweep_once`]), never ending by itself: in `torngatd` its task stops with the process. A pass
 /// that cannot read is logged each time; the first that
 /// reads again after one is logged once.
-pub async fn run(ctl: Controller, uploads: Uploads, every: Duration) {
+pub async fn run(ctl: impl Into<Serving>, uploads: Uploads, every: Duration) {
+    let ctl: Serving = ctl.into();
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failing = false;

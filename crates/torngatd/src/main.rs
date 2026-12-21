@@ -2671,6 +2671,8 @@ struct Services {
     controller: Task<Result<(), torngat_controller::ServeError>>,
     joiner: Task<Result<(), torngat_controller::ServeError>>,
     renewer: Task<()>,
+    /// The re-signing of its node's certificate (`own_certs::OwnNode`).
+    own_node: Task<()>,
     scheduler: Task<()>,
     members: Task<()>,
     /// The clean-up of this controller's uploads: [`Services::stop`] does not end it (as the
@@ -2694,6 +2696,8 @@ impl Services {
             r = &mut self.joiner => Err(format!("join endpoint stopped: {r:?}").into()),
             r = &mut self.scheduler => Err(format!("scheduler stopped: {r:?}").into()),
             r = &mut self.renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
+            r = &mut self.own_node =>
+                Err(format!("node certificate renewal stopped: {r:?}").into()),
             r = &mut self.members =>
                 Err(format!("membership reconciler stopped: {r:?}").into()),
             r = &mut self.uploads => Err(format!("upload clean-up stopped: {r:?}").into()),
@@ -2915,17 +2919,19 @@ async fn start_services(
         api: (api_cert, api_slot),
         pki: pki.clone(),
         asker,
-        own: own_certs::OwnNode {
-            ca: ca.clone(),
-            store: store.clone(),
-            node: node.clone(),
-            node_certs: own_certs::NodeCerts::Agent(agent.clone()),
-        },
+    };
+    // Its node's certificate, re-signed by this program with the CA, apart from the server
+    // certificates' renewer (#144 S2-6a).
+    let own_node = own_certs::OwnNode {
+        ca: ca.clone(),
+        store: store.clone(),
+        node: node.clone(),
+        node_certs: own_certs::NodeCerts::Agent(agent.clone()),
     };
     // The API and the other nodes need not wait for this one: tried again at the next check. A
     // renewed `node.pem` is taken by the agent under its own rule, and read before it connects
     // (`cert_path`).
-    if let Err(e) = renewer.node(now).await {
+    if let Err(e) = own_node.node(now).await {
         tracing::error!(error = %e, "cannot renew this node's certificate");
     }
     let tls = torngat_controller::TlsConfig {
@@ -2958,6 +2964,7 @@ async fn start_services(
         stop,
     ));
     let renewer = tokio::spawn(renewer.run());
+    let own_node = tokio::spawn(own_node.run());
     // The peer protocol's active number follows the cluster level (from the lowest number this
     // member accepts, which `Wired::open` set before Raft started).
     tokio::spawn(member::follow_level(
@@ -3000,6 +3007,7 @@ async fn start_services(
         controller,
         joiner,
         renewer,
+        own_node,
         scheduler,
         members,
         uploads,

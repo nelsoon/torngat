@@ -1299,7 +1299,15 @@ views), not the controller; it holds no store, no key, no CA and no link. Since 
 liveness through an interface, `Heard` (when each node was last heard, and since when the source
 has listened without a break), which the serving side's table fills in one process; the boot
 proof reaches a node through another, `boot::BootRelay`, which the serving code's links fill, so
-that the boot proof's code names no link.
+that the boot proof's code names no link. Since S2-6a the serving code runs on a value of its own
+too (`torngat_controller::Serving`: the serving handle, the liveness table, the links, uploads,
+the leader, `Current`, the cluster uid and the control protocol numbers), not the controller:
+the control service and the clean-up of uploads are given it (the node index, the `Sync`
+streams and the join endpoint already took only a handle); it holds no store, no key, no CA and
+no boot proof, and is built from a handle of either form (`Serving::new`). In one process the
+`Controller` holds it, reads its fields as its own and converts into it. The re-signing of the
+node's own certificate with the CA left the server certificates' renewer: it is a task of the
+controller program's own (`own_certs::OwnNode::run`).
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1633,8 +1641,9 @@ operations not built yet had, with the pull request that removes it: none since 
 removed the accessor), and `the_serving_program_names_no_key_and_no_store_file` (since S2-3c:
 no serving function reaches the store itself, the accessor is named nowhere, no method of `Seam`
 answers the store or Raft, and the serving files name no key, key holder, CA or store file but
-what it lists until S2-6: the `Controller` value in the control service and in the clean-up of
-uploads, `OwnNode` and `pki` in the server certificates' renewer). The handle has no `raft()`: the node index and the `Sync`
+what it lists until S2-6: `pki` in the server certificates' renewer, until S2-6e; the
+`Controller` value in the control service and in the clean-up of uploads, and `OwnNode` in the
+renewer, went with S2-6a). The handle has no `raft()`: the node index and the `Sync`
 streams read Raft's view through `Seam::view` (this replica's id, the leader it knows, whether
 it votes, its group and progress, a wait for an applied index, and the changes). The lists of
 the planned seam are the step 2 spec's; the scan shows where the code differs from them:

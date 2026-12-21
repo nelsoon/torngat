@@ -2134,18 +2134,13 @@ fn reaching_the_store(serving: &[(&(String, String), &Site)]) -> Vec<String> {
 }
 
 /// What the serving files still name until a later pull request of step 2 removes it: (file,
-/// word, that pull request). Until S2-6 takes the serving program out of the controller's process,
-/// the control service holds the `Controller` value (its store, CA and platform key in it) and the
-/// server certificates' renewer the controller program's `OwnNode` (the CA and the store), and
-/// keeps its own keys in `pki/`, beside the CA's, until S2-6 moves them to the serving program's
-/// directory (spec-144-step2 8.2); the clean-up of the uploads reads the images through the
-/// `Controller` value it is given (docs/SECURITY-NOTES.md, the three programs).
-const SERVING_NAMES_UNTIL: &[(&str, &str, &str)] = &[
-    ("crates/controller/src/service.rs", "Controller", "S2-6"),
-    ("crates/controller/src/uploads.rs", "Controller", "S2-6"),
-    ("crates/torngatd/src/certs.rs", "OwnNode", "S2-6"),
-    ("crates/torngatd/src/certs.rs", "pki", "S2-6"),
-];
+/// word, that pull request). The server certificates' renewer keeps its own keys in `pki/`,
+/// beside the CA's, until S2-6 (S2-6e) moves them to the serving program's directory
+/// (spec-144-step2 8.2). Since S2-6a the control service and the clean-up of uploads hold the
+/// serving code's own value (`Serving`), not the `Controller`, and the node's own certificate is
+/// re-signed apart from the renewer (docs/SECURITY-NOTES.md, the three programs).
+const SERVING_NAMES_UNTIL: &[(&str, &str, &str)] =
+    &[("crates/torngatd/src/certs.rs", "pki", "S2-6")];
 
 /// The words of `t` (code without comments and tests) that name a key, a holder of a key or of the
 /// store, the CA, or the store's or the keys' files: `torngat_keys`, `PlatformKey`, `platform_key`;
