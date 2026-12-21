@@ -29,13 +29,14 @@ node; without them no update can be made.
 ## A controller whose services wait for a read tries again within seconds
 
 - A controller whose services could not start because a read could not be made yet (its copy of the member records
-  not read yet after a restart, or a leading controller that did not answer in time) tries again 1 second later,
-  then 2, then every 4 seconds, instead of every 30 seconds. A refusal by the leading controller still waits
+  not read yet after a restart, a leading controller that did not answer in time, or none known after 30 seconds)
+  tries again 1 second later, then 2, then every 4 seconds, instead of every 30 seconds. A refusal by the leading controller still waits
   30 seconds. A controller restarted or joined no longer runs as a plain node for half a minute for nothing.
 - A controller being removed while it leads hands leadership to a voter whose node reports that it runs the
   controller's services before one whose services have not started yet, within the same group (caught up and
   answering, or only answering). A new leader whose services had not started served no API and no control endpoint
-  until they did.
+  until they did. A node now reports at once that its controller's services stopped or started, not at its next
+  minute's look.
 
 ## Provider network addresses are kept apart from the network (breaking)
 

@@ -1931,7 +1931,9 @@ impl std::error::Error for Ended {}
 /// What follows a start of the controller's services that failed with an error.
 #[derive(Debug, PartialEq, Eq)]
 enum AfterStart {
-    /// [`NotYet`]: tried again after [`START_RETRY`].
+    /// [`NotYet`]: tried again after [`start_wait`]: soon ([`START_SOON`], doubling up to
+    /// [`START_SOON_MAX`]) after a read not made now or no leader known, [`START_RETRY`] after
+    /// anything else.
     Retry,
     /// [`Ended`]: never tried again in this run.
     Ended,
@@ -1947,6 +1949,16 @@ fn after_start(e: &(dyn std::error::Error + Send + Sync + 'static)) -> AfterStar
     } else {
         AfterStart::Fatal
     }
+}
+
+/// The start error when no leader became known within [`leader_known`]'s wait (`e`, logged): a
+/// read with no leader ([`ReadError::NoLeader`](torngat_peer::read::ReadError::NoLeader)), so
+/// tried again soon ([`START_SOON`]), as a quorum come back is not waited for 30 s more (#564).
+fn leader_not_known(
+    e: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    tracing::debug!(error = %e, "no leader known within the wait for one");
+    not_yet(Box::new(torngat_peer::read::ReadError::NoLeader))
 }
 
 /// How long a controller waits after `e`, a start of its services to try again
@@ -2100,8 +2112,8 @@ impl Ending<'_> {
 /// `run` on a controller (the first one, or a voter: `node.json`'s role is the controller's). The
 /// node's own agent first, and what the controller tells this node of its membership (a voter
 /// leaves only when its membership ends: [`member::follow_as_controller`]); then its store and peer
-/// listener, kept up for the whole run; then the controller's services, tried again every
-/// [`START_RETRY`] while they cannot start for a reason of the cluster's ([`NotYet`]: no leader
+/// listener, kept up for the whole run; then the controller's services, tried again (after
+/// [`start_wait`]) while they cannot start for a reason of the cluster's ([`NotYet`]: no leader
 /// known, a read behind the leader's read index cannot be made): meanwhile the node runs as a plain
 /// node, takes its leave, and its store keeps taking part in Raft. When the cluster says that its
 /// membership is over ([`Ended`]) they are not tried again. Any other start error ends the daemon.
@@ -2750,7 +2762,7 @@ async fn start_services(
             "the store is not initialized: this is not a controller that was set up".into(),
         );
     }
-    leader_known(&store).await.map_err(not_yet)?;
+    leader_known(&store).await.map_err(leader_not_known)?;
     own_membership(wired, m.id).await?;
     // The administrator keys, the TPM vendor roots and the cluster level are read from the store
     // from here on: on this replica, behind the leader's read index (this controller may not lead).
@@ -6193,9 +6205,10 @@ mod tests {
     /// little later each time, at most [`START_SOON_MAX`] apart: the member records not read yet
     /// on this replica (its roster before its first read: the lab's "the member records cannot be
     /// read now", which held a hand-over's target without services for 30 s), no leader known to
-    /// the read, a leader that did not answer in time or answered `UNAVAILABLE` (its gate cannot
-    /// read its records now, or the transport could not reach it). A refusal by the leader, and a
-    /// start that waits on anything else, still wait [`START_RETRY`].
+    /// the read or within the wait for one ([`leader_not_known`]: a quorum lost for long), a leader
+    /// that did not answer in time or answered `UNAVAILABLE` (its gate cannot read its records now,
+    /// or the transport could not reach it). A refusal by the leader, and a start that waits on
+    /// anything else, still wait [`START_RETRY`].
     #[test]
     fn a_read_not_made_now_at_start_is_tried_again_within_a_second() {
         use torngat_peer::auth::Refusal;
@@ -6235,6 +6248,11 @@ mod tests {
                 assert_eq!(start_wait(&*e, n), START_RETRY, "{e}");
             }
         }
+        // No leader known within the wait for one (after a long loss of quorum): as a read with
+        // no leader.
+        let waited = leader_not_known("timeout after 30s when a leader known".into());
+        assert_eq!(after_start(&*waited), AfterStart::Retry);
+        assert_eq!(start_wait(&*waited, 0), secs(1));
         // A start that waits on something other than a read: as before too.
         let unreadable = not_yet("this controller's member record cannot be read".into());
         assert_eq!(start_wait(&*unreadable, 0), START_RETRY);

@@ -515,13 +515,44 @@ async fn may_promote(
     }))
 }
 
-/// Whether `record`'s node reports that it runs the controller's services
-/// (`status.runs_controller`, the node's word): false when its node record is not there or does
-/// not decode.
-async fn runs_services(store: &Store, record: &Record) -> Result<bool, ReconcileError> {
-    let node: Option<torngat_api::node::Node> =
-        read(store, &crate::keys::node(&record.node)?).await?;
-    Ok(node.is_some_and(|n| n.status.runs_controller == Some(true)))
+/// The voters other than this leader (`store`'s) whose node reports that it runs the controller's
+/// services (`status.runs_controller`, the node's word), as [`demotion`] takes them for its
+/// hand-over (#564). Read only while this leader's own record in `members` is `removing`: empty,
+/// with nothing read, otherwise. A preference's input, never a filter: a node record that is not
+/// there, does not decode or cannot be read counts as not running them (logged at debug), and
+/// never fails the pass.
+pub async fn hand_over_serving(
+    store: &Store,
+    members: &Members,
+    raft: &RaftView,
+) -> BTreeSet<NodeId> {
+    let leader = store.id();
+    let mut serving = BTreeSet::new();
+    if !members
+        .records()
+        .any(|(id, r)| id == leader && r.state == MemberState::Removing)
+    {
+        return serving;
+    }
+    for (id, r) in members.records() {
+        if id == leader || !raft.voters.contains(&id) {
+            continue;
+        }
+        let node = match crate::keys::node(&r.node) {
+            Ok(k) => read::<torngat_api::node::Node>(store, &k).await,
+            Err(e) => Err(e.into()),
+        };
+        match node {
+            Ok(Some(n)) if n.status.runs_controller == Some(true) => {
+                serving.insert(id);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(member = id, error = %e,
+                "a voter's node record cannot be read: it counts as not running the \
+                 controller's services for the hand-over"),
+        }
+    }
+    serving
 }
 
 /// [`may_join`]'s checks, with the level gate when `level`; the node record when they pass.
@@ -694,19 +725,7 @@ pub async fn reconcile_once(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = waits;
     let mut steps = plan(&members, &raft, |id, _| joinable.contains(&id));
-    // Whose node reports that it runs the controller's services, read only while this leader's
-    // own record is `removing` (its hand-over's target, #564).
-    let mut serving = BTreeSet::new();
-    if members
-        .records()
-        .any(|(id, r)| id == store.id() && r.state == MemberState::Removing)
-    {
-        for (id, r) in members.records() {
-            if id != store.id() && raft.voters.contains(&id) && runs_services(store, r).await? {
-                serving.insert(id);
-            }
-        }
-    }
+    let serving = hand_over_serving(store, &members, &raft).await;
     let refused = match demotion(&members, &raft, store.id(), |id| serving.contains(&id)) {
         Some(Ok(step)) if !steps.iter().any(|s| s.changes_raft()) => {
             steps.push(step);
