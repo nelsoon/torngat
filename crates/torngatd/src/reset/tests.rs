@@ -1653,15 +1653,16 @@ fn a_reset_with_a_controller_address_forgets_the_list() {
 /// Changed by S1-6b fix round 1 (B1; before: its real leave guard allowed the end within 10 s).
 /// Its leave guard holds the end: removed while it was stopped, its replica knows no leader (the
 /// leader took it out of Raft meanwhile), its record is never read `removed` and the leader never
-/// refuses it, so it has no evidence (the open question Q10-2 of #144). It passed before only on
+/// refuses it, so it has no evidence (question Q10-2 of #144). It passed before only on
 /// "out of the committed membership as a voter", which a controller member that is still a
 /// learner always is: the false evidence B1 removes (a live one recorded it too). The end itself
 /// is then shown with an open guard, as the test of what a leave does. Renamed in fix round 3
 /// (was `a_controller_member_removed_while_stopped_leaves_once_started_again`).
 ///
-/// The leader's listener here takes no former address, so that nothing gives it evidence; a
-/// voter's refuses it as removed (Q10-2 a′: `meeting::tests`,
-/// `a_member_removed_while_stopped_gets_its_evidence_from_a_voter`).
+/// The leader's listener here takes no former address, so that nothing gives it evidence. A
+/// voter's listener refuses it as removed (Q10-2 a′: `meeting::tests`,
+/// `a_member_removed_while_stopped_gets_its_evidence_from_a_voter`), except while a recovery's old
+/// voter has not left or its record is void: there a member is held as it is here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_controller_member_removed_while_stopped_is_held_without_evidence_and_leaves_with_it() {
     let mut r = Renewal::with(false).await;
