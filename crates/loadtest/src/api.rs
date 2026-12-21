@@ -1,8 +1,15 @@
 //! A small client of the real API: HTTP/1.1 over TLS, the server verified as `api.torngat`
 //! against the cluster CA, the client authenticated with the administrator's key file
 //! (`torngat admin-key new`; never printed). Connections are kept open and reused.
+//!
+//! It is given one address or more (`--api`, repeated: each controller's). A call goes to the
+//! address that served the last one; if it cannot connect there, or is answered with a redirect
+//! (`307`: that controller does not lead), it tries the next address, never the redirect's
+//! `Location`. A call served that way is counted and timed as `api.<what>.moved`, apart from
+//! `api.<what>`, so that those keep the timings of a leader's own answers.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,25 +27,54 @@ use uuid::Uuid;
 use crate::check::ApiView;
 use crate::stats::Stats;
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an address may take to answer a request sent to it (the whole answer, its body
+/// included): a request at a controller that hangs fails there, and the next call starts at the
+/// next address. Short in this crate's tests.
+const ANSWER_WITHIN: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(60)
+};
+/// The longest a call may take in all, above the bounds per address: a backstop. A call it ends
+/// does not move to the next address.
+const BACKSTOP: Duration = Duration::from_secs(120);
+/// How long a connection to one address may take (TCP, TLS, HTTP): an address that takes it and
+/// never answers (a controller stopped mid-way) is left for the next.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most reads and writes of an object that changed in between (as the CLI's `RMW_TRIES`).
 const RMW_TRIES: u32 = 4;
 
+/// One HTTP/1.1 connection's sending side.
+type Sender = SendRequest<Full<Bytes>>;
+
 #[derive(Clone)]
 pub struct Api {
-    addr: String,
+    addrs: Arc<[String]>,
+    /// The address that served the last call: the next starts there.
+    current: Arc<AtomicUsize>,
     tls: tokio_rustls::TlsConnector,
-    idle: Arc<Mutex<Vec<SendRequest<Full<Bytes>>>>>,
+    /// Idle connections, per address.
+    idle: Arc<[Mutex<Vec<Sender>>]>,
     stats: Arc<Stats>,
 }
 
-/// Its address only: never the key.
+/// Its addresses only: never the key.
 impl std::fmt::Debug for Api {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Api")
-            .field("addr", &self.addr)
+            .field("addrs", &self.addrs)
             .finish_non_exhaustive()
     }
+}
+
+/// Why a call was not served at one address.
+enum Miss {
+    /// Not there: no connection could be made, or a redirect (that controller does not lead).
+    /// The next address is tried.
+    Elsewhere(ApiError),
+    /// Its answer, or an error once the request may have been sent: not tried elsewhere (it
+    /// may have been done).
+    Failed(ApiError),
 }
 
 /// An API answer that is not a success: its status (0 without one) and text.
@@ -58,10 +94,11 @@ fn local(e: impl std::fmt::Display) -> ApiError {
 }
 
 impl Api {
-    /// The API at `addr` (`host:port`), trusting only the CA certificate in `ca_file`, as the
-    /// administrator whose key file (certificate, then key, PEM) is `key_file`.
+    /// The API at `addrs` (`host:port` each, tried in turn), trusting only the CA certificate
+    /// in `ca_file`, as the administrator whose key file (certificate, then key, PEM) is
+    /// `key_file`.
     pub fn new(
-        addr: &str,
+        addrs: &[String],
         ca_file: &Path,
         key_file: &Path,
         stats: Arc<Stats>,
@@ -91,18 +128,46 @@ impl Api {
             .with_client_auth_cert(vec![cert], key)
             .map_err(|e| format!("{}: {e}", key_file.display()))?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        if addrs.is_empty() {
+            return Err("no API address".into());
+        }
         Ok(Self {
-            addr: addr.to_owned(),
+            addrs: addrs.into(),
+            current: Arc::default(),
             tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
-            idle: Arc::default(),
+            idle: addrs.iter().map(|_| Mutex::default()).collect(),
             stats,
         })
     }
 
-    async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, ApiError> {
-        let tcp = tokio::net::TcpStream::connect(&self.addr)
+    /// A connection to address `at` ready to send: an idle one, or (none, or one that is no
+    /// longer ready) a new one, within [`CONNECT_TIMEOUT`].
+    async fn ready(&self, at: usize) -> Result<Sender, ApiError> {
+        let idle = self.idle[at]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        if let Some(mut s) = idle
+            && s.ready().await.is_ok()
+        {
+            return Ok(s);
+        }
+        let mut s = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(&self.addrs[at]))
             .await
-            .map_err(local)?;
+            .map_err(|_| local("connection timed out"))??;
+        s.ready().await.map_err(local)?;
+        Ok(s)
+    }
+
+    /// Whether every idle connection to address `at` is closed, none at all included (tests).
+    #[cfg(test)]
+    fn idle_closed(&self, at: usize) -> bool {
+        let idle = self.idle[at].lock().unwrap_or_else(PoisonError::into_inner);
+        idle.iter().all(|s| s.is_closed())
+    }
+
+    async fn connect(&self, addr: &str) -> Result<Sender, ApiError> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.map_err(local)?;
         let name = ServerName::try_from(torngat_pki::API_NAME).map_err(local)?;
         let tls = self.tls.connect(name, tcp).await.map_err(local)?;
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
@@ -112,7 +177,8 @@ impl Api {
         Ok(sender)
     }
 
-    /// Sends a request and times it as `api.<what>`; the body of a success.
+    /// Sends a request and times it as `api.<what>`, or as `api.<what>.moved` (also counted)
+    /// when the address that served the last call did not serve it; the body of a success.
     pub async fn call(
         &self,
         what: &str,
@@ -121,66 +187,115 @@ impl Api {
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
         let started = Instant::now();
-        let r = tokio::time::timeout(TIMEOUT, self.send(method, path, body))
+        let r = tokio::time::timeout(BACKSTOP, self.send_any(method, path, body))
             .await
             .unwrap_or_else(|_| Err(local("timed out")));
         match &r {
-            Ok(_) => self.stats.time(&format!("api.{what}"), started.elapsed()),
+            Ok((_, false)) => self.stats.time(&format!("api.{what}"), started.elapsed()),
+            Ok((_, true)) => {
+                let moved = format!("api.{what}.moved");
+                self.stats.count(&moved);
+                self.stats.time(&moved, started.elapsed());
+            }
             Err(e) => self.stats.count(&format!("api.{what}.err.{}", e.0)),
         }
-        r
+        r.map(|(body, _)| body)
     }
 
-    async fn send(
+    /// Sends the request to each address in turn from the current one, until one serves it (or
+    /// fails it where it was sent); its body, and whether it moved to another address.
+    async fn send_any(
         &self,
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
-    ) -> Result<Vec<u8>, ApiError> {
+    ) -> Result<(Vec<u8>, bool), ApiError> {
+        let json = body.is_some();
+        let body = Bytes::from(body.unwrap_or_default());
+        let first = self.current.load(Ordering::Relaxed);
+        let mut last = None;
+        for k in 0..self.addrs.len() {
+            let at = (first + k) % self.addrs.len();
+            match self
+                .send(at, method.clone(), path, json, body.clone())
+                .await
+            {
+                Ok(b) => {
+                    if k > 0 {
+                        self.current.store(at, Ordering::Relaxed);
+                    }
+                    return Ok((b, k > 0));
+                }
+                Err(Miss::Failed(e)) => {
+                    // Never sent again (it may have been done). A connection lost there: the
+                    // next call starts at the next address; an answer: here.
+                    let next = if e.0 == 0 {
+                        (at + 1) % self.addrs.len()
+                    } else {
+                        at
+                    };
+                    self.current.store(next, Ordering::Relaxed);
+                    return Err(e);
+                }
+                Err(Miss::Elsewhere(e)) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| local("no API address")))
+    }
+
+    async fn send(
+        &self,
+        at: usize,
+        method: Method,
+        path: &str,
+        json: bool,
+        body: Bytes,
+    ) -> Result<Vec<u8>, Miss> {
+        fn failed(e: impl std::fmt::Display) -> Miss {
+            Miss::Failed(local(e))
+        }
         let mut req = Request::builder()
             .method(method)
             .uri(path)
             .header(HOST, "api.torngat");
-        if body.is_some() {
+        if json {
             req = req.header(CONTENT_TYPE, "application/json");
         }
-        let req = req
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(local)?;
-        let idle = self
-            .idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop();
-        let mut sender = match idle {
-            Some(s) if !s.is_closed() => s,
-            _ => self.connect().await?,
+        let req = req.body(Full::new(body)).map_err(failed)?;
+        let pool = &self.idle[at];
+        // Nothing sent yet: another address may serve it.
+        let mut sender = self.ready(at).await.map_err(Miss::Elsewhere)?;
+        // Once sent it is never sent again: an answer that does not come in time is a failure
+        // here, and the next call starts at the next address.
+        let answer = async {
+            let resp = sender.send_request(req).await.map_err(failed)?;
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.map_err(failed)?.to_bytes();
+            Ok((status, bytes))
         };
-        sender.ready().await.map_err(local)?;
-        let resp = sender.send_request(req).await.map_err(local)?;
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.map_err(local)?.to_bytes();
+        let (status, bytes) = tokio::time::timeout(ANSWER_WITHIN, answer)
+            .await
+            .map_err(|_| failed("timed out"))??;
         if !sender.is_closed() {
-            self.idle
-                .lock()
+            pool.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(sender);
         }
         if status.is_success() {
             Ok(bytes.to_vec())
         } else if status == http::StatusCode::TEMPORARY_REDIRECT {
-            // Not followed: the timings are of the controller given.
-            Err(ApiError(
+            // Not followed: the next address given is tried.
+            Err(Miss::Elsewhere(ApiError(
                 status.as_u16(),
-                "this controller does not lead: give the leader's API (`torngat member list` \
-                 shows it)"
+                "no controller given leads: give every controller's API (`torngat member list` \
+                 shows them)"
                     .into(),
-            ))
+            )))
         } else {
-            Err(ApiError(
+            Err(Miss::Failed(ApiError(
                 status.as_u16(),
                 String::from_utf8_lossy(&bytes).chars().take(300).collect(),
-            ))
+            )))
         }
     }
 
@@ -293,4 +408,167 @@ struct Meta {
 #[derive(Deserialize, Default)]
 struct Status {
     node: Option<String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::fake::{ApiFake, Pki, api};
+
+    /// The CA and admin key files of `pki`, and an API client of `addrs` with its stats.
+    fn client(pki: &Pki, addrs: &[std::net::SocketAddr]) -> (Api, Arc<Stats>) {
+        let dir = std::env::temp_dir().join(format!("loadtest-api-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ca, key) = pki.admin_files(&dir);
+        let stats = Arc::new(Stats::default());
+        let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+        let api = Api::new(&addrs, &ca, &key, stats.clone()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (api, stats)
+    }
+
+    /// #156, Q455 a (option b): a call tries the next address where it cannot connect or is
+    /// redirected, never the redirect's target; served elsewhere, it is counted and timed as
+    /// moved, and the calls after it go straight to the address that served it, timed as the
+    /// leader's own.
+    #[tokio::test]
+    async fn a_call_moves_to_the_next_address_and_is_timed_apart() {
+        let pki = Pki::new();
+        // Nothing listens there.
+        let closed = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let (follower, redirected) = api(&pki, ApiFake::Redirect).await;
+        let (leader, served) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[closed, follower, leader]);
+        let (lost, lost_stats) = client(&pki, &[closed, follower]);
+        assert_eq!(
+            api.call("get", Method::GET, "/x", None).await.unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            api.call("get", Method::GET, "/x", None).await.unwrap(),
+            b"{}"
+        );
+        assert_eq!(redirected.load(Ordering::SeqCst), 1);
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+        let phase = stats.rotate("next");
+        assert_eq!(phase.counts.get("api.get.moved"), Some(&1));
+        assert_eq!(phase.hists["api.get.moved"].count, 1);
+        assert_eq!(
+            phase.hists["api.get"].count, 1,
+            "only the leader's own answer"
+        );
+        // No address leads: the call fails with the redirect, never followed, and is not timed.
+        let e = lost.call("get", Method::GET, "/x", None).await.unwrap_err();
+        assert_eq!(e.0, 307);
+        assert_eq!(redirected.load(Ordering::SeqCst), 2);
+        let phase = lost_stats.rotate("next");
+        assert_eq!(phase.counts.get("api.get.err.307"), Some(&1));
+        assert!(phase.hists.is_empty(), "{:?}", phase.hists.keys());
+    }
+
+    /// A request whose connection is lost once sent is never sent again elsewhere (it may have
+    /// been done): an error, and the next call starts at the next address.
+    #[tokio::test]
+    async fn a_request_lost_once_sent_is_not_sent_again() {
+        let pki = Pki::new();
+        let (lost, dropped) = api(&pki, ApiFake::Drop).await;
+        let (leader, served) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[lost, leader]);
+        let e = api.call("get", Method::GET, "/x", None).await.unwrap_err();
+        assert_eq!(e.0, 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(served.load(Ordering::SeqCst), 0, "not sent again");
+        api.call("get", Method::GET, "/x", None).await.unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        let phase = stats.rotate("next");
+        assert_eq!(phase.counts.get("api.get.err.0"), Some(&1));
+        assert_eq!(
+            phase.counts.get("api.get.moved"),
+            None,
+            "{:?}",
+            phase.counts
+        );
+        assert_eq!(phase.hists["api.get"].count, 1);
+    }
+
+    /// An address that takes the connection and never answers it is left within the connect
+    /// timeout for the next.
+    #[tokio::test]
+    async fn an_address_that_never_answers_is_left_in_time() {
+        let pki = Pki::new();
+        let (silent, _) = api(&pki, ApiFake::Hang).await;
+        let (leader, served) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[silent, leader]);
+        let started = Instant::now();
+        api.call("get", Method::GET, "/x", None).await.unwrap();
+        let took = started.elapsed();
+        assert!(
+            took >= CONNECT_TIMEOUT && took < 2 * CONNECT_TIMEOUT,
+            "{took:?}"
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.rotate("next").counts.get("api.get.moved"), Some(&1));
+    }
+
+    /// An idle connection that is no longer ready (the server closed it) is dropped and a new
+    /// one made to the same address: the call stays there. A regression guard for that stay, not
+    /// a test that failed first: the code before the change (`ed34524`, which skipped a closed
+    /// idle connection before `ready()`) passes it too.
+    #[tokio::test]
+    async fn a_closed_idle_connection_is_made_again_at_the_same_address() {
+        let pki = Pki::new();
+        let (leader, served) = api(&pki, ApiFake::ServeAndClose).await;
+        let (other, others) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[leader, other]);
+        api.call("get", Method::GET, "/x", None).await.unwrap();
+        // The server closed it; waited for until the client has seen it (no idle connection
+        // there that is still open; the server's own count would not say when the client sees
+        // it). The client may have seen it before keeping the connection: none is kept then.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !api.idle_closed(0) {
+            assert!(
+                Instant::now() < deadline,
+                "the idle connection was not seen closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        api.call("get", Method::GET, "/x", None).await.unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+        assert_eq!(others.load(Ordering::SeqCst), 0);
+        let phase = stats.rotate("next");
+        assert_eq!(phase.hists["api.get"].count, 2, "{:?}", phase.counts);
+        assert!(phase.counts.is_empty(), "{:?}", phase.counts);
+    }
+
+    /// A controller that takes the request and never answers (a leader that hangs): the call
+    /// fails there within its bound per address, is not sent again, and the next call starts at
+    /// the next address.
+    #[tokio::test]
+    async fn a_leader_that_never_answers_moves_the_next_call() {
+        let pki = Pki::new();
+        let (hung, taken) = api(&pki, ApiFake::Silent).await;
+        let (leader, served) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[hung, leader]);
+        let within = Duration::from_secs(5);
+        let first = tokio::time::timeout(within, api.call("get", Method::GET, "/x", None)).await;
+        assert!(matches!(first, Ok(Err(ApiError(0, _)))), "{first:?}");
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+        assert_eq!(served.load(Ordering::SeqCst), 0, "not sent again");
+        let second = tokio::time::timeout(within, api.call("get", Method::GET, "/x", None)).await;
+        assert!(matches!(second, Ok(Ok(_))), "{second:?}");
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        let phase = stats.rotate("next");
+        assert_eq!(
+            phase.counts.get("api.get.err.0"),
+            Some(&1),
+            "{:?}",
+            phase.counts
+        );
+        assert_eq!(phase.hists["api.get"].count, 1);
+    }
 }
