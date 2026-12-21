@@ -94,6 +94,15 @@ Precedents:
 6. Shell-script command injection needs a concrete path from untrusted input.
 7. MEDIUM only if obvious and concrete.
 
+## Weakened tests
+Do this before the output below. This section applies to test files, despite hard exclusion 8, and
+needs no exploit or confidence score. Look in the diff for a test removed or loosened: an assertion
+made weaker in place, a changed expected value, a widened timeout or tolerance, a loosened fixture
+or helper, or a removed check. If you find one, add the label with exactly
+`gh pr edit {PR} --add-label tests-weakened`, on its own. If you find none and the PR has the label
+(`gh pr view {PR}`), remove it with exactly `gh pr edit {PR} --remove-label tests-weakened`, on its
+own. Touch no other label. List what you found in the summary (Output).
+
 ## Output
 For each remaining finding, post one inline comment on the changed line with
 `mcp__github_inline_comment__create_inline_comment` (`confirmed: true`):
@@ -106,13 +115,5 @@ For each remaining finding, post one inline comment on the changed line with
 ```
 
 Then post one summary with `gh pr comment`: number of findings by severity, or "No
-high-confidence security findings." and which categories were relevant. Nothing else.
-
-## Weakened tests
-This section applies to test files, despite hard exclusion 8, and needs no exploit or confidence
-score. Look in the diff for a test removed or loosened: an assertion made weaker in place, a
-changed expected value, a widened timeout or tolerance, a loosened fixture or helper, or a removed
-check. If you find one, list it (file:line and why) in your summary comment, and add the label with
-exactly `gh pr edit {PR} --add-label tests-weakened`, on its own. If you find none and the PR has
-the label (`gh pr view {PR}`), remove it with exactly `gh pr edit {PR} --remove-label tests-weakened`,
-on its own. Touch no other label.
+high-confidence security findings." and which categories were relevant, and the weakened tests
+found under "Weakened tests" (file:line and why), if any. Nothing else.

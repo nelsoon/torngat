@@ -142,6 +142,8 @@ check "job: tests-change-approved by someone else" fail "$(gate test-integrity t
 check "job: tests-change-approved, last added by someone else" fail \
   "$(gate test-integrity tests-change-approved "tests-change-approved owner,tests-change-approved claude[bot]")"
 check "job: tests-change-approved event but no label (removed)" fail "$(gate test-integrity "" "tests-change-approved owner")"
+check "job: tests-weakened and the script fails: both messages show" fail-label-script \
+  "$(gate test-integrity tests-weakened "tests-weakened claude[bot]")$(grep -q 'security review found a weakened test' "$tmp/out" && echo -label)$(grep -q 'If intended, the owner adds' "$tmp/out" && echo -script)"
 pr "clean" 'echo b >>docs/x.md'
 check "job: a clean change" pass "$(gate test-integrity "" "")"
 # tests-weakened, the security review's finding: fails until the owner approves.

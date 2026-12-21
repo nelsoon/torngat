@@ -1,7 +1,8 @@
 # Risk review (writes the PR risk block and a risk:* label) and security review.
 # Runs only for PRs from this repository: fork PRs get no secrets on pull_request, and
 # pull_request_target is never used (PR content can attempt prompt injection).
-# Advisory: findings are comments; the merge gate is risk-gate in test-integrity.yml.
+# Advisory: findings are comments; the merge gates are in test-integrity.yml (risk-gate reads the
+# risk:* label; test-integrity fails on the security review's tests-weakened label, the exception).
 # The jobs do not load the project's .claude/settings.json (--setting-sources user): its "ask"
 # rules (gh pr edit) are refusals when nobody can answer. --permission-mode dontAsk makes
 # --allowedTools the limit: the action would otherwise start Claude in auto mode (at the pinned
