@@ -126,6 +126,10 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   (`Leader::start` in `crates/torngatd/src/reset/tests.rs`). A standby whose removal the restarted leader committed
   before the standby had connected again was never refused as removed there, so its leave guard
   held its leave for good and no new member was made.
+- A `flock` belongs to every copy of the descriptor it was taken on, and a process started by
+  another test's thread has such a copy until it executes its program: a state directory let go
+  only by closing it could be busy for its next holder. `torngatd`'s lock is unlocked when it is
+  dropped (`Held` in `crates/torngatd/src/main.rs`), not only closed.
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
