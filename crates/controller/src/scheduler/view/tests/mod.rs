@@ -1752,6 +1752,35 @@ async fn the_hold_counts_from_the_liveness_source_s_opening() {
     ctl.store.shutdown().await.unwrap();
 }
 
+/// #144 S2-8a (spec-144-s2-8 S10, the S2-4c review's case; fails first: the hold kept the opening
+/// it saw at the lead's first confirmation and moved only to one seen later, so an opening read at
+/// that confirmation and later than the leader's clock was never counted): the source opened at
+/// 5 s while the lead is first confirmed at 0 (a source that opened again between the two reads,
+/// or one fed from another program). n1 heard at 2 s, before the opening, is not heard since it:
+/// nothing is placed, and the hold counts from the opening.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hold_counts_from_an_opening_later_than_the_lead_s_first_confirmation() {
+    let s = |n| Duration::from_secs(n);
+    let (_dir, st) = store().await;
+    let mut ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    let t0 = Instant::now();
+    let source = crate::OpenedAt::new(&ctl.live, Some(t0 + s(5)));
+    ctl.sched.live = source.clone();
+    ctl.live.touch_at(node_uid("n1"), t0 + s(2));
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0, "n1 not heard since");
+    assert_eq!(
+        ctl.scheduler_state(),
+        waiting(t0 + s(5)),
+        "since the opening"
+    );
+    assert_eq!(on(&ctl, "a").await, None);
+    ctl.live.touch_at(node_uid("n1"), t0 + s(6));
+    assert_eq!(loop_pass(&ctl, t0 + s(6)).await.unwrap(), 1);
+    ctl.store.shutdown().await.unwrap();
+}
+
 /// #144 S2-4c (spec-144-s2-4 5.1 and 7, "the liveness source broke"): while the liveness source
 /// cannot tell since when it listens, the hold holds, past its time too, and the reachability
 /// pass writes nothing; once it answers again, the hold counts from its new opening (a node heard
@@ -1986,7 +2015,10 @@ async fn the_hold_waits_only_for_nodes_that_take_instances() {
     );
     // A second controller of the same store, a node that takes instances not heard: it holds.
     put_node_as(&ctl, "n2", compute, "active", active).await;
-    let other = controller_of(ctl.store.clone()).with_placement_hold(HOLD);
+    let mut other = controller_of(ctl.store.clone()).with_placement_hold(HOLD);
+    // Its table was made after t0: a source opened at t0, as a controller's table is opened
+    // before its first lead (#144 S2-8a: a later opening restarts the hold).
+    other.sched.live = crate::OpenedAt::new(&other.live, Some(t0));
     other.live.touch_at(node_uid("n1"), t0);
     put_instance(&ctl, "b", instance("b", None, &[])).await;
     assert_eq!(loop_pass(&other, t0).await.unwrap(), 0);

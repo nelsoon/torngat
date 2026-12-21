@@ -26,7 +26,7 @@ use torngat_seam::Fence;
 use torngat_store::{LeadToken, MAX_LIST, StoreError};
 use uuid::Uuid;
 
-use crate::Sched;
+use crate::{Sched, listening_since};
 use crate::disks::{self, World};
 #[cfg(test)]
 use crate::keys;
@@ -385,7 +385,7 @@ async fn pass_counted(
         }
     };
     let confirmed = Instant::now();
-    if memory.confirmed(&lead, clock(), s.live.since()) {
+    if memory.confirmed(&lead, clock()) {
         restart_counts(&mut memory);
     }
     let number = settled_view(s, &lead, index, &mut memory, clock).await?;
@@ -442,9 +442,10 @@ async fn pass_counted(
 /// the hold ago. Since when it holds, if it does. It delays placements, never widens them.
 ///
 /// The lead's start is the later of its first confirmation and the liveness source's opening
-/// (`listening_since`, #144 S2-4c, owner's decision Q311 a): an opening seen at that confirmation
-/// is never later than it, so only one seen since, later, starts the hold again from the later of
-/// the two; while the source cannot tell, the hold holds.
+/// (`listening_since`, #144 S2-4c, owner's decision Q311 a), the one form of the rule the
+/// reachability pass counts its minute by: an opening later than the hold's start, whenever it is
+/// read (at the lead's first confirmation too: #144 S2-8a, the S2-4c review's case), starts the
+/// hold again from it; while the source cannot tell, the hold holds.
 fn held(
     s: &Sched,
     memory: &mut Memory,
@@ -470,12 +471,11 @@ fn held(
             "the liveness source tells again since when it listens: the hold counts from it"
         );
     }
-    if lead.opened.is_none_or(|seen| opened > seen) {
-        lead.opened = Some(opened);
-        // The later of the two: only a later start restarts it.
-        if opened > hold.since {
-            *hold = view::Hold::new(opened);
-        }
+    // The later of the two: only a later start restarts it.
+    if let Some(from) = listening_since(Some(hold.since), Some(opened))
+        && from > hold.since
+    {
+        *hold = view::Hold::new(from);
     }
     if hold.is_over() {
         return None;
