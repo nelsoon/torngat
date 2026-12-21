@@ -1,7 +1,8 @@
 # Risk review (writes the PR risk block and a risk:* label) and security review.
 # Runs only for PRs from this repository: fork PRs get no secrets on pull_request, and
 # pull_request_target is never used (PR content can attempt prompt injection).
-# Advisory: findings are comments; the merge gate is risk-gate in test-integrity.yml.
+# Advisory: findings are comments; the merge gates are in test-integrity.yml (risk-gate reads the
+# risk:* label; test-integrity fails on the security review's tests-weakened label, the exception).
 # The jobs do not load the project's .claude/settings.json (--setting-sources user): its "ask"
 # rules (gh pr edit) are refusals when nobody can answer. --permission-mode dontAsk makes
 # --allowedTools the limit: the action would otherwise start Claude in auto mode (at the pinned
@@ -91,8 +92,11 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           prompt: ${{ steps.prompt.outputs.prompt }}
+          # The two label rules are exact: add tests-weakened (a weakened test found) or remove it
+          # (none found); no other label. test-integrity fails while it is on the PR, unless the
+          # owner adds tests-change-approved.
           claude_args: >-
             --setting-sources user
             --max-turns 40
             --permission-mode dontAsk
-            --allowedTools "Read,Grep,Glob,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),mcp__github_inline_comment__create_inline_comment"
+            --allowedTools "Read,Grep,Glob,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh pr edit ${{ github.event.pull_request.number }} --add-label tests-weakened),Bash(gh pr edit ${{ github.event.pull_request.number }} --remove-label tests-weakened),mcp__github_inline_comment__create_inline_comment"
