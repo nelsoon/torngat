@@ -53,7 +53,9 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 
 - A replica that just became leader may lose the election's aftermath to another one, and refuses
   a membership change until an entry of its term is committed: a test acts on a leader once it has
-  committed a write (`settle` in the store's tests, `settled_leader` in the controller's).
+  committed a write (`settle` in the store's tests, `settled_leader` in the controller's and the
+  members'). A confirmation of that leader with a short bound waits for the same first entry
+  (`a_cut_off_leader_is_not_confirmed`).
 - A bound shorter than the store's, given to a store handle to make a step time out, applies to
   that handle only: the test's own writes and reads go through a handle with the store's bounds.
 - A window asserted "not before" a bound is measured from the instant the code measures it from
