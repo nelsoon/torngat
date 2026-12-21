@@ -277,9 +277,7 @@ async fn down(
         use v1::hears::Message;
         send(&tx, marker(Message::Opening(v1::Unit {})), within).await?;
         let (all, mut mark) = table.heard_after(0);
-        for chunk in all.chunks(MAX_NODES) {
-            send(&tx, batch(chunk), within).await?;
-        }
+        send_nodes(&tx, &all, within).await?;
         send(&tx, marker(Message::Opened(v1::Unit {})), within).await?;
         let mut every = tokio::time::interval(timing.batch_every);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

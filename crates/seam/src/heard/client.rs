@@ -69,13 +69,9 @@ impl Shared {
         };
     }
 
-    /// A batch of the call open, merged: each node's later time.
+    /// A batch of the call open, merged.
     fn merge(&self, nodes: Vec<(Uuid, Instant)>) {
-        let mut seen = self.seen();
-        for (id, at) in nodes {
-            let t = seen.heard.entry(id).or_insert(at);
-            *t = (*t).max(at);
-        }
+        merge(&mut self.seen().heard, nodes);
     }
 
     /// No call is open: it cannot tell.
@@ -86,7 +82,16 @@ impl Shared {
     }
 }
 
-/// Aborts the client's task when the last [`Listener`] is dropped.
+/// `nodes` merged into `table`: each node's later time.
+fn merge(table: &mut HashMap<Uuid, Instant>, nodes: Vec<(Uuid, Instant)>) {
+    for (id, at) in nodes {
+        let t = table.entry(id).or_insert(at);
+        *t = (*t).max(at);
+    }
+}
+
+/// Aborts a task when dropped: the client's, when the last [`Listener`] is dropped; a call's
+/// sending of states, when the call ends.
 #[derive(Debug)]
 struct Task(tokio::task::AbortHandle);
 
@@ -303,14 +308,7 @@ async fn call(
     let mut client = v1::heard_client::HeardClient::with_interceptor(channel, Naming);
     let (up, rx) = mpsc::channel(1);
     let resend = Arc::new(Notify::new());
-    let sending = tokio::spawn(states(state.clone(), up, resend.clone()));
-    struct Abort(tokio::task::JoinHandle<()>);
-    impl Drop for Abort {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _sending = Abort(sending);
+    let _sending = Task(tokio::spawn(states(state.clone(), up, resend.clone())).abort_handle());
     let mut down = match client.listen(ReceiverStream::new(rx)).await {
         Ok(r) => r.into_inner(),
         Err(s) => return ended_by(&s, false),
@@ -338,10 +336,7 @@ async fn call(
                 if opened {
                     shared.merge(nodes);
                 } else {
-                    for (id, at) in nodes {
-                        let t = table.entry(id).or_insert(at);
-                        *t = (*t).max(at);
-                    }
+                    merge(&mut table, nodes);
                 }
             }
             (Some(Message::Opened(_)), false, false) => {
