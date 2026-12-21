@@ -12,6 +12,8 @@ use torngat_proto::seam::{REPLACED, v1};
 use uuid::Uuid;
 
 use super::{Client, StoreError};
+use crate::relay::{BootRelay, IN_FLIGHT, RelayFailure, proved_to_wire};
+use crate::wire::Wire;
 
 /// How a relay or state call ended without a fault (#144 S2-6b).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,8 +35,6 @@ fn ended(client: &Client, status: &Status) -> Result<Ended, StoreError> {
         Err(client.lost(status))
     }
 }
-use crate::relay::{BootRelay, IN_FLIGHT, RelayFailure, proved_to_wire};
-use crate::wire::Wire;
 
 /// A request of the controller program on the relay, converted.
 enum Asked {

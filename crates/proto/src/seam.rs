@@ -30,7 +30,7 @@ use crate::codec::BoundedDecoder;
 /// of the last two with its fence, and whether a volume's key was destroyed); `Describe` names
 /// the caller on both sides (#144 S2-5d-3).
 /// 6: `Describe` gives the mode, the controller program's run and its release; every call names
-/// the run; the boot proof's relay (`Node.ProveBoot`) and the serving program's state, asked the
+/// the run; the boot proof's relay (`Relay.ProveBoot` on the wire; `Node.ProveBoot` in the operations list) and the serving program's state, asked the
 /// other way, on the serving socket only (#144 S2-6b).
 pub const SEAM_PROTOCOL: u32 = 6;
 
