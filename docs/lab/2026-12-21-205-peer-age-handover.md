@@ -40,8 +40,8 @@ their age were replaced at their next call and an idle one closed by its listene
 call and no election. Each hand-over moved leadership in 11 to 51 ms with no election timeout and
 no refused hand-over claim (`unordered_transfers` 0), and every removed member's connections were
 closed. Hand-over 4 showed that a hand-over may go to a member whose controller services are not
-running: the cluster then has no serving leader until those services start. The last step is run
-again once #564 is fixed.
+running: the cluster then has no serving leader until those services start. The last step was run
+again on the fix (below): the gap is gone.
 
 Notes:
 - No `past its age and grace` line on any controller during the soak: the idle connection went at
@@ -50,3 +50,20 @@ Notes:
   only in the samples.
 - `closed_connections` and `unordered_transfers` read from logs only: an exposed counter would
   make this check exact.
+
+## Retest of hand-over 4 on the #564 fix, 2026-12-21
+
+Commit: `ce9dce7c` (branch of #564: a start that waits for a read is tried again within seconds; a
+leader being removed prefers a voter whose node runs the controller's services). A new cluster of
+three controllers on the host image built from it, a label written through the API every 0.2 s.
+Each time, the follower with the lowest id (the one the earlier rule picked) had its controller
+program restarted, then the leader's role `controller` taken away.
+
+| Run | Removal after the restart | Result |
+|-----|---------------------------|--------|
+| A | 5.1 s | the restarted follower's first start failed (`the member records cannot be read now`, `retry_in=1s`) and its services ran 1.6 s after the restart; the hand-over (5.7 s after the restart) went to it, already serving: `handing leadership over` to `confirmed as the leader again` 256 ms; no write failed (slowest 86 ms) |
+| B | 0.13 s | the restarted follower's services not started yet (`retry_in=1s`); the hand-over went to **the other follower**, which ran them: `handing leadership over` to `becomes leader` 9 ms, `confirmed as the leader again` 83 ms; no gap without a serving leader; no write failed (slowest 226 ms); no election timeout |
+
+Seen in run B: the restarted follower's second start try met the hand-over (`not the leader` from
+the old leader) and waited 30 s (`retry_in=30s`) before its services ran. The cluster's leader
+served throughout; reported on #564.
