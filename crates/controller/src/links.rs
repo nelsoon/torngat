@@ -295,14 +295,30 @@ impl Links {
 }
 
 /// The relay of this process (#144 S2-4c): the request goes down the node's open `Requests`
-/// stream, the answer comes back as the node sent it.
+/// stream, the answer comes back as the node sent it. The serving program answers the
+/// controller program's relay across the seam with it too (#144 S2-6b,
+/// `torngat_seam::client::Client::serve_relay`).
 impl crate::boot::BootRelay for Links {
     fn prove<'a>(&'a self, node: Uuid, nonce: &'a [u8]) -> crate::boot::RelayFuture<'a> {
-        Box::pin(self.prove_boot(node, nonce))
+        Box::pin(async move { self.prove_boot(node, nonce).await.map_err(relay_failure) })
     }
 
-    fn stream_of(&self, node: Uuid) -> Option<u64> {
-        Links::stream_of(self, node)
+    fn stream_of(&self, node: Uuid) -> crate::boot::StreamFuture<'_> {
+        Box::pin(std::future::ready(Links::stream_of(self, node)))
+    }
+}
+
+/// A link's failure as the relay says it: the console's own refusals, which a boot proof's
+/// request never meets, as `Failed`.
+fn relay_failure(e: LinkError) -> crate::boot::RelayFailure {
+    use crate::boot::RelayFailure;
+    match e {
+        LinkError::NotConnected => RelayFailure::NotConnected,
+        LinkError::Busy => RelayFailure::Busy,
+        LinkError::NoAnswer => RelayFailure::NoAnswer,
+        LinkError::Failed | LinkError::Taken | LinkError::Full | LinkError::NoConsole => {
+            RelayFailure::Failed
+        }
     }
 }
 
