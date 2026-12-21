@@ -98,6 +98,15 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A write racing a clean-up that removes its directory can fail with `NotFound`: a test whose
   point is that nothing is left takes that failure as one outcome
   (`a_part_that_lands_after_the_delete_leaves_nothing`).
+- A test of what a cache answers while its copy is young gives that cache an age of its own, far
+  out of reach (`KeyCache::with_max_age` in `crates/apiserver/src/admin_keys.rs`), and checks
+  the production age with a second cache that it lets expire: two store writes between its reads
+  took more than the production second.
+- A writer that stands in for the controller beside a client's read-modify-write updates pauses
+  after each write it lands, longer while no update ends (`Statuses` in
+  `crates/apiserver/tests/api.rs`): an update's read-to-write grew past a fixed pause, each of its
+  `CAS_RETRIES` attempts lost to a status write, and it was refused `409`, as it should be against
+  a writer that fast.
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
