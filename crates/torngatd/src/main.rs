@@ -2870,7 +2870,9 @@ struct KeysTasks {
 }
 
 /// What the keys' side hands the serving side (#144 S2-6c): handles and certificates, no store,
-/// no key, no CA.
+/// no key, no CA. Not shown here: the serving value's in-memory tables, `live` and `links`, are
+/// shared with the keys' side's `Sched`, boot relay and desk; S2-6e replaces them (liveness:
+/// S2-8's socket; links: S2-6b's `Relay`).
 struct ServingHand {
     /// The serving code's value: its handle on the store (`seam`, with the operations the keys'
     /// side gave it), liveness, the links, the leader, `Current`.
@@ -3165,6 +3167,7 @@ async fn start_serving_side(data: &Path, at: Addresses, hand: ServingHand) -> Re
     let api_slot = api_cert.slot()?;
     // It has its own certificates now: the controller certificate a leader issued it while it
     // did not vote goes (only once its own pair is in place; again at each start until it is gone).
+    // S2-6e: moves to the controller program (spec section 4).
     if let Err(e) = promotion::remove_leader_issued(data) {
         tracing::error!(error = %e,
             "cannot remove the certificates a leader issued this node: tried again at the next \
@@ -5696,6 +5699,8 @@ mod tests {
                 "ca",
                 "PlatformKey",
                 "platform_key",
+                "platform_key_path",
+                "Opened",
                 "ctl",
                 "OwnNode",
                 "Signing",
@@ -5741,6 +5746,8 @@ mod tests {
             "store",
             "ctl",
             "torngat_controller::Controller",
+            "Opened",
+            "platform_key_path",
         ] {
             assert!(
                 keys.contains(name),

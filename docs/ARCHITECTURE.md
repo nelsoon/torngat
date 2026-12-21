@@ -1325,8 +1325,10 @@ uploads, the server certificates, the API's listeners, the control and join endp
 renewer, the clean-up of uploads), which is handed the serving value, the API's handle and the
 CA's certificate and names no store, no CA and no key (`the_serving_half_takes_a_handle_and_no_store`).
 The keys' side's tasks, the desk of the keys a leader needs and the node's report that it runs the
-services start once the serving half started. Since S2-6d the controller program binds and serves
-the seam's two sockets: between the halves it makes the two servers (`KeysSide::seam`: on the
+services start once the serving half started. The hand does not show the serving value's
+in-memory tables, `live` and `links`, shared with the keys' side's `Sched`, boot relay and desk:
+S2-6e replaces them (liveness: S2-8's socket; links: S2-6b's `Relay`). Since S2-6d the
+controller program binds and serves the seam's two sockets: between the halves it makes the two servers (`KeysSide::seam`: on the
 serving socket the controller's own handle, with its operations that sign, `Volume.Key`, this node
 and the backup; on the scheduling socket the scheduling code's handle; one run of the program,
 mode services) and binds both sockets, so there is none while a start waits on the cluster; it
