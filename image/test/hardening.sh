@@ -126,11 +126,13 @@ scenario_unit() {
     fail "/run/torngat-meta is not root:torngat-meta 2750"
   # #144 S2-6d: the seam's directories, made by the controller unit's root steps, and its sockets,
   # bound by the controller program once its keys' side started. Whether its services run is told
-  # by its control endpoint (port 7443, the unit's default), which listens only while they do: then
-  # both sockets must be there; on a member without the services there is none.
+  # by its control endpoint (port 7443, the unit's default), which listens while they do: then
+  # both sockets must be there; on a member without the services there is none. (A controller that
+  # stood down listens there too and binds none: not a node this scenario is for.)
   [ "$(guest stat -c '%U:%G %a' /run/torngat-controller)" = "root:root 755" ] ||
     fail "/run/torngat-controller is not root:root 0755"
-  if [ -n "$(guest "ss -Hltn 'sport = :7443'")" ]; then services=1; else services=0; fi
+  listens=$(guest "ss -Hltn 'sport = :7443'") || fail "cannot read the node's listening ports"
+  if [ -n "$listens" ]; then services=1; else services=0; fi
   for d in serve schedule; do
     [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "torngat-controller:torngat-serving 2750" ] ||
       fail "/run/torngat-controller/$d is not torngat-controller:torngat-serving 2750"

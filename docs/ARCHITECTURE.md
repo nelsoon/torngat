@@ -1284,7 +1284,8 @@ no second program yet (S2-5, S2-6). The seam's contract exists since S2-5a
 (`crates/proto/proto/seam.proto`, protocol 6 since S2-6b, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
-`torngat_seam::client`), that only tests run yet. The handle has two forms since S2-5d; the
+`torngat_seam::client`); since S2-6d the controller program runs the server, and only tests
+connect to it until S2-6e. The handle has two forms since S2-5d; the
 running controller uses the first (the store in its own process), and the second, the seam's
 client (`Seam::connected`), is what S2-6's serving program will run on. Since S2-4a the handle
 has its second caller, the scheduling program's (`Seam::scheduling`, `Caller::Scheduling`): its
