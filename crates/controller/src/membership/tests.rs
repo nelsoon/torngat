@@ -417,16 +417,16 @@ fn a_voter_being_removed_is_taken_out_only_under_its_checks() {
         Some(Some(1)),
     );
     let r = voters(&[1, 2, 3], &[]);
-    assert_eq!(demotion(&m, &r, 1), Some(Ok(Step::Demote(2))));
+    assert_eq!(demotion(&m, &r, 1, |_| true), Some(Ok(Step::Demote(2))));
     assert!(Step::Demote(2).changes_raft() && Step::HandOver(1).changes_raft());
     // It answers nothing: the two others are a majority.
     assert_eq!(
-        demotion(&m, &voters(&[1, 2, 3], &[2]), 1),
+        demotion(&m, &voters(&[1, 2, 3], &[2]), 1, |_| true),
         Some(Ok(Step::Demote(2)))
     );
     // Another voter does not answer: refused.
     assert_eq!(
-        demotion(&m, &voters(&[1, 2, 3], &[3]), 1),
+        demotion(&m, &voters(&[1, 2, 3], &[3]), 1, |_| true),
         Some(Err(vec![(
             2,
             VoterRemoval::NoMajority {
@@ -437,21 +437,21 @@ fn a_voter_being_removed_is_taken_out_only_under_its_checks() {
     );
     // On member 2 leading: leadership to the lowest id in reach, member 1, or else (of four voters,
     // member 1 down) to the next lowest in reach.
-    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(1))));
+    assert_eq!(demotion(&m, &r, 2, |_| true), Some(Ok(Step::HandOver(1))));
     assert_eq!(
-        demotion(&m, &voters(&[1, 2, 3, 4], &[1]), 2),
+        demotion(&m, &voters(&[1, 2, 3, 4], &[1]), 2, |_| true),
         Some(Ok(Step::HandOver(3)))
     );
     // Taken out: a learner, which `plan` removes, then `removed`.
     let mut out = voters(&[1, 3], &[]);
     out.learners.insert(2);
-    assert_eq!(demotion(&m, &out, 1), None);
+    assert_eq!(demotion(&m, &out, 1, |_| true), None);
     assert_eq!(plan(&m, &out, yes), vec![Step::Remove(2)]);
     assert_eq!(plan(&m, &voters(&[1, 3], &[]), yes), vec![Step::Removed(2)]);
     // Nothing while a change is in progress, or a record cannot be read.
     let mut busy = r.clone();
     busy.settled = false;
-    assert_eq!(demotion(&m, &busy, 1), None);
+    assert_eq!(demotion(&m, &busy, 1, |_| true), None);
     let unreadable = Members::from_rows(vec![
         (
             torngat_members::record_key(2).unwrap(),
@@ -468,14 +468,14 @@ fn a_voter_being_removed_is_taken_out_only_under_its_checks() {
             },
         ),
     ]);
-    assert_eq!(demotion(&unreadable, &r, 1), None);
+    assert_eq!(demotion(&unreadable, &r, 1, |_| true), None);
 
     // The first controller not known or not readable, or the one removed: taken out as any voter.
     let removing = [(2, controller("c2", Removing))];
     let two = voters(&[1, 2], &[]);
     for first in [None, Some(None), Some(Some(2))] {
         assert_eq!(
-            demotion(&with_first(&removing, first), &two, 1),
+            demotion(&with_first(&removing, first), &two, 1, |_| true),
             Some(Ok(Step::Demote(2))),
             "{first:?}"
         );
@@ -499,21 +499,21 @@ fn a_voter_being_removed_is_taken_out_only_under_its_checks() {
         ),
     ]);
     assert_eq!(
-        demotion(&first_removing, &two, 2),
+        demotion(&first_removing, &two, 2, |_| true),
         Some(Ok(Step::Demote(1)))
     );
     assert_eq!(
-        demotion(&first_removing, &two, 1),
+        demotion(&first_removing, &two, 1, |_| true),
         Some(Ok(Step::HandOver(2)))
     );
     // Of four voters, member 2 down: the next lowest in reach. Of three, member 2 down: the two
     // that would remain have no majority in reach, refused as for any voter.
     assert_eq!(
-        demotion(&first_removing, &voters(&[1, 2, 3, 4], &[2]), 1),
+        demotion(&first_removing, &voters(&[1, 2, 3, 4], &[2]), 1, |_| true),
         Some(Ok(Step::HandOver(3)))
     );
     assert_eq!(
-        demotion(&first_removing, &voters(&[1, 2, 3], &[2]), 1),
+        demotion(&first_removing, &voters(&[1, 2, 3], &[2]), 1, |_| true),
         Some(Err(vec![(
             1,
             VoterRemoval::NoMajority {
@@ -525,11 +525,11 @@ fn a_voter_being_removed_is_taken_out_only_under_its_checks() {
     // The last voter.
     let named = with_first(&removing, Some(Some(1)));
     assert_eq!(
-        demotion(&named, &voters(&[2], &[]), 2),
+        demotion(&named, &voters(&[2], &[]), 2, |_| true),
         Some(Err(vec![(2, VoterRemoval::Last(2))]))
     );
     // A controller record `removing` that is not a voter is `plan`'s, as before.
-    assert_eq!(demotion(&named, &voters(&[1], &[]), 1), None);
+    assert_eq!(demotion(&named, &voters(&[1], &[]), 1, |_| true), None);
 }
 
 /// Of several voters being removed, each is judged in id order and the first that passes is taken
@@ -549,12 +549,12 @@ fn a_refused_removal_does_not_hold_back_another_voter_that_passes() {
     // Member 3 does not answer: without 2, only 1 of the 2 that remain is in reach (refused);
     // without 3, both that remain are (it passes).
     assert_eq!(
-        demotion(&m, &voters(&[1, 2, 3], &[3]), 1),
+        demotion(&m, &voters(&[1, 2, 3], &[3]), 1, |_| true),
         Some(Ok(Step::Demote(3)))
     );
     // Members 2 and 3 do not answer: each is refused, and both refusals come back.
     assert_eq!(
-        demotion(&m, &voters(&[1, 2, 3], &[2, 3]), 1),
+        demotion(&m, &voters(&[1, 2, 3], &[2, 3]), 1, |_| true),
         Some(Err(vec![
             (
                 2,
@@ -592,10 +592,40 @@ fn leadership_is_handed_to_a_voter_that_caught_up() {
     // Members 1 (the first controller) and 3 are heard from but far behind.
     r.matched.insert(1, 0);
     r.matched.insert(3, 0);
-    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(4))));
+    assert_eq!(demotion(&m, &r, 2, |_| true), Some(Ok(Step::HandOver(4))));
     // None caught up: the lowest id heard from, member 1.
     r.matched.insert(4, 0);
-    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(1))));
+    assert_eq!(demotion(&m, &r, 2, |_| true), Some(Ok(Step::HandOver(1))));
+}
+
+/// #564: the leader being removed hands leadership to a voter whose node reports that it runs
+/// the controller's services before one of the same group whose node does not (its controller
+/// program restarted, its services not started yet: as the leader it would serve no API and no
+/// control endpoint until they start). A preference only: with none that runs them it still hands
+/// over, and a voter that can lead at once still comes before one that runs them and is behind.
+#[test]
+fn leadership_is_handed_to_a_voter_that_runs_the_services() {
+    use MemberState::*;
+    let m = members(&[
+        (2, controller("c2", Removing)),
+        (3, controller("c3", Voter)),
+    ]);
+    let r = voters(&[1, 2, 3], &[]);
+    assert!(r.in_reach(1) && r.in_reach(3));
+    // Member 1, the lowest id, caught up and heard from, but its services have not started.
+    assert_eq!(
+        demotion(&m, &r, 2, |id| id != 1),
+        Some(Ok(Step::HandOver(3)))
+    );
+    // None runs them: the order of before.
+    assert_eq!(demotion(&m, &r, 2, |_| false), Some(Ok(Step::HandOver(1))));
+    // Member 3, which runs them, is behind: member 1, which can lead at once.
+    let mut behind = r.clone();
+    behind.matched.insert(3, 0);
+    assert_eq!(
+        demotion(&m, &behind, 2, |id| id != 1),
+        Some(Ok(Step::HandOver(1)))
+    );
 }
 
 /// The leader being removed hands leadership to a voter in reach before one only heard from, and
@@ -620,21 +650,27 @@ fn the_hand_over_prefers_a_voter_that_is_not_being_removed() {
     let r = voters(&[1, 2, 3, 4], &[]);
     // Member 1 leads and is removed; member 2, the lowest id in reach, is being removed too.
     let two_removing = m([Removing, Removing, Voter, Voter]);
-    assert_eq!(demotion(&two_removing, &r, 1), Some(Ok(Step::HandOver(3))));
+    assert_eq!(
+        demotion(&two_removing, &r, 1, |_| true),
+        Some(Ok(Step::HandOver(3)))
+    );
     // None caught up: of those heard from, the lowest id not being removed.
     let mut behind = r.clone();
     for v in [2, 3, 4] {
         behind.matched.insert(v, 0);
     }
     assert_eq!(
-        demotion(&two_removing, &behind, 1),
+        demotion(&two_removing, &behind, 1, |_| true),
         Some(Ok(Step::HandOver(3)))
     );
     // Every other voter is being removed: the lowest id in reach, as before.
     let all_removing = m([Removing; 4]);
-    assert_eq!(demotion(&all_removing, &r, 1), Some(Ok(Step::HandOver(2))));
     assert_eq!(
-        demotion(&all_removing, &behind, 1),
+        demotion(&all_removing, &r, 1, |_| true),
+        Some(Ok(Step::HandOver(2)))
+    );
+    assert_eq!(
+        demotion(&all_removing, &behind, 1, |_| true),
         Some(Ok(Step::HandOver(2)))
     );
     // The only staying voter, 4, is behind; 2 and 3, being removed, are caught up: the caught-up
@@ -643,19 +679,19 @@ fn the_hand_over_prefers_a_voter_that_is_not_being_removed() {
     let mut four_behind = r.clone();
     four_behind.matched.insert(4, 0);
     assert_eq!(
-        demotion(&three_removing, &four_behind, 1),
+        demotion(&three_removing, &four_behind, 1, |_| true),
         Some(Ok(Step::HandOver(2)))
     );
     let mut without_1 = voters(&[2, 3, 4], &[]);
     without_1.matched.insert(4, 0);
     assert_eq!(
-        demotion(&three_removing, &without_1, 2),
+        demotion(&three_removing, &without_1, 2, |_| true),
         Some(Ok(Step::HandOver(3)))
     );
     let mut only_3_and_4 = voters(&[3, 4], &[]);
     only_3_and_4.matched.insert(4, 0);
     assert_eq!(
-        demotion(&three_removing, &only_3_and_4, 3),
+        demotion(&three_removing, &only_3_and_4, 3, |_| true),
         Some(Ok(Step::HandOver(4)))
     );
 }
@@ -704,7 +740,8 @@ fn a_leader_that_may_be_removed_always_has_someone_to_hand_over_to() {
                 r.contact.insert(*leader, Duration::ZERO);
                 // Some voters heard from but behind: the hand-over falls back to them.
                 r.matched.insert(3, 0);
-                let refused_all = matches!(demotion(&m, &r, *leader), Some(Err(_)) | None);
+                let refused_all =
+                    matches!(demotion(&m, &r, *leader, |_| true), Some(Err(_)) | None);
                 let any_passes = all.iter().any(|(id, rec)| {
                     rec.state == Removing
                         && torngat_members::voter_removal(
@@ -738,13 +775,13 @@ fn the_hand_over_goes_to_the_lowest_id_in_reach_whatever_the_first_controller() 
     for first in [Some(Some(3)), Some(Some(4)), None, Some(None)] {
         let m = with_first(&others, first);
         assert_eq!(
-            demotion(&m, &r, 2),
+            demotion(&m, &r, 2, |_| true),
             Some(Ok(Step::HandOver(1))),
             "{first:?}"
         );
         // Member 1 out of reach: the next lowest, 3.
         assert_eq!(
-            demotion(&m, &voters(&[1, 2, 3, 4], &[1]), 2),
+            demotion(&m, &voters(&[1, 2, 3, 4], &[1]), 2, |_| true),
             Some(Ok(Step::HandOver(3))),
             "{first:?}"
         );
@@ -783,8 +820,8 @@ fn a_member_that_matched_nothing_is_not_in_reach_even_on_a_short_log() {
     r.last_log = 37;
     r.matched.remove(&1);
     assert!(r.heard(1));
-    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(3))));
+    assert_eq!(demotion(&m, &r, 2, |_| true), Some(Ok(Step::HandOver(3))));
     assert!(!r.in_reach(1));
     r.matched.insert(1, 0);
-    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(1))));
+    assert_eq!(demotion(&m, &r, 2, |_| true), Some(Ok(Step::HandOver(1))));
 }

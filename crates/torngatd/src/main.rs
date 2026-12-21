@@ -1879,8 +1879,15 @@ struct Addresses {
     join: SocketAddr,
 }
 
-/// How long a controller whose services cannot start waits before it tries again.
+/// How long a controller whose services cannot start waits before it tries again, unless the
+/// cause was a read not made now ([`START_SOON`]).
 const START_RETRY: Duration = Duration::from_secs(30);
+
+/// The wait after a start that failed on a read not made now ([`read_not_made_now`]), doubled at
+/// each failed start of the run, up to [`START_SOON_MAX`] (#564: the member records not read yet
+/// on its replica just after a restart held a hand-over's target without services for 30 s).
+const START_SOON: Duration = Duration::from_secs(1);
+const START_SOON_MAX: Duration = Duration::from_secs(4);
 
 /// Why the controller's services cannot start yet that depends on the rest of the cluster (no
 /// leader known, a read behind the leader's read index): tried again, its store and peer listener
@@ -1939,6 +1946,45 @@ fn after_start(e: &(dyn std::error::Error + Send + Sync + 'static)) -> AfterStar
         AfterStart::Ended
     } else {
         AfterStart::Fatal
+    }
+}
+
+/// How long a controller waits after `e`, a start of its services to try again
+/// ([`AfterStart::Retry`]), when `tries` starts failed before it in this run: [`START_SOON`],
+/// doubled per try up to [`START_SOON_MAX`], after a read not made now; [`START_RETRY`] after
+/// anything else.
+fn start_wait(e: &(dyn std::error::Error + Send + Sync + 'static), tries: u32) -> Duration {
+    let read = e
+        .downcast_ref::<NotYet>()
+        .and_then(|n| n.0.downcast_ref::<torngat_peer::read::ReadError>());
+    if read.is_some_and(read_not_made_now) {
+        START_SOON
+            .saturating_mul(2u32.saturating_pow(tries))
+            .min(START_SOON_MAX)
+    } else {
+        START_RETRY
+    }
+}
+
+/// Whether `e` says that a read behind the leader's read index could not be made now, as opposed
+/// to a refusal: no leader known, a leader not of this replica's committed membership or without
+/// a record here yet, this replica's member records not read yet, a leader that did not answer in
+/// time or answered `UNAVAILABLE` (its gate cannot read its records now, or the transport could
+/// not reach it), or this replica's store.
+fn read_not_made_now(e: &torngat_peer::read::ReadError) -> bool {
+    use torngat_peer::dial::CallError;
+    use torngat_peer::read::ReadError;
+    match e {
+        ReadError::NoLeader | ReadError::NotVoter(_) | ReadError::Store(_) => true,
+        ReadError::Call(c) => match c {
+            CallError::Unavailable | CallError::Timeout(_) | CallError::NotMember(_) => true,
+            // The code of the gate's refusal, the same as the transport's when it cannot reach.
+            CallError::Status { code, .. } => {
+                *code == torngat_peer::auth::Refusal::Unavailable.status().code()
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -2161,6 +2207,8 @@ async fn run_controller(
     // A forced controller asks the controllers its recovery replaced once before it serves any
     // node (bounded): one that must stand down does so before it serves.
     let mut first = after_first_round(first_done, timing.first_round, ending.any()).await;
+    // The starts that failed so far ([`start_wait`]).
+    let mut tries = 0u32;
     let (stop, services) = loop {
         if let Some(s) = first.take() {
             break (s, None);
@@ -2179,12 +2227,14 @@ async fn run_controller(
         match after_start(&*e) {
             AfterStart::Fatal => break (Stop::new(Err(e), &stops), None),
             AfterStart::Retry => {
-                tracing::error!(error = %e,
+                let wait = start_wait(&*e, tries);
+                tries = tries.saturating_add(1);
+                tracing::error!(error = %e, retry_in = ?wait,
                     "the controller's services cannot start: this node runs as a plain node, and \
                      takes its leave, until they can (tried again; its store keeps taking part in \
                      Raft)");
                 tokio::select! {
-                    () = tokio::time::sleep(START_RETRY) => {}
+                    () = tokio::time::sleep(wait) => {}
                     s = ending.any() => break (s, None),
                 }
             }
@@ -6137,6 +6187,57 @@ mod tests {
         );
         let current = member_rows(Some(Ok(torngat_api::node::MemberState::Voter)), Some(Ok(3)));
         assert_eq!(at_start(Ok(current)), None);
+    }
+
+    /// #564: a start that failed on a read not made now is tried again within a second, then a
+    /// little later each time, at most [`START_SOON_MAX`] apart: the member records not read yet
+    /// on this replica (its roster before its first read: the lab's "the member records cannot be
+    /// read now", which held a hand-over's target without services for 30 s), no leader known to
+    /// the read, a leader that did not answer in time or answered `UNAVAILABLE` (its gate cannot
+    /// read its records now, or the transport could not reach it). A refusal by the leader, and a
+    /// start that waits on anything else, still wait [`START_RETRY`].
+    #[test]
+    fn a_read_not_made_now_at_start_is_tried_again_within_a_second() {
+        use torngat_peer::auth::Refusal;
+        use torngat_peer::dial::CallError;
+        use torngat_peer::read::ReadError;
+        let status = |r: Refusal| {
+            let s = r.status();
+            ReadError::Call(CallError::Status {
+                id: 1,
+                code: s.code(),
+                message: s.message().to_string(),
+            })
+        };
+        let start = |read: ReadError| membership_at_start(Err(read), 2).unwrap_err();
+        let unavailable = start(ReadError::Call(CallError::Unavailable));
+        assert_eq!(after_start(&*unavailable), AfterStart::Retry);
+        let secs = |n| Duration::from_secs(n);
+        let waits: Vec<_> = (0..6).map(|n| start_wait(&*unavailable, n)).collect();
+        assert_eq!(
+            waits,
+            [secs(1), secs(2), secs(4), secs(4), secs(4), secs(4)]
+        );
+        for not_now in [
+            ReadError::NoLeader,
+            ReadError::NotVoter(1),
+            ReadError::Call(CallError::Timeout(1)),
+            ReadError::Call(CallError::NotMember(1)),
+            status(Refusal::Unavailable),
+        ] {
+            let e = start(not_now);
+            assert_eq!(start_wait(&*e, 0), secs(1), "{e}");
+        }
+        // A refusal by the leader: the wait it always had.
+        for refused in [Refusal::NotMember, Refusal::NotInMembership, Refusal::Busy] {
+            let e = start(status(refused));
+            for n in [0, 3] {
+                assert_eq!(start_wait(&*e, n), START_RETRY, "{e}");
+            }
+        }
+        // A start that waits on something other than a read: as before too.
+        let unreadable = not_yet("this controller's member record cannot be read".into());
+        assert_eq!(start_wait(&*unreadable, 0), START_RETRY);
     }
 
     /// A stop signal counted while one stage of a controller's run hands over to the next is seen
