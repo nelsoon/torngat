@@ -519,8 +519,8 @@ async fn may_promote(
 /// services (`status.runs_controller`, the node's word), as [`demotion`] takes them for its
 /// hand-over (#564). Read only while this leader's own record in `members` is `removing`: empty,
 /// with nothing read, otherwise. A preference's input, never a filter: a node record that is not
-/// there, does not decode or cannot be read counts as not running them (logged at debug), and
-/// never fails the pass.
+/// there or does not decode counts as not running them (silently: `read` gives none), one that
+/// cannot be read too (logged at debug), and it never fails the pass.
 pub async fn hand_over_serving(
     store: &Store,
     members: &Members,

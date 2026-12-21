@@ -1951,14 +1951,21 @@ fn after_start(e: &(dyn std::error::Error + Send + Sync + 'static)) -> AfterStar
     }
 }
 
-/// The start error when no leader became known within [`leader_known`]'s wait (`e`, logged): a
-/// read with no leader ([`ReadError::NoLeader`](torngat_peer::read::ReadError::NoLeader)), so
-/// tried again soon ([`START_SOON`]), as a quorum come back is not waited for 30 s more (#564).
+/// The start error of [`leader_known`]'s `e`. Its wait timed out: a read with no leader
+/// ([`ReadError::NoLeader`](torngat_peer::read::ReadError::NoLeader)), so tried again soon
+/// ([`START_SOON`]), as a quorum come back is not waited for 30 s more (#564). Anything else (Raft
+/// shutting down on a storage fault) keeps its text and [`START_RETRY`].
 fn leader_not_known(
     e: Box<dyn std::error::Error + Send + Sync>,
 ) -> Box<dyn std::error::Error + Send + Sync> {
-    tracing::debug!(error = %e, "no leader known within the wait for one");
-    not_yet(Box::new(torngat_peer::read::ReadError::NoLeader))
+    if matches!(
+        e.downcast_ref::<openraft::metrics::WaitError>(),
+        Some(openraft::metrics::WaitError::Timeout(..))
+    ) {
+        tracing::debug!(error = %e, "no leader known within the wait for one");
+        return not_yet(Box::new(torngat_peer::read::ReadError::NoLeader));
+    }
+    not_yet(e)
 }
 
 /// How long a controller waits after `e`, a start of its services to try again
@@ -2219,8 +2226,9 @@ async fn run_controller(
     // A forced controller asks the controllers its recovery replaced once before it serves any
     // node (bounded): one that must stand down does so before it serves.
     let mut first = after_first_round(first_done, timing.first_round, ending.any()).await;
-    // The starts that failed so far ([`start_wait`]).
+    // The starts that failed so far ([`start_wait`]), and the cause of the last one (its log).
     let mut tries = 0u32;
+    let mut last_cause: Option<String> = None;
     let (stop, services) = loop {
         if let Some(s) = first.take() {
             break (s, None);
@@ -2241,10 +2249,18 @@ async fn run_controller(
             AfterStart::Retry => {
                 let wait = start_wait(&*e, tries);
                 tries = tries.saturating_add(1);
-                tracing::error!(error = %e, retry_in = ?wait,
-                    "the controller's services cannot start: this node runs as a plain node, and \
-                     takes its leave, until they can (tried again; its store keeps taking part in \
-                     Raft)");
+                // At error the first time a cause is seen, at warn while it repeats (a read not
+                // made now is tried again every few seconds).
+                let cause = e.to_string();
+                let msg = "the controller's services cannot start: this node runs as a plain \
+                    node, and takes its leave, until they can (tried again; its store keeps \
+                    taking part in Raft)";
+                if last_cause.as_ref() == Some(&cause) {
+                    tracing::warn!(error = %cause, retry_in = ?wait, "{msg}");
+                } else {
+                    tracing::error!(error = %cause, retry_in = ?wait, "{msg}");
+                }
+                last_cause = Some(cause);
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
                     s = ending.any() => break (s, None),
@@ -6250,9 +6266,19 @@ mod tests {
         }
         // No leader known within the wait for one (after a long loss of quorum): as a read with
         // no leader.
-        let waited = leader_not_known("timeout after 30s when a leader known".into());
+        use openraft::metrics::WaitError;
+        let waited = leader_not_known(Box::new(WaitError::Timeout(
+            secs(30),
+            "a leader known".into(),
+        )));
         assert_eq!(after_start(&*waited), AfterStart::Retry);
         assert_eq!(start_wait(&*waited, 0), secs(1));
+        // Raft shutting down (a storage fault): not a leader to wait for; its wait and its text
+        // as before.
+        let down = leader_not_known(Box::new(WaitError::ShuttingDown));
+        assert_eq!(after_start(&*down), AfterStart::Retry);
+        assert_eq!(start_wait(&*down, 0), START_RETRY);
+        assert_eq!(down.to_string(), WaitError::ShuttingDown.to_string());
         // A start that waits on something other than a read: as before too.
         let unreadable = not_yet("this controller's member record cannot be read".into());
         assert_eq!(start_wait(&*unreadable, 0), START_RETRY);
