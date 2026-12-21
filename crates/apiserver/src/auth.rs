@@ -945,6 +945,8 @@ mod tests {
     struct HeldGate {
         app: axum::Router,
         store: torngat_store::Store,
+        /// The router's cache of the administrator keys.
+        keys: crate::admin_keys::KeyCache,
         _dir: tempfile::TempDir,
     }
 
@@ -954,10 +956,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
             let store = crate::testing::open_store(dir.path()).await;
             crate::testing::write_admin_key(&store).await;
-            let app = crate::router(crate::testing::state(&store, dir.path()));
+            let state = crate::testing::state(&store, dir.path());
+            let keys = state.admin_keys.clone();
+            let app = crate::router(state);
             Self {
                 app,
                 store,
+                keys,
                 _dir: dir,
             }
         }
@@ -1218,6 +1223,10 @@ mod tests {
         }
         assert_eq!(limit.in_flight(source), 0);
         assert_eq!(len(&limit), 0);
+        // The held read was the cached list's; when its request was aborted, one still waiting
+        // may have read the list unheld before its own abort, so it may be kept now. Kept, each
+        // request below would skip that read and make its own: one held, the others answered.
+        h.keys.forget().await;
         let (reached, release) = h.pause();
         let tasks = send_at_once(&h.app, &limit, source, admin, MAX_CHECKS_IN_FLIGHT).await;
         assert!(reached.await.is_ok());
