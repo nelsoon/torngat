@@ -1560,11 +1560,15 @@ async fn a_read_without_a_quorum_is_unavailable_before_the_read_bound() {
 async fn a_write_on_a_stalled_disk_is_unavailable_in_time_and_commits_later() {
     let net = TestNet::default();
     let dir = TempDir::new().unwrap();
+    // The 400 ms bound is only for the write and the read the stall holds: the setup and the
+    // read after the stall go through the store's bounds (#139: on a loaded disk the setup write
+    // took more than 400 ms and answered `Unavailable`).
+    let base = open(&net, dir.path(), 1).await;
     let bound = Duration::from_millis(400);
-    let s = open(&net, dir.path(), 1).await.with_timeouts(bound, bound);
-    s.initialize(members(&[1])).await.unwrap();
-    settle(std::slice::from_ref(&s)).await;
-    let before = s
+    let s = base.clone().with_timeouts(bound, bound);
+    base.initialize(members(&[1])).await.unwrap();
+    settle(std::slice::from_ref(&base)).await;
+    let before = base
         .put(key("d"), b"1".to_vec(), Precondition::None)
         .await
         .unwrap();
@@ -1586,10 +1590,10 @@ async fn a_write_on_a_stalled_disk_is_unavailable_in_time_and_commits_later() {
 
     // The disk comes back: the write that answered `Unavailable` was committed after all.
     tokio::time::sleep(stall).await;
-    let v = s.get(&key("d")).await.unwrap().unwrap();
+    let v = base.get(&key("d")).await.unwrap().unwrap();
     assert_eq!(v.value, b"2");
     assert!(v.revision > before);
-    s.shutdown().await.unwrap();
+    base.shutdown().await.unwrap();
 }
 
 /// A read index is ready on a replica that has applied exactly its index (n), at once even with
@@ -2161,17 +2165,21 @@ async fn callers_of_a_cached_value_share_a_failed_read() {
     use torngat_store::Cached;
     let net = TestNet::default();
     let dir = TempDir::new().unwrap();
+    // The 500 ms bound is only for the calls the stall holds: the setup and the read after the
+    // stall go through the store's bounds (#139: on a loaded disk the setup write took more than
+    // 500 ms and answered `Unavailable`).
+    let base = open(&net, dir.path(), 1).await;
     let bound = Duration::from_millis(500);
-    let s = open(&net, dir.path(), 1).await.with_timeouts(bound, bound);
-    s.initialize(members(&[1])).await.unwrap();
-    wait_leader(&[&s], None).await;
-    s.put(key("setting"), b"one".to_vec(), Precondition::None)
+    let s = base.clone().with_timeouts(bound, bound);
+    base.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&base], None).await;
+    base.put(key("setting"), b"one".to_vec(), Precondition::None)
         .await
         .unwrap();
     let cached = Arc::new(Cached::with_max_age(key("setting"), Duration::ZERO));
     let decode = |v: Option<&[u8]>| v.map(<[u8]>::to_vec);
     assert_eq!(
-        *cached.get(&s, decode).await.unwrap(),
+        *cached.get(&base, decode).await.unwrap(),
         Some(b"one".to_vec())
     );
     // A write committed but not applied: every read waits for it, up to its bound.
@@ -2197,10 +2205,10 @@ async fn callers_of_a_cached_value_share_a_failed_read() {
     assert!(took < 3 * bound + Duration::from_millis(500), "{took:?}");
     tokio::time::sleep(stall).await;
     assert_eq!(
-        *cached.get(&s, decode).await.unwrap(),
+        *cached.get(&base, decode).await.unwrap(),
         Some(b"two".to_vec())
     );
-    s.shutdown().await.unwrap();
+    base.shutdown().await.unwrap();
 }
 
 /// #144 8d: `local_list` is one page of the local view: in key order after `start_after`, at most
