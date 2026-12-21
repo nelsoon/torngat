@@ -411,8 +411,8 @@ fn a_controller_program_stopped_removes_its_two_seam_sockets() {
 }
 
 /// E11, S6-N3 (#144 S2-6e): the serving program started with no controller program waits: no port,
-/// and no file in its directory (its lock is on the directory itself); so it does while the socket is there and answers
-/// nothing yet. Once its controller program runs, it serves.
+/// and no file in its directory (its lock is on the directory itself); so it does while the socket
+/// is there and answers nothing yet. Once its controller program runs, it serves.
 #[test]
 fn a_serving_program_without_its_controller_program_opens_nothing() {
     let dir = tempfile::tempdir().unwrap();

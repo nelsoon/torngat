@@ -4,8 +4,8 @@
 //! user's, of the group `torngat-serving`, mode 2750), and they admit the user `torngat-serving`
 //! only; it makes none of them. In the test form (`--seam-dir`) it makes the two directories
 //! itself, of its own user and group, and admits its own user. Nothing here holds a store or a
-//! key: the servers on these sockets are made by the keys' half (`start_keys_side`), or by the member
-//! that serves the first one only ([`ServingSocket`]).
+//! key: the servers on these sockets are made by the keys' half (`start_keys_side`), or by the
+//! member that serves the first one only ([`ServingSocket`]).
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};

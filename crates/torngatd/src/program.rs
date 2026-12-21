@@ -16,8 +16,8 @@
 //! - A node whose role is the controller's: its store, peer listener and services (`run`'s
 //!   controller run, moved as it was), or, after a refused recovery, the endpoint that points
 //!   nodes to the leader that refused it. A member that does not vote: its store and listener,
-//!   tried again while they cannot start, never reported as running the services, and, as a controller
-//!   member, its controller certificate and the keys a leader needs.
+//!   tried again while they cannot start, never reported as running the services, and, as a
+//!   controller member, its controller certificate and the keys a leader needs.
 //! - The leave guard is its replica's: it reports, about once a second, whether it allows the end
 //!   of its membership (`leave_allowed`), which the agent reads before it writes that end. It
 //!   records its evidence in its copy first (S1-6b), as it does its answer `left`.
@@ -627,8 +627,8 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
 }
 
 /// A member that does not vote, in the controller program: its report to the agent, and its store,
-/// listener and its serving program's socket, where `seam` says ([`standby_loop`]), until a stop signal or a
-/// fault of its store. It never reports that it runs the controller's services.
+/// listener and its serving program's socket, where `seam` says ([`standby_loop`]), until a stop
+/// signal or a fault of its store. It never reports that it runs the controller's services.
 async fn standby(
     data: PathBuf,
     node: Name,

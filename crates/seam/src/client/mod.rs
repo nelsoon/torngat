@@ -45,7 +45,8 @@
 //!   stall); one to another run (a controller program started again, perhaps in another mode)
 //!   ends the program, so that nothing cached of the description outlives its run. So does
 //!   **nobody listening** on the socket ([`Fault::NoServer`], #144 S2-6e): no file, or a
-//!   connection refused, once `Describe` had answered. **Another release** is [`Fault::Version`], at [`Client::connect`] (Q288 a: matched exactly).
+//!   connection refused, once `Describe` had answered. **Another release** is [`Fault::Version`],
+//!   at [`Client::connect`] (Q288 a: matched exactly).
 //! - **The two services asked the other way** (protocol 6, the serving caller's): the boot
 //!   proof's relay, served with the serving program's own links ([`Client::serve_relay`]), and
 //!   the serving program's state ([`Client::report_serving`]).

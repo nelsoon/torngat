@@ -1025,9 +1025,9 @@ fn exit_status(e: &(dyn std::error::Error + 'static)) -> u8 {
 /// The controller half of `init` and of a `restore` on an empty state directory: writes the CA in
 /// the controller's directory `cdata` (the server certificates are the serving program's, which
 /// makes their keys at its first start: #144 S2-6e), and signs the node's certificate for the key
-/// its node half made (`key`). The operator is the trust root for the node key, enrolled without the join's attestation; its attestation key (a TPM key's,
-/// `ak`, checked by [`own_ak::take`]) is recorded. Its identity record, and its certificate chain
-/// for the node half to write.
+/// its node half made (`key`). The operator is the trust root for the node key, enrolled without
+/// the join's attestation; its attestation key (a TPM key's, `ak`, checked by [`own_ak::take`]) is
+/// recorded. Its identity record, and its certificate chain for the node half to write.
 fn set_up_controller(
     cdata: &Path,
     ca: &Ca,
@@ -2998,11 +2998,12 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 /// `torngat_store::RELEASE_TIMEOUT`, then for their close, `CLOSE_TIMEOUT`: 60 s together), 90 s.
 /// `systemctl stop torngat-controller`, which the agent's own stop may be waiting for, first waits
 /// for the serving program (its unit's `TimeoutStopSec=`, 8 s, #144 S2-6e): 98 s. The rest is the
-/// room for what has no bound of its own: the peer listener's graceful close, Raft's stop (a disk frozen in one of its storage calls
-/// holds it) and running volume formats (seconds). So the store reports a slow close itself rather
-/// than being cut short by this limit (issue 397). Within the units' `TimeoutStopSec` (120 s): a
-/// frozen disk (issue 160) that holds the stop longer still ends here, before systemd's SIGKILL.
-/// The store survives an abrupt end by design (as after a power loss). 90 s before S2-6d.
+/// room for what has no bound of its own: the peer listener's graceful close, Raft's stop (a disk
+/// frozen in one of its storage calls holds it) and running volume formats (seconds). So the store
+/// reports a slow close itself rather than being cut short by this limit (issue 397). Within the
+/// units' `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds the stop longer still ends
+/// here, before systemd's SIGKILL. The store survives an abrupt end by design (as after a power
+/// loss). 90 s before S2-6d.
 const STOP_LIMIT: Duration = Duration::from_secs(100);
 
 /// How a stop sequence ended ([`race_stop`]).
@@ -5620,7 +5621,8 @@ mod tests {
             reports.clone(),
             d.clone(),
         ));
-        // The desk's answer to a member: closed, it says so (open, this controller has no CA to give).
+        // The desk's answer to a member: closed, it says so (open, this controller has no CA to
+        // give).
         let giver = desk.giver();
         let open = async || {
             let caller = torngat_peer::auth::Caller {
@@ -5661,8 +5663,8 @@ mod tests {
 
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk
     /// opened only while its serving program says that it serves (`follow_serving`, #144 S2-6e:
-    /// `the_desk_and_the_report_follow_the_serving_program`), and no other listener or desk does: a scan
-    /// of the source, not a proof (the giving itself: `controller_keys`' tests).
+    /// `the_desk_and_the_report_follow_the_serving_program`), and no other listener or desk does: a
+    /// scan of the source, not a proof (the giving itself: `controller_keys`' tests).
     #[test]
     fn a_controller_s_peer_listener_gives_the_keys_while_its_services_run() {
         let text =

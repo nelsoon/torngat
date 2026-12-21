@@ -9,10 +9,10 @@
 //! itself for ([`torngat_apiserver::Runs::NoServices`]); it never reports that it runs the
 //! services, and runs no control and no join endpoint.
 //!
-//! - The key: `tls/api.key` in the serving program's directory (PKCS#8 PEM, 0600), made once (P-256, as the controller
-//!   certificate's, [`crate::promotion::key`]) and written before its request leaves the node.
-//!   The chain: `tls/api.pem`. A pair of another cluster is removed at start
-//!   ([`crate::certs::drop_other_clusters`]).
+//! - The key: `tls/api.key` in the serving program's directory (PKCS#8 PEM, 0600), made once
+//!   (P-256, as the controller certificate's, [`crate::promotion::key`]) and written before its
+//!   request leaves the node. The chain: `tls/api.pem`. A pair of another cluster is removed at
+//!   start ([`crate::certs::drop_other_clusters`]).
 //! - A chain is kept and presented only if its leaf has the API profile (`api.torngat` alone,
 //!   server authentication only), is for that key, is the cluster CA's and is valid now. A kept
 //!   chain is served at start without asking anyone.

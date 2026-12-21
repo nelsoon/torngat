@@ -828,9 +828,9 @@ mod tests {
         })
     }
 
-    /// N8 (#144 S2-6e): pairs of the cluster a node was in before it was set up again are removed at
-    /// the serving program's start, chain and key; a pair of this cluster, a chain that cannot be
-    /// read and a key without a chain stay. A removal cut after the key is finished.
+    /// N8 (#144 S2-6e): pairs of the cluster a node was in before it was set up again are removed
+    /// at the serving program's start, chain and key; a pair of this cluster, a chain that cannot
+    /// be read and a key without a chain stay. A removal cut after the key is finished.
     #[test]
     fn a_pair_of_another_cluster_is_removed() {
         let dir = tempfile::tempdir().unwrap();

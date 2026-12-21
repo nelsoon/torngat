@@ -2216,8 +2216,8 @@ fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
 /// are named in no production file under `crates/`, and no `pub fn` of `impl Seam` answers a
 /// `Store` or Raft. (3) The serving files (the paths of [`SIDES`] with the serving side), without
 /// their comments and tests, name no key, key holder, CA or store file
-/// ([`names_a_key_or_a_store_file`]), none excepted since S2-6e. A source check: a key reached under another
-/// name would pass it; the handle's checks at run time are the boundary.
+/// ([`names_a_key_or_a_store_file`]), none excepted since S2-6e. A source check: a key reached
+/// under another name would pass it; the handle's checks at run time are the boundary.
 #[test]
 fn the_serving_program_names_no_key_and_no_store_file() {
     let direct = reaching_the_store(&serving_sites());
