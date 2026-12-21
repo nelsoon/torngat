@@ -113,5 +113,6 @@ This section applies to test files, despite hard exclusion 8, and needs no explo
 score. Look in the diff for a test removed or loosened: an assertion made weaker in place, a
 changed expected value, a widened timeout or tolerance, a loosened fixture or helper, or a removed
 check. If you find one, list it (file:line and why) in your summary comment, and add the label with
-exactly `gh pr edit {PR} --add-label tests-weakened`, on its own. Add no other label and never
-remove one. If you find none, add nothing.
+exactly `gh pr edit {PR} --add-label tests-weakened`, on its own. If you find none and the PR has
+the label (`gh pr view {PR}`), remove it with exactly `gh pr edit {PR} --remove-label tests-weakened`,
+on its own. Touch no other label.

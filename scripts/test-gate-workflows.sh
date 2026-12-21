@@ -41,7 +41,8 @@ set -euo pipefail
 args="$*"
 case $args in
   *"-X DELETE "*) printf '%s\n' "${args##*/labels/}" | sed 's/ .*//' >>"$STUB/deleted" ;;
-  *"/labels --jq"*) cat "$STUB/labels" ;;
+  *"/labels --jq"*) if [ -e "$STUB/labels-fail" ]; then echo "stub gh: labels call failed" >&2; exit 1; fi
+    cat "$STUB/labels" ;;
   *"/events?per_page=100"*)
     l=$(sed -n 's/.*\.label\.name == "\([^"]*\)".*/\1/p' <<<"$args")
     awk -v l="$l" '$1 == l { print $2 }' "$STUB/events" ;;
@@ -145,8 +146,11 @@ pr "clean" 'echo b >>docs/x.md'
 check "job: a clean change" pass "$(gate test-integrity "" "")"
 # tests-weakened, the security review's finding: fails until the owner approves.
 check "job: tests-weakened, no approval" fail "$(gate test-integrity tests-weakened "tests-weakened claude[bot]")"
-check "job: tests-weakened, the message says what to do" yes \
-  "$(grep -q 'tests-change-approved' "$tmp/out" && echo yes || echo no)"
+check "job: tests-weakened, the message says what to do" fail-and-says-so \
+  "$(gate test-integrity tests-weakened "tests-weakened claude[bot]")$(grep -q tests-change-approved "$tmp/out" && echo -and-says-so)"
+touch "$tmp/labels-fail"
+check "job: the labels call fails" fail "$(gate test-integrity tests-weakened "")"
+rm "$tmp/labels-fail"
 check "job: tests-weakened, the owner approved" pass \
   "$(gate test-integrity tests-weakened,tests-change-approved "tests-weakened claude[bot],tests-change-approved owner")"
 check "job: tests-weakened, approval by someone else" fail \
@@ -226,11 +230,13 @@ ok("risk-review: label rules are exact risk:low|medium|high adds and removes",
 ok("risk-review: no prefix rule on gh pr edit", not any(t.startswith("Bash(gh pr edit") and t.endswith(":*)") for t in tools(risk, "--allowedTools")))
 sec = args(".github/workflows/claude-review.yml", "security-review")
 ok("security-review: --permission-mode dontAsk", "--permission-mode dontAsk" in sec)
-ok("security-review: the one label rule is the exact add of tests-weakened",
+ok("security-review: the label rules are the exact add and remove of tests-weakened",
    [t for t in tools(sec, "--allowedTools") if "-label" in t or t.startswith("Bash(gh pr edit")] ==
-   ["Bash(gh pr edit ${{ github.event.pull_request.number }} --add-label tests-weakened)"])
-ok("security-review prompt: adds tests-weakened with the allowed command",
-   "`gh pr edit {PR} --add-label tests-weakened`" in open(".github/prompts/security-review.md").read())
+   [f"Bash(gh pr edit ${{{{ github.event.pull_request.number }}}} --{a}-label tests-weakened)" for a in ("add", "remove")])
+prompt = open(".github/prompts/security-review.md").read()
+for a in ("add", "remove"):
+    ok(f"security-review prompt: {a}s tests-weakened with the allowed command",
+       f"`gh pr edit {{PR}} --{a}-label tests-weakened`" in prompt)
 c = args(".github/workflows/claude.yml", "claude")
 ok("claude.yml: --permission-mode dontAsk", "--permission-mode dontAsk" in c)
 deny = set(tools(c, "--disallowedTools"))
