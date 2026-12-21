@@ -2627,6 +2627,70 @@ async fn a_leader_being_removed_hands_leadership_over_first() {
     leader.stop().await;
 }
 
+/// What the leader `s` reads of its voters' nodes for a hand-over now
+/// (`membership::hand_over_serving`), with the records and Raft's view it read them for.
+async fn serving_now(s: &Store) -> (BTreeSet<NodeId>, Members, RaftView) {
+    let m = torngat_members::read(s).await.unwrap();
+    let (r, _) = RaftView::of(s);
+    (membership::hand_over_serving(s, &m, &r).await, m, r)
+}
+
+/// #564: the leader reads whether its voters' nodes run the controller's services only while its
+/// own record is `removing`: nothing before, though both report it. Once it is, member 2's node
+/// no longer reporting it (its controller program restarted), leadership goes to member 3, the
+/// higher id, whose node does; with member 3's node record missing too, none counts as running
+/// them and the order of before holds (member 2, the lowest id). With member 3's record back, a
+/// pass hands leadership to member 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_being_removed_hands_over_to_a_voter_that_runs_the_services() {
+    let c = Cluster::new().await;
+    let mut m1 = c.first().await;
+    let mut m2 = voter_of(&c, m1.store(), 2).await;
+    let mut m3 = voter_of(&c, m1.store(), 3).await;
+    let s = m1.store().clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !(RaftView::of(&s).0.in_reach(2) && RaftView::of(&s).0.in_reach(3)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "2 and 3 not in reach"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Not being removed: nothing read.
+    assert_eq!(serving_now(&s).await.0, BTreeSet::new());
+
+    edit_node(&s, &c.creds[&2].node, |n| n.status.runs_controller = None).await;
+    removing_voter(&s, 1).await;
+    let (serving, m, r) = serving_now(&s).await;
+    assert_eq!(serving, BTreeSet::from([3]));
+    assert_eq!(
+        membership::demotion(&m, &r, 1, |id| serving.contains(&id)),
+        Some(Ok(Step::HandOver(3)))
+    );
+
+    // Member 3's node record missing: none runs them, the order of before.
+    let k3 = torngat_controller::keys::node(&c.creds[&3].node).unwrap();
+    let v3 = s.get(&k3).await.unwrap().unwrap();
+    s.delete(k3.clone(), Precondition::Revision(v3.revision))
+        .await
+        .unwrap();
+    let (serving, m, r) = serving_now(&s).await;
+    assert_eq!(serving, BTreeSet::new());
+    assert_eq!(
+        membership::demotion(&m, &r, 1, |id| serving.contains(&id)),
+        Some(Ok(Step::HandOver(2)))
+    );
+
+    s.put(k3, v3.value, Precondition::Absent).await.unwrap();
+    let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(steps, vec![Step::HandOver(3)]);
+    for r in [&mut m1, &mut m2, &mut m3] {
+        r.stop().await;
+    }
+}
+
 /// The leader stops right after Raft took member 2 out of the voters, before anything else: the
 /// next leader's passes start from what the store and Raft say (a learner whose record is
 /// `removing`), take it out of Raft and mark it `removed`; the voters are changed once.

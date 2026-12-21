@@ -1270,8 +1270,11 @@ member certificates and the two keys, then restarts `torngatd` as a plain node.
 
 Taking the role away from a controller that votes (`voter`) ends its membership the same way, in more steps: if it
 leads the store, it first hands leadership to a voter that is caught up and answers, or else to one that answers;
-within each of the two, one that stays comes before one being removed too, then the lowest number (so a caught-up
-voter being removed is chosen over a staying one that is behind, and hands leadership over in turn);
+within each of the two, one that stays comes before one being removed (which would hand leadership over again),
+then one whose node reports that it runs the controller's services before one whose node does not (a staying
+controller whose services have not started starts them within about a second of becoming the leader), then the
+lowest number (so a caught-up voter being removed is chosen over a staying one that is behind, and hands
+leadership over in turn);
 it then stops voting, is taken
 out of the store's group, and its membership becomes `removed`; the node then writes its role back to a plain
 node's in `/var/lib/torngat/node.json` and restarts `torngatd`, which deletes its copy and the keys. It keeps its

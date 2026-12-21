@@ -162,9 +162,12 @@ pub fn controller_keys() -> Option<torngat_api::node::ControllerKeys> {
 /// set by the daemon once they run.
 static RUNS_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Sets whether this node runs the controller's services (sent within [`crate::HOST_EVERY`]).
+/// Sets whether this node runs the controller's services, sent at once (the status loop is woken)
+/// when it changed (#564: a leader being removed reads it to choose whom it hands leadership to).
 pub fn set_runs_controller(runs: bool) {
-    RUNS_CONTROLLER.store(runs, std::sync::atomic::Ordering::Relaxed);
+    if RUNS_CONTROLLER.swap(runs, std::sync::atomic::Ordering::Relaxed) != runs {
+        CHANGED.notify_one();
+    }
 }
 
 /// Whether this node runs the controller's services, as reported now (`None`: no).
@@ -233,7 +236,8 @@ static MEMBERSHIP: std::sync::Mutex<Option<torngat_api::node::MembershipReport>>
     std::sync::Mutex::new(None);
 
 /// Told when a field of the status that is sent at once changed ([`set_membership`],
-/// [`set_member_fault`]): the status loop wakes then, not at its next look.
+/// [`set_member_fault`], [`set_runs_controller`]): the status loop wakes then, not at its next
+/// look.
 static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Sets the membership reported from now on, sent at once (the status loop is woken); whether it
@@ -340,6 +344,20 @@ pub fn accelerated(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #564: a change of whether this node runs the controller's services wakes the status loop
+    /// (`changed`), so that it is sent at once and not at the next look ([`crate::HOST_EVERY`]):
+    /// a leader being removed reads it to choose whom it hands leadership to.
+    #[tokio::test]
+    async fn a_change_of_runs_controller_wakes_the_status_loop() {
+        let before = runs_controller() == Some(true);
+        // A wake left by an earlier change is taken first.
+        let _ = tokio::time::timeout(std::time::Duration::ZERO, changed()).await;
+        set_runs_controller(!before);
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(1), changed()).await;
+        set_runs_controller(before);
+        assert!(woke.is_ok(), "the status loop was not woken");
+    }
 
     #[test]
     fn cpulist() {

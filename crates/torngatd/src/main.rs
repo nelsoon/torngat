@@ -1879,8 +1879,15 @@ struct Addresses {
     join: SocketAddr,
 }
 
-/// How long a controller whose services cannot start waits before it tries again.
+/// How long a controller whose services cannot start waits before it tries again, unless the
+/// cause was a read not made now ([`START_SOON`]).
 const START_RETRY: Duration = Duration::from_secs(30);
+
+/// The wait after a start that failed on a read not made now ([`read_not_made_now`]), doubled at
+/// each failed start of the run, up to [`START_SOON_MAX`] (#564: the member records not read yet
+/// on its replica just after a restart held a hand-over's target without services for 30 s).
+const START_SOON: Duration = Duration::from_secs(1);
+const START_SOON_MAX: Duration = Duration::from_secs(4);
 
 /// Why the controller's services cannot start yet that depends on the rest of the cluster (no
 /// leader known, a read behind the leader's read index): tried again, its store and peer listener
@@ -1924,7 +1931,9 @@ impl std::error::Error for Ended {}
 /// What follows a start of the controller's services that failed with an error.
 #[derive(Debug, PartialEq, Eq)]
 enum AfterStart {
-    /// [`NotYet`]: tried again after [`START_RETRY`].
+    /// [`NotYet`]: tried again after [`start_wait`]: soon ([`START_SOON`], doubling up to
+    /// [`START_SOON_MAX`]) after a read not made now or no leader known, [`START_RETRY`] after
+    /// anything else.
     Retry,
     /// [`Ended`]: never tried again in this run.
     Ended,
@@ -1939,6 +1948,64 @@ fn after_start(e: &(dyn std::error::Error + Send + Sync + 'static)) -> AfterStar
         AfterStart::Ended
     } else {
         AfterStart::Fatal
+    }
+}
+
+/// The start error of [`leader_known`]'s `e`. Its wait timed out: a read with no leader
+/// ([`ReadError::NoLeader`](torngat_peer::read::ReadError::NoLeader)), so tried again soon
+/// ([`START_SOON`]), as a quorum come back is not waited for 30 s more (#564). Anything else (Raft
+/// shutting down on a storage fault) keeps its text and [`START_RETRY`].
+fn leader_not_known(
+    e: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    if matches!(
+        e.downcast_ref::<openraft::metrics::WaitError>(),
+        Some(openraft::metrics::WaitError::Timeout(..))
+    ) {
+        tracing::debug!(error = %e, "no leader known within the wait for one");
+        return not_yet(Box::new(torngat_peer::read::ReadError::NoLeader));
+    }
+    not_yet(e)
+}
+
+/// How long a controller waits after `e`, a start of its services to try again
+/// ([`AfterStart::Retry`]), when `tries` starts failed before it in this run: [`START_SOON`],
+/// doubled per try up to [`START_SOON_MAX`], after a read not made now; [`START_RETRY`] after
+/// anything else.
+fn start_wait(e: &(dyn std::error::Error + Send + Sync + 'static), tries: u32) -> Duration {
+    let read = e
+        .downcast_ref::<NotYet>()
+        .and_then(|n| n.0.downcast_ref::<torngat_peer::read::ReadError>());
+    if read.is_some_and(read_not_made_now) {
+        START_SOON
+            .saturating_mul(2u32.saturating_pow(tries))
+            .min(START_SOON_MAX)
+    } else {
+        START_RETRY
+    }
+}
+
+/// Whether `e` says that a read behind the leader's read index could not be made now, as opposed
+/// to a refusal: no leader known, a leader not of this replica's committed membership or without
+/// a record here yet, this replica's member records not read yet, a leader that did not answer in
+/// time, answered `UNAVAILABLE` (its gate cannot read its records now, or the transport could not
+/// reach it) or answered that it no longer leads (a leader change in progress), or this replica's
+/// store.
+fn read_not_made_now(e: &torngat_peer::read::ReadError) -> bool {
+    use torngat_peer::dial::CallError;
+    use torngat_peer::read::ReadError;
+    match e {
+        ReadError::NoLeader | ReadError::NotVoter(_) | ReadError::Store(_) => true,
+        ReadError::Call(c) => match c {
+            CallError::Unavailable | CallError::Timeout(_) | CallError::NotMember(_) => true,
+            // The code of the gate's refusal, the same as the transport's when it cannot reach;
+            // or the answer of a member that no longer leads.
+            CallError::Status { code, .. } => {
+                *code == torngat_peer::auth::Refusal::Unavailable.status().code() || e.not_leader()
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -2054,8 +2121,8 @@ impl Ending<'_> {
 /// `run` on a controller (the first one, or a voter: `node.json`'s role is the controller's). The
 /// node's own agent first, and what the controller tells this node of its membership (a voter
 /// leaves only when its membership ends: [`member::follow_as_controller`]); then its store and peer
-/// listener, kept up for the whole run; then the controller's services, tried again every
-/// [`START_RETRY`] while they cannot start for a reason of the cluster's ([`NotYet`]: no leader
+/// listener, kept up for the whole run; then the controller's services, tried again (after
+/// [`start_wait`]) while they cannot start for a reason of the cluster's ([`NotYet`]: no leader
 /// known, a read behind the leader's read index cannot be made): meanwhile the node runs as a plain
 /// node, takes its leave, and its store keeps taking part in Raft. When the cluster says that its
 /// membership is over ([`Ended`]) they are not tried again. Any other start error ends the daemon.
@@ -2161,6 +2228,9 @@ async fn run_controller(
     // A forced controller asks the controllers its recovery replaced once before it serves any
     // node (bounded): one that must stand down does so before it serves.
     let mut first = after_first_round(first_done, timing.first_round, ending.any()).await;
+    // The starts that failed so far ([`start_wait`]), and the cause of the last one (its log).
+    let mut tries = 0u32;
+    let mut last_cause: Option<String> = None;
     let (stop, services) = loop {
         if let Some(s) = first.take() {
             break (s, None);
@@ -2179,12 +2249,22 @@ async fn run_controller(
         match after_start(&*e) {
             AfterStart::Fatal => break (Stop::new(Err(e), &stops), None),
             AfterStart::Retry => {
-                tracing::error!(error = %e,
-                    "the controller's services cannot start: this node runs as a plain node, and \
-                     takes its leave, until they can (tried again; its store keeps taking part in \
-                     Raft)");
+                let wait = start_wait(&*e, tries);
+                tries = tries.saturating_add(1);
+                // At error the first time a cause is seen, at warn while it repeats (a read not
+                // made now is tried again every few seconds).
+                let cause = e.to_string();
+                let msg = "the controller's services cannot start: this node runs as a plain \
+                    node, and takes its leave, until they can (tried again; its store keeps \
+                    taking part in Raft)";
+                if last_cause.as_ref() == Some(&cause) {
+                    tracing::warn!(error = %cause, retry_in = ?wait, "{msg}");
+                } else {
+                    tracing::error!(error = %cause, retry_in = ?wait, "{msg}");
+                }
+                last_cause = Some(cause);
                 tokio::select! {
-                    () = tokio::time::sleep(START_RETRY) => {}
+                    () = tokio::time::sleep(wait) => {}
                     s = ending.any() => break (s, None),
                 }
             }
@@ -2700,7 +2780,7 @@ async fn start_services(
             "the store is not initialized: this is not a controller that was set up".into(),
         );
     }
-    leader_known(&store).await.map_err(not_yet)?;
+    leader_known(&store).await.map_err(leader_not_known)?;
     own_membership(wired, m.id).await?;
     // The administrator keys, the TPM vendor roots and the cluster level are read from the store
     // from here on: on this replica, behind the leader's read index (this controller may not lead).
@@ -6137,6 +6217,90 @@ mod tests {
         );
         let current = member_rows(Some(Ok(torngat_api::node::MemberState::Voter)), Some(Ok(3)));
         assert_eq!(at_start(Ok(current)), None);
+    }
+
+    /// #564: a start that failed on a read not made now is tried again within a second, then a
+    /// little later each time, at most [`START_SOON_MAX`] apart: the member records not read yet
+    /// on this replica (its roster before its first read: the lab's "the member records cannot be
+    /// read now", which held a hand-over's target without services for 30 s), no leader known to
+    /// the read or within the wait for one ([`leader_not_known`]: a quorum lost for long), a leader
+    /// that did not answer in time, answered `UNAVAILABLE` (its gate cannot read its records now,
+    /// or the transport could not reach it) or answered that it no longer leads (a hand-over in
+    /// progress, seen in the lab). A refusal by the leader (a protocol gap's `FAILED_PRECONDITION`
+    /// included), and a start that waits on anything else, still wait [`START_RETRY`].
+    #[test]
+    fn a_read_not_made_now_at_start_is_tried_again_within_a_second() {
+        use torngat_peer::auth::Refusal;
+        use torngat_peer::dial::CallError;
+        use torngat_peer::read::ReadError;
+        let status = |r: Refusal| {
+            let s = r.status();
+            ReadError::Call(CallError::Status {
+                id: 1,
+                code: s.code(),
+                message: s.message().to_string(),
+            })
+        };
+        let start = |read: ReadError| membership_at_start(Err(read), 2).unwrap_err();
+        let unavailable = start(ReadError::Call(CallError::Unavailable));
+        assert_eq!(after_start(&*unavailable), AfterStart::Retry);
+        let secs = |n| Duration::from_secs(n);
+        let waits: Vec<_> = (0..6).map(|n| start_wait(&*unavailable, n)).collect();
+        assert_eq!(
+            waits,
+            [secs(1), secs(2), secs(4), secs(4), secs(4), secs(4)]
+        );
+        for not_now in [
+            ReadError::NoLeader,
+            ReadError::NotVoter(1),
+            ReadError::Call(CallError::Timeout(1)),
+            ReadError::Call(CallError::NotMember(1)),
+            status(Refusal::Unavailable),
+            {
+                // The leader asked no longer leads: a leader change in progress (#564, lab).
+                let s = torngat_peer::read::not_leader_answer();
+                ReadError::Call(CallError::Status {
+                    id: 1,
+                    code: s.code(),
+                    message: s.message().to_string(),
+                })
+            },
+        ] {
+            let e = start(not_now);
+            assert_eq!(start_wait(&*e, 0), secs(1), "{e}");
+        }
+        // A refusal by the leader: the wait it always had.
+        // Another `FAILED_PRECONDITION` (a peer protocol gap) among them.
+        let gap = torngat_peer::ProtocolGap { own: 2, theirs: 9 };
+        for refused in [
+            Refusal::NotMember,
+            Refusal::NotInMembership,
+            Refusal::Busy,
+            Refusal::Protocol(gap),
+        ] {
+            let e = start(status(refused));
+            for n in [0, 3] {
+                assert_eq!(start_wait(&*e, n), START_RETRY, "{e}");
+            }
+        }
+        // No leader known within the wait for one (after a long loss of quorum): as a read with
+        // no leader.
+        use openraft::metrics::WaitError;
+        let waited = leader_not_known(Box::new(WaitError::Timeout(
+            secs(30),
+            "a leader known".into(),
+        )));
+        assert_eq!(after_start(&*waited), AfterStart::Retry);
+        assert_eq!(start_wait(&*waited, 0), secs(1));
+        // Raft shutting down (a storage fault): not a leader to wait for; its wait and its text
+        // as before.
+        let down = leader_not_known(Box::new(WaitError::ShuttingDown));
+        assert_eq!(after_start(&*down), AfterStart::Retry);
+        assert_eq!(start_wait(&*down, 0), START_RETRY);
+        assert_eq!(down.to_string(), WaitError::ShuttingDown.to_string());
+        // A start that waits on something other than a read: as before too.
+        let unreadable = not_yet("this controller's member record cannot be read".into());
+        assert_eq!(start_wait(&*unreadable, 0), START_RETRY);
     }
 
     /// A stop signal counted while one stage of a controller's run hands over to the next is seen
