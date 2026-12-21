@@ -80,6 +80,8 @@ pub struct KeyCache {
     current: Arc<Cached<Option<AdminKeys>>>,
     /// This replica's copy as last read, and when that read began; one read at a time.
     local: Arc<tokio::sync::Mutex<Option<LocalCopy>>>,
+    /// [`CACHE_MAX_AGE`], but in tests.
+    max_age: Duration,
 }
 
 /// When a read of this replica's copy began, and the keys it held (`None`: none yet).
@@ -87,9 +89,15 @@ type LocalCopy = (Instant, Option<AdminKeys>);
 
 impl KeyCache {
     pub fn new() -> Result<Self, KeyError> {
+        Self::with_max_age(CACHE_MAX_AGE)
+    }
+
+    /// A cache whose lists are kept for `max_age` (production: [`CACHE_MAX_AGE`], [`KeyCache::new`]).
+    fn with_max_age(max_age: Duration) -> Result<Self, KeyError> {
         Ok(Self {
-            current: Arc::new(Cached::with_max_age(admin_keys_key()?, CACHE_MAX_AGE)),
+            current: Arc::new(Cached::with_max_age(admin_keys_key()?, max_age)),
             local: Arc::default(),
+            max_age,
         })
     }
 
@@ -136,7 +144,7 @@ impl KeyCache {
         let (keys, fresh) = {
             let mut slot = self.local.lock().await;
             match slot.as_ref() {
-                Some((at, keys)) if at.elapsed() < CACHE_MAX_AGE => (keys.clone(), false),
+                Some((at, keys)) if at.elapsed() < self.max_age => (keys.clone(), false),
                 _ => {
                     let at = Instant::now();
                     let keys = local_keys(seam).await?;
@@ -478,14 +486,19 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
     }
 
-    /// This replica's copy, as the leader's cache: a key not in a copy read at most a second ago
+    /// This replica's copy, as the leader's cache: a key not in a copy read less than its age ago
     /// is refused from it (no read), a key in it is confirmed by a read now (a removal applied
-    /// here is refused at once), and a copy that holds no keys yet is "not caught up" (`503`
-    /// with `Retry-After`, nothing done).
+    /// here is refused at once), a copy [`CACHE_MAX_AGE`] old is read again, and a copy that holds
+    /// no keys yet is "not caught up" (`503` with `Retry-After`, nothing done).
+    ///
+    /// The copy's age is the test's own for what happens inside it: the writes between the reads
+    /// take more than a second on a loaded machine (#139).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn this_copy_refuses_from_a_second_old_read_and_confirms_now() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let store = crate::testing::open_store(dir.path()).await;
+        let kept = KeyCache::with_max_age(Duration::from_secs(3600))
+            .unwrap_or_else(|e| unreachable!("{e}"));
         let cache = KeyCache::new().unwrap_or_else(|e| unreachable!("{e}"));
         let (a, b) = (key("a", 1), key("b", 2));
         let write = |keys: Vec<AdminKey>| {
@@ -495,7 +508,7 @@ mod tests {
                 crate::testing::write_keys(&store, &keys).await;
             }
         };
-        let held = |k: &AdminKey| {
+        let held = |cache: &KeyCache, k: &AdminKey| {
             let (cache, store, fp) = (cache.clone(), store.clone(), k.fingerprint);
             async move {
                 cache
@@ -505,17 +518,17 @@ mod tests {
             }
         };
         write(vec![a.clone()]).await;
-        let t0 = Instant::now();
-        assert!(!held(&b).await);
-        // Added since: still refused from the copy read less than a second ago.
+        assert!(!held(&kept, &b).await);
+        assert!(!held(&cache, &b).await);
+        // Added since: still refused from the copy read before.
         write(vec![a.clone(), b.clone()]).await;
-        assert!(!held(&b).await);
+        assert!(!held(&kept, &b).await);
         // Removed since: the copy kept holds it, the read now does not.
         write(vec![b.clone()]).await;
-        assert!(!held(&a).await);
-        assert!(t0.elapsed() < CACHE_MAX_AGE, "too slow to tell");
+        assert!(!held(&kept, &a).await);
+        // A copy `CACHE_MAX_AGE` old is read again.
         tokio::time::sleep(CACHE_MAX_AGE).await;
-        assert!(held(&b).await);
+        assert!(held(&cache, &b).await);
         // A replica that holds no keys yet.
         let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let bare = crate::testing::open_store(empty.path()).await;
