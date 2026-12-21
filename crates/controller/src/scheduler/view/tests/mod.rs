@@ -2189,7 +2189,9 @@ async fn a_pass_starts_no_completion_after_the_store_failed_one() {
     let timeout = Duration::from_secs(1);
     let ctl = controller_of(s.with_timeouts(timeout, timeout));
     assert_eq!(
-        loop_pass(&ctl, Instant::now()).await.unwrap(),
+        loop_pass_on(&unhurried(&ctl), Instant::now())
+            .await
+            .unwrap(),
         0,
         "the view"
     );
