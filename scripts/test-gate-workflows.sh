@@ -143,6 +143,17 @@ check "job: tests-change-approved, last added by someone else" fail \
 check "job: tests-change-approved event but no label (removed)" fail "$(gate test-integrity "" "tests-change-approved owner")"
 pr "clean" 'echo b >>docs/x.md'
 check "job: a clean change" pass "$(gate test-integrity "" "")"
+# tests-weakened, the security review's finding: fails until the owner approves.
+check "job: tests-weakened, no approval" fail "$(gate test-integrity tests-weakened "tests-weakened claude[bot]")"
+check "job: tests-weakened, the message says what to do" yes \
+  "$(grep -q 'tests-change-approved' "$tmp/out" && echo yes || echo no)"
+check "job: tests-weakened, the owner approved" pass \
+  "$(gate test-integrity tests-weakened,tests-change-approved "tests-weakened claude[bot],tests-change-approved owner")"
+check "job: tests-weakened, approval by someone else" fail \
+  "$(gate test-integrity tests-weakened,tests-change-approved "tests-weakened claude[bot],tests-change-approved claude[bot]")"
+check "job: tests-weakened, approval while approvals-reset failed" fail \
+  "$(gate test-integrity tests-weakened,tests-change-approved "tests-weakened claude[bot],tests-change-approved owner" failure)"
+check "job: other labels, no tests-weakened" pass "$(gate test-integrity risk:low,tests-weakened-x "")"
 
 # --- The risk gate -----------------------------------------------------------------------------
 check "risk-gate: no label" fail "$(gate risk-gate "" "")"
@@ -213,7 +224,13 @@ labels = [t for t in tools(risk, "--allowedTools") if "-label" in t]
 ok("risk-review: label rules are exact risk:low|medium|high adds and removes",
    len(labels) == 6 and all(re.fullmatch(r'Bash\(gh pr edit \$\{\{ github\.event\.pull_request\.number \}\} --(add|remove)-label risk:(low|medium|high)\)', t) for t in labels))
 ok("risk-review: no prefix rule on gh pr edit", not any(t.startswith("Bash(gh pr edit") and t.endswith(":*)") for t in tools(risk, "--allowedTools")))
-ok("security-review: --permission-mode dontAsk", "--permission-mode dontAsk" in args(".github/workflows/claude-review.yml", "security-review"))
+sec = args(".github/workflows/claude-review.yml", "security-review")
+ok("security-review: --permission-mode dontAsk", "--permission-mode dontAsk" in sec)
+ok("security-review: the one label rule is the exact add of tests-weakened",
+   [t for t in tools(sec, "--allowedTools") if "-label" in t or t.startswith("Bash(gh pr edit")] ==
+   ["Bash(gh pr edit ${{ github.event.pull_request.number }} --add-label tests-weakened)"])
+ok("security-review prompt: adds tests-weakened with the allowed command",
+   "`gh pr edit {PR} --add-label tests-weakened`" in open(".github/prompts/security-review.md").read())
 c = args(".github/workflows/claude.yml", "claude")
 ok("claude.yml: --permission-mode dontAsk", "--permission-mode dontAsk" in c)
 deny = set(tools(c, "--disallowedTools"))

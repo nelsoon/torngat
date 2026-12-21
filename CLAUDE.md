@@ -117,8 +117,10 @@ without the owner's explicit approval in the PR.
   count (8) are never loosened.
 - **CI:** third-party actions stay pinned to full commit SHAs.
 
-Weakened tests are blocked by a hook locally and by `scripts/test-integrity.sh` in CI; a PR
-that really must remove or ignore a test needs the `tests-change-approved` label from the owner.
+Weakened tests are blocked by a hook locally and by `scripts/test-integrity.sh` in CI; the CI
+security review adds `tests-weakened` when it finds a test removed or loosened, which also fails
+`test-integrity`. A PR that really must remove or loosen a test needs the `tests-change-approved`
+label from the owner.
 
 ## Pull requests
 Every PR opened, or whose description is rewritten, starts with a risk block before the
