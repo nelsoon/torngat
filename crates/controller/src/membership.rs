@@ -343,12 +343,14 @@ pub fn promotion(
 /// ([`torngat_members::voter_removal`]: any voter, the first controller included, but never the
 /// last voter, nor when the voters that remain could not form their majority with those in reach)
 /// gives the step ([`Step::Demote`]; [`Step::HandOver`] first when it is the leader itself:
-/// [`hand_over_to`]). Why each is not taken out only when none may be. Nothing while a record
-/// cannot be read.
+/// [`hand_over_to`], with `runs`, whether a voter's node reports that it runs the controller's
+/// services). Why each is not taken out only when none may be. Nothing while a record cannot be
+/// read.
 pub fn demotion(
     members: &Members,
     raft: &RaftView,
     leader: NodeId,
+    runs: impl Fn(NodeId) -> bool,
 ) -> Option<Result<Step, Vec<(NodeId, torngat_members::VoterRemoval)>>> {
     if !raft.settled || members.unreadable().next().is_some() {
         return None;
@@ -371,7 +373,7 @@ pub fn demotion(
         }
         // With no voter to hand leadership to (not expected: the rule needs other voters heard
         // from), the next voter being removed may still go.
-        if let Some(to) = hand_over_to(members, raft, id) {
+        if let Some(to) = hand_over_to(members, raft, id, &runs) {
             return Some(Ok(Step::HandOver(to)));
         }
     }
@@ -381,10 +383,21 @@ pub fn demotion(
 /// Who the leader `leader`, being removed, hands leadership to: a voter that can lead at once, in
 /// reach ([`RaftView::in_reach`]: caught up, and heard from), comes before one only heard from;
 /// within each group, a voter whose record in `members` is not `removing` comes before one that is
-/// (#235), then the lowest id. So a caught-up voter being removed is chosen over a staying voter
-/// that is behind; it hands leadership over in turn, and the hand-overs are bounded by the number
-/// of caught-up voters being removed. The first controller counts as any other voter.
-fn hand_over_to(members: &Members, raft: &RaftView, leader: NodeId) -> Option<NodeId> {
+/// (#235), then a voter whose node reports that it runs the controller's services (`runs`, #564:
+/// a leader whose services have not started serves no API and no control endpoint) comes before
+/// one whose node does not, then the lowest id; `runs` is a preference only, never a filter. A
+/// voter being removed comes after a staying one even when it runs the services, because it would
+/// hand leadership over again, a second change of leader; a staying voter without the services
+/// starts them within about 1 s of becoming the leader (#564, owner's decision Q517 b). So a
+/// caught-up voter being removed is chosen over a staying voter that is behind; it hands
+/// leadership over in turn, and the hand-overs are bounded by the number of caught-up voters being
+/// removed. The first controller counts as any other voter.
+fn hand_over_to(
+    members: &Members,
+    raft: &RaftView,
+    leader: NodeId,
+    runs: impl Fn(NodeId) -> bool,
+) -> Option<NodeId> {
     let removing: BTreeSet<NodeId> = members
         .records()
         .filter(|(_, r)| r.state == MemberState::Removing)
@@ -395,7 +408,7 @@ fn hand_over_to(members: &Members, raft: &RaftView, leader: NodeId) -> Option<No
         .iter()
         .copied()
         .filter(|v| *v != leader && raft.heard(*v))
-        .min_by_key(|v| (!raft.in_reach(*v), removing.contains(v), *v))
+        .min_by_key(|v| (!raft.in_reach(*v), removing.contains(v), !runs(*v), *v))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -503,6 +516,46 @@ async fn may_promote(
             Err(Refused::NotRunning)
         }
     }))
+}
+
+/// The voters other than this leader (`store`'s) whose node reports that it runs the controller's
+/// services (`status.runs_controller`, the node's word), as [`demotion`] takes them for its
+/// hand-over (#564). Read only while this leader's own record in `members` is `removing`: empty,
+/// with nothing read, otherwise. A preference's input, never a filter: a node record that is not
+/// there or does not decode counts as not running them (silently: `read` gives none), one that
+/// cannot be read too (logged at debug), and it never fails the pass.
+pub async fn hand_over_serving(
+    store: &Store,
+    members: &Members,
+    raft: &RaftView,
+) -> BTreeSet<NodeId> {
+    let leader = store.id();
+    let mut serving = BTreeSet::new();
+    if !members
+        .records()
+        .any(|(id, r)| id == leader && r.state == MemberState::Removing)
+    {
+        return serving;
+    }
+    for (id, r) in members.records() {
+        if id == leader || !raft.voters.contains(&id) {
+            continue;
+        }
+        let node = match crate::keys::node(&r.node) {
+            Ok(k) => read::<torngat_api::node::Node>(store, &k).await,
+            Err(e) => Err(e.into()),
+        };
+        match node {
+            Ok(Some(n)) if n.status.runs_controller == Some(true) => {
+                serving.insert(id);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(member = id, error = %e,
+                "a voter's node record cannot be read: it counts as not running the \
+                 controller's services for the hand-over"),
+        }
+    }
+    serving
 }
 
 /// [`may_join`]'s checks, with the level gate when `level`; the node record when they pass.
@@ -675,7 +728,8 @@ pub async fn reconcile_once(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = waits;
     let mut steps = plan(&members, &raft, |id, _| joinable.contains(&id));
-    let refused = match demotion(&members, &raft, store.id()) {
+    let serving = hand_over_serving(store, &members, &raft).await;
+    let refused = match demotion(&members, &raft, store.id(), |id| serving.contains(&id)) {
         Some(Ok(step)) if !steps.iter().any(|s| s.changes_raft()) => {
             steps.push(step);
             Vec::new()

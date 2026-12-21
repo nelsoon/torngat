@@ -967,7 +967,10 @@ instance's link cleared (one transaction).
   (`run_controller`); the node writes the controller's role in `node.json` (only for its own membership and once
   it holds both keys) and restarts as a controller whose store is a learner. A controller's `run`
   (`crates/torngatd/src/main.rs`, `run_controller`) starts its agent, then its store and peer listener, kept up for
-  the whole run, then its services once a leader is known (tried again every 30 s, the store voting meanwhile; each
+  the whole run, then its services once a leader is known (tried again, the store voting meanwhile: after a read not
+  made now, such as the member records not read yet on its replica, a leader that did not answer in time or answered
+  that it no longer leads (a leader change), or no leader known within 30 s, 1 s later,
+  doubling up to 4 s; after anything else, a refusal by the leader included, 30 s later (#564); each
   start reads its own record behind the leader's read index, and only definitive evidence that its membership
   is over stops the attempts; a controller already serving when it is removed keeps its listeners until told to
   leave or restarted, but its copy cannot catch up with the leader, which refuses it as removed, so within 3 s of its removal's commit its API
@@ -1030,7 +1033,11 @@ instance's link cleared (one transaction).
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a
   majority heard from within 5 s. The leader being removed hands leadership over first (to a voter in reach and
-  caught up, as for a promotion, else to one heard from; within each group a voter not itself `removing` first,
+  caught up, as for a promotion, else to one heard from; within each group a voter not itself `removing` first
+  (one being removed would hand leadership over again, a second change of leader), then one whose node reports that it
+  runs the controller's services (`status.runs_controller`, the node's word, sent at once when it changes; read only
+  while the leader's record is `removing`; a missing or unreadable node record counts as not running: a preference
+  only, #564; a staying voter without them starts them within about 1 s of becoming the leader),
   then the lowest id, so a caught-up voter being removed wins over a staying one that is behind; bounded by 10 s); of several voters
   `removing`, the first in id order that passes is taken out; one refused stays `removing` with no time limit; then the voter is taken out of the voters, kept a
   learner, in one entry; then it is removed as any learner and its record marked `removed`; its node then gets the

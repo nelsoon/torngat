@@ -952,6 +952,15 @@ fn a_read_refused_by_the_leader_is_told_apart_from_one_not_made_now() {
     ] {
         assert!(!status(not_removed.status()).removed(), "{not_removed:?}");
     }
+    // The leader's answer that it no longer leads (#564), and only it.
+    assert!(status(tonic::Status::failed_precondition("not the leader")).not_leader());
+    assert!(status(crate::read::not_leader_answer()).not_leader());
+    let gap = Refusal::Protocol(crate::ProtocolGap { own: 2, theirs: 9 }).status();
+    assert_eq!(gap.code(), tonic::Code::FailedPrecondition);
+    assert!(!status(gap).not_leader());
+    assert!(!status(tonic::Status::failed_precondition("another text")).not_leader());
+    assert!(!status(tonic::Status::unavailable("not the leader")).not_leader());
+    assert!(!ReadError::NoLeader.not_leader());
     for not_now in [
         status(tonic::Status::unavailable("raft cannot answer")),
         status(tonic::Status::failed_precondition("not the leader")),

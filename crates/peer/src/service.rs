@@ -133,7 +133,9 @@ fn refused(log: &LogLimit, stats: &Stats, member: NodeId, s: &Status) {
     let cause = match s.code() {
         Code::InvalidArgument => "invalid",
         Code::PermissionDenied => "denied",
-        Code::FailedPrecondition if s.message() != "not the leader" => "precondition",
+        Code::FailedPrecondition if s.message() != crate::read::not_leader_answer().message() => {
+            "precondition"
+        }
         Code::ResourceExhausted => "busy",
         Code::DeadlineExceeded => "late",
         _ => return,
@@ -851,7 +853,7 @@ impl ClusterService {
             .read_index()
             .await
             .map_err(|e| match e {
-                StoreError::NotLeader { .. } => Status::failed_precondition("not the leader"),
+                StoreError::NotLeader { .. } => crate::read::not_leader_answer(),
                 StoreError::Unavailable | StoreError::Closed => {
                     Status::unavailable("no read index in time")
                 }

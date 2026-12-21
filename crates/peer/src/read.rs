@@ -54,6 +54,24 @@ impl ReadError {
             ReadError::Call(CallError::Status { code, message, .. }) if is_removed(*code, message)
         )
     }
+
+    /// Whether the member asked answered that it no longer leads ([`not_leader_answer`]: a leader
+    /// change in progress, a read not made now). Only that answer: no other `FAILED_PRECONDITION`
+    /// (a peer protocol gap) is one. Compared by its code and fixed text, as [`Self::removed`].
+    pub fn not_leader(&self) -> bool {
+        let answer = not_leader_answer();
+        matches!(
+            self,
+            ReadError::Call(CallError::Status { code, message, .. })
+                if *code == answer.code() && message == answer.message()
+        )
+    }
+}
+
+/// What a member that does not lead answers a read index (`Cluster.ReadIndex`): a fixed text,
+/// which [`ReadError::not_leader`] compares.
+pub fn not_leader_answer() -> tonic::Status {
+    tonic::Status::failed_precondition("not the leader")
 }
 
 /// Whether a status of `code` and `message` is the gate's refusal as removed

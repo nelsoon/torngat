@@ -2098,9 +2098,10 @@ async fn refresh_inventory(
         kept.0
             .looks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // The membership and the member fault are sent at once when they change
-        // (`inventory::set_membership`, `inventory::set_member_fault`), and so is the compute
-        // report (`Kept::compute_report`).
+        // The membership, the member fault and whether it runs the controller's services are sent
+        // at once when they change (`inventory::set_membership`, `inventory::set_member_fault`,
+        // `inventory::set_runs_controller`), and so is the compute report
+        // (`Kept::compute_report`).
         // The end of a hold sends what was held back; one that ended since the top of this pass
         // ends at once.
         let hold_over = async {
