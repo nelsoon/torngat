@@ -174,76 +174,31 @@ async fn certificate(data: &Path, agent: &crate::program::Agent, id: NodeId) -> 
     Ok(())
 }
 
-/// On a node that runs the controller's services and signs its own certificates: removes the
-/// certificates a leader issued it while it did not run them, each pair on its own: the controller
-/// certificate and its key (`member/controller.*`) once `pki/controller.*` is there, and the API
-/// certificate and its key (`member/api.*`, [`crate::standby_api`]) once `pki/api.*` is there;
-/// `pki/` synced before any removal (so that its own pair outlasts a crash), the member directory
-/// after. Each file is removed if it is there, so a removal cut short ends at the next call; a
-/// pair whose own is not in place is kept, and the other pair is still dealt with. The files
-/// removed; an error names every pair kept for that reason.
+/// On a node whose serving program serves with its own certificates (it said so,
+/// `Serving.State`; the caller's condition): removes the certificates a leader issued it while it
+/// did not run the services, each file if it is there: the controller certificate and its key
+/// (`member/controller.*`), and the API certificate and its key of a release before #144 S2-6e
+/// (`member/api.*`). The member directory is synced after. The files removed.
 pub(crate) fn remove_leader_issued(data: &Path) -> Res<Vec<PathBuf>> {
-    use torngat_pki::ServerRole;
-    let mut removed = Vec::new();
-    let mut kept = Vec::new();
-    for (role, chain, key) in [
-        (ServerRole::Controller, CERT_CHAIN, CERT_KEY),
-        (
-            ServerRole::Api,
-            crate::standby_api::CHAIN,
-            crate::standby_api::KEY,
-        ),
-    ] {
-        match remove_pair(data, role, [chain, key]) {
-            Ok(r) => removed.extend(r),
-            Err(e) => kept.push(e.to_string()),
-        }
-    }
-    if kept.is_empty() {
-        Ok(removed)
-    } else {
-        Err(kept.join("; ").into())
-    }
-}
-
-/// [`remove_leader_issued`] for one pair: `files` in the member directory, once the node's own
-/// pair for `role` is in `pki/`.
-fn remove_pair(data: &Path, role: torngat_pki::ServerRole, files: [&str; 2]) -> Res<Vec<PathBuf>> {
     let dir = data.join("member");
-    let leader_issued = files.map(|f| dir.join(f));
-    if !leader_issued.iter().any(|p| p.exists()) {
-        return Ok(Vec::new());
-    }
-    let label = match role {
-        torngat_pki::ServerRole::Controller => "controller",
-        torngat_pki::ServerRole::Api => "API",
-    };
-    let pki = data.join("pki");
-    let (chain, key) = crate::certs::files(role);
-    for own in [chain, key] {
-        if !pki.join(own).is_file() {
-            return Err(format!(
-                "pki/{own} is not there: the {label} certificate a leader issued is kept"
-            )
-            .into());
-        }
-    }
-    let sync = |d: &Path| {
-        std::fs::File::open(d)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| format!("{}: {e}", d.display()))
-    };
-    sync(&pki)?;
     let mut removed = Vec::new();
-    for p in leader_issued {
+    for file in [
+        CERT_CHAIN,
+        CERT_KEY,
+        crate::standby_api::CHAIN,
+        crate::standby_api::KEY,
+    ] {
+        let p = dir.join(file);
         if crate::remove_if_any(&p)? {
             tracing::warn!(path = %p.display(),
-                "removed the {label} certificate a leader issued (this node signs its own)");
+                "removed a certificate's file a leader issued (this node signs its own)");
             removed.push(p);
         }
     }
     if !removed.is_empty() {
-        sync(&dir)?;
+        std::fs::File::open(&dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     Ok(removed)
 }
@@ -368,17 +323,18 @@ mod tests {
         }
     }
 
-    /// Once it signs its own certificates, a controller removes the controller certificate and key
-    /// a leader issued it, only while its own pair is in `pki/`: with half its own pair, nothing is
-    /// removed. Removed again after a removal cut short (one file left), and a call with nothing to
-    /// remove changes nothing (the first controller, which never had them).
+    /// Once its serving program serves with certificates of its own (the caller's condition since
+    /// #144 S2-6e: `the_desk_and_the_report_follow_the_serving_program` in `main.rs`; before, its
+    /// own pair in `pki/`), a controller removes the controller certificate and key a leader
+    /// issued it. Removed again after a removal cut short (one file left), and a call with
+    /// nothing to remove changes nothing (the first controller, which never had them).
     #[test]
     fn the_leader_issued_controller_certificate_goes_once_the_node_signs_its_own() {
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
-        let ca = torngat_pki::Ca::generate().unwrap();
-        crate::private_dir(&d.join("member")).unwrap();
-        crate::private_dir(&d.join("pki")).unwrap();
+        for dir in ["member", "pki"] {
+            crate::private_dir(&d.join(dir)).unwrap();
+        }
         let issued = [
             d.join("member").join(CERT_CHAIN),
             d.join("member").join(CERT_KEY),
@@ -386,25 +342,18 @@ mod tests {
         for p in &issued {
             std::fs::write(p, "leader-issued").unwrap();
         }
-        // None of its own yet, then half of it: kept.
-        crate::own_certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
-        std::fs::remove_file(d.join("pki/controller.key")).unwrap();
-        let e = remove_leader_issued(d).unwrap_err().to_string();
-        assert!(e.contains("pki/controller.key"), "{e}");
-        assert!(issued.iter().all(|p| p.exists()));
-        std::fs::remove_file(d.join("pki/controller.pem")).unwrap();
-        assert!(remove_leader_issued(d).is_err());
-        assert!(issued.iter().all(|p| p.exists()));
-        // Its own pair in place: both go, its own and the member directory's other files stay.
-        crate::own_certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
-        std::fs::write(d.join("member/peer.pem"), "kept").unwrap();
-        assert_eq!(remove_leader_issued(d).unwrap(), issued.to_vec());
-        assert!(issued.iter().all(|p| !p.exists()));
-        for kept in [
+        // The member directory's other files stay, and `pki/`'s.
+        let kept = [
             "pki/controller.pem",
             "pki/controller.key",
             "member/peer.pem",
-        ] {
+        ];
+        for f in kept {
+            std::fs::write(d.join(f), "kept").unwrap();
+        }
+        assert_eq!(remove_leader_issued(d).unwrap(), issued.to_vec());
+        assert!(issued.iter().all(|p| !p.exists()));
+        for kept in kept {
             assert!(d.join(kept).exists(), "{kept}");
         }
         // Nothing left: nothing to do. A removal cut short: the rest goes.
@@ -417,63 +366,30 @@ mod tests {
     }
 
     /// #144 8c, cases 18 and 19: the API certificate and key a leader issued a member without the
-    /// services (`member/api.*`) go once the node signs its own (`pki/api.*` there), each pair on
-    /// its own: the controller pair goes while the API's own pair is missing (or half there), and
-    /// is kept while the API pair goes. A removal cut between the two files ends at the next call.
+    /// services in a release before #144 S2-6e (`member/api.*`) go with the controller pair, and
+    /// alone when that pair is not there. A removal cut between the two files ends at the next
+    /// call.
     #[test]
     fn the_leader_issued_api_certificate_goes_once_the_node_signs_its_own() {
         use crate::standby_api::{CHAIN, KEY};
-        use torngat_pki::ServerRole::{Api, Controller};
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
-        let ca = torngat_pki::Ca::generate().unwrap();
         crate::private_dir(&d.join("member")).unwrap();
-        crate::private_dir(&d.join("pki")).unwrap();
         let member = |f: &str| d.join("member").join(f);
         let controller = [member(CERT_CHAIN), member(CERT_KEY)];
         let api = [member(CHAIN), member(KEY)];
         for p in controller.iter().chain(&api) {
             std::fs::write(p, "leader-issued").unwrap();
         }
-        // Its own controller pair, and half its own API pair: the controller pair goes, the API's
-        // stays, and the call says why.
-        crate::own_certs::issue(&d.join("pki"), &ca, Controller).unwrap();
-        crate::own_certs::issue(&d.join("pki"), &ca, Api).unwrap();
-        std::fs::remove_file(d.join("pki/api.key")).unwrap();
-        let e = remove_leader_issued(d).unwrap_err().to_string();
-        assert!(
-            e.contains("pki/api.key") && e.contains("API certificate"),
-            "{e}"
-        );
-        assert!(
-            controller.iter().all(|p| !p.exists()),
-            "the leader-issued controller pair was not removed (its own pair is there)"
-        );
-        assert!(
-            api.iter().all(|p| p.exists()),
-            "the leader-issued API pair was removed while pki/api.key is missing"
-        );
-        // Its own API pair in place, the controller's gone: the API pair goes.
-        std::fs::remove_file(d.join("pki/api.pem")).unwrap();
-        crate::own_certs::issue(&d.join("pki"), &ca, Api).unwrap();
-        std::fs::remove_file(d.join("pki/controller.pem")).unwrap();
-        std::fs::write(&controller[0], "leader-issued").unwrap();
-        let e = remove_leader_issued(d).unwrap_err().to_string();
-        assert!(e.contains("pki/controller.pem"), "{e}");
-        assert!(
-            api.iter().all(|p| !p.exists()),
-            "the leader-issued API pair was not removed (its own pair is there)"
-        );
-        assert!(
-            controller[0].exists(),
-            "the leader-issued controller chain was removed while pki/controller.pem is missing"
-        );
-        for kept in ["pki/api.pem", "pki/api.key", "member/controller.pem"] {
-            assert!(d.join(kept).exists(), "{kept}");
+        let gone = remove_leader_issued(d).unwrap();
+        assert_eq!(gone, [controller.to_vec(), api.to_vec()].concat());
+        assert!(gone.iter().all(|p| !p.exists()));
+        for p in &api {
+            std::fs::write(p, "leader-issued").unwrap();
         }
+        assert_eq!(remove_leader_issued(d).unwrap(), api.to_vec());
         // A removal cut short: the rest goes.
         std::fs::write(&api[1], "leader-issued").unwrap();
-        std::fs::remove_file(&controller[0]).unwrap();
         assert_eq!(remove_leader_issued(d).unwrap(), vec![api[1].clone()]);
         assert!(remove_leader_issued(d).unwrap().is_empty());
     }

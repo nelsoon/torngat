@@ -1,7 +1,7 @@
 //! The controller program (#144 step 1, S1-6): `torngatd controller`, run by
 //! `torngat-controller.service` as the user `torngat-controller`, never as root. It holds the
 //! controller's state directory (`/var/lib/torngat-controller`, made for it by systemd): the
-//! store, the cluster CA, the platform key, its member key and certificates, uploads, the copies
+//! store, the cluster CA, the platform key, its member key and certificates, the copies
 //! a restore set aside, `recover.json`. The agent never opens that directory.
 //!
 //! It takes from the agent, over the agent's socket (`torngat_local`), only what `node.json`
@@ -16,9 +16,7 @@
 //! - A node whose role is the controller's: its store, peer listener and services (`run`'s
 //!   controller run, moved as it was), or, after a refused recovery, the endpoint that points
 //!   nodes to the leader that refused it. A member that does not vote: its store and listener,
-//!   tried again while they cannot start, its API with a certificate the leader issues it
-//!   ([`crate::standby_api`]: only its version served, the administrator sent to the leader; never
-//!   the control or join endpoint, never reported as running the services), and, as a controller
+//!   tried again while they cannot start, never reported as running the services, and, as a controller
 //!   member, its controller certificate and the keys a leader needs.
 //! - The leave guard is its replica's: it reports, about once a second, whether it allows the end
 //!   of its membership (`leave_allowed`), which the agent reads before it writes that end. It
@@ -26,6 +24,9 @@
 //! - `controller-wipe` ([`wipe`]), run by `torngat-controller-wipe.service` for the agent, empties
 //!   what an ended membership left in the directory, only with the program's own evidence that it
 //!   ended (or no copy, the program never ran there, and no store).
+//!
+//! What clients and nodes reach is not this program's but the serving program's ([`crate::serve`],
+//! #144 S2-6e), which asks it over the sockets it binds ([`crate::seam_sockets`]).
 //!
 //! The offline commands, `init` and `restore` included, do their work in its directory in a
 //! controller half as its user ([`crate::offline`], S1-7a and S1-7b): no root process opens it.
@@ -64,7 +65,8 @@ pub(crate) struct Args {
     pub data: PathBuf,
     /// The agent's socket.
     pub socket: PathBuf,
-    pub at: crate::Addresses,
+    /// Where a controller that stood down points nodes to the leader (`run_void`).
+    pub control: std::net::SocketAddr,
     /// Child form (tests): it ends when its standard input closes, the agent that started it
     /// gone.
     pub with_parent: bool,
@@ -91,26 +93,35 @@ impl std::error::Error for CutShort {}
 /// `/proc/<pid>/mem` or `ptrace` by its own user either. `execve` sets that back, so each entry
 /// does it. Then, refused as root: the controller program runs as its own user (N1).
 pub(crate) fn refuse_root() -> Res<()> {
-    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
-        .map_err(|e| format!("cannot make the controller program not dumpable: {e}"))?;
+    not_dumpable("controller")?;
     refuse_root_as(rustix::process::geteuid())
 }
 
 /// [`refuse_root`] for the effective user `uid`.
 fn refuse_root_as(uid: rustix::process::Uid) -> Res<()> {
+    never_root(uid, "controller", crate::agent_side::CONTROLLER_USER)
+}
+
+/// Makes this process, the `program` program, not dumpable (see [`refuse_root`]).
+pub(crate) fn not_dumpable(program: &str) -> Res<()> {
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|e| format!("cannot make the {program} program not dumpable: {e}").into())
+}
+
+/// Refuses the effective user `uid` if it is root: the `program` program runs as `user`.
+pub(crate) fn never_root(uid: rustix::process::Uid, program: &str, user: &str) -> Res<()> {
     if uid.is_root() {
-        return Err(
-            "the controller program never runs as root: its unit runs it as the user \
-             torngat-controller"
-                .into(),
-        );
+        return Err(format!(
+            "the {program} program never runs as root: its unit runs it as the user {user}"
+        )
+        .into());
     }
     Ok(())
 }
 
 /// Ends the process once standard input closes: in the child form, the agent that started it is
 /// gone (its end of the pipe closed with it).
-fn exit_with_parent() {
+pub(crate) fn exit_with_parent() {
     std::thread::spawn(|| {
         use std::io::Read;
         let mut stdin = std::io::stdin().lock();
@@ -607,16 +618,16 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
             );
         }
         if let Some(leader) = crate::recover::at_start(&a.data, Some(&section))? {
-            return crate::run_void(a.data, section.id, agent, reports, a.at.control, leader).await;
+            return crate::run_void(a.data, section.id, agent, reports, a.control, leader).await;
         }
-        return crate::run_controller(a.data, node, section, agent, reports, a.at, a.seam).await;
+        return crate::run_controller(a.data, node, section, agent, reports, a.seam).await;
     }
     crate::recover::at_start(&a.data, None)?;
-    standby(a.data, node, section, agent, reports, &m.ca()?, a.at).await
+    standby(a.data, node, section, agent, reports, &m.ca()?, a.seam).await
 }
 
 /// A member that does not vote, in the controller program: its report to the agent, and its store,
-/// listener and API on the API's addresses of `at` ([`standby_loop`]) until a stop signal or a
+/// listener and its serving program's socket, where `seam` says ([`standby_loop`]), until a stop signal or a
 /// fault of its store. It never reports that it runs the controller's services.
 async fn standby(
     data: PathBuf,
@@ -625,7 +636,7 @@ async fn standby(
     agent: Arc<Agent>,
     reports: Reports,
     ca: &Certificate,
-    at: crate::Addresses,
+    seam: crate::seam_sockets::SeamAt,
 ) -> Res<()> {
     let guard = meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::DEFAULT);
     tokio::spawn(report(
@@ -648,13 +659,12 @@ async fn standby(
         promotion: Some(agent),
         reports,
         failed_starts: Arc::default(),
-        api: Some((
+        // One run for the whole program, whatever its store's starts: the serving program lives
+        // as long.
+        seam: Some((
             node,
-            crate::standby_api::At {
-                loopback: at.api,
-                network: at.api_tls,
-                retry: crate::standby_api::LISTEN_RETRY,
-            },
+            seam,
+            torngat_seam::server::Program::new(torngat_seam::Mode::NoServices),
         )),
         ask: torngat_peer::leader::AskTiming::DEFAULT,
     };
@@ -914,16 +924,10 @@ pub(crate) mod tests {
             node_csrs: Default::default(),
         });
         tokio::spawn(server.serve(fake.clone(), std::future::pending()));
-        let none: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let args = Args {
             data: dir.join("c"),
             socket,
-            at: crate::Addresses {
-                api: none,
-                api_tls: none,
-                control: none,
-                join: none,
-            },
+            control: "127.0.0.1:1".parse().unwrap(),
             with_parent: false,
             seam: crate::seam_sockets::SeamAt::Test(dir.join("seam")),
         };

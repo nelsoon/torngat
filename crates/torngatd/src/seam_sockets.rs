@@ -4,7 +4,8 @@
 //! user's, of the group `torngat-serving`, mode 2750), and they admit the user `torngat-serving`
 //! only; it makes none of them. In the test form (`--seam-dir`) it makes the two directories
 //! itself, of its own user and group, and admits its own user. Nothing here holds a store or a
-//! key: the servers on these sockets are made by the keys' half (`start_keys_side`).
+//! key: the servers on these sockets are made by the keys' half (`start_keys_side`), or by the member
+//! that serves the first one only ([`ServingSocket`]).
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -39,10 +40,10 @@ pub(crate) enum SeamAt {
 }
 
 impl SeamAt {
-    /// Binds both sockets, the serving one first: each in its directory, once that is a
-    /// directory, not a link, of this user, of the client's group, mode 2750
-    /// ([`Socket::bind`]). A socket bound here and not served is removed when dropped.
-    pub(crate) fn bind(&self) -> Res<Sockets> {
+    /// The directory of the two socket directories, and the client's uid and gid. In the test
+    /// form both directories are made here, and the group they were made with is the client's:
+    /// the test's user is the client.
+    fn place(&self) -> Res<(PathBuf, (u32, u32))> {
         match self {
             Self::Node => {
                 let passwd = std::fs::read_to_string("/etc/passwd")?;
@@ -53,18 +54,32 @@ impl SeamAt {
                              makes it): the seam's sockets are not bound"
                         )
                     })?;
-                bind_both(Path::new(SEAM_DIR), client)
+                Ok((SEAM_DIR.into(), client))
             }
             Self::Test(dir) => {
                 crate::private_dir(dir)?;
                 for d in [SERVE, SCHEDULE] {
                     client_dir(&dir.join(d))?;
                 }
-                // The group the directories were made with: the test's user is the client.
                 let group = std::fs::symlink_metadata(dir.join(SERVE))?.gid();
-                bind_both(dir, (rustix::process::geteuid().as_raw(), group))
+                Ok((dir.clone(), (rustix::process::geteuid().as_raw(), group)))
             }
         }
+    }
+
+    /// Binds both sockets, the serving one first: each in its directory, once that is a
+    /// directory, not a link, of this user, of the client's group, mode 2750
+    /// ([`Socket::bind`]). A socket bound here and not served is removed when dropped.
+    pub(crate) fn bind(&self) -> Res<Sockets> {
+        let (dir, client) = self.place()?;
+        bind_both(&dir, client)
+    }
+
+    /// Binds the serving socket alone, as [`SeamAt::bind`] does: a member that does not run the
+    /// controller's services, which has no work for the scheduling caller.
+    fn bind_serving(&self) -> Res<Armed> {
+        let (dir, client) = self.place()?;
+        Armed::bind(&dir.join(SERVE), client)
     }
 }
 
@@ -148,7 +163,7 @@ impl Drop for Unserved {
 }
 
 /// The seam's two servers, each with its socket bound: made by the keys' half
-/// (`KeysSide::seam`), served once the serving half started ([`SeamServers::serve`]). Dropped
+/// (`KeysSide::seam`), served at once ([`SeamServers::serve`]). Dropped
 /// unserved, their sockets' files go ([`Armed`]).
 #[derive(Debug)]
 pub(crate) struct SeamServers {
@@ -199,6 +214,55 @@ impl SeamTasks {
                 let _ = server.await;
             }
         }
+    }
+}
+
+/// The serving socket of a member that does not run the controller's services (mode no services,
+/// #144 S2-6e), served until [`ServingSocket::stop`].
+pub(crate) struct ServingSocket {
+    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl ServingSocket {
+    /// Binds it where `at` says and serves on it what `server` makes, bound again after `retry`
+    /// when that fails or ends: the member's store runs on whatever this does.
+    pub(crate) fn keep(
+        at: SeamAt,
+        retry: std::time::Duration,
+        server: impl Fn() -> Res<Server> + Send + 'static,
+    ) -> Self {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                let mut until = stopped.clone();
+                let ended = match at.bind_serving().and_then(|s| Ok((s, server()?))) {
+                    Ok((socket, server)) => server
+                        .serve(socket.take(), async move {
+                            let _ = until.wait_for(|s| *s).await;
+                        })
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                if *stopped.borrow() {
+                    return;
+                }
+                tracing::error!(result = ?ended, ?retry,
+                    "the serving program's socket is not served: tried again (the store runs on)");
+                tokio::select! {
+                    () = tokio::time::sleep(retry) => {}
+                    _ = stopped.wait_for(|s| *s) => return,
+                }
+            }
+        });
+        Self { task, stop }
+    }
+
+    /// Stops its server and waits for it, as [`SeamTasks::stop`].
+    pub(crate) async fn stop(self) {
+        let _ = self.stop.send(true);
+        let _ = self.task.await;
     }
 }
 

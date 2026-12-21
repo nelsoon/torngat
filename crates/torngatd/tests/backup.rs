@@ -376,16 +376,26 @@ fn backup_and_restore() {
     };
     assert!(same("pki/ca.pem") && same("pki/ca.key"));
     assert!(!same("identity/node.key"));
-    // The API's key is not in the backup: the restored controller has a new one, and a
-    // certificate for it from the same CA.
-    assert!(!same("pki/api.key") && !same("pki/api.pem"));
-    let api = std::fs::read(common::ctl(&b).join("pki/api.pem")).unwrap();
-    let ca = std::fs::read_to_string(common::ctl(&b).join("pki/ca.pem")).unwrap();
-    let ca_der = torngat_pki::pem_certs(ca.as_bytes()).unwrap().remove(0);
-    let api_der = torngat_pki::pem_certs(&api).unwrap().remove(0);
-    assert!(torngat_pki::issued_by(&api_der, &ca_der));
+    // Neither the backup nor the restore has a server key (#144 S2-6e): they are the serving
+    // program's, which makes them at its first start.
+    for f in ["api.key", "api.pem", "controller.key", "controller.pem"] {
+        assert!(!common::ctl(&b).join("pki").join(f).exists(), "{f}");
+    }
+    assert!(!common::serving(&b).exists());
 
     let r = run_as(&b, &new_key);
+    // The restored controller has a new API key, and a certificate for it from the same CA.
+    let tls = |of: &Path, f: &str| std::fs::read(common::serving(of).join("tls").join(f)).unwrap();
+    for f in ["api.key", "api.pem", "controller.key", "controller.pem"] {
+        assert_ne!(tls(&a, f), tls(&b, f), "{f}");
+    }
+    let ca = std::fs::read_to_string(common::ctl(&b).join("pki/ca.pem")).unwrap();
+    let ca_der = torngat_pki::pem_certs(ca.as_bytes()).unwrap().remove(0);
+    let api_der = torngat_pki::pem_certs(&tls(&b, "api.pem"))
+        .unwrap()
+        .remove(0);
+    assert!(torngat_pki::issued_by(&api_der, &ca_der));
+
     // Not just the record from the backup: the node connected with its new identity.
     let end = Instant::now() + Duration::from_secs(30);
     while r.registered() == registered {

@@ -1,14 +1,15 @@
 //! Which of the controller's three programs makes each store call, and which keys each touches
 //! (#144 step 2, S2-1 and S2-2; docs/ARCHITECTURE.md, "The controller's three programs").
 //!
-//! One program, `torngatd controller`, still runs it all. Step 2 splits it: the store and the
-//! keys stay in the controller program; the API, the control and join endpoints and the node
-//! index go to the serving program (`torngatd serve`); the leader's passes over resources go to
-//! the scheduling program (`torngatd schedule`). The two new programs reach the store only
-//! through the controller program, each under a list of the key prefixes it may read and write,
-//! and the keys only through named operations. Since S2-2 the serving code reaches the store
-//! through its handle, `torngat_seam::Seam`, which checks each call against the serving
-//! program's lists (`torngat_seam::SERVING_READS`, `SERVING_WRITES`), in one process until S2-5.
+//! Step 2 splits the controller: the store and the keys stay in the controller program; the API,
+//! the control and join endpoints and the node index are the serving program's (`torngatd serve`,
+//! a process of its own since S2-6e); the leader's passes over resources go to the scheduling
+//! program (`torngatd schedule`, S2-8: until then the serving program runs them, over a socket of
+//! their own). The two reach the store only through the controller program, each under a list of
+//! the key prefixes it may read and write, and the keys only through named operations. Since S2-2
+//! the serving code reaches the store through its handle, `torngat_seam::Seam`, whose calls are
+//! checked against the serving program's lists (`torngat_seam::SERVING_READS`,
+//! `SERVING_WRITES`), in the controller program since S2-5.
 //!
 //! This file is the map for that split, kept true by the code itself:
 //! - every function outside `crates/store` that calls the store, or names a store key, has a side
@@ -27,8 +28,7 @@
 //!   `Seam::unbuilt_operation`, went with S2-3c, and a use of it would be listed with the pull
 //!   request that removes it ([`UNBUILT`], empty,
 //!   `each_unbuilt_operation_is_listed_with_the_pr_that_builds_it`); the serving files name no
-//!   store, key or key holder but those listed until S2-6
-//!   (`the_serving_program_names_no_key_and_no_store_file`).
+//!   store, key or key holder (`the_serving_program_names_no_key_and_no_store_file`).
 //!
 //! - since S2-4b, the same for the scheduling side: a function of it calls no method of the store,
 //!   names no store, and calls no `raft()` and no `local_` read, only its handle
@@ -80,11 +80,8 @@
 //! every key it names as written, also those it only reads or puts in a condition. A store named
 //! by a function that is not a site (it calls no method of the store or the handle and names no
 //! key, such as one that hands the store to another crate) is checked only where a site does it:
-//! the known case is the standby's `ask_leader` (`crates/torngatd/src/standby_api.rs`), which
-//! hands `wired.store` to the peer transport's leader call to ask for its API certificate (the
-//! member's form of `Server.Certificate`, still not an operation of the handle: S2-6; a voter's
-//! form is one since Q364 c, asked by `crates/torngatd/src/certs.rs`); that file decides no site,
-//! so it has no side here.
+//! none is known since #144 S2-6e (a member's ask for its API certificate goes through
+//! `Server.Certificate` on the handle, as a voter's does since Q364 c).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -165,11 +162,11 @@ const SIDES: &[(&str, &[Side])] = &[
         &[Op("Volume.DestroyKey")],
     ),
     // The daemon by file (start-up, the controllers' meeting, the offline commands' controller
-    // half, recovery, the backup), so that a new file there, `serve` and `schedule` (S2-6, S2-8)
-    // among them, fails until it is given a side.
+    // half, recovery, the backup), so that a new file there, `schedule` (S2-8) among them, fails
+    // until it is given a side.
     ("crates/torngatd/src/backup.rs", &[Controller]),
-    // The server certificates' serving half (#144 Q364 c): it asks `Server.Certificate` on the
-    // controller's handle.
+    // The server certificates (#144 Q364 c): the serving program's, which asks
+    // `Server.Certificate` on its handle (and `run_void`'s, on the function itself).
     ("crates/torngatd/src/certs.rs", &[Serving]),
     ("crates/torngatd/src/main.rs", &[Controller]),
     ("crates/torngatd/src/meeting.rs", &[Controller]),
@@ -182,6 +179,8 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/torngatd/src/promotion.rs", &[Controller]),
     ("crates/torngatd/src/recover.rs", &[Controller]),
     ("crates/torngatd/src/reset.rs", &[Controller]),
+    // The serving program's start (#144 S2-6e).
+    ("crates/torngatd/src/serve.rs", &[Serving]),
     ("crates/controller/src/boot.rs", &[Controller]),
     ("crates/controller/src/controller_keys.rs", &[Controller]),
     ("crates/controller/src/deletes.rs", &[Scheduling]),
@@ -2141,16 +2140,9 @@ const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
     // The serving code's own value (#144 S2-6a): what the control service and the clean-up of
     // uploads are given, in place of the controller.
     "crates/controller/src/serving.rs",
+    // A member without the services: its API and that API's certificate (#144 S2-6e).
+    "crates/torngatd/src/standby_api.rs",
 ];
-
-/// What the serving files still name until a later pull request of step 2 removes it: (file,
-/// word, that pull request). The server certificates' renewer keeps its own keys in `pki/`,
-/// beside the CA's, until S2-6 (S2-6e) moves them to the serving program's directory
-/// (spec-144-step2 8.2). Since S2-6a the control service and the clean-up of uploads hold the
-/// serving code's own value (`Serving`), not the `Controller`, and the node's own certificate is
-/// re-signed apart from the renewer (docs/SECURITY-NOTES.md, the three programs).
-const SERVING_NAMES_UNTIL: &[(&str, &str, &str)] =
-    &[("crates/torngatd/src/certs.rs", "pki", "S2-6")];
 
 /// The words of `t` (code without comments and tests) that name a key, a holder of a key or of the
 /// store, the CA, or the store's or the keys' files: `torngat_keys`, `PlatformKey`, `platform_key`;
@@ -2224,8 +2216,7 @@ fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
 /// are named in no production file under `crates/`, and no `pub fn` of `impl Seam` answers a
 /// `Store` or Raft. (3) The serving files (the paths of [`SIDES`] with the serving side), without
 /// their comments and tests, name no key, key holder, CA or store file
-/// ([`names_a_key_or_a_store_file`]) but what [`SERVING_NAMES_UNTIL`] lists, checked both ways
-/// (each listed word found, each found word listed). A source check: a key reached under another
+/// ([`names_a_key_or_a_store_file`]), none excepted since S2-6e. A source check: a key reached under another
 /// name would pass it; the handle's checks at run time are the boundary.
 #[test]
 fn the_serving_program_names_no_key_and_no_store_file() {
@@ -2287,18 +2278,10 @@ fn the_serving_program_names_no_key_and_no_store_file() {
                 .map(|w| (f.path.clone(), w))
         })
         .collect();
-    let listed: BTreeSet<(String, &str)> = SERVING_NAMES_UNTIL
-        .iter()
-        .map(|(f, w, _)| (f.to_string(), *w))
-        .collect();
-    let new: Vec<_> = found.difference(&listed).collect();
-    let gone: Vec<_> = listed.difference(&found).collect();
     assert!(
-        new.is_empty() && gone.is_empty(),
-        "serving files that name a key, a key holder or a store file, not listed in \
-         SERVING_NAMES_UNTIL: {new:?}; listed and no longer named: {gone:?}"
+        found.is_empty(),
+        "serving files that name a key, a key holder or a store file: {found:?}"
     );
-    assert!(SERVING_NAMES_UNTIL.iter().all(|(_, _, pr)| *pr == "S2-6"));
     // The matcher itself: each form is seen, and only as itself.
     let seen = names_a_key_or_a_store_file(&lex(
         "use torngat_keys::Secret; Arc<PlatformKey>; self.platform_key; let a: &Ca = x; \

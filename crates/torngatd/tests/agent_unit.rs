@@ -661,6 +661,17 @@ fn only_the_controller_program_s_unit_starts_the_serving_program() {
         "{CONTROLLER} does not want {UNIT}"
     );
     let own = image_file(&format!("sysext/tree/usr/lib/systemd/system/{UNIT}"));
+    // Its own unit (#144 S2-6e) names the controller program under these two only, so that it
+    // never starts it (N11) and is stopped before it.
+    let text = std::fs::read_to_string(&own).unwrap();
+    let mut keys: Vec<&str> = lines(&text)
+        .into_iter()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(_, v)| v.split_whitespace().any(|u| u == CONTROLLER))
+        .map(|(k, _)| k)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["After", "PartOf"], "{UNIT} names {CONTROLLER}");
     let drop_ins = own.with_extension("service.d");
     let mut paths = Vec::new();
     for dir in UNIT_DIRS {

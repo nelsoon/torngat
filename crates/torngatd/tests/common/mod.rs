@@ -112,6 +112,15 @@ pub fn ctl(data: &Path) -> PathBuf {
     data.with_file_name(format!("{name}-controller"))
 }
 
+/// The serving program's directory of the node whose state directory is `data`, in the child form
+/// (#144 S2-6e): beside the controller program's ([`ctl`]), `<its name>-serve`.
+#[allow(dead_code)]
+pub fn serving(data: &Path) -> PathBuf {
+    let ctl = ctl(data);
+    let name = ctl.file_name().unwrap().to_string_lossy();
+    ctl.with_file_name(format!("{name}-serve"))
+}
+
 /// `args` of a `torngatd` command, with `--controller-child` for those that run in two halves
 /// (#144 step 1, S1-7a; `init` and `restore` since S1-7b): their controller half then runs as a
 /// child process of the test's user,
