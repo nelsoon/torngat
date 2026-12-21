@@ -15,6 +15,12 @@ pub fn admin_key() -> (String, String) {
     (file.to_string(), fp.to_string())
 }
 
+/// All that `torngatd` prints for an argument with PEM armour (#257): `ARMOUR_REFUSED` in
+/// `src/main.rs`, on stderr.
+#[allow(dead_code)]
+pub const ARMOUR_REFUSED: &str = "error: an argument holds PEM armour (five dashes): it is key \
+     text, not shown, and nothing was done. Give a file by its path, and a key by its fingerprint\n";
+
 /// Sends `request` (a whole HTTP/1.1 request, `Connection: close`) to the API at `addr` over TLS,
 /// verifying the server as the CLI does: as `api.torngat`, against the one CA certificate in
 /// `ca_pem`; as the administrator whose key file is `key`, if given. The answer, read until the
