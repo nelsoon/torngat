@@ -845,6 +845,14 @@ async fn a_part_that_lands_after_the_delete_leaves_nothing() {
         )
         .await
         .unwrap();
-    e.uploads.put_part(uid, 1, &b"late"[..]).await.unwrap();
+    // The clean-up runs every 100 ms and may remove the upload's directory while the part is
+    // being written (it lists the directory the write made, then reads the image gone): the write
+    // then fails with `NotFound` (#139). Either way nothing may be left; any other error fails.
+    match e.uploads.put_part(uid, 1, &b"late"[..]).await {
+        Ok(_) => {}
+        Err(torngat_uploads::UploadError::Io(err))
+            if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("the late part: {err}"),
+    }
     until("the late part removed", || no_parts_left(&e, uid)).await;
 }

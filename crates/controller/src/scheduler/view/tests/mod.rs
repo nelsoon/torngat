@@ -204,6 +204,19 @@ async fn an_unanswered_write_rebuilds_the_view() {
         "{r:?}"
     );
     assert!(!ctl.sched.views.current().unwrap().2, "not settled");
+    // The placement is committed, not applied, before the next pass confirms: on a slow disk the
+    // write's 300 ms ran out before its entry was even in the log, and the next pass's
+    // confirmation, taken before that entry, needed nothing applied: it went on to its barrier
+    // at once (#139: "nothing written", one write more).
+    ctl.store
+        .raft()
+        .wait(Some(Duration::from_secs(4)))
+        .metrics(
+            |m| m.local_committed.map(|l| l.index) > m.last_applied.map(|l| l.index),
+            "the placement committed, not applied",
+        )
+        .await
+        .unwrap();
     let (reads, writes) = ctl.store.op_counts();
     let next = tokio::spawn({
         let ctl = ctl.clone();
