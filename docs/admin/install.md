@@ -84,7 +84,7 @@ With several controllers, each one answers the API. A controller that does not l
 sends the client to the network address (port 8443) of the controller that leads, which checks it again and does the
 work. That address is the IP address the controllers know the leader by (its peer address, which `torngat member
 list` shows) at port 8443, whatever `--api-tls` says: so with several controllers, keep each one's network listener
-on its peer address, port 8443 (or on every address, the default). The controller program logs a warning at start when
+on its peer address, port 8443 (or on every address, the default). The serving program logs a warning at start when
 `--api-tls` does not take that address (the warning counts `[::]` as covering IPv4 addresses too, as it does on a host
 with the usual `net.ipv6.bindv6only=0`; it does not check that setting, so on a host that sets it to 1, give the
 IPv4 address itself). The machine you administer from must reach port 8443 of every controller, not only of the one you give it.
@@ -95,24 +95,30 @@ member list` shows which one leads; after a change of leader, tunnel to the new 
 that does not lead follows that redirect itself, and works when that machine reaches the leader's port 8443.
 
 To move the network listener to one address, such as the controller's address on the management network, change the
-controller program's command line with a drop-in, on the controller. With several controllers, that address must be
+serving program's command line with a drop-in, on the controller. With several controllers, that address must be
 the controller's peer address, at port 8443 (above):
 
 ```sh
-mkdir -p /etc/systemd/system/torngat-controller.service.d
-cat > /etc/systemd/system/torngat-controller.service.d/api.conf <<'CONF'
+mkdir -p /etc/systemd/system/torngat-controller-serve.service.d
+cat > /etc/systemd/system/torngat-controller-serve.service.d/api.conf <<'CONF'
 [Service]
 ExecStart=
-ExecStart=/usr/bin/torngatd controller --api-tls <management address>:8443
+ExecStart=/usr/bin/torngatd serve --api-tls <management address>:8443
 CONF
 systemctl daemon-reload
-systemctl try-restart torngat-controller
+systemctl try-restart torngat-controller-serve
 ```
 
-The controller's store, API, control and join endpoints run in the controller program (`torngat-controller.service`,
-as the user `torngat-controller`, its data in `/var/lib/torngat-controller`), apart from the node's agent
-(`torngatd.service`, `torngatd run`). The agent starts, stops and restarts the program as the node's membership asks:
-do not enable or start it yourself. Its log is `journalctl -u torngat-controller`.
+`--api`, `--control` and `--join` go on the same line. If you set `--control`, set the same one on the controller program
+too (`ExecStart=/usr/bin/torngatd controller --control ...`, in a drop-in of `torngat-controller.service`): a
+controller whose vote was taken away by a recovery answers nodes there itself.
+
+The controller's store and keys are in the controller program (`torngat-controller.service`, as the user
+`torngat-controller`, its data in `/var/lib/torngat-controller`); its API, control and join endpoints are in the serving
+program (`torngat-controller-serve.service`, as the user `torngat-serving`, its data in
+`/var/lib/torngat-controller-serve`). Both run apart from the node's agent (`torngatd.service`, `torngatd run`). The agent
+starts, stops and restarts the controller program as the node's membership asks, and the serving program follows it:
+do not enable or start either yourself. Their logs are `journalctl -u torngat-controller -u torngat-controller-serve`.
 
 Listening on every address exposes the API on every network the controller is on.
 
@@ -120,10 +126,10 @@ If the controller has an address on a network that guests can reach (a provider 
 guests can reach port 8443 too, and the lock-outs described below: use `--api-tls <management address>:8443` as above.
 The control and join ports are exposed in the same way.
 
-Both listeners present the API's certificate, `/var/lib/torngat-controller/pki/api.pem` (for `pki/api.key`), made from the
-cluster's CA by `torngatd init`. It is issued for the name `api.torngat`, which clients check whatever address they
+Both listeners present the API's certificate, `/var/lib/torngat-controller-serve/tls/api.pem` (for `tls/api.key`), signed
+by the cluster's CA at the serving program's first start. It is issued for the name `api.torngat`, which clients check whatever address they
 connect to. The controller renews it like its other certificates ([certificates](nodes.md#certificates)). If only one
-of the two files is there, or one is damaged, the controller program does not start and its log names the file: it never serves
+of the two files is there, or one is damaged, the serving program does not start and its log names the file: it never serves
 the API without TLS. Remove the one that is there for a new pair to be made.
 
 On a controller set up with a version before the API had TLS, the first start of this version:
@@ -135,7 +141,8 @@ On a controller set up with a version before the API had TLS, the first start of
   port 8080 sends its request unencrypted to that port (on the controller itself only) before the request fails: change it
   to `https://` before the upgrade.
 
-If another program holds port 8443 (or 8080) on the controller, `torngatd` does not start, and the log says
+If another program holds port 8443 (or 8080) on the controller, the serving program does not start (it is tried again
+every 2 seconds), and its log says
 `API on <address>: Address already in use`: free the port, or move the listener with `--api-tls` as above.
 
 The API answers anyone who reaches the port, then refuses every request that does not come with an administrator's

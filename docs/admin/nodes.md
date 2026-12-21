@@ -609,11 +609,20 @@ Every node runs `torngatd.service`, the node's **agent** (`torngatd run`, as roo
 connection to the controllers, its instances, storage and networks, and host updates. On a node that holds a copy of
 the controllers' store (a controller or a standby controller), the agent also starts the **controller program**,
 `torngat-controller.service` (`torngatd controller`), as the user `torngat-controller`, never root: it holds the
-store, the cluster's CA key and platform key, the member key, and serves the API, the control and the join endpoints.
-Its files are in `/var/lib/torngat-controller`; the agent never opens them.
+store, the cluster's CA key and platform key, and the member key. Its files are in `/var/lib/torngat-controller`; the
+agent never opens them. With it runs the **serving program**, `torngat-controller-serve.service` (`torngatd serve`), as
+the user `torngat-serving`: it serves the API, the control and the join endpoints, keeps the keys of their certificates
+and the image uploads in `/var/lib/torngat-controller-serve`, and holds none of the cluster's keys. It reaches the store
+only by asking the controller program on the same machine.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of
-  the store. Do not enable or start `torngat-controller` yourself.
+  the store, and that starts the serving program. Do not enable or start `torngat-controller` or
+  `torngat-controller-serve` yourself.
+- The serving program stops and restarts with the controller program. Restarted alone (`systemctl restart
+  torngat-controller-serve`), it costs a few seconds without the API and the endpoints on that controller, and does not
+  change which controller leads. While it does not run on the controller that leads, the cluster's API and endpoints do
+  not answer, and nothing is handed to another controller by itself: look at its log, or stop `torngatd` and
+  `torngat-controller` there for another controller to lead.
 - Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
   while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
   restart it.
@@ -630,9 +639,12 @@ Its files are in `/var/lib/torngat-controller`; the agent never opens them.
   `torngat node list` does not show it: the node keeps its phase and the versions it last reported, and only its
   certificate's `WARNING` appears, when expiry is near. On the node, `systemctl show -P LoadState torngatd` prints
   `masked`.
-- Logs: `journalctl -u torngatd -u torngat-controller`.
-- When the node's membership ends, the agent stops the controller program and has its directory emptied by
-  `torngat-controller-wipe.service`, as the controller's user. The controller program keeps its own copy of the
+- Logs: `journalctl -u torngatd -u torngat-controller -u torngat-controller-serve`.
+- When the node's membership ends, the agent stops the controller program (the serving program stops with it) and has its
+  directory emptied by `torngat-controller-wipe.service`, as the controller's user. `/var/lib/torngat-controller-serve`
+  is not emptied yet, nor by `torngatd member reset`: it keeps the keys of two server certificates, valid until these
+  expire, and image uploads. Remove what is in it yourself when the node leaves the cluster for good, once
+  `torngat-controller-serve` is stopped. The controller program keeps its own copy of the
   membership in `/var/lib/torngat-controller/member/membership.json`; the directory is emptied only once that copy
   records why the membership ended (the store removed it, the leading controller refused it as removed, or a
   recovered controller was answered). A membership that ended otherwise (no controller reachable: after
@@ -1142,7 +1154,7 @@ whatever happens to their addresses.
 The API answers on every controller. One that does not lead checks your key, then sends the client to the controller
 that leads, at its peer address, port 8443, which does the work (the client follows, see
 [the command-line client](cli.md#connect)). So keep each controller's network API listener on its peer address at
-port 8443, or on every address (the default): the controller program (`torngatd controller`) warns at start when `--api-tls` does not take it. Give
+port 8443, or on every address (the default): the serving program (`torngatd serve`) warns at start when `--api-tls` does not take it. Give
 the client the address of every controller, and let the machine you administer from reach port 8443 of each. A
 controller that is being made a voter (`learner` in `torngat member list`) answers the API too, as one that does not
 lead. A [standby](#standby-controllers) answers it too, in the same way, so it may be in the client's list. A
@@ -1154,7 +1166,7 @@ next address, then the list once more. An SSH tunnel to a controller's loopback 
 Joins work at any controller too. One that does not lead passes the join's connection on, whole and unread, to the
 controller that leads, at its peer address, port 7444: the joining node checks the leader's certificate against the
 token's CA pin, as always, and the token travels inside TLS from the node to the leader. So keep each controller's
-join endpoint (`--join`) on its peer address at port 7444, or on every address (the default): the controller program warns
+join endpoint (`--join`) on its peer address at port 7444, or on every address (the default): the serving program warns
 at start when it does not take it, and let every controller reach port 7444 of the others. A controller passes a
 connection on once: one that comes from another controller's address is answered where it arrives. Passed on, a
 connection lasts at most 3 minutes, 60 seconds without a byte, and 64 are passed at once on each controller; more are
@@ -1216,8 +1228,8 @@ What happens then, by itself, once the node is connected:
    `ready`.
 5. The node is told to run the controller's services: it writes the role `controller` in its
    `/var/lib/torngat/node.json` (its log says `this node runs the controller's services from its next start`) and
-   restarts `torngatd`. Its instances keep running through the restart. It then starts its own services, signs its own
-   certificates with the CA key it holds, and reports that it runs them. It also deletes the controller certificate
+   restarts `torngatd`. Its instances keep running through the restart. It then starts its own services, signs the
+   certificates of its serving program with the CA key it holds, and reports that it runs them once that program serves. It also deletes the controller certificate
    the leading controller issued it in step 2 (`/var/lib/torngat-controller/member/controller.pem` and `controller.key`; its log
    says `removed the controller certificate a leader issued`): nothing revokes a certificate, so a copy of it taken
    before stays valid until it expires (30 days). If the deletion fails, the log says so and it is tried again at the
@@ -1532,11 +1544,12 @@ is down; only changes (new instances, keys, disks) wait for it.
 ## Certificates
 
 Each node has a certificate for its key (`identity/node.pem`), and the controller one of its own for its endpoints
-(`pki/controller.pem`, for `pki/controller.key`) and one for the API (`pki/api.pem`, for `pki/api.key`). They last
+(`tls/controller.pem`, for `tls/controller.key`) and one for the API (`tls/api.pem`, for `tls/api.key`), both in
+`/var/lib/torngat-controller-serve`. They last
 one year.
 
 - The controller renews its own certificate, for the same key, once two thirds of its lifetime have passed (about
-  four months before it expires): when the controller program starts, then every hour while it runs. The API's is renewed
+  four months before it expires): when the serving program starts, then every hour while it runs. The API's is renewed
   the same way (log: `API certificate renewed`); both of the API's listeners present the new one. Nodes see the new one
   at their next connection; connections already open go on, and nothing restarts. The log says `controller
   certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
@@ -1559,13 +1572,14 @@ one year.
   also logs `node certificate expires soon` once a day for each such node. `torngat node list` shows the expiry and
   `WARNING`.
 - A node asks for a certificate at most once a minute; an attempt that is refused also counts.
-- If both `pki/controller.pem` and `pki/controller.key` are missing on a controller (removed by hand, or a controller
-  that just started to vote), the controller program makes a new pair with the cluster's CA at start (log: `no controller
-  certificate: made one with the cluster CA`), as for the API's pair. One file without the other, or a damaged one,
-  stops it and the log names the file: remove the one that is there for a new pair to be made.
+- If both `tls/controller.pem` and `tls/controller.key` are missing on a controller (its first start, or removed by
+  hand), the serving program makes a new pair, signed by the cluster's CA, at start (log: `no controller certificate: made
+  one with the cluster CA`), as for the API's pair. One file without the other, or a damaged one, stops it and its log
+  names the file: remove the one that is there for a new pair to be made. A pair of another cluster (the node was set up
+  again) is removed at start, with a warning, and made again.
 - If the controller's own renewal fails, the log says why (`cannot renew ...`) and it is tried again an hour later;
-  the current certificate stays in use. At start, a controller certificate that cannot be renewed stops `torngatd
-  run` only once it has expired.
+  the current certificate stays in use. At start, a controller certificate that cannot be renewed stops the
+  serving program only once it has expired.
 - From this version on, the controller refuses an expired node certificate within seconds, including on
   connections that were already open: it checks it, on its own clock, at every call, and open connections end within
   5 seconds of the expiry (before, a node whose certificate had expired could keep working over connections it
