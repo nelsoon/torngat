@@ -135,7 +135,8 @@ fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// `at` as a stamp of the monotonic clock, in nanoseconds.
+/// `at` as a stamp of the monotonic clock, in nanoseconds; an instant before the clock's zero
+/// (made by subtracting from a real one) stamps as 0.
 pub fn stamp(at: Instant) -> u64 {
     let (i, ns) = anchor();
     match at.checked_duration_since(i) {

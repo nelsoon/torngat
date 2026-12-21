@@ -147,7 +147,10 @@ fn paused(reason: &str, since_unix_ms: i64) -> v1::Says {
 fn a_stamp_is_the_monotonic_clock() {
     let now = Instant::now();
     assert_eq!(instant(stamp(now)), Some(now));
-    let past = now - Duration::from_secs(3600);
+    // An instant before the clock's zero (the boot) has no stamp: go back an hour, or half the
+    // time since boot on a machine up for less.
+    let back = Duration::from_nanos(super::monotonic_ns() / 2).min(Duration::from_secs(3600));
+    let past = now - back;
     assert_eq!(instant(stamp(past)), Some(past));
     let clock = super::monotonic_ns();
     let s = stamp(Instant::now());
