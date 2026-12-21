@@ -2407,11 +2407,15 @@ async fn a_new_stream_holds_a_write_answered_just_before() {
     let ca = torngat_pki::Ca::generate().unwrap();
     let cert = enrolled(&store, &ca, "n1").await;
     // Nothing is taken from the watch while the index confirms: what a sync must see is still
-    // in the store's buffer then.
+    // in the store's buffer then. The index's bounds, and the stream's wait for its first sync,
+    // are out of this test's reach: past them a stream ends `UNAVAILABLE` and its node asks
+    // again, by design; with the production ones a slow disk made a confirmation late (over
+    // CONFIRM_QUORUM), and the stream ended before its first set (#139).
     let index = NodeIndex::start_faulty(
         store.clone(),
         Arc::new(Faults {
             hold_pump: true.into(),
+            timing: Some(unreachable_bounds()),
             ..Default::default()
         }),
     );
@@ -2427,13 +2431,7 @@ async fn a_new_stream_holds_a_write_answered_just_before() {
             )
             .await
             .unwrap();
-        let mut rx = stream(
-            &index,
-            &store,
-            "n1",
-            cert.clone(),
-            crate::service::STREAM_SYNC,
-        );
+        let mut rx = stream(&index, &store, "n1", cert.clone(), Duration::from_secs(90));
         let first = rx.recv().await.unwrap().unwrap();
         assert_eq!(first.instances_json.len(), i + 1, "stream {i}");
     }
