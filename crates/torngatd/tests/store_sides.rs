@@ -2133,19 +2133,24 @@ fn reaching_the_store(serving: &[(&(String, String), &Site)]) -> Vec<String> {
         .collect()
 }
 
-/// What the serving files still name until a later pull request of step 2 removes it: (file,
-/// word, that pull request). Until S2-6 takes the serving program out of the controller's process,
-/// the control service holds the `Controller` value (its store, CA and platform key in it) and the
-/// server certificates' renewer the controller program's `OwnNode` (the CA and the store), and
-/// keeps its own keys in `pki/`, beside the CA's, until S2-6 moves them to the serving program's
-/// directory (spec-144-step2 8.2); the clean-up of the uploads reads the images through the
-/// `Controller` value it is given (docs/SECURITY-NOTES.md, the three programs).
-const SERVING_NAMES_UNTIL: &[(&str, &str, &str)] = &[
-    ("crates/controller/src/service.rs", "Controller", "S2-6"),
-    ("crates/controller/src/uploads.rs", "Controller", "S2-6"),
-    ("crates/torngatd/src/certs.rs", "OwnNode", "S2-6"),
-    ("crates/torngatd/src/certs.rs", "pki", "S2-6"),
+/// Files of the serving side that make no store call, so that [`SIDES`] cannot list them (each
+/// of its paths must decide a site): the names scan of
+/// `the_serving_program_names_no_key_and_no_store_file` reads them beside the paths of [`SIDES`]
+/// with the serving side. Each must exist and have no path of [`SIDES`] of its own.
+const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
+    // The serving code's own value (#144 S2-6a): what the control service and the clean-up of
+    // uploads are given, in place of the controller.
+    "crates/controller/src/serving.rs",
 ];
+
+/// What the serving files still name until a later pull request of step 2 removes it: (file,
+/// word, that pull request). The server certificates' renewer keeps its own keys in `pki/`,
+/// beside the CA's, until S2-6 (S2-6e) moves them to the serving program's directory
+/// (spec-144-step2 8.2). Since S2-6a the control service and the clean-up of uploads hold the
+/// serving code's own value (`Serving`), not the `Controller`, and the node's own certificate is
+/// re-signed apart from the renewer (docs/SECURITY-NOTES.md, the three programs).
+const SERVING_NAMES_UNTIL: &[(&str, &str, &str)] =
+    &[("crates/torngatd/src/certs.rs", "pki", "S2-6")];
 
 /// The words of `t` (code without comments and tests) that name a key, a holder of a key or of the
 /// store, the CA, or the store's or the keys' files: `torngat_keys`, `PlatformKey`, `platform_key`;
@@ -2258,7 +2263,21 @@ fn the_serving_program_names_no_key_and_no_store_file() {
         "methods of Seam that give the store or Raft: {store:?}"
     );
     // (3)
-    let serving = |p: &str| path_of(p).is_some_and(|(_, s)| s.contains(&Serving));
+    for f in SERVING_FILES_WITHOUT_SITES {
+        assert!(root().join(f).is_file(), "{f} is not a file");
+        assert!(
+            path_of(f).is_none(),
+            "{f} has a path of SIDES: list it there only"
+        );
+        assert!(
+            files.iter().any(|x| x.path == *f),
+            "{f} is not among the files read"
+        );
+    }
+    let serving = |p: &str| {
+        SERVING_FILES_WITHOUT_SITES.contains(&p)
+            || path_of(p).is_some_and(|(_, s)| s.contains(&Serving))
+    };
     let found: BTreeSet<(String, &str)> = files
         .iter()
         .filter(|f| serving(&f.path))
@@ -3125,8 +3144,9 @@ fn the_scan_reads_every_root() {
 
 /// Spec test 4, H12 (#144 S2-5c, S2-5d): the methods of the seam's `Operations` service are exactly
 /// the operations on the wire, each one of [`OPERATIONS`] (`Join.*` stands for the join's five,
-/// `Members.*` for the six on member records); and what [`OPERATIONS`] has that the wire does not
-/// is exactly the list below, each with the step that adds it. The names on the wire are
+/// `Members.*` for the six on member records); `Node.ProveBoot` is the only call of the seam's
+/// `Relay` service (asked the other way, #144 S2-6b); and what [`OPERATIONS`] has that the wire
+/// does not is exactly the list below (none since S2-6b), each with the step that adds it. The names on the wire are
 /// `crates/proto/tests/seam_protocol.rs`'s pinned list, which also refuses a call that names
 /// voters, learners, the lead or a snapshot.
 #[test]
@@ -3154,18 +3174,25 @@ fn the_list_of_operations_is_pinned() {
         "AdminKeys.Replace",
         "Level.Hold",
     ];
+    /// On the wire in a service of its own, asked the other way (the controller program asks, the
+    /// serving program answers), and that service's call (#144 S2-6b).
+    const ASKED_THE_OTHER_WAY: &[(&str, &str, &str)] = &[("Node.ProveBoot", "Relay", "ProveBoot")];
     /// Not on the wire yet, and the step that puts each there.
-    const NOT_YET: &[(&str, &str)] = &[("Node.ProveBoot", "after S2-4, a service of its own")];
+    const NOT_YET: &[(&str, &str)] = &[];
     let proto = std::fs::read_to_string(root().join("crates/proto/proto/seam.proto")).unwrap();
-    let start = proto.find("service Operations {").unwrap();
-    let body = &proto[start..start + proto[start..].find("\n}").unwrap()];
-    let rpcs: Vec<String> = body
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("rpc "))
-        .map(|l| l.split('(').next().unwrap().to_owned())
-        .collect();
+    let rpcs_of = |service: &str| -> Vec<String> {
+        let start = proto.find(&format!("service {service} {{")).unwrap();
+        let body = &proto[start..start + proto[start..].find("\n}").unwrap()];
+        body.lines()
+            .filter_map(|l| l.trim().strip_prefix("rpc "))
+            .map(|l| l.split('(').next().unwrap().to_owned())
+            .collect()
+    };
     let wire: Vec<String> = ON_THE_WIRE.iter().map(|o| o.replace('.', "")).collect();
-    assert_eq!(rpcs, wire);
+    assert_eq!(rpcs_of("Operations"), wire);
+    for (_, service, rpc) in ASKED_THE_OTHER_WAY {
+        assert_eq!(rpcs_of(service), [*rpc], "{service}");
+    }
     let entry = |op: &str| {
         OPERATIONS
             .iter()
@@ -3178,7 +3205,12 @@ fn the_list_of_operations_is_pinned() {
     let off: Vec<&str> = OPERATIONS
         .iter()
         .copied()
-        .filter(|e| !ON_THE_WIRE.iter().any(|op| entry(op) == Some(*e)))
+        .filter(|e| {
+            !ON_THE_WIRE
+                .iter()
+                .chain(ASKED_THE_OTHER_WAY.iter().map(|(op, _, _)| op))
+                .any(|op| entry(op) == Some(*e))
+        })
         .collect();
     assert_eq!(off, NOT_YET.iter().map(|(op, _)| *op).collect::<Vec<_>>());
 }

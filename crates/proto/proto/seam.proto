@@ -21,6 +21,18 @@
 // that it never goes on against a store that was restored or joined again under it. A check
 // against a mistake, not an authentication: the value is not secret.
 //
+// The run (protocol 6, #144 S2-6b, owner's decision Q519 a). The controller program makes 16
+// random bytes when it starts, its run, and `Describe` gives them (`Description.run`). Every call
+// but `Describe` also carries the run its client was described, in
+// `torngat_proto::seam::SEAM_RUN_HEADER` (32 lower-case hex digits), refused as the store is,
+// after it, with a message that begins with `torngat_proto::seam::OTHER_RUN`: a client that
+// connects again finds the same run and goes on (a stall), and one that finds another run (a
+// controller program started again, perhaps in another mode) ends, so that nothing it cached of
+// the description outlives the run that gave it. `Description.release` is the release the
+// controller program is: the client refuses another one as it refuses another protocol number
+// (the three programs are one executable; owner's decision Q288 a, "matched exactly"). Neither is
+// secret.
+//
 // Decoding. Unknown fields are skipped. Nothing this version does not know, or the sender left
 // out, is taken as a default: an enum value it does not know, a `oneof` left unset and a message
 // field left unset (`PutRequest.precondition`, `DeleteRequest.precondition`,
@@ -46,7 +58,9 @@
 // (`LeadToken`, `Barrier`, `TransactIn`, `VolumeKeyDestroyed`) are answered on its socket only:
 // the serving socket refuses them by name. `Describe` names the caller the client is, and the
 // server answers the caller its socket serves: a client that finds another caller's socket ends,
-// as on another number (`torngat_seam::client::Fault::OtherCaller`).
+// as on another number (`torngat_seam::client::Fault::OtherCaller`). Since protocol 6 the two
+// services the controller program asks of the serving program, `Relay` and `Serving`, are the
+// serving socket's only: the scheduling socket refuses them by name.
 //
 // Answers. A call's own answer is `ok` or a typed failure inside the message (`StoreFailure`,
 // `OpFailure`), so that every error crosses as the variant and the text it had in one process.
@@ -147,7 +161,7 @@ service Store {
 
 // The controller program's named operations, for the serving caller only. The scheduling program
 // has none. The list is pinned (`the_seam_s_calls_are_the_pinned_list`): every named operation of
-// the serving program but `Node.ProveBoot`, which comes after S2-4, asked the other way. None
+// the serving program but `Node.ProveBoot`, which is asked the other way (`service Relay`). None
 // changes Raft's voters or learners, moves the lead or takes a snapshot: the six `Members*` write
 // member records and cleared marks, which the reconciler reads under its own rule.
 //
@@ -188,6 +202,43 @@ service Operations {
   rpc LevelHold(LevelHoldRequest) returns (LevelAnswer);
 }
 
+// `Node.ProveBoot` (protocol 6, #144 S2-6b), the boot proof's relay: the serving caller only, a
+// service of its own because it is asked the other way. The serving program opens the call once
+// and keeps it open; the controller program sends its requests on the answer stream
+// (`RelayRequest`), and the serving program answers each, by its id, on the request stream
+// (`RelayAnswer`), in any order. It decides nothing: the controller program makes the nonce,
+// takes it once and checks the quote; the serving program only carries the nonce to the node's
+// `Requests` stream and the quote back, and says which stream it came on (its word, which the
+// controller program takes for the connection check of the keys a leader needs only).
+//
+// One relay at a time on a socket: a newer call replaces the older, whose requests in flight fail
+// as a closed link (`LINK_FAILURE_NOT_CONNECTED`) and which ends `ABORTED` ("replaced by a newer
+// call"). The stream numbers the serving program names are its own: the controller program
+// names a stream by a number of its own, unique across calls, for the call and the stream of a
+// node's last proof that call carried, and names a node's stream only while that call is open
+// and the serving program still names that stream. One call per connection; not among the calls
+// in flight. An answer that does not convert (an unset field, a failure this version does not know)
+// ends the call with `INVALID_ARGUMENT` on the controller program's side, and every request in
+// flight fails as a closed link; an answer to an id of no request in flight (late, or answered
+// already) is dropped. The controller program bounds its requests in flight
+// (`torngat_seam::relay::IN_FLIGHT`); the bound of a proof's time is the boot proof's code's, not
+// the relay's.
+service Relay {
+  rpc ProveBoot(stream RelayAnswer) returns (stream RelayRequest);
+}
+
+// The serving program's state (protocol 6, #144 S2-6b, owner's decision Q521 a): the serving
+// caller only. The serving program opens the call once its listeners are open and sends
+// `serving = true`; the end of the call, however it ends (closed, a status, a lost connection,
+// the server's stop), is "not serving". One at a time on a socket: a newer call replaces the
+// older, which then counts for nothing and ends `ABORTED` ("replaced by a newer call"). One call
+// per connection; not among the calls in flight, and not bound by the 30 s of a call: the server
+// answers its head at once and sends nothing on its answer stream, which ends with the call
+// (with no status when the server stops). The relay's calls end the same ways.
+service Serving {
+  rpc State(stream ServingState) returns (stream StateAnswer);
+}
+
 // A variant without data.
 message Unit {}
 
@@ -220,6 +271,22 @@ message Description {
   bool signs = 6;
   // The caller this socket serves (protocol 5): a client of another ends.
   Caller caller = 7;
+  // What the serving program serves on this controller program's behalf (protocol 6).
+  Mode mode = 8;
+  // The controller program's run (protocol 6): 16 random bytes made when it starts. Every other
+  // call carries it (the header's "The run").
+  bytes run = 9;
+  // The controller program's release (protocol 6): the workspace's version, matched exactly.
+  string release = 10;
+}
+
+// What the serving program runs for this controller program (protocol 6): its services (the API,
+// the control and join endpoints), or the API of a member without the services only (a standby,
+// a controller member before it holds the keys a leader needs).
+enum Mode {
+  MODE_UNSTATED = 0;
+  MODE_SERVICES = 1;
+  MODE_NO_SERVICES = 2;
 }
 
 message KeyRequest {
@@ -908,6 +975,78 @@ message BackupPart {
     bytes chunk = 4;
   }
 }
+
+// ---- The boot proof's relay and the serving program's state (protocol 6, #144 S2-6b) ----
+
+// A request of the controller program on the relay, `id` unique among those it has in flight.
+message RelayRequest {
+  uint64 id = 1;
+  oneof request {
+    // Prove the boot of a node now: carry the nonce to its `Requests` stream.
+    ProveRequest prove = 2;
+    // Which `Requests` stream of a node is open now.
+    StreamOfRequest stream_of = 3;
+  }
+}
+
+message ProveRequest {
+  // The node's id (#181): 16 bytes.
+  bytes uid = 1;
+  // The controller program's nonce, which the node is to quote over.
+  bytes nonce = 2;
+}
+
+message StreamOfRequest {
+  // The node's id (#181): 16 bytes.
+  bytes uid = 1;
+}
+
+// The serving program's answer to the request of the same `id`.
+message RelayAnswer {
+  uint64 id = 1;
+  oneof answer {
+    // To `prove`: the node's quote and the stream it came on.
+    RelayProved proved = 2;
+    // To `stream_of`.
+    RelayStream stream = 3;
+    // To `prove`: why no quote came.
+    LinkFailure failed = 4;
+  }
+}
+
+message RelayProved {
+  // The node's quote and log, as it sent them: untrusted.
+  BootQuote quote = 1;
+  // The node's attestation key (`TPMT_PUBLIC`), as it sent it: untrusted.
+  bytes ak_public = 2;
+  // The number of the node's `Requests` stream the quote came on: the serving program's word.
+  uint64 stream = 3;
+}
+
+message RelayStream {
+  // The number of the node's open `Requests` stream. Unset: none is open.
+  optional uint64 stream = 1;
+}
+
+// Why a node's link gave no quote (`torngat_seam::relay::RelayFailure`).
+enum LinkFailure {
+  LINK_FAILURE_UNSTATED = 0;
+  // Not connected to this controller, or its stream (or the relay) closed before the answer.
+  LINK_FAILURE_NOT_CONNECTED = 1;
+  // Too many requests to the node, or on the relay.
+  LINK_FAILURE_BUSY = 2;
+  // The node did not answer in time.
+  LINK_FAILURE_NO_ANSWER = 3;
+  // The node could not answer, or answered something else.
+  LINK_FAILURE_FAILED = 4;
+}
+
+message ServingState {
+  bool serving = 1;
+}
+
+// Never sent: the answer stream of `Serving.State` only ends.
+message StateAnswer {}
 
 // ---- Member records, administrator keys and the level (#144 S2-3c, on the wire since S2-5d) ----
 

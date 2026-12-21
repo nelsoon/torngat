@@ -24,6 +24,9 @@
 //! their arguments in [`join`]), and `Server.Certificate` (Q364 c), the controller's own two
 //! server certificates from a CSR of a key the serving half keeps.
 //!
+//! On a member without the CA, `Server.Certificate` is [`FromLeader`]'s (#144 S2-6b): the role
+//! `api` asked of the leader on the member's peer connection, the role `controller` refused.
+//!
 //! The operation that uses the platform key ([`PlatformKeyOperations`]), `Volume.Key` (S2-3b,
 //! owner's decisions Q363 a, Q365 c, Q367 a), is implemented in `torngat_controller` too, which
 //! holds the platform key, and given to every controller's handle.
@@ -42,6 +45,7 @@ pub mod admin_keys;
 mod backup;
 mod join;
 mod level;
+mod member_certs;
 mod members;
 mod platform;
 mod remove;
@@ -59,6 +63,7 @@ pub use backup::{BACKUP_BUSY, BackupFuture, BackupOperations, SealedBackup};
 pub(crate) use join::NO_JOIN;
 pub use join::{BootQuote, Challenge, FileKeyJoin, Secret, TpmAnswer, TpmJoin};
 pub use level::set_level_hold;
+pub use member_certs::{AskLeader, FromLeader, ServerCertificates};
 pub use members::{
     EndWait, create_member, end_member_wait, make_member_controller, mark_member_removing,
     renew_member, set_member_address,

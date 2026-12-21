@@ -28,6 +28,8 @@ use crate::client::{Client, Config, ConnectError, Fault};
 use crate::tests::open;
 use crate::{Fence, OpError, Run};
 
+mod serving;
+
 fn key(path: &str) -> Key {
     Key::try_from(path.to_string()).unwrap()
 }
@@ -99,6 +101,10 @@ struct Served {
     last_backup: Arc<std::sync::Mutex<std::sync::Weak<operations::Queue>>>,
     /// The handle the server serves (of the first form): its caller's, and its fence's table.
     here: Seam,
+    /// The server's relay (the controller program's side) and the serving program's state as it
+    /// hears it (protocol 6).
+    relay: crate::relay::RelayOverSeam,
+    serving: tokio::sync::watch::Receiver<bool>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
 }
@@ -146,6 +152,12 @@ struct With {
     ops: Option<Arc<Fake>>,
     /// A server of the scheduling caller (S2-5d-3), its handle given these answers.
     scheduling: Option<Arc<Questions>>,
+    /// The release `Describe` gives in place of this build's (protocol 6).
+    release: Option<&'static str>,
+    /// `Server.Certificate` of a member without the CA (S2-6b).
+    member_certificates: Option<Arc<dyn crate::ServerCertificates>>,
+    /// The relay the server's relay calls attach to, in place of its own (S2-6b).
+    relay: Option<crate::relay::RelayOverSeam>,
 }
 
 async fn serve(with: With) -> Served {
@@ -174,6 +186,9 @@ async fn serve(with: With) -> Served {
             .with_platform_key_operations(f.clone())
             .with_backup_operations(f);
     }
+    if let Some(m) = with.member_certificates {
+        seam = seam.with_server_certificates(m);
+    }
     let here = seam.clone();
     let mut server = Server::new(
         seam,
@@ -181,7 +196,9 @@ async fn serve(with: With) -> Served {
         records,
         ClusterUid::from_bytes([7; 16]),
         "the CA's certificate".into(),
-    );
+        harness_program(),
+    )
+    .unwrap();
     if let Some(calls) = with.calls {
         server = server.with_calls(calls);
     }
@@ -197,6 +214,13 @@ async fn serve(with: With) -> Served {
     if let Some(hold) = with.hold_groups {
         server = server.with_hold_groups(hold);
     }
+    if let Some(release) = with.release {
+        server = server.with_release(release);
+    }
+    if let Some(relay) = with.relay {
+        server = server.with_relay(relay);
+    }
+    let (relay, serving) = (server.relay(), server.serving());
     let conns = server.conns();
     let (running, readings) = server.places();
     let last_backup = server.last_backup();
@@ -214,6 +238,8 @@ async fn serve(with: With) -> Served {
         readings,
         last_backup,
         here,
+        relay,
+        serving,
         stop: Some(stop),
         task,
     }
@@ -232,6 +258,8 @@ impl Interceptor for Number {
                 .insert(SEAM_PROTOCOL_HEADER, n.parse().unwrap());
             r.metadata_mut()
                 .insert(SEAM_STORE_HEADER, harness_store().parse().unwrap());
+            r.metadata_mut()
+                .insert(SEAM_RUN_HEADER, harness_run().parse().unwrap());
         }
         Ok(r)
     }
@@ -241,6 +269,19 @@ impl Interceptor for Number {
 /// one replica.
 fn harness_store() -> String {
     store_header(&[7; 16], 1)
+}
+
+/// The run of the controller program [`serve`]'s server is (protocol 6), in mode services.
+fn harness_program() -> Program {
+    Program {
+        run: uuid::Uuid::from_bytes([6; 16]),
+        mode: crate::Mode::Services,
+    }
+}
+
+/// [`harness_program`]'s run, as a call names it.
+fn harness_run() -> String {
+    run_header(&[6; 16])
 }
 
 fn channel(path: &Path) -> Channel {
@@ -760,8 +801,8 @@ fn the_server_holds_no_list_and_no_rule() {
         ],
     );
     assert!(found.is_empty(), "{found:#?}");
-    // `mod.rs`, `socket.rs`, `watch.rs` and `operations.rs` (S2-5c).
-    assert_eq!(files, 4);
+    // `mod.rs`, `socket.rs`, `watch.rs`, `operations.rs` (S2-5c) and `relay.rs` (S2-6b).
+    assert_eq!(files, 5);
 }
 
 /// H2, H3 across the socket: the handle's refusals come back as themselves, and nothing is
@@ -1476,11 +1517,15 @@ async fn forward(
     }
 }
 
-/// F10: a server that hangs (here, a proxy in front of it that stops forwarding and keeps the
-/// connection open) ends the client's view by HTTP/2's keepalive: it fails closed.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_hung_server_ends_the_client_s_view() {
-    let s = serve(With::default()).await;
+/// A proxy in front of `s`'s socket, which stops forwarding (and keeps both connections open)
+/// once `true` is sent on the sender it gives: its socket's path, and its directory.
+fn hanging_proxy(
+    s: &Served,
+) -> (
+    std::path::PathBuf,
+    tokio::sync::watch::Sender<bool>,
+    tempfile::TempDir,
+) {
     let proxy_dir = tempfile::tempdir().unwrap();
     let proxy = proxy_dir.path().join("proxy.sock");
     let listener = tokio::net::UnixListener::bind(&proxy).unwrap();
@@ -1497,6 +1542,15 @@ async fn a_hung_server_ends_the_client_s_view() {
             tokio::spawn(forward(ur, cw, hung.clone()));
         }
     });
+    (proxy, hang, proxy_dir)
+}
+
+/// F10: a server that hangs (here, a proxy in front of it that stops forwarding and keeps the
+/// connection open) ends the client's view by HTTP/2's keepalive: it fails closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_server_ends_the_client_s_view() {
+    let s = serve(With::default()).await;
+    let (proxy, hang, _dir) = hanging_proxy(&s);
     let c = Client::connect(Config {
         path: proxy,
         server_uid: me().0,
@@ -2151,7 +2205,13 @@ fn no_operation_answers_failed_precondition_as_a_status() {
 /// of the source without its tests, not a proof (a key reached under another name would pass).
 #[test]
 fn no_seam_message_carries_the_cluster_keys() {
-    for dir in ["src/server", "src/client", "src/wire"] {
+    for dir in [
+        "src/server",
+        "src/client",
+        "src/wire",
+        "src/relay.rs",
+        "src/operations",
+    ] {
         let (files, found) = crate::tests::scan(
             dir,
             &[
@@ -2167,6 +2227,12 @@ fn no_seam_message_carries_the_cluster_keys() {
             ],
         );
         assert!(files > 0, "{dir}");
+        // The operations are the controller program's side: they hold the store (the scan's
+        // other finding), and only the cluster keys are looked for there.
+        let found: Vec<_> = found
+            .into_iter()
+            .filter(|f| dir != "src/operations" || !f.contains(": names Store: "))
+            .collect();
         assert!(found.is_empty(), "{found:#?}");
         // Named bare, once an import brought it in: whole words, so that the operations' traits
         // (`PlatformKeyOperations`) are not taken for the key.
@@ -2551,7 +2617,9 @@ async fn unserved(f: &Arc<Fake>) -> (TempDir, Arc<Server>) {
         Arc::new(|_| None),
         ClusterUid::from_bytes([7; 16]),
         "the CA's certificate".into(),
+        harness_program(),
     )
+    .unwrap()
     .with_call_within(Duration::from_millis(300));
     (root, Arc::new(server))
 }
@@ -3113,8 +3181,8 @@ async fn a_member_operation_whose_answer_is_lost_is_an_unknown_outcome() {
     s.stop().await;
 }
 
-/// A client of the generated code that sends the right protocol number and `store` as the store
-/// it names (none: no header).
+/// A client of the generated code that sends the right protocol number, `store` as the store it
+/// names (none: no header) and the run of [`serve`]'s server.
 #[derive(Clone)]
 struct Named(Option<String>);
 
@@ -3126,6 +3194,8 @@ impl Interceptor for Named {
             r.metadata_mut()
                 .insert(SEAM_STORE_HEADER, store.parse().unwrap());
         }
+        r.metadata_mut()
+            .insert(SEAM_RUN_HEADER, harness_run().parse().unwrap());
         Ok(r)
     }
 }
@@ -3194,7 +3264,9 @@ async fn a_controller_program_that_came_back_as_another_store_is_a_fault() {
             Arc::new(|_| None),
             ClusterUid::from_bytes([cluster; 16]),
             "the CA's certificate".into(),
-        );
+            harness_program(),
+        )
+        .unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(server.serve(socket, async {
             let _ = stopped.await;
@@ -3394,7 +3466,8 @@ async fn the_scheduling_socket_has_no_operation_and_no_local_get() {
         .filter(|c| !SCHEDULING_CALLS.iter().any(|l| l.contains(c)))
         .collect();
     let operations = SERVING_CALLS[2].len();
-    assert_eq!(theirs.len(), operations + 3, "{theirs:?}");
+    // The serving-only calls of `Store`, and since protocol 6 the relay and the state too.
+    assert_eq!(theirs.len(), operations + 3 + 2, "{theirs:?}");
     assert!(theirs.contains(&"/torngat.seam.v1.Store/LocalGet"));
     let one = channel(&s.path);
     for call in theirs {
@@ -3857,7 +3930,12 @@ async fn a_client_of_protocol_4_is_refused() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
-    assert!(status.message().contains("protocol 5"), "{status:?}");
+    assert!(
+        status
+            .message()
+            .contains(&format!("protocol {SEAM_PROTOCOL}")),
+        "{status:?}"
+    );
     s.stop().await;
 }
 /// Review round 1, M1 (spec section 7): a barrier whose answer was lost while it was held may still
