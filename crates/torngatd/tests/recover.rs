@@ -2059,6 +2059,14 @@ fn the_controller_program_serves_its_two_sockets_once_its_keys_side_started() {
         assert_eq!(serving.node(), Some(&own));
         let removed = serving.remove_node(&own).await;
         assert!(matches!(removed, Err(OpError::Refused(_))), "{removed:?}");
+        let backup = torngat_seam::Seam::connected(serving.clone())
+            .make_backup()
+            .await;
+        assert!(
+            backup.is_ok(),
+            "the serving socket's handle has the backup: {:?}",
+            backup.err()
+        );
         let scheduling = Client::connect(at(&schedule, Caller::Scheduling))
             .await
             .unwrap();

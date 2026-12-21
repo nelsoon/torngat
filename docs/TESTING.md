@@ -115,6 +115,12 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   `crates/apiserver/tests/api.rs`): an update's read-to-write grew past a fixed pause, each of its
   `CAS_RETRIES` attempts lost to a status write, and it was refused `409`, as it should be against
   a writer that fast.
+- A test in which a voter must tell a removed member that it was removed serves the voter's peer
+  listener, as `run_controller` does (`Wired::controller_listener`), not a non-voting member's
+  (`Wired::listener`), which closes a connection from a removed member's address before TLS
+  (`Leader::start` in `crates/torngatd/src/reset/tests.rs`). A standby whose removal the restarted leader committed
+  before the standby had connected again was never refused as removed there, so its leave guard
+  held its leave for good and no new member was made.
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
