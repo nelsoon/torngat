@@ -137,7 +137,7 @@ fn init_takes_a_key_fingerprint_and_writes_no_secret() {
         // Armour is refused before parsing (#257), with its own message; anything else by the
         // fingerprint check. No case passes on the other's message.
         if extra.iter().any(|a| a.contains("-----")) {
-            assert!(said.contains("PEM armour"), "{extra:?}: {said}");
+            assert_eq!(said, common::ARMOUR_REFUSED, "{extra:?}");
         } else {
             assert!(
                 said.contains("--admin-key") || said.contains("not a key fingerprint"),

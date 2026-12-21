@@ -7,9 +7,7 @@ mod common;
 
 use std::process::Command;
 
-/// All that `torngatd` prints for an argument with armour: `ARMOUR_REFUSED` in `src/main.rs`.
-const REFUSED: &str = "error: an argument holds PEM armour (five dashes): it is key text, not \
-     shown, and nothing was done. Give a file by its path, and a key by its fingerprint\n";
+use common::ARMOUR_REFUSED;
 
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_torngatd"))
@@ -61,7 +59,11 @@ fn key_armour_is_refused_in_every_argument_before_parsing() {
             let o = run(&argv);
             assert_eq!(o.status.code(), Some(2), "{argv:?}");
             assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{argv:?}");
-            assert_eq!(String::from_utf8_lossy(&o.stderr), REFUSED, "{argv:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&o.stderr),
+                ARMOUR_REFUSED,
+                "{argv:?}"
+            );
         }
     }
     assert!(!std::path::Path::new(data).exists());
@@ -80,7 +82,7 @@ fn armour_in_an_argument_that_is_not_utf8_is_refused() {
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "");
-    assert_eq!(String::from_utf8_lossy(&o.stderr), REFUSED);
+    assert_eq!(String::from_utf8_lossy(&o.stderr), ARMOUR_REFUSED);
 }
 
 #[test]
