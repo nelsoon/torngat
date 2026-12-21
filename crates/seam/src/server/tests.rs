@@ -156,6 +156,8 @@ struct With {
     release: Option<&'static str>,
     /// `Server.Certificate` of a member without the CA (S2-6b).
     member_certificates: Option<Arc<dyn crate::ServerCertificates>>,
+    /// The relay the server's relay calls attach to, in place of its own (S2-6b).
+    relay: Option<crate::relay::RelayOverSeam>,
 }
 
 async fn serve(with: With) -> Served {
@@ -214,6 +216,9 @@ async fn serve(with: With) -> Served {
     }
     if let Some(release) = with.release {
         server = server.with_release(release);
+    }
+    if let Some(relay) = with.relay {
+        server = server.with_relay(relay);
     }
     let (relay, serving) = (server.relay(), server.serving());
     let conns = server.conns();
@@ -1512,11 +1517,15 @@ async fn forward(
     }
 }
 
-/// F10: a server that hangs (here, a proxy in front of it that stops forwarding and keeps the
-/// connection open) ends the client's view by HTTP/2's keepalive: it fails closed.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_hung_server_ends_the_client_s_view() {
-    let s = serve(With::default()).await;
+/// A proxy in front of `s`'s socket, which stops forwarding (and keeps both connections open)
+/// once `true` is sent on the sender it gives: its socket's path, and its directory.
+fn hanging_proxy(
+    s: &Served,
+) -> (
+    std::path::PathBuf,
+    tokio::sync::watch::Sender<bool>,
+    tempfile::TempDir,
+) {
     let proxy_dir = tempfile::tempdir().unwrap();
     let proxy = proxy_dir.path().join("proxy.sock");
     let listener = tokio::net::UnixListener::bind(&proxy).unwrap();
@@ -1533,6 +1542,15 @@ async fn a_hung_server_ends_the_client_s_view() {
             tokio::spawn(forward(ur, cw, hung.clone()));
         }
     });
+    (proxy, hang, proxy_dir)
+}
+
+/// F10: a server that hangs (here, a proxy in front of it that stops forwarding and keeps the
+/// connection open) ends the client's view by HTTP/2's keepalive: it fails closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_server_ends_the_client_s_view() {
+    let s = serve(With::default()).await;
+    let (proxy, hang, _dir) = hanging_proxy(&s);
     let c = Client::connect(Config {
         path: proxy,
         server_uid: me().0,
@@ -2187,7 +2205,13 @@ fn no_operation_answers_failed_precondition_as_a_status() {
 /// of the source without its tests, not a proof (a key reached under another name would pass).
 #[test]
 fn no_seam_message_carries_the_cluster_keys() {
-    for dir in ["src/server", "src/client", "src/wire"] {
+    for dir in [
+        "src/server",
+        "src/client",
+        "src/wire",
+        "src/relay.rs",
+        "src/operations",
+    ] {
         let (files, found) = crate::tests::scan(
             dir,
             &[
@@ -2203,6 +2227,12 @@ fn no_seam_message_carries_the_cluster_keys() {
             ],
         );
         assert!(files > 0, "{dir}");
+        // The operations are the controller program's side: they hold the store (the scan's
+        // other finding), and only the cluster keys are looked for there.
+        let found: Vec<_> = found
+            .into_iter()
+            .filter(|f| dir != "src/operations" || !f.contains(": names Store: "))
+            .collect();
         assert!(found.is_empty(), "{found:#?}");
         // Named bare, once an import brought it in: whole words, so that the operations' traits
         // (`PlatformKeyOperations`) are not taken for the key.

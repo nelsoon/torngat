@@ -12,22 +12,27 @@
 //! (S2-6e).
 //!
 //! [`RelayOverSeam`] holds one relay call at a time: a newer one replaces the older, whose
-//! requests in flight fail as a closed link ([`RelayFailure::NotConnected`]); and a proof is bound
-//! to the call that carried it: [`BootRelay::stream_of`] answers a node's stream only while the
-//! call that carried a proof of that node is the one open, and nothing otherwise. So a serving program started
-//! again between a proof and the check of its connection gives no stream, and the keys a leader
-//! needs are refused (`ConnectionChanged`). It bounds its requests in flight ([`IN_FLIGHT`]); the
-//! bound of a proof's time is the boot proof's code's, which waits for [`BootRelay::prove`] no
-//! longer than its own bound, so that a silent relay frees its nonce.
+//! requests in flight fail as a closed link ([`RelayFailure::NotConnected`]) and which ends
+//! `ABORTED` ([`torngat_proto::seam::REPLACED`]). A proof is bound to the call that carried it and
+//! to the stream the serving program named: the stream number [`BootRelay::prove`] answers is the
+//! controller program's own, made for that call and that serving stream, never made twice (a
+//! serving program started again numbers its streams from the start). [`BootRelay::stream_of`]
+//! answers a node's stream only while the call that carried the node's last proof is the one
+//! open, and only when the serving program still names the stream of that proof: the number made
+//! for it. A proof the relay answered with a failure marks nothing. So a serving program started
+//! again between a proof and the check of its connection gives another number, or none, and the
+//! keys a leader needs are refused (`ConnectionChanged`). It bounds its requests in flight
+//! ([`IN_FLIGHT`]); the bound of a proof's time is the boot proof's code's, which waits for
+//! [`BootRelay::prove`] no longer than its own bound, so that a silent relay frees its nonce.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tonic::Status;
-use torngat_proto::seam::v1;
+use torngat_proto::seam::{REPLACED, v1};
 use uuid::Uuid;
 
 use crate::wire::{Wire, WireError, refused};
@@ -100,8 +105,16 @@ struct Attached {
     /// Its answer stream: the requests, and the status it ends with.
     requests: mpsc::Sender<Result<v1::RelayRequest, Status>>,
     waiting: HashMap<u64, Waiter>,
-    /// The nodes a proof of which this call carried.
-    carried: HashSet<Uuid>,
+    /// The stream of each node's last proof this call carried.
+    carried: HashMap<Uuid, Carried>,
+}
+
+/// The stream of a node's last proof: the serving program's number, and the controller
+/// program's own for it.
+#[derive(Debug, Clone, Copy)]
+struct Carried {
+    serving: u64,
+    local: u64,
 }
 
 #[derive(Debug, Default)]
@@ -111,14 +124,33 @@ struct Hub {
     calls: u64,
     /// The id of the last request.
     ids: u64,
+    /// The last stream number made ([`Carried::local`]).
+    locals: u64,
+}
+
+/// The hub and the number of the call open, which a call's task watches to end once replaced.
+#[derive(Debug)]
+struct Shared {
+    hub: Mutex<Hub>,
+    calls: watch::Sender<u64>,
 }
 
 /// The controller program's side of the seam's `Relay` service (#144 S2-6b): a [`BootRelay`]
 /// whose requests go to the serving program's relay call on the serving socket. Cheap to clone:
-/// clones share the call. The seam's server attaches each call it is asked
-/// ([`crate::server::Server::relay`]).
-#[derive(Debug, Clone, Default)]
-pub struct RelayOverSeam(Arc<Mutex<Hub>>);
+/// clones share the call. The controller program makes one, gives it to the seam's server
+/// ([`crate::server::Server::with_relay`]), which attaches each call it is asked, and to its boot
+/// proof.
+#[derive(Debug, Clone)]
+pub struct RelayOverSeam(Arc<Shared>);
+
+impl Default for RelayOverSeam {
+    fn default() -> Self {
+        Self(Arc::new(Shared {
+            hub: Mutex::default(),
+            calls: watch::Sender::new(0),
+        }))
+    }
+}
 
 /// Takes a request's waiter out when its caller stops waiting, answered or not.
 struct Forget<'a> {
@@ -138,35 +170,45 @@ impl Drop for Forget<'_> {
 
 impl RelayOverSeam {
     fn lock(&self) -> std::sync::MutexGuard<'_, Hub> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.hub.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Attaches a new relay call in place of the one open (its requests in flight fail as a closed
-    /// link, and the proofs it carried no longer name a stream): its number, and the stream of
-    /// its requests.
+    /// link, the proofs it carried no longer name a stream, and its answer stream ends `ABORTED`):
+    /// its number, and the stream of its requests. Each stream has a place more than the requests
+    /// it may hold ([`RelayOverSeam::send`]), so that its end's status always has room.
     pub(crate) fn attach(&self) -> (u64, mpsc::Receiver<Result<v1::RelayRequest, Status>>) {
-        let (tx, rx) = mpsc::channel(IN_FLIGHT);
+        let (tx, rx) = mpsc::channel(IN_FLIGHT + 1);
         let mut hub = self.lock();
         hub.calls += 1;
         let call = hub.calls;
-        hub.current = Some(Attached {
+        let older = hub.current.replace(Attached {
             call,
             requests: tx,
             waiting: HashMap::new(),
-            carried: HashSet::new(),
+            carried: HashMap::new(),
         });
+        if let Some(older) = older {
+            let _ = older.requests.try_send(Err(Status::aborted(REPLACED)));
+        }
+        self.0.calls.send_replace(call);
         (call, rx)
     }
 
+    /// The number of the call open, or of the last one attached: a call's task ends once it is
+    /// another.
+    pub(crate) fn calls(&self) -> watch::Receiver<u64> {
+        self.0.calls.subscribe()
+    }
+
     /// Ends call `call` if it is still the one open: its requests in flight fail as a closed link,
-    /// and its answer stream ends, with `status` if one is given and there is room for it.
+    /// and its answer stream ends, with `status` if one is given (its place is kept for it).
     pub(crate) fn detach(&self, call: u64, status: Option<Status>) {
         let mut hub = self.lock();
-        if hub.current.as_ref().is_some_and(|a| a.call == call) {
-            if let (Some(a), Some(s)) = (&hub.current, status) {
-                let _ = a.requests.try_send(Err(s));
-            }
-            hub.current = None;
+        if let Some(a) = hub.current.take_if(|a| a.call == call)
+            && let Some(s) = status
+        {
+            let _ = a.requests.try_send(Err(s));
         }
     }
 
@@ -185,7 +227,10 @@ impl RelayOverSeam {
             .answer
             .ok_or_else(|| refused("a relay's answer left unset"))?;
         let mut hub = self.lock();
-        let Some(a) = hub.current.as_mut().filter(|a| a.call == call) else {
+        let Hub {
+            current, locals, ..
+        } = &mut *hub;
+        let Some(a) = current.as_mut().filter(|a| a.call == call) else {
             return Ok(());
         };
         let Some(waiter) = a.waiting.remove(&answer.id) else {
@@ -193,9 +238,17 @@ impl RelayOverSeam {
         };
         match (waiter, kind) {
             (Waiter::Prove(node, tx), Answer::Proved(p)) => {
-                let proved = proved(p)?;
-                a.carried.insert(node);
-                let _ = tx.send(Ok(proved));
+                let (quote, serving) = proved(p)?;
+                // The number made for this call and this stream, or a new one.
+                let local = match a.carried.get(&node) {
+                    Some(c) if c.serving == serving => c.local,
+                    _ => {
+                        *locals += 1;
+                        *locals
+                    }
+                };
+                a.carried.insert(node, Carried { serving, local });
+                let _ = tx.send(Ok((quote, local)));
             }
             (Waiter::Prove(_, tx), Answer::Failed(f)) => {
                 let _ = tx.send(Err(RelayFailure::from_wire(f)?));
@@ -220,7 +273,8 @@ impl RelayOverSeam {
         hub.ids += 1;
         let id = hub.ids;
         let a = hub.current.as_mut().ok_or(RelayFailure::NotConnected)?;
-        if a.waiting.len() >= IN_FLIGHT {
+        // The stream's last place is its end's status ([`RelayOverSeam::attach`]).
+        if a.waiting.len() >= IN_FLIGHT || a.requests.capacity() <= 1 {
             return Err(RelayFailure::Busy);
         }
         a.requests
@@ -293,16 +347,12 @@ impl BootRelay for RelayOverSeam {
 
     fn stream_of(&self, node: Uuid) -> StreamFuture<'_> {
         Box::pin(async move {
-            let carried = {
-                let hub = self.lock();
-                hub.current
-                    .as_ref()
-                    .is_some_and(|a| a.carried.contains(&node))
+            // A node no proof of which the call open carried: no stream.
+            let carried = |hub: &Hub| {
+                let a = hub.current.as_ref()?;
+                Some((a.call, *a.carried.get(&node)?))
             };
-            // A node no proof of which this call carried: no stream.
-            if !carried {
-                return None;
-            }
+            let (asked_on, _) = carried(&self.lock())?;
             let (tx, rx) = oneshot::channel();
             let request = v1::relay_request::Request::StreamOf(v1::StreamOfRequest {
                 uid: node.to_wire(),
@@ -316,14 +366,11 @@ impl BootRelay for RelayOverSeam {
             let stream = tokio::time::timeout(STREAM_OF_WITHIN, rx)
                 .await
                 .ok()?
-                .ok()?;
-            // Asked of the call that carried the proof, and answered by it: still that call.
-            let still = self
-                .lock()
-                .current
-                .as_ref()
-                .is_some_and(|a| a.call == call && a.carried.contains(&node));
-            stream.filter(|_| still)
+                .ok()??;
+            // Answered by the call asked, still open, and naming the stream of the node's last
+            // proof it carried: the number made for that stream.
+            let (now, last) = carried(&self.lock())?;
+            (now == call && call == asked_on && last.serving == stream).then_some(last.local)
         })
     }
 }

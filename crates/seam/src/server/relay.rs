@@ -2,14 +2,18 @@
 //! on the serving socket only (the gate refuses them to the scheduling caller by name): the boot
 //! proof's relay (`Relay.ProveBoot`, [`Relays`]) and the serving program's state
 //! (`Serving.State`, [`States`]). Each is one call per connection and one at a time on the
-//! socket: a newer call replaces the older. Neither is among the calls in flight, and each ends
-//! when the server stops.
+//! socket: a newer call replaces the older, which ends `ABORTED` ([`REPLACED`]). Neither is among
+//! the calls in flight. Each handler answers the call's head at once and leaves the call to a
+//! task, so that the 30 s bound of a call does not cut it; the task ends with the call, once
+//! replaced, or when the server stops (its answer stream then ends with no status), and holds
+//! the connection's place for the call until then.
 
 use std::sync::Arc;
 
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
-use torngat_proto::seam::v1;
+use torngat_proto::seam::{REPLACED, v1};
 
 use super::{Server, conn, invalid, place};
 
@@ -36,11 +40,14 @@ impl v1::relay_server::Relay for Relays {
         let mut answers = r.into_inner();
         let relay = self.0.relay.clone();
         let mut stopping = self.0.stopping.subscribe();
+        let mut calls = relay.calls();
         let (call, requests) = relay.attach();
         tokio::spawn(async move {
             let _place = place;
             let status = loop {
                 tokio::select! {
+                    // Replaced: the newer call's attach ended this one's answer stream.
+                    _ = calls.wait_for(|c| *c != call) => break None,
                     answer = answers.message() => match answer {
                         Ok(Some(a)) => {
                             if let Err(e) = relay.answer(call, a) {
@@ -98,30 +105,43 @@ impl Server {
 
 #[tonic::async_trait]
 impl v1::serving_server::Serving for States {
+    type StateStream = ReceiverStream<Result<v1::StateAnswer, Status>>;
+
     /// The serving program's state: each message sets it, while this call is the one open; its
-    /// end, of any kind, is "not serving". It answers once its request stream ended, a newer
-    /// call replaced it, or the server stops.
+    /// end, of any kind, is "not serving". Its answer stream sends nothing and ends when its
+    /// request stream ends or fails, when the server stops (with no status), or when a newer
+    /// call replaced it (`ABORTED`).
     async fn state(
         &self,
         r: Request<Streaming<v1::ServingState>>,
-    ) -> Result<Response<v1::StateAnswer>, Status> {
-        let _place = place(&conn(&r)?.states, "state calls")?;
+    ) -> Result<Response<Self::StateStream>, Status> {
+        let place = place(&conn(&r)?.states, "state calls")?;
         let mut states = r.into_inner();
-        let server = &*self.0;
+        let server = self.0.clone();
         let call = server.attach_state();
-        let _ends = StateEnds { server, call };
         let mut calls = server.state_calls.subscribe();
         let mut stopping = server.stopping.subscribe();
-        loop {
-            tokio::select! {
-                state = states.message() => match state {
-                    Ok(Some(s)) => server.set_serving(call, s.serving),
-                    Ok(None) | Err(_) => break,
-                },
-                _ = calls.wait_for(|c| *c != call) => break,
-                _ = stopping.wait_for(|s| *s) => break,
+        let (end, answers) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let _place = place;
+            let _ends = StateEnds {
+                server: &server,
+                call,
+            };
+            let status = loop {
+                tokio::select! {
+                    state = states.message() => match state {
+                        Ok(Some(s)) => server.set_serving(call, s.serving),
+                        Ok(None) | Err(_) => break None,
+                    },
+                    _ = calls.wait_for(|c| *c != call) => break Some(Status::aborted(REPLACED)),
+                    _ = stopping.wait_for(|s| *s) => break None,
+                }
+            };
+            if let Some(s) = status {
+                let _ = end.try_send(Err(s));
             }
-        }
-        Ok(Response::new(v1::StateAnswer {}))
+        });
+        Ok(Response::new(ReceiverStream::new(answers)))
     }
 }

@@ -87,6 +87,7 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
+pub use relay::Ended;
 pub use watch::ClientWatch;
 
 use crate::bounds::{Bounds, CALL_WITHIN, WATCH_QUEUE};

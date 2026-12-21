@@ -225,7 +225,7 @@ async fn relayed(
     Served,
     crate::relay::RelayOverSeam,
     Client,
-    tokio::task::JoinHandle<Result<(), StoreError>>,
+    tokio::task::JoinHandle<Result<crate::client::Ended, StoreError>>,
 ) {
     let s = serve(With::default()).await;
     let over = s.relay.clone();
@@ -250,9 +250,12 @@ async fn eventually_attached(over: &crate::relay::RelayOverSeam) {
 }
 
 /// Spec S2-6b, 3.5 point 2: the controller program's relay carries a proof's nonce to the serving
-/// program's links and its quote back, with the stream it came on, each field as the node sent
-/// it; it names that stream for the node afterwards; a node the links do not have is
-/// `NotConnected`; without a relay call every proof is `NotConnected` and no stream is named.
+/// program's links and its quote back, each field as the node sent it, with a number of the
+/// controller program's own for the stream it came on (the same for each proof on that stream);
+/// it names that number for the node afterwards while the links still name that stream, and none
+/// once they name another, until a proof on the other gives it a number of its own; a node the
+/// links do not have is `NotConnected`; without a relay call every proof is `NotConnected` and
+/// no stream is named.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_relay_carries_a_proof_and_names_its_stream() {
     let (n1, n2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
@@ -262,7 +265,7 @@ async fn the_relay_carries_a_proof_and_names_its_stream() {
     assert_eq!(idle.stream_of(n1).await, None);
     let (s, over, _c, _task) = relayed(quoting.clone()).await;
     let (quote, stream) = over.prove(n1, b"nonce").await.unwrap();
-    assert_eq!(stream, 41);
+    assert_eq!(over.prove(n1, b"again").await.unwrap().1, stream);
     assert_eq!(
         (
             quote.quote,
@@ -273,10 +276,13 @@ async fn the_relay_carries_a_proof_and_names_its_stream() {
         (b"nonce".to_vec(), vec![1], vec![3], vec![2; 3])
     );
     assert_eq!((quote.pcr7, quote.pcr11), (vec![7; 32], vec![11; 32]));
-    assert_eq!(over.stream_of(n1).await, Some(41));
-    // The links' word, asked again: a stream replaced since is the one named.
+    assert_eq!(over.stream_of(n1).await, Some(stream));
+    // The links' word, asked again: a stream replaced since is not the proof's.
     quoting.streams.lock().unwrap().insert(n1, 42);
-    assert_eq!(over.stream_of(n1).await, Some(42));
+    assert_eq!(over.stream_of(n1).await, None);
+    let (_, other) = over.prove(n1, b"n").await.unwrap();
+    assert_ne!(other, stream);
+    assert_eq!(over.stream_of(n1).await, Some(other));
     assert_eq!(over.prove(n2, b"n").await, Err(RelayFailure::NotConnected));
     // No proof of n2 carried: no stream named for it, and the links are not asked.
     quoting.streams.lock().unwrap().insert(n2, 50);
@@ -286,9 +292,11 @@ async fn the_relay_carries_a_proof_and_names_its_stream() {
 
 /// Spec S2-6b, N4 at the seam (fails first: the relay had no binding): a proof is bound to the
 /// relay call that carried it. A newer relay call (a serving program started again) replaces the
-/// older: a proof in flight on the older fails as a closed link, and the stream of a node whose
-/// last proof the older carried is not named any more, even though the links still have it;
-/// once the newer call carried that node's proof, it is named again.
+/// older, which ends `ABORTED` (`Ended::Replaced`): a proof in flight on the older fails as a
+/// closed link, and the stream of a node whose last proof the older carried is not named any
+/// more, even though the links still have it; once the newer call carried that node's proof on
+/// a stream of the same number in the links (which number theirs from the start), it is named
+/// by another number than the older's (S1 of review round 1).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_replaced_names_no_stream_for_the_proofs_the_older_carried() {
     let n1 = uuid::Uuid::new_v4();
@@ -296,8 +304,8 @@ async fn a_relay_replaced_names_no_stream_for_the_proofs_the_older_carried() {
     let first = Arc::new(first);
     let (s, over, _c, old) = relayed(first.clone()).await;
     hold.add_permits(1);
-    over.prove(n1, b"a").await.unwrap();
-    assert_eq!(over.stream_of(n1).await, Some(41));
+    let (_, first_stream) = over.prove(n1, b"a").await.unwrap();
+    assert_eq!(over.stream_of(n1).await, Some(first_stream));
     // A proof in flight, held by the older call's links.
     let in_flight = tokio::spawn({
         let over = over.clone();
@@ -324,25 +332,31 @@ async fn a_relay_replaced_names_no_stream_for_the_proofs_the_older_carried() {
         .unwrap();
     eventually_attached(&over).await;
     assert_eq!(over.stream_of(n1).await, None);
-    // The older call was ended by the controller program: its client's task returns.
-    assert!(matches!(
+    // The older call was ended by the controller program, as replaced: its client's task
+    // returns.
+    assert_eq!(
         tokio::time::timeout(Duration::from_secs(10), old)
             .await
             .unwrap()
-            .unwrap(),
-        Ok(())
-    ));
-    over.prove(n1, b"c").await.unwrap();
-    assert_eq!(over.stream_of(n1).await, Some(41));
+            .unwrap()
+            .ok(),
+        Some(crate::client::Ended::Replaced)
+    );
+    // The newer call carries a proof on a stream of the same number (its links' own): another
+    // number than the older call's.
+    let (_, second_stream) = over.prove(n1, b"c").await.unwrap();
+    assert_ne!(second_stream, first_stream);
+    assert_eq!(over.stream_of(n1).await, Some(second_stream));
     hold.add_permits(Semaphore::MAX_PERMITS / 2);
     s.stop().await;
-    assert!(matches!(
+    assert_eq!(
         tokio::time::timeout(Duration::from_secs(40), new)
             .await
             .unwrap()
-            .unwrap(),
-        Ok(())
-    ));
+            .unwrap()
+            .ok(),
+        Some(crate::client::Ended::Closed)
+    );
 }
 
 /// Spec S2-6b: the relay's bounds. Past [`IN_FLIGHT`] requests waiting on the serving program's
@@ -467,7 +481,7 @@ async fn a_state_stream_that_ends_says_not_serving() {
     is(&mut serving, true).await;
     drop(tx);
     is(&mut serving, false).await;
-    assert!(matches!(call.await.unwrap(), Ok(())));
+    assert_eq!(call.await.unwrap().ok(), Some(crate::client::Ended::Closed));
     // Said, then its connection cut.
     let (tx, state) = tokio::sync::watch::channel(true);
     let call = tokio::spawn({
@@ -491,11 +505,11 @@ async fn a_state_stream_that_ends_says_not_serving() {
         let c = s.client().await;
         async move { c.report_serving(new_state).await }
     });
-    // The older call is answered once replaced.
-    assert!(matches!(
-        tokio::time::timeout(wait, old).await.unwrap().unwrap(),
-        Ok(())
-    ));
+    // The older call is answered once replaced, `ABORTED`.
+    assert_eq!(
+        tokio::time::timeout(wait, old).await.unwrap().unwrap().ok(),
+        Some(crate::client::Ended::Replaced)
+    );
     is(&mut serving, false).await;
     let _ = old_tx.send(true);
     new_tx.send(true).unwrap();
@@ -578,4 +592,197 @@ async fn a_member_without_the_ca_answers_the_api_role_from_its_leader_and_refuse
         assert!(seam.renews_certificates().is_err());
     }
     s.stop().await;
+}
+
+/// Review round 1, B1 (fails first: the state's handler ran the call, and the server's bound of a
+/// call cut it, which said "not serving"): the state's call and the relay's are not bound by the
+/// time a call has to answer. With that time 300 ms, a state said `true` is still `true` after
+/// more than a second, its call still open, and the relay still carries a proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_and_the_relay_outlive_the_bound_of_a_call() {
+    let s = serve(With {
+        call_within: Some(Duration::from_millis(300)),
+        ..Default::default()
+    })
+    .await;
+    let n1 = uuid::Uuid::new_v4();
+    let over = s.relay.clone();
+    let relay = tokio::spawn({
+        let c = s.client().await;
+        async move { c.serve_relay(Arc::new(Quoting::with(&[(n1, 1)]))).await }
+    });
+    eventually_attached(&over).await;
+    let mut serving = s.serving.clone();
+    let (_tx, state) = tokio::sync::watch::channel(true);
+    let call = tokio::spawn({
+        let c = s.client().await;
+        async move { c.report_serving(state).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), serving.wait_for(|s| *s))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(*serving.borrow());
+    assert!(!call.is_finished() && !relay.is_finished());
+    assert!(over.prove(n1, b"n").await.is_ok());
+    s.stop().await;
+}
+
+/// Review round 1, S2 (fails first: the server sent no keepalive): a serving program that hangs
+/// with its connection open (here, a proxy in front of the socket that stops forwarding) is
+/// noticed by the server's HTTP/2 keepalive: its state is "not serving" and its relay call ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_serving_program_that_hangs_ends_its_state_and_its_relay() {
+    let s = serve(With::default()).await;
+    let (proxy, hang, _dir) = hanging_proxy(&s);
+    let c = Client::connect(Config {
+        path: proxy,
+        server_uid: me().0,
+        caller: Caller::Serving,
+    })
+    .await
+    .unwrap();
+    let over = s.relay.clone();
+    let n1 = uuid::Uuid::new_v4();
+    let _relay = tokio::spawn({
+        let c = c.clone();
+        async move { c.serve_relay(Arc::new(Quoting::with(&[(n1, 1)]))).await }
+    });
+    eventually_attached(&over).await;
+    let (_tx, state) = tokio::sync::watch::channel(true);
+    let _call = tokio::spawn(async move { c.report_serving(state).await });
+    let mut serving = s.serving.clone();
+    let wait = Duration::from_secs(20);
+    tokio::time::timeout(wait, serving.wait_for(|s| *s))
+        .await
+        .unwrap()
+        .unwrap();
+    hang.send_replace(true);
+    tokio::time::timeout(wait, serving.wait_for(|s| !*s))
+        .await
+        .unwrap()
+        .unwrap();
+    eventually(async || !over.attached()).await;
+    assert_eq!(over.prove(n1, b"n").await, Err(RelayFailure::NotConnected));
+    s.stop().await;
+}
+
+/// Review round 1, S3 (fails first: a replaced call's task stayed until its client closed it, and
+/// held its connection's place): a relay call replaced by a newer one ends `ABORTED` at once, its
+/// task ends and gives its connection's place back, so that the same connection can open a
+/// relay call again (which replaces the newer in turn), though the older's links still hold a
+/// proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_relay_call_gives_its_place_back() {
+    let n1 = uuid::Uuid::new_v4();
+    let (held, hold) = Quoting::held(&[(n1, 1)]);
+    let held = Arc::new(held);
+    let (s, over, c, first) = relayed(held.clone()).await;
+    let waiting = tokio::spawn({
+        let over = over.clone();
+        async move { over.prove(n1, b"n").await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while held.asked.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let newer = tokio::spawn({
+        let c2 = s.client().await;
+        async move { c2.serve_relay(Arc::new(Quoting::with(&[(n1, 1)]))).await }
+    });
+    let wait = Duration::from_secs(10);
+    assert_eq!(
+        tokio::time::timeout(wait, first)
+            .await
+            .unwrap()
+            .unwrap()
+            .ok(),
+        Some(crate::client::Ended::Replaced)
+    );
+    assert_eq!(waiting.await.unwrap(), Err(RelayFailure::NotConnected));
+    eventually_attached(&over).await;
+    // The first connection opens a relay call again: it has its place back.
+    let again = tokio::spawn({
+        let c = c.clone();
+        async move { c.serve_relay(Arc::new(Quoting::with(&[(n1, 1)]))).await }
+    });
+    assert_eq!(
+        tokio::time::timeout(wait, newer)
+            .await
+            .unwrap()
+            .unwrap()
+            .ok(),
+        Some(crate::client::Ended::Replaced)
+    );
+    assert!(!again.is_finished());
+    assert!(over.prove(n1, b"n").await.is_ok());
+    hold.add_permits(Semaphore::MAX_PERMITS / 2);
+    s.stop().await;
+}
+
+/// Review round 1, S4: a server given a relay attaches its calls to that relay, which the
+/// controller program's boot proof holds too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_given_a_relay_attaches_its_calls_to_it() {
+    let given = crate::relay::RelayOverSeam::default();
+    let s = serve(With {
+        relay: Some(given.clone()),
+        ..Default::default()
+    })
+    .await;
+    let n1 = uuid::Uuid::new_v4();
+    let _task = tokio::spawn({
+        let c = s.client().await;
+        async move { c.serve_relay(Arc::new(Quoting::with(&[(n1, 1)]))).await }
+    });
+    eventually_attached(&given).await;
+    let (_, stream) = given.prove(n1, b"n").await.unwrap();
+    assert_eq!(s.relay.stream_of(n1).await, Some(stream));
+    s.stop().await;
+}
+
+/// Review round 1 (fails first: a call's stream had as many places as requests, and the status
+/// of its end could find none): with every request place taken and none read, a call's end still
+/// sends its status, after the requests, whether the call ends with one (`detach`) or is
+/// replaced (`ABORTED`); one more proof is `Busy`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_s_end_has_room_for_its_status() {
+    let n1 = uuid::Uuid::new_v4();
+    for replaced in [false, true] {
+        let over = crate::relay::RelayOverSeam::default();
+        let (call, mut requests) = over.attach();
+        let proofs: Vec<_> = (0..IN_FLIGHT)
+            .map(|_| {
+                let over = over.clone();
+                tokio::spawn(async move { over.prove(n1, b"n").await })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while requests.len() < IN_FLIGHT {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(over.prove(n1, b"n").await, Err(RelayFailure::Busy));
+        let code = if replaced {
+            drop(over.attach());
+            tonic::Code::Aborted
+        } else {
+            over.detach(call, Some(Status::invalid_argument("refused")));
+            tonic::Code::InvalidArgument
+        };
+        for _ in 0..IN_FLIGHT {
+            assert!(requests.recv().await.unwrap().is_ok());
+        }
+        let end = requests.recv().await.unwrap().unwrap_err();
+        assert_eq!(end.code(), code, "{end:?}");
+        for p in proofs {
+            assert_eq!(p.await.unwrap(), Err(RelayFailure::NotConnected));
+        }
+    }
 }

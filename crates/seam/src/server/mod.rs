@@ -44,7 +44,8 @@ use tonic::codegen::http;
 use tonic::{Request, Response, Status, Streaming};
 use torngat_members::leader::{ReadIndexed, Records};
 use torngat_proto::http2::{
-    MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS, MAX_PENDING_ACCEPT_RESETS,
+    KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS,
+    MAX_PENDING_ACCEPT_RESETS,
 };
 use torngat_proto::seam::{
     MAX_MESSAGE_BYTES, OTHER_RUN, OTHER_STORE, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER,
@@ -407,6 +408,14 @@ impl Server {
         })
     }
 
+    /// The same, its socket's relay calls attaching to `relay` (#144 S2-6b): the controller
+    /// program makes the relay before its boot proof and its server, and gives each the same.
+    /// Without, the server has a relay of its own ([`Server::relay`]).
+    pub fn with_relay(mut self, relay: RelayOverSeam) -> Self {
+        self.relay = relay;
+        self
+    }
+
     /// The boot proof's relay of this server's socket (a [`crate::relay::BootRelay`] for the
     /// controller program's boot proof): each `Relay.ProveBoot` call of its serving program
     /// attaches to it, in place of the one before. Without a call open, every proof is
@@ -530,6 +539,10 @@ impl Server {
             .http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESETS))
             .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
             .timeout(call_within)
+            // A client that hangs with its connection open is noticed as the client notices a
+            // server that hangs: the relay's and the state's calls then end (#144 S2-6b).
+            .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .max_concurrent_streams(bounds.streams())
             .layer(tower::layer::layer_fn(move |inner| Gated {
                 inner,

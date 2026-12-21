@@ -671,7 +671,7 @@ mod tests {
         relay: Arc<dyn BootRelay>,
     ) -> (
         torngat_seam::testing::OverSocket,
-        tokio::task::JoinHandle<Result<(), torngat_store::StoreError>>,
+        tokio::task::JoinHandle<Result<torngat_seam::client::Ended, torngat_store::StoreError>>,
     ) {
         let over = torngat_seam::testing::over_socket(
             torngat_seam::Seam::serving(ctl.store.clone(), None),
@@ -702,7 +702,9 @@ mod tests {
     /// #144 S2-6b (spec section 7): the relay of this process (the links) and the relay across the
     /// seam's socket, whose serving side is the same links, give the same answers: a proof that
     /// passes, with the stream it came on, which the relay names for the node afterwards; a node
-    /// not connected; a node that cannot quote.
+    /// not connected; a node that cannot quote. The stream's number is the links' own in one
+    /// process and the relay's own across the seam (review round 1, S1): each form names the
+    /// number its proof gave.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_two_forms_of_the_relay_give_the_same_answers() {
         let (_dir, mut ctl) = controller().await;
@@ -717,6 +719,7 @@ mod tests {
         let links: Arc<dyn BootRelay> = Arc::new(ctl.links.clone());
         let uid = caller(&n("n1")).uid;
         let mut answers = Vec::new();
+        let mut streams = Vec::new();
         for across in [false, true] {
             let _seam = if across {
                 Some(over_seam(&mut ctl, links.clone()).await)
@@ -727,13 +730,15 @@ mod tests {
             let named = ctl.boot_relay.stream_of(uid).await;
             let off = prove_boot(&ctl, &n("n2")).await.unwrap();
             let failed = prove_boot(&ctl, &n("n3")).await.unwrap();
-            answers.push((shown(check), stream, named, shown(off), shown(failed)));
+            assert!(stream.is_some(), "{across}");
+            assert_eq!(named, stream, "{across}");
+            streams.push(stream);
+            answers.push((shown(check), shown(off), shown(failed)));
         }
         assert_eq!(answers[0], answers[1]);
-        let (check, stream, named, off, failed) = answers.remove(0);
+        assert_eq!(streams[0], ctl.links.stream_of(uid));
+        let (check, off, failed) = answers.remove(0);
         assert_eq!(check.result, BootResult::Passed);
-        assert!(stream.is_some());
-        assert_eq!((stream, named), (ctl.links.stream_of(uid), stream));
         assert_eq!(off.reason, Some(BootReason::NotConnected));
         assert_eq!(failed.reason, Some(BootReason::NotAnswered));
     }

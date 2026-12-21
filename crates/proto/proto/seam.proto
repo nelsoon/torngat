@@ -212,9 +212,12 @@ service Operations {
 // controller program takes for the connection check of the keys a leader needs only).
 //
 // One relay at a time on a socket: a newer call replaces the older, whose requests in flight fail
-// as a closed link (`LINK_FAILURE_NOT_CONNECTED`), and a node's stream is answered only by the
-// relay that carried that node's last proof. One call per connection; not among the calls in
-// flight. An answer that does not convert (an unset field, a failure this version does not know)
+// as a closed link (`LINK_FAILURE_NOT_CONNECTED`) and which ends `ABORTED` ("replaced by a newer
+// call"). The stream numbers the serving program names are its own: the controller program
+// names a stream by a number of its own, unique across calls, for the call and the stream of a
+// node's last proof that call carried, and names a node's stream only while that call is open
+// and the serving program still names that stream. One call per connection; not among the calls
+// in flight. An answer that does not convert (an unset field, a failure this version does not know)
 // ends the call with `INVALID_ARGUMENT` on the controller program's side, and every request in
 // flight fails as a closed link; an answer to an id of no request in flight (late, or answered
 // already) is dropped. The controller program bounds its requests in flight
@@ -228,9 +231,12 @@ service Relay {
 // caller only. The serving program opens the call once its listeners are open and sends
 // `serving = true`; the end of the call, however it ends (closed, a status, a lost connection,
 // the server's stop), is "not serving". One at a time on a socket: a newer call replaces the
-// older, which then counts for nothing. One call per connection; not among the calls in flight.
+// older, which then counts for nothing and ends `ABORTED` ("replaced by a newer call"). One call
+// per connection; not among the calls in flight, and not bound by the 30 s of a call: the server
+// answers its head at once and sends nothing on its answer stream, which ends with the call
+// (with no status when the server stops). The relay's calls end the same ways.
 service Serving {
-  rpc State(stream ServingState) returns (StateAnswer);
+  rpc State(stream ServingState) returns (stream StateAnswer);
 }
 
 // A variant without data.
@@ -1039,6 +1045,7 @@ message ServingState {
   bool serving = 1;
 }
 
+// Never sent: the answer stream of `Serving.State` only ends.
 message StateAnswer {}
 
 // ---- Member records, administrator keys and the level (#144 S2-3c, on the wire since S2-5d) ----

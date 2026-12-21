@@ -53,6 +53,10 @@ pub const SEAM_RUN_HEADER: &str = "torngat-seam-run";
 /// (`FAILED_PRECONDITION`): the client's program ends on it.
 pub const OTHER_RUN: &str = "another run: ";
 
+/// The status message a relay or state call ends with when a newer call replaced it (`ABORTED`,
+/// protocol 6): the serving program opened another, so that the older is not opened again.
+pub const REPLACED: &str = "replaced by a newer call";
+
 /// Lower-case hex of `bytes`.
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;

@@ -71,9 +71,19 @@ pub(crate) fn scan_words(dir: &str, words: &[&str]) -> (usize, Vec<String>) {
 }
 
 /// The files of `dir` (under the crate), `tests.rs` and the directory of its modules (`tests/`)
-/// left out, each without its comment lines.
+/// left out, each without its comment lines; `dir` may be one file too.
 fn code_of(dir: &str) -> Vec<(std::path::PathBuf, String)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+    let uncommented = |text: &str| {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if dir.is_file() {
+        let text = std::fs::read_to_string(&dir).unwrap();
+        return vec![(dir, uncommented(&text))];
+    }
     let mut code = vec![];
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
@@ -83,11 +93,7 @@ fn code_of(dir: &str) -> Vec<(std::path::PathBuf, String)> {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
-        code.extend([(path, lines.join("\n"))]);
+        code.push((path, uncommented(&text)));
     }
     code
 }

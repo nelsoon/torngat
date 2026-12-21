@@ -1352,9 +1352,14 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   `Relay.ProveBoot`, the boot proof's relay, whose requests the controller program sends and the
   serving program answers with its links (`torngat_seam::relay`: `RelayOverSeam` on the
   controller program's side, `Client::serve_relay` on the other; one call at a time, a newer one
-  replacing the older, 64 requests in flight, a proof bound to the call that carried it); and
-  `Serving.State`, a stream on which the serving program says whether it serves, `false` once
-  it ends in any way (`Server::serving`). A member without the CA answers `Server.Certificate`'s
+  replacing the older, which ends `ABORTED`, 64 requests in flight, a proof bound to the call
+  and the stream of the node's last proof it carried, by a stream number of the controller
+  program's own; the controller program makes the relay and gives it to its server,
+  `Server::with_relay`, and to its boot proof); and `Serving.State`, a stream on which the
+  serving program says whether it serves, `false` once it ends in any way (`Server::serving`).
+  Neither call is bound by the 30 s of a call (the server answers the head at once and a task
+  holds the call), and the server sends HTTP/2 keepalives, so a serving program that hangs ends
+  both. A member without the CA answers `Server.Certificate`'s
   role `api` by asking its leader (`torngat_seam::FromLeader`) and refuses the other; across the
   socket the client always asks the server. `Server::new` refuses a handle of the second form.
   Nothing in a running program uses these yet (S2-6e). Zero counts and times mean what they mean to the store in
