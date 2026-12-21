@@ -714,7 +714,7 @@ pub(crate) async fn restore_half(
         && old_store.exists()
         && let Some(note) = old_controllers_note(old_controllers(&old_store, &name))
     {
-        talk.say(&format!("{note}\n"))?;
+        talk.say(&format!("\n{note}\n"))?;
     }
 
     // The restored node keeps the unique id of the backup's record of its name, whatever its key
