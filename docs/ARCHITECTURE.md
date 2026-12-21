@@ -968,8 +968,8 @@ instance's link cleared (one transaction).
   it holds both keys) and restarts as a controller whose store is a learner. A controller's `run`
   (`crates/torngatd/src/main.rs`, `run_controller`) starts its agent, then its store and peer listener, kept up for
   the whole run, then its services once a leader is known (tried again, the store voting meanwhile: after a read not
-  made now, such as the member records not read yet on its replica or a leader that did not answer in time, or no
-  leader known within 30 s, 1 s later,
+  made now, such as the member records not read yet on its replica, a leader that did not answer in time or answered
+  that it no longer leads (a leader change), or no leader known within 30 s, 1 s later,
   doubling up to 4 s; after anything else, a refusal by the leader included, 30 s later (#564); each
   start reads its own record behind the leader's read index, and only definitive evidence that its membership
   is over stops the attempts; a controller already serving when it is removed keeps its listeners until told to

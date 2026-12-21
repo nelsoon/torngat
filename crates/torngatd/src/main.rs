@@ -1988,8 +1988,9 @@ fn start_wait(e: &(dyn std::error::Error + Send + Sync + 'static), tries: u32) -
 /// Whether `e` says that a read behind the leader's read index could not be made now, as opposed
 /// to a refusal: no leader known, a leader not of this replica's committed membership or without
 /// a record here yet, this replica's member records not read yet, a leader that did not answer in
-/// time or answered `UNAVAILABLE` (its gate cannot read its records now, or the transport could
-/// not reach it), or this replica's store.
+/// time, answered `UNAVAILABLE` (its gate cannot read its records now, or the transport could not
+/// reach it) or answered that it no longer leads (a leader change in progress), or this replica's
+/// store.
 fn read_not_made_now(e: &torngat_peer::read::ReadError) -> bool {
     use torngat_peer::dial::CallError;
     use torngat_peer::read::ReadError;
@@ -1997,9 +1998,10 @@ fn read_not_made_now(e: &torngat_peer::read::ReadError) -> bool {
         ReadError::NoLeader | ReadError::NotVoter(_) | ReadError::Store(_) => true,
         ReadError::Call(c) => match c {
             CallError::Unavailable | CallError::Timeout(_) | CallError::NotMember(_) => true,
-            // The code of the gate's refusal, the same as the transport's when it cannot reach.
+            // The code of the gate's refusal, the same as the transport's when it cannot reach;
+            // or the answer of a member that no longer leads.
             CallError::Status { code, .. } => {
-                *code == torngat_peer::auth::Refusal::Unavailable.status().code()
+                *code == torngat_peer::auth::Refusal::Unavailable.status().code() || e.not_leader()
             }
             _ => false,
         },
@@ -6222,9 +6224,10 @@ mod tests {
     /// on this replica (its roster before its first read: the lab's "the member records cannot be
     /// read now", which held a hand-over's target without services for 30 s), no leader known to
     /// the read or within the wait for one ([`leader_not_known`]: a quorum lost for long), a leader
-    /// that did not answer in time or answered `UNAVAILABLE` (its gate cannot read its records now,
-    /// or the transport could not reach it). A refusal by the leader, and a start that waits on
-    /// anything else, still wait [`START_RETRY`].
+    /// that did not answer in time, answered `UNAVAILABLE` (its gate cannot read its records now,
+    /// or the transport could not reach it) or answered that it no longer leads (a hand-over in
+    /// progress, seen in the lab). A refusal by the leader (a protocol gap's `FAILED_PRECONDITION`
+    /// included), and a start that waits on anything else, still wait [`START_RETRY`].
     #[test]
     fn a_read_not_made_now_at_start_is_tried_again_within_a_second() {
         use torngat_peer::auth::Refusal;
@@ -6253,12 +6256,28 @@ mod tests {
             ReadError::Call(CallError::Timeout(1)),
             ReadError::Call(CallError::NotMember(1)),
             status(Refusal::Unavailable),
+            {
+                // The leader asked no longer leads: a leader change in progress (#564, lab).
+                let s = torngat_peer::read::not_leader_answer();
+                ReadError::Call(CallError::Status {
+                    id: 1,
+                    code: s.code(),
+                    message: s.message().to_string(),
+                })
+            },
         ] {
             let e = start(not_now);
             assert_eq!(start_wait(&*e, 0), secs(1), "{e}");
         }
         // A refusal by the leader: the wait it always had.
-        for refused in [Refusal::NotMember, Refusal::NotInMembership, Refusal::Busy] {
+        // Another `FAILED_PRECONDITION` (a peer protocol gap) among them.
+        let gap = torngat_peer::ProtocolGap { own: 2, theirs: 9 };
+        for refused in [
+            Refusal::NotMember,
+            Refusal::NotInMembership,
+            Refusal::Busy,
+            Refusal::Protocol(gap),
+        ] {
             let e = start(status(refused));
             for n in [0, 3] {
                 assert_eq!(start_wait(&*e, n), START_RETRY, "{e}");
