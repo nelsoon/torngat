@@ -62,6 +62,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "torngat.seam.v1.BackupPart.part",
         ])
         .compile_protos(&["proto/seam.proto"], &["proto"])?;
+    // The liveness stream (#144 S2-8), between the serving and the scheduling program on one
+    // machine: a bound per message type, checked before decoding (`src/heard.rs`). It carries no
+    // secret.
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .codec_path("crate::heard::HeardCodec")
+        .compile_protos(&["proto/heard.proto"], &["proto"])?;
     // Last: it replaces what the step above wrote for the imported file.
     tonic_prost_build::configure()
         .build_server(true)

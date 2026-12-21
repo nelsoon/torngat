@@ -1,0 +1,108 @@
+// The liveness stream (#144 S2-8, spec-144-s2-8 3.4; docs/ARCHITECTURE.md "The controller's three
+// programs"): the serving program tells the scheduling program which nodes it heard, and the
+// scheduling program tells the serving program its scheduler's state, on one call over a Unix
+// socket that the serving program binds and that admits the scheduling program's user only. A
+// contract of its own, beside the seam (`seam.proto`), which it shares no rule with: the
+// controller program never sees it.
+//
+// Version rule. `torngat_proto::heard::HEARD_PROTOCOL` is the only number accepted, and the
+// release (the workspace's version) is matched exactly (owner's decision Q288 a): the programs
+// are one executable. The call carries both in its metadata
+// (`torngat_proto::heard::HEARD_PROTOCOL_HEADER`, `HEARD_RELEASE_HEADER`); another number or
+// release, or none, is refused before the body is decoded, with `FAILED_PRECONDITION` and the
+// server's number and release in the status's message, and the client's program ends on it.
+// Every change of this file raises the number (`heard.proto.hashes`,
+// `crates/proto/tests/heard_protocol.rs`); a change of meaning without a change of the file
+// raises it too.
+//
+// The clock. Every time is a stamp of the host's monotonic clock (`CLOCK_MONOTONIC`, which
+// Rust's `Instant` reads on Linux), in nanoseconds: the two programs run on one machine and read
+// the same clock, so a stamp means the same instant to both, and the reader can tell how old a
+// message is. Nothing of it is the wall clock but `Paused.since_unix_ms`.
+//
+// Decoding. Unknown fields are skipped. Nothing this version does not know, or the sender left
+// out, is taken as a default: a `oneof` left unset, a node id that is not 16 bytes, is refused
+// (the call ends). Each message has a size bound, checked on its encoded bytes before decoding
+// (`torngat_proto::heard::max_bytes`).
+//
+// Secrets. None: node ids and stamps go down, the scheduler's state goes up
+// (`no_liveness_field_is_a_secret`). No key, no token, no record.
+syntax = "proto3";
+
+package torngat.heard.v1;
+
+// One call, both ways, opened by the scheduling program and kept open. One at a time on the
+// socket: a newer call replaces the older, which ends `ABORTED`
+// (`torngat_proto::heard::REPLACED`), its client not opening it again.
+//
+// Down (`Hears`): `opening` first; then the whole table of the nodes the serving program heard,
+// in `nodes` messages; then `opened`: everything before it is the opening. Then a `nodes`
+// message every 500 ms with the nodes heard since the last one, also when it is empty (its
+// `sent` tells a quiet stream from a stalled one). A message the transport does not take within
+// 5 s ends the call: nothing is queued without bound.
+//
+// Up (`Says`): the scheduler's state, after each `opened` and at each change. More than 20 a
+// second end the call (`RESOURCE_EXHAUSTED`); one over its bound ends it too. A state that fails
+// the serving program's checks (a reason that is not a lowercase token of at most 64
+// characters, a time before the Unix epoch or more than 5 s ahead of its clock) is dropped and
+// the call goes on.
+//
+// The reader: a message whose `sent` is more than 2 s old when it is read, a `sent` or a node's
+// `heard` more than 100 ms ahead of its clock (checked before anything is merged), or no message
+// for 2 s, ends the call on its side; it opens a new one, and counts nothing heard before that
+// new call's `opened`. Once its last message is more than 2 s old it cannot tell, also before it
+// reads again.
+service Heard {
+  rpc Listen(stream Says) returns (stream Hears);
+}
+
+// A variant without data.
+message Unit {}
+
+message Hears {
+  oneof message {
+    // The first message of a call.
+    Unit opening = 1;
+    Nodes nodes = 2;
+    // The whole table was sent.
+    Unit opened = 3;
+  }
+}
+
+// At most 4,096 entries (`torngat_proto::heard::MAX_NODES`).
+message Nodes {
+  // When it was sent: a stamp of the monotonic clock, in nanoseconds.
+  uint64 sent = 1;
+  repeated Node nodes = 2;
+}
+
+message Node {
+  // The node's id (its uid): 16 bytes.
+  bytes id = 1;
+  // When the serving program last heard it: a stamp of the monotonic clock, in nanoseconds; not
+  // ahead of the reader's clock.
+  uint64 heard = 2;
+}
+
+message Says {
+  oneof message {
+    State state = 1;
+  }
+}
+
+// The scheduler's state, as the API shows it (`status.scheduler`): display only.
+message State {
+  oneof state {
+    // This scheduler does not lead.
+    Unit none = 1;
+    Unit placing = 2;
+    Paused paused = 3;
+  }
+}
+
+message Paused {
+  // A lowercase token of at most 64 characters (`waiting_for_nodes`, `store_unanswered`).
+  string reason = 1;
+  // Since when, on the wall clock: milliseconds since the Unix epoch, not negative.
+  int64 since_unix_ms = 2;
+}
