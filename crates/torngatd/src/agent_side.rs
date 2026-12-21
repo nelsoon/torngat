@@ -124,6 +124,12 @@ struct ChildState {
     exit: Option<i32>,
 }
 
+/// Where the controller program of the child form, whose directory is `data`, binds its seam's
+/// sockets: `<data>.seam` (`--seam-dir`).
+pub(crate) fn seam_dir(data: &Path) -> PathBuf {
+    data.with_extension("seam")
+}
+
 impl Child {
     pub(crate) fn new(
         exe: PathBuf,
@@ -131,7 +137,14 @@ impl Child {
         socket: PathBuf,
         listeners: Vec<std::ffi::OsString>,
     ) -> Self {
-        let mut program = vec!["controller".into(), "--with-parent".into()];
+        // Its seam's sockets beside its directory, made by itself (#144 S2-6d): a node's root
+        // steps have no part in the child form.
+        let mut program = vec![
+            "controller".into(),
+            "--with-parent".into(),
+            "--seam-dir".into(),
+            seam_dir(&data).into(),
+        ];
         program.extend(listeners);
         Self {
             exe,
