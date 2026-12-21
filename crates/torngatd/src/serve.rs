@@ -724,6 +724,10 @@ mod tests {
             let body = code[at..].trim_start().strip_prefix('\u{7b}').expect(start);
             assert!(body.trim_start().starts_with(first), "{start}");
         }
+        // And the refusal is the program's own: it reads its user, and its error is its result.
+        let call =
+            "crate::program::never_root(rustix::process::geteuid(), \"serving\", SERVING_USER)\n";
+        assert_eq!(code.matches(call).count(), 1);
     }
 
     /// #144 S2-6e: a serving program that lost its connection for a while under a standing lead has
