@@ -33,11 +33,11 @@ node; without them no update can be made.
   30 seconds) tries again 1 second later, then 2, then every 4 seconds, instead of every 30 seconds. A refusal by the
   leading controller still waits 30 seconds. A controller restarted or joined no longer runs as a plain node for half
   a minute for nothing.
-- A controller being removed while it leads hands leadership to a voter whose node reports that it runs the
-  controller's services before one whose services have not started yet, within the same group (caught up and
-  answering, or only answering). A new leader whose services had not started served no API and no control endpoint
-  until they did. A node now reports at once that its controller's services stopped or started, not at its next
-  minute's look.
+- A controller being removed while it leads hands leadership to a voter that stays before one being removed, and
+  then to a voter whose node reports that it runs the controller's services before one whose services have not
+  started yet, within the same group (caught up and answering, or only answering). A new leader whose services had
+  not started served no API and no control endpoint until they did. A node now reports at once that its
+  controller's services stopped or started, not at its next minute's look.
 
 ## Provider network addresses are kept apart from the network (breaking)
 

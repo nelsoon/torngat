@@ -598,13 +598,12 @@ fn leadership_is_handed_to_a_voter_that_caught_up() {
     assert_eq!(demotion(&m, &r, 2, |_| true), Some(Ok(Step::HandOver(1))));
 }
 
-/// #564, owner question Q517 (open): within a group, a voter whose node runs the controller's
-/// services comes before a staying one whose node does not, even when it is itself being removed
-/// (it then hands leadership over in turn). This pins the current order: the other one is a
-/// one-token change in `hand_over_to`'s key and this test's expectation, made with the owner's
-/// answer.
+/// #564, owner's decision Q517 b: within a group, a staying voter whose node does not run the
+/// controller's services comes before a voter that runs them but is itself being removed (which
+/// would hand leadership over again, a second change of leader; the staying one starts the
+/// services within about 1 s of becoming the leader).
 #[test]
-fn a_running_voter_being_removed_comes_before_a_staying_one_without_the_services() {
+fn a_staying_voter_without_the_services_comes_before_a_running_one_being_removed() {
     use MemberState::*;
     let m = members(&[
         (2, controller("c2", Removing)),
@@ -614,7 +613,7 @@ fn a_running_voter_being_removed_comes_before_a_staying_one_without_the_services
     // Member 1 stays and does not run them; member 3 is being removed and runs them.
     assert_eq!(
         demotion(&m, &r, 2, |id| id == 3),
-        Some(Ok(Step::HandOver(3)))
+        Some(Ok(Step::HandOver(1)))
     );
 }
 

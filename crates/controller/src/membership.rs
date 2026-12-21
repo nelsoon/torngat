@@ -382,10 +382,13 @@ pub fn demotion(
 
 /// Who the leader `leader`, being removed, hands leadership to: a voter that can lead at once, in
 /// reach ([`RaftView::in_reach`]: caught up, and heard from), comes before one only heard from;
-/// within each group, a voter whose node reports that it runs the controller's services (`runs`,
-/// #564: a leader whose services have not started serves no API and no control endpoint) comes
-/// before one whose node does not, then a voter whose record in `members` is not `removing` before
-/// one that is (#235), then the lowest id; `runs` is a preference only, never a filter. So a
+/// within each group, a voter whose record in `members` is not `removing` comes before one that is
+/// (#235), then a voter whose node reports that it runs the controller's services (`runs`, #564:
+/// a leader whose services have not started serves no API and no control endpoint) comes before
+/// one whose node does not, then the lowest id; `runs` is a preference only, never a filter. A
+/// voter being removed comes after a staying one even when it runs the services, because it would
+/// hand leadership over again, a second change of leader; a staying voter without the services
+/// starts them within about 1 s of becoming the leader (#564, owner's decision Q517 b). So a
 /// caught-up voter being removed is chosen over a staying voter that is behind; it hands
 /// leadership over in turn, and the hand-overs are bounded by the number of caught-up voters being
 /// removed. The first controller counts as any other voter.
@@ -405,7 +408,7 @@ fn hand_over_to(
         .iter()
         .copied()
         .filter(|v| *v != leader && raft.heard(*v))
-        .min_by_key(|v| (!raft.in_reach(*v), !runs(*v), removing.contains(v), *v))
+        .min_by_key(|v| (!raft.in_reach(*v), removing.contains(v), !runs(*v), *v))
 }
 
 #[derive(Debug, thiserror::Error)]

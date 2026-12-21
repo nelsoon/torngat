@@ -1033,10 +1033,11 @@ instance's link cleared (one transaction).
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a
   majority heard from within 5 s. The leader being removed hands leadership over first (to a voter in reach and
-  caught up, as for a promotion, else to one heard from; within each group a voter whose node reports that it runs
-  the controller's services first (`status.runs_controller`, the node's word, sent at once when it changes; read only
+  caught up, as for a promotion, else to one heard from; within each group a voter not itself `removing` first
+  (one being removed would hand leadership over again, a second change of leader), then one whose node reports that it
+  runs the controller's services (`status.runs_controller`, the node's word, sent at once when it changes; read only
   while the leader's record is `removing`; a missing or unreadable node record counts as not running: a preference
-  only, #564), then one not itself `removing`,
+  only, #564; a staying voter without them starts them within about 1 s of becoming the leader),
   then the lowest id, so a caught-up voter being removed wins over a staying one that is behind; bounded by 10 s); of several voters
   `removing`, the first in id order that passes is taken out; one refused stays `removing` with no time limit; then the voter is taken out of the voters, kept a
   learner, in one entry; then it is removed as any learner and its record marked `removed`; its node then gets the
