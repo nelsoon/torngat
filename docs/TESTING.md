@@ -68,7 +68,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A test that captures log lines sets one subscriber for its whole program and captures per
   thread (`logged` in `crates/controller/tests/operations.rs`): tracing caches each callsite's
   interest, and a callsite first reached on another thread while a subscriber of this thread
-  alone was set can be cached as of no interest, its line lost.
+  alone was set can be cached as of no interest, its line lost. `LogCapture` in
+  `crates/apiserver/tests/api.rs` does the same.
 - A race between two sides asserted to be won by each side at least once gives the slower side a
   lead that grows while it loses, and runs rounds until each side won one, with a limit.
 - A test that writes beside background tasks of its own (a reconciler it paused, whose last
