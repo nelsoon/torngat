@@ -98,6 +98,14 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A write racing a clean-up that removes its directory can fail with `NotFound`: a test whose
   point is that nothing is left takes that failure as one outcome
   (`a_part_that_lands_after_the_delete_leaves_nothing`).
+- A node is live for `LIVENESS_TIMEOUT` (10 s of real time) after it was heard, and the scheduler
+  places only on a live node: a scheduler test hears its nodes again just before the passes that
+  must place, not only when it puts them (`put_node` in
+  `crates/controller/src/scheduler/view/tests/mod.rs`). On a loaded machine a setup of 80 writes
+  took longer, and the pass placed nothing.
+- A scheduler test that gives the controller's handle 300 ms bounds to make a stalled pass fail
+  makes its other passes through the same scheduler on a handle with the store's bounds
+  (`unhurried`): a barrier or a placement on a busy disk took longer than 300 ms.
 - A test of what a cache answers while its copy is young gives that cache an age of its own, far
   out of reach (`KeyCache::with_max_age` in `crates/apiserver/src/admin_keys.rs`), and checks
   the production age with a second cache that it lets expire: two store writes between its reads

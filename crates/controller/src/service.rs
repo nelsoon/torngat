@@ -25,7 +25,7 @@ use uuid::Uuid;
 use torngat_api::storage::StorageCapabilities;
 
 use crate::node_index::{As, NodeIndex};
-use crate::{Controller, identity, images, keys, storage};
+use crate::{Serving, identity, images, keys, storage};
 
 /// Retries for compare-and-swap loops.
 const CAS_RETRIES: usize = 8;
@@ -37,7 +37,8 @@ pub const RENEWAL_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct ControlService {
-    ctl: Controller,
+    /// The serving code's value (#144 S2-6a): no store, no key, no CA.
+    ctl: Serving,
     /// What its `Sync` streams share: how often each node may open one, how many are compared
     /// at once.
     sync: crate::sync_service::SyncCtx,
@@ -268,9 +269,9 @@ impl<K: std::hash::Hash + Eq + Clone> RenewalLimit<K> {
     }
 }
 
-/// The write budget a test fixed ([`Controller::with_enforced_write_budget`]), if any.
+/// The write budget a test fixed ([`crate::Controller::with_enforced_write_budget`]), if any.
 #[cfg(any(test, feature = "test-util"))]
-fn fixed_budget(ctl: &Controller) -> Option<crate::write_budget::WriteBudget> {
+fn fixed_budget(ctl: &Serving) -> Option<crate::write_budget::WriteBudget> {
     ctl.enforced_budget.map(|(burst, every)| {
         crate::write_budget::WriteBudget::with(
             crate::write_budget::Mode::Enforce,
@@ -284,13 +285,15 @@ fn fixed_budget(ctl: &Controller) -> Option<crate::write_budget::WriteBudget> {
 
 /// None in a release build: the product's budget follows the setting (#158).
 #[cfg(not(any(test, feature = "test-util")))]
-fn fixed_budget(_: &Controller) -> Option<crate::write_budget::WriteBudget> {
+fn fixed_budget(_: &Serving) -> Option<crate::write_budget::WriteBudget> {
     None
 }
 
 impl ControlService {
-    /// The service of `ctl`. Starts its node index on the current runtime.
-    pub fn new(ctl: Controller) -> Self {
+    /// The service of `ctl` (a [`Serving`] value, or a controller in a process that has both).
+    /// Starts its node index on the current runtime.
+    pub fn new(ctl: impl Into<Serving>) -> Self {
+        let ctl: Serving = ctl.into();
         let index = NodeIndex::start_for(ctl.seam.clone(), ctl.current.clone());
         if let Some(uid) = ctl.cluster {
             index.tell_members(uid);
@@ -2137,10 +2140,10 @@ mod tests {
     fn the_product_enforces() {
         let src = without_comments(before_test_module(include_str!("service.rs")));
         let new = &src[src
-            .find("pub fn new(ctl: Controller) -> Self {")
+            .find("pub fn new(ctl: impl Into<Serving>) -> Self {")
             .expect("ControlService::new")..];
         let new = &new[..new.find("\n    }\n").expect("its end")];
-        let release = "#[cfg(not(any(test, feature = \"test-util\")))]\nfn fixed_budget(_: &Controller) \
+        let release = "#[cfg(not(any(test, feature = \"test-util\")))]\nfn fixed_budget(_: &Serving) \
                        -> Option<crate::write_budget::WriteBudget> {\n    None\n}";
         assert!(src.contains(release), "a release build fixes nothing");
         assert_eq!(
@@ -2484,6 +2487,55 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// #144 S2-6a (spec-144-s2-6 7, fails first: the control service was built from the
+    /// `Controller`, with its store, CA and platform key in it): the control service is given
+    /// the serving value only. It is built from a handle of the second form alone (over a
+    /// socket: no store in this process's value, no operation of its own) and serves: a call is
+    /// refused for its missing certificate, as on any controller. The value's file names no
+    /// store, no key, no CA and no boot proof (a source check, on the code without its comments
+    /// and tests). Not shown: in one process its handle is the first form, which holds the
+    /// store, and its `Leader` may read the store's view (docs/SECURITY-NOTES.md).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_control_service_holds_no_store_and_no_key() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let over = torngat_seam::testing::over_socket(
+            Seam::serving(store.clone(), None),
+            Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
+            Arc::new(|_| None),
+            torngat_store::ClusterUid::from_bytes([7; 16]),
+            "the CA's certificate".into(),
+        )
+        .await;
+        assert!(over.seam.client().is_some(), "a handle of the second form");
+        let service = ControlService::new(Serving::new(over.seam.clone()));
+        let refused = Control::heartbeat(&service, Request::new(HeartbeatRequest::default()))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+        const WORDS: [&str; 10] = [
+            "Store",
+            "Controller",
+            "torngat_keys",
+            "PlatformKey",
+            "platform_key",
+            "torngat_pki",
+            "Ca",
+            "ca",
+            "boot_relay",
+            "boot_nonces",
+        ];
+        let code = without_comments(include_str!("serving.rs"));
+        assert_eq!(
+            names_words(&code, &WORDS),
+            Vec::<&str>::new(),
+            "the serving value names them"
+        );
+        drop(service);
+        drop(over);
+        store.shutdown().await.unwrap();
     }
 
     /// #144 S2-3b: the operation `Volume.Key` (`volume_keys.rs`, the controller program's side)

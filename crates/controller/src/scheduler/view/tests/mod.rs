@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -54,6 +55,11 @@ fn node_value(name: &str, uid: Uuid, mem_mib: u64) -> Vec<u8> {
 }
 
 /// Puts node `name` with `mem_mib` of memory, `compute`, active; heard now if `live`.
+///
+/// A node is live for `LIVENESS_TIMEOUT` (10 s of real time) after it was heard: a test whose
+/// setup or stall can run past that on a loaded machine hears its nodes again just before the
+/// passes that must place (#139: a setup of 80 writes took longer, and the pass found no live node
+/// and placed nothing).
 async fn put_node(ctl: &Controller, name: &str, mem_mib: u64, live: bool) -> u64 {
     let rev = plain(ctl)
         .put(
@@ -93,14 +99,25 @@ async fn settles(ctl: &Controller, why: Why) -> u64 {
 
 /// A pass of the scheduler's loop, on the controlled clock `now`.
 async fn loop_pass(ctl: &Controller, now: Instant) -> Result<usize, ScheduleError> {
-    pass(
-        &ctl.sched,
-        None,
-        Lane::Handed,
-        MAX_INSTANCES_PER_NODE,
-        &move || now,
-    )
-    .await
+    loop_pass_on(&ctl.sched, now).await
+}
+
+/// [`loop_pass`] of the scheduler `s`.
+async fn loop_pass_on(s: &Sched, now: Instant) -> Result<usize, ScheduleError> {
+    pass(s, None, Lane::Handed, MAX_INSTANCES_PER_NODE, &move || now).await
+}
+
+/// `ctl`'s scheduler (its run, view, placements in flight, state and liveness, all shared) on a
+/// handle of its store with the store's own bounds. A test that gives the controller's handle
+/// short bounds for the passes it stalls makes its other passes through this one: on a loaded
+/// machine a barrier or a placement took more than 300 ms, and a pass that must place failed
+/// `Unavailable` (#139). Its handle has no scheduling questions (the controller's has the volume
+/// key question): only for tests whose instances have no volume.
+fn unhurried(ctl: &Controller) -> Sched {
+    Sched {
+        seam: torngat_seam::Seam::scheduling(plain(ctl)),
+        ..ctl.sched.clone()
+    }
 }
 
 /// Waits until `f` holds, at most `limit`.
@@ -1203,6 +1220,8 @@ async fn a_world_is_used_by_one_pass_only_and_one_of_another_lead_is_dropped() {
     let lead = ctl.store.lead_token().unwrap();
     let (_odir, other, theirs) = other_lead().await;
     assert_ne!(theirs, lead);
+    // Heard again after the setup (`put_node`): only the `World` decides here.
+    ctl.live.touch(&caller("n1"));
     // Of another lead: dropped, and the instance waits.
     ctl.sched.views.hand_world(theirs, world().await);
     assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
@@ -1298,17 +1317,26 @@ async fn nothing_is_placed_twice_or_over_a_nodes_room_across_a_kill_and_a_new_vi
             let name = format!("i{i:03}");
             put_instance(&ctl, &name, instance(&name, None, &[])).await;
         }
+        // Heard again after the burst's writes (`put_node`).
+        for (name, _) in NODES {
+            ctl.live.touch(&caller(name));
+        }
         let writes = ctl.store.op_counts().1;
         let stop_after = 2 + r.below(40);
-        let pass = tokio::spawn({
+        let mut pass = tokio::spawn({
             let ctl = ctl.clone();
             async move { super::super::schedule_with(&ctl.sched, None, MAX).await }
         });
         let st = ctl.store.clone();
+        until(Duration::from_secs(10), || {
+            st.op_counts().1 >= writes + stop_after || pass.is_finished()
+        })
+        .await;
+        let made = st.op_counts().1 - writes;
         assert!(
-            until(Duration::from_secs(10), || st.op_counts().1
-                >= writes + stop_after)
-            .await
+            made >= stop_after,
+            "seed {seed}: {made} writes of {stop_after}, the pass's answer (none: running): {:?}",
+            (&mut pass).now_or_never()
         );
         // The kill: the pass and the store stop with writes in flight.
         pass.abort();
@@ -1321,10 +1349,10 @@ async fn nothing_is_placed_twice_or_over_a_nodes_room_across_a_kill_and_a_new_vi
                 .await
                 .with_timeouts(long, long),
         );
-        for (name, _) in NODES {
-            ctl.live.touch(&caller(name));
-        }
         for _ in 0..10 {
+            for (name, _) in NODES {
+                ctl.live.touch(&caller(name));
+            }
             if super::super::schedule_with(&ctl.sched, None, MAX)
                 .await
                 .unwrap()
@@ -1428,10 +1456,13 @@ async fn the_scheduler_places_again_once_a_barrier_is_answered() {
     tokio::time::sleep_until(until_).await;
     assert!(tries >= 2, "{tries}");
     // The store applies again: within 10 s (its backlog, under a loaded test run), a pass
-    // builds the view and places; until then each pass is still paused since t0.
+    // builds the view and places; until then each pass is still paused since t0. These passes
+    // have the store's own bounds (`unhurried`), and the node is heard again (`put_node`).
+    let steady = unhurried(&ctl);
+    ctl.live.touch(&caller("n1"));
     let by = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match loop_pass(&ctl, at).await {
+        match loop_pass_on(&steady, at).await {
             Ok(placed) => {
                 assert_eq!(placed, 1);
                 break;
@@ -1820,11 +1851,19 @@ async fn the_hold_is_not_started_again_in_the_same_lead() {
     put_instance(&ctl, "a", instance("a", None, &[])).await;
     let t0 = Instant::now();
     ctl.live.touch_at(node_uid("n1"), t0);
-    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 1, "every node heard");
+    // Only the stalled pass has the 300 ms bound (`unhurried`).
+    let steady = unhurried(&ctl);
+    assert_eq!(
+        loop_pass_on(&steady, t0).await.unwrap(),
+        1,
+        "every node heard"
+    );
     put_node(&ctl, "n2", 1024, false).await;
     put_instance(&ctl, "b", instance("b", None, &[])).await;
     assert_eq!(
-        loop_pass(&ctl, t0 + Duration::from_secs(1)).await.unwrap(),
+        loop_pass_on(&steady, t0 + Duration::from_secs(1))
+            .await
+            .unwrap(),
         1
     );
     assert_eq!(on(&ctl, "b").await, Some(n("n1")));
@@ -1839,13 +1878,15 @@ async fn the_hold_is_not_started_again_in_the_same_lead() {
     let r = loop_pass(&ctl, t0 + Duration::from_secs(2)).await;
     assert!(matches!(r, Err(ScheduleError::NotSettled(_))), "{r:?}");
     tokio::time::sleep(Duration::from_secs(2)).await;
+    // n1 heard again (`put_node`); n2 is still never heard, so a new hold would hold.
+    ctl.live.touch(&caller("n1"));
     let by = tokio::time::Instant::now() + Duration::from_secs(10);
     while on(&ctl, "c").await.is_none() {
         assert!(
             tokio::time::Instant::now() < by,
             "placed without a new hold"
         );
-        let _ = loop_pass(&ctl, t0 + Duration::from_secs(3)).await;
+        let _ = loop_pass_on(&steady, t0 + Duration::from_secs(3)).await;
     }
     assert_eq!(ctl.scheduler_state(), Some(SchedulerState::Placing));
     ctl.store.shutdown().await.unwrap();
