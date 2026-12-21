@@ -4,7 +4,8 @@
 //! checked against the scheduling program's lists, and hold no store, no key, no CA and no link
 //! (`the_scheduling_side_calls_no_store_but_through_the_seam`,
 //! `the_scheduling_side_names_no_key_no_ca_and_no_link`, `crates/torngatd/tests/store_sides.rs`).
-//! In the controller's process until S2-6 runs the scheduling program apart.
+//! Run by the serving program, on the scheduling socket (#144 S2-6e, owner's decision Q520 c),
+//! until S2-8 gives the scheduling program a process of its own.
 //!
 //! The passes that stay with the keys (the member removals, token expiry, destroyed volume keys,
 //! the keys a controller member needs made `ready`, the cluster level, certificate warnings) are
@@ -46,9 +47,9 @@ pub struct Sched {
 }
 
 impl Sched {
-    /// The context of the scheduling code on `seam` (a scheduling caller's handle), reading
-    /// `live`: a new run, no placement in flight, no view, no hold.
-    pub(crate) fn new(seam: Seam, live: Arc<dyn Heard>) -> Self {
+    /// The context of the scheduling code on `seam` (a scheduling caller's handle, of either
+    /// form), reading `live`: a new run, no placement in flight, no view, no hold.
+    pub fn new(seam: Seam, live: Arc<dyn Heard>) -> Self {
         Self {
             seam,
             live,
@@ -56,6 +57,39 @@ impl Sched {
             placing: Placing::default(),
             views: Views::default(),
             placement_hold: None,
+        }
+    }
+
+    /// After each new lead, places nothing until every `active` node that takes instances was
+    /// heard in that lead, or for `hold` at most ([`crate::PLACEMENT_HOLD`]; #157 PR B2, owner's
+    /// decisions Q299 b, Q359 a). Off unless set.
+    pub fn with_placement_hold(mut self, hold: Duration) -> Self {
+        self.placement_hold = Some(hold);
+        self
+    }
+
+    /// The scheduler's state as the API shows it (`status.scheduler`, #157 PR B2): told by the
+    /// scheduler while its controller leads, empty otherwise.
+    pub fn status(&self) -> torngat_seam::SchedulerStatusHandle {
+        self.views.shown()
+    }
+
+    /// Runs the scheduling code's two loops forever (#144 S2-4b; the serving program's since
+    /// S2-6e, until S2-8): the scheduling round ([`tick`]), one every `every`, and the
+    /// scheduler's own loop ([`crate::scheduler::run`]). They end when this future is dropped; a
+    /// panic of the scheduler's loop ends it too, as a panic of a round does.
+    pub async fn run(self, every: Duration) {
+        let mut placer = crate::Loop::spawn(crate::scheduler::run(self.clone(), every));
+        let rounds = async {
+            let mut rounds = Rounds::default();
+            loop {
+                tick(&self, &mut rounds, &Instant::now).await;
+                tokio::time::sleep(every).await;
+            }
+        };
+        tokio::select! {
+            () = placer.ended() => {}
+            () = rounds => {}
         }
     }
 }
