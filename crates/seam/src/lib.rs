@@ -56,6 +56,7 @@ pub mod client;
 mod fence;
 mod on_node;
 pub mod operations;
+pub mod relay;
 pub mod server;
 #[cfg(feature = "test-util")]
 pub mod testing;
@@ -83,10 +84,10 @@ use uuid::Uuid;
 pub use fence::{Fence, REMEMBERED_RUNS, Run};
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
-    AdminKey, AdminKeys, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote, Certificate,
-    Challenge, EndWait, FileKeyJoin, FirstCertificates, KeyFuture, OpError, OpFuture, Operations,
-    PlatformKeyOperations, SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
-    VolumeKeyRecord,
+    AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
+    Certificate, Challenge, EndWait, FileKeyJoin, FirstCertificates, FromLeader, KeyFuture,
+    OpError, OpFuture, Operations, PlatformKeyOperations, SealedBackup, Secret, ServerCertificates,
+    TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
 };
 pub use watch::Watch;
 
@@ -125,6 +126,19 @@ impl Caller {
             Caller::Scheduling => &[],
         }
     }
+}
+
+/// What the serving program runs for its controller program (`Describe`, protocol 6, #144
+/// S2-6b): across the socket it must be said, as in one process the function that starts the
+/// serving code says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The services: the API, the control and join endpoints (a voter, or the first controller,
+    /// whose keys' side started).
+    Services,
+    /// The API of a member without the services only: a standby, or a controller member before it
+    /// holds the keys a leader needs.
+    NoServices,
 }
 
 /// A list of key prefixes, by whole segments (`platform/nodes` holds `platform/nodes/n1`, not
@@ -336,6 +350,9 @@ struct Here {
     /// The controller program's backup, `Backup.Make` ([`BackupOperations`]), on the handle the
     /// API asks.
     backup: Option<Arc<dyn BackupOperations>>,
+    /// `Server.Certificate` on a member without the CA ([`ServerCertificates`], #144 S2-6b), on
+    /// a handle without [`Operations`].
+    server_certificates: Option<Arc<dyn ServerCertificates>>,
     /// The fence of the scheduling caller's barriers and pinned writes, shared by the clones of
     /// the handle [`Seam::scheduling`] made; `None` on every other handle.
     fence: Option<Arc<fence::Table>>,
@@ -432,6 +449,7 @@ impl Seam {
                 operations: None,
                 platform: None,
                 backup: None,
+                server_certificates: None,
                 fence,
                 questions: None,
                 #[cfg(feature = "test-util")]
@@ -507,6 +525,17 @@ impl Seam {
     pub fn with_backup_operations(mut self, backup: Arc<dyn BackupOperations>) -> Self {
         if let Some(h) = self.here_mut() {
             h.backup = Some(backup);
+        }
+        self
+    }
+
+    /// This handle, with `Server.Certificate` of a member without the CA ([`FromLeader`], #144
+    /// S2-6b): on a handle without the operations that sign ([`Seam::with_operations`]), which
+    /// answer it themselves when they are given. In the second form the handle is returned
+    /// unchanged.
+    pub fn with_server_certificates(mut self, certificates: Arc<dyn ServerCertificates>) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.server_certificates = Some(certificates);
         }
         self
     }
@@ -1166,15 +1195,33 @@ impl Seam {
             .await
     }
 
-    /// `Server.Certificate` ([`Operations::server_certificate`]).
+    /// `Server.Certificate` ([`Operations::server_certificate`]); on a member without the CA,
+    /// [`ServerCertificates::server_certificate`] (#144 S2-6b). In the second form it is always
+    /// asked of the server, whose handle answers it by either or refuses it, as `Describe`'s
+    /// `signs` does not say whether a member's form is there.
     pub async fn server_certificate(
         &self,
         role: torngat_pki::ServerRole,
         csr_der: Vec<u8>,
     ) -> Result<Certificate, OpError> {
-        self.signing("ServerCertificate", operations::NO_SERVER_CERTIFICATES)?
-            .server_certificate(role, csr_der)
-            .await
+        self.may_operate("ServerCertificate")?;
+        let certificates: Option<&dyn ServerCertificates> = match &self.form {
+            Form::Here(h) => match (&h.operations, &h.server_certificates) {
+                (Some(o), _) => {
+                    return o.server_certificate(role, csr_der).await;
+                }
+                (None, m) => m.as_deref(),
+            },
+            Form::There(c) => {
+                return Operations::server_certificate(c, role, csr_der).await;
+            }
+        };
+        let Some(certificates) = certificates else {
+            return Err(OpError::Unimplemented(
+                operations::NO_SERVER_CERTIFICATES.into(),
+            ));
+        };
+        certificates.server_certificate(role, csr_der).await
     }
 }
 
