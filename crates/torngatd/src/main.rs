@@ -61,6 +61,7 @@ mod promotion;
 mod recover;
 mod replaced;
 mod reset;
+mod seam_sockets;
 mod standby_api;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
@@ -451,6 +452,12 @@ enum Cmd {
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
+        /// Tests only: the seam's two socket directories are DIR/serve and DIR/schedule, made by
+        /// this program (mode 2750, its own group), and its sockets admit its own user. Without
+        /// it (a node): /run/torngat-controller/serve and /schedule, made by root steps of its
+        /// unit, for the user torngat-serving.
+        #[arg(long, value_name = "DIR", hide = true)]
+        seam_dir: Option<PathBuf>,
     },
     /// Empties what an ended membership left in the controller program's directory (its store,
     /// member directory and key, the keys a leader needs), once the agent says the node holds no
@@ -2134,9 +2141,14 @@ async fn run_controller(
     agent: Arc<program::Agent>,
     reports: program::Reports,
     at: Addresses,
+    seam: seam_sockets::SeamAt,
 ) -> Res<()> {
     // First: every stop signal from here on is counted.
     let stops = Stops::listen();
+    // This run of the controller program, as its seam's servers name it (#144 S2-6b, Q519 a):
+    // the same for every start of its services in this run.
+    let program = torngat_seam::server::Program::new(torngat_seam::Mode::Services);
+    let seam = (&seam, program);
     let started = tokio::time::Instant::now();
     let timing = meeting::Timing::DEFAULT;
     let guard = meeting::Guard::new(started, timing);
@@ -2236,7 +2248,7 @@ async fn run_controller(
             break (s, None);
         }
         let started = tokio::select! {
-            r = start_services(&data, &node, (&agent, &reports), at, &opened, &desk) => r,
+            r = start_services(&data, &node, (&agent, &reports), at, &opened, &desk, seam) => r,
             s = ending.any() => break (s, None),
         };
         let e = match started {
@@ -2283,9 +2295,10 @@ async fn run_controller(
         tracing::error!(error = %e, "torngatd stopping");
     }
     // The listeners first: the API's, the control and join endpoints (the calls in progress get
-    // `STOP_GRACE`), then the peer listener. Nodes that try again meanwhile are refused by the
-    // kernel at once, instead of being served by a controller whose store is stopping. The store
-    // last.
+    // `STOP_GRACE`), then the seam's servers (`CALL_WITHIN` for the calls and writes in progress;
+    // the store must outlive them), then the peer listener. Nodes that try again meanwhile are
+    // refused by the kernel at once, instead of being served by a controller whose store is
+    // stopping. The store last.
     let stopping = async {
         if let Some(services) = services {
             services.stop().await;
@@ -2682,6 +2695,9 @@ struct Services {
     stop_servers: tokio::sync::watch::Sender<bool>,
     /// The peer listener gives the keys a leader needs with this controller while it is held.
     keys: torngat_controller::controller_keys::DeskOpen,
+    /// The seam's two servers (#144 S2-6d), stopped after the endpoints, before the peer listener
+    /// and the store.
+    seam: seam_sockets::SeamTasks,
 }
 
 impl Services {
@@ -2701,14 +2717,19 @@ impl Services {
             r = &mut self.members =>
                 Err(format!("membership reconciler stopped: {r:?}").into()),
             r = &mut self.uploads => Err(format!("upload clean-up stopped: {r:?}").into()),
+            r = &mut self.seam.serving =>
+                Err(format!("seam server (serving) stopped: {r:?}").into()),
+            r = &mut self.seam.scheduling =>
+                Err(format!("seam server (scheduling) stopped: {r:?}").into()),
             s = ending.any() => return s,
         };
         Stop::new(result, ending.stops)
     }
 
     /// Closes the desk of the keys a leader needs, the API's listeners, then the control and join
-    /// endpoints (with `STOP_GRACE` for the calls in progress). A task that ended has been awaited
-    /// in [`Services::serve`].
+    /// endpoints (with `STOP_GRACE` for the calls in progress), then the seam's two servers (with
+    /// `CALL_WITHIN` for theirs, [`seam_sockets::SeamTasks::stop`]). A task that ended has been
+    /// awaited in [`Services::serve`].
     async fn stop(self) {
         drop(self.keys);
         if !self.api.is_finished() {
@@ -2721,6 +2742,7 @@ impl Services {
                 let _ = server.await;
             }
         }
+        self.seam.stop().await;
     }
 }
 
@@ -2734,16 +2756,19 @@ pub(crate) fn serving_seam(wired: &torngat_peer::Wired, node: &Name) -> torngat_
 /// Who leads, named from the member records `wired`'s replica applied (the peer transport's): where
 /// the API sends the administrator, on a voter and on a member without the services alike.
 pub(crate) fn roster_leader(wired: &torngat_peer::Wired) -> torngat_controller::leader::Leader {
+    torngat_controller::leader::Leader::new(wired.store.clone(), roster_records(wired))
+}
+
+/// Each member's node and peer address, from the member records `wired`'s replica applied (the
+/// peer transport's roster): what names the leader, to the API and in a seam view.
+fn roster_records(wired: &torngat_peer::Wired) -> torngat_members::leader::Records {
     let roster = wired.roster.clone();
-    torngat_controller::leader::Leader::new(
-        wired.store.clone(),
-        Arc::new(move |id| {
-            use torngat_peer::Roster as _;
-            let members = roster.members()?;
-            let m = members.iter().find(|m| m.id == id && !m.removed)?;
-            Some((m.node.clone(), m.address))
-        }),
-    )
+    Arc::new(move |id| {
+        use torngat_peer::Roster as _;
+        let members = roster.members()?;
+        let m = members.iter().find(|m| m.id == id && !m.removed)?;
+        Some((m.node.clone(), m.address))
+    })
 }
 
 /// One of the API's two listeners, opened at `addr` now, presenting `slot`, and the router of
@@ -2780,10 +2805,16 @@ async fn start_services(
     at: Addresses,
     o: &Opened,
     desk: &torngat_controller::controller_keys::Desk,
+    (seam_at, program): (&seam_sockets::SeamAt, torngat_seam::server::Program),
 ) -> Res<Services> {
     let (keys, hand) = start_keys_side(data, node, agent, o).await?;
+    // The seam's two servers and their sockets, bound between the halves (#144 S2-6d): only once
+    // the keys' half passed, so there is no socket while a start waits; served once the serving
+    // half started, and removed with them if it cannot.
+    let seam = keys.seam(seam_at, program)?;
     let serving = start_serving_side(data, at, hand).await?;
     let keys = keys.run(desk, reports);
+    let seam = seam.serve();
     tracing::info!(node = %node, member = o.m.id, api = %at.api, api_tls = %at.api_tls,
         control = %at.control, join = %at.join, "torngatd running (controller)");
     Ok(Services {
@@ -2797,6 +2828,7 @@ async fn start_services(
         uploads: serving.uploads,
         stop_servers: serving.stop_servers,
         keys: keys.keys,
+        seam,
     })
 }
 
@@ -2810,6 +2842,22 @@ struct KeysSide {
     /// `Current` has its source before the serving side's tasks read it.
     follow: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
     wired: Arc<torngat_peer::Wired>,
+    /// What the seam's two servers serve ([`KeysSide::seam`]).
+    seam: SeamHandles,
+}
+
+/// What the controller program's seam servers serve (#144 S2-6d): on the serving socket, the
+/// controller's own handle (its operations that sign and `Volume.Key`, with one table of open TPM
+/// challenges) with this node and its backup; on the scheduling socket, the scheduling code's
+/// handle; and beside both, the peer transport's read index, the member records, the cluster's
+/// uid and the CA's certificate.
+struct SeamHandles {
+    serving: torngat_seam::Seam,
+    scheduling: torngat_seam::Seam,
+    source: Arc<dyn torngat_members::leader::ReadIndexed>,
+    records: torngat_members::leader::Records,
+    cluster: torngat_store::ClusterUid,
+    ca_pem: String,
 }
 
 /// The keys' side's tasks once they run ([`KeysSide::run`]).
@@ -2930,14 +2978,30 @@ async fn start_keys_side(
         .with_leader(leader)
         .with_placement_hold(torngat_controller::PLACEMENT_HOLD);
     // The API's one handle (#144 S2-5d): it carries the controller program's backup.
+    let backups = Arc::new(backup::Backups {
+        store: store.clone(),
+        platform_key,
+        data: data.to_path_buf(),
+        name: node.clone(),
+        cluster: *uid,
+    });
     let api_seam = torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone()))
-        .with_backup_operations(Arc::new(backup::Backups {
-            store: store.clone(),
-            platform_key,
-            data: data.to_path_buf(),
-            name: node.clone(),
-            cluster: *uid,
-        }));
+        .with_backup_operations(backups.clone());
+    let seam = SeamHandles {
+        serving: ctl
+            .seam
+            .clone()
+            .with_node(node.clone())
+            .with_backup_operations(backups),
+        scheduling: ctl.scheduling_seam(),
+        source: Arc::new(torngat_peer::read::ReadIndexClient::new(
+            wired.dialer.clone(),
+            store.clone(),
+        )),
+        records: roster_records(wired),
+        cluster: *uid,
+        ca_pem: ca.cert_pem().to_owned(),
+    };
     // Its node's certificate, re-signed by this program with the CA, apart from the server
     // certificates' renewer (#144 S2-6a).
     let own_node = own_certs::OwnNode {
@@ -2971,6 +3035,7 @@ async fn start_keys_side(
         own_node,
         follow,
         wired: wired.clone(),
+        seam,
     };
     Ok((keys, hand))
 }
@@ -2990,6 +3055,7 @@ impl KeysSide {
             own_node,
             follow,
             wired,
+            seam: _,
         } = self;
         let own_node = tokio::spawn(own_node.run());
         // The peer protocol's active number follows the cluster level (from the lowest number this
@@ -3018,6 +3084,32 @@ impl KeysSide {
             members,
             keys,
         }
+    }
+
+    /// The seam's two servers, of this run of the controller program (`program`), each with its
+    /// socket bound where `at` says ([`seam_sockets::SeamAt::bind`]): not served yet.
+    fn seam(
+        &self,
+        at: &seam_sockets::SeamAt,
+        program: torngat_seam::server::Program,
+    ) -> Res<seam_sockets::SeamServers> {
+        let h = &self.seam;
+        let server = |seam: &torngat_seam::Seam| {
+            torngat_seam::server::Server::new(
+                seam.clone(),
+                h.source.clone(),
+                h.records.clone(),
+                h.cluster,
+                h.ca_pem.clone(),
+                program,
+            )
+        };
+        let (serving, scheduling) = (server(&h.serving)?, server(&h.scheduling)?);
+        let sockets = at.bind()?;
+        Ok(seam_sockets::SeamServers {
+            serving: (serving, sockets.serving),
+            scheduling: (scheduling, sockets.scheduling),
+        })
     }
 }
 
@@ -3177,15 +3269,16 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 }
 
 /// How long the controller's stop (and the agent's) may take before `torngatd run` ends anyway:
-/// the servers' grace (`STOP_GRACE`, 1 s), Raft's stop (not bounded by the store itself: a disk
-/// frozen in the middle of one of its storage calls holds it) and the store's two waits (for its
+/// the servers' grace (the control and join endpoints' `STOP_GRACE`, 1 s; then, in the controller
+/// program, the seam's servers' `CALL_WITHIN`, 30 s, #144 S2-6d), Raft's stop (not bounded by
+/// the store itself: a disk frozen in the middle of one of its storage calls holds it) and the store's two waits (for its
 /// files' holders to let go, `torngat_store::RELEASE_TIMEOUT`, then for their close,
 /// `CLOSE_TIMEOUT`: 60 s at most together), and running volume formats (seconds) alongside, with
 /// room, so that the store reports a slow close itself rather than being cut short by this limit
 /// (issue 397). Within the unit's `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds
 /// the store's stop longer still ends here, before systemd's SIGKILL. The store survives an
-/// abrupt end by design (as after a power loss).
-const STOP_LIMIT: Duration = Duration::from_secs(90);
+/// abrupt end by design (as after a power loss). 90 s before the seam's servers were counted.
+const STOP_LIMIT: Duration = Duration::from_secs(100);
 
 /// How a stop sequence ended ([`race_stop`]).
 #[derive(Debug, PartialEq)]
@@ -3629,6 +3722,7 @@ async fn main_async() -> Res<()> {
             control,
             join,
             with_parent,
+            seam_dir,
         } => {
             let at = Addresses {
                 api,
@@ -3641,6 +3735,7 @@ async fn main_async() -> Res<()> {
                 socket,
                 at,
                 with_parent,
+                seam: seam_dir.map_or(seam_sockets::SeamAt::Node, seam_sockets::SeamAt::Test),
             })
             .await
         }
@@ -4589,9 +4684,15 @@ mod tests {
     }
 
     /// The agent's and the controller program's (#144 step 1, S1-6: each stops with
-    /// [`STOP_LIMIT`]).
+    /// [`STOP_LIMIT`]), with the servers' grace counted in it (#144 S2-6d): the control and join
+    /// endpoints', then the seam's servers', then the store's two waits.
     #[test]
     fn the_stop_fits_in_the_units_stop_timeout() {
+        let parts = torngat_controller::STOP_GRACE
+            + torngat_seam::bounds::CALL_WITHIN
+            + torngat_store::RELEASE_TIMEOUT
+            + torngat_store::CLOSE_TIMEOUT;
+        assert!(parts < STOP_LIMIT, "{parts:?} past {STOP_LIMIT:?}");
         for unit in [
             include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service"),
             include_str!(
@@ -4606,6 +4707,78 @@ mod tests {
             assert!(timeout.is_some(), "an explicit TimeoutStopSec in seconds");
             let timeout = timeout.unwrap();
             assert!(STOP_LIMIT + torngat_controller::STOP_GRACE < Duration::from_secs(timeout));
+        }
+    }
+
+    /// S6-N2 (#144 S2-6d, Q410 b): the seam's socket directories are made by root steps of the
+    /// controller program's unit, in a directory of root's (GNU `install -d` follows a link and
+    /// changes its target: with the parent root's, only root can put one where a step works), in
+    /// the order parent first, with the owner, group and mode the program checks before it binds
+    /// (`torngat_seam::server::DIRECTORY_MODE`) and where the program binds on a node
+    /// ([`seam_sockets::SEAM_DIR`]); no other command of the unit runs with full privileges; the
+    /// sandbox lets it write in those two directories only; and the base image makes the users
+    /// they name.
+    #[test]
+    fn the_seam_s_directories_are_made_by_root_in_a_directory_of_root_s() {
+        let unit = include_str!(
+            "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller.service"
+        );
+        let settings: Vec<&str> = unit
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        // Every command line, and those run with full privileges (`+`, `!`, `!!`, whatever the
+        // other prefixes beside them).
+        let commands: Vec<&str> = settings
+            .iter()
+            .filter(|l| l.starts_with("Exec"))
+            .filter_map(|l| l.split_once('=').map(|(_, v)| v.trim()))
+            .collect();
+        let privileged: Vec<&str> = commands
+            .iter()
+            .filter(|c| {
+                let prefix: String = c.chars().take_while(|c| "-@:+!|".contains(*c)).collect();
+                prefix.contains(['+', '!'])
+            })
+            .copied()
+            .collect();
+        let (dir, group) = (seam_sockets::SEAM_DIR, seam_sockets::SERVING_USER);
+        let mode = format!("{:o}", torngat_seam::server::DIRECTORY_MODE);
+        let child = |name: &str| {
+            format!("+/usr/bin/install -d -m {mode} -o torngat-controller -g {group} {dir}/{name}")
+        };
+        assert_eq!(
+            privileged,
+            [
+                format!("+/usr/bin/install -d -m 0755 -o root -g root {dir}"),
+                child(seam_sockets::SERVE),
+                child(seam_sockets::SCHEDULE),
+            ],
+            "the root steps"
+        );
+        assert_eq!(mode, "2750");
+        let writable: Vec<&str> = settings
+            .iter()
+            .filter_map(|l| l.strip_prefix("ReadWritePaths="))
+            .collect();
+        assert_eq!(
+            writable,
+            [format!(
+                "{dir}/{} {dir}/{}",
+                seam_sockets::SERVE,
+                seam_sockets::SCHEDULE
+            )]
+        );
+        assert!(settings.contains(&"ProtectSystem=strict"));
+        assert!(settings.contains(&"User=torngat-controller"));
+        // The users the steps name, made by the base image.
+        let users = include_str!("../../../image/mkosi.extra/usr/lib/sysusers.d/torngat.conf");
+        for user in [group, "torngat-scheduling", "torngat-controller"] {
+            assert!(
+                users.lines().any(|l| l.starts_with(&format!("u! {user} "))),
+                "{user} in sysusers.d"
+            );
         }
     }
 
@@ -5587,6 +5760,45 @@ mod tests {
         assert_eq!(code.matches(".run(desk, reports)").count(), 1);
     }
 
+    /// #144 S2-6d (spec-144-s2-6 3.6): the controller program stops its seam's two servers after
+    /// the control and join endpoints and before its peer listener and its store (the store must
+    /// outlive the servers, which let the writes in progress end), and a server that ends on its
+    /// own ends the services as any other does. A scan of the source, so a signal: the servers'
+    /// own stop is tested in `crates/seam`
+    /// (`a_server_that_stops_waits_for_its_running_calls_within_its_grace`,
+    /// `a_server_that_stops_cuts_what_its_grace_did_not_end`).
+    #[test]
+    fn the_seam_stops_before_the_peer_listener_and_the_store() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
+        let code = code_of(&text);
+        let stop = item(code, "\n    async fn stop(self) {");
+        let at = |s: &str| stop.find(s).expect(s);
+        let endpoints = at("let _ = self.stop_servers.send(true);");
+        let seam = at("self.seam.stop().await;");
+        assert!(endpoints < seam, "the endpoints first");
+        assert_eq!(code.matches(".seam.stop()").count(), 1);
+        let run = item(code, "\nasync fn run_controller(");
+        let at = |s: &str| run.find(s).expect(s);
+        let services = at("services.stop().await;");
+        let peer = at("let _ = stop_peer.send(true);");
+        let listener = at("let _ = peer.await;");
+        let store = at("store.shutdown().await");
+        assert!(services < peer && peer < listener && listener < store);
+        let serve = item(
+            code,
+            "\n    async fn serve(&mut self, ending: &mut Ending<'_>)",
+        );
+        assert!(serve.contains("r = &mut self.seam.serving =>"));
+        assert!(serve.contains("r = &mut self.seam.scheduling =>"));
+        // The seam's stop sends it to both servers and waits for each.
+        let text = std::fs::read_to_string(src.join("seam_sockets.rs")).unwrap();
+        let tasks = item(code_of(&text), "\nimpl SeamTasks {");
+        let at = |s: &str| tasks.find(s).expect(s);
+        assert!(at("let _ = self.stop.send(true);") < at("let _ = server.await;"));
+        assert!(tasks.contains("for server in [self.serving, self.scheduling] {"));
+    }
+
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its
     /// services open while they run (`Services::keys`), and no other listener or desk does: a scan
     /// of the source, not a proof (the giving itself: `controller_keys`' tests).
@@ -5601,7 +5813,8 @@ mod tests {
         let desk = at("let desk = torngat_controller::controller_keys::Desk::default();");
         let giver = at("let giver = desk.giver();");
         let listener = at(".with_keys(giver.clone())");
-        let start = at("start_services(&data, &node, (&agent, &reports), at, &opened, &desk)");
+        let start =
+            at("start_services(&data, &node, (&agent, &reports), at, &opened, &desk, seam)");
         assert!(desk < giver && giver < listener && listener < start);
         let keys = item(code, "\nimpl KeysSide {");
         assert!(keys.contains("let keys = desk.open(ctl);"));
@@ -6349,9 +6562,20 @@ mod tests {
             control: unused,
             join: unused,
         };
+        // Where its seam's sockets would be: none is bound while a start waits (#144 S2-6d).
+        let seam = seam_sockets::SeamAt::Test(d.join("seam"));
+        let program = torngat_seam::server::Program::new(torngat_seam::Mode::Services);
         let attempt = || async {
             let desk = Default::default();
-            let services = start_services(d, &cfg.name, (&agent, &reports), at, &opened, &desk);
+            let services = start_services(
+                d,
+                &cfg.name,
+                (&agent, &reports),
+                at,
+                &opened,
+                &desk,
+                (&seam, program),
+            );
             match services.await {
                 // Started without a leader: neither a retry nor a failure.
                 Ok(_) => (None, "started".to_string()),
@@ -6361,6 +6585,10 @@ mod tests {
         for _ in 0..2 {
             let (after, e) = attempt().await;
             assert_eq!(after, Some(AfterStart::Retry), "{e}");
+            for which in [seam_sockets::SERVE, seam_sockets::SCHEDULE] {
+                let socket = seam_sockets::socket_in(&d.join("seam"), which);
+                assert!(!socket.exists(), "{which} bound while the start waits");
+            }
         }
         assert!(opened.wired.store.raft().is_initialized().await.is_ok());
         opened.wired.store.shutdown().await.unwrap();

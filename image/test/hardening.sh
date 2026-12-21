@@ -124,6 +124,20 @@ scenario_unit() {
     fail "the agent's socket is not root:torngat-controller 0660"
   [ "$(guest stat -c '%U:%G %a' /run/torngat-meta)" = "root:torngat-meta 2750" ] ||
     fail "/run/torngat-meta is not root:torngat-meta 2750"
+  # #144 S2-6d: the seam's directories, made by the controller unit's root steps, and its sockets,
+  # bound by the controller program once its keys' side started (a voter whose services run).
+  [ "$(guest stat -c '%U:%G %a' /run/torngat-controller)" = "root:root 755" ] ||
+    fail "/run/torngat-controller is not root:root 0755"
+  for d in serve schedule; do
+    [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "torngat-controller:torngat-serving 2750" ] ||
+      fail "/run/torngat-controller/$d is not torngat-controller:torngat-serving 2750"
+    if guest test -S "/run/torngat-controller/$d/seam.sock"; then
+      [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d/seam.sock")" = "torngat-controller:torngat-serving 660" ] ||
+        fail "the seam's $d socket is not torngat-controller:torngat-serving 0660"
+    else
+      note "no seam socket in /run/torngat-controller/$d (a member whose services do not run)"
+    fi
+  done
   # Q67 a, Q71 a: its system call filter, a deny list with the debugging calls, bpf, fanotify and
   # the new mount calls, applied; a refused call answers EPERM (systemd shows it as a name or as
   # its number, 1); native calls only.

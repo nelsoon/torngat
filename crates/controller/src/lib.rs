@@ -306,6 +306,12 @@ impl Controller {
         self
     }
 
+    /// The scheduling code's handle (its [`Sched`]'s, with the one question it may ask): what the
+    /// controller program serves on its scheduling socket (#144 S2-6d). A clone shares its fence.
+    pub fn scheduling_seam(&self) -> torngat_seam::Seam {
+        self.sched.seam.clone()
+    }
+
     /// The scheduler's state as the API shows it on this controller's node (`status.scheduler`,
     /// #157 PR B2): told by the scheduler while this controller leads, empty otherwise.
     pub fn scheduler_status(&self) -> torngat_seam::SchedulerStatusHandle {

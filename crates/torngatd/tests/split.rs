@@ -163,6 +163,9 @@ impl Node {
                 .arg(common::ctl(&self.a))
                 .arg("--socket")
                 .arg(self.socket())
+                // The test form's seam sockets (#144 S2-6d), as the agent's child form places them.
+                .arg("--seam-dir")
+                .arg(common::ctl(&self.a).with_extension("seam"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()

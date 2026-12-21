@@ -620,3 +620,90 @@ fn only_the_agent_starts_the_controller_program() {
         }
     }
 }
+
+/// S6-N2 (#144 S2-6d): the serving program is started by the controller program's unit and by
+/// nothing else, so that N11's mask of the agent holds for it too (only the agent starts the
+/// controller program, and only its unit starts the serving program). The controller's unit wants
+/// it, and no other unit of the image (any kind, any directory) names it under a key that starts
+/// a unit; the controller's unit does so under `Wants=` only (`Requires=` would keep the store
+/// from starting when it cannot). Nothing else in the unit directories bears its name (a
+/// `.socket`, `.path` or `.timer` of it would start it, a `.wants` link would enable it): only
+/// the unit itself and its drop-ins, without `[Install]`; and no link of another name points at
+/// it.
+#[test]
+fn only_the_controller_program_s_unit_starts_the_serving_program() {
+    const STEM: &str = "torngat-controller-serve";
+    const UNIT: &str = "torngat-controller-serve.service";
+    const CONTROLLER: &str = "torngat-controller.service";
+    const STARTS: [&str; 12] = [
+        "Wants",
+        "Requires",
+        "Requisite",
+        "BindsTo",
+        "Upholds",
+        "OnSuccess",
+        "OnFailure",
+        "Unit",
+        "Service",
+        "Also",
+        "WantedBy",
+        "RequiredBy",
+    ];
+    let names = |value: &str| {
+        value
+            .split_whitespace()
+            .any(|u| u.strip_suffix(".service").unwrap_or(u) == STEM)
+    };
+    let controller = image_file(&format!("sysext/tree/usr/lib/systemd/system/{CONTROLLER}"));
+    let text = std::fs::read_to_string(&controller).unwrap();
+    assert!(
+        values(&text, "Wants").into_iter().any(names),
+        "{CONTROLLER} does not want {UNIT}"
+    );
+    let own = image_file(&format!("sysext/tree/usr/lib/systemd/system/{UNIT}"));
+    let drop_ins = own.with_extension("service.d");
+    let mut paths = Vec::new();
+    for dir in UNIT_DIRS {
+        walk(&image_file(dir), &mut paths);
+    }
+    for path in paths {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let in_drop_ins = path.parent() == Some(drop_ins.as_path());
+        assert!(
+            path == own
+                || in_drop_ins
+                || path == drop_ins
+                || name.split(['.', '@']).next() != Some(STEM),
+            "a unit or link of the serving program's name: {}",
+            path.display()
+        );
+        if let Ok(target) = std::fs::read_link(&path) {
+            assert!(
+                target.file_name().and_then(|n| n.to_str()) != Some(UNIT),
+                "{} links to {UNIT}",
+                path.display()
+            );
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !(path == own || in_drop_ins) || !lines(&text).contains(&"[Install]"),
+            "{} gives {UNIT} an [Install] section",
+            path.display()
+        );
+        for key in STARTS {
+            for value in values(&text, key) {
+                assert!(
+                    !names(value) || (path == controller && key == "Wants"),
+                    "{} starts {UNIT} ({key}={value})",
+                    path.display()
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,252 @@
+//! The seam's two sockets of the controller program (#144 S2-6d; spec-144-s2-6 3.2, 3.3, S6-N2):
+//! where it binds them and for whom. On a node they are in `/run/torngat-controller`, a directory
+//! of root's, in two directories root steps of its unit make (`serve` and `schedule`, its own
+//! user's, of the group `torngat-serving`, mode 2750), and they admit the user `torngat-serving`
+//! only; it makes none of them. In the test form (`--seam-dir`) it makes the two directories
+//! itself, of its own user and group, and admits its own user. Nothing here holds a store or a
+//! key: the servers on these sockets are made by the keys' half (`start_keys_side`).
+
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use torngat_seam::server::{DIRECTORY_MODE, Server, Socket};
+
+use crate::Res;
+
+/// The directory of root's that holds the two socket directories on a node: made by the first
+/// root step of `torngat-controller.service` (root, 0755), so that only root can replace what is
+/// in it (GNU `install -d` follows a link and changes its target).
+pub(crate) const SEAM_DIR: &str = "/run/torngat-controller";
+/// The serving program's socket directory, in [`SEAM_DIR`] (or the test form's directory).
+pub(crate) const SERVE: &str = "serve";
+/// The scheduling caller's socket directory, beside [`SERVE`].
+pub(crate) const SCHEDULE: &str = "schedule";
+/// The user both sockets admit on a node, and the group of their directories: the serving
+/// program's (made by `sysusers.d`). The scheduling caller is the serving program's until the
+/// scheduling program is its own (S2-8), which gives its directory the group
+/// `torngat-scheduling`.
+pub(crate) const SERVING_USER: &str = "torngat-serving";
+
+/// Where the controller program binds its two sockets, and for whom.
+#[derive(Debug, Clone)]
+pub(crate) enum SeamAt {
+    /// A node: in [`SEAM_DIR`]'s two directories, made by root steps of its unit, for the user
+    /// [`SERVING_USER`], whose group they have.
+    Node,
+    /// The test form: in this directory's two, made by the program itself (mode 2750, its own
+    /// group), for its own user.
+    Test(PathBuf),
+}
+
+impl SeamAt {
+    /// Binds both sockets, the serving one first: each in its directory, once that is a
+    /// directory, not a link, of this user, of the client's group, mode 2750
+    /// ([`Socket::bind`]). A socket bound here and not served is removed when dropped.
+    pub(crate) fn bind(&self) -> Res<Sockets> {
+        let (dir, client) = match self {
+            Self::Node => {
+                let passwd = std::fs::read_to_string("/etc/passwd")?;
+                let (uid, _) =
+                    crate::agent_side::user_ids(&passwd, SERVING_USER).ok_or_else(|| {
+                        format!(
+                            "the user {SERVING_USER} is missing (the base image's sysusers.d \
+                             makes it): the seam's sockets are not bound"
+                        )
+                    })?;
+                (PathBuf::from(SEAM_DIR), uid)
+            }
+            Self::Test(dir) => {
+                crate::private_dir(dir)?;
+                for d in [SERVE, SCHEDULE] {
+                    client_dir(&dir.join(d))?;
+                }
+                (dir.clone(), rustix::process::geteuid().as_raw())
+            }
+        };
+        let serving = Armed::bind(&dir.join(SERVE), client)?;
+        let scheduling = Armed::bind(&dir.join(SCHEDULE), client)?;
+        Ok(Sockets {
+            serving,
+            scheduling,
+        })
+    }
+}
+
+/// The test form's socket directory `dir`: made if missing, given mode 2750. Its group is the
+/// one it was made with (this process's, or its parent's if that is set-group-id), which
+/// [`Armed::bind`] takes as the client's.
+fn client_dir(dir: &Path) -> Res<()> {
+    match std::fs::create_dir(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+        _ => {}
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(DIRECTORY_MODE))?;
+    Ok(())
+}
+
+/// The two sockets, bound and not served yet.
+#[derive(Debug)]
+pub(crate) struct Sockets {
+    pub(crate) serving: Armed,
+    pub(crate) scheduling: Armed,
+}
+
+/// A socket bound and not served yet: its file is removed when it is dropped, unless it was
+/// taken to be served ([`Armed::take`]), whose server removes it when it stops.
+#[derive(Debug)]
+pub(crate) struct Armed {
+    socket: Socket,
+    file: Unserved,
+}
+
+/// The file of a socket not served: removed when dropped, if it is still that socket's.
+#[derive(Debug)]
+struct Unserved {
+    path: PathBuf,
+    /// The file it was bound as (device, inode), to remove that file only.
+    file: Option<(u64, u64)>,
+}
+
+impl Armed {
+    /// Binds `<dir>/seam.sock` for the user `client`, of `dir`'s group (the client's: on a node
+    /// root made it so, which [`Socket::bind`] checks).
+    fn bind(dir: &Path, client: u32) -> Res<Self> {
+        let group = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .gid();
+        let socket =
+            Socket::bind(dir, group, client).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = socket.path().to_owned();
+        let m = std::fs::symlink_metadata(&path)?;
+        let file = Unserved {
+            path,
+            file: Some((m.dev(), m.ino())),
+        };
+        Ok(Self { socket, file })
+    }
+
+    /// The socket, to be served: its server removes its file when it stops.
+    pub(crate) fn take(self) -> Socket {
+        let Self { socket, mut file } = self;
+        file.file = None;
+        socket
+    }
+}
+
+impl Drop for Unserved {
+    fn drop(&mut self) {
+        let same = self.file.is_some_and(|f| {
+            std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == f)
+        });
+        if same && let Err(e) = std::fs::remove_file(&self.path) {
+            tracing::warn!(error = %e, socket = %self.path.display(), "seam socket: not removed");
+        }
+    }
+}
+
+/// The seam's two servers, each with its socket bound: made by the keys' half
+/// (`KeysSide::seam`), served once the serving half started ([`SeamServers::serve`]). Dropped
+/// unserved, their sockets' files go ([`Armed`]).
+#[derive(Debug)]
+pub(crate) struct SeamServers {
+    pub(crate) serving: (Server, Armed),
+    pub(crate) scheduling: (Server, Armed),
+}
+
+/// A server's task: its error as text (the transport's).
+type Served = tokio::task::JoinHandle<Result<(), String>>;
+
+/// The seam's two servers serving ([`SeamServers::serve`]), until [`SeamTasks::stop`].
+pub(crate) struct SeamTasks {
+    pub(crate) serving: Served,
+    pub(crate) scheduling: Served,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl SeamServers {
+    /// Serves both sockets, each in a task of its own, until [`SeamTasks::stop`] (or until the
+    /// tasks are dropped with their stop's sender).
+    pub(crate) fn serve(self) -> SeamTasks {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let serve = |(server, socket): (Server, Armed)| {
+            let mut stopped = stopped.clone();
+            let served = server.serve(socket.take(), async move {
+                let _ = stopped.wait_for(|s| *s).await;
+            });
+            tokio::spawn(async move { served.await.map_err(|e| e.to_string()) })
+        };
+        SeamTasks {
+            serving: serve(self.serving),
+            scheduling: serve(self.scheduling),
+            stop,
+        }
+    }
+}
+
+impl SeamTasks {
+    /// Stops both servers and waits for them: each lets its calls end and waits for the writes
+    /// and operations still running, [`torngat_seam::bounds::CALL_WITHIN`] at most, then cuts its
+    /// connections and removes its socket's file. Called before the peer listener and the store
+    /// stop: the store must outlive the servers. A task that ended has been awaited by
+    /// `Services::serve`.
+    pub(crate) async fn stop(self) {
+        let _ = self.stop.send(true);
+        for server in [self.serving, self.scheduling] {
+            if !server.is_finished() {
+                let _ = server.await;
+            }
+        }
+    }
+}
+
+/// The socket's path in `dir`, for tests.
+#[cfg(test)]
+pub(crate) fn socket_in(dir: &Path, which: &str) -> PathBuf {
+    dir.join(which).join(torngat_seam::server::SOCKET_NAME)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    /// Test form: both directories are made 2750 and both sockets bound 0660 in them; dropped
+    /// unserved (a serving half that failed after the keys' half bound them), their files go.
+    #[tokio::test]
+    async fn sockets_bound_and_not_served_are_removed_when_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("seam");
+        let at = SeamAt::Test(dir.clone());
+        let sockets = at.bind().unwrap();
+        for which in [SERVE, SCHEDULE] {
+            let d = std::fs::symlink_metadata(dir.join(which)).unwrap();
+            assert_eq!(d.permissions().mode() & 0o7777, DIRECTORY_MODE, "{which}");
+            let s = std::fs::symlink_metadata(socket_in(&dir, which)).unwrap();
+            assert_eq!(s.permissions().mode() & 0o777, 0o660, "{which}");
+        }
+        drop(sockets);
+        for which in [SERVE, SCHEDULE] {
+            assert!(!socket_in(&dir, which).exists(), "{which} left");
+        }
+        // Bound again in the same directories (a start tried again).
+        let again = at.bind().unwrap();
+        let serving = again.serving.take();
+        // A socket taken to be served is its server's to remove.
+        drop(again.scheduling);
+        assert!(socket_in(&dir, SERVE).exists());
+        assert!(!socket_in(&dir, SCHEDULE).exists());
+        drop(serving);
+    }
+
+    /// The second socket's bind fails (its directory is a file): the first, bound, is removed.
+    #[tokio::test]
+    async fn a_failed_second_bind_removes_the_first() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("seam");
+        crate::private_dir(&dir).unwrap();
+        std::fs::write(dir.join(SCHEDULE), b"").unwrap();
+        let e = SeamAt::Test(dir.clone()).bind().unwrap_err();
+        assert!(e.to_string().contains(SCHEDULE), "{e}");
+        assert!(!socket_in(&dir, SERVE).exists());
+    }
+}

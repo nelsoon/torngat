@@ -301,7 +301,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   removal forced only from the leader's stored start of its force (below, RR-6).
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
-  then the store, within `STOP_LIMIT` (90 s) or until a second signal; then it exits without
+  then, in the controller program, the seam's two servers (their calls and running writes given
+  `CALL_WITHIN`, 30 s; #144 S2-6d), then the peer listener and the store, within `STOP_LIMIT`
+  (100 s since S2-6d: both graces and the store's two waits, with room) or until a second signal; then it exits without
   dropping its runtime (`exit_now`), so the agent's tasks and the tools they run are left to
   systemd as before. A call that meets the stopping store answers `UNAVAILABLE`
   (`StoreError::Closed`: Raft's "stopped" after `Store::shutdown` was called; Raft stopping by
@@ -1292,7 +1294,7 @@ no (Q459 a; `SchedulingQuestions`, answered by `torngat_controller::volume_keys`
 operation and the read behind the leader check the caller's list of calls (the one its socket
 serves) in both forms, so a scheduling handle is refused each. Since S2-5d-3 (protocol 5) the
 scheduling caller has its socket too: its four calls cross it, and only its socket answers them;
-no production code binds the scheduling socket before S2-6. Since S2-4b the scheduling code runs
+since S2-6d the controller program binds it (below), and nothing connects to it yet. Since S2-4b the scheduling code runs
 on that handle: its passes are given a context of their own (`torngat_controller::Sched`: the
 scheduling handle, the liveness source, the scheduler's run, its placements in flight and its
 views), not the controller; it holds no store, no key, no CA and no link. Since S2-4c it reads
@@ -1323,7 +1325,19 @@ uploads, the server certificates, the API's listeners, the control and join endp
 renewer, the clean-up of uploads), which is handed the serving value, the API's handle and the
 CA's certificate and names no store, no CA and no key (`the_serving_half_takes_a_handle_and_no_store`).
 The keys' side's tasks, the desk of the keys a leader needs and the node's report that it runs the
-services start once the serving half started. S2-6e makes the serving half a program of its own.
+services start once the serving half started. Since S2-6d the controller program binds and serves
+the seam's two sockets: between the halves it makes the two servers (`KeysSide::seam`: on the
+serving socket the controller's own handle, with its operations that sign, `Volume.Key`, this node
+and the backup; on the scheduling socket the scheduling code's handle; one run of the program,
+mode services) and binds both sockets, so there is none while a start waits on the cluster; it
+serves them once the serving half started, and a serving half that cannot start removes them
+(`seam_sockets::Armed`). They stop after the control and join endpoints, before the peer listener
+and the store (`the_seam_stops_before_the_peer_listener_and_the_store`). On a node they are
+`/run/torngat-controller/serve/seam.sock` and `/run/torngat-controller/schedule/seam.sock`, in
+directories three root steps of its unit make (below), for the user `torngat-serving`; in the test
+form (`--seam-dir`, which the agent's child form passes) in directories the program makes itself,
+for its own user. Nothing connects to them yet: a member without the services and a controller
+that stood down bind none. S2-6e makes the serving half a program of its own.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1346,8 +1360,17 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
 - **The seam.** The serving and scheduling programs reach the store only through the controller
   program, over gRPC on a Unix socket of their own, the version of the three matched exactly
   (Q288 a). The controller program binds each socket itself, in a directory a root step of its
-  unit makes with that client's group (directory 2750, socket 0660; Q410 b, in S2-6's unit
-  lines), knows its caller by the socket and checks the kernel's credentials. It offers reads and
+  unit makes with that client's group (directory 2750, socket 0660; Q410 b), knows its caller by
+  the socket and checks the kernel's credentials. Since S2-6d the unit's three root steps
+  (`ExecStartPre=+/usr/bin/install -d`) make `/run/torngat-controller` (root, 0755), then in it
+  `serve` and `schedule` (`torngat-controller`, group `torngat-serving`, 2750; the scheduling
+  directory takes the group `torngat-scheduling` with S2-8); with the parent root's, a link put
+  where a step works (GNU `install -d` follows it and changes its target) can only be root's.
+  `ReadWritePaths=` opens those two directories, and nothing else of `/run`, to the program. Both
+  users are in the base image's `sysusers.d` (`the_seam_s_directories_are_made_by_root_in_a_directory_of_root_s`).
+  The controller's unit wants the serving program's unit (`Wants=`, not `Requires=`: a serving
+  program that cannot start does not keep the store from starting), and nothing else starts it
+  (`only_the_controller_program_s_unit_starts_the_serving_program`; the unit itself is S2-6e's). It offers reads and
   watches, writes under the caller's list of key prefixes, and, to the serving program only,
   named operations. The scheduling program has no operation that uses a key or signs: it may ask
   one question, whether a volume's key was destroyed, and is answered yes or no (Q459 a); its
@@ -1436,8 +1459,9 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   peer listener's (`torngat_proto::http2`). When the server stops it lets calls end and waits
   for the writes and operations still running (also those whose caller went away), 30 s in all,
   then cuts the connections and removes its socket's file; one still running past that is
-  logged and ends on its own, so the store must outlive the server (S2-6 stops the server
-  first; the process's exit cuts it as a crash would). Its scheduler needs two
+  logged and ends on its own, so the store must outlive the server (the controller program stops
+  its servers before its peer listener and its store, S2-6d; the process's exit cuts it as a crash
+  would). Its scheduler needs two
   calls of the store beyond reads, watches and conditional writes (#157 PR B1): a barrier
   (`Store::barrier`) and a write pinned to the lead it confirmed (`Store::lead_token`,
   `Store::transact_in`). Since S2-4a the scheduling caller's handle has both

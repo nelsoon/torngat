@@ -58,7 +58,9 @@ const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 const PROGRAM: &str = "/usr/bin/torngatd";
 
 /// The controller half's unit: `torngat-controller.service`'s `[Service]` lines but those that
-/// start and restart its program (`its_unit_is_the_controller_unit_s_sandbox`).
+/// start and restart its program (its root start steps among them) and the seam's socket
+/// directories it may write, which only the program binds (#144 S2-6d)
+/// (`its_unit_is_the_controller_unit_s_sandbox`).
 pub(crate) const HALF_UNIT: &[&str] = &[
     "User=torngat-controller",
     "Group=torngat-controller",
@@ -561,7 +563,11 @@ mod tests {
 
     /// The controller half's unit has the controller unit's user, directory and sandbox: every
     /// `[Service]` line of `torngat-controller.service` but those that start and restart the
-    /// program, and nothing else.
+    /// program, and nothing else. Since #144 S2-6d the program's start has root steps
+    /// (`ExecStartPre=+`, which make the seam's socket directories) and may write in those two
+    /// directories only (`ReadWritePaths=`): the half binds no socket, so neither is its (a path
+    /// not there yet would fail its start); any other `ExecStartPre=` or `ReadWritePaths=` is
+    /// still compared.
     #[test]
     fn its_unit_is_the_controller_unit_s_sandbox() {
         let unit = include_str!(
@@ -578,6 +584,14 @@ mod tests {
                 !["ExecStart=", "Restart=", "RestartSec=", "TimeoutStopSec="]
                     .iter()
                     .any(|k| l.starts_with(k))
+            })
+            .filter(|l| !l.starts_with("ExecStartPre=+"))
+            .filter(|l| {
+                l.strip_prefix("ReadWritePaths=").is_none_or(|paths| {
+                    !paths
+                        .split_whitespace()
+                        .all(|p| p.starts_with("/run/torngat-controller/"))
+                })
             })
             .collect();
         assert_eq!(service, HALF_UNIT);
