@@ -211,6 +211,12 @@ impl Stats {
         self.add(what, 1);
     }
 
+    /// How many `what` the current phase counted so far (tests: a condition to wait on).
+    #[cfg(test)]
+    pub fn counted(&self, what: &str) -> u64 {
+        self.with(|p| p.counts.get(what).copied().unwrap_or(0))
+    }
+
     pub fn add(&self, what: &str, n: u64) {
         self.with(|p| match p.counts.get_mut(what) {
             Some(c) => *c += n,

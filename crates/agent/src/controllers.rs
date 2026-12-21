@@ -338,6 +338,45 @@ impl Round {
         self.queue.push_front(h.addr.clone());
         Some(wait)
     }
+
+    /// What the round does after `addr` gave no session (no complete comparison), which ended
+    /// with `status` (`None`: no answer of the controller, such as a connection that failed), at
+    /// `now`: the refusal of a controller that does not lead has its hint followed
+    /// ([`Round::follow`]); otherwise the hint followed last that cannot serve yet is dialed again
+    /// after a wait ([`Round::retry_hinted`]); otherwise the next candidate. The agent's round and
+    /// the load tool's fake nodes decide alike with it.
+    pub fn after_session(
+        &mut self,
+        addr: &str,
+        status: Option<&tonic::Status>,
+        loopback: bool,
+        now: Instant,
+        random: u64,
+    ) -> AfterSession {
+        let Some(s) = status else {
+            return AfterSession::Next;
+        };
+        if let Some(refusal) = refusal(s, loopback) {
+            let followed = refusal.address.is_some_and(|a| self.follow(a));
+            return AfterSession::Refused { refusal, followed };
+        }
+        match self.retry_hinted(addr, s, now, random) {
+            Some(wait) => AfterSession::Again(wait),
+            None => AfterSession::Next,
+        }
+    }
+}
+
+/// What a round does after a candidate gave no session ([`Round::after_session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterSession {
+    /// The same candidate again, after this wait: the leader a hint named cannot serve yet.
+    Again(Duration),
+    /// A controller that does not lead: what it said of the leader, and whether its hint is
+    /// dialed next.
+    Refused { refusal: Refusal, followed: bool },
+    /// The next candidate.
+    Next,
 }
 
 /// The candidates in turn; `None` once the round is over.
