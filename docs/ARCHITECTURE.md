@@ -1665,8 +1665,8 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   node heard more than 100 ms ahead of its clock, a table of more than 65,536 nodes, or 2 s
   without a message, breaks the call, and it calls again (100 ms to 2 s apart). Once its last
   message is more than 2 s old it cannot tell, also before its reader runs. The reachability
-  pass reads each node's time before the source's opening and ends once that opening is not the
-  one it counts from.
+  pass counts from the later of its caller's time and the source's opening when it starts, reads
+  each node's time before the source's opening, and ends once that opening is later.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
   scheduling program: systemd restarts it, and the node's status and the log show the fault
