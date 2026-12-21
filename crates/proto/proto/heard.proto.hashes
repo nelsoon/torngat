@@ -1,0 +1,5 @@
+# SHA-256 of heard.proto, one line per change of that file, newest last:
+#   <heard protocol number> <sha256 of the file> number raised: <reason>
+# Every change raises the number: only one number is ever accepted (header of heard.proto).
+# Checked by crates/proto/tests/heard_protocol.rs.
+1 a70016ee059de8eeb32f9d5379a29591fee4562a4799a4fd226e0f3ac0960fd6 number raised: the number introduced: the liveness stream, the nodes heard down and the scheduler's state up (#144 S2-8a)
