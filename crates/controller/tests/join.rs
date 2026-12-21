@@ -1391,9 +1391,10 @@ async fn a_join_dropped_across_the_socket_leaves_all_of_it() {
 
     use openraft::async_runtime::WatchReceiver;
     use torngat_proto::seam::{
-        SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, SEAM_STORE_HEADER, store_header, v1,
+        SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, SEAM_RUN_HEADER, SEAM_STORE_HEADER, run_header,
+        store_header, v1,
     };
-    use torngat_seam::server::{DIRECTORY_MODE, Server, Socket};
+    use torngat_seam::server::{DIRECTORY_MODE, Program, Server, Socket};
 
     let e = Arc::new(common::env_with(Vec::new(), false, false).await);
     let root = tempfile::tempdir().unwrap();
@@ -1406,13 +1407,18 @@ async fn a_join_dropped_across_the_socket_leaves_all_of_it() {
     let cluster = [1; 16];
     // The store as `Describe` names it (#144 S2-5d), which every other call carries.
     let store = store_header(&cluster, e.ctl.seam.view().id());
+    // The run of the controller program the server is (#144 S2-6b), which every call names too.
+    let program = Program::new(torngat_seam::Mode::Services);
+    let run = run_header(program.run.as_bytes());
     let server = Server::new(
         e.ctl.seam.clone(),
         Arc::new(NoReadIndex),
         Arc::new(|_| None),
         torngat_store::ClusterUid::from_bytes(cluster),
         e.ca.cert_pem().to_owned(),
-    );
+        program,
+    )
+    .unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let served = tokio::spawn(server.serve(socket, async {
         let _ = stopped.await;
@@ -1446,6 +1452,9 @@ async fn a_join_dropped_across_the_socket_leaves_all_of_it() {
     request
         .metadata_mut()
         .insert(SEAM_STORE_HEADER, store.parse().unwrap());
+    request
+        .metadata_mut()
+        .insert(SEAM_RUN_HEADER, run.parse().unwrap());
     let committed = || {
         let m = e.store.raft().metrics();
         let m = m.borrow_watched();
