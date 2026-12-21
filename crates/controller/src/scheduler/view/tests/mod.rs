@@ -111,7 +111,8 @@ async fn loop_pass_on(s: &Sched, now: Instant) -> Result<usize, ScheduleError> {
 /// handle of its store with the store's own bounds. A test that gives the controller's handle
 /// short bounds for the passes it stalls makes its other passes through this one: on a loaded
 /// machine a barrier or a placement took more than 300 ms, and a pass that must place failed
-/// `Unavailable` (#139).
+/// `Unavailable` (#139). Its handle has no scheduling questions (the controller's has the volume
+/// key question): only for tests whose instances have no volume.
 fn unhurried(ctl: &Controller) -> Sched {
     Sched {
         seam: torngat_seam::Seam::scheduling(plain(ctl)),
