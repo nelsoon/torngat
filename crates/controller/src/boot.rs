@@ -13,13 +13,16 @@
 //! The controller makes the nonce, takes it once and checks the quote, here; what carries the
 //! nonce to the node's `Requests` stream and the quote back is a [`BootRelay`] (#144 S2-4c), which
 //! decides nothing: a quote over another nonce, or by another key, fails here as from the node.
+//! The relay is the seam's trait (`torngat_seam::relay`, #144 S2-6b): the node links of this
+//! process ([`crate::links::Links`]), or the relay across the seam's socket
+//! (`torngat_seam::relay::RelayOverSeam`). How long a proof may take is bounded here
+//! ([`PROVE_WITHIN`]), not by the relay, so that a relay that never answers frees its nonce.
 //!
 //! The last check of each node is kept in its [`BootRecord`] (`platform/bootchecks/<node>`), which
 //! node status shows (`status.boot`); nothing decides from that record. A failure does nothing
 //! else here.
 
-use std::pin::Pin;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
 use tonic::Status;
@@ -30,25 +33,15 @@ use torngat_pki::{BootPolicy, BootRecord, KeyStorage, NodeIdentity, TpmPolicy};
 use torngat_proto::v1::BootQuote;
 use torngat_store::{Precondition, Store, StoreError};
 
+pub use torngat_seam::relay::{BootRelay, RelayFailure, RelayFuture, StreamFuture};
+
 use crate::Controller;
 use crate::keys;
-use crate::links::LinkError;
 
-/// What [`BootRelay::prove`] answers, later: the node's quote and the `Requests` stream it came on.
-pub type RelayFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(BootQuote, u64), LinkError>> + Send + 'a>>;
-
-/// What carries a boot proof's request to a node and its answer back (#144 S2-4c, spec-144-s2-4
-/// 5.2): the serving code's, [`crate::links::Links`] in this process (`Node.ProveBoot` across the
-/// programs, S2-6). It decides nothing: the nonce is made, taken once and checked against the
-/// quote by the boot proof's code ([`prove_boot`]); what it answers is the node's, untrusted.
-pub trait BootRelay: Send + Sync + std::fmt::Debug {
-    /// Sends `nonce` to the node of id `node` on its `Requests` stream: its quote, and the stream
-    /// it came on.
-    fn prove<'a>(&'a self, node: uuid::Uuid, nonce: &'a [u8]) -> RelayFuture<'a>;
-    /// The id of the node's open `Requests` stream, if it has one.
-    fn stream_of(&self, node: uuid::Uuid) -> Option<u64>;
-}
+/// How long a boot proof waits for its relay's answer (the node's quote): past it, no answer
+/// (`timed_out`), and its nonce is taken. The bound of the decision, whatever the relay does
+/// (#144 S2-6b; a node's link waits as long, `crate::links`).
+pub const PROVE_WITHIN: Duration = Duration::from_secs(10);
 
 /// The cluster's boot policy; without a record, [`BootPolicy::missing`] (as required as TPMs are,
 /// nothing accepted).
@@ -196,7 +189,8 @@ pub enum ProveError {
     Random,
 }
 
-/// Proves the boot of `node` now: asks it (over its `Requests` stream, at most 10 s) for a quote
+/// Proves the boot of `node` now: asks it (over its `Requests` stream, at most [`PROVE_WITHIN`])
+/// for a quote
 /// over a fresh nonce by the attestation key its identity records, checks the answer against the
 /// cluster's policy, records the result as the node's last check, and returns it: passed, failed
 /// with the reason, cannot prove (a file key, no attestation key on record, a node that cannot
@@ -252,10 +246,13 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<(BootCheck, Option<u
         ));
     };
     // Asked of the node this identity admits, by its id (#181); an identity without one admits
-    // no node, so no node of it is connected.
+    // no node, so no node of it is connected. A relay that does not answer within the bound is
+    // no answer.
     let answer = match ident.node_uid {
-        Some(uid) => ctl.boot_relay.prove(uid, &nonce).await,
-        None => Err(LinkError::NotConnected),
+        Some(uid) => tokio::time::timeout(PROVE_WITHIN, ctl.boot_relay.prove(uid, &nonce))
+            .await
+            .unwrap_or(Err(RelayFailure::NoAnswer)),
+        None => Err(RelayFailure::NotConnected),
     };
     // Taken whatever came back: a nonce is used once.
     let fresh = ctl.boot_nonces.redeem(&nonce, Instant::now());
@@ -263,10 +260,10 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<(BootCheck, Option<u
         Ok(a) => a,
         Err(e) => {
             let (result, reason) = match e {
-                LinkError::NotConnected => (BootResult::NoAnswer, BootReason::NotConnected),
-                LinkError::NoAnswer => (BootResult::NoAnswer, BootReason::TimedOut),
-                LinkError::Busy => (BootResult::NoAnswer, BootReason::Busy),
-                _ => (BootResult::CannotProve, BootReason::NotAnswered),
+                RelayFailure::NotConnected => (BootResult::NoAnswer, BootReason::NotConnected),
+                RelayFailure::NoAnswer => (BootResult::NoAnswer, BootReason::TimedOut),
+                RelayFailure::Busy => (BootResult::NoAnswer, BootReason::Busy),
+                RelayFailure::Failed => (BootResult::CannotProve, BootReason::NotAnswered),
             };
             return Ok((not_passed(result, reason, now()), None));
         }
@@ -459,8 +456,8 @@ mod tests {
             })
         }
 
-        fn stream_of(&self, node: uuid::Uuid) -> Option<u64> {
-            self.links.stream_of(node)
+        fn stream_of(&self, node: uuid::Uuid) -> StreamFuture<'_> {
+            BootRelay::stream_of(&self.links, node)
         }
     }
 
@@ -663,6 +660,175 @@ mod tests {
         assert_eq!(
             (check.result, check.reason),
             (BootResult::Failed, Some(BootReason::AttestationKey))
+        );
+    }
+
+    /// The controller program's side of the relay across the seam's socket (#144 S2-6b): a seam
+    /// server of `ctl`'s store, whose client serves the relay with `relay` (the serving program's
+    /// links), given to `ctl` as its relay. The socket, and the client's task.
+    async fn over_seam(
+        ctl: &mut Controller,
+        relay: Arc<dyn BootRelay>,
+    ) -> (
+        torngat_seam::testing::OverSocket,
+        tokio::task::JoinHandle<Result<(), torngat_store::StoreError>>,
+    ) {
+        let over = torngat_seam::testing::over_socket(
+            torngat_seam::Seam::serving(ctl.store.clone(), None),
+            Arc::new(torngat_seam::testing::LeaderReads(ctl.store.clone())),
+            Arc::new(|_| None),
+            torngat_store::ClusterUid::from_bytes([1; 16]),
+            "the CA's certificate".into(),
+        )
+        .await;
+        let client = over.seam.client().unwrap().clone();
+        let task = tokio::spawn(async move { client.serve_relay(relay).await });
+        let side = over.relay();
+        while !side.attached() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        ctl.boot_relay = Arc::new(side);
+        (over, task)
+    }
+
+    /// A check as it compares across the two forms: all but its time.
+    fn shown(c: BootCheck) -> BootCheck {
+        BootCheck {
+            time: OffsetDateTime::UNIX_EPOCH,
+            ..c
+        }
+    }
+
+    /// #144 S2-6b (spec section 7): the relay of this process (the links) and the relay across the
+    /// seam's socket, whose serving side is the same links, give the same answers: a proof that
+    /// passes, with the stream it came on, which the relay names for the node afterwards; a node
+    /// not connected; a node that cannot quote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_two_forms_of_the_relay_give_the_same_answers() {
+        let (_dir, mut ctl) = controller().await;
+        let ak = Arc::new(SoftAk::new());
+        for node in ["n1", "n2", "n3"] {
+            enroll(&ctl, &n(node), KeyStorage::Tpm, Some(&ak)).await;
+        }
+        serve(&ctl, &n("n1"), quoting(ak.clone(), None, BOOT_LOG));
+        serve(&ctl, &n("n3"), |_| {
+            Some(node_answer::Answer::Failed(Failed {}))
+        });
+        let links: Arc<dyn BootRelay> = Arc::new(ctl.links.clone());
+        let uid = caller(&n("n1")).uid;
+        let mut answers = Vec::new();
+        for across in [false, true] {
+            let _seam = if across {
+                Some(over_seam(&mut ctl, links.clone()).await)
+            } else {
+                None
+            };
+            let (check, stream) = prove_boot_on(&ctl, &n("n1")).await.unwrap();
+            let named = ctl.boot_relay.stream_of(uid).await;
+            let off = prove_boot(&ctl, &n("n2")).await.unwrap();
+            let failed = prove_boot(&ctl, &n("n3")).await.unwrap();
+            answers.push((shown(check), stream, named, shown(off), shown(failed)));
+        }
+        assert_eq!(answers[0], answers[1]);
+        let (check, stream, named, off, failed) = answers.remove(0);
+        assert_eq!(check.result, BootResult::Passed);
+        assert!(stream.is_some());
+        assert_eq!((stream, named), (ctl.links.stream_of(uid), stream));
+        assert_eq!(off.reason, Some(BootReason::NotConnected));
+        assert_eq!(failed.reason, Some(BootReason::NotAnswered));
+    }
+
+    /// #144 S2-6b, H19 over the wire: a serving program whose relay answers a request with the
+    /// quote of an earlier one (by the node's own key, on its own stream) gets the proof refused
+    /// for its nonce, as from the node: the controller program's code decides, not the relay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relay_across_the_seam_that_answers_another_nonce_s_quote_is_refused() {
+        let (_dir, mut ctl) = controller().await;
+        let ak = Arc::new(SoftAk::new());
+        enroll(&ctl, &n("n1"), KeyStorage::Tpm, Some(&ak)).await;
+        serve(&ctl, &n("n1"), quoting(ak.clone(), None, BOOT_LOG));
+        let replaying = Arc::new(Replaying {
+            links: ctl.links.clone(),
+            kept: std::sync::Mutex::default(),
+        });
+        let _seam = over_seam(&mut ctl, replaying).await;
+        let first = prove_boot(&ctl, &n("n1")).await.unwrap();
+        assert_eq!((first.result, first.reason), (BootResult::Passed, None));
+        let again = prove_boot(&ctl, &n("n1")).await.unwrap();
+        assert_eq!(
+            (again.result, again.reason, again.pcr7.as_deref()),
+            (BootResult::Failed, Some(BootReason::Nonce), None)
+        );
+    }
+
+    /// A relay that never answers, as a serving program taken over or stuck could be.
+    #[derive(Debug)]
+    struct Silent;
+
+    impl BootRelay for Silent {
+        fn prove<'a>(&'a self, _: uuid::Uuid, _: &'a [u8]) -> RelayFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+
+        fn stream_of(&self, _: uuid::Uuid) -> StreamFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// #144 S2-6b, N5 (fails first: the bound was the links' own, and a relay that never answered
+    /// held the proof and its nonce for ever): the boot proof's code bounds the relay's answer
+    /// ([`PROVE_WITHIN`]): a relay that never answers is no answer (`timed_out`) once the bound
+    /// passed, and its nonce is taken, so every nonce can be issued again.
+    #[tokio::test]
+    async fn a_silent_relay_frees_its_nonce_within_the_bound() {
+        let (_dir, mut ctl) = controller().await;
+        let ak = SoftAk::new();
+        enroll(&ctl, &n("n1"), KeyStorage::Tpm, Some(&ak)).await;
+        ctl.boot_relay = Arc::new(Silent);
+        let started = std::time::Instant::now();
+        let check = tokio::time::timeout(PROVE_WITHIN * 2, prove_boot(&ctl, &n("n1")))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (check.result, check.reason),
+            (BootResult::NoAnswer, Some(BootReason::TimedOut))
+        );
+        assert!(started.elapsed() >= PROVE_WITHIN);
+        let now = Instant::now();
+        let mut issued = 0;
+        while ctl.boot_nonces.issue(now).unwrap().is_some() {
+            issued += 1;
+        }
+        assert_eq!(issued, torngat_attest::boot::MAX_NONCES);
+    }
+
+    /// #144 S2-6b: a relay's answer that carries a node's quote at its largest (the log, the
+    /// quote, the signature and the attestation key at the bounds the check takes, the largest
+    /// id and stream number) fits the seam's bound for it.
+    #[test]
+    fn a_relay_answer_at_its_largest_fits_its_bound() {
+        use prost::Message;
+        use torngat_proto::seam::{max_bytes, v1 as seam};
+        let largest = seam::RelayAnswer {
+            id: u64::MAX,
+            answer: Some(seam::relay_answer::Answer::Proved(seam::RelayProved {
+                quote: Some(seam::BootQuote {
+                    quote: vec![1; torngat_attest::boot::MAX_QUOTE_BYTES],
+                    signature: vec![1; torngat_attest::boot::MAX_SIGNATURE_BYTES],
+                    pcr7: vec![1; 32],
+                    pcr11: vec![1; 32],
+                    event_log: vec![1; torngat_attest::boot::MAX_LOG_BYTES],
+                }),
+                ak_public: vec![1; MAX_AK_PUBLIC_BYTES],
+                stream: u64::MAX,
+            })),
+        };
+        let bound = max_bytes::<seam::RelayAnswer>().unwrap();
+        assert!(
+            largest.encoded_len() <= bound,
+            "{} > {bound}",
+            largest.encoded_len()
         );
     }
 }

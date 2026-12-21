@@ -39,6 +39,15 @@
 //!   serving program's or the scheduling program's ([`Config::caller`]); `Describe` names it, the
 //!   server answers the caller it serves, and a client that finds another does not connect. Its
 //!   bounds are its caller's ([`crate::bounds::Bounds::of`]).
+//! - **Another run of the controller program** is one too ([`Fault::OtherRun`], protocol 6,
+//!   owner's decision Q519 a): every call but `Describe` names the run `Describe` gave, and the
+//!   server refuses another before the body. A connection made again to the same run goes on (a
+//!   stall); one to another run (a controller program started again, perhaps in another mode)
+//!   ends the program, so that nothing cached of the description outlives its run. **Another
+//!   release** is [`Fault::Version`], at [`Client::connect`] (Q288 a: matched exactly).
+//! - **The two services asked the other way** (protocol 6, the serving caller's): the boot
+//!   proof's relay, served with the serving program's own links ([`Client::serve_relay`]), and
+//!   the serving program's state ([`Client::report_serving`]).
 //! - **The scheduling caller's calls** (S2-5d-3): its lead, a barrier and a write pinned to the
 //!   lead, each of the last two with its fence, and the question on a volume's key. A barrier or a
 //!   pinned write whose answer is lost is an unknown outcome, never sent again here: the next
@@ -46,6 +55,7 @@
 //!   watch's own stream, which stays open while the watch lives.
 
 mod operations;
+mod relay;
 mod watch;
 
 #[cfg(test)]
@@ -68,8 +78,8 @@ use torngat_api::Name;
 use torngat_members::leader::{Answer, Read, ReadIndexed, Records};
 use torngat_proto::http2::{KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT};
 use torngat_proto::seam::{
-    MAX_MESSAGE_BYTES, OTHER_STORE, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, SEAM_STORE_HEADER,
-    max_bytes, store_header, v1,
+    MAX_MESSAGE_BYTES, OTHER_RUN, OTHER_STORE, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER,
+    SEAM_RUN_HEADER, SEAM_STORE_HEADER, max_bytes, run_header, store_header, v1,
 };
 use torngat_store::{
     ClusterUid, GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, Rows,
@@ -80,8 +90,9 @@ use uuid::Uuid;
 pub use watch::ClientWatch;
 
 use crate::bounds::{Bounds, CALL_WITHIN, WATCH_QUEUE};
+use crate::server::RELEASE;
 use crate::wire::Wire;
-use crate::{Caller, Fence};
+use crate::{Caller, Fence, Mode};
 
 /// The least and the most time between two attempts at the view's stream.
 const BACKOFF: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(2));
@@ -113,6 +124,10 @@ pub enum Fault {
     /// The socket serves another caller's calls than this client's (`Describe`, protocol 5).
     #[error("the seam's socket serves another program than this one")]
     OtherCaller,
+    /// The server is another run of the controller program than the one `Describe` gave
+    /// (`FAILED_PRECONDITION`, protocol 6), with its text.
+    #[error("the seam's server is another run of the controller program: {0}")]
+    OtherRun(String),
 }
 
 /// Why [`Client::connect`] did not connect.
@@ -138,23 +153,28 @@ impl Interceptor for Describing {
     }
 }
 
-/// Adds the protocol number and the store `Describe` gave to every other call: every client the
-/// [`Client`] keeps is built with it, so none can send a call without the store.
+/// Adds the protocol number, the store and the run `Describe` gave to every other call: every
+/// client the [`Client`] keeps is built with it, so none can send a call without them.
 #[derive(Debug, Clone)]
-struct Named(tonic::metadata::AsciiMetadataValue);
+struct Named {
+    store: tonic::metadata::AsciiMetadataValue,
+    run: tonic::metadata::AsciiMetadataValue,
+}
 
 impl Interceptor for Named {
     fn call(&mut self, request: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
         let mut request = Describing.call(request)?;
-        request
-            .metadata_mut()
-            .insert(SEAM_STORE_HEADER, self.0.clone());
+        let metadata = request.metadata_mut();
+        metadata.insert(SEAM_STORE_HEADER, self.store.clone());
+        metadata.insert(SEAM_RUN_HEADER, self.run.clone());
         Ok(request)
     }
 }
 
 type Rpc = v1::store_client::StoreClient<InterceptedService<Channel, Named>>;
 type OpsRpc = v1::operations_client::OperationsClient<InterceptedService<Channel, Named>>;
+type RelayRpc = v1::relay_client::RelayClient<InterceptedService<Channel, Named>>;
+type ServingRpc = v1::serving_client::ServingClient<InterceptedService<Channel, Named>>;
 
 /// The view as the last `ViewState` said.
 #[derive(Debug, Clone, Default)]
@@ -208,12 +228,18 @@ struct Described {
     election_timeout_max: Duration,
     signs: bool,
     caller: Caller,
+    mode: Mode,
+    run: Uuid,
+    release: String,
 }
 
 impl Described {
     fn from_wire(m: v1::Description) -> Option<Self> {
         Some(Self {
             caller: Caller::from_wire(m.caller).ok()?,
+            mode: Mode::from_wire(m.mode).ok()?,
+            run: Uuid::from_wire(m.run).ok()?,
+            release: m.release,
             id: m.id,
             cluster: ClusterUid::from_wire(m.cluster).ok()?,
             node: m.node.map(Name::new).transpose().ok()?,
@@ -227,6 +253,8 @@ impl Described {
 struct Inner {
     rpc: Rpc,
     ops: OpsRpc,
+    relay: RelayRpc,
+    serving: ServingRpc,
     described: Described,
     view: tokio::sync::watch::Receiver<Option<Seen>>,
     /// Whether a view said Raft stopped: it does not start again.
@@ -289,13 +317,15 @@ async fn place(places: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, StoreErr
         .map_err(|_| StoreError::Closed)
 }
 
-/// A status in place of an answer: the refusal of the version or of the store is a fault; every
-/// one is an unknown outcome to the caller.
+/// A status in place of an answer: the refusal of the version, of the store or of the run is a
+/// fault; every one is an unknown outcome to the caller.
 fn lost(fault: &tokio::sync::watch::Sender<Option<Fault>>, status: &Status) -> StoreError {
     if status.code() == tonic::Code::FailedPrecondition {
         let text = status.message().to_owned();
         fault.send_replace(Some(if text.starts_with(OTHER_STORE) {
             Fault::OtherStore(text)
+        } else if text.starts_with(OTHER_RUN) {
+            Fault::OtherRun(text)
         } else {
             Fault::Version(text)
         }));
@@ -367,15 +397,37 @@ impl Client {
         if described.caller != caller {
             return Err(ConnectError::Fault(Fault::OtherCaller));
         }
+        if described.release != RELEASE {
+            let f = Fault::Version(format!(
+                "the controller program is release {}, this program {RELEASE}",
+                described.release
+            ));
+            fault.send_replace(Some(f.clone()));
+            return Err(ConnectError::Fault(f));
+        }
         let bounds = Bounds::of(caller);
-        let store = store_header(described.cluster.as_bytes(), described.id)
-            .parse()
-            .map_err(|_| ConnectError::Unavailable("a store that cannot be named".into()))?;
-        let named = Named(store);
+        let unnamed = |_| ConnectError::Unavailable("a store or a run that cannot be named".into());
+        let named = Named {
+            store: store_header(described.cluster.as_bytes(), described.id)
+                .parse()
+                .map_err(unnamed)?,
+            run: run_header(described.run.as_bytes())
+                .parse()
+                .map_err(unnamed)?,
+        };
         let rpc = v1::store_client::StoreClient::with_interceptor(channel.clone(), named.clone())
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        let ops = v1::operations_client::OperationsClient::with_interceptor(channel, named)
+        let ops = v1::operations_client::OperationsClient::with_interceptor(
+            channel.clone(),
+            named.clone(),
+        )
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let relay = v1::relay_client::RelayClient::with_interceptor(channel.clone(), named.clone())
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let serving = v1::serving_client::ServingClient::with_interceptor(channel, named)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let (seen, view) = tokio::sync::watch::channel(None);
@@ -402,6 +454,8 @@ impl Client {
         Ok(Self(Arc::new(Inner {
             rpc,
             ops,
+            relay,
+            serving,
             described,
             view,
             stopped,
@@ -523,6 +577,11 @@ impl Client {
     /// The caller this client is, which its socket serves (checked at [`Client::connect`]).
     pub fn caller(&self) -> Caller {
         self.0.described.caller
+    }
+
+    /// What the serving program runs for its controller program, as `Describe` said (protocol 6).
+    pub fn mode(&self) -> Mode {
+        self.0.described.mode
     }
 
     fn seen<T>(&self, f: impl FnOnce(&Seen) -> T, without: T) -> T {

@@ -3125,8 +3125,9 @@ fn the_scan_reads_every_root() {
 
 /// Spec test 4, H12 (#144 S2-5c, S2-5d): the methods of the seam's `Operations` service are exactly
 /// the operations on the wire, each one of [`OPERATIONS`] (`Join.*` stands for the join's five,
-/// `Members.*` for the six on member records); and what [`OPERATIONS`] has that the wire does not
-/// is exactly the list below, each with the step that adds it. The names on the wire are
+/// `Members.*` for the six on member records); `Node.ProveBoot` is the only call of the seam's
+/// `Relay` service (asked the other way, #144 S2-6b); and what [`OPERATIONS`] has that the wire
+/// does not is exactly the list below (none since S2-6b), each with the step that adds it. The names on the wire are
 /// `crates/proto/tests/seam_protocol.rs`'s pinned list, which also refuses a call that names
 /// voters, learners, the lead or a snapshot.
 #[test]
@@ -3154,18 +3155,25 @@ fn the_list_of_operations_is_pinned() {
         "AdminKeys.Replace",
         "Level.Hold",
     ];
+    /// On the wire in a service of its own, asked the other way (the controller program asks, the
+    /// serving program answers), and that service's call (#144 S2-6b).
+    const ASKED_THE_OTHER_WAY: &[(&str, &str, &str)] = &[("Node.ProveBoot", "Relay", "ProveBoot")];
     /// Not on the wire yet, and the step that puts each there.
-    const NOT_YET: &[(&str, &str)] = &[("Node.ProveBoot", "after S2-4, a service of its own")];
+    const NOT_YET: &[(&str, &str)] = &[];
     let proto = std::fs::read_to_string(root().join("crates/proto/proto/seam.proto")).unwrap();
-    let start = proto.find("service Operations {").unwrap();
-    let body = &proto[start..start + proto[start..].find("\n}").unwrap()];
-    let rpcs: Vec<String> = body
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("rpc "))
-        .map(|l| l.split('(').next().unwrap().to_owned())
-        .collect();
+    let rpcs_of = |service: &str| -> Vec<String> {
+        let start = proto.find(&format!("service {service} {{")).unwrap();
+        let body = &proto[start..start + proto[start..].find("\n}").unwrap()];
+        body.lines()
+            .filter_map(|l| l.trim().strip_prefix("rpc "))
+            .map(|l| l.split('(').next().unwrap().to_owned())
+            .collect()
+    };
     let wire: Vec<String> = ON_THE_WIRE.iter().map(|o| o.replace('.', "")).collect();
-    assert_eq!(rpcs, wire);
+    assert_eq!(rpcs_of("Operations"), wire);
+    for (_, service, rpc) in ASKED_THE_OTHER_WAY {
+        assert_eq!(rpcs_of(service), [*rpc], "{service}");
+    }
     let entry = |op: &str| {
         OPERATIONS
             .iter()
@@ -3178,7 +3186,12 @@ fn the_list_of_operations_is_pinned() {
     let off: Vec<&str> = OPERATIONS
         .iter()
         .copied()
-        .filter(|e| !ON_THE_WIRE.iter().any(|op| entry(op) == Some(*e)))
+        .filter(|e| {
+            !ON_THE_WIRE
+                .iter()
+                .chain(ASKED_THE_OTHER_WAY.iter().map(|(op, _, _)| op))
+                .any(|op| entry(op) == Some(*e))
+        })
         .collect();
     assert_eq!(off, NOT_YET.iter().map(|(op, _)| *op).collect::<Vec<_>>());
 }

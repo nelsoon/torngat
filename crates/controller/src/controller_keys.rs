@@ -346,8 +346,13 @@ pub async fn clear(ctl: &Controller, caller: &Caller) -> Result<Cleared, NotGive
     }
     eligible(ctl, node).await?;
     boot_lists(ctl).await?;
-    // The stream of the node this identity admits, by its id (#181).
-    if after.node_uid.and_then(|u| ctl.boot_relay.stream_of(u)) != Some(stream) {
+    // The stream of the node this identity admits, by its id (#181), as the relay names it now:
+    // across the seam, only the relay call that carried the proof names one (#144 S2-6b).
+    let now = match after.node_uid {
+        Some(u) => ctl.boot_relay.stream_of(u).await,
+        None => None,
+    };
+    if now != Some(stream) {
         return Err(Refusal::ConnectionChanged.into());
     }
     confirm(ctl).await?;
@@ -1325,9 +1330,10 @@ mod tests {
             crate::boot::BootRelay::prove(&self.links, node, nonce)
         }
 
-        fn stream_of(&self, node: uuid::Uuid) -> Option<u64> {
-            let open = self.links.stream_of(node)?;
-            Some(if self.other { open + 1 } else { open })
+        fn stream_of(&self, node: uuid::Uuid) -> crate::boot::StreamFuture<'_> {
+            let open = self.links.stream_of(node);
+            let other = self.other;
+            Box::pin(async move { open.map(|o| if other { o + 1 } else { o }) })
         }
     }
 
@@ -1350,6 +1356,86 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         unmarked(&f).await;
         f.ctl.boot_relay = relay(false);
+        check_given(&f, pull(&f.ctl).await.unwrap());
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// The controller program's relay across the seam (#144 S2-6b), whose serving side is the
+    /// controller's own links: after the first proof it carries, once, the serving program is
+    /// started again (a newer relay call, on a connection of its own) before the proof's answer
+    /// is given back, that is between the proof and the check of its connection.
+    #[derive(Debug)]
+    struct Replaced {
+        relay: torngat_seam::relay::RelayOverSeam,
+        over: torngat_seam::testing::OverSocket,
+        links: crate::links::Links,
+        /// The first relay call's task, until it is replaced.
+        first: Mutex<Option<tokio::task::JoinHandle<Result<(), torngat_store::StoreError>>>>,
+    }
+
+    impl crate::boot::BootRelay for Replaced {
+        fn prove<'a>(&'a self, node: uuid::Uuid, nonce: &'a [u8]) -> crate::boot::RelayFuture<'a> {
+            Box::pin(async move {
+                let answer = crate::boot::BootRelay::prove(&self.relay, node, nonce).await;
+                let first = self.first.lock().unwrap().take();
+                if let Some(first) = first {
+                    let client = self.over.client().await;
+                    let links: Arc<dyn crate::boot::BootRelay> = Arc::new(self.links.clone());
+                    tokio::spawn(async move { client.serve_relay(links).await });
+                    // The first call ends once the newer one replaced it.
+                    assert!(matches!(first.await.unwrap(), Ok(())));
+                    while !self.relay.attached() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                answer
+            })
+        }
+
+        fn stream_of(&self, node: uuid::Uuid) -> crate::boot::StreamFuture<'_> {
+            crate::boot::BootRelay::stream_of(&self.relay, node)
+        }
+    }
+
+    /// #144 S2-6b, N4 (spec section 5; fails first: the relay's word on the stream did not
+    /// depend on which relay call carried the proof): the serving program started again between
+    /// the boot proof and check 9 gives no keys (`ConnectionChanged`), though the node's stream is
+    /// the same: a proof is bound to the relay call that carried it. The next attempt, whose proof
+    /// the newer call carries, gives them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relay_replaced_between_the_proof_and_the_check_gives_no_keys() {
+        let mut f = fixture().await;
+        let asked = serve_well(&f);
+        let over = torngat_seam::testing::over_socket(
+            torngat_seam::Seam::serving(f.ctl.store.clone(), None),
+            Arc::new(torngat_seam::testing::LeaderReads(f.ctl.store.clone())),
+            Arc::new(|_| None),
+            torngat_store::ClusterUid::from_bytes([1; 16]),
+            f.ca.cert_pem().to_owned(),
+        )
+        .await;
+        let client = over.seam.client().unwrap().clone();
+        let links: Arc<dyn crate::boot::BootRelay> = Arc::new(f.ctl.links.clone());
+        let first = tokio::spawn(async move { client.serve_relay(links).await });
+        let relay = over.relay();
+        while !relay.attached() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stream = f.ctl.links.stream_of(c2_uid());
+        f.ctl.boot_relay = Arc::new(Replaced {
+            relay,
+            over,
+            links: f.ctl.links.clone(),
+            first: Mutex::new(Some(first)),
+        });
+        refused(pull(&f.ctl).await, Refusal::ConnectionChanged);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            f.ctl.links.stream_of(c2_uid()),
+            stream,
+            "the node's stream unchanged"
+        );
+        unmarked(&f).await;
         check_given(&f, pull(&f.ctl).await.unwrap());
         assert_eq!(asked.load(Ordering::SeqCst), 2);
     }

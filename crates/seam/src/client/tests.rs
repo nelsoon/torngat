@@ -90,8 +90,8 @@ fn the_client_holds_no_store() {
         &["torngat_store::Store", "Store::", ".raft()"],
     );
     assert!(found.is_empty(), "{found:#?}");
-    // `mod.rs`, `watch.rs` and `operations.rs` (S2-5c).
-    assert_eq!(files, 3);
+    // `mod.rs`, `watch.rs`, `operations.rs` (S2-5c) and `relay.rs` (S2-6b).
+    assert_eq!(files, 4);
 }
 
 /// A view that does not convert is no view: the client then fails closed.
