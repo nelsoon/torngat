@@ -1315,6 +1315,14 @@ into it. The re-signing of the
 node's own certificate with the CA left the server certificates' renewer: it is a task of the
 controller program's own (`own_certs::OwnNode::run`, at start and hourly:
 `start_services_re_signs_its_node_s_certificate_at_start_and_hourly`).
+Since S2-6c `torngatd`'s `start_services` is two halves, still called one after the other in one
+process: the keys' half (`start_keys_side`: the store's checks, the platform key, the controller,
+the API's handle, `OwnNode` and its first re-signing) and the serving half (`start_serving_side`:
+uploads, the server certificates, the API's listeners, the control and join endpoints, the
+renewer, the clean-up of uploads), which is handed the serving value, the API's handle and the
+CA's certificate and names no store, no CA and no key (`the_serving_half_takes_a_handle_and_no_store`).
+The keys' side's tasks, the desk of the keys a leader needs and the node's report that it runs the
+services start once the serving half started. S2-6e makes the serving half a program of its own.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
