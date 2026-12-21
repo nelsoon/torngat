@@ -1382,6 +1382,7 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
         "",
         "--admin-key",
     );
+    // Since #257 an armoured argument is refused before parsing, with its own message.
     refused(
         &[
             rs,
@@ -1391,7 +1392,7 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
             "k2",
         ],
         "",
-        "administrator key",
+        common::ARMOUR_REFUSED,
     );
     refused(
         &with(&["--keep-standby", "k2"]),

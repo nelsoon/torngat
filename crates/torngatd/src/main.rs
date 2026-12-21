@@ -163,7 +163,8 @@ enum Cmd {
         /// `torngat admin-key new` made and printed on the administrator's own machine: the key
         /// the API takes, kept as `admin`. No secret is made or written here.
         // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
-        // the fingerprint check refuses without echoing it: clap would echo it whole.
+        // the fingerprint check refuses without echoing it: clap would echo it whole. `armoured`
+        // refuses armour first, before parsing; keep `allow_hyphen_values` for what it lets pass.
         #[arg(long, allow_hyphen_values = true)]
         admin_key: String,
         /// Whether nodes must hold their key in an attested TPM.
@@ -3140,7 +3141,23 @@ async fn by_roles<I, T, TF, E, EF, F, RF>(
     }
 }
 
+/// What `main` says when an argument holds PEM armour; it shows none of the argument.
+const ARMOUR_REFUSED: &str = "an argument holds PEM armour (five dashes): it is key text, not \
+     shown, and nothing was done. Give a file by its path, and a key by its fingerprint";
+
+/// Whether an argument holds PEM armour (`-----`): a key file pasted by mistake (#257). Looked at
+/// before parsing, so that no free text (a name, a host, a device) carries it into a message or a
+/// record. `torngatd`'s parser reads no `TORNGAT_` variable.
+fn armoured(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    args.into_iter()
+        .any(|a| a.to_string_lossy().contains("-----"))
+}
+
 fn main() -> std::process::ExitCode {
+    if armoured(std::env::args_os().skip(1)) {
+        eprintln!("error: {ARMOUR_REFUSED}");
+        return std::process::ExitCode::from(2);
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
