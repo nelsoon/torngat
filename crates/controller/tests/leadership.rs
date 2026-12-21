@@ -116,10 +116,12 @@ impl Three {
                 creds[&id].clone(),
                 roster.clone(),
             ));
-            let store = Store::open(dir.path(), id, config(), PeerNetwork::new(dialer))
+            let store = Store::open(dir.path(), id, config(), PeerNetwork::new(dialer.clone()))
                 .await
                 .unwrap();
-            let mut authority = Authority::new(store.clone(), uid, roster.clone());
+            // The replica's noted hand-overs, its dialer's, as `torngatd` wires them (#205 205-A).
+            let mut authority = Authority::new(store.clone(), uid, roster.clone())
+                .with_hand_overs(dialer.hand_overs().clone());
             if id != 1 {
                 authority = authority.with_bootstrap(Bootstrap {
                     leader: first.clone(),

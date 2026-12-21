@@ -112,6 +112,7 @@ use std::time::{Duration, Instant};
 pub use auth::{Authority, Bootstrap, Clock, Refusal};
 pub use members::{Kind, LeftOut, Member, Roster, StaticRoster};
 pub use stored::{StoredRoster, stored_level};
+pub use trust::HandOvers;
 pub use wired::{Wired, applied_own_addition_at_open, knows_voters};
 
 /// The peer protocol number of this release: the encoding of openraft 0.10.2's messages in
@@ -325,6 +326,13 @@ pub(crate) fn jitter_sample() -> u64 {
 /// takes any term on its listener from its named or introduced leader alone; every other caller is
 /// bounded.
 pub const MAX_TERM_JUMP: u64 = 1 << 20;
+/// Hand-overs a replica notes, one per ordering leader ([`HandOvers`], #205 205-A): a cluster
+/// has 3 or 5 voters; ids of removed voters age out.
+pub const MAX_HAND_OVERS_NOTED: usize = 8;
+/// How long a vote whose hand-over this replica has not noted waits for the leader's hand-over
+/// naming its candidate, before its claim is dropped and it is an ordinary vote (#205 205-A,
+/// owner's decision Q468 b): the vote can overtake the hand-over on another connection.
+pub const HAND_OVER_WAIT: Duration = Duration::from_millis(150);
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// HTTP/2 keepalive of a connection between members, the same as the seam's

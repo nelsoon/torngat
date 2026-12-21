@@ -7,6 +7,7 @@
 mod api_cert;
 mod append;
 mod cluster;
+mod hand_over;
 mod keys;
 mod known_answers;
 mod leader;
@@ -331,7 +332,10 @@ impl Cluster {
         )
         .await
         .unwrap();
-        let mut authority = self.authority(&store);
+        // The replica's noted hand-overs, its dialer's: as `Wired::authority` gives them.
+        let mut authority = self
+            .authority(&store)
+            .with_hand_overs(dialer.hand_overs().clone());
         if let Some(b) = bootstrap {
             authority = authority.with_bootstrap(b);
         }

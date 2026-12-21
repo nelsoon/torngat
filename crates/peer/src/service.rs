@@ -31,7 +31,7 @@ use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 use crate::auth::{Authority, Call, Caller, Refusal};
 use crate::conn::PeerConnectInfo;
 use crate::listen::Stats;
-use crate::{Form, Limits, LogLimit, Who};
+use crate::{Form, HAND_OVER_WAIT, Limits, LogLimit, Who};
 
 /// Length of a read index request's nonce.
 pub(crate) const NONCE_LEN: usize = 16;
@@ -294,26 +294,61 @@ impl PeerService {
         req: Request<RaftRequest>,
         pre: bool,
     ) -> Result<Response<RaftReply>, Status> {
-        let (caller, protocol, rpc) =
+        let (caller, protocol, mut rpc) =
             self.election(req, |r: &VoteRequest<TypeConfig>| &r.vote, false)?;
         let answer = if pre {
             self.raft().pre_vote(rpc).await
         } else {
+            self.claim(&caller, &mut rpc).await;
             self.raft().vote(rpc).await
         }
         .map_err(|e| raft_status(&self.log, &caller, e))?;
         self.reply(&caller, protocol, &answer)
     }
 
+    /// A vote's claim of a hand-over (#205 205-A), kept only when this replica has noted the
+    /// hand-over of exactly that leader's vote to the caller, now or within [`HAND_OVER_WAIT`]
+    /// (the vote can overtake the hand-over); else dropped, and the vote is an ordinary one, which
+    /// the lease judges. The wait holds no lock and nothing of Raft's, and ends with the call.
+    /// Not called for a pre-vote, whose claim openraft ignores.
+    async fn claim(&self, caller: &Caller, rpc: &mut VoteRequest<TypeConfig>) {
+        let Some(from) = &rpc.leadership_transfer_from else {
+            return;
+        };
+        if self
+            .authority
+            .hand_overs()
+            .wait_ordered(from, caller.id, HAND_OVER_WAIT)
+            .await
+        {
+            return;
+        }
+        rpc.leadership_transfer_from = None;
+        self.stats
+            .unordered_transfers
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(held) = self.log.due("unordered hand-over", Who::Member(caller.id)) {
+            tracing::info!(
+                member = caller.id,
+                held,
+                "a vote claimed a hand-over not noted here: taken as an ordinary vote"
+            );
+        }
+    }
+
     /// A leader's hand-over, which openraft broadcasts to every voter: each one that holds this
     /// leader's vote (openraft acts only then, and the vote names the caller) stops honouring the
-    /// leader's lease, and the one named campaigns.
+    /// leader's lease, and the one named campaigns. Noted first ([`crate::trust::HandOvers`]):
+    /// the named member's vote may claim it.
     async fn hand_over(&self, req: Request<RaftRequest>) -> Result<Response<RaftReply>, Status> {
         let (caller, protocol, rpc) = self.election(
             req,
             |r: &TransferLeaderRequest<TypeConfig>| r.from_leader(),
             true,
         )?;
+        self.authority
+            .hand_overs()
+            .note(*rpc.from_leader(), *rpc.to_node_id());
         self.stats.transfers_handled.fetch_add(1, Ordering::Relaxed);
         let answer = self
             .raft()

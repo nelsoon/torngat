@@ -268,6 +268,11 @@ impl RaftNetworkV2<TypeConfig> for PeerConn {
         req: TransferLeaderRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<TypeConfig>, RpcError> {
+        // Noted before it is sent: the member named campaigns as soon as it has it, and this
+        // leader, which never receives its own broadcast, takes that vote's claim only noted.
+        self.dialer
+            .hand_overs()
+            .note(*req.from_leader(), *req.to_node_id());
         Ok(self
             .call(Call::TransferLeader, &req, &option)
             .await

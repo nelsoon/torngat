@@ -22,6 +22,7 @@ use torngat_proto::peer::v1::Envelope;
 use torngat_store::{ClusterUid, NodeId};
 
 use crate::members::{Member, Records, Roster};
+use crate::trust::HandOvers;
 use crate::{
     CONNECT_TIMEOUT, DIAL_CONNECTION_AGE, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT,
     Limits, LogLimit, Protocol, RENEW_RETRY, Who,
@@ -97,6 +98,8 @@ pub struct Dialer {
     #[cfg(test)]
     renew_delay: Duration,
     term_jump: u64,
+    /// The replica's noted hand-overs, shared with its listeners ([`Dialer::hand_overs`]).
+    hand_overs: Arc<HandOvers>,
 }
 
 impl std::fmt::Debug for Dialer {
@@ -130,6 +133,7 @@ impl Dialer {
             #[cfg(test)]
             renew_delay: Duration::ZERO,
             term_jump: Limits::DEFAULT.term_jump,
+            hand_overs: Arc::default(),
         }
     }
 
@@ -185,6 +189,12 @@ impl Dialer {
     pub fn with_protocol(mut self, protocol: Protocol) -> Self {
         self.protocol = protocol;
         self
+    }
+
+    /// The replica's noted hand-overs (#205 205-A): its own, noted as they are sent, and those its
+    /// listeners take ([`crate::Authority::with_hand_overs`]).
+    pub fn hand_overs(&self) -> &Arc<HandOvers> {
+        &self.hand_overs
     }
 
     pub fn protocol(&self) -> &Protocol {

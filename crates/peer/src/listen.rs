@@ -97,6 +97,9 @@ pub struct Stats {
     pub snapshots_started: AtomicU64,
     /// Leader hand-overs passed to Raft.
     pub transfers_handled: AtomicU64,
+    /// Votes whose claim of a hand-over was not noted here within [`crate::HAND_OVER_WAIT`]: the
+    /// claim dropped, each was taken as an ordinary vote (#205 205-A).
+    pub unordered_transfers: AtomicU64,
     /// Calls refused by their handler (their envelope, their body, their bounds).
     pub refused_in_handlers: AtomicU64,
     last_handshake_error: Mutex<Option<String>>,

@@ -34,6 +34,8 @@ torngat-proto = { path = "../proto" }
 
 [dev-dependencies]
 tokio = { version = "1.35", features = ["test-util"] }
+# The tests' fake controller serves over TLS (`src/fake.rs`).
+tonic = { version = "0.14", default-features = false, features = ["transport", "channel", "router", "tls-aws-lc"] }
 
 [lints]
 workspace = true
