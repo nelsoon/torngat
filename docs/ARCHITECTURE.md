@@ -1322,7 +1322,10 @@ uploads, the server certificates, the API's listeners, the control and join endp
 renewer, the clean-up of uploads), which is handed the serving value, the API's handle and the
 CA's certificate and names no store, no CA and no key (`the_serving_half_takes_a_handle_and_no_store`).
 The keys' side's tasks, the desk of the keys a leader needs and the node's report that it runs the
-services start once the serving half started. S2-6e makes the serving half a program of its own.
+services start once the serving half started. The hand does not show the serving value's
+in-memory tables, `live` and `links`, shared with the keys' side's `Sched`, boot relay and desk:
+S2-6e replaces them (liveness: S2-8's socket; links: S2-6b's `Relay`). S2-6e makes the serving
+half a program of its own.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
