@@ -521,6 +521,18 @@ impl Seam {
         self
     }
 
+    /// This handle, serving the controller on node `node` ([`Seam::node`]: the node the API and
+    /// the operations refuse to remove or to make a renewal token for), with the operations it was
+    /// given, shared with the handle it was made from: the controller program's serving socket
+    /// serves its own handle so, with its node (#144 S2-6d). In the second form the handle is
+    /// returned unchanged: its node is the server's.
+    pub fn with_node(mut self, node: Name) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.node = Some(node);
+        }
+        self
+    }
+
     /// This handle, with the controller program's operation that uses the platform key
     /// (`torngat_controller`'s, given by `Controller::new`). Without it, `Volume.Key` is refused
     /// ([`OpError::Unimplemented`]). In the second form the handle is returned unchanged.

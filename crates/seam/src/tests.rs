@@ -727,6 +727,24 @@ async fn gone(store: &Store) -> bool {
     all
 }
 
+/// `Seam::with_node` (#144 S2-6d): a handle made without a node and given one later refuses to
+/// remove that node or to make a renewal token for it, as one made with it does, and keeps the
+/// operations it was given; the handle it was made from keeps no node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_given_its_node_later_refuses_it_as_one_made_with_it() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    removable(&store, Uuid::new_v4()).await;
+    let without = Seam::serving(store.clone(), None);
+    let own = without.clone().with_node(n("n1"));
+    assert_eq!(own.node(), Some(&n("n1")));
+    assert_eq!(without.node(), None);
+    assert!(matches!(
+        own.remove_node(&n("n1")).await,
+        Err(OpError::Refused(_))
+    ));
+}
+
 /// `Node.Remove` (Q323 a, Q332 a): refused for the controller's own node, for a node that is not
 /// decommissioned and while anything is on it (a pool, a removal of `compute` not over), nothing
 /// written; then the identity, the boot record, the record and the removal record go in one

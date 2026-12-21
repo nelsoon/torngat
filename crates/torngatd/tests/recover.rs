@@ -1928,3 +1928,167 @@ impl Running {
         (text[9..12].parse().unwrap(), text)
     }
 }
+/// `torngatd run --controller-child` on `data` (the test form: its controller program binds the
+/// seam's sockets in `<its directory>.seam`), its log gathered as it comes; and its control
+/// endpoint's address.
+fn run_logged(data: &Path) -> (std::process::Child, Arc<std::sync::Mutex<String>>, String) {
+    let addr = || free().to_string();
+    let (api, control, join, api_tls) = (addr(), addr(), addr(), addr());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["run", "--controller-child", "--api", &api])
+        .args([
+            "--control",
+            &control,
+            "--join",
+            &join,
+            "--api-tls",
+            &api_tls,
+        ])
+        .arg("--data")
+        .arg(data)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = Arc::new(std::sync::Mutex::new(String::new()));
+    let mut stderr = child.stderr.take().unwrap();
+    let kept = log.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            kept.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    (child, log, control)
+}
+
+/// #144 S2-6d (spec-144-s2-6 3.1, 3.7): the controller program binds the seam's two sockets
+/// (mode 0660, each in its directory of mode 2750) once its keys' side started, and none while
+/// its start waits on the cluster (a voter whose two others are lost: no leader). The test form:
+/// both in the directory beside the controller's, for the test's user.
+#[test]
+fn the_controller_program_serves_its_two_sockets_once_its_keys_side_started() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let sockets = |data: &Path| {
+        let seam = common::ctl(data).with_extension("seam");
+        ["serve", "schedule"].map(|d| (seam.join(d), seam.join(d).join("seam.sock")))
+    };
+    // A start that waits: no socket, the directories made or not.
+    let lost = Lost::new();
+    let (mut child, log, _) = run_logged(&lost.data);
+    let end = Instant::now() + Duration::from_secs(60);
+    while !log
+        .lock()
+        .unwrap()
+        .contains("the controller's services cannot start")
+    {
+        assert!(child.try_wait().unwrap().is_none(), "torngatd run ended");
+        assert!(Instant::now() < end, "{}", log.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    for (_, socket) in sockets(&lost.data) {
+        assert!(
+            std::fs::symlink_metadata(&socket).is_err(),
+            "{} while the start waits",
+            socket.display()
+        );
+    }
+    common::stop(&mut child);
+
+    // A first controller: both once its services started (its control endpoint listens after).
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("n1");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+        "--admin-key",
+        &KEY.1,
+    ];
+    let (ok, out) = said(&torngatd(&init, &data, ""));
+    assert!(ok, "{out}");
+    let (mut child, log, control) = run_logged(&data);
+    let end = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect(&control).is_err() {
+        assert!(child.try_wait().unwrap().is_none(), "torngatd run ended");
+        assert!(Instant::now() < end, "{}", log.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for (dir, socket) in sockets(&data) {
+        let d = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(d.is_dir());
+        assert_eq!(d.permissions().mode() & 0o7777, 0o2750, "{}", dir.display());
+        let s = std::fs::symlink_metadata(&socket).unwrap();
+        assert!(s.file_type().is_socket(), "{}", socket.display());
+        assert_eq!(
+            s.permissions().mode() & 0o777,
+            0o660,
+            "{}",
+            socket.display()
+        );
+    }
+    // Which handle each socket serves: the serving socket the controller's own, which signs and
+    // knows this node (its own node's removal refused); the scheduling socket the scheduling
+    // code's, whose caller may not make an operation (refused by the server's gate before it
+    // reaches the handle, which the client sees as no answer). Each refuses the other caller.
+    let [(_, serve), (_, schedule)] = sockets(&data);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        use torngat_seam::client::{Client, Config, ConnectError, Fault};
+        use torngat_seam::{Caller, OpError};
+        use torngat_store::StoreError;
+        let at = |path: &PathBuf, caller| Config {
+            path: path.clone(),
+            server_uid: rustix::process::geteuid().as_raw(),
+            caller,
+        };
+        let serving = Client::connect(at(&serve, Caller::Serving)).await.unwrap();
+        assert_eq!(serving.caller(), Caller::Serving);
+        assert!(serving.signs(), "the serving socket's handle signs");
+        let own = Name::new("n1").unwrap();
+        assert_eq!(serving.node(), Some(&own));
+        let removed = serving.remove_node(&own).await;
+        assert!(matches!(removed, Err(OpError::Refused(_))), "{removed:?}");
+        let backup = torngat_seam::Seam::connected(serving.clone())
+            .make_backup()
+            .await;
+        assert!(
+            backup.is_ok(),
+            "the serving socket's handle has the backup: {:?}",
+            backup.err()
+        );
+        let scheduling = Client::connect(at(&schedule, Caller::Scheduling))
+            .await
+            .unwrap();
+        assert_eq!(scheduling.caller(), Caller::Scheduling);
+        assert!(!scheduling.signs());
+        let removed = scheduling.remove_node(&own).await;
+        assert!(
+            matches!(removed, Err(OpError::Store(StoreError::Unavailable))),
+            "{removed:?}"
+        );
+        for (path, caller) in [(&serve, Caller::Scheduling), (&schedule, Caller::Serving)] {
+            let other = Client::connect(at(path, caller)).await;
+            assert!(
+                matches!(other, Err(ConnectError::Fault(Fault::OtherCaller))),
+                "{} as {caller:?}: {other:?}",
+                path.display()
+            );
+        }
+    });
+    // Not checked after the stop: in the child form the program ends at once with its agent
+    // (`--with-parent`), as by a crash, and leaves its sockets' files, which its next bind
+    // replaces; a server's own stop removes its file (`crates/seam`, and `split.rs`'s
+    // external form).
+    common::stop(&mut child);
+}

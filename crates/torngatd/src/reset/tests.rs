@@ -1736,6 +1736,10 @@ async fn a_controller_member_removed_while_stopped_is_held_without_evidence_and_
         at,
         &opened,
         &Default::default(),
+        (
+            &crate::seam_sockets::SeamAt::Test(d.join("seam")),
+            torngat_seam::server::Program::new(torngat_seam::Mode::Services),
+        ),
     )
     .await;
     let after = match &started {
