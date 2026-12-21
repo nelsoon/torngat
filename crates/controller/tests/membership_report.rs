@@ -224,11 +224,14 @@ async fn register(cfg: &AgentConfig, status: serde_json::Value) {
 /// leaves no time. The same report again keeps its time and writes nothing, until an
 /// administrator ends a wait of the node (a mark `forced` or `forgotten` at or after that time):
 /// then it is stamped again (one write), and kept again after that. A stored time ahead of the
-/// registration's arrival is stamped again too (owner's decision Q127 b).
+/// registration's arrival is stamped again too (owner's decision Q127 b). Without the
+/// controller's passes: n1's member is removed here by hand, with a report holding nothing and no
+/// pinned key, so the leader's removal pass would end its wait itself (`never_joined`) if it ran
+/// before the administrator's end below (#139).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn register_stamps_when_it_stores_the_report() {
     use torngat_api::node::MemberState::{Adding, Removed, Removing};
-    let e = env(Vec::new(), false).await;
+    let e = common::env_with(Vec::new(), false, false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let key = torngat_controller::keys::node(&n("n1")).unwrap();
     let revision = async || e.store.get(&key).await.unwrap().unwrap().revision;
