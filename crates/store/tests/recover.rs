@@ -202,11 +202,40 @@ async fn a_forced_copy_leads_alone_and_applies_its_tail() {
     stop(&stores).await;
 
     // Without the forced entry, a copy of the survivor alone never leads (it is one of three).
+    // It restores its committed vote: it first names the lost leader (`known_leader` is that
+    // one), until the leader's lease and an election timeout have passed (about 2.2 s), then
+    // campaigns a term up and names none. On a loaded machine that took more than 3 s (#139:
+    // `Some(1)`, the lost leader): the copy is watched until it has campaigned, and for 3 s at
+    // least, and it never leads meanwhile.
     let unforced = copy_of(dirs[survivor as usize - 1].path());
+    let restored = summary(unforced.path()).await.unwrap().vote.unwrap().term;
     let alone = Store::open(unforced.path(), survivor, default_config(), NoNetwork)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let watched = Instant::now();
+    loop {
+        let m = alone.raft().metrics().borrow_watched().clone();
+        let seen = || {
+            format!(
+                "state {:?}, leader {:?}, vote {}; survivor {survivor}, lost leader {leader}",
+                m.state, m.current_leader, m.vote
+            )
+        };
+        assert!(
+            m.state != openraft::ServerState::Leader && m.current_leader != Some(survivor),
+            "an unforced copy led alone: {}",
+            seen()
+        );
+        if m.current_term > restored && watched.elapsed() >= Duration::from_secs(3) {
+            break;
+        }
+        assert!(
+            watched.elapsed() < Duration::from_secs(30),
+            "an unforced copy never campaigned: {}",
+            seen()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(alone.known_leader(), None, "an unforced copy led alone");
     alone.shutdown().await.unwrap();
 
