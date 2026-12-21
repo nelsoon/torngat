@@ -180,6 +180,15 @@ impl Conn {
         }
     }
 
+    /// Whether no call, watch, view, relay or state runs on it (its caller's `bounds` all free).
+    fn idle(&self, bounds: Bounds) -> bool {
+        self.calls.available_permits() == bounds.calls_in_flight
+            && self.watches.available_permits() == bounds.watches
+            && self.views.available_permits() == bounds.views
+            && self.relays.available_permits() == crate::bounds::RELAYS
+            && self.states.available_permits() == crate::bounds::STATES
+    }
+
     /// Cuts the connection: what it sends and receives ends now, whatever it was doing.
     fn cut(&self) {
         let _ = self.socket.shutdown(std::net::Shutdown::Both);
@@ -198,6 +207,44 @@ fn cut_all(conns: &Conns) {
     );
     for c in all.iter().filter_map(std::sync::Weak::upgrade) {
         c.cut();
+    }
+}
+
+/// Once the server stops: how long a connection has to close by itself (HTTP/2's own end) before
+/// it is cut for being idle ([`cut_idle`]).
+const IDLE_GRACE: Duration = Duration::from_secs(1);
+
+/// How often the connections are looked at then.
+const IDLE_LOOK: Duration = Duration::from_millis(100);
+
+/// After [`IDLE_GRACE`], cuts each connection of `conns` with no call running at two looks in a
+/// row (#144 S2-6e), so that a client that keeps its connection open and does nothing does not
+/// hold the stop for the whole of [`CALL_WITHIN`]. A full reading's place (`readings`) is the
+/// socket's: while one is in flight, no connection is taken as idle. For ever.
+async fn cut_idle(conns: Conns, bounds: Bounds, readings: Arc<Semaphore>) {
+    tokio::time::sleep(IDLE_GRACE).await;
+    let mut before: Vec<std::sync::Weak<Conn>> = Vec::new();
+    loop {
+        let idle: Vec<_> = if readings.available_permits() == bounds.full_readings {
+            conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|c| c.upgrade().is_some_and(|c| c.idle(bounds)))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for c in &idle {
+            if before.iter().any(|b| b.ptr_eq(c))
+                && let Some(c) = c.upgrade()
+            {
+                c.cut();
+            }
+        }
+        before = idle;
+        tokio::time::sleep(IDLE_LOOK).await;
     }
 }
 
@@ -496,7 +543,8 @@ impl Server {
     /// Serves `socket` until `stop` completes; then it takes no more calls, ends its watches
     /// (`watch_lagged`: list again) and views, lets the calls in flight end and waits for the
     /// writes and operations still running (also those whose caller went away), all within its
-    /// grace of [`CALL_WITHIN`]; then it cuts every connection still open, removes its socket's
+    /// grace of [`CALL_WITHIN`], cutting a connection with no call running after a second
+    /// (`cut_idle`); then it cuts every connection still open, removes its socket's
     /// file (if it is still this server's), and returns. A write cut then is an unknown outcome
     /// to its client. A write or an operation still running past the grace is logged with their
     /// number and left to end on its own: the store must outlive `serve` (S2-6 stops the server
@@ -517,6 +565,7 @@ impl Server {
         let bounds = self.bounds;
         let bound = socket.bound();
         let running = self.running.clone();
+        let readings = self.readings.clone();
         let shared = Arc::new(self);
         let stopping = shared.clone();
         let conns = shared.conns.clone();
@@ -565,9 +614,10 @@ impl Server {
         let until = tokio::time::Instant::now() + grace;
         let served = match ended {
             Some(r) => r,
-            None => tokio::time::timeout_at(until, &mut serve)
-                .await
-                .unwrap_or(Ok(())),
+            None => tokio::select! {
+                r = tokio::time::timeout_at(until, &mut serve) => r.unwrap_or(Ok(())),
+                () = cut_idle(conns.clone(), bounds, readings) => Ok(()),
+            },
         };
         const {
             assert!(
