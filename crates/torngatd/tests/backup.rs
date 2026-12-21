@@ -1368,6 +1368,11 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
         said.contains("The old store names another controller: k7 (member 7). On it, stop it"),
         "{said}"
     );
+    // The answer is piped (no echoed newline): the note still starts its own line (Q518 a).
+    assert!(
+        said.contains("Type yes: \nThe old store names another controller"),
+        "{said}"
+    );
     assert_eq!(node_json(&a)["member"]["id"], json(2), "{said}");
 }
 
