@@ -44,11 +44,14 @@ package torngat.heard.v1;
 // Up (`Says`): the scheduler's state, after each `opened` and at each change. More than 20 a
 // second end the call (`RESOURCE_EXHAUSTED`); one over its bound ends it too. A state that fails
 // the serving program's checks (a reason that is not a lowercase token of at most 64
-// characters, a time more than 5 s ahead of its clock) is dropped and the call goes on.
+// characters, a time before the Unix epoch or more than 5 s ahead of its clock) is dropped and
+// the call goes on.
 //
-// The reader: a message whose `sent` is more than 2 s old when it is read, or more than 100 ms
-// ahead of its clock, or no message for 2 s, ends the call on its side; it opens a new one, and
-// counts nothing heard before that new call's `opened`.
+// The reader: a message whose `sent` is more than 2 s old when it is read, a `sent` or a node's
+// `heard` more than 100 ms ahead of its clock (checked before anything is merged), or no message
+// for 2 s, ends the call on its side; it opens a new one, and counts nothing heard before that
+// new call's `opened`. Once its last message is more than 2 s old it cannot tell, also before it
+// reads again.
 service Heard {
   rpc Listen(stream Says) returns (stream Hears);
 }
@@ -76,7 +79,8 @@ message Nodes {
 message Node {
   // The node's id (its uid): 16 bytes.
   bytes id = 1;
-  // When the serving program last heard it: a stamp of the monotonic clock, in nanoseconds.
+  // When the serving program last heard it: a stamp of the monotonic clock, in nanoseconds; not
+  // ahead of the reader's clock.
   uint64 heard = 2;
 }
 
@@ -99,6 +103,6 @@ message State {
 message Paused {
   // A lowercase token of at most 64 characters (`waiting_for_nodes`, `store_unanswered`).
   string reason = 1;
-  // Since when, on the wall clock: milliseconds since the Unix epoch.
+  // Since when, on the wall clock: milliseconds since the Unix epoch, not negative.
   int64 since_unix_ms = 2;
 }

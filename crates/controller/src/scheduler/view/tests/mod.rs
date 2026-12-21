@@ -1731,7 +1731,9 @@ async fn the_hold_counts_from_the_liveness_source_s_opening_over(over: crate::Ov
     let mut ctl = controller_of(st).with_placement_hold(HOLD);
     put_node(&ctl, "n1", 1024, false).await;
     put_instance(&ctl, "a", instance("a", None, &[])).await;
-    let t0 = Instant::now();
+    // 2 s back, so that no heartbeat of the test is ahead of the real clock (the liveness stream
+    // refuses one).
+    let t0 = Instant::now() - s(2);
     let source = crate::TestSource::new(over, &ctl.live, Some(t0)).await;
     ctl.sched.live = source.heard();
     assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0);
@@ -1804,7 +1806,9 @@ async fn a_liveness_source_that_cannot_tell_holds_placements_and_writes_no_offli
     let mut ctl = controller_of(st).with_placement_hold(HOLD);
     put_node(&ctl, "n1", 1024, false).await;
     put_instance(&ctl, "a", instance("a", None, &[])).await;
-    let t0 = Instant::now();
+    // 62 s back, so that no heartbeat of the test is ahead of the real clock (the liveness stream
+    // refuses one).
+    let t0 = Instant::now() - s(62);
     ctl.live.touch_at(node_uid("n1"), t0);
     let source = crate::TestSource::new(over, &ctl.live, None).await;
     ctl.sched.live = source.heard();

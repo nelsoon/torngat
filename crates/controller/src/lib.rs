@@ -883,13 +883,15 @@ mod led_tests {
         );
         until(|| listener.since().is_some()).await;
         ctl.sched.live = Arc::new(Streamed(listener.clone()));
-        first.touch_at(uid, at(3590));
-        until(|| listener.last_heard(uid) == Some(at(3590))).await;
+        // Heard now, just after 0 (the stream refuses a time ahead of the reader's clock).
+        let heard = Instant::now();
+        first.touch_at(uid, heard);
+        until(|| listener.last_heard(uid) == Some(heard)).await;
         let clock = Mutex::new(t0);
         let now = || *clock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut rounds = sched::Rounds::default();
-        // Led from 0; the node heard at 3,590 s. The ticks are at least the pass's 5 s apart.
-        for (secs, want) in [(0, Online), (3595, Online)] {
+        // Led from 0; the node heard just after it. The ticks are at least the pass's 5 s apart.
+        for (secs, want) in [(0, Online), (55, Online)] {
             *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
             sched::tick(&ctl.sched, &mut rounds, &now).await;
             assert_eq!(state().await, want, "{secs} s");
@@ -908,6 +910,138 @@ mod led_tests {
             assert_eq!(state().await, want, "{secs} s");
         }
         s.shutdown().await.unwrap();
+    }
+
+    /// A liveness source that breaks at the `reads`-th read of a node's time: from that read on
+    /// its table is `after` and its opening `opening` (`None`: it cannot tell).
+    #[derive(Debug)]
+    struct BreaksAt {
+        before: Liveness,
+        opened: Instant,
+        after: Liveness,
+        opening: Option<Instant>,
+        reads: usize,
+        read: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BreaksAt {
+        fn broken(&self) -> bool {
+            self.read.load(std::sync::atomic::Ordering::SeqCst) >= self.reads
+        }
+    }
+
+    impl Heard for BreaksAt {
+        fn is_live(&self, node: Uuid) -> bool {
+            if self.broken() {
+                self.after.is_live(node)
+            } else {
+                self.before.is_live(node)
+            }
+        }
+
+        fn last_heard(&self, node: Uuid) -> Option<Instant> {
+            self.read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.broken() {
+                self.after.last_heard(node)
+            } else {
+                self.before.last_heard(node)
+            }
+        }
+
+        fn since(&self) -> Option<Instant> {
+            if self.broken() {
+                self.opening
+            } else {
+                Some(self.opened)
+            }
+        }
+    }
+
+    /// One reachability pass, the lead and the source since `t0`, at 120 s, over two active
+    /// `online` nodes both heard at 110 s, the source breaking between them into `after` and
+    /// `opening`: what it wrote, and the second node's state.
+    async fn a_pass_across_a_break(
+        after: impl FnOnce(Uuid, Instant) -> (Liveness, Option<Instant>),
+    ) -> (usize, torngat_api::node::ReachabilityState) {
+        use torngat_api::node::Node;
+        let (_dir, s) = crate::node_index::tests::store().await;
+        let mut ctl = Controller::new(
+            s.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let t0 = Instant::now();
+        let before = Liveness::default();
+        let mut uids = Vec::new();
+        for name in ["n1", "n2"] {
+            let uid = Uuid::now_v7();
+            uids.push(uid);
+            let key = keys::node(&torngat_api::Name::new(name).unwrap()).unwrap();
+            let node = serde_json::json!({"metadata": {"name": name, "scope": {"kind": "platform"}, "uid": uid},
+                "spec": {"roles": []},
+                "status": {"phase": "active",
+                           "reachability": {"state": "online", "since": "2026-12-14T10:00:00Z"}}});
+            s.put(
+                key,
+                serde_json::to_vec(&node).unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+            before.touch_at(uid, t0 + Duration::from_secs(110));
+        }
+        let (after, opening) = after(uids[0], t0);
+        ctl.sched.live = Arc::new(BreaksAt {
+            before,
+            opened: t0,
+            after,
+            opening,
+            reads: 2,
+            read: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let now = (
+            t0 + Duration::from_secs(120),
+            time::OffsetDateTime::now_utc(),
+        );
+        let written = reachability::reachability_once(&ctl.sched, t0, now)
+            .await
+            .unwrap();
+        let key = keys::node(&torngat_api::Name::new("n2").unwrap()).unwrap();
+        let v = s.get(&key).await.unwrap().unwrap();
+        let n2: Node = serde_json::from_slice(&v.value).unwrap();
+        s.shutdown().await.unwrap();
+        (written, n2.status.reachability.unwrap().state)
+    }
+
+    /// #144 S2-8a round 1 (fails first while the pass read the source's opening once, before it
+    /// awaited the store: the second node, read from the empty table after the break, was written
+    /// `offline`): a source that cannot tell from between two nodes ends the pass; nothing is
+    /// written after the break.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_that_goes_blind_during_the_pass_ends_it() {
+        let (written, n2) = a_pass_across_a_break(|_, _| (Liveness::default(), None)).await;
+        assert_eq!(written, 0);
+        assert_eq!(n2, torngat_api::node::ReachabilityState::Online);
+    }
+
+    /// #144 S2-8a round 1 (fails first as above): a source that opened again between two nodes,
+    /// on a table that heard only the first, ends the pass; nothing is written after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_that_opens_again_during_the_pass_ends_it() {
+        let (written, n2) = a_pass_across_a_break(|n1, t0| {
+            let after = Liveness::default();
+            after.touch_at(n1, t0 + Duration::from_secs(116));
+            (after, Some(t0 + Duration::from_secs(115)))
+        })
+        .await;
+        assert_eq!(written, 0);
+        assert_eq!(n2, torngat_api::node::ReachabilityState::Online);
+    }
+
+    /// #144 S2-8a round 1: the liveness stream's client holds as many nodes as this controller
+    /// remembers per node elsewhere.
+    #[test]
+    fn the_streamed_table_is_bounded_as_the_write_budget() {
+        assert_eq!(torngat_seam::heard::MAX_TABLE, write_budget::MAX_NODES);
     }
 }
 

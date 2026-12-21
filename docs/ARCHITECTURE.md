@@ -1655,14 +1655,18 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   5 s ends the call (the client's windows are 64 KiB). Up the same call the scheduling program
   sends its scheduler's state after each `opened` and at each change, at most ten a second; the
   serving program checks it as input (a lowercase token of at most 64 characters, a time not
-  more than 5 s ahead of its clock; else dropped and warned once a minute), ends the call past
-  20 a second, and shows what passed in its `SchedulerStatusHandle` while the call lives (Q524 a).
+  before 1970 nor more than 5 s ahead of its clock; else dropped and warned once a minute), ends
+  the call past 20 a second, and shows what passed in its `SchedulerStatusHandle` while the call
+  lives and until a newer call attaches (Q524 a).
   The client (`torngat_seam::heard::Listener`, the `Streamed` source of `Heard` in the
   controller crate) cannot tell (`since` `None`, no node heard) without a call or before its
   `opened`; at `opened` it takes the table whole and its opening is that moment on its own
-  clock, later after every gap; a batch sent more than 2 s before it is read or more than
-  100 ms ahead of its clock, or 2 s without a message, breaks the call, and it calls again
-  (100 ms to 2 s apart).
+  clock, later after every gap; a batch sent more than 2 s before it is read, a batch sent or a
+  node heard more than 100 ms ahead of its clock, a table of more than 65,536 nodes, or 2 s
+  without a message, breaks the call, and it calls again (100 ms to 2 s apart). Once its last
+  message is more than 2 s old it cannot tell, also before its reader runs. The reachability
+  pass reads each node's time before the source's opening and ends once that opening is not the
+  one it counts from.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
   scheduling program: systemd restarts it, and the node's status and the log show the fault

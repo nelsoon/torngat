@@ -16,7 +16,7 @@ use torngat_proto::heard::{
 };
 use uuid::Uuid;
 
-use super::{Ended, Fault, STATE_EVERY, TIMING, Timing, instant, to_wire};
+use super::{Ended, Fault, MAX_TABLE, STATE_EVERY, TIMING, Timing, instant, to_wire};
 use crate::SchedulerStatusHandle;
 use crate::server::RELEASE;
 use crate::wire::Wire;
@@ -41,18 +41,36 @@ struct Seen {
     opened: Option<Instant>,
     /// The last opening, also of a call that ended: the next one is later.
     last: Option<Instant>,
+    /// When the last message of the call open was taken, on the real clock.
+    taken: Option<Instant>,
     heard: HashMap<Uuid, Instant>,
+}
+
+impl Seen {
+    /// It cannot tell: no opening, no node heard.
+    fn blind(&mut self) {
+        self.opened = None;
+        self.heard.clear();
+    }
 }
 
 #[derive(Debug)]
 struct Shared {
     seen: Mutex<Seen>,
     ended: tokio::sync::watch::Sender<Option<Ended>>,
+    /// [`Timing::stale_after`].
+    stale_after: Duration,
 }
 
 impl Shared {
+    /// What it heard, made blind first if the call's last message is stale: a program that was
+    /// not run for a while cannot tell before its reader breaks the call.
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
-        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.opened.is_some() && seen.taken.is_none_or(|t| t.elapsed() > self.stale_after) {
+            seen.blind();
+        }
+        seen
     }
 
     /// A call's table is whole: it is the table, opened at `at` (later than the last opening).
@@ -65,29 +83,42 @@ impl Shared {
         *seen = Seen {
             opened: Some(at),
             last: Some(at),
+            taken: Some(Instant::now()),
             heard: table,
         };
     }
 
-    /// A batch of the call open, merged.
-    fn merge(&self, nodes: Vec<(Uuid, Instant)>) {
-        merge(&mut self.seen().heard, nodes);
+    /// A batch of the call open, merged; `false` if it can no longer tell (the call is stale) or
+    /// the table would hold more than [`MAX_TABLE`] nodes: the call ends.
+    fn merge(&self, nodes: Vec<(Uuid, Instant)>) -> bool {
+        let mut seen = self.seen();
+        if seen.opened.is_none() || !merge(&mut seen.heard, nodes) {
+            return false;
+        }
+        seen.taken = Some(Instant::now());
+        true
     }
 
     /// No call is open: it cannot tell.
     fn blind(&self) {
-        let mut seen = self.seen();
-        seen.opened = None;
-        seen.heard.clear();
+        self.seen().blind();
     }
 }
 
-/// `nodes` merged into `table`: each node's later time.
-fn merge(table: &mut HashMap<Uuid, Instant>, nodes: Vec<(Uuid, Instant)>) {
+/// `nodes` merged into `table`: each node's later time; `false` once it holds more than
+/// [`MAX_TABLE`] nodes.
+fn merge(table: &mut HashMap<Uuid, Instant>, nodes: Vec<(Uuid, Instant)>) -> bool {
     for (id, at) in nodes {
         let t = table.entry(id).or_insert(at);
         *t = (*t).max(at);
     }
+    let held = table.len() <= MAX_TABLE;
+    if !held {
+        tracing::warn!(
+            "the liveness stream sent more nodes than the client holds: it is called again"
+        );
+    }
+    held
 }
 
 /// Aborts a task when dropped: the client's, when the last [`Listener`] is dropped; a call's
@@ -113,8 +144,8 @@ pub struct Listener {
 impl Listener {
     /// Starts the client of the socket `config.path`, whose server must run as
     /// `config.server_uid`: it calls, and calls again after each break, until a fault or a newer
-    /// call ends it ([`Listener::ended`]). It sends the state of `state` after each `opened` and
-    /// at each change. Must be called within a tokio runtime.
+    /// call ends it ([`Listener::ended`]), or its task panics (`Fault::Panicked`). It sends the
+    /// state of `state` after each `opened` and at each change. Must be called within a tokio runtime.
     pub fn start(config: Config, state: SchedulerStatusHandle) -> Self {
         Self::start_with(config, state, TIMING, Arc::new(Instant::now))
     }
@@ -140,16 +171,30 @@ impl Listener {
         let shared = Arc::new(Shared {
             seen: Mutex::default(),
             ended: tokio::sync::watch::Sender::new(None),
+            stale_after: timing.stale_after,
         });
         let task = tokio::spawn(run(shared.clone(), config, state, timing, clock));
+        let abort = task.abort_handle();
+        let watched = shared.clone();
+        // A panic ends it for good, as a fault; an abort (the last listener dropped) ends nothing
+        // anyone waits on.
+        tokio::spawn(async move {
+            if task.await.is_err_and(|e| e.is_panic()) {
+                watched.blind();
+                watched
+                    .ended
+                    .send_replace(Some(Ended::Fault(Fault::Panicked)));
+            }
+        });
         Self {
             shared,
-            _task: Arc::new(Task(task.abort_handle())),
+            _task: Arc::new(Task(abort)),
         }
     }
 
     /// Since when it has listened without a break: the opening of the call open; `None` while it
-    /// cannot tell (no call, or one before its `opened`). Never earlier than an opening it gave
+    /// cannot tell (no call, one before its `opened`, or one whose last message is older than
+    /// [`Timing::stale_after`]). Never earlier than an opening it gave
     /// before.
     pub fn since(&self) -> Option<Instant> {
         self.shared.seen().opened
@@ -333,10 +378,13 @@ async fn call(
                 let Some(nodes) = fresh(n, timing) else {
                     return Done::Broken { opened };
                 };
-                if opened {
-                    shared.merge(nodes);
+                let merged = if opened {
+                    shared.merge(nodes)
                 } else {
-                    merge(&mut table, nodes);
+                    merge(&mut table, nodes)
+                };
+                if !merged {
+                    return Done::Broken { opened };
                 }
             }
             (Some(Message::Opened(_)), false, false) => {
@@ -357,13 +405,20 @@ async fn call(
 }
 
 /// The nodes of the batch `n`, as instants of this process; `None` for a batch sent more than
-/// [`Timing::stale_after`] ago or more than [`Timing::ahead`] ahead of this process's clock, or
-/// one that does not convert (a node id that is not 16 bytes, a stamp that is not an instant).
+/// [`Timing::stale_after`] ago, one sent or with a node heard more than [`Timing::ahead`] ahead
+/// of this process's clock (a time `merge` keeps would stick), or one that does not convert (a
+/// node id that is not 16 bytes, a stamp that is not an instant).
 fn fresh(n: v1::Nodes, timing: Timing) -> Option<Vec<(Uuid, Instant)>> {
-    let sent = instant(n.sent)?;
     let now = Instant::now();
-    if sent > now + timing.ahead {
-        tracing::warn!("the liveness stream sent a batch from the future: it is called again");
+    let ahead = |at: Instant| {
+        let ahead = at > now + timing.ahead;
+        if ahead {
+            tracing::warn!("the liveness stream sent a time from the future: it is called again");
+        }
+        ahead
+    };
+    let sent = instant(n.sent)?;
+    if ahead(sent) {
         return None;
     }
     if now.saturating_duration_since(sent) > timing.stale_after {
@@ -372,6 +427,9 @@ fn fresh(n: v1::Nodes, timing: Timing) -> Option<Vec<(Uuid, Instant)>> {
     }
     n.nodes
         .into_iter()
-        .map(|node| Some((Uuid::from_wire(node.id).ok()?, instant(node.heard)?)))
+        .map(|node| {
+            let heard = instant(node.heard).filter(|h| !ahead(*h))?;
+            Some((Uuid::from_wire(node.id).ok()?, heard))
+        })
         .collect()
 }

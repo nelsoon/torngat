@@ -83,6 +83,11 @@ fn change(
 /// (see the module), this controller leading and its liveness source listening since `since`
 /// (`listening_since`, the later of the two). Returns how many it wrote. A record changed
 /// meanwhile (its write's condition fails) is left to the next pass.
+///
+/// The source may break or open again while the pass awaits the store (#144 S2-8a round 1): each
+/// node's time is read first, then the source's opening, and the pass ends unless that opening
+/// is still at or before `since`. Openings only grow, so the time was read from the table the
+/// pass counts from, not from an empty one after a break.
 pub async fn reachability_once(
     s: &Sched,
     since: Instant,
@@ -98,6 +103,10 @@ pub async fn reachability_once(
             continue;
         }
         let heard = s.live.last_heard(node.metadata.uid);
+        if !s.live.since().is_some_and(|opened| opened <= since) {
+            tracing::debug!("the liveness source broke or opened again: the pass ends");
+            return Ok(written);
+        }
         let stored = node.status.reachability.as_ref();
         let Some(to) = change(stored, heard, since, now) else {
             continue;

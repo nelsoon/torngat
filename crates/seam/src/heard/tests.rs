@@ -1,6 +1,6 @@
 //! The liveness stream's tests (#144 S2-8a, spec-144-s2-8 section 5: S1 to S5, S7, S9, H23, E27).
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +16,10 @@ use torngat_api::node::{SchedulerRunState, SchedulerStatus};
 use torngat_proto::heard::{HEARD_PROTOCOL_HEADER, HEARD_RELEASE_HEADER, v1};
 use uuid::Uuid;
 
-use super::{Config, Ended, Fault, Listener, Server, Table, Timing, checked, instant, stamp};
+use super::{
+    Config, Ended, Fault, Listener, MAX_TABLE, Server, Table, Timing, checked, instant, narrowest,
+    stamp,
+};
 use crate::SchedulerStatusHandle;
 use crate::server::{RELEASE, Socket};
 use crate::testing::{HEARD_TIMING, HeardOverSocket};
@@ -155,6 +158,44 @@ fn a_stamp_is_the_monotonic_clock() {
     let clock = super::monotonic_ns();
     let s = stamp(Instant::now());
     assert!(s.abs_diff(clock) < 50_000_000, "{s} {clock}");
+}
+
+/// #144 S2-8a round 1 (fails first with one sample: its gap was taken whatever it was): the
+/// anchor is the narrowest of a bounded number of samples, and the first under 1 ms is taken at
+/// once.
+#[test]
+fn the_anchor_is_the_narrowest_sample() {
+    let at = Instant::now();
+    let samples = |gaps: Vec<u64>| {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let mut gaps = gaps.into_iter();
+        let read = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let n = u64::try_from(counted.load(Ordering::SeqCst)).unwrap();
+            let gap = gaps.next().unwrap_or(5_000_000);
+            (
+                n * 1_000_000_000,
+                at + Duration::from_secs(n),
+                n * 1_000_000_000 + gap,
+            )
+        };
+        (read, reads)
+    };
+    // 50 ms, then 10 µs: the second, at once.
+    let (read, reads) = samples(vec![50_000_000, 10_000]);
+    assert_eq!(
+        narrowest(read, 16),
+        (at + Duration::from_secs(2), 2_000_000_000 + 5_000)
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    // Never under 1 ms: all 16 read, the narrowest kept.
+    let (read, reads) = samples(vec![9_000_000, 3_000_000, 7_000_000]);
+    assert_eq!(
+        narrowest(read, 16),
+        (at + Duration::from_secs(2), 2_000_000_000 + 1_500_000)
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 16);
 }
 
 /// The stream as it runs: the whole table at the opening, then the nodes heard since; the
@@ -391,7 +432,8 @@ fn batch(sent: Instant, nodes: &[(Uuid, Instant)]) -> v1::Hears {
 
 /// S4 (fails first without the check of a batch's time: the client went on with it): a batch
 /// sent more than 100 ms ahead of the reader's clock ends the call on the reader's side: it
-/// cannot tell, and calls again.
+/// cannot tell, and calls again. So does a node heard that far ahead (round 1; fails first
+/// without the check of each node's time: the client kept it), at the opening or in a batch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stamp_from_the_future_ends_the_stream() {
     let node = Uuid::new_v4();
@@ -410,6 +452,119 @@ async fn a_stamp_from_the_future_ends_the_stream() {
     assert_eq!(l.last_heard(node), None, "it cannot tell");
     until("called again", || calls.load(Ordering::SeqCst) >= 2).await;
     task.abort();
+    // A node heard 1 s ahead in a batch: the call ends before it is merged.
+    let later = Uuid::new_v4();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let scripted = Scripted {
+        script: vec![batch(Instant::now(), &[(node, Instant::now())])],
+        later: Arc::new(move || {
+            let now = Instant::now();
+            Some(batch(now, &[(later, now + Duration::from_secs(1))]))
+        }),
+        every: Duration::from_millis(300),
+        calls: calls.clone(),
+    };
+    let (config, _root, task) = serve_scripted(scripted).await;
+    let l = listen(config, HEARD_TIMING);
+    until("opened", || l.since().is_some()).await;
+    until("ended by the reader", || l.since().is_none()).await;
+    until("called again", || calls.load(Ordering::SeqCst) >= 2).await;
+    assert_eq!(l.last_heard(later), None, "never merged");
+    task.abort();
+    // A node heard 1 s ahead in the opening: it never opens.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ahead = Instant::now() + Duration::from_secs(1);
+    let scripted = Scripted {
+        script: vec![batch(Instant::now(), &[(node, ahead)])],
+        later: Arc::new(|| Some(batch(Instant::now(), &[]))),
+        every: Duration::from_millis(100),
+        calls: calls.clone(),
+    };
+    let (config, _root, task) = serve_scripted(scripted).await;
+    let l = listen(config, HEARD_TIMING);
+    until("called again", || calls.load(Ordering::SeqCst) >= 2).await;
+    assert_eq!(l.since(), None, "never opened");
+    task.abort();
+}
+
+/// #144 S2-8a round 1 (fails first without the bound: the client took the whole table): an
+/// opening of more than `MAX_TABLE` nodes ends the call; it never opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_over_its_bound_ends_the_stream() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let now = Instant::now();
+    let batches = (MAX_TABLE + 1).div_ceil(torngat_proto::heard::MAX_NODES);
+    let script = (0..batches)
+        .map(|_| {
+            let nodes: Vec<_> = (0..torngat_proto::heard::MAX_NODES)
+                .map(|_| (Uuid::new_v4(), now))
+                .collect();
+            batch(now, &nodes)
+        })
+        .collect();
+    let scripted = Scripted {
+        script,
+        later: Arc::new(|| Some(batch(Instant::now(), &[]))),
+        every: Duration::from_millis(100),
+        calls: calls.clone(),
+    };
+    let (config, _root, task) = serve_scripted(scripted).await;
+    let l = listen(config, HEARD_TIMING);
+    until("called again", || calls.load(Ordering::SeqCst) >= 2).await;
+    assert_eq!(l.since(), None, "never opened");
+    task.abort();
+}
+
+/// #144 S2-8a round 1 (fails first while only the reader broke a stale call: a program not run
+/// for a while answered from its old table): once the last message taken is older than
+/// `stale_after`, it cannot tell, before its reader runs; when it runs, the call breaks and the
+/// next opening is later.
+#[tokio::test(flavor = "current_thread")]
+async fn a_client_not_run_for_a_while_cannot_tell() {
+    let node = Uuid::new_v4();
+    // The node in each batch after the opening: a call opened again hears it again.
+    let scripted = Scripted {
+        script: vec![],
+        later: Arc::new(move || {
+            let now = Instant::now();
+            Some(batch(now, &[(node, now)]))
+        }),
+        every: Duration::from_millis(50),
+        calls: Arc::default(),
+    };
+    let (config, _root, task) = serve_scripted(scripted).await;
+    let timing = Timing {
+        stale_after: Duration::from_millis(300),
+        ..HEARD_TIMING
+    };
+    let l = listen(config, timing);
+    until("heard", || l.last_heard(node).is_some()).await;
+    let first = l.since().unwrap();
+    // The runtime's one thread is held: no task of it runs, the reader's neither.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(l.since(), None, "stale");
+    assert_eq!(l.last_heard(node), None, "stale");
+    until("opened again", || l.since().is_some()).await;
+    assert!(l.since().unwrap() > first, "later");
+    task.abort();
+}
+
+/// #144 S2-8a round 1 (fails first without a watch on the client's task: `ended` never
+/// completed): a client whose task panics ends for good and cannot tell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_panics_ends() {
+    let (server, _, _) = served(HEARD_TIMING);
+    let l = Listener::start_with_clock(
+        server.config(),
+        SchedulerStatusHandle::default(),
+        HEARD_TIMING,
+        Arc::new(|| panic!("a clock that fails")),
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(10), l.ended())
+        .await
+        .expect("ended");
+    assert_eq!(ended, Ended::Fault(Fault::Panicked));
+    assert_eq!(l.since(), None);
 }
 
 /// E27 (fails first without the reader's bound on silence: the client kept its table): a call
@@ -575,6 +730,15 @@ fn a_state_is_checked_as_input_from_another_program() {
         checked(pause("a", i64::MAX), now),
         Err(super::Unchecked::Since)
     );
+    // Round 1: before the Unix epoch (a negative year may not be written in RFC 3339).
+    for before in [-1, i64::MIN, -62_200_000_000_000] {
+        assert_eq!(
+            checked(pause("a", before), now),
+            Err(super::Unchecked::Since),
+            "{before}"
+        );
+    }
+    assert_eq!(checked(pause("a", 0), now).map(|_| ()), Ok(()));
     assert_eq!(
         checked(v1::State { state: None }, now),
         Err(super::Unchecked::Unset)
@@ -650,6 +814,29 @@ async fn a_flood_of_states_ends_the_stream() {
     let status = end.expect("with a status");
     assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
     until("nothing shown", || shown.get().is_none()).await;
+}
+
+/// #144 S2-8a round 1 (fails first while a new call kept the replaced call's state: it was shown
+/// for the new one): a new call shows nothing until it says a state.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_call_shows_nothing_of_the_call_it_replaced() {
+    let (server, _, shown) = served(HEARD_TIMING);
+    let (call, up) = raw(&server.config(), "1", RELEASE, 64 << 10).await;
+    let mut down = call.unwrap();
+    let reading = tokio::spawn(async move { while let Ok(Some(_)) = down.message().await {} });
+    up.send(said(v1::state::State::Placing(v1::Unit {})))
+        .await
+        .unwrap();
+    until("shown", || shown.get().is_some()).await;
+    // A second call, which says nothing.
+    let (second, _up2) = raw(&server.config(), "1", RELEASE, 64 << 10).await;
+    let mut second = second.unwrap();
+    second.message().await.unwrap().unwrap();
+    assert_eq!(shown.get(), None, "the replaced call's state is not shown");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(shown.get(), None, "nor later");
+    reading.abort();
+    drop(up);
 }
 
 /// The client sends its scheduler's state after `opened` and at each change, and the serving

@@ -146,12 +146,15 @@ impl Server {
         served
     }
 
-    /// A new call, in place of the one open: its number.
+    /// A new call, in place of the one open: its number. Nothing is shown until it says a state:
+    /// the state shown was the replaced call's.
     fn attach(&self) -> u64 {
         let mut call = 0;
         self.calls.send_modify(|c| {
             *c += 1;
             call = *c;
+            // Under the calls' lock, as `show` reads it.
+            self.shown.set(None);
         });
         call
     }
