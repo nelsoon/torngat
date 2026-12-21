@@ -204,17 +204,15 @@ pub fn checked(
         State::Paused(p) => {
             let token = |r: &str| {
                 (1..=MAX_REASON).contains(&r.len())
-                    && r
-                        .bytes()
+                    && r.bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             };
             if !token(&p.reason) {
                 return Err(Unchecked::Reason);
             }
-            let since = OffsetDateTime::from_unix_timestamp_nanos(
-                i128::from(p.since_unix_ms) * 1_000_000,
-            )
-            .map_err(|_| Unchecked::Since)?;
+            let since =
+                OffsetDateTime::from_unix_timestamp_nanos(i128::from(p.since_unix_ms) * 1_000_000)
+                    .map_err(|_| Unchecked::Since)?;
             if since > now + SINCE_AHEAD {
                 return Err(Unchecked::Since);
             }

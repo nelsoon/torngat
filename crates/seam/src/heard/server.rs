@@ -189,7 +189,8 @@ impl Cuts {
         self,
     ) -> impl FnMut(
         tokio::net::UnixStream,
-    ) -> std::io::Result<(tokio::net::UnixStream, Arc<std::os::unix::net::UnixStream>)>
+    )
+        -> std::io::Result<(tokio::net::UnixStream, Arc<std::os::unix::net::UnixStream>)>
     + Send
     + 'static {
         move |stream| {

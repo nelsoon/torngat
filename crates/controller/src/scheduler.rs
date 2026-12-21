@@ -26,12 +26,12 @@ use torngat_seam::Fence;
 use torngat_store::{LeadToken, MAX_LIST, StoreError};
 use uuid::Uuid;
 
-use crate::{Sched, listening_since};
 use crate::disks::{self, World};
 #[cfg(test)]
 use crate::keys;
 use crate::node_refs::{self, Placed};
 use crate::ops::{COMPLETE_CAP, Completions};
+use crate::{Sched, listening_since};
 
 mod decide;
 mod view;

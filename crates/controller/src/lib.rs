@@ -115,12 +115,21 @@ pub trait Heard: Send + Sync + std::fmt::Debug {
 
 /// In-memory liveness table, by node id (#181): a node removed and joined again under its name is
 /// a new node, heard only once it sends its own heartbeat. Rebuilt from heartbeats after a
-/// controller restart or failover. Clones share the table and its opening.
+/// controller restart or failover. Clones share the table and its opening. Each heartbeat is
+/// counted, so that the liveness stream's server sends the nodes heard since its last batch
+/// (`torngat_seam::heard::Table`, #144 S2-8a).
 #[derive(Debug, Clone)]
 pub struct Liveness {
-    heard: Arc<Mutex<HashMap<Uuid, Instant>>>,
+    heard: Arc<Mutex<Counted>>,
     /// When the table was made: it has listened since then, without a break ([`Heard::since`]).
     opened: Instant,
+}
+
+/// Each node's last heartbeat and its count, and the count of the last one.
+#[derive(Debug, Default)]
+struct Counted {
+    by_node: HashMap<Uuid, (Instant, u64)>,
+    last: u64,
 }
 
 impl Default for Liveness {
@@ -142,10 +151,10 @@ impl Liveness {
     /// Counts a heartbeat of the node of id `node` as heard at `at`. For tests (a heartbeat on a
     /// controlled clock): the service counts with [`Liveness::touch`], now.
     pub fn touch_at(&self, node: Uuid, at: Instant) {
-        self.heard
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(node, at);
+        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        heard.last += 1;
+        let count = heard.last;
+        heard.by_node.insert(node, (at, count));
     }
 
     /// Whether the node of id `node` was heard within [`LIVENESS_TIMEOUT`].
@@ -160,8 +169,45 @@ impl Liveness {
         self.heard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .by_node
             .get(&node)
-            .copied()
+            .map(|(at, _)| *at)
+    }
+}
+
+/// What the liveness stream's server sends (#144 S2-8a): the nodes counted after a mark.
+impl torngat_seam::heard::Table for Liveness {
+    fn heard_after(&self, mark: u64) -> (Vec<(Uuid, Instant)>, u64) {
+        let heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        let after = heard
+            .by_node
+            .iter()
+            .filter(|(_, (_, count))| *count > mark)
+            .map(|(node, (at, _))| (*node, *at));
+        (after.collect(), heard.last)
+    }
+}
+
+/// The liveness source of a scheduling program apart from the serving program (#144 S2-8a,
+/// spec-144-s2-8 3.4): the client of the liveness stream ([`torngat_seam::heard::Listener`]).
+/// Without a stream, or before its opening is whole, it cannot tell: `since` is `None` and no
+/// node is live or heard; its opening is later after every gap. Nothing runs it until S2-8c.
+#[derive(Debug, Clone)]
+pub struct Streamed(pub torngat_seam::heard::Listener);
+
+impl Heard for Streamed {
+    fn is_live(&self, node: Uuid) -> bool {
+        self.0
+            .last_heard(node)
+            .is_some_and(|t| t.elapsed() < LIVENESS_TIMEOUT)
+    }
+
+    fn last_heard(&self, node: Uuid) -> Option<Instant> {
+        self.0.last_heard(node)
+    }
+
+    fn since(&self) -> Option<Instant> {
+        self.0.since()
     }
 }
 
@@ -443,6 +489,122 @@ impl Heard for OpenedAt {
     }
 }
 
+/// The liveness source a test runs over (#144 S2-8a): a source the test opens itself
+/// ([`OpenedAt`]), or the liveness stream, over a socket, from the serving side's table to a
+/// [`Streamed`] source whose openings are read on the test's clock.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Over {
+    Table,
+    Stream,
+}
+
+/// A liveness source of a test, of either kind ([`Over`]): opened again and given heartbeats by
+/// the test, each step done once the source says so.
+#[cfg(test)]
+pub(crate) enum TestSource {
+    Table(Liveness, Arc<OpenedAt>),
+    Stream(Box<StreamTest>),
+}
+
+/// The liveness stream of a test: its server, the client, and the clock the client's openings
+/// are read on.
+#[cfg(test)]
+pub(crate) struct StreamTest {
+    table: Liveness,
+    server: tokio::sync::Mutex<torngat_seam::testing::HeardOverSocket>,
+    clock: Arc<Mutex<Instant>>,
+    listener: torngat_seam::heard::Listener,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+impl TestSource {
+    /// The heartbeats `table` counts, opened at `since` (`None`: it cannot tell).
+    pub(crate) async fn new(over: Over, table: &Liveness, since: Option<Instant>) -> Self {
+        let source = match over {
+            Over::Table => return Self::Table(table.clone(), OpenedAt::new(table, since)),
+            Over::Stream => {
+                use torngat_seam::testing::{HEARD_TIMING, HeardOverSocket};
+                let server = HeardOverSocket::new(
+                    Arc::new(table.clone()),
+                    torngat_seam::SchedulerStatusHandle::default(),
+                    HEARD_TIMING,
+                );
+                let clock = Arc::new(Mutex::new(Instant::now()));
+                let read = clock.clone();
+                let listener = torngat_seam::heard::Listener::start_with_clock(
+                    server.config(),
+                    torngat_seam::SchedulerStatusHandle::default(),
+                    HEARD_TIMING,
+                    Arc::new(move || *read.lock().unwrap()),
+                );
+                Self::Stream(Box::new(StreamTest {
+                    table: table.clone(),
+                    server: tokio::sync::Mutex::new(server),
+                    clock,
+                    listener,
+                }))
+            }
+        };
+        source.set(since).await;
+        source
+    }
+
+    /// The source, as the scheduling code reads it.
+    pub(crate) fn heard(&self) -> Arc<dyn Heard> {
+        match self {
+            Self::Table(_, s) => s.clone(),
+            Self::Stream(s) => Arc::new(Streamed(s.listener.clone())),
+        }
+    }
+
+    /// Opened again at `since` (`None`: it can no longer tell), once the source says so. Over the
+    /// stream: the serving side started again, and the client's opening read at `since`.
+    pub(crate) async fn set(&self, since: Option<Instant>) {
+        let s = match self {
+            Self::Table(_, s) => return s.set(since),
+            Self::Stream(s) => s,
+        };
+        if s.listener.since() == since {
+            return;
+        }
+        let mut server = s.server.lock().await;
+        server.stop().await;
+        if let Some(at) = since {
+            *s.clock.lock().unwrap() = at;
+            server.start();
+        }
+        until(|| s.listener.since() == since).await;
+    }
+
+    /// A heartbeat of `node` at `at`, counted by the table and, while it can tell, by the source.
+    pub(crate) async fn touch_at(&self, node: Uuid, at: Instant) {
+        match self {
+            Self::Table(t, _) => t.touch_at(node, at),
+            Self::Stream(s) => {
+                s.table.touch_at(node, at);
+                if s.listener.since().is_some() {
+                    until(|| s.listener.last_heard(node) == Some(at)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Waits, at most 10 s, until `done` holds.
+#[cfg(test)]
+#[allow(clippy::panic)]
+async fn until(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        if Instant::now() > deadline {
+            panic!("the liveness stream did not say so in time");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Since when this controller both leads and hears its nodes without a break (#144 S2-4c, owner's
 /// decision Q311 a): the later of `led`, the start of its lead, and `heard`, the opening of its
 /// liveness source ([`Heard::since`]); `None` while either cannot tell. The reachability pass
@@ -583,8 +745,7 @@ mod led_tests {
     /// from another program that started again, has heard nothing before its opening. A leader
     /// that has led two minutes, its source opened a second ago, calls no silent node `offline`
     /// before the source has listened a minute.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_liveness_source_that_just_opened_calls_no_node_offline() {
+    async fn a_liveness_source_that_just_opened_calls_no_node_offline_over(over: Over) {
         use torngat_api::node::Node;
         use torngat_api::node::ReachabilityState::{Offline, Online};
         let (_dir, s) = crate::node_index::tests::store().await;
@@ -608,8 +769,8 @@ mod led_tests {
         };
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
-        let source = OpenedAt::new(&ctl.live, Some(t0));
-        ctl.sched.live = source.clone();
+        let source = TestSource::new(over, &ctl.live, Some(t0)).await;
+        ctl.sched.live = source.heard();
         let clock = Mutex::new(t0);
         let now = || *clock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut rounds = sched::Rounds::default();
@@ -623,7 +784,125 @@ mod led_tests {
             (184, 119, Offline),
         ] {
             *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
-            source.set(Some(at(opened)));
+            source.set(Some(at(opened))).await;
+            sched::tick(&ctl.sched, &mut rounds, &now).await;
+            assert_eq!(state().await, want, "{secs} s");
+        }
+        s.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_liveness_source_that_just_opened_calls_no_node_offline() {
+        a_liveness_source_that_just_opened_calls_no_node_offline_over(Over::Table).await;
+    }
+
+    /// The same over the liveness stream (#144 S2-8a, spec-144-s2-8 S2-8a: the tests of a
+    /// source opened by the test pass a second time over the streamed source).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_liveness_source_that_just_opened_calls_no_node_offline_over_the_stream() {
+        a_liveness_source_that_just_opened_calls_no_node_offline_over(Over::Stream).await;
+    }
+
+    /// #144 S2-8a (spec-144-s2-8 S6): the same heartbeats through the table and through the
+    /// liveness stream give the same `is_live` and `last_heard` (to the nanosecond, in one
+    /// process; across two, to the read of the clock).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_streamed_source_answers_as_the_table() {
+        let table = Liveness::default();
+        let now = Instant::now();
+        let nodes: Vec<Uuid> = (0..4).map(|_| Uuid::now_v7()).collect();
+        table.touch_at(nodes[0], now - Duration::from_secs(15));
+        table.touch_at(nodes[1], now - Duration::from_secs(5));
+        table.touch_at(nodes[2], now);
+        let source = TestSource::new(Over::Stream, &table, Some(now)).await;
+        let streamed = source.heard();
+        let same = |what: &str| {
+            for n in &nodes {
+                assert_eq!(streamed.is_live(*n), table.is_live(*n), "{what}: is_live");
+                assert_eq!(
+                    streamed.last_heard(*n),
+                    table.last_heard(*n),
+                    "{what}: last_heard"
+                );
+            }
+        };
+        same("the opening");
+        source.touch_at(nodes[0], Instant::now()).await;
+        source.touch_at(nodes[3], Instant::now()).await;
+        same("a batch");
+        assert!(streamed.is_live(nodes[0]) && streamed.is_live(nodes[3]));
+        assert!(!streamed.is_live(nodes[1]) || table.is_live(nodes[1]));
+    }
+
+    /// #144 S2-8a (spec-144-s2-8 E12; fails first when a source that opened again kept its first
+    /// opening): a serving program started again on a leader that led for an hour, its new table
+    /// empty, calls no node `offline`: the minute counts from the stream's new opening, and the
+    /// node is `offline` only a minute after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_that_opened_again_calls_no_node_offline_for_a_minute() {
+        use torngat_api::node::Node;
+        use torngat_api::node::ReachabilityState::{Offline, Online};
+        use torngat_seam::testing::{HEARD_TIMING, HeardOverSocket};
+        let (_dir, s) = crate::node_index::tests::store().await;
+        let mut ctl = Controller::new(
+            s.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let key = keys::node(&torngat_api::Name::new("n1").unwrap()).unwrap();
+        let uid = Uuid::now_v7();
+        let node = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": uid},
+            "spec": {"roles": []},
+            "status": {"phase": "active",
+                       "reachability": {"state": "online", "since": "2026-12-14T10:00:00Z"}}});
+        let value = serde_json::to_vec(&node).unwrap();
+        s.put(key.clone(), value, torngat_store::Precondition::Absent)
+            .await
+            .unwrap();
+        let state = || async {
+            let v = s.get(&key).await.unwrap().unwrap();
+            let node: Node = serde_json::from_slice(&v.value).unwrap();
+            node.status.reachability.unwrap().state
+        };
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        // The serving program's first table, streamed; the stream's openings on the test's clock.
+        let first = Liveness::default();
+        let mut server = HeardOverSocket::new(
+            Arc::new(first.clone()),
+            torngat_seam::SchedulerStatusHandle::default(),
+            HEARD_TIMING,
+        );
+        server.start();
+        let opens = Arc::new(Mutex::new(t0));
+        let read = opens.clone();
+        let listener = torngat_seam::heard::Listener::start_with_clock(
+            server.config(),
+            torngat_seam::SchedulerStatusHandle::default(),
+            HEARD_TIMING,
+            Arc::new(move || *read.lock().unwrap()),
+        );
+        until(|| listener.since().is_some()).await;
+        ctl.sched.live = Arc::new(Streamed(listener.clone()));
+        first.touch_at(uid, at(3590));
+        until(|| listener.last_heard(uid) == Some(at(3590))).await;
+        let clock = Mutex::new(t0);
+        let now = || *clock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rounds = sched::Rounds::default();
+        // Led from 0; the node heard at 3,590 s. The ticks are at least the pass's 5 s apart.
+        for (secs, want) in [(0, Online), (3595, Online)] {
+            *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
+            sched::tick(&ctl.sched, &mut rounds, &now).await;
+            assert_eq!(state().await, want, "{secs} s");
+        }
+        // The serving program starts again at 3,600 s: a new, empty table.
+        server.stop().await;
+        until(|| listener.since().is_none()).await;
+        server.set_table(Arc::new(Liveness::default()));
+        *opens.lock().unwrap() = at(3600);
+        server.start();
+        until(|| listener.since().is_some()).await;
+        for (secs, want) in [(3630, Online), (3659, Online), (3661, Offline)] {
+            *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
             sched::tick(&ctl.sched, &mut rounds, &now).await;
             assert_eq!(state().await, want, "{secs} s");
         }
