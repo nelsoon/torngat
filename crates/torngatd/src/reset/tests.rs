@@ -511,6 +511,8 @@ struct Leader {
     uid: ClusterUid,
     key: MemberKey,
     dir: tempfile::TempDir,
+    /// Its listener takes a former member's address, as a voter's does ([`Leader::start`]).
+    formers: bool,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -527,39 +529,42 @@ impl Leader {
         addr: SocketAddr,
         key: &(MemberKey, String),
     ) -> Self {
-        Self::open_as(1, ca, uid, addr, key).await
+        Self::open_as(1, ca, uid, addr, key, true).await
     }
 
-    /// [`Leader::open`] as member `id`.
+    /// [`Leader::open`] as member `id`, its listener a voter's when `formers`.
     async fn open_as(
         id: NodeId,
         ca: &Arc<Ca>,
         uid: ClusterUid,
         addr: SocketAddr,
-        (key, spki): &(MemberKey, String),
+        key: &(MemberKey, String),
+        formers: bool,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store_dir = dir.path().join("store");
         std::fs::create_dir_all(&store_dir).unwrap();
         uid.create(&store_dir).unwrap();
-        Self::start(id, ca, uid, addr, key.clone(), spki, dir).await
+        Self::start(id, ca, uid, addr, key, dir, formers).await
     }
 
     /// Starts member `id`'s store from `dir` and its listener at `addr` (bound again while the one
     /// it had stopped is releasing it), which renews its members' peer certificates and issues
-    /// their API certificates with the CA as `torngatd run`'s does on a voter.
+    /// their API certificates with the CA as `torngatd run`'s does on a voter. With `formers`, it is
+    /// the voter's listener `torngatd run` serves: a member that connects again only after its
+    /// removal is refused there as removed (its leave guard's evidence), not closed before TLS.
     async fn start(
         id: NodeId,
         ca: &Arc<Ca>,
         uid: ClusterUid,
         addr: SocketAddr,
-        key: MemberKey,
-        spki: &str,
+        (key, spki): &(MemberKey, String),
         dir: tempfile::TempDir,
+        formers: bool,
     ) -> Self {
         let node = name("c1");
         let issuer = Issuer::Ca(ca.clone(), node.clone());
-        let (cert, _) = member::peer_cert(&issuer, &key).await.unwrap();
+        let (cert, _) = member::peer_cert(&issuer, key).await.unwrap();
         let mut config = torngat_store::default_config();
         config.max_in_snapshot_log_to_keep = 0;
         let wired = Arc::new(
@@ -585,8 +590,12 @@ impl Leader {
                 Err(e) => panic!("{e}"),
             }
         };
-        let listener = wired
-            .listener(None)
+        let listener = if formers {
+            wired.controller_listener()
+        } else {
+            wired.listener(None)
+        };
+        let listener = listener
             .with_renewal(torngat_controller::member_certs::renewal_signer(
                 wired.store.clone(),
                 ca.clone(),
@@ -606,13 +615,14 @@ impl Leader {
         Self {
             id,
             node,
-            spki: spki.into(),
+            spki: spki.clone(),
             addr,
             wired,
             ca: ca.clone(),
             uid,
-            key,
+            key: key.clone(),
             dir,
+            formers,
             stop: Some(stop),
             tasks: vec![serve],
         }
@@ -623,8 +633,8 @@ impl Leader {
     async fn restart(&mut self) {
         self.stop().await;
         let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
-        let (ca, key, spki) = (self.ca.clone(), self.key.clone(), self.spki.clone());
-        *self = Self::start(self.id, &ca, self.uid, self.addr, key, &spki, dir).await;
+        let (ca, key) = (self.ca.clone(), (self.key.clone(), self.spki.clone()));
+        *self = Self::start(self.id, &ca, self.uid, self.addr, &key, dir, self.formers).await;
         self.store()
             .raft()
             .wait(Some(Duration::from_secs(20)))
@@ -993,7 +1003,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     let restored_id = checked.restorable.id;
     let new_at = address(ip(3));
     let new_key = member_key();
-    let mut restored = Leader::open_as(restored_id, &ca, new_uid, new_at, &new_key).await;
+    let mut restored = Leader::open_as(restored_id, &ca, new_uid, new_at, &new_key, true).await;
     let s = restored.store().clone();
     s.initialize(BTreeMap::from([(restored_id, Node::default())]))
         .await
@@ -1381,10 +1391,15 @@ struct Renewal {
 
 impl Renewal {
     async fn new() -> Self {
+        Self::with(true).await
+    }
+
+    /// [`Renewal::new`], the leader's listener a voter's when `formers` ([`Leader::start`]).
+    async fn with(formers: bool) -> Self {
         let ca = Arc::new(Ca::generate().unwrap());
         let cluster = uid(7);
         let (leader_at, standby_at) = (address(ip(1)), address(ip(2)));
-        let mut leader = Leader::open(&ca, cluster, leader_at, &member_key()).await;
+        let mut leader = Leader::open_as(1, &ca, cluster, leader_at, &member_key(), formers).await;
         leader.init().await;
         let (key, spki) = member_key();
         let first = standby_record(leader.store(), &spki, standby_at).await;
@@ -1643,9 +1658,13 @@ fn a_reset_with_a_controller_address_forgets_the_list() {
 /// learner always is: the false evidence B1 removes (a live one recorded it too). The end itself
 /// is then shown with an open guard, as the test of what a leave does. Renamed in fix round 3
 /// (was `a_controller_member_removed_while_stopped_leaves_once_started_again`).
+///
+/// The leader's listener here takes no former address, so that nothing gives it evidence; a
+/// voter's refuses it as removed (Q10-2 a′: `meeting::tests`,
+/// `a_member_removed_while_stopped_gets_its_evidence_from_a_voter`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_controller_member_removed_while_stopped_is_held_without_evidence_and_leaves_with_it() {
-    let mut r = Renewal::new().await;
+    let mut r = Renewal::with(false).await;
     let s = r.leader.store().clone();
     // A controller member: the standby made one (its record), its replica following.
     torngat_members::make_controller(&s, r.first, OffsetDateTime::now_utc())
