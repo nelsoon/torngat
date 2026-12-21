@@ -72,6 +72,15 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A test that writes beside background tasks of its own (a reconciler it paused, whose last
   proposal can still land) retries a compare-and-swap it lost, when the code it stands in for
   writes alone.
+- A seam socket takes two connections at once (`crates/seam/src/bounds.rs`, `CONNECTIONS`), and a
+  connection the client closed holds its place until the server sees it closed: a test makes
+  its calls on one connection it keeps (`call_by_path` in `crates/seam/src/server/tests.rs`), not
+  a new one per call, which can be closed before its call is read (a transport error, `Unknown`).
+- A test that needs two answers of one connection to reach the node in an order waits until the
+  first is on the connection before it sends the second (`sync_cut_sent` in
+  `crates/controller/tests/refused_reports.rs`): the server sends each stream's answer from a
+  task of its own, in no set order. A node's `Sync` request ends with its inventory, so its end
+  says nothing of when the node read the answer.
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
