@@ -81,6 +81,23 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   `crates/controller/tests/refused_reports.rs`): the server sends each stream's answer from a
   task of its own, in no set order. A node's `Sync` request ends with its inventory, so its end
   says nothing of when the node read the answer.
+- A test that stalls a store's apply gives the short bound to a clone made for the stalled calls
+  only (`with_timeouts` on a clone): the store's setup writes and the read after the stall go
+  through the handle with the store's bounds. On a disk busy with other writers a setup write
+  took more than 400 ms (`crates/store/tests/store.rs`).
+- A replica restarted from a committed vote names that vote's leader (`known_leader`) until the
+  leader's lease and an election timeout have passed, then campaigns: a test that asserts it
+  names none waits until it has campaigned, not a fixed time (`crates/store/tests/recover.rs`).
+- A test that needs a write committed and not applied (its apply stalled) waits until the write
+  is committed before it goes on: on a slow disk the write's short bound can run out before its
+  entry is even in the log (`an_unanswered_write_rebuilds_the_view`).
+- A test of what the node index answers gives the index bounds out of its reach
+  (`unreachable_bounds` in `crates/controller/src/node_index/tests.rs`), and a stream's first sync
+  a wait to match: with the production ones, a confirmation late on a slow disk ends a new
+  stream `UNAVAILABLE` before its first set, as it should.
+- A write racing a clean-up that removes its directory can fail with `NotFound`: a test whose
+  point is that nothing is left takes that failure as one outcome
+  (`a_part_that_lands_after_the_delete_leaves_nothing`).
 - A node is live for `LIVENESS_TIMEOUT` (10 s of real time) after it was heard, and the scheduler
   places only on a live node: a scheduler test hears its nodes again just before the passes that
   must place, not only when it puts them (`put_node` in
