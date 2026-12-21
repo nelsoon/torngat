@@ -16,6 +16,8 @@
 
 mod api;
 mod check;
+#[cfg(test)]
+mod fake;
 mod node;
 mod stats;
 
@@ -45,11 +47,12 @@ struct Cli {
 /// The API, verified against the cluster CA.
 #[derive(Args, Clone)]
 struct ApiArgs {
-    /// The API's address (`host:port`, its network listener) of the controller that leads: a
-    /// redirect to the leader is not followed (it is an error), so that the timings are the
-    /// leader's own.
-    #[arg(long)]
-    api: String,
+    /// An API address (`host:port`, a controller's network listener); repeated, each
+    /// controller's. A call goes where the last was served; where it cannot connect or is
+    /// redirected (that controller does not lead), it tries the next address (never the
+    /// redirect's target), and is timed as `api.<call>.moved`, apart from the leader's own.
+    #[arg(long, required = true)]
+    api: Vec<String>,
     /// The cluster CA certificate (`identity/ca.pem` of the controller).
     #[arg(long)]
     ca_file: PathBuf,
@@ -139,13 +142,14 @@ enum ApiOp {
 struct RunArgs {
     #[command(flatten)]
     nodes: Nodes,
-    /// The control endpoint (`host:port`).
+    /// The control endpoint (`host:port`) each node dials first; then it follows the leader as
+    /// the agent does, through the controller list its comparisons send.
     #[arg(long)]
     control: String,
-    /// The API of the controller that leads, to check the sets against (without it, only the
-    /// checks of each set alone); a redirect is not followed.
+    /// The API to check the sets against (without it, only the checks of each set alone);
+    /// repeated, each controller's, as `api --api`.
     #[arg(long, requires_all = ["ca_file", "key_file", "project"])]
-    api: Option<String>,
+    api: Vec<String>,
     #[arg(long)]
     ca_file: Option<PathBuf>,
     #[arg(long)]
@@ -370,8 +374,8 @@ fn not_after(pem: &[u8]) -> Option<time::OffsetDateTime> {
 async fn run(args: RunArgs) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("start");
-    let api = match (&args.api, &args.ca_file, &args.key_file) {
-        (Some(a), Some(c), Some(t)) => Some(Api::new(a, c, t, stats.clone())?),
+    let api = match (&args.api[..], &args.ca_file, &args.key_file) {
+        ([_, ..], Some(c), Some(t)) => Some(Api::new(&args.api, c, t, stats.clone())?),
         _ => None,
     };
     let ca_pem = std::fs::read(args.nodes.dir.join("ca.pem"))?;
@@ -411,6 +415,7 @@ async fn run(args: RunArgs) -> Res<()> {
                 kind: args.flap_kind,
                 concurrency: args.flap_concurrency,
             }),
+            loopback: false,
         });
     }
     // A node that registers has no role: each gets `compute` through the API once it exists.

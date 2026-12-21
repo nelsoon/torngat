@@ -1094,3 +1094,63 @@ fn the_waits_before_a_hinted_leader_is_dialed_again_differ_from_node_to_node() {
         "{drawn:?}"
     );
 }
+
+/// A round after a candidate gave no session ([`Round::after_session`], the agent's and the load
+/// tool's): a refusal's hint is followed and dialed next; a hinted leader not ready yet is dialed
+/// again after a wait; a refusal without an address, another answer, or none at all (a connection
+/// that failed) moves on to the next candidate.
+#[test]
+fn after_a_session_the_round_follows_retries_or_moves_on() {
+    let list = [a("192.0.2.1:7443"), a("192.0.2.2:7443")];
+    let mut round = Round::new("n1", None, None, &list, None);
+    let first = round.next().unwrap();
+    let now = Instant::now();
+    let hint = a("198.51.100.9:7443");
+    let after = round.after_session(
+        &first,
+        Some(&refused(Some("ctl-9"), Some(&hint.to_string()))),
+        false,
+        now,
+        u64::MAX,
+    );
+    let AfterSession::Refused { refusal, followed } = after else {
+        panic!("{after:?}")
+    };
+    assert!(followed);
+    assert_eq!(refusal.address, Some(hint));
+    assert_eq!(round.next(), Some(hint.to_string()), "the hint next");
+    assert_eq!(
+        round.after_session(
+            &hint.to_string(),
+            Some(&not_ready(10_000)),
+            false,
+            now,
+            u64::MAX
+        ),
+        AfterSession::Again(Duration::from_millis(500) - Duration::from_nanos(1))
+    );
+    assert_eq!(round.next(), Some(hint.to_string()), "the hint again");
+    // No answer: the next candidate.
+    assert_eq!(
+        round.after_session(&hint.to_string(), None, false, now, 0),
+        AfterSession::Next
+    );
+    let second = round.next().unwrap();
+    assert_ne!(second, first);
+    // A refusal that names no address: nothing followed.
+    assert_eq!(
+        round.after_session(&second, Some(&refused(None, None)), false, now, 0),
+        AfterSession::Refused {
+            refusal: Refusal {
+                leader: None,
+                address: None
+            },
+            followed: false
+        }
+    );
+    assert_eq!(
+        round.after_session(&second, Some(&tonic::Status::internal("x")), false, now, 0),
+        AfterSession::Next
+    );
+    assert_eq!(round.next(), None);
+}
