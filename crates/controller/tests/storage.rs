@@ -576,8 +576,18 @@ async fn the_platform_key_is_never_replaced() {
 const GIB: u64 = 1 << 30;
 const HEADER: u64 = torngat_api::storage::LUKS_HEADER_BYTES;
 
+/// How long a test waits for what its controller and agent bring about ([`until`]).
+const WITHIN: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// The object at `key`, now. The read waits as long as [`until`] does, not the store's 5 s: a disk
+/// stalled for longer than that failed every test of this file then running, `Unavailable`, at a
+/// look at a state each had [`WITHIN`] to reach (#139).
 async fn read<T: serde::de::DeserializeOwned>(e: &Env, key: Key) -> Option<T> {
-    let v = e.store.get(&key).await.unwrap()?;
+    let store = e
+        .store
+        .clone()
+        .with_timeouts(WITHIN, torngat_store::WRITE_TIMEOUT);
+    let v = store.get(&key).await.unwrap()?;
     Some(serde_json::from_slice(&v.value).unwrap())
 }
 
@@ -592,7 +602,7 @@ async fn volume_now(e: &Env, name: &str) -> Option<Volume> {
 /// Until `f` holds; the controller's passes run every 100 ms.
 async fn until<F: Future<Output = bool>>(what: &str, mut f: impl FnMut() -> F) {
     // The agent also retries every 10 s.
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let end = std::time::Instant::now() + WITHIN;
     while !f().await {
         assert!(std::time::Instant::now() < end, "never: {what}");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

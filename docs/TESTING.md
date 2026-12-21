@@ -133,6 +133,9 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A test that asks whether one write of two keys is there reads both keys from one view
   (`token_and_identity` in `crates/controller/tests/join.rs`): with a read of each, the write that
   landed between them looked half made.
+- A look at a state a test has a time to reach (`until` in `crates/controller/tests/storage.rs`)
+  reads with that time as its bound (`read`), not the store's 5 s: a disk stalled for longer than
+  that failed seven tests at once, `Unavailable`, each with most of its time left.
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
