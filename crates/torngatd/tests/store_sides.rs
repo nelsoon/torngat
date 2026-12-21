@@ -2133,6 +2133,16 @@ fn reaching_the_store(serving: &[(&(String, String), &Site)]) -> Vec<String> {
         .collect()
 }
 
+/// Files of the serving side that make no store call, so that [`SIDES`] cannot list them (each
+/// of its paths must decide a site): the names scan of
+/// `the_serving_program_names_no_key_and_no_store_file` reads them beside the paths of [`SIDES`]
+/// with the serving side. Each must exist and have no path of [`SIDES`] of its own.
+const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
+    // The serving code's own value (#144 S2-6a): what the control service and the clean-up of
+    // uploads are given, in place of the controller.
+    "crates/controller/src/serving.rs",
+];
+
 /// What the serving files still name until a later pull request of step 2 removes it: (file,
 /// word, that pull request). The server certificates' renewer keeps its own keys in `pki/`,
 /// beside the CA's, until S2-6 (S2-6e) moves them to the serving program's directory
@@ -2253,7 +2263,21 @@ fn the_serving_program_names_no_key_and_no_store_file() {
         "methods of Seam that give the store or Raft: {store:?}"
     );
     // (3)
-    let serving = |p: &str| path_of(p).is_some_and(|(_, s)| s.contains(&Serving));
+    for f in SERVING_FILES_WITHOUT_SITES {
+        assert!(root().join(f).is_file(), "{f} is not a file");
+        assert!(
+            path_of(f).is_none(),
+            "{f} has a path of SIDES: list it there only"
+        );
+        assert!(
+            files.iter().any(|x| x.path == *f),
+            "{f} is not among the files read"
+        );
+    }
+    let serving = |p: &str| {
+        SERVING_FILES_WITHOUT_SITES.contains(&p)
+            || path_of(p).is_some_and(|(_, s)| s.contains(&Serving))
+    };
     let found: BTreeSet<(String, &str)> = files
         .iter()
         .filter(|f| serving(&f.path))

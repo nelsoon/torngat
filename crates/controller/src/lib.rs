@@ -183,7 +183,7 @@ impl Heard for Liveness {
 
 /// The controller: the store, the keys it holds, the boot proof's nonces and relay, the
 /// scheduling code's context ([`Sched`]), and the serving code's value ([`Serving`]), which it
-/// derefs to and converts into (`From`) while both run in one process (#144 S2-6a; S2-6e takes
+/// derefs to (read only) and converts into (`From`) while both run in one process (#144 S2-6a; S2-6e takes
 /// the serving code into a process of its own). The control service and the clean-up of uploads
 /// are given the [`Serving`] value only, never this one.
 #[derive(Debug, Clone)]
@@ -217,18 +217,12 @@ pub struct Controller {
 }
 
 /// The serving value's fields read as the controller's own (`ctl.seam`, `ctl.live`, ...) while
-/// both are in one process.
+/// both are in one process; read only: the controller's builders set them.
 impl std::ops::Deref for Controller {
     type Target = Serving;
 
     fn deref(&self) -> &Serving {
         &self.serving
-    }
-}
-
-impl std::ops::DerefMut for Controller {
-    fn deref_mut(&mut self) -> &mut Serving {
-        &mut self.serving
     }
 }
 
@@ -270,26 +264,26 @@ impl Controller {
     /// are larger, #158).
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_enforced_write_budget(mut self, burst: u32, every: Duration) -> Self {
-        self.serving.enforced_budget = Some((burst, every));
+        self.serving = self.serving.with_enforced_write_budget(burst, every);
         self
     }
 
     /// Speaks the control protocol numbers `speaks` instead of this release's: for tests of a
     /// cluster of two releases.
     pub fn with_control_protocol(mut self, speaks: torngat_proto::protocol::Speaks) -> Self {
-        self.serving.control_protocol = speaks;
+        self.serving = self.serving.with_control_protocol(speaks);
         self
     }
 
     /// Names the leader with `leader` (its node and addresses, from the member records).
     pub fn with_leader(mut self, leader: leader::Leader) -> Self {
-        self.serving.leader = leader;
+        self.serving = self.serving.with_leader(leader);
         self
     }
 
     /// Tells nodes of their membership of the store's Raft group, in the cluster `uid`.
     pub fn with_cluster(mut self, uid: torngat_store::ClusterUid) -> Self {
-        self.serving.cluster = Some(uid);
+        self.serving = self.serving.with_cluster(uid);
         self
     }
 
@@ -326,7 +320,7 @@ impl Controller {
 
     /// Keeps image uploads in `uploads`.
     pub fn with_uploads(mut self, uploads: torngat_uploads::Uploads) -> Self {
-        self.serving.uploads = Some(uploads);
+        self.serving = self.serving.with_uploads(uploads);
         self
     }
 

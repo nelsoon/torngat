@@ -5269,6 +5269,42 @@ mod tests {
         assert_eq!(code.matches("torngat_controller::uploads::run(").count(), 1);
     }
 
+    /// #144 S2-6a: the controller program re-signs its node's certificate at start and hourly,
+    /// apart from the server certificates' renewer: `start_services` makes one `OwnNode` (the CA
+    /// and the store, the agent's node certificates), re-signs once before the endpoints listen,
+    /// then spawns its loop, every `certs::CHECK_EVERY` (one hour), as a service whose end ends
+    /// the services; the renewer holds no `OwnNode`. A scan of the source, so a signal: the
+    /// re-signing itself is tested in `certs.rs` (`each_check_renews_all_and_retries_a_failed_node_re_sign`).
+    #[test]
+    fn start_services_re_signs_its_node_s_certificate_at_start_and_hourly() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = std::fs::read_to_string(dir.join("main.rs")).unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let made = at("let own_node = own_certs::OwnNode {");
+        let at_start = at("if let Err(e) = own_node.node(now).await {");
+        let listens = at("torngat_controller::tls::listen(at.control,");
+        let runs = at("let own_node = tokio::spawn(own_node.run());");
+        assert!(made < at_start && at_start < listens && listens < runs);
+        assert_eq!(services.matches("OwnNode {").count(), 1);
+        assert_eq!(services.matches("own_node.run()").count(), 1);
+        let renewer = &services[at("let renewer = certs::Renewer {")..];
+        let renewer = &renewer[..renewer.find("};").expect("its end")];
+        assert!(!renewer.contains("own"), "{renewer}");
+        let serve = item(
+            code,
+            "\n    async fn serve(&mut self, ending: &mut Ending<'_>)",
+        );
+        assert!(serve.contains("r = &mut self.own_node =>"));
+        // The loop: a check every `CHECK_EVERY`, one hour.
+        let own = std::fs::read_to_string(dir.join("own_certs.rs")).unwrap();
+        let run = item(code_of(&own), "\n    pub async fn run(self) {");
+        assert!(run.contains("tokio::time::sleep(crate::certs::CHECK_EVERY).await;"));
+        assert!(run.contains("self.check(OffsetDateTime::now_utc()).await;"));
+        assert_eq!(certs::CHECK_EVERY, Duration::from_secs(3600));
+    }
+
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its
     /// services open while they run (`Services::keys`), and no other listener or desk does: a scan
     /// of the source, not a proof (the giving itself: `controller_keys`' tests).

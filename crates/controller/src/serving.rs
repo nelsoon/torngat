@@ -1,10 +1,13 @@
 //! The serving code's own value (#144 S2-6a, spec-144-s2-6 section 4): what the control service
 //! and the clean-up of uploads are given. The serving handle and what the serving side keeps in
 //! memory (liveness, the links to nodes, uploads, the leader as named, `Current`), the store's
-//! cluster uid and the control protocol numbers. No store, no key, no CA, no boot proof: those
-//! are the controller program's, in [`crate::Controller`], which converts into this value in a
-//! process that has both (until S2-6e takes the serving code into a process of its own). The
-//! node index, the `Sync` streams and the join endpoint already took only a handle.
+//! cluster uid and the control protocol numbers. It names no store, no key, no CA and no boot
+//! proof (those are the controller program's, in [`crate::Controller`], which converts into this
+//! value in a process that has both, until S2-6e takes the serving code into a process of its
+//! own) and reaches the store only through its handle: the first form in one process (which
+//! holds the store), the second after S2-6e. Its `Leader` and `Current` read through
+//! `Leadership` trait objects, which in one process may be the store itself. The node index, the
+//! `Sync` streams and the join endpoint already took only a handle.
 
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::Arc;
@@ -45,7 +48,7 @@ pub struct Serving {
     /// [`Serving::sync_stream_of`]).
     #[cfg(any(test, feature = "test-util"))]
     served_index: ServedIndex,
-    /// The write budget a test fixed, if any (tests only).
+    /// The write budget a test fixed, if any (tests only: [`Serving::with_enforced_write_budget`]).
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) enforced_budget: Option<(u32, std::time::Duration)>,
     /// `GetVolumeKey` calls, per volume uid (tests only: [`Serving::volume_key_asks`]).
@@ -78,7 +81,8 @@ impl std::fmt::Debug for ServedIndex {
 
 impl Serving {
     /// The value on `seam`, the serving caller's handle: an empty liveness table and no link, no
-    /// uploads, the leader unnamed, no cluster uid, this release's control protocol numbers.
+    /// uploads, the leader unnamed, no cluster uid, this release's control protocol numbers. The
+    /// `with_` builders set the rest, so that it is set up whole without a controller.
     pub fn new(seam: Seam) -> Self {
         Self {
             live: Liveness::default(),
@@ -98,6 +102,41 @@ impl Serving {
             key_hold: Arc::default(),
             seam,
         }
+    }
+
+    /// Keeps image uploads in `uploads`.
+    pub fn with_uploads(mut self, uploads: torngat_uploads::Uploads) -> Self {
+        self.uploads = Some(uploads);
+        self
+    }
+
+    /// Names the leader with `leader` (its node and addresses, from the member records).
+    pub fn with_leader(mut self, leader: leader::Leader) -> Self {
+        self.leader = leader;
+        self
+    }
+
+    /// Tells nodes of their membership of the store's Raft group, in the cluster `uid`.
+    pub fn with_cluster(mut self, uid: torngat_store::ClusterUid) -> Self {
+        self.cluster = Some(uid);
+        self
+    }
+
+    /// Speaks the control protocol numbers `speaks` instead of this release's: for tests of a
+    /// cluster of two releases.
+    pub fn with_control_protocol(mut self, speaks: Speaks) -> Self {
+        self.control_protocol = speaks;
+        self
+    }
+
+    /// Makes the control service refuse a node's writes past a write budget of `burst`, refilled
+    /// at one a `every`, whatever the setting says (tests of what enforcement does with small
+    /// numbers: the product follows the setting `platform/settings/nodewrites`, whose bounds
+    /// are larger, #158).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_enforced_write_budget(mut self, burst: u32, every: std::time::Duration) -> Self {
+        self.enforced_budget = Some((burst, every));
+        self
     }
 
     /// The control protocol numbers this controller speaks.

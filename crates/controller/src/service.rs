@@ -2490,12 +2490,13 @@ mod tests {
     }
 
     /// #144 S2-6a (spec-144-s2-6 7, fails first: the control service was built from the
-    /// `Controller`, with its store, CA and platform key in it): the control service holds no
-    /// store and no key, as a fact of its type. It is built from a handle of the second form
-    /// alone (over a socket: no store in this value, no operation of its own) and serves: a call
-    /// is refused for its missing certificate, as on any controller. Its value's file names no
+    /// `Controller`, with its store, CA and platform key in it): the control service is given
+    /// the serving value only. It is built from a handle of the second form alone (over a
+    /// socket: no store in this process's value, no operation of its own) and serves: a call is
+    /// refused for its missing certificate, as on any controller. The value's file names no
     /// store, no key, no CA and no boot proof (a source check, on the code without its comments
-    /// and tests).
+    /// and tests). Not shown: in one process its handle is the first form, which holds the
+    /// store, and its `Leader` may read the store's view (docs/SECURITY-NOTES.md).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_control_service_holds_no_store_and_no_key() {
         let (_dir, store) = crate::node_index::tests::store().await;

@@ -1303,11 +1303,18 @@ that the boot proof's code names no link. Since S2-6a the serving code runs on a
 too (`torngat_controller::Serving`: the serving handle, the liveness table, the links, uploads,
 the leader, `Current`, the cluster uid and the control protocol numbers), not the controller:
 the control service and the clean-up of uploads are given it (the node index, the `Sync`
-streams and the join endpoint already took only a handle); it holds no store, no key, no CA and
-no boot proof, and is built from a handle of either form (`Serving::new`). In one process the
-`Controller` holds it, reads its fields as its own and converts into it. The re-signing of the
+streams and the join endpoint already took only a handle). It names no store, no key, no CA
+and no boot proof, and reaches the store only through its handle: the first form in one process
+(the handle holds the `Store`), the second once S2-6e runs the serving program on its own. Its
+`Leader` and `Current` read through `Leadership` trait objects, which in one process are the
+handle or the store itself (`roster_leader`, `follow_leader`). It is built from a handle of
+either form and set up whole without a controller (`Serving::new` and its `with_` builders:
+uploads, leader, cluster uid, control protocol numbers). In one process the `Controller` holds
+it, reads its fields as its own (read only: its builders forward to the value's) and converts
+into it. The re-signing of the
 node's own certificate with the CA left the server certificates' renewer: it is a task of the
-controller program's own (`own_certs::OwnNode::run`).
+controller program's own (`own_certs::OwnNode::run`, at start and hourly:
+`start_services_re_signs_its_node_s_certificate_at_start_and_hourly`).
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
