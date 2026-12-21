@@ -1054,7 +1054,11 @@ instance's link cleared (one transaction).
   term is bounded on both sides (at most 2^20 above the listener's own term, or above the term of
   the request an answer answers; a joining replica takes any term from its named or introduced
   leader, under the key it was named or introduced with), and an append's answer is checked against its request, before
-  Raft sees them (`crates/peer/src/trust.rs`). A
+  Raft sees them (`crates/peer/src/trust.rs`). A vote's claim of a leader hand-over, which lets
+  it past the voter's leader lease, is kept only when this replica has noted that hand-over of
+  that leader to that candidate (`trust::HandOvers`, shared by a replica's dialer, which notes the
+  hand-overs it sends, and its listeners, which note those they take from the leader); a claim
+  not noted waits up to 150 ms for it, then is dropped and the vote is an ordinary one. A
   connection is closed once no call of it would be taken, and at a maximum age; a dialer replaces
   its own before that. On a listener that takes no former address, a removed member's connection
   is kept until a call on it is refused as removed, then closed about 5 s later (5 to 10 s), or

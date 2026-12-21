@@ -10,9 +10,14 @@
 //!   openraft 0.10.2 asserts on an acknowledgement outside the request only in debug builds, and
 //!   unwraps on a conflict answered to a heartbeat without a previous log id (its heartbeat task
 //!   then panics).
+//! - A vote's claim of a hand-over (`leadership_transfer_from`) is honoured only once this
+//!   replica has noted that hand-over for that candidate ([`HandOvers`]).
+
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use openraft::alias::{LogIdOf, VoteOf};
-use torngat_store::TypeConfig;
+use torngat_store::{NodeId, TypeConfig};
 
 use crate::service::AppendAnswer;
 
@@ -102,5 +107,68 @@ pub(crate) fn answer_term(
         Ok(())
     } else {
         Err(ANSWER_TERM_TOO_FAR)
+    }
+}
+
+/// The hand-overs this replica has noted (#205 205-A): for each ordering leader (its vote's node),
+/// the vote it ordered under and the member it named, [`crate::MAX_HAND_OVERS_NOTED`] at most (the
+/// oldest is dropped for one more). Noted when a hand-over is taken from its leader (whose vote
+/// names the caller, so a member writes only its own entry) and, on the leader, when it sends one
+/// (it never receives its own broadcast). Shared by the replica's dialer and its listeners.
+///
+/// No lifetime: openraft honours a claim only while it is the voter's own vote, and a leader that
+/// ordered a hand-over never leads on under that vote. In memory only: a restart forgets them.
+#[derive(Debug, Default)]
+pub struct HandOvers {
+    noted: Mutex<Vec<(VoteOf<TypeConfig>, NodeId)>>,
+    /// Woken at each note, for the claims that wait for one ([`HandOvers::wait_ordered`]).
+    changed: tokio::sync::Notify,
+}
+
+impl HandOvers {
+    /// Notes that the leader of `vote` handed over to `to`, in place of that leader's last note.
+    pub(crate) fn note(&self, vote: VoteOf<TypeConfig>, to: NodeId) {
+        {
+            let mut noted = self.noted.lock().unwrap_or_else(PoisonError::into_inner);
+            noted.retain(|(v, _)| v.leader_id.node_id != vote.leader_id.node_id);
+            if noted.len() >= crate::MAX_HAND_OVERS_NOTED {
+                noted.remove(0);
+            }
+            noted.push((vote, to));
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Whether the hand-over of exactly `vote` to `candidate` is noted.
+    pub(crate) fn ordered(&self, vote: &VoteOf<TypeConfig>, candidate: NodeId) -> bool {
+        self.noted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(v, to)| v == vote && *to == candidate)
+    }
+
+    /// Whether the hand-over of `vote` to `candidate` is noted now or within `within`. Holds no
+    /// lock while it waits; dropping it ends the wait.
+    pub(crate) async fn wait_ordered(
+        &self,
+        vote: &VoteOf<TypeConfig>,
+        candidate: NodeId,
+        within: Duration,
+    ) -> bool {
+        tokio::time::timeout(within, async {
+            loop {
+                // Registered before the check: a note made between the two still wakes it.
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self.ordered(vote, candidate) {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 }

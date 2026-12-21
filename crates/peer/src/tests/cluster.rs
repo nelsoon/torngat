@@ -280,7 +280,7 @@ async fn put(stores: &[&Store], k: &str) -> u64 {
 /// Three controllers formed as the design does it: the first initialized alone, the others
 /// started empty (each taking its first data only from that leader), added as learners, then
 /// made voters in one change.
-async fn form_three(c: &mut Cluster) {
+pub(super) async fn form_three(c: &mut Cluster) {
     for id in 1..=3 {
         c.add(id, Kind::Controller).await;
     }
@@ -308,14 +308,15 @@ async fn form_three(c: &mut Cluster) {
         .unwrap();
 }
 
-fn stores(c: &Cluster, ids: &[NodeId]) -> Vec<Store> {
+pub(super) fn stores(c: &Cluster, ids: &[NodeId]) -> Vec<Store> {
     ids.iter().map(|i| c.store(*i).clone()).collect()
 }
 
 /// Three stores over the sockets: they elect a leader, replicate its writes, hand leadership over
 /// on request (the leader's hand-over broadcast taken by both other voters, the one not named
 /// included), and elect another leader when the leader stops; no call is refused meanwhile,
-/// neither by a listener's gate nor by a handler.
+/// neither by a listener's gate nor by a handler, and no vote's claim of the hand-over is dropped
+/// (#205 205-A).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_members_elect_replicate_and_hand_over_leadership() {
     let mut c = Cluster::new();
@@ -365,6 +366,11 @@ async fn three_members_elect_replicate_and_hand_over_leadership() {
             get(&c.stats(id).refused_calls) + get(&c.stats(id).refused_in_handlers),
             0,
             "member {id} refused a call"
+        );
+        assert_eq!(
+            get(&c.stats(id).unordered_transfers),
+            0,
+            "member {id} dropped a hand-over's claim"
         );
     }
     c.stop_all().await;

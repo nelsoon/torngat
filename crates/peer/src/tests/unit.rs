@@ -98,6 +98,8 @@ fn the_bounds_are_pinned() {
     assert_eq!(CONNECTION_AGE_GRACE, Duration::from_secs(90));
     assert_eq!(REMOVED_GRACE, Duration::from_secs(60));
     assert_eq!(MAX_HANDSHAKES_PER_ADDRESS, 4);
+    assert_eq!(MAX_HAND_OVERS_NOTED, 8);
+    assert_eq!(HAND_OVER_WAIT, Duration::from_millis(150));
     // The dialer replaces its connection before the listener closes it, jitter included.
     assert!(jittered(DIAL_CONNECTION_AGE, u64::MAX) < jittered(MAX_CONNECTION_AGE, 0));
     // The grace outlasts the longest call, a snapshot transfer at its bound.
