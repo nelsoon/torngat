@@ -48,8 +48,14 @@ AmbientCapabilities=
 PrivateDevices=yes
 PrivateTmp=yes
 ProtectSystem=strict
-# Under ProtectSystem=strict, /run is read-only but where its sockets are bound.
-ReadWritePaths=/run/torngat-controller/serve /run/torngat-controller/schedule
+# /run read-only but for the seam's two socket directories. ProtectSystem=strict alone does not
+# keep it so: ProtectProc=, ProtectKernelTunables= or ProtectControlGroups= below each mount /run
+# writable again (systemd 257). Connecting to the agent's socket needs no writable mount.
+ReadOnlyPaths=/run
+# "-": systemd sets up this namespace for the root steps above too, before they made the two
+# directories; without it the first start of each boot fails at that step (status 226). The
+# program's own start gets the namespace again, with both there and writable.
+ReadWritePaths=-/run/torngat-controller/serve -/run/torngat-controller/schedule
 ProtectHome=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes

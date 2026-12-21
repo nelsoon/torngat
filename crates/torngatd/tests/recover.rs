@@ -2037,8 +2037,50 @@ fn the_controller_program_serves_its_two_sockets_once_its_keys_side_started() {
             socket.display()
         );
     }
+    // Which handle each socket serves: the serving socket the controller's own, which signs and
+    // knows this node (its own node's removal refused); the scheduling socket the scheduling
+    // code's, whose caller may not make an operation (refused by the server's gate before it
+    // reaches the handle, which the client sees as no answer). Each refuses the other caller.
+    let [(_, serve), (_, schedule)] = sockets(&data);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        use torngat_seam::client::{Client, Config, ConnectError, Fault};
+        use torngat_seam::{Caller, OpError};
+        use torngat_store::StoreError;
+        let at = |path: &PathBuf, caller| Config {
+            path: path.clone(),
+            server_uid: rustix::process::geteuid().as_raw(),
+            caller,
+        };
+        let serving = Client::connect(at(&serve, Caller::Serving)).await.unwrap();
+        assert_eq!(serving.caller(), Caller::Serving);
+        assert!(serving.signs(), "the serving socket's handle signs");
+        let own = Name::new("n1").unwrap();
+        assert_eq!(serving.node(), Some(&own));
+        let removed = serving.remove_node(&own).await;
+        assert!(matches!(removed, Err(OpError::Refused(_))), "{removed:?}");
+        let scheduling = Client::connect(at(&schedule, Caller::Scheduling))
+            .await
+            .unwrap();
+        assert_eq!(scheduling.caller(), Caller::Scheduling);
+        assert!(!scheduling.signs());
+        let removed = scheduling.remove_node(&own).await;
+        assert!(
+            matches!(removed, Err(OpError::Store(StoreError::Unavailable))),
+            "{removed:?}"
+        );
+        for (path, caller) in [(&serve, Caller::Scheduling), (&schedule, Caller::Serving)] {
+            let other = Client::connect(at(path, caller)).await;
+            assert!(
+                matches!(other, Err(ConnectError::Fault(Fault::OtherCaller))),
+                "{} as {caller:?}: {other:?}",
+                path.display()
+            );
+        }
+    });
     // Not checked after the stop: in the child form the program ends at once with its agent
     // (`--with-parent`), as by a crash, and leaves its sockets' files, which its next bind
-    // replaces; a server's own stop removes its file (`crates/seam`).
+    // replaces; a server's own stop removes its file (`crates/seam`, and `split.rs`'s
+    // external form).
     common::stop(&mut child);
 }

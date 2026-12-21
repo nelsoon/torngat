@@ -233,6 +233,31 @@ fn the_agent_dying_changes_nothing_for_the_controller_program() {
     assert!(n.api_up());
 }
 
+/// #144 S2-6d: the controller program stopped as its unit stops it (`SIGTERM`) ends with status 0
+/// and leaves neither of the seam's two sockets: each server removes its own file when it stops.
+#[test]
+fn a_controller_program_stopped_removes_its_two_seam_sockets() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut program = n.program();
+    n.wait_api(&mut program);
+    let seam = common::ctl(&n.a).with_extension("seam");
+    let sockets = ["serve", "schedule"].map(|d| seam.join(d).join("seam.sock"));
+    for s in &sockets {
+        assert!(s.exists(), "{} not bound", s.display());
+    }
+    let pid = rustix::process::Pid::from_raw(i32::try_from(program.0.id()).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let status = program.exit_within(Duration::from_secs(60));
+    assert!(status.success(), "{status}: {}", program.stderr());
+    for s in &sockets {
+        assert!(!s.exists(), "{} left after the stop", s.display());
+    }
+    assert!(agent.running(), "{}", agent.stderr());
+}
+
 /// C1: the controller program killed leaves the agent running and its socket served; the program
 /// started again (as its unit does) asks it and serves again.
 #[test]

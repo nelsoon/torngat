@@ -58,9 +58,9 @@ const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 const PROGRAM: &str = "/usr/bin/torngatd";
 
 /// The controller half's unit: `torngat-controller.service`'s `[Service]` lines but those that
-/// start and restart its program (its root start steps among them) and the seam's socket
-/// directories it may write, which only the program binds (#144 S2-6d)
-/// (`its_unit_is_the_controller_unit_s_sandbox`).
+/// start and restart its program, its root steps that make the seam's socket directories and the
+/// `ReadWritePaths=` of those directories, which only the program binds (#144 S2-6d)
+/// (`its_unit_is_the_controller_unit_s_sandbox` names exactly what is left out).
 pub(crate) const HALF_UNIT: &[&str] = &[
     "User=torngat-controller",
     "Group=torngat-controller",
@@ -76,6 +76,7 @@ pub(crate) const HALF_UNIT: &[&str] = &[
     "PrivateDevices=yes",
     "PrivateTmp=yes",
     "ProtectSystem=strict",
+    "ReadOnlyPaths=/run",
     "ProtectHome=yes",
     "ProtectProc=invisible",
     "ProtectKernelTunables=yes",
@@ -563,11 +564,13 @@ mod tests {
 
     /// The controller half's unit has the controller unit's user, directory and sandbox: every
     /// `[Service]` line of `torngat-controller.service` but those that start and restart the
-    /// program, and nothing else. Since #144 S2-6d the program's start has root steps
-    /// (`ExecStartPre=+`, which make the seam's socket directories) and may write in those two
-    /// directories only (`ReadWritePaths=`): the half binds no socket, so neither is its (a path
-    /// not there yet would fail its start); any other `ExecStartPre=` or `ReadWritePaths=` is
-    /// still compared.
+    /// program, and nothing else. Since #144 S2-6d two more kinds of line are left out, as the
+    /// program's and not the sandbox's: a root step that makes a directory
+    /// (`ExecStartPre=+/usr/bin/install -d ...`, the seam's socket directories), and a
+    /// `ReadWritePaths=` naming at least one path and only paths under `/run/torngat-controller/`,
+    /// each with or without `-` (the half binds no socket). Every other `ExecStartPre=` line and
+    /// every other `ReadWritePaths=` line, an empty one (a reset of the list) among them, is still
+    /// compared; `ReadOnlyPaths=/run` is the half's too.
     #[test]
     fn its_unit_is_the_controller_unit_s_sandbox() {
         let unit = include_str!(
@@ -585,12 +588,16 @@ mod tests {
                     .iter()
                     .any(|k| l.starts_with(k))
             })
-            .filter(|l| !l.starts_with("ExecStartPre=+"))
+            .filter(|l| !l.starts_with("ExecStartPre=+/usr/bin/install -d "))
             .filter(|l| {
                 l.strip_prefix("ReadWritePaths=").is_none_or(|paths| {
-                    !paths
-                        .split_whitespace()
-                        .all(|p| p.starts_with("/run/torngat-controller/"))
+                    let mut paths = paths.split_whitespace().peekable();
+                    paths.peek().is_none()
+                        || !paths.all(|p| {
+                            p.strip_prefix('-')
+                                .unwrap_or(p)
+                                .starts_with("/run/torngat-controller/")
+                        })
                 })
             })
             .collect();

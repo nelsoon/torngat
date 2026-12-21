@@ -125,17 +125,22 @@ scenario_unit() {
   [ "$(guest stat -c '%U:%G %a' /run/torngat-meta)" = "root:torngat-meta 2750" ] ||
     fail "/run/torngat-meta is not root:torngat-meta 2750"
   # #144 S2-6d: the seam's directories, made by the controller unit's root steps, and its sockets,
-  # bound by the controller program once its keys' side started (a voter whose services run).
+  # bound by the controller program once its keys' side started. Whether its services run is told
+  # by its control endpoint (port 7443, the unit's default), which listens only while they do: then
+  # both sockets must be there; on a member without the services there is none.
   [ "$(guest stat -c '%U:%G %a' /run/torngat-controller)" = "root:root 755" ] ||
     fail "/run/torngat-controller is not root:root 0755"
+  if [ -n "$(guest "ss -Hltn 'sport = :7443'")" ]; then services=1; else services=0; fi
   for d in serve schedule; do
     [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "torngat-controller:torngat-serving 2750" ] ||
       fail "/run/torngat-controller/$d is not torngat-controller:torngat-serving 2750"
     if guest test -S "/run/torngat-controller/$d/seam.sock"; then
       [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d/seam.sock")" = "torngat-controller:torngat-serving 660" ] ||
         fail "the seam's $d socket is not torngat-controller:torngat-serving 0660"
+    elif [ "$services" = 1 ]; then
+      fail "no seam socket in /run/torngat-controller/$d though the controller's services run (7443 listens)"
     else
-      note "no seam socket in /run/torngat-controller/$d (a member whose services do not run)"
+      note "no seam socket in /run/torngat-controller/$d: a member without the controller's services (7443 does not listen)"
     fi
   done
   # Q67 a, Q71 a: its system call filter, a deny list with the debugging calls, bpf, fanotify and

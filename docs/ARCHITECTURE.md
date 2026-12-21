@@ -303,14 +303,15 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
   then, in the controller program, the seam's two servers (their calls and running writes given
   `CALL_WITHIN`, 30 s; #144 S2-6d), then the peer listener and the store, within `STOP_LIMIT`
-  (100 s since S2-6d: both graces and the store's two waits, with room) or until a second signal; then it exits without
-  dropping its runtime (`exit_now`), so the agent's tasks and the tools they run are left to
-  systemd as before. A call that meets the stopping store answers `UNAVAILABLE`
-  (`StoreError::Closed`: Raft's "stopped" after `Store::shutdown` was called; Raft stopping by
-  itself stays an internal error). The agent role exits at once on a stop signal. Raft stopping by
-  itself on a controller (a storage error, a snapshot the store refuses) also stops `torngatd run`,
-  through the same stop order, with status 1 (`Store::fatal`), so that systemd starts it again;
-  until then the store answers nothing, local reads included.
+  (100 s since S2-6d, the agent's stop too: both graces and the store's two waits, 91 s, and 9 s
+  of room for the peer listener's graceful close and Raft's stop, which have no bound of their
+  own) or until a second signal; then it exits without dropping its runtime (`exit_now`), so the
+  agent's tasks and the tools they run are left to systemd as before. A call that meets the stopping
+  store answers `UNAVAILABLE` (`StoreError::Closed`: Raft's "stopped" after `Store::shutdown` was
+  called; Raft stopping by itself stays an internal error). The agent role exits at once on a stop
+  signal. Raft stopping by itself on a controller (a storage error, a snapshot the store refuses)
+  also stops `torngatd run`, through the same stop order, with status 1 (`Store::fatal`), so that
+  systemd starts it again; until then the store answers nothing, local reads included.
 - `Store::shutdown` stops Raft, then waits in two steps, each with its own error: up to
   `RELEASE_TIMEOUT` (30 s) until nothing holds the log and the database ("still in use": a holder
   that did not end, a fault or a disk that stalls its writes), then up to `CLOSE_TIMEOUT` (30 s)
@@ -1294,27 +1295,27 @@ no (Q459 a; `SchedulingQuestions`, answered by `torngat_controller::volume_keys`
 operation and the read behind the leader check the caller's list of calls (the one its socket
 serves) in both forms, so a scheduling handle is refused each. Since S2-5d-3 (protocol 5) the
 scheduling caller has its socket too: its four calls cross it, and only its socket answers them;
-since S2-6d the controller program binds it (below), and nothing connects to it yet. Since S2-4b the scheduling code runs
-on that handle: its passes are given a context of their own (`torngat_controller::Sched`: the
-scheduling handle, the liveness source, the scheduler's run, its placements in flight and its
-views), not the controller; it holds no store, no key, no CA and no link. Since S2-4c it reads
-liveness through an interface, `Heard` (when each node was last heard, and since when the source
-has listened without a break), which the serving side's table fills in one process; the boot
-proof reaches a node through another, `BootRelay` (`torngat_seam::relay` since S2-6b), which the
-serving code's links fill, so that the boot proof's code names no link; across the seam it is
-`RelayOverSeam`, and the boot proof's code bounds the relay's answer itself (`PROVE_WITHIN`). Since S2-6a the serving code runs on a value of its own
-too (`torngat_controller::Serving`: the serving handle, the liveness table, the links, uploads,
-the leader, `Current`, the cluster uid and the control protocol numbers), not the controller:
-the control service and the clean-up of uploads are given it (the node index, the `Sync`
-streams and the join endpoint already took only a handle). It names no store, no key, no CA
-and no boot proof, and reaches the store only through its handle: the first form in one process
-(the handle holds the `Store`), the second once S2-6e runs the serving program on its own. Its
-`Leader` and `Current` read through `Leadership` trait objects, which in one process are the
-handle or the store itself (`roster_leader`, `follow_leader`). It is built from a handle of
-either form and set up whole without a controller (`Serving::new` and its `with_` builders:
-uploads, leader, cluster uid, control protocol numbers). In one process the `Controller` holds
-it, reads its fields as its own (read only: its builders forward to the value's) and converts
-into it. The re-signing of the
+since S2-6d the controller program binds it (below), and nothing connects to it yet. Since S2-4b
+the scheduling code runs on that handle: its passes are given a context of their own
+(`torngat_controller::Sched`: the scheduling handle, the liveness source, the scheduler's run, its
+placements in flight and its views), not the controller; it holds no store, no key, no CA and no
+link. Since S2-4c it reads liveness through an interface, `Heard` (when each node was last heard,
+and since when the source has listened without a break), which the serving side's table fills in one
+process; the boot proof reaches a node through another, `BootRelay` (`torngat_seam::relay` since
+S2-6b), which the serving code's links fill, so that the boot proof's code names no link; across the
+seam it is `RelayOverSeam`, and the boot proof's code bounds the relay's answer itself
+(`PROVE_WITHIN`). Since S2-6a the serving code runs on a value of its own too
+(`torngat_controller::Serving`: the serving handle, the liveness table, the links, uploads, the
+leader, `Current`, the cluster uid and the control protocol numbers), not the controller: the
+control service and the clean-up of uploads are given it (the node index, the `Sync` streams and the
+join endpoint already took only a handle). It names no store, no key, no CA and no boot proof, and
+reaches the store only through its handle: the first form in one process (the handle holds the
+`Store`), the second once S2-6e runs the serving program on its own. Its `Leader` and `Current` read
+through `Leadership` trait objects, which in one process are the handle or the store itself
+(`roster_leader`, `follow_leader`). It is built from a handle of either form and set up whole
+without a controller (`Serving::new` and its `with_` builders: uploads, leader, cluster uid, control
+protocol numbers). In one process the `Controller` holds it, reads its fields as its own (read only:
+its builders forward to the value's) and converts into it. The re-signing of the
 node's own certificate with the CA left the server certificates' renewer: it is a task of the
 controller program's own (`own_certs::OwnNode::run`, at start and hourly:
 `start_services_re_signs_its_node_s_certificate_at_start_and_hourly`).
@@ -1328,23 +1329,23 @@ The keys' side's tasks, the desk of the keys a leader needs and the node's repor
 services start once the serving half started. The hand does not show the serving value's
 in-memory tables, `live` and `links`, shared with the keys' side's `Sched`, boot relay and desk:
 S2-6e replaces them (liveness: S2-8's socket; links: S2-6b's `Relay`). Since S2-6d the
-controller program binds and serves the seam's two sockets: between the halves it makes the two servers (`KeysSide::seam`: on the
-serving socket the controller's own handle, with its operations that sign, `Volume.Key`, this node
-and the backup; on the scheduling socket the scheduling code's handle; one run of the program,
-mode services) and binds both sockets, so there is none while a start waits on the cluster; it
-serves them once the serving half started, and a serving half that cannot start removes them
-(`seam_sockets::Armed`). They stop after the control and join endpoints, before the peer listener
-and the store (`the_seam_stops_before_the_peer_listener_and_the_store`). On a node they are
-`/run/torngat-controller/serve/seam.sock` and `/run/torngat-controller/schedule/seam.sock`, in
-directories three root steps of its unit make (below), for the user `torngat-serving`; in the test
-form (`--seam-dir`, which the agent's child form passes) in directories the program makes itself,
-for its own user. Nothing connects to them yet: a member without the services and a controller
-that stood down bind none. S2-6e makes the serving half a program of its own.
-What exists of step 2 is this description, the handle, and a test that maps the code onto it
-(`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
-step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
-(the names), Q309 to Q313, Q320 to Q325, Q330 to Q332, Q363, Q368, Q398 (where S2-3c's
-operations are: plain functions in `crates/seam`) and Q399 (what the removal's mark checks).
+controller program binds and serves the seam's two sockets: between the halves it makes the two
+servers (`KeysSide::seam`: on the serving socket the controller's own handle, with its operations
+that sign, `Volume.Key`, this node and the backup; on the scheduling socket the scheduling code's
+handle; one run of the program, mode services) and binds both sockets, so there is none while a
+start waits on the cluster; it serves them once the serving half started, and a serving half that
+cannot start removes them (`seam_sockets::Armed`). They stop after the control and join endpoints,
+before the peer listener and the store (`the_seam_stops_before_the_peer_listener_and_the_store`). On
+a node they are `/run/torngat-controller/serve/seam.sock` and
+`/run/torngat-controller/schedule/seam.sock`, in directories three root steps of its unit make
+(below), for the user `torngat-serving`; in the test form (`--seam-dir`, which the agent's child
+form passes) in directories the program makes itself, for its own user. Nothing connects to them
+yet: a member without the services and a controller that stood down bind none. S2-6e makes the
+serving half a program of its own. What exists of step 2 is this description, the handle, and a test
+that maps the code onto it (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the
+pull requests of #144 step 2, each of which updates this section. Decided by the owner on #144: Q284
+to Q292, Q289 e (the names), Q309 to Q313, Q320 to Q325, Q330 to Q332, Q363, Q368, Q398 (where
+S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the removal's mark checks).
 
 "Controller" stays the node role. The three programs are one executable:
 
@@ -1368,15 +1369,18 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   `serve` and `schedule` (`torngat-controller`, group `torngat-serving`, 2750; the scheduling
   directory takes the group `torngat-scheduling` with S2-8); with the parent root's, a link put
   where a step works (GNU `install -d` follows it and changes its target) can only be root's.
-  `ReadWritePaths=` opens those two directories, and nothing else of `/run`, to the program. Both
-  users are in the base image's `sysusers.d` (`the_seam_s_directories_are_made_by_root_in_a_directory_of_root_s`).
+  `/run` is read-only to the program (`ReadOnlyPaths=/run`) but for those two directories
+  (`ReadWritePaths=`, each marked `-`: systemd sets up the namespace for the root steps too, before
+  they made them). The program checks each directory's group against that of `torngat-serving`
+  in `/etc/passwd`. Both users are in the base image's `sysusers.d`
+  (`the_seam_s_directories_are_made_by_root_in_a_directory_of_root_s`).
   The controller's unit wants the serving program's unit (`Wants=`, not `Requires=`: a serving
   program that cannot start does not keep the store from starting), and nothing else starts it
-  (`only_the_controller_program_s_unit_starts_the_serving_program`; the unit itself is S2-6e's). It offers reads and
-  watches, writes under the caller's list of key prefixes, and, to the serving program only,
-  named operations. The scheduling program has no operation that uses a key or signs: it may ask
-  one question, whether a volume's key was destroyed, and is answered yes or no (Q459 a); its
-  own calls are the lead token, the barrier and the write pinned to the lead (S2-4a; on its
+  (`only_the_controller_program_s_unit_starts_the_serving_program`; the unit itself is S2-6e's).
+  It offers reads and watches, writes under the caller's list of key prefixes, and, to the serving
+  program only, named operations. The scheduling program has no operation that uses a key or signs:
+  it may ask one question, whether a volume's key was destroyed, and is answered yes or no (Q459 a);
+  its own calls are the lead token, the barrier and the write pinned to the lead (S2-4a; on its
   socket since S2-5d-3, protocol 5, with the question). The contract (`seam.proto`, S2-5a):
   two services, `Store` and `Operations`, each answer `ok` or the error it had in one process
   inside the message; one protocol number, raised by every change of the file and refused before

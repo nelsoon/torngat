@@ -37,7 +37,8 @@ node; without them no update can be made.
   fails at its start, for want of the `torngat-serving` group, and is tried again every 2 seconds, so the node's
   controller program does not run. Install the node again from this release's host image.
 - The controller program's stop may take up to 100 seconds before it ends anyway (90 before): it gives the calls on its
-  local sockets up to 30 seconds to end.
+  local sockets up to 30 seconds to end. The node agent's stop shares this limit, so it too may take up to 100 seconds
+  (90 before). Both stay within the units' 120-second stop timeout.
 
 ## A controller whose services wait for a read tries again within seconds
 

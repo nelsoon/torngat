@@ -43,38 +43,45 @@ impl SeamAt {
     /// directory, not a link, of this user, of the client's group, mode 2750
     /// ([`Socket::bind`]). A socket bound here and not served is removed when dropped.
     pub(crate) fn bind(&self) -> Res<Sockets> {
-        let (dir, client) = match self {
+        match self {
             Self::Node => {
                 let passwd = std::fs::read_to_string("/etc/passwd")?;
-                let (uid, _) =
+                let client =
                     crate::agent_side::user_ids(&passwd, SERVING_USER).ok_or_else(|| {
                         format!(
                             "the user {SERVING_USER} is missing (the base image's sysusers.d \
                              makes it): the seam's sockets are not bound"
                         )
                     })?;
-                (PathBuf::from(SEAM_DIR), uid)
+                bind_both(Path::new(SEAM_DIR), client)
             }
             Self::Test(dir) => {
                 crate::private_dir(dir)?;
                 for d in [SERVE, SCHEDULE] {
                     client_dir(&dir.join(d))?;
                 }
-                (dir.clone(), rustix::process::geteuid().as_raw())
+                // The group the directories were made with: the test's user is the client.
+                let group = std::fs::symlink_metadata(dir.join(SERVE))?.gid();
+                bind_both(dir, (rustix::process::geteuid().as_raw(), group))
             }
-        };
-        let serving = Armed::bind(&dir.join(SERVE), client)?;
-        let scheduling = Armed::bind(&dir.join(SCHEDULE), client)?;
-        Ok(Sockets {
-            serving,
-            scheduling,
-        })
+        }
     }
 }
 
+/// Binds both sockets in `dir`'s two directories, the serving one first, for the client
+/// `(uid, gid)`: each directory must have the client's group ([`Socket::bind`]).
+fn bind_both(dir: &Path, client: (u32, u32)) -> Res<Sockets> {
+    let serving = Armed::bind(&dir.join(SERVE), client)?;
+    let scheduling = Armed::bind(&dir.join(SCHEDULE), client)?;
+    Ok(Sockets {
+        serving,
+        scheduling,
+    })
+}
+
 /// The test form's socket directory `dir`: made if missing, given mode 2750. Its group is the
-/// one it was made with (this process's, or its parent's if that is set-group-id), which
-/// [`Armed::bind`] takes as the client's.
+/// one it was made with (this process's, or its parent's if that is set-group-id), which the test
+/// form takes as the client's.
 fn client_dir(dir: &Path) -> Res<()> {
     match std::fs::create_dir(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
@@ -108,14 +115,10 @@ struct Unserved {
 }
 
 impl Armed {
-    /// Binds `<dir>/seam.sock` for the user `client`, of `dir`'s group (the client's: on a node
-    /// root made it so, which [`Socket::bind`] checks).
-    fn bind(dir: &Path, client: u32) -> Res<Self> {
-        let group = std::fs::symlink_metadata(dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))?
-            .gid();
-        let socket =
-            Socket::bind(dir, group, client).map_err(|e| format!("{}: {e}", dir.display()))?;
+    /// Binds `<dir>/seam.sock` for the client `(uid, gid)`, once `dir` has the client's group
+    /// (on a node root made it so; [`Socket::bind`] checks it).
+    fn bind(dir: &Path, (uid, gid): (u32, u32)) -> Res<Self> {
+        let socket = Socket::bind(dir, gid, uid).map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = socket.path().to_owned();
         let m = std::fs::symlink_metadata(&path)?;
         let file = Unserved {
@@ -236,6 +239,26 @@ mod tests {
         assert!(socket_in(&dir, SERVE).exists());
         assert!(!socket_in(&dir, SCHEDULE).exists());
         drop(serving);
+    }
+
+    /// A directory of another group than the client's is refused, the sockets' files are not
+    /// left, and nothing is bound in the other directory: the node form's check (the client's
+    /// group from `/etc/passwd`, not the directory's own).
+    #[tokio::test]
+    async fn a_directory_of_another_group_than_the_client_s_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("seam");
+        // The directories as the test form makes them, of this process's group.
+        drop(SeamAt::Test(dir.clone()).bind().unwrap());
+        let group = std::fs::symlink_metadata(dir.join(SERVE)).unwrap().gid();
+        let uid = rustix::process::geteuid().as_raw();
+        let e = bind_both(&dir, (uid, group.wrapping_add(1))).unwrap_err();
+        assert!(e.to_string().contains("client's group"), "{e}");
+        for which in [SERVE, SCHEDULE] {
+            assert!(!socket_in(&dir, which).exists(), "{which} left");
+        }
+        // The client's own group is admitted.
+        drop(bind_both(&dir, (uid, group)).unwrap());
     }
 
     /// The second socket's bind fails (its directory is a file): the first, bound, is removed.

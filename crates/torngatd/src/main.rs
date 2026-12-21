@@ -3271,16 +3271,16 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
     }
 }
 
-/// How long the controller's stop (and the agent's) may take before `torngatd run` ends anyway:
-/// the servers' grace (the control and join endpoints' `STOP_GRACE`, 1 s; then, in the controller
-/// program, the seam's servers' `CALL_WITHIN`, 30 s, #144 S2-6d), Raft's stop (not bounded by
-/// the store itself: a disk frozen in the middle of one of its storage calls holds it) and the store's two waits (for its
+/// How long the controller program's stop (and the agent's, which shares it) may take before
+/// `torngatd` ends anyway. Its bounded parts: the control and join endpoints' `STOP_GRACE` (1 s),
+/// then the seam's servers' `CALL_WITHIN` (30 s, #144 S2-6d), then the store's two waits (for its
 /// files' holders to let go, `torngat_store::RELEASE_TIMEOUT`, then for their close,
-/// `CLOSE_TIMEOUT`: 60 s at most together), and running volume formats (seconds) alongside, with
-/// room, so that the store reports a slow close itself rather than being cut short by this limit
-/// (issue 397). Within the unit's `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds
-/// the store's stop longer still ends here, before systemd's SIGKILL. The store survives an
-/// abrupt end by design (as after a power loss). 90 s before the seam's servers were counted.
+/// `CLOSE_TIMEOUT`: 60 s together), 91 s; the 9 s left are the room for what has no bound of its
+/// own: the peer listener's graceful close, Raft's stop (a disk frozen in one of its storage calls
+/// holds it) and running volume formats (seconds). So the store reports a slow close itself rather
+/// than being cut short by this limit (issue 397). Within the units' `TimeoutStopSec` (120 s): a
+/// frozen disk (issue 160) that holds the stop longer still ends here, before systemd's SIGKILL.
+/// The store survives an abrupt end by design (as after a power loss). 90 s before S2-6d.
 const STOP_LIMIT: Duration = Duration::from_secs(100);
 
 /// How a stop sequence ended ([`race_stop`]).
@@ -4765,15 +4765,21 @@ mod tests {
             .iter()
             .filter_map(|l| l.strip_prefix("ReadWritePaths="))
             .collect();
+        // `-`: systemd makes the unit's mount namespace for the root steps too, before they made
+        // the directories; a path that must be there fails the first start of each boot (status
+        // 226, measured on systemd 257). ExecStart= gets the namespace again, with both there.
         assert_eq!(
             writable,
             [format!(
-                "{dir}/{} {dir}/{}",
+                "-{dir}/{} -{dir}/{}",
                 seam_sockets::SERVE,
                 seam_sockets::SCHEDULE
             )]
         );
         assert!(settings.contains(&"ProtectSystem=strict"));
+        // /run read-only but for those two: strict alone leaves it writable once a setting such as
+        // ProtectProc= or ProtectControlGroups= mounts it again (measured on systemd 257).
+        assert!(settings.contains(&"ReadOnlyPaths=/run"));
         assert!(settings.contains(&"User=torngat-controller"));
         // The users the steps name, made by the base image.
         let users = include_str!("../../../image/mkosi.extra/usr/lib/sysusers.d/torngat.conf");
