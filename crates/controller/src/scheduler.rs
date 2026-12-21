@@ -2187,6 +2187,10 @@ mod tests {
             put_instance(&ctl, &name, instance(&name, None, &[])).await;
         }
         let seam = Arc::new(HoldAfterWindow::default());
+        // Heard again after the setup's writes: a node is live for `LIVENESS_TIMEOUT` (10 s of
+        // real time) after it was heard, and on a loaded machine the setup took longer (#139:
+        // the pass placed nothing, "not held: Ok(0)").
+        ctl.live.touch(&crate::node_index::tests::caller("n1"));
         ctl.sched.placing.set_hook(seam.clone());
         tokio::select! {
             ended = schedule_with(ctl.sched(), None, WINDOW + 1) => panic!("not held: {ended:?}"),
