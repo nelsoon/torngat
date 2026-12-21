@@ -894,14 +894,15 @@ mod led_tests {
             sched::tick(&ctl.sched, &mut rounds, &now).await;
             assert_eq!(state().await, want, "{secs} s");
         }
-        // The serving program starts again at 3,600 s: a new, empty table.
+        // The serving program starts again at 3,600 s: a new, empty table. The minute from it
+        // ends at 3,660 s; the next pass, at least 5 s after the last, writes `offline`.
         server.stop().await;
         until(|| listener.since().is_none()).await;
         server.set_table(Arc::new(Liveness::default()));
         *opens.lock().unwrap() = at(3600);
         server.start();
         until(|| listener.since().is_some()).await;
-        for (secs, want) in [(3630, Online), (3659, Online), (3661, Offline)] {
+        for (secs, want) in [(3630, Online), (3659, Online), (3664, Offline)] {
             *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
             sched::tick(&ctl.sched, &mut rounds, &now).await;
             assert_eq!(state().await, want, "{secs} s");
