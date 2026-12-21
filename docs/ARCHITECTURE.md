@@ -248,9 +248,11 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   changes, slower: a pass on the leader (`reachability_once` in `crates/controller/src/reachability.rs`, every 5 s in
   the scheduler's rounds) writes `offline` once the leader has heard no heartbeat of an `active` node for
   `REACHABILITY_OFFLINE_AFTER` (60 s, at least three times the agent's longest backoff between ordinary attempts, so
-  a controller restart or a change of leader shows no node offline) and has itself led as long (`led_since` in
-  `run_scheduler`: one term; the minute restarts after any failed confirmation, as a heartbeat counts only once a
-  quorum confirmed the leader for it), with `last_seen` from that table; `online` at the pass after the next
+  a controller restart or a change of leader shows no node offline) and has itself led as long (`led_since`, kept
+  by the scheduling round, `crates/controller/src/sched.rs`: one term; the minute restarts after any failed confirmation, as a heartbeat counts only once a
+  quorum confirmed the leader for it), and its liveness source has listened as long without a break
+  (`listening_since`, the later of the two: a source that cannot tell runs no pass; #144 S2-4c, Q311 a),
+  with `last_seen` from that table; `online` at the pass after the next
   heartbeat, or in the node's next `Register` write. Only a heartbeat heard in this lead counts for either. Two
   writes per outage, none while nothing changes; each is a conditioned write of the node record, so it moves the
   record's revision like `Register` (an etag read before is refused; RR-6's conditioned writes meet it as they meet
@@ -554,11 +556,18 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   scheduler's rounds, the membership reconciler, node and member certificates, joins, volume
   keys, backups, the keys given to a controller member and its `ready` step each run only once
   `Store::confirm_leader` has confirmed, just before, that
-  this controller leads (a quorum acknowledged it after the call); a round of the scheduler also
-  stops before its next pass once the replica no longer takes itself for the leader. The
-  scheduler's placement loop (`scheduler::run`) confirms before each of its passes, builds and
-  uses its view only inside the lead it confirmed, and pins each placement to that lead
-  (`Store::transact_in`): a placement lands in the lead it was decided in or never. The same
+  this controller leads (a quorum acknowledged it after the call); a round also stops before its
+  next pass once the replica no longer takes itself for the leader. Since #144 S2-4b
+  `run_scheduler` runs three loops, each with its own confirmation: the scheduling round
+  (`sched::tick`: deletes, the removal of compute, disks, storage, interfaces, images,
+  reachability), the scheduler's placement loop (`scheduler::run`), both through the scheduling
+  caller's handle, and the controller's own loop (`housekeeping::run`: the membership
+  reconciler each round; join and renewal tokens, volume keys, the keys given to a member, the
+  level and the certificates' warning each minute), on the store. The scheduler's placement loop
+  confirms before each of its passes, builds and uses its view only inside the lead it
+  confirmed, and pins each placement to that lead and to its fence (`Seam::transact_in`): a
+  placement lands in the lead and the view it was decided in or never; one the fence refuses
+  gives its room back and makes the next pass build its view again. The same
   pass completes the operations its view holds as due (one conditioned transaction each, not
   pinned: done twice, the second finds the instance changed). After its first confirmation of a
   lead it places nothing until every `active` node that takes instances was heard in that lead,
@@ -659,7 +668,7 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `year.release`, that every member of the store's Raft group runs: a versioned value
   `{"version":1,"year":2026,"release":1,"hold":false}` carried by backups, made by `torngatd init` for
   its own release, and kept as it is by `restore`. The confirmed leader raises it
-  (`crates/controller/src/level.rs`, a pass of the scheduler's housekeeping, each minute) to the
+  (`crates/controller/src/level.rs`, a pass of the controller's own loop, each minute) to the
   lowest release that the nodes of the current members (member records not removed) reported as
   their `agent_version`, never above its own release, and only if every member reported one; it
   never lowers it, and writes by compare-and-swap on the revision it read. An administrator can
@@ -729,7 +738,11 @@ After a new lead (a restart, a change of leader) its liveness table is empty: pl
 would put everything on the first nodes back. So the loop places nothing until every `active`
 node that takes instances (`Node::takes_instances`) was heard since its first confirmation of
 the lead, or for 20 s, the agent's longest wait between connection attempts (`PLACEMENT_HOLD`,
-#157 PR B2; off in `Controller::new`, set by `torngatd`). Meanwhile it is paused with the reason
+#157 PR B2; off in `Controller::new`, set by `torngatd`). Both count from the later of that
+confirmation and the opening of the liveness source the scheduling code reads (`Heard::since`,
+`listening_since`, #144 S2-4c): in one process the table's making, never later than a lead, so
+nothing changes; a source that opened again later starts the hold again, and one that cannot
+tell holds it. Meanwhile it is paused with the reason
 `waiting_for_nodes`; the hold is over for the rest of the lead once it ends. The same pass
 completes the operations of instances that reached their state, from its view (which keeps them
 as due), up to 256 a pass, 64 in flight in a window of their own beside the placements' (whose
@@ -790,7 +803,9 @@ instance's link cleared (one transaction).
   Boot on; PK, KEK and db holding only accepted certificates; every boot component verified by a
   certificate accepted for boot) against the cluster's setting (`platform/settings/boot`). It is
   done at join (a cluster that requires it refuses a node that cannot prove its boot) and when the
-  controller asks (`boot::prove_boot`, over the node's `Requests` stream). The last check of each
+  controller asks (`boot::prove_boot`, over the node's `Requests` stream, carried by a
+  `boot::BootRelay` that decides nothing: the boot proof's code makes the nonce and checks the quote,
+  #144 S2-4c). The last check of each
   node is recorded and shown in its status (`status.boot`). A proof asked for the call, never the
   record of an earlier one, is what lets a controller member take the keys (below).
 - Every TLS connection offers the hybrid key exchange X25519 + ML-KEM-768 first, then the
@@ -947,7 +962,7 @@ instance's link cleared (one transaction).
   again; the record is marked (`keys_sent`, compare-and-swap) before they are sent. The member
   checks them against its CA certificate and the store's platform key id (read on its replica behind the leader's
   read index), writes them as the first controller does, and reports their ids (`status.controller_keys`); the
-  leader's housekeeping then marks the record `ready`. Leaving its membership, the node removes them.
+  leader's own loop (`housekeeping.rs`) then marks the record `ready`. Leaving its membership, the node removes them.
 - Promotion to voter: a controller record `ready` is told, in its instruction, to run the controller's services
   (`run_controller`); the node writes the controller's role in `node.json` (only for its own membership and once
   it holds both keys) and restarts as a controller whose store is a learner. A controller's `run`
@@ -1264,9 +1279,16 @@ lead token, a barrier and a write pinned to the lead, the last two behind a fenc
 one question to the controller program, whether a volume's key was destroyed, answered yes or
 no (Q459 a; `SchedulingQuestions`, answered by `torngat_controller::volume_keys`). Every named
 operation and the read behind the leader check the caller's list of calls (the one its socket
-serves) in the first form too, so a scheduling handle is refused each. No production
-code holds that handle yet: the scheduling code still calls the store itself until S2-4b moves
-it onto the handle, and the scheduling caller's socket comes with S2-5d-3.
+serves) in both forms, so a scheduling handle is refused each. Since S2-5d-3 (protocol 5) the
+scheduling caller has its socket too: its four calls cross it, and only its socket answers them;
+no production code binds the scheduling socket before S2-6. Since S2-4b the scheduling code runs
+on that handle: its passes are given a context of their own (`torngat_controller::Sched`: the
+scheduling handle, the liveness source, the scheduler's run, its placements in flight and its
+views), not the controller; it holds no store, no key, no CA and no link. Since S2-4c it reads
+liveness through an interface, `Heard` (when each node was last heard, and since when the source
+has listened without a break), which the serving side's table fills in one process; the boot
+proof reaches a node through another, `boot::BootRelay`, which the serving code's links fill, so
+that the boot proof's code names no link.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1295,7 +1317,7 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   named operations. The scheduling program has no operation that uses a key or signs: it may ask
   one question, whether a volume's key was destroyed, and is answered yes or no (Q459 a); its
   own calls are the lead token, the barrier and the write pinned to the lead (S2-4a; on its
-  socket in S2-5d-3). The contract (`seam.proto`, S2-5a):
+  socket since S2-5d-3, protocol 5, with the question). The contract (`seam.proto`, S2-5a):
   two services, `Store` and `Operations`, each answer `ok` or the error it had in one process
   inside the message; one protocol number, raised by every change of the file and refused before
   the body when another (`FAILED_PRECONDITION`, with the server's number); a bound per message,
@@ -1376,19 +1398,40 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   (the store's barrier was sent); only the last barrier asked makes its pair ready, also when an
   earlier one of the same pair is still pending. A pinned write is refused unless its pair is the
   current one and that pair's barrier answered, before anything is sent. The order is the
-  table's own, not the lead token's. One scheduling handle per store per process is assumed
-  (another handle has a table of its own): a stated limit, which S2-4b enforces when it wires
-  the production handle. The handle's watch has `Watch::reached(index, by)` (Q403 a): at once
-  in the first form, where the store queues a change before Raft records it applied; refused in
-  the second until S2-5d-3, which carries the calls over the socket under a later protocol
-  number. It must also carry the
-  scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
-  for `status.scheduler`: in one process today it is a shared handle in memory
-  (`torngat_seam::SchedulerStatusHandle`).
+  table's own, not the lead token's. Since S2-4b there is one table per store in a process: every
+  scheduling handle on a store, its clones and a second `Seam::scheduling` alike, shares it
+  (`fence::Table::of`, which knows a store by its Raft's settings and drops a table once no
+  handle holds it). The handle's watch has `Watch::reached(index, by)` (Q403 a): at once
+  in the first form, where the store queues a change before Raft records it applied.
+  **Across the socket (S2-5d-3, protocol 5).** The scheduling caller's four calls are on its
+  socket's list (`SCHEDULING_CALLS`) and only there: the serving socket refuses them by name, and
+  a handle of either form refuses a call its caller's list does not hold before sending it. A
+  client is made for one caller (`client::Config::caller`): `Describe` names it, the server
+  answers its own, and a client that finds another caller's socket does not connect
+  (`Fault::OtherCaller`); its bounds are its caller's (`bounds::Bounds::of`: the scheduling
+  caller's are 192 calls in flight on a connection, the scheduler's two windows of 64 and 64 more
+  for the round's passes, and 8 watches; the rest as the serving caller's). The fence's pair and
+  the lead cross with each barrier and pinned write (`Fence`, a run's 16 bytes and the view's
+  number; `Lead`, the token's two parts, `LeadToken::parts`, which is the whole of it); the
+  fence stays behind the server's handle of the first form, so its rules are the same in one
+  process and across the socket. A lead made up from parts is no capability: a write pinned to
+  it is refused (`NotLeader`) unless it is the replica's committed leader id, that is, the real
+  lead: a lead from parts is never more than `LeadToken` gives. A barrier or a
+  pinned write whose answer is lost is an unknown outcome to the client, never sent again by it;
+  on the controller program it runs to its end (Q413 a), and the next barrier waits for it or it
+  was refused. A watch's request stream stays open while the watch lives: `reached` sends
+  `progress(index)` on it and waits for a mark of at least `index`, which the server sends on
+  the watch's own stream only after its replica applied the index and every change of the
+  watch up to it was sent, and which the client's one reader takes only after it queued the
+  changes before it (the order etcd's progress notifications came to). The seam must also carry
+  the scheduler's state (#157 PR B2), told by the scheduling program and read by the serving
+  program for `status.scheduler`: in one process today it is a shared handle in memory
+  (`torngat_seam::SchedulerStatusHandle`), and no call of either socket carries it yet.
   Since S2-5d the client is the second form of `Seam`, one type with the first: the serving code
   compiles against it unchanged and runs over either. The second form holds no store, checks no
-  list and takes no operation of its own (`with_operations` and the two others leave it as it
-  is): the server's handle, of the first form, does both. `watch_any` and `local_get` are
+  list of keys and takes no operation of its own (`with_operations` and the two others leave it
+  as it is): the server's handle, of the first form, does both; it checks only its caller's list
+  of calls before it sends one. `watch_any` and `local_get` are
   asynchronous in both forms (the first makes its blocking local read off the async threads), and
   give one `Watch` and one `LocalRead` of the seam's crate; the view and its changes come from
   what `Describe` and the last view said, and fail closed without a connection. Over the second
@@ -1397,9 +1440,10 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   whose answer is lost is read again and asked once more in the same request (Q450 b), and a
   refusal then keeps the roles (Q456 a: the first write may still land); the other operations
   answer `503` at their first unknown outcome. After a fault (another protocol number, another
-  store, another user), met by the view's stream or by a call, the client no longer follows the
-  view, and the fault can be awaited (`Client::faulted`); S2-6's `main` ends on it. The API has
-  one handle, which carries `Backup.Make` (`Backup::through`).
+  store, another user; a client that finds another caller's socket does not connect), met by
+  the view's stream or by a call, the client no longer follows the view, and the fault can be
+  awaited (`Client::faulted`); S2-6's `main` ends on it. The API has one handle, which carries
+  `Backup.Make` (`Backup::through`).
 - **Named operations** (the only way to the keys): `Join.*` (`Join.FileKey`, `Join.Begin`,
   `Join.Finish`, `Join.Resume`, `Join.RenewWithToken`), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
   `Backup.Make`, `Members.*` (`Members.Create`, `Members.MarkRemoving`, `Members.Renew`,
@@ -1557,6 +1601,10 @@ either side fails whichever file it is in. It also fails on a store call of eith
 touches keys and names none (a key from a parameter, a dump, a `read_prefixes` of a prefix
 given), unless the call is listed with where its keys come from (`KEYLESS`). Both are scans of
 the source, not of types; the file says what they miss. They are a review aid, not a boundary.
+Since S2-4b the scheduling side is held the same way as the serving side (below): its boundary
+is its handle's lists, and the scan checks that no scheduling function reaches the store but
+through it (`the_scheduling_side_calls_no_store_but_through_the_seam`), that its keys are on the
+lists, and that the two rounds have one side each (`each_round_has_one_side`).
 
 Since S2-2 the serving side's boundary is the handle: `Seam` checks each call against
 `torngat_seam::SERVING_READS`, `SERVING_WRITES` and `SERVING_LOCAL_GETS` when it is made, and
@@ -1596,11 +1644,11 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `platform/raft/` members, the id counter, the first controller, cleared marks | read | read, those four prefixes only (`torngat_members::read_view`, Q324 a; written by operations) | no | no |
 | `platform/raft/recovery` (the recovery record) | read | no (the controller program reads it; Q324 a) | no | no |
 | `platform/raft/peerkeys/` | no | read, for two things only: the node index tells a joining member the leader's pin (a digest of its public peer key, not a secret), and `Register` reads a member's own pin to choose its removal step (`takes_a_removal_step`) | no | no |
-| `keys/volumes/` | no | no (a volume's deletion ends with `Volume.DestroyKey`) | no | **read**: a volume's placement asks whether its key was destroyed |
+| `keys/volumes/` | no | no (a volume's deletion ends with `Volume.DestroyKey`) | no | no (since S2-4b a volume's placement asks the controller program whether its key was destroyed) |
 | `keys/` otherwise | no | no | no | no |
 
-The differences in bold are for the pull requests that move the calls to settle, by an operation
-or a change of the list. S2-2 settled the serving program's: its writes of identities, boot
+The differences the scan found were settled by the pull requests that moved the calls, by an
+operation or a change of the list; none is left since S2-4b. S2-2 settled the serving program's: its writes of identities, boot
 records and volume keys are now the three operations above, and of `platform/raft/` it reads
 the member view and the peer key pins, the latter only so that `Register` can choose a member's
 removal step from its pin and the node index can tell a joining
@@ -1608,10 +1656,12 @@ member which key its leader holds (a public key's digest, not a secret). The sch
 program's are for S2-4: since S2-4a its handle's lists are final (the "Scheduling, planned"
 column, but `platform/hostnetworks/`, which no pass reads and is not on them; `network/` holds
 the provider networks' allocation records of S2-4n), and `keys/volumes/` is replaced by the
-question to the controller program; the code fits them once S2-4n and S2-4b are in. Two more
-findings of the same reading: no pass module names the platform key, the CA, `torngat_pki`,
-`torngat_attest`, `torngat_boottrust` or the links to nodes (a search of their source, not a
-test); and `crates/controller/src/node_refs.rs` is called
+question to the controller program; since S2-4b the code reads no `keys/` (the placement of a
+volume asks the question) and, with S2-4n, writes no `platform/providernetworks/`
+(`the_scheduling_side_s_keys_are_on_the_seam_s_lists`). Two more findings of the same reading:
+no pass module names the platform key, the CA, `torngat_pki`, `torngat_attest`,
+`torngat_boottrust` or the links to nodes (since S2-4b a test,
+`the_scheduling_side_names_no_key_no_ca_and_no_link`); and `crates/controller/src/node_refs.rs` is called
 by passes only, so it is the scheduling program's alone (the spec had it shared).
 
 ### The requirement and the threats

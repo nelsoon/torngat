@@ -85,10 +85,11 @@ impl std::fmt::Debug for OverSocket {
     }
 }
 
-/// Serves `here` (a handle of the first form) on a socket in a new directory (mode 2750, the
-/// test's own group), with the controller program's read index `source`, its member `records`,
-/// the store's `cluster` uid and the CA's certificate `ca_pem`; connects a client as the test's
-/// own user; returns once `Describe` and the first view arrived.
+/// Serves `here` (a handle of the first form, of either caller) on a socket in a new directory
+/// (mode 2750, the test's own group), with the controller program's read index `source`, its
+/// member `records`, the store's `cluster` uid and the CA's certificate `ca_pem`; connects a
+/// client of `here`'s caller as the test's own user; returns once `Describe` and the first view
+/// arrived.
 pub async fn over_socket(
     here: Seam,
     source: Arc<dyn ReadIndexed>,
@@ -112,6 +113,7 @@ pub async fn over_socket(
     let client = Client::connect(Config {
         path: serves.dir.join(crate::server::SOCKET_NAME),
         server_uid: rustix::process::geteuid().as_raw(),
+        caller: serves.here.caller(),
     })
     .await
     .unwrap();

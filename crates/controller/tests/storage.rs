@@ -474,7 +474,7 @@ async fn nothing_serves_a_joining_node() {
             &instance(&name),
         )
         .await;
-        let got = torngat_controller::schedule_once(&e.ctl, None)
+        let got = torngat_controller::schedule_once(e.ctl.sched(), None)
             .await
             .unwrap();
         assert_eq!(got, placed, "{phase}");
@@ -654,7 +654,7 @@ fn ctl(e: &Env) -> Controller {
 async fn place(e: &Env, v: &Volume, node: Option<&str>) -> Result<Volume, PlaceError> {
     let node = node.map(|x| (n(x), common::node_uid(x)));
     place_volume(
-        &ctl(e),
+        ctl(e).sched(),
         &scope(),
         &v.metadata.name,
         v.metadata.uid,

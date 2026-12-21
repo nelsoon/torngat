@@ -1050,7 +1050,7 @@ async fn a_storage_report_that_gives_back_is_sent_while_held_back() {
     let v: Volume = serde_json::from_value(v).unwrap();
     let node = (n("n1"), common::node_uid("n1"));
     torngat_controller::storage::place_volume(
-        &e.ctl,
+        e.ctl.sched(),
         &project(),
         &v.metadata.name,
         v.metadata.uid,

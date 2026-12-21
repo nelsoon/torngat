@@ -1,7 +1,9 @@
 //! The scheduling caller's handle (#144 S2-4a, spec-144-s2-4 revision 3, 3.6): its lists, its
 //! three calls of its own (the lead, the barrier and the write pinned to the lead), the fence
 //! behind the last two (owner's decision Q402 a), the one question it may ask (Q459 a), and a
-//! watch's progress in the first form.
+//! watch's progress in the first form. Since S2-5d-3 the tests of spec 3.6 1, 3 to 8 and 10 run
+//! in both forms of the handle (`Form`), the second over the scheduling caller's socket (2
+//! already ran in both).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -27,6 +29,75 @@ use crate::{
     PlatformKeyOperations, QuestionFuture, REMEMBERED_RUNS, Run, SCHEDULING_READS,
     SCHEDULING_WRITES, SchedulingQuestions, Seam, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
+
+/// The form of the scheduling handle a test of S2-4a runs on: each runs in both (S2-5d-3, spec
+/// test 9: the same test on a connected handle, no assertion edited).
+#[derive(Debug, Clone, Copy)]
+enum Form {
+    Here,
+    There,
+}
+
+/// A scheduling handle of a test's form (its methods, through `Deref`), the handle of the first
+/// form behind it, whose fence's table a test reads, and, over the socket, its server.
+struct Scheduling {
+    seam: Seam,
+    here: Seam,
+    _over: Option<crate::testing::OverSocket>,
+}
+
+impl std::ops::Deref for Scheduling {
+    type Target = Seam;
+    fn deref(&self) -> &Seam {
+        &self.seam
+    }
+}
+
+impl Scheduling {
+    /// The fence's table, the first form's: the server's handle's over the socket.
+    fn fence_table(&self) -> Option<&crate::fence::Table> {
+        self.here.fence_table()
+    }
+}
+
+impl Form {
+    /// A scheduling handle on `store` in this form, given no answers.
+    async fn scheduling(self, store: &Store) -> Scheduling {
+        self.given(store, None).await
+    }
+
+    /// A scheduling handle on `store` in this form, its first form given `questions`.
+    async fn given(
+        self,
+        store: &Store,
+        questions: Option<Arc<dyn SchedulingQuestions>>,
+    ) -> Scheduling {
+        let mut here = Seam::scheduling(store.clone());
+        if let Some(q) = questions {
+            here = here.with_scheduling_questions(q);
+        }
+        let over = match self {
+            Form::Here => None,
+            Form::There => Some(
+                crate::testing::over_socket(
+                    here.clone(),
+                    Arc::new(crate::testing::LeaderReads(store.clone())),
+                    Arc::new(|_| None),
+                    torngat_store::ClusterUid::from_bytes([7; 16]),
+                    "the CA's certificate".into(),
+                )
+                .await,
+            ),
+        };
+        Scheduling {
+            seam: over
+                .as_ref()
+                .map_or_else(|| here.clone(), |o| o.seam.clone()),
+            here,
+            _over: over,
+        }
+    }
+}
 
 /// One key under each prefix of `list`.
 fn under(list: &[&str]) -> Vec<Key> {
@@ -80,9 +151,19 @@ const READ_ONLY: &[&str] = &["platform/providernetworks/p1", "platform/volumetyp
 /// are read and refused every write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_scheduling_caller_reads_and_writes_only_its_lists() {
+    the_scheduling_caller_reads_and_writes_only_its_lists_in(Form::Here).await;
+}
+
+/// The same on a handle over the socket (S2-5d-3, spec test 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_scheduling_caller_reads_and_writes_only_its_lists_over_the_socket() {
+    the_scheduling_caller_reads_and_writes_only_its_lists_in(Form::There).await;
+}
+
+async fn the_scheduling_caller_reads_and_writes_only_its_lists_in(form: Form) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::scheduling(store.clone());
+    let seam = form.scheduling(&store).await;
     assert_eq!(seam.caller(), Caller::Scheduling);
     for k in under(SCHEDULING_WRITES.allowed) {
         let rev = seam
@@ -211,9 +292,19 @@ async fn the_serving_caller_has_no_lead_no_barrier_and_no_pinned_write() {
 /// not answer before the write ended; once both answered, the write is there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_barrier_waits_for_the_placements_of_an_older_view() {
+    a_barrier_waits_for_the_placements_of_an_older_view_in(Form::Here).await;
+}
+
+/// The same on a handle over the socket (S2-5d-3, spec test 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_barrier_waits_for_the_placements_of_an_older_view_over_the_socket() {
+    a_barrier_waits_for_the_placements_of_an_older_view_in(Form::There).await;
+}
+
+async fn a_barrier_waits_for_the_placements_of_an_older_view_in(form: Form) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::scheduling(store.clone());
+    let seam = form.scheduling(&store).await;
     let run = Run::new();
     let (v1, v2) = (Fence { run, view: 1 }, Fence { run, view: 2 });
     seam.barrier(v1).await.unwrap();
@@ -260,9 +351,19 @@ async fn a_barrier_waits_for_the_placements_of_an_older_view() {
 /// refused and writes nothing, and so is a barrier of view 1 again; one of view 2 lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_placement_of_an_older_view_is_refused_after_the_next_barrier() {
+    a_placement_of_an_older_view_is_refused_after_the_next_barrier_in(Form::Here).await;
+}
+
+/// The same on a handle over the socket (S2-5d-3, spec test 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placement_of_an_older_view_is_refused_after_the_next_barrier_over_the_socket() {
+    a_placement_of_an_older_view_is_refused_after_the_next_barrier_in(Form::There).await;
+}
+
+async fn a_placement_of_an_older_view_is_refused_after_the_next_barrier_in(form: Form) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::scheduling(store.clone());
+    let seam = form.scheduling(&store).await;
     let run = Run::new();
     let (v1, v2) = (Fence { run, view: 1 }, Fence { run, view: 2 });
     let lead = lead(&seam).await;
@@ -290,9 +391,19 @@ async fn a_placement_of_an_older_view_is_refused_after_the_next_barrier() {
 /// Spec test 4 (fails first): before any barrier no placement is let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_placement_before_any_barrier_is_refused() {
+    a_placement_before_any_barrier_is_refused_in(Form::Here).await;
+}
+
+/// The same on a handle over the socket (S2-5d-3, spec test 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placement_before_any_barrier_is_refused_over_the_socket() {
+    a_placement_before_any_barrier_is_refused_in(Form::There).await;
+}
+
+async fn a_placement_before_any_barrier_is_refused_in(form: Form) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::scheduling(store.clone());
+    let seam = form.scheduling(&store).await;
     let lead = lead(&seam).await;
     let fence = Fence {
         run: Run::new(),
@@ -310,9 +421,19 @@ async fn a_placement_before_any_barrier_is_refused() {
 /// are refused, whatever view number A names; B's placement lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_run_fences_the_old_one() {
+    a_new_run_fences_the_old_one_in(Form::Here).await;
+}
+
+/// The same on a handle over the socket (S2-5d-3, spec test 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_run_fences_the_old_one_over_the_socket() {
+    a_new_run_fences_the_old_one_in(Form::There).await;
+}
+
+async fn a_new_run_fences_the_old_one_in(form: Form) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::scheduling(store.clone());
+    let seam = form.scheduling(&store).await;
     let lead = lead(&seam).await;
     let (a, b) = (Run::new(), Run::new());
     seam.barrier(Fence { run: a, view: 7 }).await.unwrap();
@@ -370,11 +491,21 @@ async fn the_fence_remembers_the_last_runs_it_replaced() {
 /// barrier of the same pair, once the write ended, is taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken() {
+    a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken_in(Form::Here).await;
+}
+
+/// The same on a handle over the socket (S2-5d-3, spec test 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken_over_the_socket() {
+    a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken_in(Form::There).await;
+}
+
+async fn a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken_in(form: Form) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path())
         .await
         .with_timeouts(Duration::from_secs(5), Duration::from_secs(2));
-    let seam = Seam::scheduling(store.clone());
+    let seam = form.scheduling(&store).await;
     let run = Run::new();
     let (v1, v2) = (Fence { run, view: 1 }, Fence { run, view: 2 });
     let lead = lead(&seam).await;
@@ -422,9 +553,19 @@ impl SchedulingQuestions for Answers {
 /// questions after it was made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clones_of_the_scheduling_handle_share_one_fence() {
+    clones_of_the_scheduling_handle_share_one_fence_in(Form::Here).await;
+}
+
+/// The same on a handle over the socket (S2-5d-3, spec test 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clones_of_the_scheduling_handle_share_one_fence_over_the_socket() {
+    clones_of_the_scheduling_handle_share_one_fence_in(Form::There).await;
+}
+
+async fn clones_of_the_scheduling_handle_share_one_fence_in(form: Form) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let a = Seam::scheduling(store.clone());
+    let a = form.scheduling(&store).await;
     let b = a.clone();
     let c = a
         .clone()
@@ -449,14 +590,78 @@ async fn clones_of_the_scheduling_handle_share_one_fence() {
     a.transact_in(&lead, v(3), put_txn(&placed("b"), b"1"))
         .await
         .unwrap();
-    // Another handle has a table of its own (the stated limit: one per store per process).
-    let other = Seam::scheduling(store.clone());
-    assert!(refused(
+    // Another handle made on the same store while these live shares their table (#144 S2-4b: one
+    // fence per store per process, `one_fence_per_store_in_a_process`), in either form.
+    let other = form.scheduling(&store).await;
+    assert!(
         other
             .transact_in(&lead, v(3), put_txn(&placed("c"), b"1"))
             .await
-    ));
+            .is_ok()
+    );
     store.shutdown().await.unwrap();
+}
+
+/// #144 S2-4b (fails first: before it, each `Seam::scheduling` had a table of its own): every
+/// scheduling handle made on one store while another lives shares its fence, so a second handle,
+/// made apart from the first and not a clone of it, cannot let in a placement the first one's
+/// barrier refused; a handle on another store has its own; and once every handle of a store is
+/// dropped, the next one starts with an empty table.
+#[tokio::test]
+async fn one_fence_per_store_in_a_process() {
+    let (d1, d2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (s1, s2) = (open(d1.path()).await, open(d2.path()).await);
+    let first = Seam::scheduling(s1.clone());
+    let second = Seam::scheduling(s1.clone());
+    let lead1 = lead(&first).await;
+    let (old, new) = (Run::new(), Run::new());
+    // The second handle's barrier fences the first handle's run.
+    first.barrier(Fence { run: old, view: 1 }).await.unwrap();
+    second.barrier(Fence { run: new, view: 1 }).await.unwrap();
+    assert!(refused(
+        first
+            .transact_in(
+                &lead1,
+                Fence { run: old, view: 1 },
+                put_txn(&placed("a"), b"1")
+            )
+            .await
+    ));
+    assert!(refused(first.barrier(Fence { run: old, view: 2 }).await));
+    first
+        .transact_in(
+            &lead1,
+            Fence { run: new, view: 1 },
+            put_txn(&placed("a"), b"1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first.fence_table().map(|t| t as *const _),
+        second.fence_table().map(|t| t as *const _),
+        "one table"
+    );
+    // Another store: a table of its own, which knows neither run.
+    let elsewhere = Seam::scheduling(s2.clone());
+    let lead2 = lead(&elsewhere).await;
+    elsewhere
+        .barrier(Fence { run: old, view: 1 })
+        .await
+        .unwrap();
+    elsewhere
+        .transact_in(
+            &lead2,
+            Fence { run: old, view: 1 },
+            put_txn(&placed("a"), b"1"),
+        )
+        .await
+        .unwrap();
+    // Every handle of the first store dropped: the next one starts anew, and takes the old run.
+    drop((first, second));
+    let again = Seam::scheduling(s1.clone());
+    again.barrier(Fence { run: old, view: 1 }).await.unwrap();
+    s1.shutdown().await.unwrap();
+    s2.shutdown().await.unwrap();
 }
 
 /// Three voters on a slow election clock, so that only the test moves the lead.
@@ -508,11 +713,21 @@ async fn ready_leader(stores: &[Store]) -> Store {
 /// token it lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pinned_write_through_the_handle_lands_in_its_lead_or_never() {
+    a_pinned_write_through_the_handle_lands_in_its_lead_or_never_in(Form::Here).await;
+}
+
+/// The same on a handle over the socket (S2-5d-3, spec test 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_write_through_the_handle_lands_in_its_lead_or_never_over_the_socket() {
+    a_pinned_write_through_the_handle_lands_in_its_lead_or_never_in(Form::There).await;
+}
+
+async fn a_pinned_write_through_the_handle_lands_in_its_lead_or_never_in(form: Form) {
     let net = TestNet::default();
     let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
     let stores = three(&net, &dirs).await;
     let first = ready_leader(&stores).await;
-    let seam = Seam::scheduling(first.clone());
+    let seam = form.scheduling(&first).await;
     let old = seam.lead_token().await.unwrap();
     let other = stores.iter().find(|s| s.id() != first.id()).unwrap();
     first
@@ -586,8 +801,10 @@ async fn a_watch_that_reached_an_index_holds_every_change_up_to_it() {
     store.shutdown().await.unwrap();
 }
 
-/// Until the client asks a progress mark (S2-5d-3), `reached` over the socket is refused rather
-/// than answered as if the watch held what it may not.
+/// `reached` over the socket never answers as if the watch held what it may not: since S2-5d-3 it
+/// asks the server's progress mark, and for an index the replica has not applied no mark comes,
+/// so it answers `Unavailable` at its time, not `Ok`. (Until S2-5d-3 it was refused outright; the
+/// mark's own tests are in `server/tests.rs`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_watch_over_the_socket_does_not_claim_its_progress_yet() {
     let dir = TempDir::new().unwrap();
@@ -598,9 +815,12 @@ async fn a_watch_over_the_socket_does_not_claim_its_progress_yet() {
         .watch_any(vec![prefix("compute/orgs")])
         .await
         .unwrap();
-    let index = store.confirm_leader_index().await.unwrap();
-    let by = tokio::time::Instant::now() + Duration::from_secs(5);
-    assert!(refused(watch.reached(index, by).await));
+    let index = store.confirm_leader_index().await.unwrap() + 1000;
+    let by = tokio::time::Instant::now() + Duration::from_millis(500);
+    assert!(matches!(
+        watch.reached(index, by).await,
+        Err(StoreError::Unavailable)
+    ));
     drop(over);
     store.shutdown().await.unwrap();
 }
@@ -610,6 +830,16 @@ async fn a_watch_over_the_socket_does_not_claim_its_progress_yet() {
 /// serving handle in either form, the question is refused and nobody is asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_scheduling_caller_learns_only_whether_a_volume_s_key_was_destroyed() {
+    the_scheduling_caller_learns_only_whether_a_volume_s_key_was_destroyed_in(Form::Here).await;
+}
+
+/// The same on a handle over the socket (S2-5d-3, spec test 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_scheduling_caller_learns_only_whether_a_volume_s_key_was_destroyed_over_the_socket() {
+    the_scheduling_caller_learns_only_whether_a_volume_s_key_was_destroyed_in(Form::There).await;
+}
+
+async fn the_scheduling_caller_learns_only_whether_a_volume_s_key_was_destroyed_in(form: Form) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
     let gone = Uuid::new_v4();
@@ -617,14 +847,15 @@ async fn the_scheduling_caller_learns_only_whether_a_volume_s_key_was_destroyed(
         destroyed: vec![gone],
         ..Default::default()
     });
-    let seam = Seam::scheduling(store.clone()).with_scheduling_questions(answers.clone());
+    let seam = form.given(&store, Some(answers.clone())).await;
     // The answer's type: a bool and nothing else.
     let destroyed: Result<bool, StoreError> = seam.volume_key_destroyed(gone).await;
     assert!(destroyed.unwrap());
     assert!(!seam.volume_key_destroyed(Uuid::new_v4()).await.unwrap());
     assert_eq!(answers.asked.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert!(refused(
-        Seam::scheduling(store.clone())
+        form.scheduling(&store)
+            .await
             .volume_key_destroyed(gone)
             .await
     ));

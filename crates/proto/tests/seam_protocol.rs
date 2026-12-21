@@ -94,11 +94,12 @@ fn every_seam_message_has_a_bound() {
 /// The seam's calls are exactly these (spec test 4, H12). None changes Raft's voters, moves the
 /// lead or takes a snapshot. The operations come in the controller program's own names, the eight
 /// of member records, administrator keys and the level hold among them since S2-5d; the
-/// scheduling caller's three (a lead, a barrier, a write pinned to both) come after S2-4, under a
-/// later protocol number. The six `Members.*` write member records, not Raft's voters (the
-/// reconciler changes those, under its own rule): they and `Member.FirstCertificates` are let
-/// through the word `member` by name, and every other name holding it is refused (owner's
-/// decision Q449 a on #144).
+/// scheduling caller's four on `Store` (its lead, a barrier, a write pinned to the lead, and
+/// whether a volume's key was destroyed) since protocol 5 (S2-5d-3): `LeadToken` reads which
+/// lead this replica holds, it moves nothing. The six `Members.*` write member records, not
+/// Raft's voters (the reconciler changes those, under its own rule): they and
+/// `Member.FirstCertificates` are let through the word `member` by name, and every other name
+/// holding it is refused (owner's decision Q449 a on #144).
 #[test]
 fn the_seam_s_calls_are_the_pinned_list() {
     const STORE: &[&str] = &[
@@ -116,6 +117,10 @@ fn the_seam_s_calls_are_the_pinned_list() {
         "LocalGet",
         "ApplyReadIndex",
         "ReadBehindLeader",
+        "LeadToken",
+        "Barrier",
+        "TransactIn",
+        "VolumeKeyDestroyed",
     ];
     const OPERATIONS: &[&str] = &[
         "Volume.DestroyKey",
@@ -253,11 +258,14 @@ fn no_seam_field_is_a_cluster_key() {
             .collect()
     };
     let bytes: BTreeSet<String> = [
-        // Store: the cluster's uid, stored values, a volume's uid.
+        // Store: the cluster's uid, stored values, a volume's uid; since protocol 5 a scheduling
+        // run's id and the volume a question names.
         "cluster",
         "value",
         "put",
         "uid",
+        "run",
+        "volume",
         // Operations: an enrollment's id, CSRs and certificates, a node's public keys, a TPM's
         // challenge and its answer, a join token's secret, a renewal token, a boot quote.
         "caller",
@@ -414,4 +422,55 @@ fn seam_member_operations_encode_as_known_answers() {
         ..Default::default()
     };
     assert_eq!(described.encode_to_vec(), [0x30, 1]); // signs: true
+}
+
+/// Protocol 5 (#144 S2-5d-3): the encoding of the scheduling caller's calls and of the caller
+/// `Describe` names: a lead, a pinned write's lead and fence, a barrier's index, the question's
+/// one bit, and a description of the scheduling caller's socket. Added beside the vectors above,
+/// which are never edited.
+#[test]
+fn seam_scheduling_calls_encode_as_known_answers() {
+    let lead = v1::LeadAnswer {
+        answer: Some(v1::lead_answer::Answer::Lead(v1::Lead { term: 3, node: 2 })),
+    };
+    assert_eq!(lead.encode_to_vec(), [0x0a, 4, 0x08, 3, 0x10, 2]); // lead { term: 3, node: 2 }
+    let pinned = v1::TransactInRequest {
+        lead: Some(v1::Lead { term: 3, node: 2 }),
+        fence: Some(v1::Fence {
+            run: vec![9; 16],
+            view: 300,
+        }),
+        transaction: Some(v1::Transaction {
+            version: 1,
+            conditions: vec![],
+            operations: vec![],
+        }),
+    };
+    assert_eq!(
+        pinned.encode_to_vec(),
+        [
+            0x0a, 4, 0x08, 3, 0x10, 2, // lead { term: 3, node: 2 }
+            0x12, 21, 0x0a, 16, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, // fence { run
+            0x10, 0xac, 0x02, // view: 300 }
+            0x1a, 2, 0x08, 1 // transaction { version: 1 }
+        ]
+    );
+    let barrier = v1::BarrierAnswer {
+        answer: Some(v1::barrier_answer::Answer::Index(7)),
+    };
+    assert_eq!(barrier.encode_to_vec(), [0x08, 7]); // index: 7
+    // The question's answer: one bit, `false` sent as itself.
+    let kept = v1::VolumeKeyDestroyedAnswer {
+        answer: Some(v1::volume_key_destroyed_answer::Answer::Destroyed(false)),
+    };
+    assert_eq!(kept.encode_to_vec(), [0x08, 0]); // destroyed: false
+    let asked = v1::DescribeRequest {
+        caller: v1::Caller::Scheduling.into(),
+    };
+    assert_eq!(asked.encode_to_vec(), [0x08, 2]); // caller: SCHEDULING
+    let described = v1::Description {
+        caller: v1::Caller::Serving.into(),
+        ..Default::default()
+    };
+    assert_eq!(described.encode_to_vec(), [0x38, 1]); // caller: SERVING
 }

@@ -18,12 +18,15 @@ use tonic::transport::{Channel, Endpoint};
 use torngat_api::Name;
 use torngat_members::leader::{Answer as Later, Read};
 use torngat_proto::seam::max_bytes;
-use torngat_store::{Kv, Leadership, MAX_VALUE_LEN, Operation, Precondition, Store, Transaction};
+use torngat_store::{
+    Kv, LeadToken, Leadership, MAX_VALUE_LEN, Operation, Precondition, Store, Transaction,
+};
 
 use super::*;
-use crate::OpError;
+use crate::bounds::{CALLS_IN_FLIGHT, FULL_READINGS, RUNNING, VIEWS, WATCHES};
 use crate::client::{Client, Config, ConnectError, Fault};
 use crate::tests::open;
+use crate::{Fence, OpError, Run};
 
 fn key(path: &str) -> Key {
     Key::try_from(path.to_string()).unwrap()
@@ -94,6 +97,8 @@ struct Served {
     readings: Arc<Semaphore>,
     /// The queue of the server's last backup's answer.
     last_backup: Arc<std::sync::Mutex<std::sync::Weak<operations::Queue>>>,
+    /// The handle the server serves (of the first form): its caller's, and its fence's table.
+    here: Seam,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
 }
@@ -103,6 +108,7 @@ impl Served {
         Client::connect(Config {
             path: self.path.clone(),
             server_uid: me().0,
+            caller: self.here.caller(),
         })
         .await
         .unwrap()
@@ -134,8 +140,12 @@ struct With {
     grace: Option<Duration>,
     call_within: Option<Duration>,
     pause_watch: Option<Arc<Pause>>,
+    /// While it holds `true`, each watch's task sends groups only in a mark's drain.
+    hold_groups: Option<tokio::sync::watch::Receiver<bool>>,
     /// The controller program's operations, as a test gives them (S2-5c).
     ops: Option<Arc<Fake>>,
+    /// A server of the scheduling caller (S2-5d-3), its handle given these answers.
+    scheduling: Option<Arc<Questions>>,
 }
 
 async fn serve(with: With) -> Served {
@@ -154,13 +164,17 @@ async fn serve(with: With) -> Served {
     let records: Records = Arc::new(|id| {
         (id == 1).then(|| (Name::new("n1").unwrap(), "127.0.0.1:7000".parse().unwrap()))
     });
-    let mut seam = Seam::serving(store.clone(), Some(Name::new("n1").unwrap()));
+    let mut seam = match with.scheduling {
+        Some(q) => Seam::scheduling(store.clone()).with_scheduling_questions(q),
+        None => Seam::serving(store.clone(), Some(Name::new("n1").unwrap())),
+    };
     if let Some(f) = with.ops {
         seam = seam
             .with_operations(f.clone())
             .with_platform_key_operations(f.clone())
             .with_backup_operations(f);
     }
+    let here = seam.clone();
     let mut server = Server::new(
         seam,
         source.clone(),
@@ -180,6 +194,9 @@ async fn serve(with: With) -> Served {
     if let Some(pause) = with.pause_watch {
         server = server.with_pause_watch(pause);
     }
+    if let Some(hold) = with.hold_groups {
+        server = server.with_hold_groups(hold);
+    }
     let conns = server.conns();
     let (running, readings) = server.places();
     let last_backup = server.last_backup();
@@ -196,6 +213,7 @@ async fn serve(with: With) -> Served {
         running,
         readings,
         last_backup,
+        here,
         stop: Some(stop),
         task,
     }
@@ -249,6 +267,13 @@ fn number() -> &'static str {
 
 fn raw(path: &Path) -> Raw {
     numbered(channel(path), Some(number()))
+}
+
+/// `Describe`'s request of a client of the serving caller.
+fn describe() -> v1::DescribeRequest {
+    v1::DescribeRequest {
+        caller: Caller::Serving.to_wire(),
+    }
 }
 
 fn get(k: &str) -> v1::KeyRequest {
@@ -452,6 +477,7 @@ async fn each_seam_socket_serves_its_own_user_only() {
     let refused = Client::connect(Config {
         path: other.path.clone(),
         server_uid: me().0,
+        caller: Caller::Serving,
     })
     .await;
     assert!(
@@ -467,6 +493,7 @@ async fn each_seam_socket_serves_its_own_user_only() {
     let wrong_server = Client::connect(Config {
         path: mine.path.clone(),
         server_uid: me().0 + 1,
+        caller: Caller::Serving,
     })
     .await;
     assert!(
@@ -1023,16 +1050,13 @@ async fn the_connections_are_bounded() {
     let mut held = vec![];
     for _ in 0..crate::bounds::CONNECTIONS {
         let mut r = raw(&s.path);
-        assert!(r.describe(v1::DescribeRequest {}).await.is_ok());
+        assert!(r.describe(describe()).await.is_ok());
         held.extend([r]);
     }
-    let status = raw(&s.path)
-        .describe(v1::DescribeRequest {})
-        .await
-        .unwrap_err();
+    let status = raw(&s.path).describe(describe()).await.unwrap_err();
     assert!(closed(&status), "{status:?}");
     drop(held.pop());
-    eventually(async || raw(&s.path).describe(v1::DescribeRequest {}).await.is_ok()).await;
+    eventually(async || raw(&s.path).describe(describe()).await.is_ok()).await;
     s.stop().await;
 }
 
@@ -1476,6 +1500,7 @@ async fn a_hung_server_ends_the_client_s_view() {
     let c = Client::connect(Config {
         path: proxy,
         server_uid: me().0,
+        caller: Caller::Serving,
     })
     .await
     .unwrap();
@@ -2535,7 +2560,8 @@ async fn unserved(f: &Arc<Fake>) -> (TempDir, Arc<Server>) {
 fn backup_request() -> tonic::Request<v1::BackupRequest> {
     let mut r = tonic::Request::new(v1::BackupRequest {});
     let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
-    r.extensions_mut().insert(Arc::new(Conn::new(socket)));
+    r.extensions_mut()
+        .insert(Arc::new(Conn::new(socket, crate::bounds::SERVING)));
     r
 }
 
@@ -3129,11 +3155,7 @@ async fn a_call_for_another_store_is_refused_before_its_body() {
         assert!(status.message().starts_with(OTHER_STORE), "{status:?}");
         assert!(status.message().contains(&harness_store()), "{status:?}");
     }
-    let described = named(None)
-        .describe(v1::DescribeRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let described = named(None).describe(describe()).await.unwrap().into_inner();
     assert_eq!(
         store_header(&described.cluster, described.id),
         harness_store()
@@ -3183,6 +3205,7 @@ async fn a_controller_program_that_came_back_as_another_store_is_a_fault() {
     let c = Client::connect(Config {
         path,
         server_uid: uid,
+        caller: Caller::Serving,
     })
     .await
     .unwrap();
@@ -3224,5 +3247,828 @@ async fn describe_says_whether_the_operations_that_sign_are_there() {
     s.stop().await;
     let (s, c) = served_with(&Arc::new(Fake::default())).await;
     assert!(c.signs());
+    s.stop().await;
+}
+// ---------- The scheduling caller's socket (#144 S2-5d-3, protocol 5) ----------
+
+/// The controller program's answers to the scheduling caller's question, as a test gives them:
+/// `true` for the uids of `destroyed`; each answer held while `hold` has no permit, counting the
+/// questions that reached it.
+#[derive(Default)]
+struct Questions {
+    destroyed: Vec<uuid::Uuid>,
+    entered: AtomicUsize,
+    hold: Option<Arc<Semaphore>>,
+}
+
+impl crate::SchedulingQuestions for Questions {
+    fn volume_key_destroyed(&self, volume: uuid::Uuid) -> crate::QuestionFuture<'_> {
+        Box::pin(async move {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            if let Some(h) = &self.hold {
+                drop(h.acquire().await);
+            }
+            Ok(self.destroyed.contains(&volume))
+        })
+    }
+}
+
+/// A server of the scheduling caller given `questions`.
+async fn serve_scheduling(questions: Questions) -> Served {
+    serve(With {
+        scheduling: Some(Arc::new(questions)),
+        ..Default::default()
+    })
+    .await
+}
+
+/// A placement: a put of `name` under `compute/`.
+fn placement(name: &str) -> Transaction {
+    Transaction::new(
+        vec![],
+        vec![Operation::Put {
+            key: key(&format!("compute/orgs/acme/instances/{name}")),
+            value: b"placed".to_vec(),
+        }],
+    )
+}
+
+async fn placed(store: &Store, name: &str) -> Option<torngat_store::Versioned> {
+    store
+        .get(&key(&format!("compute/orgs/acme/instances/{name}")))
+        .await
+        .unwrap()
+}
+
+/// The answer of a call of `path` (any call, by its gRPC path) with an empty body, on a connection
+/// of its own that sends the right number and store: its status, or `Ok` when it was served.
+async fn call_by_path(path: &Path, call: &'static str) -> Result<(), Status> {
+    let mut grpc = tonic::client::Grpc::new(InterceptedService::new(
+        channel(path),
+        Number(Some(number())),
+    ));
+    grpc.ready()
+        .await
+        .map_err(|e| Status::unavailable(e.to_string()))?;
+    let codec = torngat_proto::seam::SeamCodec::<v1::LeadTokenRequest, v1::LeadAnswer>::default();
+    grpc.unary(
+        tonic::Request::new(v1::LeadTokenRequest {}),
+        http::uri::PathAndQuery::from_static(call),
+        codec,
+    )
+    .await
+    .map(drop)
+}
+
+/// The scheduling caller's own calls, by gRPC path.
+const SCHEDULING_OWN: [&str; 4] = [
+    "/torngat.seam.v1.Store/LeadToken",
+    "/torngat.seam.v1.Store/Barrier",
+    "/torngat.seam.v1.Store/TransactIn",
+    "/torngat.seam.v1.Store/VolumeKeyDestroyed",
+];
+
+/// Spec test 1 (fails first): the scheduling socket answers its four calls through the handle
+/// over it, as the handle in one process does; the serving socket refuses each by name
+/// (`PERMISSION_DENIED`), and a serving handle over the socket refuses them before sending.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduling_socket_answers_its_four_calls_and_the_serving_socket_refuses_them() {
+    let gone = uuid::Uuid::new_v4();
+    let s = serve_scheduling(Questions {
+        destroyed: vec![gone],
+        ..Default::default()
+    })
+    .await;
+    let c = Seam::connected(s.client().await);
+    assert_eq!(c.caller(), Caller::Scheduling);
+    c.confirm_leader().await.unwrap();
+    let lead = c.lead_token().await.unwrap();
+    assert_eq!(lead, s.store.lead_token().unwrap());
+    let fence = Fence {
+        run: Run::new(),
+        view: 1,
+    };
+    let index = c.barrier(fence).await.unwrap();
+    let rev = c.transact_in(&lead, fence, placement("a")).await.unwrap();
+    assert!(rev > index, "{rev} after the barrier {index}");
+    assert_eq!(placed(&s.store, "a").await.unwrap().revision, rev);
+    assert!(c.volume_key_destroyed(gone).await.unwrap());
+    assert!(!c.volume_key_destroyed(uuid::Uuid::new_v4()).await.unwrap());
+    s.stop().await;
+
+    let s = serve(With::default()).await;
+    for call in SCHEDULING_OWN {
+        let status = call_by_path(&s.path, call).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{call}");
+    }
+    let serving = Seam::connected(s.client().await);
+    let writes = s.store.op_counts().1;
+    let refused = |r: Result<_, StoreError>| matches!(r, Err(StoreError::Refused(_)));
+    assert!(refused(serving.lead_token().await.map(drop)));
+    assert!(refused(serving.barrier(fence).await.map(drop)));
+    assert!(refused(
+        serving
+            .transact_in(&lead, fence, placement("b"))
+            .await
+            .map(drop)
+    ));
+    assert!(refused(serving.volume_key_destroyed(gone).await.map(drop)));
+    assert_eq!(s.store.op_counts().1, writes, "nothing written");
+    assert_eq!(placed(&s.store, "b").await, None);
+    s.stop().await;
+}
+
+/// Spec test 2 (fails first): the scheduling socket refuses every call of the serving caller's
+/// that is not its own, before its body: every named operation, `LocalGet`, `ApplyReadIndex` and
+/// `ReadBehindLeader`. Nothing reaches the read index source or the question's answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduling_socket_has_no_operation_and_no_local_get() {
+    let s = serve_scheduling(Questions::default()).await;
+    let theirs: Vec<&'static str> = SERVING_CALLS
+        .iter()
+        .flat_map(|l| l.iter().copied())
+        .filter(|c| !SCHEDULING_CALLS.iter().any(|l| l.contains(c)))
+        .collect();
+    let operations = SERVING_CALLS[2].len();
+    assert_eq!(theirs.len(), operations + 3, "{theirs:?}");
+    assert!(theirs.contains(&"/torngat.seam.v1.Store/LocalGet"));
+    for call in theirs {
+        let status = call_by_path(&s.path, call).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{call}");
+    }
+    assert_eq!(s.entered(), 0);
+    let (rows, _) = s.store.read_prefixes(&[prefix("platform")]).await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    s.stop().await;
+}
+
+/// Spec test 2: the question's answer is one bit on the wire: `VolumeKeyDestroyedAnswer` has the
+/// bit and the failure, nothing else, and the answer the socket sends is those two bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_question_s_answer_is_one_bit_on_the_wire() {
+    let proto = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../proto/proto/seam.proto"
+    ))
+    .unwrap();
+    let start = proto.find("message VolumeKeyDestroyedAnswer {").unwrap();
+    let body = &proto[start..start + proto[start..].find("\n}").unwrap()];
+    let fields: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.ends_with(';') && !l.starts_with("//"))
+        .collect();
+    assert_eq!(fields, ["bool destroyed = 1;", "StoreFailure failed = 2;"]);
+    let gone = uuid::Uuid::new_v4();
+    let s = serve_scheduling(Questions {
+        destroyed: vec![gone],
+        ..Default::default()
+    })
+    .await;
+    let answer = raw(&s.path)
+        .volume_key_destroyed(v1::VolumeKeyDestroyedRequest {
+            volume: gone.as_bytes().to_vec(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    use prost::Message;
+    assert_eq!(answer.encode_to_vec(), [0x08, 1]); // destroyed: true
+    s.stop().await;
+}
+
+/// The index of a barrier of `fence` asked after a cut, asked again while the client reconnects
+/// or an earlier barrier still runs on the controller program (for at most 10 s).
+async fn barrier_after_a_cut(c: &Seam, fence: Fence) -> u64 {
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match c.barrier(fence).await {
+            Ok(index) => return index,
+            Err(StoreError::Unavailable | StoreError::Refused(_))
+                if tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Spec test 3 (fails first): a placement's connection is cut while the store holds it (its apply
+/// stalled): its client sees an unknown outcome; the write runs to its end on the controller
+/// program; the next view's barrier answers only once the write ended, and the store then holds
+/// it, before the barrier.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_whose_answer_was_lost_lands_before_the_next_barrier_or_never() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    let run = Run::new();
+    let (v1, v2) = (Fence { run, view: 1 }, Fence { run, view: 2 });
+    c.barrier(v1).await.unwrap();
+    c.confirm_leader().await.unwrap();
+    let lead = c.lead_token().await.unwrap();
+    let stalled = tokio::time::Instant::now() + Duration::from_secs(2);
+    s.store.stall_apply_until(stalled).unwrap();
+    let write = tokio::spawn({
+        let c = c.clone();
+        async move { c.transact_in(&lead, v1, placement("lost")).await }
+    });
+    let table = s.here.fence_table().unwrap();
+    eventually(async || table.in_flight() == 1).await;
+    cut_all(&s.conns);
+    assert!(matches!(write.await.unwrap(), Err(StoreError::Unavailable)));
+    assert_eq!(table.in_flight(), 1, "it runs on");
+    // A barrier sent before the client saw the cut is lost too: asked again, the later is taken.
+    let index = barrier_after_a_cut(&c, v2).await;
+    assert!(tokio::time::Instant::now() >= stalled, "answered before");
+    assert_eq!(table.in_flight(), 0);
+    let rev = placed(&s.store, "lost").await.expect("held").revision;
+    assert!(rev < index, "{rev} before the barrier {index}");
+    s.stop().await;
+}
+
+/// Spec test 4 (fails first): a placement of the older view still queued in the client (every
+/// place of its connection taken) when the next barrier is taken is refused when it is sent, and
+/// writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_still_queued_at_the_next_barrier_is_refused() {
+    let hold = Arc::new(Semaphore::new(0));
+    let questions = Arc::new(Questions {
+        hold: Some(hold.clone()),
+        ..Default::default()
+    });
+    let s = serve(With {
+        scheduling: Some(questions.clone()),
+        ..Default::default()
+    })
+    .await;
+    let client = s.client().await;
+    let c = Seam::connected(client.clone());
+    let run = Run::new();
+    let (v1, v2) = (Fence { run, view: 1 }, Fence { run, view: 2 });
+    c.barrier(v1).await.unwrap();
+    c.confirm_leader().await.unwrap();
+    let lead = c.lead_token().await.unwrap();
+    let held: Vec<_> = (0..crate::bounds::SCHEDULING_CALLS_IN_FLIGHT)
+        .map(|_| {
+            let c = c.clone();
+            tokio::spawn(async move { c.volume_key_destroyed(uuid::Uuid::new_v4()).await })
+        })
+        .collect();
+    eventually(async || {
+        questions.entered.load(Ordering::SeqCst) == crate::bounds::SCHEDULING_CALLS_IN_FLIGHT
+    })
+    .await;
+    let writes = s.store.op_counts().1;
+    let queued = tokio::spawn({
+        let c = c.clone();
+        async move { c.transact_in(&lead, v1, placement("queued")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(client.free_calls(), 0);
+    assert!(!queued.is_finished(), "queued in the client");
+    s.here.barrier(v2).await.unwrap();
+    hold.add_permits(Semaphore::MAX_PERMITS / 2);
+    for h in held {
+        h.await.unwrap().unwrap();
+    }
+    assert!(matches!(queued.await.unwrap(), Err(StoreError::Refused(_))));
+    assert_eq!(s.store.op_counts().1, writes + 1, "the barrier only");
+    assert_eq!(placed(&s.store, "queued").await, None);
+    s.stop().await;
+}
+
+/// The keys a writer wrote, each with its revision.
+type Written = Arc<std::sync::Mutex<Vec<(Key, u64)>>>;
+
+/// Writes keys under `compute/orgs/acme/instances/` straight to `store` until `stop`, each with the
+/// revision it was given, as another program's writes would come.
+fn writer(
+    store: Store,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> (Written, tokio::task::JoinHandle<()>) {
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task = tokio::spawn({
+        let written = written.clone();
+        async move {
+            let mut i = 0;
+            while !stop.load(Ordering::SeqCst) {
+                let k = key(&format!("compute/orgs/acme/instances/w{i}"));
+                if let Ok(rev) = store
+                    .put(k.clone(), b"1".to_vec(), Precondition::None)
+                    .await
+                {
+                    written.lock().unwrap().extend([(k, rev)]);
+                }
+                i += 1;
+            }
+        }
+    });
+    (written, task)
+}
+
+/// Spec test 5 (fails first): over the socket, with writes going on all the time, a watch that
+/// reached a confirmed index holds every change up to it once drained, round after round: the
+/// order of the mark and the changes it covers, end to end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_s_progress_mark_covers_a_confirmed_index_over_the_socket() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    let mut watch = c.watch_any(vec![prefix("compute/orgs")]).await.unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (written, task) = writer(s.store.clone(), stop.clone());
+    let mut seen = std::collections::BTreeSet::new();
+    for round in 0..60 {
+        // Some writes between two rounds, and more on their way while it asks.
+        let before = written.lock().unwrap().len();
+        eventually(async || written.lock().unwrap().len() > before).await;
+        let index = c.confirm_leader_index().await.unwrap();
+        let by = tokio::time::Instant::now() + Duration::from_secs(10);
+        watch.reached(index, by).await.unwrap();
+        while let Some(group) = watch.try_next_group() {
+            seen.extend(group.unwrap().into_iter().map(|e| (e.key, e.revision)));
+        }
+        let up_to: Vec<(Key, u64)> = written
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, rev)| *rev <= index)
+            .cloned()
+            .collect();
+        for w in &up_to {
+            assert!(seen.contains(w), "round {round}: {w:?} not held at {index}");
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    task.await.unwrap();
+    assert!(written.lock().unwrap().len() > 60, "writes went on");
+    s.stop().await;
+}
+
+/// Spec test 5b: a watch on a prefix nothing is written to still answers its progress mark while
+/// other prefixes are written (etcd's follow-up defect, spec-144-s2-4 10.1 fact 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_watch_still_answers_its_progress_mark() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    let mut watch = c.watch_any(vec![prefix("compute/quiet")]).await.unwrap();
+    for i in 0..5 {
+        s.store
+            .put(
+                key(&format!("compute/orgs/q{i}")),
+                b"1".to_vec(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+    }
+    let index = c.confirm_leader_index().await.unwrap();
+    let by = tokio::time::Instant::now() + Duration::from_secs(5);
+    watch.reached(index, by).await.unwrap();
+    assert!(watch.try_next_group().is_none());
+    s.stop().await;
+}
+
+/// Spec test 5c: a watch the client drops gives its place back on both sides (the client's and
+/// the server's: every one of the caller's watches opens again); a request stream that a client
+/// closes does not end its watch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_watch_frees_its_place_and_a_closed_request_stream_does_not_end_it() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    for _ in 0..3 {
+        let mut open = vec![];
+        for _ in 0..crate::bounds::SCHEDULING_WATCHES {
+            eventually(async || {
+                c.watch_any(vec![prefix("compute")])
+                    .await
+                    .map(|w| open.extend([w]))
+                    .is_ok()
+            })
+            .await;
+        }
+        drop(open);
+    }
+    let mut r = raw(&s.path);
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(subscribe("compute")).await.unwrap();
+    let mut w = r.watch(ReceiverStream::new(rx)).await.unwrap().into_inner();
+    assert!(subscribed(w.message().await));
+    drop(tx);
+    s.store
+        .put(key("compute/a"), b"1".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), w.message())
+        .await
+        .expect("the watch went on");
+    assert!(
+        matches!(
+            next.unwrap().and_then(|m| m.message),
+            Some(v1::watch_message::Message::Group(_))
+        ),
+        "a group after the request side closed"
+    );
+    s.stop().await;
+}
+
+/// Spec test 5d: the client asks a progress mark on the watch's request stream after it began to
+/// read the watch's changes, and it is answered (the proof for the tonic in use, spec-144-s2-4
+/// 10.1 fact 4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_progress_mark_is_asked_after_changes_were_read() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    let mut watch = c.watch_any(vec![prefix("compute/orgs")]).await.unwrap();
+    s.store
+        .put(key("compute/orgs/a"), b"1".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    assert!(!watch.next_group().await.unwrap().is_empty());
+    let later = s
+        .store
+        .put(key("compute/orgs/b"), b"1".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let index = c.confirm_leader_index().await.unwrap();
+    let by = tokio::time::Instant::now() + Duration::from_secs(5);
+    watch.reached(index, by).await.unwrap();
+    let group = watch.try_next_group().expect("queued").unwrap();
+    assert_eq!(group[0].revision, later);
+    s.stop().await;
+}
+
+/// Spec test 6: a lead crosses whole, as its two parts, and a write pinned to it lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_token_crosses_whole() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    c.confirm_leader().await.unwrap();
+    let lead = c.lead_token().await.unwrap();
+    let (term, node) = lead.parts();
+    assert_eq!(LeadToken::from_parts(term, node), lead);
+    assert_eq!(s.store.lead_token().unwrap(), lead);
+    let fence = Fence {
+        run: Run::new(),
+        view: 1,
+    };
+    c.barrier(fence).await.unwrap();
+    c.transact_in(&lead, fence, placement("a")).await.unwrap();
+    assert!(placed(&s.store, "a").await.is_some());
+    s.stop().await;
+}
+
+/// Spec test 6: a lead made up from parts (another term, another node, nothing) only gets its
+/// pinned write refused (`NotLeader`): nothing is written, and the fence and the lead are as
+/// they were, a write pinned to the real lead landing after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_made_up_lead_is_refused() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    c.confirm_leader().await.unwrap();
+    let lead = c.lead_token().await.unwrap();
+    let (term, node) = lead.parts();
+    let fence = Fence {
+        run: Run::new(),
+        view: 1,
+    };
+    c.barrier(fence).await.unwrap();
+    for (t, n) in [(term + 1, node), (term, node + 1), (term - 1, node), (0, 0)] {
+        let made_up = LeadToken::from_parts(t, n);
+        let e = c
+            .transact_in(&made_up, fence, placement("made-up"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::NotLeader { .. }), "{t}, {n}: {e:?}");
+    }
+    assert_eq!(placed(&s.store, "made-up").await, None);
+    assert_eq!(c.lead_token().await.unwrap(), lead);
+    c.transact_in(&lead, fence, placement("real"))
+        .await
+        .unwrap();
+    assert!(placed(&s.store, "real").await.is_some());
+    s.stop().await;
+}
+
+/// Spec test 7: the scheduling caller's bounds hold on its socket: 192 calls in flight on a
+/// connection and the 193rd refused, 8 watches and the 9th refused (`RESOURCE_EXHAUSTED`).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduling_caller_s_bounds_hold() {
+    use crate::bounds::{SCHEDULING_CALLS_IN_FLIGHT, SCHEDULING_WATCHES};
+    assert_eq!(SCHEDULING_CALLS_IN_FLIGHT, 192);
+    let hold = Arc::new(Semaphore::new(0));
+    let questions = Arc::new(Questions {
+        hold: Some(hold.clone()),
+        ..Default::default()
+    });
+    let s = serve(With {
+        scheduling: Some(questions.clone()),
+        ..Default::default()
+    })
+    .await;
+    let r = raw(&s.path);
+    let ask = || {
+        let mut r = r.clone();
+        async move {
+            r.volume_key_destroyed(v1::VolumeKeyDestroyedRequest {
+                volume: vec![1; 16],
+            })
+            .await
+        }
+    };
+    let held: Vec<_> = (0..SCHEDULING_CALLS_IN_FLIGHT)
+        .map(|_| tokio::spawn(ask()))
+        .collect();
+    eventually(async || questions.entered.load(Ordering::SeqCst) == SCHEDULING_CALLS_IN_FLIGHT)
+        .await;
+    let status = ask().await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    hold.add_permits(Semaphore::MAX_PERMITS / 2);
+    for h in held {
+        assert!(h.await.unwrap().is_ok());
+    }
+    let mut open = vec![];
+    for _ in 0..SCHEDULING_WATCHES {
+        let mut w = r
+            .clone()
+            .watch(tokio_stream::once(subscribe("compute")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(subscribed(w.message().await));
+        open.extend([w]);
+    }
+    let status = r
+        .clone()
+        .watch(tokio_stream::once(subscribe("compute")))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    s.stop().await;
+}
+
+/// Spec test 8: a client made for one caller does not connect to the other's socket
+/// (`Fault::OtherCaller`), and one for the right caller does; a `Describe` that names no caller
+/// is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_for_one_caller_stops_on_the_other_s_socket() {
+    for (served, client) in [
+        (Some(Questions::default()), Caller::Serving),
+        (None, Caller::Scheduling),
+    ] {
+        let s = serve(With {
+            scheduling: served.map(Arc::new),
+            ..Default::default()
+        })
+        .await;
+        let wrong = Client::connect(Config {
+            path: s.path.clone(),
+            server_uid: me().0,
+            caller: client,
+        })
+        .await;
+        assert!(
+            matches!(wrong, Err(ConnectError::Fault(Fault::OtherCaller))),
+            "{client:?}: {wrong:?}"
+        );
+        assert_ne!(s.client().await.caller(), client);
+        let status = raw(&s.path)
+            .describe(v1::DescribeRequest { caller: 0 })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        s.stop().await;
+    }
+}
+
+/// A client of protocol 4, the number before the scheduling caller's calls, is refused as any
+/// other number (`FAILED_PRECONDITION` with this server's), which a client takes as
+/// `Fault::Version` and its program ends on (`the_version_s_refusal_is_a_fault`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_of_protocol_4_is_refused() {
+    let s = serve(With::default()).await;
+    let status = numbered(channel(&s.path), Some("4"))
+        .get(get("compute/a"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+    assert!(status.message().contains("protocol 5"), "{status:?}");
+    s.stop().await;
+}
+/// Review round 1, M1 (spec section 7): a barrier whose answer was lost while it was held may still
+/// make its pair ready on the controller program; the scheduler then takes the next view number,
+/// and once that barrier answered a placement under the lost barrier's pair is refused, and so is
+/// one under the pair before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_barrier_whose_answer_was_lost_is_left_behind_by_the_next_view() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    let run = Run::new();
+    let (v1, v2, v3) = (
+        Fence { run, view: 1 },
+        Fence { run, view: 2 },
+        Fence { run, view: 3 },
+    );
+    c.barrier(v1).await.unwrap();
+    c.confirm_leader().await.unwrap();
+    let lead = c.lead_token().await.unwrap();
+    // A placement of view 1 held in the store holds the barrier of view 2.
+    let stalled = tokio::time::Instant::now() + Duration::from_secs(2);
+    s.store.stall_apply_until(stalled).unwrap();
+    let placement_1 = tokio::spawn({
+        let c = c.clone();
+        async move { c.transact_in(&lead, v1, placement("one")).await }
+    });
+    let table = s.here.fence_table().unwrap();
+    eventually(async || table.in_flight() == 1).await;
+    let barrier_2 = tokio::spawn({
+        let c = c.clone();
+        async move { c.barrier(v2).await }
+    });
+    // The barrier of view 2 is taken (the placement of view 1 is refused from then on) and held.
+    eventually(async || table.current() == Some(v2)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!barrier_2.is_finished(), "held by the placement of view 1");
+    cut_all(&s.conns);
+    assert!(matches!(
+        barrier_2.await.unwrap(),
+        Err(StoreError::Unavailable)
+    ));
+    assert!(matches!(
+        placement_1.await.unwrap(),
+        Err(StoreError::Unavailable)
+    ));
+    // The lost barrier runs to its end on the controller program; the scheduler takes view 3.
+    barrier_after_a_cut(&c, v3).await;
+    let writes = s.store.op_counts().1;
+    for (fence, name) in [(v2, "two"), (v1, "late")] {
+        let e = c
+            .transact_in(&lead, fence, placement(name))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Refused(_)), "{fence:?}: {e:?}");
+        assert_eq!(placed(&s.store, name).await, None);
+    }
+    assert_eq!(s.store.op_counts().1, writes, "nothing written");
+    c.transact_in(&lead, v3, placement("three")).await.unwrap();
+    s.stop().await;
+}
+
+/// Asks `watch` for `index` without waiting: sent, or not when the client's count is full.
+async fn ask(watch: &mut crate::Watch, index: u64, round: u64) {
+    match watch.reached(index, tokio::time::Instant::now()).await {
+        Ok(()) | Err(StoreError::Unavailable) => {}
+        Err(e) => panic!("round {round}: the watch ended: {e:?}"),
+    }
+}
+
+/// Review round 1, L3: the client and the server count a watch's unanswered progress asks by the
+/// same rule (an ask a mark covered is answered, a write's mark included), so a client that keeps
+/// within its count while pinned writes on its connection mark the watch is never refused for
+/// too many asks (`RESOURCE_EXHAUSTED` would end the watch, which the client sees as lagged).
+/// Each round asks a full count of indexes ahead, then lands writes past them at once (the apply
+/// held until they are all sent), and asks the next round's as soon as the client may: the
+/// server holds the earlier asks until it took them off, unless a write's mark took them off.
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_writes_and_progress_asks_never_exhaust_a_watch() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    let fence = Fence {
+        run: Run::new(),
+        view: 1,
+    };
+    c.barrier(fence).await.unwrap();
+    c.confirm_leader().await.unwrap();
+    let lead = c.lead_token().await.unwrap();
+    // A watch nothing is written to: only marks come on it.
+    let mut watch = c.watch_any(vec![prefix("compute/quiet")]).await.unwrap();
+    let count = crate::bounds::WATCH_QUEUE as u64;
+    for round in 0..20 {
+        let top = c.confirm_leader_index().await.unwrap();
+        s.store
+            .stall_apply_until(tokio::time::Instant::now() + Duration::from_millis(100))
+            .unwrap();
+        // Writes past both counts of asks, landing at once when the apply goes on.
+        let total = 2 * count + 8;
+        let landed = Arc::new(AtomicUsize::new(0));
+        let mut writes = tokio::task::JoinSet::new();
+        for i in 0..total {
+            let (c, landed) = (c.clone(), landed.clone());
+            writes.spawn(async move {
+                let rev = c
+                    .transact_in(&lead, fence, placement(&format!("r{round}-{i}")))
+                    .await
+                    .unwrap();
+                landed.fetch_add(1, Ordering::SeqCst);
+                rev
+            });
+        }
+        // A full count of asks ahead while the apply is held, then, while the writes land, the
+        // next count as soon as a mark makes room for each.
+        for k in 1..=count {
+            ask(&mut watch, top + k, round).await;
+        }
+        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        while landed.load(Ordering::SeqCst) < total as usize && tokio::time::Instant::now() < until
+        {
+            for k in count + 1..=2 * count {
+                ask(&mut watch, top + k, round).await;
+            }
+            tokio::task::yield_now().await;
+        }
+        let mut last = 0;
+        while let Some(rev) = writes.join_next().await {
+            last = last.max(rev.unwrap());
+        }
+        assert!(last > top + 2 * count, "round {round}");
+    }
+    // Writes past every ask left, then the watch still answers.
+    let past = c.confirm_leader_index().await.unwrap() + 2 * count;
+    let mut i = 0;
+    while c
+        .transact_in(&lead, fence, placement(&format!("past-{i}")))
+        .await
+        .unwrap()
+        <= past
+    {
+        i += 1;
+    }
+    let index = c.confirm_leader_index().await.unwrap();
+    let by = tokio::time::Instant::now() + Duration::from_secs(5);
+    watch.reached(index, by).await.unwrap();
+    s.stop().await;
+}
+
+/// Review round 1, the order of a mark (spec test 5's rule, made certain): the watch's groups are
+/// still queued in the server's task when the progress ask comes (its task sends none of its own
+/// accord, a test hook), so only the mark's drain can send them: on the wire every change up to
+/// the index comes before the mark, and the client's `reached` returns only once each is in its
+/// queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_comes_after_every_group_still_queued_when_it_was_asked() {
+    let (hold, held) = tokio::sync::watch::channel(true);
+    let s = serve(With {
+        hold_groups: Some(held),
+        ..Default::default()
+    })
+    .await;
+    let names: Vec<String> = (0..20).map(|i| format!("compute/orgs/m{i}")).collect();
+    // On the wire.
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(subscribe("compute/orgs")).await.unwrap();
+    let mut wire = raw(&s.path)
+        .watch(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(subscribed(wire.message().await));
+    // Through the client.
+    let c = Seam::connected(s.client().await);
+    let mut watch = c.watch_any(vec![prefix("compute/orgs")]).await.unwrap();
+    let mut index = 0;
+    for name in &names {
+        index = s
+            .store
+            .put(key(name), b"1".to_vec(), Precondition::None)
+            .await
+            .unwrap();
+    }
+    tx.send(v1::WatchRequest {
+        request: Some(v1::watch_request::Request::Progress(index)),
+    })
+    .await
+    .unwrap();
+    let mut before = std::collections::BTreeSet::new();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), wire.message())
+            .await
+            .expect("a mark")
+            .unwrap()
+            .and_then(|m| m.message);
+        match m {
+            Some(v1::watch_message::Message::Group(g)) => {
+                before.extend(g.events.into_iter().map(|e| e.key));
+            }
+            Some(v1::watch_message::Message::Progress(p)) if p >= index => break,
+            Some(v1::watch_message::Message::Progress(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    for name in &names {
+        assert!(before.contains(name), "{name} after the mark");
+    }
+    let by = tokio::time::Instant::now() + Duration::from_secs(5);
+    watch.reached(index, by).await.unwrap();
+    let mut queued = std::collections::BTreeSet::new();
+    while let Some(group) = watch.try_next_group() {
+        queued.extend(group.unwrap().into_iter().map(|e| e.key));
+    }
+    for name in &names {
+        assert!(
+            queued.contains(&key(name)),
+            "{name} not queued when reached"
+        );
+    }
+    hold.send_replace(false);
     s.stop().await;
 }

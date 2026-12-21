@@ -21,12 +21,12 @@ use torngat_api::storage::{
     Fill, GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus, VolumeType,
 };
 use torngat_api::{Name, Object, ObjectMeta, Scope};
-use torngat_store::{Precondition, Store, StoreError};
+use torngat_store::{Kv, Precondition, StoreError};
 use uuid::Uuid;
 
 use crate::scheduler::ScheduleError;
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, usable};
-use crate::{Controller, keys};
+use crate::{Sched, keys};
 
 /// Every instance, pool, type and volume, and the id of each node record, read once per pass.
 #[derive(Debug)]
@@ -44,17 +44,17 @@ pub struct World {
 
 impl World {
     /// `None` if an object does not decode.
-    pub(crate) async fn read(store: &Store) -> Result<Option<Self>, ScheduleError> {
+    pub(crate) async fn read(kv: &impl Kv) -> Result<Option<Self>, ScheduleError> {
         let (Some(instances), Some(volumes), Some(pools), Some(types), Some(images)) = (
-            all::<Instance>(store, &keys::all_instances()?).await?,
-            all::<Volume>(store, &keys::all_volumes()?).await?,
-            all::<StoragePool>(store, &keys::storage_pools()?).await?,
-            all::<VolumeType>(store, &keys::volume_types()?).await?,
-            all::<Image>(store, &keys::all_images()?).await?,
+            all::<Instance>(kv, &keys::all_instances()?).await?,
+            all::<Volume>(kv, &keys::all_volumes()?).await?,
+            all::<StoragePool>(kv, &keys::storage_pools()?).await?,
+            all::<VolumeType>(kv, &keys::volume_types()?).await?,
+            all::<Image>(kv, &keys::all_images()?).await?,
         ) else {
             return Ok(None);
         };
-        let nodes = crate::node_refs::node_uids(store).await?;
+        let nodes = crate::node_refs::node_uids(kv).await?;
         let mut by_scope: BTreeMap<Scope, BTreeMap<Name, Volume>> = BTreeMap::new();
         let mut by_uid = BTreeMap::new();
         for (v, _) in volumes {
@@ -306,7 +306,7 @@ pub(crate) fn changed<T>(r: Result<T, PlaceError>) -> Result<usize, ScheduleErro
 /// Attaches `inst`'s volume `name` on `node` (by name and id, #181), placing it there first if
 /// needed. Returns whether it changed anything; `w` saves the reads when it is already done.
 pub(crate) async fn attach(
-    ctl: &Controller,
+    s: &Sched,
     w: &World,
     inst: &Instance,
     name: &Name,
@@ -324,7 +324,7 @@ pub(crate) async fn attach(
     }
     let key = keys::volume(scope, name).map_err(err)?;
     for _ in 0..4 {
-        let Some((v, _)) = get::<Volume>(&ctl.store, &key).await.map_err(err)? else {
+        let Some((v, _)) = get::<Volume>(&s.seam, &key).await.map_err(err)? else {
             return Err(format!("there is no volume {name}"));
         };
         if let Some(r) = refusal(&v, inst, boot.as_ref()) {
@@ -332,7 +332,7 @@ pub(crate) async fn attach(
         }
         match v.status.phase {
             VolumePhase::Pending => {
-                match place_volume(ctl, scope, name, v.metadata.uid, Some(node)).await {
+                match place_volume(s, scope, name, v.metadata.uid, Some(node)).await {
                     Ok(_) | Err(PlaceError::Conflict | PlaceError::NotPending) => continue,
                     Err(PlaceError::NoRoom(_)) => {
                         return Err(format!("there is no room for volume {name} there"));
@@ -347,7 +347,7 @@ pub(crate) async fn attach(
             _ => {}
         }
         let pool = v.status.pool.as_ref().ok_or("no pool")?;
-        let on = get::<StoragePool>(&ctl.store, &keys::storage_pool(&pool.name).map_err(err)?)
+        let on = get::<StoragePool>(&s.seam, &keys::storage_pool(&pool.name).map_err(err)?)
             .await
             .map_err(err)?
             .filter(|(p, _)| p.metadata.uid == pool.uid)
@@ -361,7 +361,7 @@ pub(crate) async fn attach(
             return Ok(true);
         }
         let uid = v.metadata.uid;
-        modify(&ctl.store, &key, |v: &mut Volume| {
+        modify(&s.seam, &key, |v: &mut Volume| {
             // Checked again on what is written: it may have changed since.
             if v.metadata.uid != uid || refusal(v, inst, boot.as_ref()).is_some() {
                 return false;
@@ -383,7 +383,7 @@ pub(crate) async fn attach(
 /// has no node yet, those this call attached are released again, so that they do not stay bound
 /// to it.
 pub(crate) async fn attach_all(
-    ctl: &Controller,
+    s: &Sched,
     w: &World,
     inst: &Instance,
     node: (&Name, Uuid),
@@ -391,7 +391,7 @@ pub(crate) async fn attach_all(
     let mut done = Vec::new();
     let mut changed = 0;
     for n in inst.spec.volumes(&inst.metadata.name).map_err(err)? {
-        match attach(ctl, w, inst, &n, node).await {
+        match attach(s, w, inst, &n, node).await {
             Ok(c) => {
                 if c {
                     changed += 1;
@@ -401,8 +401,7 @@ pub(crate) async fn attach_all(
             Err(e) => {
                 if inst.status.node.is_none() {
                     for n in done {
-                        let _ =
-                            release(&ctl.store, &inst.metadata.scope, &n, inst.metadata.uid).await;
+                        let _ = release(&s.seam, &inst.metadata.scope, &n, inst.metadata.uid).await;
                     }
                 }
                 return Err(e);
@@ -413,8 +412,8 @@ pub(crate) async fn attach_all(
 }
 
 /// One pass. Returns the world it read (for the scheduler) and how many objects it changed.
-pub async fn disks_once(ctl: &Controller) -> Result<(Option<World>, usize), ScheduleError> {
-    let Some(w) = World::read(&ctl.store).await? else {
+pub async fn disks_once(s: &Sched) -> Result<(Option<World>, usize), ScheduleError> {
+    let Some(w) = World::read(&s.seam).await? else {
         tracing::warn!("an object does not decode: instance disks are left as they are");
         return Ok((None, 0));
     };
@@ -430,9 +429,9 @@ pub async fn disks_once(ctl: &Controller) -> Result<(Option<World>, usize), Sche
         .filter(|i| i.metadata.delete_time.is_none())
     {
         let r = async {
-            let mut n = boot_disk(ctl, &w, inst).await?;
+            let mut n = boot_disk(s, &w, inst).await?;
             if let Some(node) = w.instance_node(inst) {
-                n += attach_all(ctl, &w, inst, node).await?;
+                n += attach_all(s, &w, inst, node).await?;
             } else if let Some(why) = w.instance_off(inst) {
                 // On no node (#181): nothing is attached for it, and its status says why.
                 return Err(why.to_owned());
@@ -442,7 +441,7 @@ pub async fn disks_once(ctl: &Controller) -> Result<(Option<World>, usize), Sche
         .await;
         match r {
             Ok(n) => count += n,
-            Err(problem) => count += tell(ctl, inst, &problem).await?,
+            Err(problem) => count += tell(s, inst, &problem).await?,
         }
     }
 
@@ -457,7 +456,7 @@ pub async fn disks_once(ctl: &Controller) -> Result<(Option<World>, usize), Sche
             && !by_uid.get(&u).is_some_and(lists)
             && !v.status.open
         {
-            count += changed(release(&ctl.store, &v.metadata.scope, &v.metadata.name, u).await)?;
+            count += changed(release(&s.seam, &v.metadata.scope, &v.metadata.name, u).await)?;
         }
         if let Some(VolumeOwner::Instance {
             instance,
@@ -466,10 +465,10 @@ pub async fn disks_once(ctl: &Controller) -> Result<(Option<World>, usize), Sche
             && !by_uid.contains_key(&instance)
         {
             count += if delete_with_it && !v.spec.delete_protection {
-                delete_volume(&ctl.store, v).await?
+                delete_volume(&s.seam, v).await?
             } else {
                 // Kept: now a volume like any other.
-                changed(disown(&ctl.store, v).await)?
+                changed(disown(&s.seam, v).await)?
             };
         }
     }
@@ -477,7 +476,7 @@ pub async fn disks_once(ctl: &Controller) -> Result<(Option<World>, usize), Sche
 }
 
 /// Makes the boot volume, or keeps it in line with the instance (size, `keep`).
-async fn boot_disk(ctl: &Controller, w: &World, inst: &Instance) -> Result<usize, String> {
+async fn boot_disk(s: &Sched, w: &World, inst: &Instance) -> Result<usize, String> {
     let (Some(boot), Some(name)) = (
         &inst.spec.boot_disk,
         inst.spec.boot_volume(&inst.metadata.name).map_err(err)?,
@@ -503,8 +502,8 @@ async fn boot_disk(ctl: &Controller, w: &World, inst: &Instance) -> Result<usize
             };
             let mut v = new_volume(scope, &name, spec, owner);
             v.status.fill = fill;
-            let made = ctl
-                .store
+            let made = s
+                .seam
                 .put(
                     key,
                     serde_json::to_vec(&v).map_err(err)?,
@@ -522,7 +521,7 @@ async fn boot_disk(ctl: &Controller, w: &World, inst: &Instance) -> Result<usize
                 return Ok(0);
             }
             let uid = v.metadata.uid;
-            modify(&ctl.store, &key, |v: &mut Volume| {
+            modify(&s.seam, &key, |v: &mut Volume| {
                 if v.metadata.uid != uid {
                     return false;
                 }
@@ -574,7 +573,7 @@ pub(crate) fn new_volume(
 
 /// Shows a problem in the instance's status.
 pub(crate) async fn tell(
-    ctl: &Controller,
+    s: &Sched,
     inst: &Instance,
     problem: &str,
 ) -> Result<usize, ScheduleError> {
@@ -584,7 +583,7 @@ pub(crate) async fn tell(
     let key = keys::instance(&inst.metadata.scope, &inst.metadata.name)?;
     let uid = inst.metadata.uid;
     changed(
-        modify(&ctl.store, &key, |i: &mut Instance| {
+        modify(&s.seam, &key, |i: &mut Instance| {
             if i.metadata.uid != uid || i.status.message.as_deref() == Some(problem) {
                 return false;
             }
@@ -598,12 +597,12 @@ pub(crate) async fn tell(
 
 /// Clears `attached_to` if it is still `user`.
 async fn release(
-    store: &Store,
+    kv: &impl Kv,
     scope: &Scope,
     name: &Name,
     user: Uuid,
 ) -> Result<Option<Volume>, PlaceError> {
-    modify(store, &keys::volume(scope, name)?, |v: &mut Volume| {
+    modify(kv, &keys::volume(scope, name)?, |v: &mut Volume| {
         // Opened meanwhile by a node that still had the instance listing it.
         if v.status.attached_to != Some(user) || v.status.open {
             return false;
@@ -616,10 +615,10 @@ async fn release(
 }
 
 /// A kept boot disk whose instance is gone: no owner any more.
-async fn disown(store: &Store, v: &Volume) -> Result<Option<Volume>, PlaceError> {
+async fn disown(kv: &impl Kv, v: &Volume) -> Result<Option<Volume>, PlaceError> {
     let (uid, owner) = (v.metadata.uid, v.status.owner);
     modify(
-        store,
+        kv,
         &keys::volume(&v.metadata.scope, &v.metadata.name)?,
         |cur: &mut Volume| {
             if cur.metadata.uid != uid || cur.status.owner != owner {
@@ -635,9 +634,9 @@ async fn disown(store: &Store, v: &Volume) -> Result<Option<Volume>, PlaceError>
 
 /// Deletes a volume that the platform made, whose owner is gone: like the API, its blocks first
 /// once it has a pool.
-pub(crate) async fn delete_volume(store: &Store, v: &Volume) -> Result<usize, ScheduleError> {
+pub(crate) async fn delete_volume(kv: &impl Kv, v: &Volume) -> Result<usize, ScheduleError> {
     let key = keys::volume(&v.metadata.scope, &v.metadata.name)?;
-    let Some(cur) = store.get(&key).await? else {
+    let Some(cur) = kv.get(&key).await? else {
         return Ok(0);
     };
     let mut vol: Volume = serde_json::from_slice(&cur.value)?;
@@ -652,12 +651,11 @@ pub(crate) async fn delete_volume(store: &Store, v: &Volume) -> Result<usize, Sc
         vol.status.phase = VolumePhase::Deleting;
         vol.metadata.delete_time = now();
         vol.metadata.etag = None;
-        store
-            .put(key, serde_json::to_vec(&vol)?, pre)
+        kv.put(key, serde_json::to_vec(&vol)?, pre)
             .await
             .map(|_| ())
     } else {
-        store.delete(key, pre).await.map(|_| ())
+        kv.delete(key, pre).await.map(|_| ())
     };
     match r {
         Ok(()) => Ok(1),
@@ -670,6 +668,7 @@ pub(crate) async fn delete_volume(store: &Store, v: &Volume) -> Result<usize, Sc
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::Controller;
     use serde_json::json;
 
     fn n(s: &str) -> Name {
@@ -783,7 +782,7 @@ mod tests {
             i.status.message
         };
 
-        disks_once(&ctl).await.unwrap();
+        disks_once(ctl.sched()).await.unwrap();
         assert!(read(boot.clone()).await.is_none(), "no boot disk");
         assert_eq!(attached().await, None, "no volume attached");
         assert_eq!(message().await, None, "no message");
@@ -794,7 +793,7 @@ mod tests {
             v["metadata"].as_object_mut().unwrap().remove("delete_time");
             put(k.clone(), v).await.unwrap();
         }
-        disks_once(&ctl).await.unwrap();
+        disks_once(ctl.sched()).await.unwrap();
         assert!(read(boot).await.is_some(), "its boot disk");
         assert_eq!(attached().await, Some(app_uid), "its volume attached");
         assert_eq!(
@@ -864,13 +863,13 @@ mod tests {
                     .message,
             )
         };
-        disks_once(&ctl).await.unwrap();
+        disks_once(ctl.sched()).await.unwrap();
         assert_eq!(state().await, (None, None));
         // The control: its record readable.
         put(nkey, crate::node_index::tests::node_record("n1", n1))
             .await
             .unwrap();
-        disks_once(&ctl).await.unwrap();
+        disks_once(ctl.sched()).await.unwrap();
         assert_eq!(state().await.0, Some(app.metadata.uid));
         store.shutdown().await.unwrap();
     }
