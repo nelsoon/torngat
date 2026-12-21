@@ -556,18 +556,25 @@ async fn raw_join(
 }
 
 /// Whether the token `text` is there and whether `node` is enrolled, read once the store answers
-/// reads again.
+/// reads again. Both from one view: with a read of each, a join's one write that landed between
+/// them showed the token still there beside the node enrolled (#139).
 async fn token_and_identity(e: &Env, text: &str, node: &str) -> (bool, bool) {
+    let (token, ident) = (token_key(text), keys::node_identity(&n(node)).unwrap());
+    let both = [
+        keys::join_tokens().unwrap(),
+        keys::node_identities().unwrap(),
+    ];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let token = e.store.get(&token_key(text)).await;
-        let ident = e.store.get(&keys::node_identity(&n(node)).unwrap()).await;
-        match (token, ident) {
-            (Ok(t), Ok(i)) => return (t.is_some(), i.is_some()),
-            (t, i) => {
+        match e.store.read_prefixes(&both).await {
+            Ok((rows, _)) => {
+                let there = |key| rows.iter().any(|(k, _)| k == key);
+                return (there(&token), there(&ident));
+            }
+            Err(e) => {
                 assert!(
                     tokio::time::Instant::now() < deadline,
-                    "the store never answered: {t:?} {i:?}"
+                    "the store never answered: {e}"
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
