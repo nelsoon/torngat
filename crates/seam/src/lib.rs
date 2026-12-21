@@ -54,6 +54,7 @@ pub mod allocations;
 pub mod bounds;
 pub mod client;
 mod fence;
+pub mod heard;
 mod on_node;
 pub mod operations;
 pub mod relay;
@@ -285,29 +286,43 @@ pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
 
 /// The scheduler's state as the leader's scheduling side last told it, read by the serving side
 /// for `status.scheduler` on its own node (#157 PR B2, owner's decision Q361 a). Memory only:
-/// never stored, no store call. In one process until the programs are split, when the seam must
-/// carry it from the scheduling program to the serving program (docs/ARCHITECTURE.md, "The
-/// controller's three programs"). Empty on a controller whose scheduler does not lead.
-#[derive(Debug, Clone, Default)]
+/// never stored, no store call. In one process until the programs are split; then the liveness
+/// stream carries it from the scheduling program to the serving program ([`heard`], #144 S2-8,
+/// owner's decision Q524 a): its client sends each change ([`SchedulerStatusHandle::changes`]),
+/// its server sets what passed its checks in a handle of its own. Empty on a controller whose
+/// scheduler does not lead. Clones share the state.
+#[derive(Debug, Clone)]
 pub struct SchedulerStatusHandle(
-    std::sync::Arc<std::sync::Mutex<Option<torngat_api::node::SchedulerStatus>>>,
+    std::sync::Arc<tokio::sync::watch::Sender<Option<torngat_api::node::SchedulerStatus>>>,
 );
+
+impl Default for SchedulerStatusHandle {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::watch::Sender::new(None)))
+    }
+}
 
 impl SchedulerStatusHandle {
     /// Tells the state now (`None`: this controller's scheduler does not lead).
     pub fn set(&self, status: Option<torngat_api::node::SchedulerStatus>) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+        self.0.send_if_modified(|s| {
+            let changed = *s != status;
+            *s = status;
+            changed
+        });
     }
 
     /// The state last told.
     pub fn get(&self) -> Option<torngat_api::node::SchedulerStatus> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.0.borrow().clone()
+    }
+
+    /// The state, and a wait for each change of it (#144 S2-8a): a receiver whose `changed`
+    /// completes when a [`SchedulerStatusHandle::set`] changed it since it was last seen.
+    pub fn changes(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<torngat_api::node::SchedulerStatus>> {
+        self.0.subscribe()
     }
 }
 
