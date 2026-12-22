@@ -38,6 +38,22 @@ that does not decode is a bad request. An update without an etag is read-modify-
 compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
+**Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
+read and changed; no delete, no folder, and the creates of other objects do not check their project yet). In the
+keyspace `tenancy`:
+
+| Key | Holds |
+|---|---|
+| `organizations/<org>`, `orgs/<org>/projects/<project>` | the object, its status left empty |
+| `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
+| `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; nothing removes it yet |
+
+A create writes them in one transaction, on the condition that none is there; a change writes the object only.
+So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
+conditioned on the revision the request read (`tenancy::resolve`, `transact_within`): it lands in that object while it is not
+being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
+that does not agree with its object, answers `503`, never "free".
+
 ## Components
 
 | Daemon | Role |
@@ -601,18 +617,36 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `torngat_pki::admin::api_server_config` (HTTP/1.1, no early data) and ask for a client
   certificate without requiring one (`AdminVerifier`: one certificate, a P-256 key, its possession
   proved by the handshake; no issuer, name or date is checked). `serve_tls` puts the fingerprint
-  of the connection's certificate on each request (`ClientKey`), and `require_admin` refuses a key
+  of the connection's certificate on each request (`ClientKey`), and the API's gate refuses a key
   not in a list read at most 1 s ago (`admin_keys::KeyCache`, a coalesced `Cached`: a flood of
   unknown keys costs one read per second) and confirms a listed key with a linearizable read: a
   removed key is refused from its next request; an added one is taken at once on the controller
   that wrote it, within 1 s elsewhere. `Authorization` is not read. A store without readable keys
   is refused by `torngatd run`.
+- Every request passes the API's gate (`auth::gate`, `crates/apiserver/src/auth.rs`) in three steps,
+  before its handler and before its body is read (#554):
+  1. *Limits and placement* (`admit`): whether the caller's address is held back, and where the
+     request is served; the caller's key is not looked at.
+  2. *Authentication* (`authenticate`): the key the connection proved gives a
+     `torngat_iam::Principal`, today only `AdminKey` (its name in the store and its
+     fingerprint). Handlers read the principal; the raw key is taken off the request.
+  3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
+     table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
+     in the path, or any authenticated caller (`GET /v1/version`). The evaluator
+     (`torngat_iam::Evaluator`) decides; only an allow goes on, a denial is `403`, an evaluation
+     that fails `503`. Then the request is served here or sent to the leader. (A path that does
+     not decode gives no scope and no decision: `400` where it is served, else sent on.)
+
+  `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
+  wildcard) and the evaluator, and does no I/O. Its one evaluator, `AllowEvery`, allows the
+  administrator's key everything; roles come behind the same trait. A custom method that shares a
+  path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
   and members, security settings and tokens, backup, version), and the group says where it is
   served. In this version every route but `GET /v1/version` is served by the leader. On a
-  controller that does not lead, `require_admin` first makes sure its copy follows the leader
+  controller that does not lead, the gate first makes sure its copy follows the leader
   closely (`Current::catch_up`: a read index of the leader asked less than 3 s ago and applied,
   or one asked now, each request answered within 3 s); a member that cannot catch up (cut off
   from the leader, no leader known) answers every request `503` with `Retry-After: 1`, the version
@@ -1837,6 +1871,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 |---|---|---|---|---|
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
+| `tenancy/` | read, write | read, write (#555) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |

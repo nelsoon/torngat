@@ -1,6 +1,6 @@
 # Back up and restore the cluster
 
-A backup has the cluster's CA, its platform key and its store: nodes, projects, instances, volumes, wrapped volume keys.
+A backup has the cluster's CA, its platform key and its store: nodes, organizations, projects, instances, volumes, wrapped volume keys.
 It does **not** have the data on volumes, nor any administrator's key: only their fingerprints, which are not secrets.
 
 ## Recovery code
@@ -231,6 +231,8 @@ The cluster is then as it was at the backup:
   Then give it the role `controller` again if it should be a controller of the restored cluster: it becomes a new
   member and takes the restored cluster's keys once, as the first time.
 - A backup made by an earlier version is refused before anything is written.
+- Organizations made since the backup are unknown to the restored cluster, and their names are free. Before you create
+  any, [compare them with your own list](organizations.md#after-a-restore).
 
 ## Before you install a controller again
 

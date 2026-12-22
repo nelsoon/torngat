@@ -13,16 +13,16 @@ use torngat_api::meta::Cell;
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
+use torngat_iam::Principal;
 use torngat_seam::OpError;
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
-use crate::auth::ClientKey;
 use crate::crud::{CAS_RETRIES, Kind, Update, retry_wait};
 use crate::revision::{check_etag, etag};
 use crate::{ApiError, AppState};
 
-const DEFAULT_PAGE: usize = 100;
+pub(crate) const DEFAULT_PAGE: usize = 100;
 const MAX_PAGE: usize = 1000;
 
 pub(crate) fn name(kind: &str, s: &str) -> Result<Name, ApiError> {
@@ -176,6 +176,7 @@ async fn create(
         done: false,
         error: None,
         message: None,
+        project_uid: None,
     };
 
     // Idempotency (AIP-155): claim the request_id *before* creating anything, so concurrent or
@@ -399,6 +400,29 @@ where
     S: serde::de::DeserializeOwned,
     So: serde::de::DeserializeOwned + Default,
 {
+    let (rows, next_page_token) = page(st, q, prefix, key).await?;
+    let items = rows
+        .into_iter()
+        .map(|(_, v)| decode(st, v))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(ListResponse {
+        items,
+        next_page_token,
+    }))
+}
+
+/// The name of the object at `key`.
+pub(crate) fn last_segment(key: &Key) -> &str {
+    key.as_str().rsplit('/').next().unwrap_or_default()
+}
+
+/// What [`list`] reads, not decoded: the page's keys and values, and the next page's token.
+pub(crate) async fn page(
+    st: &AppState,
+    q: ListQuery,
+    prefix: &Prefix,
+    key: impl Fn(&Name) -> Result<Key, ApiError>,
+) -> Result<(Vec<(Key, Versioned)>, Option<String>), ApiError> {
     let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     // The page token is the last returned name; it is validated like any name.
     let after = q
@@ -408,19 +432,9 @@ where
         .transpose()?;
     let rows = st.seam.list(prefix, after.as_ref(), size).await?;
     let next_page_token = (rows.len() == size)
-        .then(|| {
-            rows.last()
-                .map(|(k, _)| k.as_str().rsplit('/').next().unwrap_or_default().to_owned())
-        })
+        .then(|| rows.last().map(|(k, _)| last_segment(k).to_owned()))
         .flatten();
-    let items = rows
-        .into_iter()
-        .map(|(_, v)| decode(st, v))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(ListResponse {
-        items,
-        next_page_token,
-    }))
+    Ok((rows, next_page_token))
 }
 
 /// Client-writable fields for update. `etag`, if given, must match (AIP-154).
@@ -608,6 +622,7 @@ async fn delete_then(
                 done: true,
                 error: None,
                 message: None,
+                project_uid: None,
             };
             put_op_if_absent(st, &op).await?;
             return Ok(op);
@@ -636,6 +651,7 @@ async fn deleting(st: &AppState, inst: &Instance, target: String) -> Result<Oper
         done: false,
         error: None,
         message: inst.status.node.as_ref().map(|_| WAITING.to_owned()),
+        project_uid: None,
     };
     put_op_if_absent(st, &op).await?;
     get_op(st, id).await
@@ -652,6 +668,7 @@ async fn cancel(st: &AppState, id: Uuid, target: &str) -> Result<(), ApiError> {
             message: "the instance was deleted".into(),
         }),
         message: None,
+        project_uid: None,
     };
     let k = op_key(id)?;
     // Never overwrite an operation that already finished.
@@ -708,7 +725,7 @@ const NODES: Kind = Kind {
 pub async fn update_node(
     State(st): State<AppState>,
     Path(node): Path<String>,
-    Extension(by): Extension<ClientKey>,
+    Extension(by): Extension<Principal>,
     b: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
@@ -811,7 +828,8 @@ pub async fn update_node(
         let had = old.spec.roles.contains(&Role::Compute);
         let joining = old.status.phase == NodePhase::Joining;
         if had != new.roles.contains(&Role::Compute) && !(had && joining) {
-            let change = compute_change(&st, &old.metadata.name, had).await?;
+            let mut change = compute_change(&st, &old.metadata.name, had).await?;
+            change.by = Some(by.name().clone());
             if let Ok(mut c) = compute.lock() {
                 *c = Some(change);
             }
@@ -842,8 +860,9 @@ pub async fn update_node(
             Some(change) => role_write(&st, key, value, rev, change).await,
         }
     };
+    let read = |v| decode(&st, v);
     let Json(mut node) = NODES
-        .update_writing(&st, &Scope::Platform, &n, upd, check, write)
+        .update_writing(&st, (&Scope::Platform, &n), upd, read, check, write)
         .await?;
     // As written (`write` dropped the same entries).
     node.spec.drop_unheld_placements();
@@ -852,23 +871,29 @@ pub async fn update_node(
     let change = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some((old, new)) = change {
         let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
-        tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
+        tracing::info!(node = %n, old = %text(old), new = %text(new),
+            by_name = %by.name(), "host target changed");
+    }
+    let before = before.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some(before) = &before
+        && before.roles != node.spec.roles
+    {
+        let names = |s: &NodeSpec| s.roles.iter().map(|r| r.name()).collect::<Vec<_>>();
+        tracing::info!(node = %n, old = ?names(before), new = ?names(&node.spec), by_name = %by.name(), "roles changed");
     }
     if let Some((node_placement, compute)) =
         placed.into_inner().unwrap_or_else(PoisonError::into_inner)
     {
         tracing::info!(node = %n, placement = node_placement.name(),
-            compute = compute.map(Placement::name), by = %crate::admin_keys::caller(&by),
-            "placement changed");
+            compute = compute.map(Placement::name), by = %by.fingerprint(),
+            by_name = %by.name(), "placement changed");
     }
     // The member record follows the roles written (and any written since).
-    let undo = before
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-        .map(|before| crate::members::Undo {
-            before,
-            generation: node.metadata.generation,
-        });
+    let undo = before.map(|before| crate::members::Undo {
+        before,
+        generation: node.metadata.generation,
+        by: by.name().clone(),
+    });
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     with_server_status(&st, &mut node, &members, &mut None).await?;
     Ok(Json(node))
@@ -943,6 +968,9 @@ pub(crate) struct ComputeChange {
     /// The removal opened (taken away) or cancelled (given back), for the log.
     number: Option<u64>,
     away: bool,
+    /// The administrator key whose request it is, for the log. `None`: the server undoes an update
+    /// it could not follow (`members::follow_roles`), and the line that says so names it.
+    by: Option<Name>,
 }
 
 /// Decides what the change of `compute` on node `n` writes with its record, from its removal
@@ -1018,6 +1046,7 @@ pub(crate) async fn compute_change(
         value,
         number: next.map(|r| r.number),
         away: had,
+        by: None,
     })
 }
 
@@ -1111,10 +1140,11 @@ pub(crate) async fn role_write(
 /// Logs a change of `compute` written with its removal record.
 fn log_compute_change(change: &ComputeChange) {
     let node = &change.node;
+    let by_name = change.by.as_ref().map(tracing::field::display);
     match (change.away, change.number) {
-        (true, Some(number)) => tracing::info!(%node, number,
+        (true, Some(number)) => tracing::info!(%node, number, by_name,
             "compute taken away: its removal opened in the same write"),
-        (false, Some(number)) => tracing::info!(%node, number,
+        (false, Some(number)) => tracing::info!(%node, number, by_name,
             "compute given back: its removal cancelled in the same write"),
         _ => {}
     }

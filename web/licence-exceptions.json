@@ -1,0 +1,92 @@
+[
+  {
+    "name": "lightningcss",
+    "licence": "MPL-2.0",
+    "reason": "Vite and Tailwind CSS build the CSS with it; build only"
+  },
+  {
+    "name": "lightningcss-android-arm64",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-darwin-arm64",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-darwin-x64",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-freebsd-x64",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-linux-arm-gnueabihf",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-linux-arm64-gnu",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-linux-arm64-musl",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-linux-x64-gnu",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-linux-x64-musl",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-win32-arm64-msvc",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "lightningcss-win32-x64-msvc",
+    "licence": "MPL-2.0",
+    "reason": "the binary of lightningcss for one platform; build only"
+  },
+  {
+    "name": "axe-core",
+    "licence": "MPL-2.0",
+    "reason": "the accessibility check; tests only"
+  },
+  {
+    "name": "@axe-core/playwright",
+    "licence": "MPL-2.0",
+    "reason": "runs axe-core in the browser tests; tests only"
+  },
+  {
+    "name": "minimatch",
+    "licence": "BlueOak-1.0.0",
+    "reason": "ESLint matches file names with it; lint only"
+  },
+  {
+    "name": "@isaacs/nonrecursive-glob-match",
+    "licence": "BlueOak-1.0.0",
+    "reason": "a dependency of minimatch; lint only"
+  },
+  {
+    "name": "graceful-fs",
+    "licence": "BlueOak-1.0.0",
+    "reason": "a dependency of Tailwind CSS's Vite plugin; build only"
+  },
+  {
+    "name": "isbot",
+    "licence": "Unlicense",
+    "reason": "a runtime dependency of TanStack Router"
+  }
+]

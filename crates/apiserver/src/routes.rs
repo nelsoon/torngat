@@ -1,14 +1,16 @@
-//! The API's routes, each registered with its group (spec "follow the leader", 5.2): what the
-//! group needs and where it is served. A route is added only through [`Routes::add`], which takes
-//! its group, so that no route exists without one (`every_route_has_a_group`).
+//! The API's routes, each registered with its group (spec "follow the leader", 5.2: what the
+//! group needs and where it is served) and what it asks of its caller ([`Access`]: a permission and
+//! the scope it is asked on, or nothing more than to be authenticated). A route is added only
+//! through [`Routes::add`], which takes both, so that no route exists without them
+//! (`every_route_has_a_group`, `every_route_names_its_permission`).
 //!
 //! Where a request is served is decided per group ([`Group::served`]), after its caller is
-//! authenticated ([`crate::auth::require_admin`]). In this version every group but the server's
+//! authenticated ([`crate::auth::gate`]). In this version every group but the server's
 //! version is served by the controller that leads: a controller that does not lead sends the
 //! administrator there ([`Place::Redirect`], [`place`]); reads served from a controller's own copy come later,
 //! group by group, from this table.
 //!
-//! The credential a route takes follows from its scope ([`Route::credential`]): a project's routes
+//! The credential a route takes follows from the scope it declares ([`Route::credential`]): a project's routes
 //! will take a tenant's token too (R3); every route takes the administrator's key, and until
 //! tenant tokens exist nothing else.
 
@@ -18,6 +20,7 @@ use axum::Router;
 use axum::handler::Handler;
 use axum::http::Method;
 use axum::routing::{MethodFilter, on};
+use torngat_iam::{Permission, Scope};
 use torngat_members::leader::{Known, Leading};
 
 use crate::AppState;
@@ -118,22 +121,134 @@ impl Verb {
     }
 }
 
-/// One route: a method on a path (axum's form, `{name}` for a segment), and its group.
+/// What a route asks of its caller, once authenticated. Every route says it: there is no default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Nothing more: any authenticated caller, with no permission to hold. No route takes a caller
+    /// that is not authenticated.
+    AnyCaller,
+    /// A permission, on the scope the path names.
+    Needs(Needs),
+}
+
+/// The permission a route needs, and how its scope is read from the path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Needs {
+    pub scope: ScopeFrom,
+    pub permission: Permission,
+    /// The custom methods that share the route (`POST {node}:<method>` is one path to axum), each
+    /// by the suffix its handler tells it by, in the handler's order, and its own permission. A
+    /// request for none of them needs [`Needs::permission`], and its suffix is taken for part of
+    /// the name. So every method of the route is listed, one that needs [`Needs::permission`]
+    /// too, or its scope would be wrong (`every_route_names_its_permission`). `:renewalToken` and
+    /// `:renew` are not: they are on the platform's routes, whose scope has no name.
+    pub methods: &'static [(&'static str, Permission)],
+}
+
+/// Where a route's scope is in its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeFrom {
+    /// Nowhere: the platform.
+    Platform,
+    /// `{org}`.
+    Organization,
+    /// `{org}` and `{folder}`.
+    Folder,
+    /// `{org}` and `{project}`.
+    Project,
+    /// In the record of the operation `{id}`, not in the path ([`Scope::Operation`]).
+    Operation,
+}
+
+impl Access {
+    const fn needs(scope: ScopeFrom, permission: Permission) -> Self {
+        Self::Needs(Needs {
+            scope,
+            permission,
+            methods: &[],
+        })
+    }
+
+    const fn platform(permission: Permission) -> Self {
+        Self::needs(ScopeFrom::Platform, permission)
+    }
+
+    const fn organization(permission: Permission) -> Self {
+        Self::needs(ScopeFrom::Organization, permission)
+    }
+
+    const fn project(permission: Permission) -> Self {
+        Self::needs(ScopeFrom::Project, permission)
+    }
+
+    const fn operation(permission: Permission) -> Self {
+        Self::needs(ScopeFrom::Operation, permission)
+    }
+
+    /// The same, for a path that `methods` share ([`Needs::methods`]).
+    const fn with_methods(self, methods: &'static [(&'static str, Permission)]) -> Self {
+        match self {
+            Self::AnyCaller => self,
+            Self::Needs(needs) => Self::Needs(Needs { methods, ..needs }),
+        }
+    }
+}
+
+impl Needs {
+    /// What a request whose path has the parameters `params` (decoded, in the path's order, as the
+    /// handler gets them) needs, and on what. `None`: the path lacks a parameter its scope is read
+    /// from, which no route of the table does (`every_route_names_its_permission`).
+    pub(crate) fn of<'a>(&self, params: &'a [(String, String)]) -> Option<(Permission, Scope<'a>)> {
+        // A custom method's suffix is in the last parameter, and no part of the name before it.
+        let method = params.last().and_then(|(_, last)| {
+            let mut methods = self.methods.iter();
+            methods.find_map(|(suffix, p)| Some((last.strip_suffix(suffix)?, *p)))
+        });
+        let param = |name: &str| {
+            let mut named = params.iter().enumerate();
+            let (at, (_, value)) = named.find(|(_, (n, _))| n == name)?;
+            match method {
+                Some((cut, _)) if at + 1 == params.len() => Some(cut),
+                _ => Some(value.as_str()),
+            }
+        };
+        let scope = match self.scope {
+            ScopeFrom::Platform => Scope::Platform,
+            ScopeFrom::Organization => Scope::Organization { org: param("org")? },
+            ScopeFrom::Folder => Scope::Folder {
+                org: param("org")?,
+                folder: param("folder")?,
+            },
+            ScopeFrom::Project => Scope::Project {
+                org: param("org")?,
+                project: param("project")?,
+            },
+            ScopeFrom::Operation => Scope::Operation { id: param("id")? },
+        };
+        Some((method.map_or(self.permission, |(_, p)| p), scope))
+    }
+}
+
+/// One route: a method on a path (axum's form, `{name}` for a segment), its group, and what it
+/// asks of its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     pub verb: Verb,
     pub path: &'static str,
     pub group: Group,
+    pub access: Access,
 }
 
 impl Route {
-    /// Who may call it: a project's routes take a tenant's token too (from R3), the platform's
-    /// and the version the administrator's key only.
+    /// Who may call it: a project's routes take a tenant's token too (from R3), every other (an
+    /// organization's and a folder's too, for now) the administrator's key only.
     pub fn credential(&self) -> Credential {
-        if self.path.starts_with("/v1/orgs/") {
-            Credential::TenantOrAdministrator
-        } else {
-            Credential::Administrator
+        match self.access {
+            Access::Needs(Needs {
+                scope: ScopeFrom::Project,
+                ..
+            }) => Credential::TenantOrAdministrator,
+            Access::Needs(_) | Access::AnyCaller => Credential::Administrator,
         }
     }
 
@@ -156,7 +271,7 @@ impl Route {
     }
 }
 
-/// Every route of the API, with its group.
+/// Every route of the API, with its group and what it asks of its caller.
 #[derive(Debug, Clone, Default)]
 pub struct Table(Vec<Route>);
 
@@ -334,14 +449,26 @@ struct Routes {
 }
 
 impl Routes {
-    /// Adds `handler` for `verb` on `path`, in `group`.
-    fn add<H, T>(mut self, verb: Verb, path: &'static str, group: Group, handler: H) -> Self
+    /// Adds `handler` for `verb` on `path`, in `group`, for the callers `access` says.
+    fn add<H, T>(
+        mut self,
+        verb: Verb,
+        path: &'static str,
+        group: Group,
+        access: Access,
+        handler: H,
+    ) -> Self
     where
         H: Handler<T, AppState>,
         T: 'static,
     {
         self.router = self.router.route(path, on(verb.filter(), handler));
-        self.table.push(Route { verb, path, group });
+        self.table.push(Route {
+            verb,
+            path,
+            group,
+            access,
+        });
         self
     }
 }
@@ -351,10 +478,20 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::{
         admin_keys, backup, console, images, join_tokens, members, networks, registrations,
-        removals, settings, storage,
+        removals, settings, storage, tenancy,
     };
     use Group::*;
     use Verb::*;
+    use torngat_iam::Permission::*;
+    let (platform, project, operation) = (Access::platform, Access::project, Access::operation);
+    let organization = Access::organization;
+    // The methods that share `POST {node}:<method>`: one the handler does not know is `404`.
+    let node_methods = platform(PlatformNodesCreateRenewalToken).with_methods(&[
+        (removals::WITHDRAW, PlatformNodesWithdrawForce),
+        (removals::FORCE, PlatformNodesForceRemoveRole),
+    ]);
+    let member_methods =
+        platform(PlatformMembersRenew).with_methods(&[(removals::FORGET, PlatformMembersForget)]);
     const INSTANCES: &str = "/v1/orgs/{org}/projects/{project}/instances";
     const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
     const NODE: &str = "/v1/platform/nodes/{node}";
@@ -377,36 +514,102 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     const PROVIDER_NETWORK: &str = "/v1/platform/providerNetworks/{network}";
     const NETWORKS: &str = "/v1/orgs/{org}/projects/{project}/networks";
     const NETWORK: &str = "/v1/orgs/{org}/projects/{project}/networks/{network}";
+    const ORGANIZATIONS: &str = "/v1/platform/organizations";
+    const ORGANIZATION: &str = "/v1/orgs/{org}";
+    const PROJECTS: &str = "/v1/orgs/{org}/projects";
+    const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
         router: Router::new(),
         table: Vec::new(),
     }
-    .add(Get, INSTANCES, Reads, list_instances)
-    .add(Post, INSTANCES, Writes, create_instance)
-    .add(Get, INSTANCE, Reads, get_instance)
-    .add(Patch, INSTANCE, Writes, update_instance)
-    .add(Delete, INSTANCE, Writes, delete_instance)
+    .add(
+        Get,
+        INSTANCES,
+        Reads,
+        project(ComputeInstancesList),
+        list_instances,
+    )
+    .add(
+        Post,
+        INSTANCES,
+        Writes,
+        project(ComputeInstancesCreate),
+        create_instance,
+    )
+    .add(
+        Get,
+        INSTANCE,
+        Reads,
+        project(ComputeInstancesGet),
+        get_instance,
+    )
+    .add(
+        Patch,
+        INSTANCE,
+        Writes,
+        project(ComputeInstancesUpdate),
+        update_instance,
+    )
+    .add(
+        Delete,
+        INSTANCE,
+        Writes,
+        project(ComputeInstancesDelete),
+        delete_instance,
+    )
     .add(
         Get,
         "/v1/orgs/{org}/projects/{project}/instances/{instance}/console",
         Console,
+        project(ComputeInstancesOpenConsole),
         console::console_session,
     )
     .add(
         Get,
         "/v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput",
         Console,
+        project(ComputeInstancesReadConsoleOutput),
         console::get_console_output,
     )
-    .add(Get, "/v1/version", Version, get_version)
-    .add(Get, "/v1/operations/{id}", Operations, get_operation)
-    .add(Get, "/v1/platform/nodes", Nodes, list_nodes)
-    .add(Get, NODE, Nodes, get_node)
-    .add(Patch, NODE, Nodes, update_node)
-    .add(Delete, NODE, Nodes, delete_node)
+    .add(Get, "/v1/version", Version, Access::AnyCaller, get_version)
+    .add(
+        Get,
+        "/v1/operations/{id}",
+        Operations,
+        operation(OpsOperationsGet),
+        get_operation,
+    )
+    .add(
+        Get,
+        "/v1/platform/nodes",
+        Nodes,
+        platform(PlatformNodesList),
+        list_nodes,
+    )
+    .add(Get, NODE, Nodes, platform(PlatformNodesGet), get_node)
+    .add(
+        Patch,
+        NODE,
+        Nodes,
+        platform(PlatformNodesUpdate),
+        update_node,
+    )
+    .add(
+        Delete,
+        NODE,
+        Nodes,
+        platform(PlatformNodesDelete),
+        delete_node,
+    )
     // `{node}:renewalToken`, `{node}:forceRemoveRole`
-    .add(Post, NODE, Security, removals::post_node)
-    .add(Get, "/v1/platform/members", Nodes, members::list)
+    .add(Post, NODE, Security, node_methods, removals::post_node)
+    .add(
+        Get,
+        "/v1/platform/members",
+        Nodes,
+        platform(PlatformMembersList),
+        members::list,
+    )
     // `{node}:renew`, `{node}:forget`: writes (a forget writes a cleared mark). If `Nodes` reads
     // are ever served from any controller's copy (8d), these stay with the leader, as
     // `{node}:forceRemoveRole` does (`Security`).
@@ -414,251 +617,583 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         Post,
         "/v1/platform/members/{node}",
         Nodes,
+        member_methods,
         removals::post_member,
     )
-    .add(Get, "/v1/platform/roleRemovals", Nodes, removals::list)
+    .add(
+        Get,
+        "/v1/platform/roleRemovals",
+        Nodes,
+        platform(PlatformRoleRemovalsList),
+        removals::list,
+    )
     .add(
         Get,
         "/v1/platform/joinTokens",
         Security,
+        platform(PlatformJoinTokensList),
         join_tokens::list_join_tokens,
     )
     .add(
         Post,
         "/v1/platform/joinTokens",
         Security,
+        platform(PlatformJoinTokensCreate),
         join_tokens::create_join_token,
     )
-    .add(Get, JOIN_TOKEN, Security, join_tokens::get_join_token)
-    .add(Delete, JOIN_TOKEN, Security, join_tokens::delete_join_token)
+    .add(
+        Get,
+        JOIN_TOKEN,
+        Security,
+        platform(PlatformJoinTokensGet),
+        join_tokens::get_join_token,
+    )
+    .add(
+        Delete,
+        JOIN_TOKEN,
+        Security,
+        platform(PlatformJoinTokensDelete),
+        join_tokens::delete_join_token,
+    )
     .add(
         Get,
         REGISTRATIONS,
         Security,
+        platform(PlatformNodeRegistrationsList),
         registrations::list_node_registrations,
     )
     .add(
         Post,
         REGISTRATIONS,
         Security,
+        platform(PlatformNodeRegistrationsCreate),
         registrations::create_node_registration,
     )
     .add(
         Get,
         REGISTRATION,
         Security,
+        platform(PlatformNodeRegistrationsGet),
         registrations::get_node_registration,
     )
     .add(
         Delete,
         REGISTRATION,
         Security,
+        platform(PlatformNodeRegistrationsDelete),
         registrations::delete_node_registration,
     )
     .add(
         Get,
         "/v1/platform/settings/tpm",
         Security,
+        platform(PlatformTpmSettingsGet),
         settings::get_tpm,
     )
     .add(
         Put,
         "/v1/platform/settings/tpm",
         Security,
+        platform(PlatformTpmSettingsUpdate),
         settings::put_tpm,
     )
     .add(
         Get,
         "/v1/platform/settings/level",
         Security,
+        platform(PlatformLevelSettingsGet),
         settings::get_level,
     )
     .add(
         Put,
         "/v1/platform/settings/level",
         Security,
+        platform(PlatformLevelSettingsUpdate),
         settings::put_level,
     )
     .add(
         Get,
         "/v1/platform/settings/boot",
         Security,
+        platform(PlatformBootSettingsGet),
         settings::get_boot,
     )
     .add(
         Put,
         "/v1/platform/settings/boot",
         Security,
+        platform(PlatformBootSettingsUpdate),
         settings::put_boot,
     )
     .add(
         Get,
         "/v1/platform/settings/nodestreams",
         Security,
+        platform(PlatformNodeStreamsSettingsGet),
         settings::get_node_streams,
     )
     .add(
         Put,
         "/v1/platform/settings/nodestreams",
         Security,
+        platform(PlatformNodeStreamsSettingsUpdate),
         settings::put_node_streams,
     )
     .add(
         Get,
         "/v1/platform/settings/newnodes",
         Security,
+        platform(PlatformNewNodesSettingsGet),
         settings::get_new_nodes,
     )
     .add(
         Put,
         "/v1/platform/settings/newnodes",
         Security,
+        platform(PlatformNewNodesSettingsUpdate),
         settings::put_new_nodes,
     )
     .add(
         Get,
         "/v1/platform/settings/nodewrites",
         Security,
+        platform(PlatformNodeWritesSettingsGet),
         settings::get_node_writes,
     )
     .add(
         Put,
         "/v1/platform/settings/nodewrites",
         Security,
+        platform(PlatformNodeWritesSettingsUpdate),
         settings::put_node_writes,
     )
     .add(
         Get,
         "/v1/platform/settings/images",
         Security,
+        platform(PlatformImageSettingsGet),
         settings::get_images,
     )
     .add(
         Put,
         "/v1/platform/settings/images",
         Security,
+        platform(PlatformImageSettingsUpdate),
         settings::put_images,
     )
-    .add(Get, "/v1/platform/backup", Backup, backup::get_backup)
+    .add(
+        Get,
+        "/v1/platform/backup",
+        Backup,
+        platform(PlatformBackupDownload),
+        backup::get_backup,
+    )
     .add(
         Get,
         "/v1/platform/adminKeys",
         Security,
+        platform(PlatformAdminKeysList),
         admin_keys::get_keys,
     )
     .add(
         Post,
         "/v1/platform/adminKeys",
         Security,
+        platform(PlatformAdminKeysCreate),
         admin_keys::add_key,
     )
     .add(
         Delete,
         "/v1/platform/adminKeys/{name}",
         Security,
+        platform(PlatformAdminKeysDelete),
         admin_keys::remove_key,
     )
-    .add(Get, POOLS, Reads, storage::list_pools)
-    .add(Post, POOLS, Writes, storage::create_pool)
-    .add(Get, POOL, Reads, storage::get_pool)
-    .add(Patch, POOL, Writes, storage::update_pool)
-    .add(Delete, POOL, Writes, storage::delete_pool)
-    .add(Get, TYPES, Reads, storage::list_types)
-    .add(Post, TYPES, Writes, storage::create_type)
-    .add(Get, TYPE, Reads, storage::get_type)
-    .add(Patch, TYPE, Writes, storage::update_type)
-    .add(Delete, TYPE, Writes, storage::delete_type)
-    .add(Get, VOLUMES, Reads, storage::list_volumes)
-    .add(Post, VOLUMES, Writes, storage::create_volume)
-    .add(Get, VOLUME, Reads, storage::get_volume)
-    .add(Patch, VOLUME, Writes, storage::update_volume)
-    .add(Delete, VOLUME, Writes, storage::delete_volume)
-    .add(Get, PLATFORM_IMAGES, Reads, images::list_platform_images)
-    .add(Post, PLATFORM_IMAGES, Writes, images::create_platform_image)
-    .add(Get, PLATFORM_IMAGE, Reads, images::get_platform_image)
-    .add(Patch, PLATFORM_IMAGE, Writes, images::update_platform_image)
+    .add(
+        Get,
+        POOLS,
+        Reads,
+        platform(PlatformStoragePoolsList),
+        storage::list_pools,
+    )
+    .add(
+        Post,
+        POOLS,
+        Writes,
+        platform(PlatformStoragePoolsCreate),
+        storage::create_pool,
+    )
+    .add(
+        Get,
+        POOL,
+        Reads,
+        platform(PlatformStoragePoolsGet),
+        storage::get_pool,
+    )
+    .add(
+        Patch,
+        POOL,
+        Writes,
+        platform(PlatformStoragePoolsUpdate),
+        storage::update_pool,
+    )
+    .add(
+        Delete,
+        POOL,
+        Writes,
+        platform(PlatformStoragePoolsDelete),
+        storage::delete_pool,
+    )
+    .add(
+        Get,
+        TYPES,
+        Reads,
+        platform(PlatformVolumeTypesList),
+        storage::list_types,
+    )
+    .add(
+        Post,
+        TYPES,
+        Writes,
+        platform(PlatformVolumeTypesCreate),
+        storage::create_type,
+    )
+    .add(
+        Get,
+        TYPE,
+        Reads,
+        platform(PlatformVolumeTypesGet),
+        storage::get_type,
+    )
+    .add(
+        Patch,
+        TYPE,
+        Writes,
+        platform(PlatformVolumeTypesUpdate),
+        storage::update_type,
+    )
+    .add(
+        Delete,
+        TYPE,
+        Writes,
+        platform(PlatformVolumeTypesDelete),
+        storage::delete_type,
+    )
+    .add(
+        Get,
+        VOLUMES,
+        Reads,
+        project(StorageVolumesList),
+        storage::list_volumes,
+    )
+    .add(
+        Post,
+        VOLUMES,
+        Writes,
+        project(StorageVolumesCreate),
+        storage::create_volume,
+    )
+    .add(
+        Get,
+        VOLUME,
+        Reads,
+        project(StorageVolumesGet),
+        storage::get_volume,
+    )
+    .add(
+        Patch,
+        VOLUME,
+        Writes,
+        project(StorageVolumesUpdate),
+        storage::update_volume,
+    )
+    .add(
+        Delete,
+        VOLUME,
+        Writes,
+        project(StorageVolumesDelete),
+        storage::delete_volume,
+    )
+    .add(
+        Get,
+        PLATFORM_IMAGES,
+        Reads,
+        platform(PlatformImagesList),
+        images::list_platform_images,
+    )
+    .add(
+        Post,
+        PLATFORM_IMAGES,
+        Writes,
+        platform(PlatformImagesCreate),
+        images::create_platform_image,
+    )
+    .add(
+        Get,
+        PLATFORM_IMAGE,
+        Reads,
+        platform(PlatformImagesGet),
+        images::get_platform_image,
+    )
+    .add(
+        Patch,
+        PLATFORM_IMAGE,
+        Writes,
+        platform(PlatformImagesUpdate),
+        images::update_platform_image,
+    )
     .add(
         Delete,
         PLATFORM_IMAGE,
         Writes,
+        platform(PlatformImagesDelete),
         images::delete_platform_image,
     )
     .add(
         Put,
         "/v1/platform/images/{image}/upload/parts/{part}",
         Upload,
+        platform(PlatformImagesUpload),
         images::put_platform_part,
     )
     .add(
         Get,
         "/v1/platform/images/{image}/upload",
         Upload,
+        platform(PlatformImagesUpload),
         images::get_platform_upload,
     )
     .add(
         Post,
         "/v1/platform/images/{image}/upload:finish",
         Upload,
+        platform(PlatformImagesUpload),
         images::finish_platform_upload,
     )
     .add(
         Put,
         "/v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}",
         Upload,
+        project(ComputeImagesUpload),
         images::put_part,
     )
     .add(
         Get,
         "/v1/orgs/{org}/projects/{project}/images/{image}/upload",
         Upload,
+        project(ComputeImagesUpload),
         images::get_upload,
     )
     .add(
         Post,
         "/v1/orgs/{org}/projects/{project}/images/{image}/upload:finish",
         Upload,
+        project(ComputeImagesUpload),
         images::finish_upload,
     )
-    .add(Get, IMAGES, Reads, images::list_images)
-    .add(Post, IMAGES, Writes, images::create_image)
-    .add(Get, IMAGE, Reads, images::get_image)
-    .add(Patch, IMAGE, Writes, images::update_image)
-    .add(Delete, IMAGE, Writes, images::delete_image)
-    .add(Get, HOST_NETWORKS, Reads, networks::list_host_networks)
-    .add(Post, HOST_NETWORKS, Writes, networks::create_host_network)
-    .add(Get, HOST_NETWORK, Reads, networks::get_host_network)
-    .add(Patch, HOST_NETWORK, Writes, networks::update_host_network)
-    .add(Delete, HOST_NETWORK, Writes, networks::delete_host_network)
+    .add(
+        Get,
+        IMAGES,
+        Reads,
+        project(ComputeImagesList),
+        images::list_images,
+    )
+    .add(
+        Post,
+        IMAGES,
+        Writes,
+        project(ComputeImagesCreate),
+        images::create_image,
+    )
+    .add(
+        Get,
+        IMAGE,
+        Reads,
+        project(ComputeImagesGet),
+        images::get_image,
+    )
+    .add(
+        Patch,
+        IMAGE,
+        Writes,
+        project(ComputeImagesUpdate),
+        images::update_image,
+    )
+    .add(
+        Delete,
+        IMAGE,
+        Writes,
+        project(ComputeImagesDelete),
+        images::delete_image,
+    )
+    .add(
+        Get,
+        HOST_NETWORKS,
+        Reads,
+        platform(PlatformHostNetworksList),
+        networks::list_host_networks,
+    )
+    .add(
+        Post,
+        HOST_NETWORKS,
+        Writes,
+        platform(PlatformHostNetworksCreate),
+        networks::create_host_network,
+    )
+    .add(
+        Get,
+        HOST_NETWORK,
+        Reads,
+        platform(PlatformHostNetworksGet),
+        networks::get_host_network,
+    )
+    .add(
+        Patch,
+        HOST_NETWORK,
+        Writes,
+        platform(PlatformHostNetworksUpdate),
+        networks::update_host_network,
+    )
+    .add(
+        Delete,
+        HOST_NETWORK,
+        Writes,
+        platform(PlatformHostNetworksDelete),
+        networks::delete_host_network,
+    )
     .add(
         Get,
         PROVIDER_NETWORKS,
         Reads,
+        platform(PlatformProviderNetworksList),
         networks::list_provider_networks,
     )
     .add(
         Post,
         PROVIDER_NETWORKS,
         Writes,
+        platform(PlatformProviderNetworksCreate),
         networks::create_provider_network,
     )
-    .add(Get, PROVIDER_NETWORK, Reads, networks::get_provider_network)
+    .add(
+        Get,
+        PROVIDER_NETWORK,
+        Reads,
+        platform(PlatformProviderNetworksGet),
+        networks::get_provider_network,
+    )
     .add(
         Patch,
         PROVIDER_NETWORK,
         Writes,
+        platform(PlatformProviderNetworksUpdate),
         networks::update_provider_network,
     )
     .add(
         Delete,
         PROVIDER_NETWORK,
         Writes,
+        platform(PlatformProviderNetworksDelete),
         networks::delete_provider_network,
     )
-    .add(Get, NETWORKS, Reads, networks::list_networks)
-    .add(Post, NETWORKS, Writes, networks::create_network)
-    .add(Get, NETWORK, Reads, networks::get_network)
-    .add(Patch, NETWORK, Writes, networks::update_network)
-    .add(Delete, NETWORK, Writes, networks::delete_network);
+    .add(
+        Get,
+        NETWORKS,
+        Reads,
+        project(NetworkNetworksList),
+        networks::list_networks,
+    )
+    .add(
+        Post,
+        NETWORKS,
+        Writes,
+        project(NetworkNetworksCreate),
+        networks::create_network,
+    )
+    .add(
+        Get,
+        NETWORK,
+        Reads,
+        project(NetworkNetworksGet),
+        networks::get_network,
+    )
+    .add(
+        Patch,
+        NETWORK,
+        Writes,
+        project(NetworkNetworksUpdate),
+        networks::update_network,
+    )
+    .add(
+        Delete,
+        NETWORK,
+        Writes,
+        project(NetworkNetworksDelete),
+        networks::delete_network,
+    )
+    .add(
+        Get,
+        ORGANIZATIONS,
+        Reads,
+        platform(PlatformOrganizationsList),
+        tenancy::list_organizations,
+    )
+    .add(
+        Post,
+        ORGANIZATIONS,
+        Writes,
+        platform(PlatformOrganizationsCreate),
+        tenancy::create_organization,
+    )
+    .add(
+        Get,
+        "/v1/platform/organizations/{org}",
+        Reads,
+        platform(PlatformOrganizationsGet),
+        tenancy::get_organization,
+    )
+    .add(
+        Get,
+        ORGANIZATION,
+        Reads,
+        organization(TenancyOrganizationsGet),
+        tenancy::get_organization,
+    )
+    .add(
+        Patch,
+        ORGANIZATION,
+        Writes,
+        organization(TenancyOrganizationsUpdate),
+        tenancy::update_organization,
+    )
+    .add(
+        Get,
+        PROJECTS,
+        Reads,
+        organization(TenancyProjectsList),
+        tenancy::list_projects,
+    )
+    .add(
+        Post,
+        PROJECTS,
+        Writes,
+        organization(TenancyProjectsCreate),
+        tenancy::create_project,
+    )
+    .add(
+        Get,
+        PROJECT,
+        Reads,
+        project(TenancyProjectsGet),
+        tenancy::get_project,
+    )
+    .add(
+        Patch,
+        PROJECT,
+        Writes,
+        project(TenancyProjectsUpdate),
+        tenancy::update_project,
+    );
     (r.router, Table(r.table))
 }
 
@@ -756,6 +1291,338 @@ mod tests {
             Some(Group::Version)
         );
         assert_eq!(table.find(&Method::PUT, "/v1/version"), None);
+    }
+
+    /// Whether `r` is a `POST` on the very object its scope is read from, so for custom methods
+    /// only, and lists none: their suffix would be part of the scope.
+    fn lacks_methods(r: &Route) -> bool {
+        let Access::Needs(needs) = r.access else {
+            return false;
+        };
+        let object = match needs.scope {
+            ScopeFrom::Platform => return false,
+            ScopeFrom::Organization => "/{org}",
+            ScopeFrom::Folder => "/{folder}",
+            ScopeFrom::Project => "/{project}",
+            ScopeFrom::Operation => "/{id}",
+        };
+        r.verb == Verb::Post && r.path.ends_with(object) && needs.methods.is_empty()
+    }
+
+    /// The table has no `POST` on an organization, a folder, a project or an operation yet: what
+    /// [`lacks_methods`] refuses, on routes made here.
+    #[test]
+    fn a_post_on_a_scope_s_own_object_lists_its_methods() {
+        const MOVE: Permission = Permission::ComputeInstancesUpdate;
+        const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
+        let lacks = |verb, path, access| {
+            lacks_methods(&Route {
+                verb,
+                path,
+                group: Group::Writes,
+                access,
+            })
+        };
+        let organization = Access::needs(ScopeFrom::Organization, MOVE);
+        let folder = Access::needs(ScopeFrom::Folder, MOVE);
+        let project = Access::project(MOVE);
+        assert!(lacks(Verb::Post, "/v1/orgs/{org}", organization));
+        assert!(lacks(Verb::Post, "/v1/orgs/{org}/folders/{folder}", folder));
+        assert!(lacks(Verb::Post, PROJECT, project));
+        assert!(lacks(
+            Verb::Post,
+            "/v1/operations/{id}",
+            Access::operation(MOVE)
+        ));
+        let listed = project.with_methods(&[(":move", MOVE)]);
+        assert!(!lacks(Verb::Post, PROJECT, listed));
+        // Another verb, and a create in one of the object's collections, have no custom method.
+        assert!(!lacks(Verb::Patch, PROJECT, project));
+        assert!(!lacks(Verb::Post, "/v1/orgs/{org}/projects", organization));
+    }
+
+    /// A tenant's token will be taken on a project's routes only: an organization's and a folder's
+    /// take the administrator's key alone until it is decided otherwise.
+    #[test]
+    fn the_credential_of_each_scope_known_answer() {
+        for (scope, want) in [
+            (ScopeFrom::Platform, Credential::Administrator),
+            (ScopeFrom::Organization, Credential::Administrator),
+            (ScopeFrom::Folder, Credential::Administrator),
+            (ScopeFrom::Operation, Credential::Administrator),
+            (ScopeFrom::Project, Credential::TenantOrAdministrator),
+        ] {
+            let route = Route {
+                verb: Verb::Get,
+                path: "/v1/x",
+                group: Group::Reads,
+                access: Access::needs(scope, Permission::ComputeInstancesGet),
+            };
+            assert_eq!(route.credential(), want, "{scope:?}");
+        }
+    }
+
+    /// N1 (#554): every route says what it asks of its caller. The routes that ask for no
+    /// permission are named here, one by one. The scope each other one declares is the one its path
+    /// is under, its path has the parameters that scope is read from, and the custom methods of a
+    /// path are told apart as their handler does.
+    #[test]
+    fn every_route_names_its_permission() {
+        let table = table();
+        let mut any_caller = Vec::new();
+        let mut used = std::collections::BTreeSet::new();
+        for r in table.routes() {
+            let needs = match r.access {
+                Access::AnyCaller => {
+                    any_caller.push((r.verb, r.path));
+                    continue;
+                }
+                Access::Needs(needs) => needs,
+            };
+            used.insert(needs.permission);
+            used.extend(needs.methods.iter().map(|(_, p)| *p));
+            let params: Vec<(String, String)> = r
+                .path
+                .split('/')
+                .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
+                .map(|name| (name.to_owned(), format!("a-{name}")))
+                .collect();
+            let want = if r.path.starts_with("/v1/platform/") {
+                Scope::Platform
+            } else if r.path == "/v1/orgs/{org}" || r.path == "/v1/orgs/{org}/projects" {
+                // The organization itself, and the collection of its projects.
+                Scope::Organization { org: "a-org" }
+            } else if r.path == "/v1/orgs/{org}/projects/{project}"
+                || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
+            {
+                Scope::Project {
+                    org: "a-org",
+                    project: "a-project",
+                }
+            } else {
+                assert_eq!(r.path, "/v1/operations/{id}", "a scope of its own");
+                Scope::Operation { id: "a-id" }
+            };
+            assert_eq!(needs.of(&params), Some((needs.permission, want)), "{r:?}");
+            // The permission's service agrees: `platform` for the platform's, and no other's.
+            let platform = needs.permission.name().starts_with("platform.");
+            assert_eq!(platform, want == Scope::Platform, "{r:?}");
+            for (suffix, permission) in needs.methods {
+                let mut params = params.clone();
+                params.last_mut().unwrap().1.push_str(suffix);
+                assert_eq!(needs.of(&params), Some((*permission, want)), "{r:?}");
+            }
+            // A path without the parameters its scope is read from gives no scope.
+            assert_eq!(needs.of(&[]).is_none(), want != Scope::Platform, "{r:?}");
+            assert!(!lacks_methods(r), "{r:?} lists no custom method");
+        }
+        assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
+        let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();
+        assert_eq!(used, all, "a permission that no route needs");
+    }
+
+    /// A custom method's suffix is in the path's last parameter, which can be the one its scope is
+    /// read from: the scope is the object's, never one named with the suffix, and the permission is
+    /// the method's. Only the last parameter is cut, once, and only a method of the route: anything
+    /// else stays in the name, for the handler to refuse.
+    #[test]
+    fn a_custom_method_is_not_part_of_its_scope() {
+        const GET: Permission = Permission::ComputeInstancesGet;
+        const MOVE: Permission = Permission::ComputeInstancesUpdate;
+        let of = |scope, path: &[(&str, &str)]| {
+            let needs = Needs {
+                scope,
+                permission: GET,
+                methods: &[(":move", MOVE)],
+            };
+            let params: Vec<_> = path
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            needs.of(&params).map(|(p, s)| (p, s.to_string()))
+        };
+        use ScopeFrom::{Folder, Operation, Organization, Project};
+        for (scope, last, permission, want) in [
+            (Organization, ("org", "acme"), GET, "orgs/acme"),
+            (Organization, ("org", "acme:move"), MOVE, "orgs/acme"),
+            (
+                Folder,
+                ("folder", "eng:move"),
+                MOVE,
+                "orgs/acme/folders/eng",
+            ),
+            (Project, ("project", "web"), GET, "orgs/acme/projects/web"),
+            (
+                Project,
+                ("project", "web:move"),
+                MOVE,
+                "orgs/acme/projects/web",
+            ),
+            (
+                Project,
+                ("project", "web:other"),
+                GET,
+                "orgs/acme/projects/web:other",
+            ),
+            (
+                Project,
+                ("project", "web:move:move"),
+                MOVE,
+                "orgs/acme/projects/web:move",
+            ),
+            (Operation, ("id", "7:move"), MOVE, "operations/7"),
+        ] {
+            let path = [("org", "acme"), last];
+            let path = if last.0 == "org" {
+                &path[1..]
+            } else {
+                &path[..]
+            };
+            assert_eq!(
+                of(scope, path),
+                Some((permission, want.to_owned())),
+                "{path:?}"
+            );
+        }
+        // The scope is read from a parameter before the last: it is not cut.
+        let path = [
+            ("org", "acme"),
+            ("project", "web:move"),
+            ("instance", "vm:move"),
+        ];
+        let want = "orgs/acme/projects/web:move".to_owned();
+        assert_eq!(of(Project, &path), Some((MOVE, want)));
+        // A path without the parameters its scope is read from gives no scope.
+        assert_eq!(of(Organization, &[("folder", "eng")]), None);
+        assert_eq!(of(Folder, &[("org", "acme")]), None);
+        assert_eq!(of(Folder, &[("folder", "eng")]), None);
+    }
+
+    /// The routes and what each asks, all of them: the method, the path (a custom method's own
+    /// suffix after it) and the permission. A route added, taken away, or given another permission
+    /// changes this list.
+    #[test]
+    fn the_routes_permissions_known_answer() {
+        const KNOWN: &str = "\
+GET /v1/orgs/{org}/projects/{project}/instances compute.instances.list
+POST /v1/orgs/{org}/projects/{project}/instances compute.instances.create
+GET /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.get
+PATCH /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.update
+DELETE /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.delete
+GET /v1/orgs/{org}/projects/{project}/instances/{instance}/console compute.instances.openConsole
+GET /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput compute.instances.readConsoleOutput
+GET /v1/orgs/{org}/projects/{project}/images compute.images.list
+POST /v1/orgs/{org}/projects/{project}/images compute.images.create
+GET /v1/orgs/{org}/projects/{project}/images/{image} compute.images.get
+PATCH /v1/orgs/{org}/projects/{project}/images/{image} compute.images.update
+DELETE /v1/orgs/{org}/projects/{project}/images/{image} compute.images.delete
+GET /v1/orgs/{org}/projects/{project}/images/{image}/upload compute.images.upload
+PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part} compute.images.upload
+POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.images.upload
+GET /v1/orgs/{org}/projects/{project}/volumes storage.volumes.list
+POST /v1/orgs/{org}/projects/{project}/volumes storage.volumes.create
+GET /v1/orgs/{org}/projects/{project}/volumes/{volume} storage.volumes.get
+PATCH /v1/orgs/{org}/projects/{project}/volumes/{volume} storage.volumes.update
+DELETE /v1/orgs/{org}/projects/{project}/volumes/{volume} storage.volumes.delete
+GET /v1/orgs/{org}/projects/{project}/networks network.networks.list
+POST /v1/orgs/{org}/projects/{project}/networks network.networks.create
+GET /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.get
+PATCH /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.update
+DELETE /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.delete
+GET /v1/platform/organizations platform.organizations.list
+POST /v1/platform/organizations platform.organizations.create
+GET /v1/platform/organizations/{org} platform.organizations.get
+GET /v1/orgs/{org} tenancy.organizations.get
+PATCH /v1/orgs/{org} tenancy.organizations.update
+GET /v1/orgs/{org}/projects tenancy.projects.list
+POST /v1/orgs/{org}/projects tenancy.projects.create
+GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
+PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
+GET /v1/version any-caller
+GET /v1/operations/{id} ops.operations.get
+GET /v1/platform/nodes platform.nodes.list
+GET /v1/platform/nodes/{node} platform.nodes.get
+PATCH /v1/platform/nodes/{node} platform.nodes.update
+DELETE /v1/platform/nodes/{node} platform.nodes.delete
+POST /v1/platform/nodes/{node} platform.nodes.createRenewalToken
+POST /v1/platform/nodes/{node}:withdrawForce platform.nodes.withdrawForce
+POST /v1/platform/nodes/{node}:forceRemoveRole platform.nodes.forceRemoveRole
+GET /v1/platform/members platform.members.list
+POST /v1/platform/members/{node} platform.members.renew
+POST /v1/platform/members/{node}:forget platform.members.forget
+GET /v1/platform/roleRemovals platform.roleRemovals.list
+GET /v1/platform/joinTokens platform.joinTokens.list
+POST /v1/platform/joinTokens platform.joinTokens.create
+GET /v1/platform/joinTokens/{id} platform.joinTokens.get
+DELETE /v1/platform/joinTokens/{id} platform.joinTokens.delete
+GET /v1/platform/nodeRegistrations platform.nodeRegistrations.list
+POST /v1/platform/nodeRegistrations platform.nodeRegistrations.create
+GET /v1/platform/nodeRegistrations/{node} platform.nodeRegistrations.get
+DELETE /v1/platform/nodeRegistrations/{node} platform.nodeRegistrations.delete
+GET /v1/platform/settings/tpm platform.tpmSettings.get
+PUT /v1/platform/settings/tpm platform.tpmSettings.update
+GET /v1/platform/settings/level platform.levelSettings.get
+PUT /v1/platform/settings/level platform.levelSettings.update
+GET /v1/platform/settings/boot platform.bootSettings.get
+PUT /v1/platform/settings/boot platform.bootSettings.update
+GET /v1/platform/settings/nodestreams platform.nodeStreamsSettings.get
+PUT /v1/platform/settings/nodestreams platform.nodeStreamsSettings.update
+GET /v1/platform/settings/newnodes platform.newNodesSettings.get
+PUT /v1/platform/settings/newnodes platform.newNodesSettings.update
+GET /v1/platform/settings/nodewrites platform.nodeWritesSettings.get
+PUT /v1/platform/settings/nodewrites platform.nodeWritesSettings.update
+GET /v1/platform/settings/images platform.imageSettings.get
+PUT /v1/platform/settings/images platform.imageSettings.update
+GET /v1/platform/backup platform.backup.download
+GET /v1/platform/adminKeys platform.adminKeys.list
+POST /v1/platform/adminKeys platform.adminKeys.create
+DELETE /v1/platform/adminKeys/{name} platform.adminKeys.delete
+GET /v1/platform/storagePools platform.storagePools.list
+POST /v1/platform/storagePools platform.storagePools.create
+GET /v1/platform/storagePools/{pool} platform.storagePools.get
+PATCH /v1/platform/storagePools/{pool} platform.storagePools.update
+DELETE /v1/platform/storagePools/{pool} platform.storagePools.delete
+GET /v1/platform/volumeTypes platform.volumeTypes.list
+POST /v1/platform/volumeTypes platform.volumeTypes.create
+GET /v1/platform/volumeTypes/{type} platform.volumeTypes.get
+PATCH /v1/platform/volumeTypes/{type} platform.volumeTypes.update
+DELETE /v1/platform/volumeTypes/{type} platform.volumeTypes.delete
+GET /v1/platform/hostNetworks platform.hostNetworks.list
+POST /v1/platform/hostNetworks platform.hostNetworks.create
+GET /v1/platform/hostNetworks/{network} platform.hostNetworks.get
+PATCH /v1/platform/hostNetworks/{network} platform.hostNetworks.update
+DELETE /v1/platform/hostNetworks/{network} platform.hostNetworks.delete
+GET /v1/platform/providerNetworks platform.providerNetworks.list
+POST /v1/platform/providerNetworks platform.providerNetworks.create
+GET /v1/platform/providerNetworks/{network} platform.providerNetworks.get
+PATCH /v1/platform/providerNetworks/{network} platform.providerNetworks.update
+DELETE /v1/platform/providerNetworks/{network} platform.providerNetworks.delete
+GET /v1/platform/images platform.images.list
+POST /v1/platform/images platform.images.create
+GET /v1/platform/images/{image} platform.images.get
+PATCH /v1/platform/images/{image} platform.images.update
+DELETE /v1/platform/images/{image} platform.images.delete
+GET /v1/platform/images/{image}/upload platform.images.upload
+PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.upload
+POST /v1/platform/images/{image}/upload:finish platform.images.upload
+";
+        let mut found = Vec::new();
+        for r in table().routes() {
+            let (verb, path) = (r.verb.method(), r.path);
+            match r.access {
+                Access::AnyCaller => found.push(format!("{verb} {path} any-caller")),
+                Access::Needs(needs) => {
+                    found.push(format!("{verb} {path} {}", needs.permission));
+                    for (suffix, permission) in needs.methods {
+                        found.push(format!("{verb} {path}{suffix} {permission}"));
+                    }
+                }
+            }
+        }
+        found.sort();
+        let mut known: Vec<_> = KNOWN.lines().collect();
+        known.sort_unstable();
+        assert_eq!(found, known);
     }
 
     /// Where a request is served: here when this controller leads or the route is the version;

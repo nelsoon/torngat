@@ -7,6 +7,9 @@
 //! Security rules enforced here (see docs/SECURITY-NOTES.md):
 //! - every request is authenticated before routing: the key its connection's client proved in the
 //!   TLS handshake must be one of the administrator keys the store keeps ([`admin_keys`]);
+//! - every route names the permission it needs and the scope it is asked on, or says that any
+//!   authenticated caller may call it ([`routes::Access`]), checked before its handler runs and
+//!   before the body is read ([`auth::gate`]);
 //! - every route has a group, which says where it is served ([`routes`]): on a controller that
 //!   does not lead, the administrator is sent to the leader (`307`) before the body is read;
 //! - server-set fields in request bodies are ignored;
@@ -41,6 +44,7 @@ pub mod revision;
 pub mod routes;
 mod settings;
 mod storage;
+mod tenancy;
 #[cfg(feature = "test-util")]
 pub mod testing;
 
@@ -58,6 +62,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
+use torngat_iam::{AllowEvery, Evaluator};
 use tower::ServiceExt;
 
 pub use auth::ClientKey;
@@ -130,27 +135,34 @@ async fn not_found() -> ApiError {
     ApiError::NotFound("resource".into())
 }
 
-/// Builds the HTTP router: every route of [`routes`], each request authenticated first and then
-/// served here or sent to the leader ([`auth::require_admin`]).
+/// Builds the HTTP router: every route of [`routes`], each request through the gate first and then
+/// served here or sent to the leader ([`auth::gate`]).
 pub fn router(state: AppState) -> Router {
+    router_with(state, Arc::new(AllowEvery))
+}
+
+/// [`router`], its permissions decided by `evaluator`.
+pub(crate) fn router_with(state: AppState, evaluator: Arc<dyn Evaluator>) -> Router {
     let (routes, table) = routes::all();
     let gate = Gate {
         state: state.clone(),
         table: Arc::new(table),
+        evaluator,
     };
     routes
         // Unknown paths go through authentication too, so they cannot be used to probe the API.
         .fallback(not_found)
-        .layer(middleware::from_fn_with_state(gate, auth::require_admin))
+        .layer(middleware::from_fn_with_state(gate, auth::gate))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
 }
 
-/// What [`auth::require_admin`] needs: the state, and the routes' groups.
+/// What [`auth::gate`] needs: the state, the routes with what each asks, and who decides.
 #[derive(Clone, Debug)]
 pub struct Gate {
     state: AppState,
     table: Arc<routes::Table>,
+    evaluator: Arc<dyn Evaluator>,
 }
 
 #[derive(Debug, thiserror::Error)]

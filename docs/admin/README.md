@@ -12,7 +12,8 @@ Torngat is pre-alpha: do not run untrusted tenants or data you cannot lose on it
 8. [Back up and restore the cluster](backup.md)
 9. [The command-line client](cli.md)
 10. [Troubleshooting](troubleshooting.md)
-11. [Terms](terms.md): the words this guide uses, and what each means
+11. [Organizations and projects](organizations.md): who the platform is for, by hand or from a billing program
+12. [Terms](terms.md): the words this guide uses, and what each means
 
 ## The things to remember
 

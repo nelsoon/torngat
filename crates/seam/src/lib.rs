@@ -213,6 +213,7 @@ pub const SERVING_READS: List = List {
         "platform/storagepools",
         "platform/synchistory",
         "platform/volumetypes",
+        "tenancy",
     ],
     but: &["platform/settings/admintoken", "platform/settings/tpmroots"],
 };
@@ -238,6 +239,7 @@ pub const SERVING_WRITES: List = List {
         "platform/storagepools",
         "platform/synchistory",
         "platform/volumetypes",
+        "tenancy",
     ],
     but: &[
         "platform/settings/adminkeys",
