@@ -81,7 +81,7 @@ pub struct NodeFacts {
 /// A role binding as it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredBinding {
-    /// The id in its key, for the log: there also when the rest cannot be read.
+    /// The id in its key, which revokes it: there also when the rest cannot be read.
     pub id: String,
     /// `None`: it does not decode.
     pub binding: Option<RoleBinding>,
@@ -197,7 +197,9 @@ pub fn standing(
         return Some(NotApplied::Unreadable);
     };
     let provider_uid = spec.principal.provider_uid.unwrap_or_default();
-    if metadata.uid.is_nil()
+    // Under another id than its own, it would go on giving once the id it states is revoked.
+    if stored.id != metadata.uid.to_string()
+        || metadata.uid.is_nil()
         || metadata.node != on.node
         || metadata.node_uid.is_some() == (on.node == Node::Platform {})
         || metadata.node_uid.is_some_and(|u| u.is_nil())

@@ -442,13 +442,15 @@ fn a_damaged_grant_gives_nothing_and_stops_no_other() {
                     .bindings
                     .iter_mut()
                     .find(|b| b.id == uid(200).to_string());
+                let grant = grant.unwrap();
                 if is_damaged {
-                    damage(grant.unwrap());
+                    damage(grant);
                 }
+                let key = grant.id.clone();
                 let told: Vec<_> = damaged(&catalogue, &facts)
                     .map(|(node, id, why)| (node.clone(), id.to_owned(), why))
                     .collect();
-                let want = is_damaged.then(|| (on.clone(), uid(200).to_string(), why));
+                let want = is_damaged.then(|| (on.clone(), key, why));
                 assert_eq!(told, Vec::from_iter(want), "damage {n} on {on}");
                 let got = decide(&catalogue, &facts, &who(id), p, scope(asked)).unwrap();
                 matches!(got, Outcome::Allow { .. })

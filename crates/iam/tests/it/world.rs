@@ -94,10 +94,11 @@ fn of(stored: &mut StoredBinding) -> &mut RoleBinding {
 }
 
 /// What can be wrong with a stored binding, on any node, and what is said of it.
-pub const DAMAGES: [(Damage, NotApplied); 10] = [
+pub const DAMAGES: [(Damage, NotApplied); 11] = [
     (|s| s.binding = None, NotApplied::Unreadable),
     (|s| of(s).spec.role = role("robot"), NotApplied::UnknownRole),
-    (|s| of(s).metadata.uid = uid(0), NotApplied::Unreadable),
+    // Another id than the one in its key.
+    (|s| of(s).metadata.uid = uid(1), NotApplied::Unreadable),
     // The platform has no uid, and every other node has one.
     (
         |s| {
@@ -133,6 +134,13 @@ pub const DAMAGES: [(Damage, NotApplied); 10] = [
         NotApplied::Unreadable,
     ),
     (|s| of(s).spec.principal.id.clear(), NotApplied::Unreadable),
+    (
+        |s| {
+            s.id = uid(0).to_string();
+            of(s).metadata.uid = uid(0);
+        },
+        NotApplied::Unreadable,
+    ),
 ];
 
 #[derive(Debug, Clone, Default)]
