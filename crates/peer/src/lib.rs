@@ -7,10 +7,11 @@
 //!
 //! - [`network::PeerNetwork`]: the store's Raft network over this transport (the dialer side).
 //! - [`listen::PeerListener`]: the peer listener. Before TLS it takes connections only from the
-//!   address of a member, and at most [`Limits::handshakes`] handshakes at once (at most
-//!   [`Limits::handshakes_per_address`] from one address), each within
-//!   [`Limits::handshake_timeout`]: the listener's key (the member key, a file, since #144 S1-3; a
-//!   TPM key if #223 puts it back in hardware) signs before the client has shown its certificate.
+//!   address of a member, and at most [`Limits::handshakes_per_address`] handshakes at once from
+//!   each current member's (every other address it takes shares [`Limits::handshakes_shared`]),
+//!   each within [`Limits::handshake_timeout`] and on a blocking thread: the listener's key (the
+//!   member key, a file, since #144 S1-3; a TPM key if #223 puts it back in hardware) signs before
+//!   the client has shown its certificate.
 //!   It closes an established connection once no call of it would be taken, and at
 //!   [`Limits::connection_age`]; the dialer replaces its own at [`DIAL_CONNECTION_AGE`].
 //! - [`auth::Authority`]: the authorization of every call on the listener, before its body is
@@ -242,9 +243,10 @@ pub const SNAPSHOT_IDLE: Duration = Duration::from_secs(10);
 /// the larger of [`SNAPSHOT_IDLE`] and `n` / this (64 s at [`MAX_SNAPSHOT_BYTES`]), so that a slow
 /// sender cannot hold the one receiving slot.
 pub const MIN_SNAPSHOT_RATE: u64 = 4 << 20;
-/// TLS handshakes in progress at once on the peer listener (more connections are closed at
-/// once). Proposed (design §2.13), to confirm.
-pub const MAX_HANDSHAKES: usize = 16;
+/// TLS handshakes in progress at once on the peer listener from every address it takes that is no
+/// current member's, together: former members' (on a voter's listener), a named or an introduced
+/// leader's. More connections are closed at once (#205 205-C, owner's decision Q476 b).
+pub const MAX_HANDSHAKES_SHARED: usize = 4;
 /// How long one TLS handshake on the peer listener may take, from the TCP connection on.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request of a unary call (all but a snapshot transfer) may take to arrive whole,
@@ -303,10 +305,11 @@ pub const CONNECTION_AGE_GRACE: Duration = Duration::from_secs(90);
 /// for a call on it to be refused as removed (it could not connect again there to hear it): past
 /// it, without such a call, it is closed at the next check (Q461 c, owner's decision).
 pub const REMOVED_GRACE: Duration = Duration::from_secs(60);
-/// TLS handshakes in progress at once from one address on the peer listener, among its
-/// [`MAX_HANDSHAKES`]: an honest member has at most a kept connection, its replacement, a probe
-/// and one meeting call in a handshake at once. One address taken on the segment then holds 4
-/// places, not 16 (#205 item 8a, P205-Q7 a).
+/// TLS handshakes in progress at once on the peer listener from the address of a current member,
+/// which no other address can take: an honest member has at most a kept connection, its
+/// replacement, a probe and one meeting call in a handshake at once. In all, at most this for each
+/// current member's address and [`MAX_HANDSHAKES_SHARED`], each on a blocking thread (#205 item 8a,
+/// P205-Q7 a; 205-C, owner's decision Q476 b).
 pub const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
 /// `age` ±10%, by `sample` (any `u64`, evenly drawn): from 0.9 × `age` at 0 to 1.1 × `age` at
 /// `u64::MAX`.
@@ -348,7 +351,6 @@ pub struct Limits {
     pub snapshots_receiving: usize,
     pub snapshot_idle: Duration,
     pub min_snapshot_rate: u64,
-    pub handshakes: usize,
     pub handshake_timeout: Duration,
     pub request_timeout: Duration,
     pub in_flight_per_member: usize,
@@ -357,6 +359,7 @@ pub struct Limits {
     pub connections: usize,
     pub streams_per_connection: u32,
     pub handshakes_per_address: usize,
+    pub handshakes_shared: usize,
     /// How often the listener sweeps its connections (at least 10 ms: 0 is taken as that).
     pub connection_check: Duration,
     pub connection_age: Duration,
@@ -374,7 +377,6 @@ impl Limits {
         snapshots_receiving: MAX_SNAPSHOTS_RECEIVING,
         snapshot_idle: SNAPSHOT_IDLE,
         min_snapshot_rate: MIN_SNAPSHOT_RATE,
-        handshakes: MAX_HANDSHAKES,
         handshake_timeout: HANDSHAKE_TIMEOUT,
         request_timeout: REQUEST_TIMEOUT,
         in_flight_per_member: MAX_IN_FLIGHT_PER_MEMBER,
@@ -383,6 +385,7 @@ impl Limits {
         connections: MAX_CONNECTIONS,
         streams_per_connection: MAX_STREAMS_PER_CONNECTION,
         handshakes_per_address: MAX_HANDSHAKES_PER_ADDRESS,
+        handshakes_shared: MAX_HANDSHAKES_SHARED,
         connection_check: CONNECTION_CHECK_EVERY,
         connection_age: MAX_CONNECTION_AGE,
         connection_age_grace: CONNECTION_AGE_GRACE,

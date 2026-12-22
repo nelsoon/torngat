@@ -74,7 +74,8 @@ fn the_bounds_are_pinned() {
     assert_eq!(MAX_SNAPSHOTS_RECEIVING, 1);
     assert_eq!(SNAPSHOT_IDLE, Duration::from_secs(10));
     assert_eq!(MIN_SNAPSHOT_RATE, 4 << 20);
-    assert_eq!(MAX_HANDSHAKES, 16);
+    assert_eq!(MAX_HANDSHAKES_SHARED, 4);
+    assert_eq!(Limits::DEFAULT.handshakes_shared, MAX_HANDSHAKES_SHARED);
     assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
     assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(10));
     assert_eq!(MAX_IN_FLIGHT_PER_MEMBER, 8);
@@ -113,7 +114,13 @@ fn the_bounds_are_pinned() {
                 .unsigned_abs()
                 / 3
     );
-    const { assert!(MAX_HANDSHAKES_PER_ADDRESS < MAX_HANDSHAKES) };
+    // Each handshake holds a blocking thread: with as many members as a membership may have, they
+    // leave about half of the 512 tokio gives a runtime by default to the store's reads and writes.
+    const {
+        let threads = MAX_HANDSHAKES_PER_ADDRESS * crate::append::MAX_MEMBERSHIP_NODES
+            + MAX_HANDSHAKES_SHARED;
+        assert!(threads == 260);
+    };
     assert_eq!(MAX_TERM_JUMP, 1 << 20);
     assert_eq!(Limits::DEFAULT.term_jump, MAX_TERM_JUMP);
     // The largest append the store makes fits, in its MessagePack form (a byte vector at up to

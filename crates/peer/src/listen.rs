@@ -5,13 +5,23 @@
 //! listener's key, the member key, a file, since #144 S1-3; a TPM key if #223 puts it back in
 //! hardware, which would sign in each full handshake before the client has shown its certificate,
 //! about ten a second; on a voter's listener also from the address of a removed record, while its
-//! roster allows it: [`crate::Wired::controller_listener`]), and only while fewer than
-//! [`Limits::handshakes`] handshakes are in progress, of which at most
-//! [`Limits::handshakes_per_address`] from one address (more connections are closed at once), each
-//! within [`Limits::handshake_timeout`]; former addresses share those places. The
-//! address of a leader introduced to this replica (#141, [`crate::leader`]; or, on a joining
-//! replica with no data, by the leader it was named, #404) also reaches the handshake while it is
-//! held, sharing those places. A connection closed for its address is logged at debug, but at warn
+//! roster allows it: [`crate::Wired::controller_listener`]), and only while a handshake place is
+//! left for it (more connections are closed at once): each current member's address has
+//! [`Limits::handshakes_per_address`] of its own (members at one address share them), and every
+//! other address taken shares [`Limits::handshakes_shared`]: a former member's, a named leader's,
+//! and that of a leader introduced to this replica (#141, [`crate::leader`]; or, on a joining
+//! replica with no data, by the leader it was named, #404), while it is held. So nobody at another
+//! address keeps a member from reconnecting (Q476 b). A place is judged when the connection is
+//! taken and kept to the handshake's end: a member removed meanwhile holds its own for that long,
+//! beside what it takes of the shared ones.
+//!
+//! Each handshake ends within [`Limits::handshake_timeout`] of its connection, or once the server
+//! has gone, and runs on a blocking thread: the key signs inside it, without yielding, and a slow
+//! key (a TPM's) would hold the runtime's workers, which serve Raft (Q469 b). A signature cannot be
+//! cut: one that hangs holds its thread and its place until it returns, so there are never more
+//! threads than places. The accept loop waits for none of it, nor does the listener's stop.
+//!
+//! A connection closed for its address is logged at debug, but at warn
 //! (once a minute for the listener) while the listener still takes a named leader: a joining member
 //! that refuses its leader is otherwise silent.
 //! Connections done and not yet taken by the server count as in progress. After TLS, a connection
@@ -52,7 +62,7 @@ use torngat_proto::peer::v1::election_server::ElectionServer;
 use torngat_proto::peer::v1::replication_server::ReplicationServer;
 use torngat_proto::peer::v1::snapshot_server::SnapshotServer;
 
-use crate::auth::{Authority, Gate, Keeps, Refusal};
+use crate::auth::{Authority, Gate, Keeps, Refusal, Source};
 use crate::conn::{Connections, Counted};
 use crate::service::{Answers, ClusterService, PeerService};
 use crate::{
@@ -277,9 +287,9 @@ fn http2_limits<L>(server: tonic::transport::Server<L>) -> tonic::transport::Ser
         .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
 }
 
-/// The TLS connections made on `listener`: only from members' addresses, at most
-/// `limits.handshakes` handshakes at once (`limits.handshakes_per_address` from one address), each
-/// within `limits.handshake_timeout`, kept only within the caps on established connections and
+/// The TLS connections made on `listener`: only from members' addresses, each while a handshake
+/// place is left for it ([`Places`]), on a blocking thread and within
+/// `limits.handshake_timeout`, kept only within the caps on established connections and
 /// while the listener's check keeps them ([`check_connections`]).
 fn incoming(
     listener: TcpListener,
@@ -291,13 +301,13 @@ fn incoming(
 ) -> impl tokio_stream::Stream<Item = Result<Counted, std::io::Error>> + Send + 'static {
     use tokio_stream::StreamExt;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let permits = Arc::new(tokio::sync::Semaphore::new(limits.handshakes));
-    let (tx, rx) = tokio::sync::mpsc::channel(limits.handshakes.max(1));
+    // Connections done wait here for the server, or hold their task until there is room.
+    let (tx, rx) = tokio::sync::mpsc::channel(limits.handshakes_per_address.max(1));
     let connections = Arc::new(Connections::new(
         limits.connections_per_member,
         limits.connections,
     ));
-    let by_address = Arc::new(Mutex::new(HashMap::new()));
+    let handshaking = Arc::new(Mutex::new(HashMap::new()));
     let log = LogLimit::default();
     tokio::spawn(check_connections(
         tx.clone(),
@@ -325,7 +335,7 @@ fn incoming(
                 }
             };
             // Before anything is read or signed.
-            if !authority.admits_source(peer.ip()) {
+            let Some(source) = authority.source(peer.ip()) else {
                 Stats::count(&stats.refused_source);
                 match source_line(authority.joining(), &log) {
                     SourceLine::Warn(held) => tracing::warn!(
@@ -340,20 +350,20 @@ fn incoming(
                     }
                 }
                 continue;
-            }
-            let Some(from) =
-                Handshaking::take(&by_address, peer.ip(), limits.handshakes_per_address)
-            else {
+            };
+            let (places, max) = match source {
+                Source::Member => (
+                    Places::Address(peer.ip().to_canonical()),
+                    limits.handshakes_per_address,
+                ),
+                Source::Other => (Places::Shared, limits.handshakes_shared),
+            };
+            let Some(permit) = Handshaking::take(&handshaking, places, max) else {
                 Stats::count(&stats.shed);
-                tracing::debug!(%peer, "too many peer handshakes in progress from one address: connection closed");
+                tracing::debug!(%peer, ?places, "too many peer handshakes in progress: connection closed");
                 continue;
             };
-            let Ok(permit) = permits.clone().try_acquire_owned() else {
-                Stats::count(&stats.shed);
-                tracing::debug!(%peer, "too many peer handshakes in progress: connection closed");
-                continue;
-            };
-            let permit = (permit, from);
+            let deadline = tokio::time::Instant::now() + limits.handshake_timeout;
             if let Err(e) = tcp.set_nodelay(true) {
                 tracing::debug!(%peer, error = %e, "cannot set TCP_NODELAY");
             }
@@ -361,9 +371,15 @@ fn incoming(
             let tx = tx.clone();
             let stats = stats.clone();
             let connections = connections.clone();
+            // The task starts the thread, not this loop: tokio panics when the system gives it none.
             tokio::spawn(async move {
-                match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(tcp)).await {
-                    Ok(Ok(s)) => {
+                let ended = handshake(tcp, acceptor, deadline, tx.clone(), stats.clone(), permit);
+                let Some((tls, permit)) = ended.await else {
+                    tracing::debug!(%peer, "peer TLS handshake timed out, or its server has gone");
+                    return;
+                };
+                match tls {
+                    Ok(s) => {
                         let kind = s.get_ref().1.handshake_kind();
                         Stats::count(if kind == Some(HandshakeKind::Resumed) {
                             &stats.resumed_handshakes
@@ -378,7 +394,7 @@ fn incoming(
                         // The permit goes with the connection, until the server takes it.
                         let _ = tx.send((Counted::new(s, place), permit)).await;
                     }
-                    Ok(Err(e)) => {
+                    Err(e) => {
                         tracing::debug!(%peer, error = %e, "peer TLS handshake failed");
                         // The error first, then the count (Release): whoever sees the count
                         // (Acquire) reads this error, not the one before it (#139).
@@ -387,10 +403,6 @@ fn incoming(
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
                         stats.handshakes_failed.fetch_add(1, Ordering::Release);
-                    }
-                    Err(_) => {
-                        Stats::count(&stats.handshakes_timed_out);
-                        tracing::debug!(%peer, "peer TLS handshake timed out");
                     }
                 }
             });
@@ -401,6 +413,38 @@ fn incoming(
         drop(permit);
         Ok(s)
     })
+}
+
+/// The TLS handshake of `tcp` on a blocking thread, which holds `permit` to its end, whatever its
+/// deadline: a signature that hangs keeps its place. `None` when it timed out (counted), when the
+/// server has gone (`server` closed: the thread ends then, not at the deadline) or when it panicked.
+async fn handshake<T: Send + 'static>(
+    tcp: TcpStream,
+    acceptor: tokio_rustls::TlsAcceptor,
+    deadline: tokio::time::Instant,
+    server: tokio::sync::mpsc::Sender<T>,
+    stats: Arc<Stats>,
+    permit: Handshaking,
+) -> Option<(std::io::Result<TlsStream<TcpStream>>, Handshaking)> {
+    let rt = tokio::runtime::Handle::current();
+    let thread = tokio::task::spawn_blocking(move || {
+        let tls = rt.block_on(async {
+            let mut accept = std::pin::pin!(acceptor.accept(tcp));
+            tokio::select! {
+                biased;
+                () = server.closed() => None,
+                tls = tokio::time::timeout_at(deadline, accept.as_mut()) => {
+                    if tls.is_err() {
+                        // Counted, then closed: `accept` holds the connection.
+                        Stats::count(&stats.handshakes_timed_out);
+                    }
+                    tls.ok()
+                }
+            }
+        });
+        tls.map(|tls| (tls, permit))
+    });
+    thread.await.ok().flatten()
 }
 
 /// How a connection closed for its source address is logged ([`source_line`]).
@@ -431,45 +475,50 @@ fn place(s: &TlsStream<TcpStream>, connections: &Connections) -> Option<crate::c
     connections.take(node, certs.to_vec())
 }
 
-/// A handshake in progress from one address (in its canonical form, as `members::same_ip`
-/// compares them), counted until dropped with its permit.
+/// Whose handshake places a connection takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Places {
+    /// Those of a current member's address, in its canonical form (as `members::same_ip` compares
+    /// addresses).
+    Address(IpAddr),
+    /// Those shared by every other address taken.
+    Shared,
+}
+
+/// A handshake in progress, counted in its places until dropped.
 #[derive(Debug)]
 struct Handshaking {
-    ip: IpAddr,
-    by_address: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    places: Places,
+    taken: Arc<Mutex<HashMap<Places, usize>>>,
 }
 
 impl Handshaking {
-    /// A place for a handshake from `ip`, if it has fewer than `max` in progress.
+    /// One of `places`, if fewer than `max` of them are taken.
     fn take(
-        by_address: &Arc<Mutex<HashMap<IpAddr, usize>>>,
-        ip: IpAddr,
+        taken: &Arc<Mutex<HashMap<Places, usize>>>,
+        places: Places,
         max: usize,
     ) -> Option<Self> {
-        let ip = ip.to_canonical();
-        let mut m = by_address.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = m.entry(ip).or_insert(0);
+        let mut m = taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = m.entry(places).or_insert(0);
         if *n >= max {
             return None;
         }
         *n += 1;
         Some(Self {
-            ip,
-            by_address: by_address.clone(),
+            places,
+            taken: taken.clone(),
         })
     }
 }
 
 impl Drop for Handshaking {
     fn drop(&mut self) {
-        let mut m = self
-            .by_address
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(n) = m.get_mut(&self.ip) {
+        let mut m = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = m.get_mut(&self.places) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                m.remove(&self.ip);
+                m.remove(&self.places);
             }
         }
     }

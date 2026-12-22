@@ -31,7 +31,7 @@ fn handshakes(c: &Cluster, id: NodeId) -> u64 {
 
 /// [`solo`] on a voter's listener (`Wired::controller_listener`'s authority): it also takes the
 /// address of a removed record (Q10-2 a′).
-async fn voter_solo(limits: Limits) -> Cluster {
+pub(super) async fn voter_solo(limits: Limits) -> Cluster {
     let mut c = Cluster::new();
     c.limits = limits;
     c.formers = true;
