@@ -254,9 +254,10 @@ impl OverSocket {
 }
 
 /// The liveness stream's times for tests: batches every 20 ms, a reader that calls again 10 to
-/// 50 ms after a break; the bounds a running program has otherwise.
+/// 50 ms after a break and is given the table at once; the bounds a running program has otherwise.
 pub const HEARD_TIMING: crate::heard::Timing = crate::heard::Timing {
     batch_every: Duration::from_millis(20),
+    open_every: Duration::ZERO,
     backoff: (Duration::from_millis(10), Duration::from_millis(50)),
     ..crate::heard::TIMING
 };
@@ -273,6 +274,8 @@ pub struct HeardOverSocket {
     dir: PathBuf,
     /// Its stop, and its task.
     running: Option<(oneshot::Sender<()>, Served)>,
+    /// What the server last started knows of its calls.
+    calls: Option<tokio::sync::watch::Receiver<crate::heard::Calls>>,
     _root: tempfile::TempDir,
 }
 
@@ -302,6 +305,7 @@ impl HeardOverSocket {
             timing,
             dir,
             running: None,
+            calls: None,
             _root: root,
         }
     }
@@ -329,11 +333,17 @@ impl HeardOverSocket {
         let socket = Socket::bind_named(&self.dir, crate::heard::SOCKET_NAME, gid, uid).unwrap();
         let server = crate::heard::Server::new(self.table.clone(), self.shown.clone())
             .with_timing(self.timing);
+        self.calls = Some(server.calls());
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve(socket, async {
             let _ = stopped.await;
         }));
         self.running = Some((stop, task));
+    }
+
+    /// What the server last started knows of its calls.
+    pub fn calls(&self) -> tokio::sync::watch::Receiver<crate::heard::Calls> {
+        self.calls.clone().unwrap()
     }
 
     /// Stops it and waits until it ended: its call ends.
