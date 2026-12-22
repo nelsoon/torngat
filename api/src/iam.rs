@@ -91,10 +91,19 @@ impl fmt::Display for RoleName {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
-    Platform,
-    Organization { org: Name },
-    Folder { org: Name, folder: Name },
-    Project { org: Name, project: Name },
+    /// Braces, as serde lets a variant without them take any field.
+    Platform {},
+    Organization {
+        org: Name,
+    },
+    Folder {
+        org: Name,
+        folder: Name,
+    },
+    Project {
+        org: Name,
+        project: Name,
+    },
 }
 
 /// The kind of a [`Node`].
@@ -110,7 +119,7 @@ pub enum NodeKind {
 impl Node {
     pub fn kind(&self) -> NodeKind {
         match self {
-            Self::Platform => NodeKind::Platform,
+            Self::Platform {} => NodeKind::Platform,
             Self::Organization { .. } => NodeKind::Organization,
             Self::Folder { .. } => NodeKind::Folder,
             Self::Project { .. } => NodeKind::Project,
@@ -122,7 +131,7 @@ impl Node {
 impl fmt::Display for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Platform => f.write_str("platform"),
+            Self::Platform {} => f.write_str("platform"),
             Self::Organization { org } => write!(f, "orgs/{org}"),
             Self::Folder { org, folder } => write!(f, "orgs/{org}/folders/{folder}"),
             Self::Project { org, project } => write!(f, "orgs/{org}/projects/{project}"),
@@ -203,6 +212,7 @@ pub enum Origin {
 
 /// What the server says of a role binding. All of it is server-set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoleBindingMeta {
     /// The binding's id, in paths too. Never used again.
     pub uid: Uuid,
@@ -247,6 +257,7 @@ pub struct RoleBindingStatus {
 /// One role, given to one user or group on one node. Not an [`crate::Object`]: it has no name, no
 /// labels, and can sit on a folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoleBinding {
     pub metadata: RoleBindingMeta,
     pub spec: RoleBindingSpec,
@@ -385,8 +396,8 @@ mod tests {
         );
     }
 
-    /// The binding as JSON. A field its spec, its principal or its node does not know is refused:
-    /// left out, a later release's condition would read as a binding without one.
+    /// The binding as JSON. A field that what is stored of it does not know is refused: left out, a
+    /// later release's condition would read as a binding without one.
     #[test]
     fn a_role_binding_refuses_what_it_does_not_know() {
         let known = json!({
@@ -411,10 +422,22 @@ mod tests {
         });
         let read: RoleBinding = serde_json::from_value(known.clone()).unwrap();
         assert_eq!(serde_json::to_value(&read).unwrap(), known);
-        for at in ["/spec", "/spec/principal", "/metadata/node"] {
-            let mut more = known.clone();
-            more.pointer_mut(at).unwrap()["until"] = json!("2027-01-01T00:00:00Z");
-            assert!(serde_json::from_value::<RoleBinding>(more).is_err(), "{at}");
+        let mut on_platform = known.clone();
+        on_platform["metadata"]["node"] = json!({"kind": "platform"});
+        for known in [&known, &on_platform] {
+            assert!(serde_json::from_value::<RoleBinding>(known.clone()).is_ok());
+            for at in [
+                "",
+                "/metadata",
+                "/metadata/node",
+                "/spec",
+                "/spec/principal",
+            ] {
+                let mut more = known.clone();
+                more.pointer_mut(at).unwrap()["until"] = json!("2027-01-01T00:00:00Z");
+                let read = serde_json::from_value::<RoleBinding>(more);
+                assert!(read.is_err(), "{at:?} of {known}");
+            }
         }
         for (at, unknown) in [
             ("/spec/principal/kind", "robot"),

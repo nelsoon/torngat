@@ -190,7 +190,7 @@ pub fn standing(
     let provider_uid = spec.principal.provider_uid.unwrap_or_default();
     if metadata.uid.is_nil()
         || metadata.node != on.node
-        || metadata.node_uid.is_some() == (on.node == Node::Platform)
+        || metadata.node_uid.is_some() == (on.node == Node::Platform {})
         || metadata.node_uid.is_some_and(|u| u.is_nil())
         || provider_uid.is_nil()
         || spec.principal.id.is_empty()
@@ -238,7 +238,7 @@ fn kind(scope: Scope<'_>) -> Option<NodeKind> {
 /// Whether `node` is the one `scope` names.
 fn is_at(node: &Node, scope: Scope<'_>) -> bool {
     match (node, scope) {
-        (Node::Platform, Scope::Platform) => true,
+        (Node::Platform {}, Scope::Platform) => true,
         (Node::Organization { org }, Scope::Organization { org: o }) => org.as_str() == o,
         (Node::Folder { org, folder }, Scope::Folder { org: o, folder: f }) => {
             (org.as_str(), folder.as_str()) == (o, f)
@@ -305,7 +305,7 @@ impl Question<'_> {
         }
         let root = self.root()?;
         let at_home = match user.owner {
-            Owner::Platform => root.node == Node::Platform,
+            Owner::Platform => root.node == Node::Platform {},
             Owner::Organization(uid) => root.uid() == Some(uid),
         };
         if !at_home {
@@ -346,14 +346,14 @@ impl Question<'_> {
             Some(_) => return Ok(false),
         }
         let to = &b.spec.principal;
-        let named = match to.kind {
-            PrincipalKind::User => to.id == user.id,
-            PrincipalKind::Group => user.groups.contains(&to.id),
-        };
         let role = self.catalogue.role(&b.spec.role);
-        Ok(named
-            && to.provider_uid == Some(user.provider_uid)
-            && role.is_some_and(|r| r.permissions.contains(&self.permission)))
+        // The groups last: a user can be in many.
+        Ok(to.provider_uid == Some(user.provider_uid)
+            && role.is_some_and(|r| r.permissions.contains(&self.permission))
+            && match to.kind {
+                PrincipalKind::User => to.id == user.id,
+                PrincipalKind::Group => user.groups.contains(&to.id),
+            })
     }
 
     /// The first node of the chain, once the chain is known to be the scope's: from the
@@ -377,7 +377,7 @@ impl Question<'_> {
             };
             whole &= n.state.is_none_or(|s| !s.uid.is_nil())
                 && match &n.node {
-                    Node::Platform => first && missing,
+                    Node::Platform {} => first && missing,
                     Node::Organization { .. } => first && n.parent.is_none(),
                     Node::Folder { org, folder } => below(org) && !folders.contains(&folder),
                     Node::Project { org, .. } => last && below(org),
@@ -395,7 +395,10 @@ impl Question<'_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use torngat_api::iam::{Origin, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus};
+
     use super::*;
 
     const READ: Permission = Permission::PlatformNodesGet;
@@ -406,32 +409,77 @@ mod tests {
     const FAILS: Refuses = |_| Err(Undecided::BrokenChain);
     const WRITES: Refuses = |q| Ok(!q.permission.name().ends_with(".get"));
 
-    /// Whether the administrator's key, which everything after these steps allows, is allowed.
-    fn key(
+    /// Whether a caller whom everything after these steps allows is allowed: the administrator's
+    /// key, and a user with a role that holds both permissions, who must get the same answer.
+    fn allowed(
         deny: &'static [Refuses],
         ceiling: &'static [Refuses],
         permission: Permission,
     ) -> Result<bool, Undecided> {
-        let outcome = Steps { deny, ceiling }.decide(&Question {
-            catalogue: &Catalogue::predefined(),
-            facts: &Facts::default(),
-            who: &Who::Key,
-            permission,
-            scope: Scope::Platform,
-        })?;
-        Ok(matches!(outcome, Outcome::Allow { .. }))
+        let (binding, provider_uid) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let ann = Who::User(User {
+            owner: Owner::Platform,
+            provider_uid,
+            id: "ann".into(),
+            groups: Vec::new(),
+        });
+        let grant = RoleBinding {
+            metadata: RoleBindingMeta {
+                uid: binding,
+                node: Node::Platform {},
+                node_uid: None,
+                create_time: time::OffsetDateTime::UNIX_EPOCH,
+                created_by: "laptop".into(),
+                origin: Origin::Direct,
+            },
+            spec: RoleBindingSpec {
+                role: RoleName::new("platform.admin").unwrap(),
+                principal: torngat_api::iam::Principal {
+                    kind: PrincipalKind::User,
+                    provider: Name::new("operators").unwrap(),
+                    provider_uid: Some(provider_uid),
+                    id: "ann".into(),
+                },
+            },
+            status: RoleBindingStatus::default(),
+        };
+        let facts = Facts {
+            chain: vec![NodeFacts {
+                node: Node::Platform {},
+                parent: None,
+                state: None,
+                bindings: vec![grant],
+            }],
+            providers: vec![Provider {
+                uid: provider_uid,
+                disabled: false,
+            }],
+        };
+        let ask = |who| {
+            let outcome = Steps { deny, ceiling }.decide(&Question {
+                catalogue: &Catalogue::predefined(),
+                facts: &facts,
+                who,
+                permission,
+                scope: Scope::Platform,
+            })?;
+            Ok(matches!(outcome, Outcome::Allow { .. }))
+        };
+        let (key, user) = (ask(&Who::Key), ask(&ann));
+        assert_eq!(key, user, "the key, and a user with a grant");
+        key
     }
 
     /// I15: a deny rule refuses what anything after it allows, the administrator's key included;
     /// one that cannot be decided allows nothing. This version has none.
     #[test]
     fn a_deny_wins_over_a_grant() {
-        assert_eq!(key(&[], &[], WRITE), Ok(true));
-        assert_eq!(key(&[NEVER], &[], WRITE), Ok(true));
-        assert_eq!(key(&[NEVER, ALWAYS], &[], WRITE), Ok(false));
-        assert_eq!(key(&[WRITES], &[], WRITE), Ok(false));
-        assert_eq!(key(&[WRITES], &[], READ), Ok(true));
-        assert_eq!(key(&[FAILS], &[], WRITE), Err(Undecided::BrokenChain));
+        assert_eq!(allowed(&[], &[], WRITE), Ok(true));
+        assert_eq!(allowed(&[NEVER], &[], WRITE), Ok(true));
+        assert_eq!(allowed(&[NEVER, ALWAYS], &[], WRITE), Ok(false));
+        assert_eq!(allowed(&[WRITES], &[], WRITE), Ok(false));
+        assert_eq!(allowed(&[WRITES], &[], READ), Ok(true));
+        assert_eq!(allowed(&[FAILS], &[], WRITE), Err(Undecided::BrokenChain));
         assert!(STEPS.deny.is_empty() && STEPS.ceiling.is_empty());
     }
 
@@ -439,9 +487,12 @@ mod tests {
     /// rules.
     #[test]
     fn a_ceiling_limits_whoever_uses_the_credential() {
-        assert_eq!(key(&[], &[WRITES], WRITE), Ok(false));
-        assert_eq!(key(&[], &[WRITES], READ), Ok(true));
-        assert_eq!(key(&[NEVER], &[FAILS], READ), Err(Undecided::BrokenChain));
-        assert_eq!(key(&[ALWAYS], &[FAILS], READ), Ok(false));
+        assert_eq!(allowed(&[], &[WRITES], WRITE), Ok(false));
+        assert_eq!(allowed(&[], &[WRITES], READ), Ok(true));
+        assert_eq!(
+            allowed(&[NEVER], &[FAILS], READ),
+            Err(Undecided::BrokenChain)
+        );
+        assert_eq!(allowed(&[ALWAYS], &[FAILS], READ), Ok(false));
     }
 }

@@ -43,7 +43,7 @@ pub fn project(o: &str, p: &str) -> Node {
 
 pub fn scope(node: &Node) -> Scope<'_> {
     match node {
-        Node::Platform => Scope::Platform,
+        Node::Platform {} => Scope::Platform,
         Node::Organization { org } => Scope::Organization { org: org.as_str() },
         Node::Folder { org, folder } => Scope::Folder {
             org: org.as_str(),

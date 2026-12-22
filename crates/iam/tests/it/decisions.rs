@@ -44,7 +44,7 @@ fn world() -> World {
         providers: vec![
             provider(org("acme"), CORP),
             provider(org("umbrella"), OTHER),
-            provider(Node::Platform, OPERATORS),
+            provider(Node::Platform {}, OPERATORS),
         ],
     }
 }
@@ -65,7 +65,7 @@ fn ann() -> Who {
 
 fn everywhere() -> Vec<Node> {
     let mut nodes: Vec<_> = world().nodes.into_iter().map(|n| n.0).collect();
-    nodes.push(Node::Platform);
+    nodes.push(Node::Platform {});
     nodes
 }
 
@@ -128,7 +128,7 @@ fn a_grant_reaches_what_is_below_it_and_nothing_else() {
         (project("acme", "web"), &[project("acme", "web")]),
         (project("acme", "db"), &[project("acme", "db")]),
         (org("umbrella"), &[]),
-        (Node::Platform, &[]),
+        (Node::Platform {}, &[]),
     ];
     let catalogue = Catalogue::predefined();
     for (at, reached) in below {
@@ -170,13 +170,22 @@ fn a_user_of_one_organization_gets_nothing_in_another() {
     for to in ["ann", "group:ops"] {
         w.grant(100, &org("umbrella"), "admin", principal(OTHER, to));
         w.grant(101, &org("umbrella"), "admin", principal(CORP, to));
-        w.grant(102, &Node::Platform, "platform.admin", principal(CORP, to));
+        w.grant(
+            102,
+            &Node::Platform {},
+            "platform.admin",
+            principal(CORP, to),
+        );
     }
     let corp = w.providers[0].1;
     w.providers.push((org("umbrella"), corp));
-    w.providers.push((Node::Platform, corp));
+    w.providers.push((Node::Platform {}, corp));
     for p in Permission::ALL {
-        for on in [org("umbrella"), project("umbrella", "web"), Node::Platform] {
+        for on in [
+            org("umbrella"),
+            project("umbrella", "web"),
+            Node::Platform {},
+        ] {
             assert!(!w.allows(&ann(), *p, &on), "{p} on {on}");
         }
     }
@@ -191,14 +200,18 @@ fn no_platform_role_reaches_into_an_organization() {
     let mut w = world();
     let operator = user(Owner::Platform, OPERATORS);
     let to = || principal(OPERATORS, "ann");
-    w.grant(100, &Node::Platform, "platform.admin", to());
+    w.grant(100, &Node::Platform {}, "platform.admin", to());
     w.grant(101, &org("acme"), "admin", to());
     w.grant(102, &org("acme"), "platform.admin", to());
     let operators = w.providers[2].1;
     w.providers.push((org("acme"), operators));
-    assert!(w.allows(&operator, Permission::PlatformNodesUpdate, &Node::Platform));
+    assert!(w.allows(
+        &operator,
+        Permission::PlatformNodesUpdate,
+        &Node::Platform {}
+    ));
     for p in Permission::ALL {
-        for on in everywhere().iter().filter(|n| **n != Node::Platform) {
+        for on in everywhere().iter().filter(|n| **n != Node::Platform {}) {
             assert!(!w.allows(&operator, *p, on), "{p} on {on}");
         }
     }
@@ -209,11 +222,16 @@ fn no_platform_role_reaches_into_an_organization() {
 fn a_misplaced_role_in_the_store_gives_nothing() {
     let mut w = world();
     w.grant(100, &org("acme"), "platform.admin", principal(CORP, "ann"));
-    w.grant(101, &Node::Platform, "admin", principal(OPERATORS, "ann"));
+    w.grant(
+        101,
+        &Node::Platform {},
+        "admin",
+        principal(OPERATORS, "ann"),
+    );
     let operator = user(Owner::Platform, OPERATORS);
     for p in Permission::ALL {
         assert!(!w.allows(&ann(), *p, &org("acme")), "{p}");
-        assert!(!w.allows(&operator, *p, &Node::Platform), "{p}");
+        assert!(!w.allows(&operator, *p, &Node::Platform {}), "{p}");
     }
 }
 
@@ -405,7 +423,7 @@ fn an_unreadable_grant_refuses() {
             Undecided::BadBinding(uid(200)),
         ),
         (
-            |b| b.metadata.node = Node::Platform,
+            |b| b.metadata.node = Node::Platform {},
             Undecided::BadBinding(uid(200)),
         ),
         (
@@ -437,12 +455,12 @@ fn an_unreadable_grant_refuses() {
     // The platform has no uid: a grant there that names one is not one this server writes.
     let mut w = world();
     let to = || principal(OPERATORS, "ann");
-    w.grant(100, &Node::Platform, "platform.admin", to());
-    w.grant(200, &Node::Platform, "platform.viewer", to());
+    w.grant(100, &Node::Platform {}, "platform.admin", to());
+    w.grant(200, &Node::Platform {}, "platform.viewer", to());
     w.bindings[1].metadata.node_uid = Some(uid(1));
     let operator = user(Owner::Platform, OPERATORS);
     assert_eq!(
-        w.ask(&operator, Permission::PlatformNodesGet, &Node::Platform),
+        w.ask(&operator, Permission::PlatformNodesGet, &Node::Platform {}),
         Err(Undecided::BadBinding(uid(200)))
     );
 }
@@ -549,7 +567,7 @@ fn a_chain_that_does_not_hold_together_refuses() {
         let p = Permission::PlatformNodesGet;
         decide(&Catalogue::predefined(), f, &operator, p, Scope::Platform)
     };
-    let platform = w.facts(&Node::Platform);
+    let platform = w.facts(&Node::Platform {});
     assert_eq!(
         ask(&platform),
         Ok(deny(&["platform.viewer", "platform.admin"]))
@@ -648,7 +666,7 @@ fn an_admin_grants_the_four_tenant_roles() {
     w.grant(100, &org("acme"), "admin", principal(CORP, "ann"));
     w.grant(
         101,
-        &Node::Platform,
+        &Node::Platform {},
         "platform.admin",
         principal(OPERATORS, "ann"),
     );
@@ -658,14 +676,14 @@ fn an_admin_grants_the_four_tenant_roles() {
         for r in catalogue.roles() {
             let ask = |who: &Who| give(&w, &catalogue, who, r.name.as_str(), &on);
             let what = format!("{} on {on}", r.name);
-            if r.name.is_platform() != (on == Node::Platform) {
+            if r.name.is_platform() != (on == Node::Platform {}) {
                 assert_eq!(ask(&Who::Key), Give::NoSuchRole, "{what}");
                 assert_eq!(ask(&ann()), Give::NoSuchRole, "{what}");
                 continue;
             }
             assert_eq!(ask(&Who::Key), Give::Yes, "{what}");
             assert_eq!(ask(&ann()) == Give::Yes, of_acme, "{what}");
-            let platform = on == Node::Platform;
+            let platform = on == Node::Platform {};
             assert_eq!(ask(&operator) == Give::Yes, platform, "{what}");
         }
         assert_eq!(

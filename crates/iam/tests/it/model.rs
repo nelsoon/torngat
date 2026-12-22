@@ -227,7 +227,7 @@ impl Plan {
     fn node(&self, spot: Spot) -> Node {
         let org_name = |o: usize| ["acme", "umbrella"][o];
         match spot {
-            Spot::Platform => Node::Platform,
+            Spot::Platform => Node::Platform {},
             Spot::Org(o) => org(org_name(o)),
             Spot::Place(p) => {
                 let place = &self.places[p];
@@ -374,7 +374,11 @@ fn the_evaluator_agrees_with_an_independent_model() {
             Outcome::Allow { by } => panic!("a user allowed by {by:?}"),
             Outcome::Deny { held_by } => {
                 assert!(gives.is_empty(), "{p} on {node}: {plan:?}");
-                assert_eq!(held_by, catalogue.holding(p, node.kind()));
+                let on_platform = spot == Spot::Platform;
+                let holds = |r: &&str| means(r, p.name(), on_platform);
+                let known: Vec<_> = ROLES.into_iter().filter(holds).collect();
+                let held_by: Vec<_> = held_by.iter().map(|r| r.as_str()).collect();
+                assert_eq!(held_by, known, "{p} on {node}");
                 refused += 1;
             }
         }
@@ -398,7 +402,7 @@ fn adding_a_grant_never_removes_an_allow() {
         let at = r.below(facts.chain.len());
         let on = &mut facts.chain[at];
         // No grant is made on a node that is not there.
-        if on.state.is_none() && on.node != Node::Platform {
+        if on.state.is_none() && on.node != (Node::Platform {}) {
             return;
         }
         let mut one = World {

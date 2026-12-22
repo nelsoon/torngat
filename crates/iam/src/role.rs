@@ -94,7 +94,8 @@ impl Catalogue {
 }
 
 /// The predefined roles. What each holds is written out, so that a new permission is in no role
-/// until someone puts it there (`every_permission_is_in_a_role_or_named_key_only`).
+/// until someone puts it there (`every_permission_is_in_a_role_or_named_key_only`). A description
+/// says what the role holds now: it grows with the permissions.
 fn predefined_roles() -> [Role; 6] {
     use Permission as P;
     // What there is and its settings, for each tenant role. All an auditor has until grants and
@@ -210,25 +211,25 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "viewer",
             "Viewer",
-            "Reads the description of everything below. No console, no console output, no grants.",
+            "Reads the organization, its projects and the description of their resources. No console, no console output.",
             &[&structure, &viewer_adds],
         ),
         role(
             "editor",
             "Editor",
-            "Viewer, and creates, changes and deletes resources; the console; uploads; creates folders and projects.",
+            "Viewer, and creates projects; creates, changes and deletes their resources; the console and its output; uploads.",
             &[&structure, &viewer_adds, &editor_adds],
         ),
         role(
             "admin",
             "Administrator",
-            "Editor and auditor, and the object itself: settings, delete, move, grants, identity providers.",
+            "Editor, and changes the settings of the organization and its projects.",
             &[&structure, &viewer_adds, &editor_adds, &admin_adds],
         ),
         role(
             "auditor",
             "Auditor",
-            "Reads the structure, the settings, the grants and the identity providers. No resource, no console.",
+            "Reads the organization, its projects and their settings. No resource, no console.",
             &[&structure],
         ),
         role(
