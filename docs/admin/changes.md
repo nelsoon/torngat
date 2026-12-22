@@ -42,20 +42,31 @@ node; without them no update can be made.
   the user `torngat-serving`. It serves the API, the control and the join endpoints; the controller program
   (`torngat-controller.service`) keeps the store and the cluster's keys and serves none of them. It starts, stops and
   restarts with the controller program: do not enable or start it yourself.
+- **A controller or a standby controller cannot be updated to this release in place, and installing it again erases
+  it. Back up first**: on the cluster's only controller, the store and the cluster's CA key are lost without a backup.
+  Then install one member at a time from this release's host image, and wait until each is back before the next:
+  [the steps](backup.md#before-you-install-a-controller-again). Neither order of update works: the unit of the
+  serving program is in the platform extension and its user in the host image. With the new image and the previous extension, the boot check waits for
+  the serving program, which is not there, and after 15 minutes the node reboots into its previous image. With the new
+  extension and the previous image, the controller program does not start (below).
 - `--api`, `--api-tls` and `--join` are options of `torngatd serve` now, and the controller program refuses them: **a
-  drop-in of `torngat-controller.service` that gives one keeps the controller program from starting.** Before the
-  update, move it to a drop-in of `torngat-controller-serve.service` ([the API](install.md#the-api)). `--control` is an
+  drop-in of `torngat-controller.service` that gives one keeps the controller program from starting.** Give them in
+  a drop-in of `torngat-controller-serve.service` instead ([the API](install.md#the-api)). `--control` is an
   option of both: give the same one to both.
 - Its files are in `/var/lib/torngat-controller-serve`: `tls/` (the certificates of the API and the endpoints, with their
   keys) and `uploads/`. At its first start it makes both certificates anew, for new keys, signed by the same cluster CA:
   clients and nodes notice nothing. `torngatd init` and `torngatd restore` make none any more: a restore in place
   keeps the ones of the machine ([how to replace them](backup.md)).
-- On a node updated in place, the old files stay where they were and nothing reads them: `pki/api.pem`, `pki/api.key`,
-  `pki/controller.pem`, `pki/controller.key` and `uploads/` in `/var/lib/torngat-controller`. Remove them by hand if you
-  want, **but no other file of `pki/`, which holds the cluster's CA key**; leave `pki/controller.*` on a
-  controller whose vote a recovery took away. An image upload that was not imported before the update must be sent again.
-- When a node leaves the cluster, and at `torngatd member reset`, `/var/lib/torngat-controller-serve` is not emptied yet
+- Image uploads were kept in `uploads/` in `/var/lib/torngat-controller`, which nothing reads any more: an upload that
+  was not imported before the update must be sent again. A node whose membership ended under an earlier release may
+  still hold that directory. There is nothing to remove by hand: the agent has it emptied at its first start with this
+  release, and so does the end of any membership and `torngatd member reset`.
+- When a node's membership ends, and at `torngatd member reset`, `/var/lib/torngat-controller-serve` is emptied after
+  `/var/lib/torngat-controller`: the two keys go, and so do **image uploads that were not imported yet** (send them again
+  to another controller). The node reports the membership `cleared` only once both are empty
   ([the programs of a node](nodes.md#the-two-programs-of-a-node)).
+- A host update's trial boot is marked good on a member of the store only when the serving program has also run for 30
+  seconds without restarting, as the controller program must.
 - Logs of the API, the endpoints and the scheduling: `journalctl -u torngat-controller-serve`.
 - Restarting the serving program does not change which controller leads. While it does not run on the controller that
   leads, the API and the endpoints do not answer; another controller does not take over by itself yet.
@@ -68,7 +79,8 @@ node; without them no update can be made.
   They are for the serving program (above).
 - A platform extension of this release needs this release's base image: on an older one the controller program's unit
   fails at its start, for want of the `torngat-serving` group, and is tried again every 2 seconds, so the node's
-  controller program does not run. Install the node again from this release's host image.
+  controller program does not run. Install the node again from this release's host image: that erases it, so
+  [back up first](backup.md#before-you-install-a-controller-again).
 - The controller program's stop may take up to 100 seconds before it ends anyway (90 before): it gives the calls on its
   local sockets up to 30 seconds to end. The node agent's stop shares this limit, so it too may take up to 100 seconds
   (90 before). Both stay within the units' 120-second stop timeout.
@@ -725,7 +737,8 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   `recovery_cut_short` (the program's own word, read from its exit status, 78) until the program runs again.
 - The base image must have the `torngat-controller` user (made at boot by `systemd-sysusers` from the image): on an
   older base image the agent runs on and logs that the user is missing, nothing starts the controller's unit, and the node acts
-  on no membership of the store. Install the node again from this release's host image.
+  on no membership of the store. Install the node again from this release's host image: that erases it, so
+  [back up first](backup.md#before-you-install-a-controller-again).
 - `torngat-install-extension` restarts the controller program too, after `torngatd`.
 - The controller program is started again 2 seconds after any failure, without a limit.
 - A host update's trial boot is marked good on a member of the store only when the controller program has also run
@@ -1480,7 +1493,8 @@ refused, because the TPM would not unlock the node's disk for it.
   this system, rename it to its version's name on the boot partition (`/efi/EFI/Linux/`); if it is not, remove it.
   Then run the command again. The command's own temporary files (names starting with `.stage-`) are not refused: it
   removes them itself. A node installed from an image built before this naming rule has its first boot image under another name
-  (`torngat-<kernel version>-<hash>.efi`): install the node again from a current image. Never rename onto a file that exists;
+  (`torngat-<kernel version>-<hash>.efi`): install the node again from a current image (that
+  erases it: on a controller, [back up first](backup.md#before-you-install-a-controller-again)). Never rename onto a file that exists;
 - the boot partition holds a temporary boot image file (`.stage-torngat_<version>….efi.tmp`) beside a boot image
   file of the same version (with any boot counter, or none) and the same size: after a power cut the two files can
   share their data, and removing either could destroy the other. The message says nothing was changed. Repair the

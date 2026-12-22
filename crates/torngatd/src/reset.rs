@@ -4,9 +4,11 @@
 //!
 //! It removes the member section of `node.json` and wipes the store directory and the member
 //! directory (`store/`, `member/`, the member key included), and the keys a leader needs if the
-//! node holds them (`pki/`, `keys/platform.key`), as a node does when it is told to leave
+//! node holds them (`pki/`, `keys/platform.key`), and the image uploads an earlier release left
+//! there ([`member::old_uploads`]), as a node does when it is told to leave
 //! ([`member::write_section`], then [`member::wipe`]), without the controller program's evidence that
-//! the membership ended: the operator's word is the evidence. Nothing
+//! the membership ended: the operator's word is the evidence. Then the serving program's directory
+//! is emptied (its server keys and image uploads, `crate::serve_wipe`, #144 S2-6f). Nothing
 //! else is touched: not the node's identity or key files, not its
 //! volumes, pools or instances. Nothing remote triggers it: it is a command an operator runs as
 //! root on the node.
@@ -18,7 +20,9 @@
 //! `node.json` is written ([`controller_half`], this module). A reset cut between the two (the
 //! half ended before its wipe) leaves a plain node whose controller's directory still holds the
 //! copy, which the agent's wipe unit does not empty (no evidence): the reset run again finishes
-//! it.
+//! it. One cut after it, before the serving program's directory is empty, is finished by the reset
+//! run again, or by the agent's next start (the controller's wipe then finds nothing and lets the
+//! serving one run); a serving wipe that fails fails the reset.
 //!
 //! On a node whose role is the controller's (one set up by `init` or `restore`, or a former voter:
 //! a controller of a cluster replaced by a restore), it asks first for a typed confirmation that
@@ -105,7 +109,8 @@ pub(crate) fn controller_half(cdata: &Path, found: impl FnOnce(Found) -> Res<()>
         )
     })?;
     found(Found {
-        dirs: member::member_dirs(cdata).iter().any(|p| p.exists()),
+        dirs: member::member_dirs(cdata).iter().any(|p| p.exists())
+            || crate::may_exist(&member::old_uploads(cdata)),
         void_control: void.as_ref().and_then(|v| v.control).map(|c| c.to_string()),
         replaced: Vec::new(),
     })?;
