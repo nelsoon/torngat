@@ -1,0 +1,392 @@
+//! The delete of a project and of an organization (#555).
+//!
+//! It ends the object first and cleans up after, each step one write conditioned on the state key:
+//! 1. **mark**: the state key says `deleting`, so nothing is made in the object any more;
+//! 2. **empty**: what is in it is read. While the state key stays at the mark's revision, there can
+//!    only be less of it;
+//! 3. **put back** when something is left: the object is active again, and the answer names what
+//!    remains; or **end**, on the mark's revision: the object is gone, and a project's name free. An
+//!    organization's state key says `gone` for ever, so its name never is;
+//! 4. **clear**: what no longer belongs to anyone (request records, operations) is removed, in
+//!    pages. Nothing is removed before the end, so an object put back has everything it had.
+//!
+//! A delete cut between two steps is sent again: one left `deleting` goes on from step 2; where the
+//! object is gone, the clear goes on. A create of a project clears first too
+//! ([`clear_before_create`]). Nothing deletes in the background, and no delete removes a resource.
+
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Extension, Path, State};
+use serde::Deserialize;
+use tokio::time::Instant;
+use torngat_api::operation::Operation as LongRunning;
+use torngat_api::tenancy::{State as Life, StateKey};
+use torngat_api::{Etag, Scope};
+use torngat_iam::Principal;
+use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreError, Versioned};
+use uuid::Uuid;
+
+use super::{
+    CreateRequest, changed, log_write, organization, path, record_of, state_key, state_now,
+    unreadable, write_at,
+};
+use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
+use crate::handlers::{DEFAULT_PAGE, in_own_task, last_segment, now, project_scope, query};
+use crate::revision::check_etag;
+use crate::{ApiError, AppState};
+
+/// Where what is in a project is stored, under the project's path, in the order in which a delete
+/// reads it. The owners of volumes come first: the scheduler makes a volume only on its owner's
+/// record as read, so once no owner is found, none is made after the volumes are read.
+const PROJECT_KEYSPACES: [&str; 4] = ["compute", "images", "storage", "network"];
+
+/// Where, in `ops`, what a project leaves is stored, under the project's path. It keeps no project
+/// from being deleted, and goes after it: [`clear`].
+const LEFT: [&str; 3] = ["requests", "volumerequests", OPERATIONS];
+const OPERATIONS: &str = "operations";
+
+/// How long a delete clears, looked at between pages. What is left then goes with the next delete
+/// or create of the name.
+const CLEAR_TIME: Duration = Duration::from_secs(10);
+/// Most pages that a create clears before it answers "retry".
+const CREATE_PAGES: usize = 64;
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteTenancyQuery {
+    uid: Option<Uuid>,
+    etag: Option<String>,
+}
+
+/// `DELETE` of a project. It must name the uid: the name may be another project's by the time a
+/// delete is sent again.
+pub async fn delete_project(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Path((org, p)): Path<(String, String)>,
+    q: Params<DeleteTenancyQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let of = project_scope(&org, &p)?;
+    let q = query(q)?;
+    if q.uid.is_none() {
+        return Err(invalid(
+            "uid: the delete of a project names its metadata.uid, as another project can have its \
+             name later",
+        ));
+    }
+    in_own_task(async move { delete(&st, &by, &of, q).await }).await
+}
+
+/// `DELETE` of an organization. Its name is never another's, so the uid is not required.
+pub async fn delete_organization(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Path(org): Path<String>,
+    q: Params<DeleteTenancyQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let of = organization(&org)?;
+    let q = query(q)?;
+    in_own_task(async move { delete(&st, &by, &of, q).await }).await
+}
+
+/// The state key of the object to delete, active or already `deleting`, and its revision. One that
+/// is gone is `NOT_FOUND`, once what it left is cleared; another object of the name is `ABORTED`.
+async fn to_delete(
+    st: &AppState,
+    of: &Scope,
+    uid: Option<Uuid>,
+) -> Result<(StateKey, u64), ApiError> {
+    let gone = match state_now(st, of).await? {
+        None => None,
+        Some((state, at)) => match state.state {
+            Life::Gone(_) => Some((state.uid, at)),
+            _ if uid.is_some_and(|uid| uid != state.uid) => {
+                let why = format!("{} has another uid: it is not the one to delete", path(of));
+                return Err(ApiError::Aborted(why));
+            }
+            _ => return Ok((state, at)),
+        },
+    };
+    clear_after_end(st, of, gone).await;
+    Err(ApiError::NotFound(path(of)))
+}
+
+async fn delete(
+    st: &AppState,
+    by: &Principal,
+    of: &Scope,
+    asked: DeleteTenancyQuery,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let etag = asked.etag.map(Etag);
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let (state, at) = to_delete(st, of, asked.uid).await?;
+        let uid = state.uid;
+        let as_asked = match &etag {
+            Some(etag) => Some(record_at(st, of, etag).await?),
+            None => None,
+        };
+        let put = |state| {
+            let value = StateKey { uid, state }.encode()?;
+            let key = state_key(of)?;
+            Ok::<_, ApiError>(vec![Operation::Put { key, value }])
+        };
+        let marked = if state.state == Life::Active {
+            let mark = put(Life::Deleting(now()))?;
+            let done = write_at(st, of, Some(at), as_asked, mark).await?;
+            log_write(by, of, uid, "marked for deletion", &done);
+            match done {
+                Err(StoreError::ConditionFailed { .. }) => continue,
+                done => done?,
+            }
+        } else {
+            at
+        };
+        let left = what_is_in(st, of).await?;
+        if !left.is_empty() {
+            let done = write_at(st, of, Some(marked), None, put(Life::Active)?).await?;
+            log_write(by, of, uid, "active again, as it is not empty", &done);
+            match done {
+                // Another delete put it back, unless it found it empty since and ended it.
+                Err(StoreError::ConditionFailed { .. }) => {
+                    to_delete(st, of, Some(uid)).await?;
+                }
+                done => {
+                    done?;
+                }
+            }
+            let (what, left) = (path(of), left.join(", "));
+            let why = format!("{what} is not empty, delete what is in it first: {left}");
+            return Err(ApiError::FailedPrecondition(why));
+        }
+        let done = end(st, of, uid, marked).await?;
+        log_write(by, of, uid, "deleted", &done);
+        return match done {
+            Ok(gone_at) => {
+                let gone = matches!(of, Scope::Organization { .. }).then_some((uid, gone_at));
+                clear_after_end(st, of, gone).await;
+                Ok(Json(serde_json::json!({})))
+            }
+            // Another delete ended it, or found something in it and put it back.
+            Err(StoreError::ConditionFailed { .. }) => {
+                to_delete(st, of, Some(uid)).await?;
+                Err(changed(of))
+            }
+            Err(e) => Err(e.into()),
+        };
+    }
+    Err(changed(of))
+}
+
+/// The condition that the record of `of` is still the one whose etag the request sent.
+async fn record_at(st: &AppState, of: &Scope, sent: &Etag) -> Result<Condition, ApiError> {
+    let (kind, scope, n) = record_of(of)?;
+    let key = kind.key(&scope, n)?;
+    let record = st.seam.get(&key).await?;
+    let record = record.ok_or_else(|| unreadable(&path(of), "it has a state and no record"))?;
+    check_etag(st.cluster, Some(sent), &record)?;
+    let revision = record.revision;
+    Ok(Condition::Revision { key, revision })
+}
+
+/// The collections in `of` that are not empty, by their path in it (`volumes`). Of an organization
+/// its own; when it has none, those of projects that are only names (from before #555).
+async fn what_is_in(st: &AppState, of: &Scope) -> Result<Vec<String>, ApiError> {
+    let own: &[&str] = match of {
+        Scope::Organization { .. } => &["tenancy"],
+        _ => &[],
+    };
+    let mut left = Vec::new();
+    for keyspaces in [own, &PROJECT_KEYSPACES] {
+        for keyspace in keyspaces {
+            let prefix = under(keyspace, of.segments())?;
+            if let Some((key, _)) = st.seam.list(&prefix, None, 1).await?.first() {
+                let segs: Vec<&str> = key.as_str().split('/').collect();
+                // Without the keyspace, the path of `of`, and the object's name.
+                let collection = segs.get(1 + of.segments().len()..segs.len() - 1);
+                left.push(collection.unwrap_or_default().join("/"));
+            }
+        }
+        if !left.is_empty() {
+            break;
+        }
+    }
+    Ok(left)
+}
+
+fn under(keyspace: &str, segs: Vec<&str>) -> Result<Prefix, ApiError> {
+    Prefix::new(keyspace, segs).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// The last write of a delete: `of`, whose object has `uid`, is gone, on the condition that its
+/// state key is still at `marked`.
+///
+/// R3-3c replaces the project's by the controller program's `Project.End`, which destroys the
+/// project's key in the same write, on its own checks.
+async fn end(
+    st: &AppState,
+    of: &Scope,
+    uid: Uuid,
+    marked: u64,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    let (kind, scope, n) = record_of(of)?;
+    let record = kind.key(&scope, n)?;
+    let key = state_key(of)?;
+    let state = match of {
+        Scope::Organization { .. } => {
+            let state = Life::Gone(now());
+            let value = StateKey { uid, state }.encode()?;
+            Operation::Put { key, value }
+        }
+        _ => Operation::Delete { key },
+    };
+    let writes = vec![Operation::Delete { key: record }, state];
+    write_at(st, of, Some(marked), None, writes).await
+}
+
+// ---------- what a deleted object left ----------
+
+/// [`clear`] for a delete, whose answer it never changes: the object is gone.
+async fn clear_after_end(st: &AppState, of: &Scope, gone: Option<(Uuid, u64)>) {
+    let until = Instant::now() + CLEAR_TIME;
+    let object = path(of);
+    match clear(st, of, gone, || Instant::now() < until).await {
+        Ok(true) => {}
+        Ok(false) => tracing::info!(%object,
+            "what a deleted object left is not all removed yet: its delete sent again goes on"),
+        Err(e) => tracing::warn!(%object, error = %e,
+            "what a deleted object left was not all removed: its delete sent again goes on"),
+    }
+}
+
+/// Removes what an earlier project left under the name `of`, for a create that finds the name free,
+/// so that the new one starts with nothing.
+pub(super) async fn clear_before_create(st: &AppState, of: &Scope) -> Result<(), ApiError> {
+    // A name in use is the create's own refusal.
+    if state_now(st, of).await?.is_some() {
+        return Ok(());
+    }
+    let mut pages = 0..CREATE_PAGES;
+    if clear(st, of, None, || pages.next().is_some()).await? {
+        Ok(())
+    } else {
+        Err(ApiError::NotCleared(path(of)))
+    }
+}
+
+/// Removes what `of` left, now that it is gone: `gone` is an organization's uid and the revision of
+/// its `gone` state key, `None` for a project. By key, whether it decodes or not, in pages of one
+/// transaction, before each of which `more` is asked. Each page is of one project, on the
+/// condition that there is no project of that name: once there is one, it removes nothing more.
+/// Whether nothing is left to remove.
+async fn clear(
+    st: &AppState,
+    of: &Scope,
+    gone: Option<(Uuid, u64)>,
+    mut more: impl FnMut() -> bool,
+) -> Result<bool, ApiError> {
+    for family in LEFT {
+        let prefix = under("ops", [vec![family], of.segments()].concat())?;
+        let mut after = None;
+        loop {
+            let rows = st
+                .seam
+                .list(&prefix, after.as_ref(), MAX_OPERATIONS)
+                .await?;
+            let Some((first, _)) = rows.first() else {
+                break;
+            };
+            let project = project_of(first)?;
+            let mut page = Vec::new();
+            for (key, v) in rows {
+                if project_of(&key)? != project {
+                    break;
+                }
+                after = Some(key.clone());
+                if !(family == OPERATIONS && is_waited_for(&v)) {
+                    page.push(Operation::Delete { key });
+                }
+            }
+            if page.is_empty() {
+                continue;
+            }
+            if !more() {
+                return Ok(false);
+            }
+            match write_at(st, &project, None, None, page).await? {
+                Ok(_) => {}
+                Err(StoreError::ConditionFailed { .. }) => return Ok(true),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    if let Some((uid, at)) = gone {
+        clear_request(st, of, uid, at).await?;
+    }
+    Ok(true)
+}
+
+/// The project whose request record or operation is at `key`: `ops/<family>/<its path>/<id>`.
+fn project_of(key: &Key) -> Result<Scope, ApiError> {
+    let segs: Vec<&str> = key.as_str().split('/').collect();
+    match segs[..] {
+        ["ops", _, "orgs", org, "projects", project, _] => project_scope(org, project),
+        _ => Err(ApiError::Internal("a key of no project under ops/".into())),
+    }
+}
+
+/// Whether the operation is of a resource from before projects were objects (#555), which is still
+/// there: a project may be made over it, and its end is still to be written.
+fn is_waited_for(v: &Versioned) -> bool {
+    serde_json::from_slice::<LongRunning>(&v.value)
+        .is_ok_and(|op| !op.done && op.project_uid.is_none())
+}
+
+/// Removes the record of the request id that made the organization `of`, which holds the texts it was
+/// made with. Its key does not say whose it is, so all are read; one that does not decode is left.
+async fn clear_request(st: &AppState, of: &Scope, uid: Uuid, at: u64) -> Result<(), ApiError> {
+    let prefix = under("tenancy", vec!["requests", "organizations"])?;
+    let mut after = None;
+    loop {
+        let rows = st.seam.list(&prefix, after.as_ref(), DEFAULT_PAGE).await?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        after = Some(last.clone());
+        for (key, v) in rows {
+            match CreateRequest::decode(&v.value) {
+                Ok(made) if made.uid == uid => {
+                    let record = vec![Operation::Delete { key }];
+                    write_at(st, of, Some(at), None, record).await??;
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    request = last_segment(&key),
+                    error = e,
+                    "left: it cannot be told which organization's it is"
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Every keyspace that the serving program writes, but the platform's, says what a project's
+    /// delete does with it: what is there keeps the project from being deleted, or goes with it
+    /// (`ops`: [`LEFT`]), or is the project itself (`tenancy`). A new one fails here.
+    #[test]
+    fn every_serving_keyspace_says_whether_it_holds_project_content() {
+        let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();
+        let written: BTreeSet<_> = written.filter(|k| !k.starts_with("platform/")).collect();
+        let known = PROJECT_KEYSPACES.into_iter().chain(["ops", "tenancy"]);
+        assert_eq!(written, known.collect());
+    }
+}

@@ -7934,6 +7934,44 @@ async fn a_tenancy_change_is_logged_with_its_uid() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Every step of a delete of an organization or a project that is written is logged with its path,
+/// its uid and the administrator key's name: the mark, the end, or that the object is active again
+/// as something is in it. A delete that wrote nothing logs no such line.
+#[tokio::test]
+async fn a_tenancy_delete_is_logged_with_its_uid() {
+    let e = env_without_projects().await;
+    let mut uids = Vec::new();
+    for (_, uri, _) in [TENANCY_WRITES[0], TENANCY_WRITES[2]] {
+        let (s, v) = call(&e.app, "POST", uri, Some(json!({"spec": {}})), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        uids.push(v["metadata"]["uid"].as_str().unwrap().to_owned());
+    }
+    let logs = LogCapture::start();
+    let org = "/v1/platform/organizations/acme";
+    let web = format!("/v1/orgs/acme/projects/web?uid={}", uids[1]);
+    let mut want = Vec::new();
+    let marked = "marked for deletion";
+    for (uri, code, steps) in [
+        (org, 400, &[marked, "active again, as it is not empty"][..]),
+        ("/v1/orgs/acme/projects/web", 400, &[]),
+        (&web, 200, &[marked, "deleted"]),
+        (&web, 404, &[]),
+        (org, 200, &[marked, "deleted"]),
+        (org, 404, &[]),
+    ] {
+        let (s, v) = call(&e.app, "DELETE", uri, None, true).await;
+        assert_eq!(s.as_u16(), code, "{uri}: {v}");
+        let (path, uid) = match uri == org {
+            true => ("orgs/acme", &uids[0]),
+            false => ("orgs/acme/projects/web", &uids[1]),
+        };
+        let line = |step| format!("tenancy object {step} object={path} uid={uid} by_name=test");
+        want.extend(steps.iter().map(line));
+    }
+    assert_eq!(tenancy_lines(&logs), want);
+    e.store.shutdown().await.unwrap();
+}
+
 /// #174, first half: the log lines of a change of a node's target host version, of its role
 /// `compute`, and of the end of a role removal's wait name the administrator key that made it
 /// (`by_name`, its label in the store). The host target's line, which named no key before, gets the

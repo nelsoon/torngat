@@ -10,7 +10,7 @@
 //! object while it is not being deleted, or not at all. No revision is stored: revisions start
 //! again after a restore.
 //!
-//! Nothing here deletes yet (R3-2d), and there are no folders (R3-2e): a `parent` is refused.
+//! The deletes are in [`delete`]. There are no folders yet (R3-2e): a `parent` is refused.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -37,6 +37,10 @@ use crate::handlers::{
 };
 use crate::revision::etag;
 use crate::{ApiError, AppState};
+
+mod delete;
+
+pub use delete::{delete_organization, delete_project};
 
 type Body<T> = Result<Json<T>, JsonRejection>;
 
@@ -124,17 +128,25 @@ pub(crate) struct Resolved {
     revision: u64,
 }
 
+/// The state key of `of`, if there is one, and its revision. One that cannot be read is an error,
+/// never "none".
+async fn state_now(st: &AppState, of: &Scope) -> Result<Option<(StateKey, u64)>, ApiError> {
+    let Some(v) = st.seam.get(&state_key(of)?).await? else {
+        return Ok(None);
+    };
+    Ok(Some((decode_state(of, &v)?, v.revision)))
+}
+
 /// The organization or project `of`, to write in it or on it: refused when there is none
 /// (`NOT_FOUND`) and while it is being deleted (`FAILED_PRECONDITION`).
 pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiError> {
     let missing = || ApiError::NotFound(path(of));
-    let v = st.seam.get(&state_key(of)?).await?.ok_or_else(missing)?;
-    let state = decode_state(of, &v)?;
+    let (state, revision) = state_now(st, of).await?.ok_or_else(missing)?;
     match state.state {
         Life::Active => Ok(Resolved {
             of: of.clone(),
             uid: state.uid,
-            revision: v.revision,
+            revision,
         }),
         Life::Deleting(_) => Err(ApiError::FailedPrecondition(format!(
             "{} is being deleted",
@@ -148,11 +160,8 @@ pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiEr
 /// deleted; `None`: there is none. For a write that makes nothing in it, which [`resolve`]'s
 /// refusals are not for. A state key that cannot be read is an error, never "none".
 pub(crate) async fn uid_now(st: &AppState, of: &Scope) -> Result<Option<Uuid>, ApiError> {
-    let Some(v) = st.seam.get(&state_key(of)?).await? else {
-        return Ok(None);
-    };
-    let state = decode_state(of, &v)?;
-    Ok((!matches!(state.state, Life::Gone(_))).then_some(state.uid))
+    let now = state_now(st, of).await?;
+    Ok(now.and_then(|(s, _)| (!matches!(s.state, Life::Gone(_))).then_some(s.uid)))
 }
 
 fn changed(of: &Scope) -> ApiError {
@@ -193,6 +202,27 @@ pub(crate) async fn transact_within(
         }
     }
     Err(changed(&within.of))
+}
+
+/// Writes `operations` on the condition that the state key of `of` is at the revision `at`
+/// (`None`: that there is none), and on `more`. The store's own answer. For a delete, which writes
+/// the state key, or writes when there is none any more; every other write goes through
+/// [`transact_within`].
+async fn write_at(
+    st: &AppState,
+    of: &Scope,
+    at: Option<u64>,
+    more: Option<Condition>,
+    operations: Vec<Operation>,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    let key = state_key(of)?;
+    let state = match at {
+        Some(revision) => Condition::Revision { key, revision },
+        None => Condition::Absent { key },
+    };
+    let conditions = [state].into_iter().chain(more).collect();
+    let txn = Transaction::new(conditions, operations);
+    Ok(st.seam.transact(txn).await)
 }
 
 // ---------- what both kinds share ----------
@@ -355,7 +385,7 @@ fn write_of_new<S: Serialize, So: Serialize>(
 
 /// Logs a write of `of`, whose object has `uid`, once the store answered: made, or not known to be
 /// (it may still be made). One that the store refused changed nothing and logs nothing. `change`:
-/// "created" or "changed".
+/// "created", "changed", "deleted", or a step of a delete.
 fn log_write(
     by: &Principal,
     of: &Scope,
@@ -398,12 +428,12 @@ where
     So: DeserializeOwned + Default + Phased,
 {
     let what = path(of);
-    let Some(v) = st.seam.get(&state_key(of)?).await? else {
+    let Some((state, _)) = state_now(st, of).await? else {
         // Its delete ended since, unless a record is left alone.
         load::<S, So>(st, of).await?;
         return Ok(ApiError::Aborted(format!("{what} changed: try again")));
     };
-    Ok(match (decode_state(of, &v)?.state, of) {
+    Ok(match (state.state, of) {
         (Life::Deleting(_), Scope::Project { .. }) => {
             ApiError::NameTaken(format!("{what} is being deleted: finish its delete first"))
         }
@@ -684,6 +714,7 @@ pub(crate) async fn create_project_in(
     let object = (within.of.clone(), project.clone(), Uuid::now_v7());
     let of = Scope::Project { org, project };
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
+    delete::clear_before_create(st, &of).await?;
     let (conditions, writes) = write_of_new(&of, &obj)?;
     let done = transact_within(st, within, conditions, writes).await?;
     log_write(by, &of, obj.metadata.uid, "created", &done);
