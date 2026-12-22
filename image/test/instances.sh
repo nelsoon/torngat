@@ -31,6 +31,7 @@ main_pid() { guest systemctl show --property=MainPID --value "torngat-vm-$1.serv
 unit_gone() { [ "$(guest systemctl show --property=LoadState --value "torngat-vm-$1.service")" = not-found ]; }
 
 boot_node
+make_project
 
 echo "== two instances"
 for n in vm-a vm-b; do

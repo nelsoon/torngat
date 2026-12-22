@@ -26,6 +26,38 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Nothing is created in a project that does not exist (breaking)
+
+- Creating an instance, a volume, an image or a network in a project that nobody made is refused with `404 NOT_FOUND`,
+  naming the project. **Make the organization and the project of every `ORG/PROJECT` you use**, with the same names, right
+  after the update: see [After an update](organizations.md#after-an-update). What is already in them keeps working before
+  that too: it can be read, changed, stopped and deleted.
+- Under an `ORG` named `default`, `platform`, `system` or `torngat` nothing can be created any more: these names are
+  reserved, so the organization cannot be made.
+- Scripts that create something in a new project make the organization and the project first (`torngat org create`,
+  `torngat project create`); both answer `409 ALREADY_EXISTS` when they are there already.
+- A create that is refused no longer uses its `request_id`: it can be sent again with the same id, also corrected. A
+  create cut short (a controller that stops) made everything or nothing, and is sent again with the same id; before, an
+  instance's could answer `503` for ever.
+- **Do not send a create again across this update with the `request_id` it had before.** The earlier version did not
+  record which project an id was used in, so the id counts as not used: if what the first create made was deleted since,
+  it is made again. If it is still there, the answer is `409 ALREADY_EXISTS`.
+- The `request_id` of an instance's create sent again with another `spec` or other labels is refused with
+  `400 INVALID_ARGUMENT`, as a volume's was; before, it answered the first create's operation.
+- As before, one case is left where a create sent again makes a deleted volume again, empty: its first create was cut
+  short between its two writes (the volume, then the time it was made), and the volume was deleted before the create
+  was sent again. That volume may never become usable: delete it, and create it with a new `request_id`.
+- A change of an instance, a volume, an image or a network that meets another object made meanwhile under the same name
+  is refused with `409 ABORTED`; before, it could be made on the new one if that had the same `spec` and labels.
+- The operations of creates and deletes say the uid of their project (`project_uid`).
+
+## `torngat member list` waits before it advises on keys not reported
+
+- While a node becomes a controller, `torngat member list` advised to take the role `controller` away and give it
+  again while the promotion was still going. It now says that the promotion is under way and that nothing has to be
+  done, and gives that advice only once 3 minutes have passed since the keys were sent. The time is compared with the
+  clock of the machine where `torngat` runs. Only `torngat` changes.
+
 ## Operations are kept with their project (breaking)
 
 - An operation now says its own name (`name`), when it began and ended (`create_time`, `end_time`), and the
@@ -33,8 +65,6 @@ node; without them no update can be made.
 - No migration: an operation recorded before the update can no longer be read (`404`). Its record stays in the store,
   unused. An instance that was being created or deleted during the update still finishes. Until then, a second
   delete of an instance already `deleting` answers `404` for its operation; the first delete goes on.
-- A create sent before the update cannot be sent again with its request id: it is refused with `409` if the instance
-  exists, and with `503` each time if the instance is gone. Send it with a new request id.
 - Update all controllers together: a controller of the earlier version does not find the new operations, nor this one
   the earlier ones.
 - Deleting an instance records its operation, and cancels a create still in progress, in the same write as the delete
@@ -58,11 +88,9 @@ node; without them no update can be made.
   ([Organizations and projects](organizations.md)). A program can send the create of an organization again safely, with a
   request id.
 - **Make the organization and the project of every `ORG/PROJECT` you already use**, with the same names: what is in them
-  stays as it is. This version still creates instances, volumes, images and networks in a project that nobody made; a
-  later one refuses it.
+  stays as it is, and nothing more is created in them before.
 - **An `ORG` named `default`, `platform`, `system` or `torngat` cannot be made**: these names are reserved. If you use one,
-  move to another name before that later version: see [After an
-  update](organizations.md#after-an-update).
+  move to another name: see [After an update](organizations.md#after-an-update).
 - Nothing can be deleted yet, and there are no folders yet.
 
 ## The log names the administrator key that changed a node

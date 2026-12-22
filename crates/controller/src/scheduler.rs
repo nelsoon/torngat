@@ -262,9 +262,9 @@ pub(crate) fn outcome(e: &ScheduleError) -> Outcome {
 }
 
 /// [`outcome`] of a store error: definite refusals (`NotLeader` is answered only before the entry
-/// is appended; `Refused`, a handle's list check or its fence, before anything is sent), or unknown
-/// outcomes (`Unavailable`, `Closed`, `Raft`, `Io`, see
-/// [`StoreError::Unavailable`]; `WatchLagged` is no write's answer, and is taken as unknown).
+/// is appended; `Refused`, a handle's list check or its fence, before anything is sent;
+/// `SetTooLarge` is a read's, no write's answer), or unknown outcomes (`Unavailable`, `Closed`,
+/// `Raft`, `Io`, see [`StoreError::Unavailable`]; `WatchLagged` is no write's answer, and is taken as unknown).
 pub(crate) fn store_outcome(e: &StoreError) -> Outcome {
     match e {
         StoreError::ValueTooLarge
@@ -273,7 +273,8 @@ pub(crate) fn store_outcome(e: &StoreError) -> Outcome {
         | StoreError::InvalidTransaction(_)
         | StoreError::TransactionTooLarge
         | StoreError::NotLeader { .. }
-        | StoreError::Refused(_) => Outcome::Refused,
+        | StoreError::Refused(_)
+        | StoreError::SetTooLarge(_) => Outcome::Refused,
         StoreError::WatchLagged
         | StoreError::Closed
         | StoreError::Unavailable

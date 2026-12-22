@@ -1394,8 +1394,15 @@ fn eventually(
 
 const INSTANCES: &str = "/v1/orgs/acme/projects/web/instances";
 
-/// Asks for the instances `vm-<i>` of `range`.
+/// Asks for the instances `vm-<i>` of `range`, in their project, made first if it is not there.
 fn ask_for(n: &Node, range: std::ops::Range<usize>) {
+    for uri in [
+        "/v1/platform/organizations?organization_id=acme",
+        "/v1/orgs/acme/projects?project_id=web",
+    ] {
+        let (s, v) = n.call("POST", uri, Some(serde_json::json!({"spec": {}})));
+        assert!(s == 200 || s == 409, "{uri}: {s} {v}");
+    }
     for i in range {
         let uri = format!("{INSTANCES}?instance_id=vm-{i}");
         let body = serde_json::json!({"spec": {"vcpus": 1, "memory_mib": 64}});
