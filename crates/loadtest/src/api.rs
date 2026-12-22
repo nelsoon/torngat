@@ -216,16 +216,16 @@ impl Api {
             .unwrap_or_else(|_| Err(local("timed out")));
         match &r {
             Ok((_, moved)) => {
-                let moved = moved.then(|| format!("api.{what}.moved"));
-                if let Some(moved) = &moved {
-                    self.stats.count(moved);
+                if *moved {
+                    self.stats.count(&format!("api.{what}.moved"));
                 }
-                let timed = match moved {
-                    _ if held_back => format!("api.{what}.held_back"),
-                    Some(moved) => moved,
-                    None => format!("api.{what}"),
+                let how = match (held_back, moved) {
+                    (true, _) => ".held_back",
+                    (false, true) => ".moved",
+                    (false, false) => "",
                 };
-                self.stats.time(&timed, started.elapsed());
+                self.stats
+                    .time(&format!("api.{what}{how}"), started.elapsed());
             }
             Err(e) => self.stats.count(&format!("api.{what}.err.{}", e.0)),
         }

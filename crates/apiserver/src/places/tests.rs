@@ -280,14 +280,14 @@ mod gate {
 
     use super::*;
     use crate::admin_keys::{AdminKey, AdminKeys};
-    use crate::testing::{self, admin, hold_network_places, hold_places};
-    use crate::{AppState, Backup, ClientKey};
+    use crate::testing::{self, hold_network_places, hold_places};
+    use crate::{AppState, Backup};
 
     const NODES: &str = "/v1/platform/nodes";
     const BACKUP: &str = "/v1/platform/backup";
     const INSTANCES: &str = "/v1/orgs/acme/projects/web/instances";
     /// An administrator key the store does not hold.
-    const STRANGER: ClientKey = ClientKey(Some(AdminFingerprint([250; 32])));
+    const STRANGER: AdminFingerprint = AdminFingerprint([250; 32]);
 
     struct Env {
         state: AppState,
@@ -318,14 +318,24 @@ mod gate {
         }
     }
 
-    fn request(method: &str, uri: &str, key: ClientKey, from: Listener) -> Request<Body> {
+    /// The key of the administrator the store holds.
+    fn admin() -> Option<AdminFingerprint> {
+        Some(testing::admin_key().1)
+    }
+
+    fn request(
+        method: &str,
+        uri: &str,
+        key: Option<AdminFingerprint>,
+        from: Listener,
+    ) -> Request<Body> {
         let body = match method {
             "POST" => json!({"spec": {"vcpus": 1, "memory_mib": 2048}}).to_string(),
             _ => String::new(),
         };
         let r = Request::builder().method(method).uri(uri);
         r.header(header::CONTENT_TYPE, "application/json")
-            .extension(key)
+            .extension(testing::proved(key))
             .extension(from)
             .body(Body::from(body))
             .unwrap()
@@ -405,7 +415,7 @@ mod gate {
         let held = hold_places(e.places(), Listener::Network, testing::admin_key().1);
         assert_eq!(held.len(), 2);
         is_held_back(&app, get(NODES), "PRINCIPAL_IN_FLIGHT").await;
-        let other = request("GET", NODES, ClientKey(Some(second)), Listener::Network);
+        let other = request("GET", NODES, Some(second), Listener::Network);
         assert_eq!(status(&app, other).await, 200);
         let local = request("GET", NODES, admin(), Listener::Loopback);
         assert_eq!(status(&app, local).await, 200);
@@ -484,7 +494,7 @@ mod gate {
             }
             let before = minute(e.places());
             for from in [Listener::Network, Listener::Loopback] {
-                for key in [STRANGER, ClientKey(None)] {
+                for key in [Some(STRANGER), None] {
                     for uri in [NODES, "/v1/nothing"] {
                         let answer = send(&app, request("GET", uri, key, from)).await;
                         assert_eq!(answer.0, StatusCode::UNAUTHORIZED);

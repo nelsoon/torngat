@@ -32,6 +32,12 @@ pub fn admin() -> ClientKey {
     ClientKey(Some(admin_key().1))
 }
 
+/// What [`crate::serve_tls`] puts on a request of a connection whose client proved the key `key`,
+/// or presented none.
+pub fn proved(key: Option<AdminFingerprint>) -> ClientKey {
+    ClientKey(key)
+}
+
 /// Who the holder of [`admin_key`] is to a handler: for tests that call one directly.
 pub fn principal() -> torngat_iam::Principal {
     torngat_iam::Principal::AdminKey {

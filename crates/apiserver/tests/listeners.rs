@@ -420,37 +420,41 @@ async fn the_loopback_listener_has_no_in_flight_cap() {
     s.store.shutdown().await.unwrap();
 }
 
-/// On the wire, with every place the network can take taken: a write is answered `429`, with the
-/// reason, once its head was sent, before its body; the connection then takes the body and the
-/// next requests, the version served among them. The loopback listener's requests come with what
-/// says so: they are served, from the places kept for them.
+/// On the wire, with every place the network can take taken: a write is answered `429` once its
+/// head was sent, before its body; the connection then takes the body, dropped, and the next
+/// requests, the version served among them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_held_back_is_answered_before_its_body_and_keeps_its_connection() {
-    for listener in [Listener::Network, Listener::Loopback] {
-        let s = server(listener).await;
-        let _held = testing::hold_network_places(&s.places);
-        let mut c = s.connect(admin()).await;
-        if listener == Listener::Loopback {
-            c.write_all(&keep()).await.unwrap();
-            assert_eq!(read_answer(&mut c).await, "HTTP/1.1 200 OK");
-            s.store.shutdown().await.unwrap();
-            continue;
-        }
-        let (_, writes) = s.store.op_counts();
-        for _ in 0..2 {
-            let head = b"POST /v1/platform/joinTokens HTTP/1.1\r\nHost: api\r\n\
-                Content-Type: application/json\r\nContent-Length: 20\r\n\r\n";
-            c.write_all(head).await.unwrap();
-            assert_eq!(read_answer(&mut c).await, "HTTP/1.1 429 Too Many Requests");
-            c.write_all(b"{\"ttl_seconds\": 3600}").await.unwrap();
-        }
-        assert_eq!(s.store.op_counts().1, writes, "nothing written");
-        c.write_all(b"GET /v1/version HTTP/1.1\r\nHost: api\r\n\r\n")
-            .await
-            .unwrap();
-        assert_eq!(read_answer(&mut c).await, "HTTP/1.1 200 OK");
-        s.store.shutdown().await.unwrap();
+    let s = server(Listener::Network).await;
+    let _held = testing::hold_network_places(&s.places);
+    let (_, writes) = s.store.op_counts();
+    let mut c = s.connect(admin()).await;
+    let body = br#"{"ttl_seconds": 3600}"#;
+    let head = format!(
+        "POST /v1/platform/joinTokens HTTP/1.1\r\nHost: api\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    for _ in 0..2 {
+        c.write_all(head.as_bytes()).await.unwrap();
+        assert_eq!(read_answer(&mut c).await, "HTTP/1.1 429 Too Many Requests");
+        c.write_all(body).await.unwrap();
     }
+    assert_eq!(s.store.op_counts().1, writes, "nothing written");
+    let version = b"GET /v1/version HTTP/1.1\r\nHost: api\r\n\r\n";
+    c.write_all(version).await.unwrap();
+    assert_eq!(read_answer(&mut c).await, "HTTP/1.1 200 OK");
+    s.store.shutdown().await.unwrap();
+}
+
+/// The loopback listener marks its requests as its own: they are served from the places kept for
+/// it while the network's are all taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_loopback_listener_s_requests_take_the_places_kept_for_it() {
+    let s = server(Listener::Loopback).await;
+    let _held = testing::hold_network_places(&s.places);
+    assert_eq!(s.send(admin(), GET).await.unwrap(), "HTTP/1.1 200 OK");
+    s.store.shutdown().await.unwrap();
 }
 
 /// A request that keeps its connection (no `Connection: close`).

@@ -43,12 +43,12 @@ pub const LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// The bounds in effect: the constants above, or a test's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Bounds {
+struct Bounds {
     /// In all, both reserves included.
-    pub total: u32,
-    pub loopback_reserve: u32,
-    pub platform_reserve: u32,
-    pub per_principal: u32,
+    total: u32,
+    loopback_reserve: u32,
+    platform_reserve: u32,
+    per_principal: u32,
 }
 
 impl Default for Bounds {
@@ -159,8 +159,7 @@ impl Default for Places {
 }
 
 impl Places {
-    /// Places with other bounds than the product's: for tests.
-    pub fn with(bounds: Bounds) -> Self {
+    fn with(bounds: Bounds) -> Self {
         let reserved = bounds.loopback_reserve + bounds.platform_reserve;
         Self(Arc::new(Inner {
             bounds,
@@ -229,7 +228,8 @@ impl Places {
     }
 
     /// The places taken: by requests being served, and by tasks that outlived theirs.
-    pub fn in_flight(&self) -> u32 {
+    #[cfg(test)]
+    fn in_flight(&self) -> u32 {
         self.lock().in_flight(&self.0.bounds)
     }
 
