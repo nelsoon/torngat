@@ -84,10 +84,13 @@ pub const HEALTH_CANNOT_CATCH_UP: &str = super::MEMBER_FAULT_CANNOT_CATCH_UP;
 /// answers it no barrier, read or confirmation in time (`status.scheduler`,
 /// [`super::SCHEDULER_STORE_UNANSWERED`]; #157 PR B2). On that controller's own node only.
 pub const HEALTH_STORE_UNANSWERED: &str = super::SCHEDULER_STORE_UNANSWERED;
+/// `health.reason`: the controller that leads has no scheduling program: nothing is placed
+/// (`status.scheduler`, [`super::SCHEDULER_NOT_RUNNING`]; #144 S2-8c). On its own node only.
+pub const HEALTH_SCHEDULER_NOT_RUNNING: &str = super::SCHEDULER_NOT_RUNNING;
 
 /// Every health reason this release sets, the node's tokens apart (one a later release adds to
 /// its compute `error` or its `member_fault` is shown as it comes). Only ever added to.
-pub const HEALTH_REASONS: [&str; 13] = [
+pub const HEALTH_REASONS: [&str; 14] = [
     HEALTH_WAITING,
     HEALTH_FORCE_WAITS,
     HEALTH_FORCED,
@@ -101,6 +104,7 @@ pub const HEALTH_REASONS: [&str; 13] = [
     HEALTH_REMOVAL_UNREADABLE,
     HEALTH_CANNOT_CATCH_UP,
     HEALTH_STORE_UNANSWERED,
+    HEALTH_SCHEDULER_NOT_RUNNING,
 ];
 
 /// `placement.reason`, reserved (owner's decision Q264): a role that needs configuration before it
@@ -407,12 +411,18 @@ impl Node {
                 && s.reason.as_deref() != Some(super::SCHEDULER_WAITING_FOR_NODES)
         }) {
             let reason = s.reason.as_deref().unwrap_or(HEALTH_STORE_UNANSWERED);
-            let message = if reason == HEALTH_STORE_UNANSWERED {
-                "error: the scheduler places nothing: the store answers it nothing in time; see \
-                 the admin guide, 'A paused scheduler'"
-                    .into()
-            } else {
-                format!("error: the scheduler is paused: {reason}")
+            let message = match reason {
+                HEALTH_STORE_UNANSWERED => {
+                    "error: the scheduler places nothing: the store answers it nothing in time; \
+                     see the admin guide, 'A paused scheduler'"
+                        .into()
+                }
+                HEALTH_SCHEDULER_NOT_RUNNING => {
+                    "error: nothing is placed: the controller's scheduling program is not running; \
+                     see the admin guide, 'A paused scheduler'"
+                        .into()
+                }
+                _ => format!("error: the scheduler is paused: {reason}"),
             };
             return Some(RoleHealth::new(H::Error, Some(reason), message).since(s.since));
         }

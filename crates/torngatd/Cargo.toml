@@ -52,6 +52,8 @@ zeroize = { version = "1.9", features = ["serde"] }
 [dev-dependencies]
 rcgen = "0.14"
 torngat-store = { path = "../store", features = ["test-util"] }
+# The seam's servers over real sockets, for the serving program's liveness table.
+torngat-seam = { path = "../seam", features = ["test-util"] }
 # A software TPM keeps a killed helper's objects: `tests/tpm_helper.rs` flushes them.
 torngat-agent = { path = "../agent", features = ["tpm-test-util"] }
 # A software attestation key, for the checks of `init`'s attestation key without a TPM.

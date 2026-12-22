@@ -6,10 +6,13 @@
 //! operation done first, then the object, with a compare-and-swap on the revision whose status it
 //! read. A done operation is the decision: a pass that stopped between the two writes (a crash, a
 //! lost race, a store error) leaves the object to a later pass, which removes it whatever its
-//! status says by then, so a done operation always ends with the object gone. Once the object is
-//! gone, the interface pass releases its addresses and the disks pass its
-//! volumes (deleting its boot disk if it was to be), as for any instance that is gone, and the
-//! node gets the instance's `Remove` (`crate::node_index`).
+//! status says by then, so a done operation ends with the object gone. An instance whose boot
+//! volume does not decode stays, its operation not done: that volume is read before both writes
+//! (#602). Only one that stops decoding between them leaves a done operation with its object,
+//! until it can be read again. Once the object is gone, the interface pass releases its addresses
+//! and the disks pass its volumes (its boot disk as the write that removed the object settled it,
+//! from the instance's `boot_disk.keep`: `torngat_seam::remove_instance`), as for any instance that
+//! is gone, and the node gets the instance's `Remove` (`crate::node_index`).
 //!
 //! What finishes a delete is the instance's own status, which only its node writes
 //! (`ReportInstance`, refused from any other node): a report from before the delete is at an older
@@ -22,7 +25,7 @@
 use torngat_api::compute::{Instance, InstancePhase};
 use torngat_api::operation::Operation;
 use torngat_seam::Seam;
-use torngat_store::{Precondition, StoreError};
+use torngat_store::StoreError;
 
 use crate::node_refs::{NodeUids, node_uids, off};
 use crate::scheduler::{ScheduleError, list_all};
@@ -68,7 +71,7 @@ async fn finish_deletes_then(
     let instances = list_all(seam, &keys::all_instances()?).await?;
     between.await;
     let nodes = node_uids(seam).await?;
-    for (key, v) in instances {
+    for (_, v) in instances {
         // One that does not decode is left: it may be anything.
         let Ok(inst) = serde_json::from_slice::<Instance>(&v.value) else {
             continue;
@@ -76,7 +79,7 @@ async fn finish_deletes_then(
         if inst.metadata.delete_time.is_none() {
             continue;
         }
-        match finish_one(seam, key, v.revision, &inst, &nodes).await {
+        match finish_one(seam, v.revision, &inst, &nodes).await {
             Ok(true) => {
                 tracing::info!(instance = %inst.metadata.uid, "deleted instance removed");
                 removed += 1;
@@ -95,13 +98,12 @@ async fn finish_deletes_then(
     Ok(removed)
 }
 
-/// Removes the instance at `key` (read at `revision`) if its delete is decided: confirmed by its
+/// Removes `inst` (read at `revision`) if its delete is decided: confirmed by its
 /// node, or its operation already done, which only this pass writes, after a confirmation (a
 /// pass that wrote it may have stopped before the removal). The operation is done first: once the
 /// object is gone, it is done; until then, a later pass removes the object. Whether it removed it.
 async fn finish_one(
     seam: &Seam,
-    key: torngat_store::Key,
     revision: u64,
     inst: &Instance,
     nodes: &NodeUids,
@@ -115,7 +117,8 @@ async fn finish_one(
     if !decided {
         return Ok(false);
     }
-    if let Some(id) = op {
+    let finish = async {
+        let Some(id) = op else { return Ok(()) };
         let op = Operation {
             id,
             target: ops::target(inst),
@@ -124,15 +127,18 @@ async fn finish_one(
             message: None,
             project_uid: None,
         };
-        if !ops::finish(seam, op).await? {
-            return Ok(false);
+        if ops::finish(seam, op).await? {
+            Ok(())
+        } else {
+            Err(StoreError::PreconditionFailed { current: None }.into())
         }
-    }
-    match seam.delete(key, Precondition::Revision(revision)).await {
+    };
+    match torngat_seam::remove_instance(seam, inst, revision, finish).await {
         Ok(_) => Ok(true),
-        // Changed since it was read: the next pass looks again.
-        Err(StoreError::PreconditionFailed { .. }) => Ok(false),
-        Err(e) => Err(e.into()),
+        // It, its boot volume or its operation changed since it was read: the next pass looks
+        // again.
+        Err(ScheduleError::Store(StoreError::PreconditionFailed { .. })) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -145,7 +151,7 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use torngat_store::testnet::TestNet;
-    use torngat_store::{Store, default_config};
+    use torngat_store::{Precondition, Store, default_config};
     use uuid::Uuid;
 
     use super::*;
@@ -559,5 +565,109 @@ mod tests {
         for s in &stores {
             s.shutdown().await.unwrap();
         }
+    }
+
+    /// #602: `keep` changed just before the delete, with no disks pass in between: the boot disk
+    /// of an instance its node reported stopped goes or stays as the instance says, not as its
+    /// volume was marked, also if the volume changed while the delete waited (its node's report).
+    /// A volume of that name that is another's is left alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_boot_disk_follows_its_instance_s_keep_not_the_volume_s_mark() {
+        use torngat_api::storage::{Volume, VolumeOwner};
+        let (_dir, store) = store().await;
+        n1(&store).await;
+        let ctl = ctl(&store);
+        let a: Instance = serde_json::from_slice(&instance("a", None, &[])).unwrap();
+        let (scope, its_own) = (a.metadata.scope, a.metadata.uid);
+        let vkey = keys::volume(&scope, &crate::node_index::tests::n("a-boot")).unwrap();
+        let other = Uuid::now_v7();
+        for (keep, marked, owner, stays) in [
+            (true, true, its_own, true),
+            (false, false, its_own, false),
+            (true, false, its_own, true),
+            (false, true, its_own, false),
+            (false, false, other, true),
+        ] {
+            let what = format!("keep {keep}, marked {marked}, its own {}", owner == its_own);
+            let op = Uuid::now_v7();
+            let deleting = |phase: &str, observed: u64| {
+                let mut v: Value =
+                    serde_json::from_slice(&deleting("a", Some("n1"), phase, observed, op))
+                        .unwrap();
+                v["spec"]["boot_disk"] =
+                    json!({"volume_type": "fast", "size_gib": 1, "keep": keep});
+                serde_json::to_vec(&v).unwrap()
+            };
+            let volume = |bytes: u64| {
+                serde_json::to_vec(&json!({
+                    "metadata": {"name": "a-boot", "scope": scope, "uid": other, "generation": 1},
+                    "spec": {"volume_type": "fast", "size_gib": 1},
+                    "status": {"phase": "ready", "size_bytes": bytes,
+                               "owner": {"instance": owner, "delete_with_it": marked}},
+                }))
+                .unwrap()
+            };
+            let put =
+                |k: &torngat_store::Key, v: Vec<u8>| store.put(k.clone(), v, Precondition::None);
+            put(&vkey, volume(0)).await.unwrap();
+            put(&ikey("a"), deleting("running", 1)).await.unwrap();
+            // Nothing is decided while its node still runs it.
+            assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
+            crate::disks_once(ctl.sched()).await.unwrap();
+            put(&vkey, volume(7)).await.unwrap();
+            put(&ikey("a"), deleting("stopped", 2)).await.unwrap();
+            assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1, "{what}");
+            assert!(store.get(&ikey("a")).await.unwrap().is_none());
+            let read = async || {
+                let v = store.get(&vkey).await.unwrap()?;
+                Some(serde_json::from_slice::<Volume>(&v.value).unwrap().status)
+            };
+            if owner == other {
+                let left = VolumeOwner::Instance {
+                    instance: other,
+                    delete_with_it: marked,
+                };
+                assert_eq!(read().await.unwrap().owner, Some(left), "{what}");
+            }
+            for _ in 0..2 {
+                crate::disks_once(ctl.sched()).await.unwrap();
+            }
+            let left = read().await;
+            assert_eq!(left.is_some(), stays, "{what}");
+            if let Some(status) = left {
+                assert_eq!((status.owner, status.size_bytes), (None, 7), "{what}");
+            }
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// #602: while the boot volume of an instance its node reported stopped does not decode, the
+    /// instance stays and its operation is not done; readable again, both end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_is_not_done_while_its_boot_volume_does_not_decode() {
+        let (_dir, store) = store().await;
+        n1(&store).await;
+        let ctl = ctl(&store);
+        let op = Uuid::now_v7();
+        let mut a: Value =
+            serde_json::from_slice(&deleting("a", Some("n1"), "stopped", 2, op)).unwrap();
+        a["spec"]["boot_disk"] = json!({"volume_type": "fast", "size_gib": 1});
+        let scope = serde_json::from_value(a["metadata"]["scope"].clone()).unwrap();
+        let vkey = keys::volume(&scope, &crate::node_index::tests::n("a-boot")).unwrap();
+        for (k, v) in [
+            (vkey.clone(), b"not a volume".to_vec()),
+            (ikey("a"), serde_json::to_vec(&a).unwrap()),
+        ] {
+            store.put(k, v, Precondition::None).await.unwrap();
+        }
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
+        assert!(store.get(&ikey("a")).await.unwrap().is_some());
+        assert!(!op_done(&store, op).await, "done while the instance stays");
+
+        store.delete(vkey, Precondition::None).await.unwrap();
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
+        assert!(store.get(&ikey("a")).await.unwrap().is_none());
+        assert!(op_done(&store, op).await);
+        store.shutdown().await.unwrap();
     }
 }

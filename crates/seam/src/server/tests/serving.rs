@@ -492,7 +492,9 @@ async fn a_state_stream_that_ends_says_not_serving() {
     cut_all(&s.conns);
     is(&mut serving, false).await;
     let _ = tokio::time::timeout(wait, call).await.unwrap();
-    drop(tx);
+    // This client too: it would connect again and hold one of the socket's two places, which the
+    // two clients below take.
+    drop((tx, c));
     // Replaced by a newer call (another connection): the older's word counts for nothing.
     let (old_tx, old_state) = tokio::sync::watch::channel(true);
     let old = tokio::spawn({

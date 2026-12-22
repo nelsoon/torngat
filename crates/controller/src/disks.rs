@@ -2,7 +2,9 @@
 //!
 //! - A boot disk is the volume `<instance>-boot`, made by the controller and owned by the instance
 //!   (`status.owner`). Only its owner uses it. When the instance is gone it is deleted, or with
-//!   `boot_disk.keep` it becomes a volume like any other.
+//!   `boot_disk.keep` it becomes a volume like any other. The write that removes the instance
+//!   settles which, from its record (`torngat_seam::remove_instance`): until then
+//!   `owner.delete_with_it` only shows what `keep` said at the last pass.
 //! - A volume is attached (`status.attached_to`) to the one instance that lists it, once that
 //!   instance has a node: placed on that node first if it was not placed yet. Local volumes bind
 //!   instances to their node, so the scheduler takes them into account ([`Needs`]).
@@ -45,6 +47,8 @@ pub struct World {
 impl World {
     /// `None` if an object does not decode.
     pub(crate) async fn read(kv: &impl Kv) -> Result<Option<Self>, ScheduleError> {
+        // The instances before the volumes, on purpose: the write that removed an instance missing
+        // here settled its boot volume, which is then read as settled (#602).
         let (Some(instances), Some(volumes), Some(pools), Some(types), Some(images)) = (
             all::<Instance>(kv, &keys::all_instances()?).await?,
             all::<Volume>(kv, &keys::all_volumes()?).await?,
@@ -522,7 +526,9 @@ async fn boot_disk(s: &Sched, w: &World, inst: &Instance) -> Result<usize, Strin
             }
             let uid = v.metadata.uid;
             modify(&s.seam, &key, |v: &mut Volume| {
-                if v.metadata.uid != uid {
+                // Without its owner since `w` was read: kept by the write that removed the
+                // instance (#602), and not to be taken back.
+                if v.metadata.uid != uid || v.status.owner.is_none() {
                     return false;
                 }
                 v.status.owner = Some(owner);
@@ -632,8 +638,9 @@ async fn disown(kv: &impl Kv, v: &Volume) -> Result<Option<Volume>, PlaceError> 
     .await
 }
 
-/// Deletes a volume that the platform made, whose owner is gone: like the API, its blocks first
-/// once it has a pool.
+/// Deletes a volume that the platform made, read as `v`, whose owner is gone: like the API, its
+/// blocks first once it has a pool. One protected since, or whose owner is no longer the one read,
+/// stays (#602): the next pass decides from what it is then.
 pub(crate) async fn delete_volume(kv: &impl Kv, v: &Volume) -> Result<usize, ScheduleError> {
     let key = keys::volume(&v.metadata.scope, &v.metadata.name)?;
     let Some(cur) = kv.get(&key).await? else {
@@ -641,6 +648,8 @@ pub(crate) async fn delete_volume(kv: &impl Kv, v: &Volume) -> Result<usize, Sch
     };
     let mut vol: Volume = serde_json::from_slice(&cur.value)?;
     if vol.metadata.uid != v.metadata.uid
+        || vol.status.owner != v.status.owner
+        || vol.spec.delete_protection
         || vol.status.attached_to.is_some()
         || vol.metadata.delete_time.is_some()
     {
@@ -994,5 +1003,124 @@ mod tests {
                 .unwrap_err()
                 .contains("different nodes")
         );
+    }
+
+    /// #602: a pass that read the instance before `keep` was set and the instance removed, and
+    /// writes the boot volume only after, does not mark the kept volume to go with it again: no
+    /// later pass deletes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_behind_the_removal_does_not_take_a_kept_boot_disk_back() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let scope: Scope = serde_json::from_value(project()).unwrap();
+        let mut inst: Instance = obj(
+            "app",
+            project(),
+            json!({"vcpus": 1, "memory_mib": 64,
+                   "boot_disk": {"volume_type": "fast", "size_gib": 2}}),
+            json!({}),
+        );
+        // Marked as `keep` said earlier: the pass is about to change it.
+        let boot: Volume = obj(
+            "app-boot",
+            project(),
+            json!({"volume_type": "fast", "size_gib": 1}),
+            json!({"owner": {"instance": inst.metadata.uid, "delete_with_it": false}}),
+        );
+        let ikey = keys::instance(&scope, &n("app")).unwrap();
+        let vkey = keys::volume(&scope, &n("app-boot")).unwrap();
+        let put =
+            |key: &torngat_store::Key, v: Vec<u8>| store.put(key.clone(), v, Precondition::None);
+        put(&vkey, serde_json::to_vec(&boot).unwrap())
+            .await
+            .unwrap();
+        put(&ikey, serde_json::to_vec(&inst).unwrap())
+            .await
+            .unwrap();
+        let behind = World::read(&ctl.sched().seam).await.unwrap().unwrap();
+
+        inst.spec.boot_disk.as_mut().unwrap().keep = true;
+        let rev = put(&ikey, serde_json::to_vec(&inst).unwrap())
+            .await
+            .unwrap();
+        let nothing = async { Ok::<_, StoreError>(()) };
+        torngat_seam::remove_instance(&store, &inst, rev, nothing)
+            .await
+            .unwrap();
+
+        boot_disk(ctl.sched(), &behind, &behind.instances[0])
+            .await
+            .unwrap();
+        disks_once(ctl.sched()).await.unwrap();
+        let left = store.get(&vkey).await.unwrap().unwrap();
+        let left: Volume = serde_json::from_slice(&left.value).unwrap();
+        assert_eq!(
+            (left.metadata.uid, left.status.owner),
+            (boot.metadata.uid, None)
+        );
+        store.shutdown().await.unwrap();
+    }
+
+    /// #602: a volume read to be deleted, and protected or without its owner by the time it is
+    /// deleted (a `PATCH` the API answered since, the write that kept it), stays as it is, placed
+    /// or not; a later pass, that sees it so, leaves it to the tenant. The control: unchanged, it
+    /// goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_volume_protected_or_kept_since_it_was_read_is_not_deleted() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let scope: Scope = serde_json::from_value(project()).unwrap();
+        let vkey = keys::volume(&scope, &n("gone-boot")).unwrap();
+        let read = async || {
+            let v = store.get(&vkey).await.unwrap()?;
+            Some(serde_json::from_slice::<Volume>(&v.value).unwrap())
+        };
+        for placed in [false, true] {
+            for change in ["protected", "kept", "none"] {
+                let what = format!("placed: {placed}, since: {change}");
+                let mut status =
+                    json!({"owner": {"instance": Uuid::now_v7(), "delete_with_it": true}});
+                if placed {
+                    status["phase"] = json!("ready");
+                    status["pool"] = json!({"name": "p1", "uid": Uuid::now_v7()});
+                }
+                let seen: Volume = obj(
+                    "gone-boot",
+                    project(),
+                    json!({"volume_type": "fast", "size_gib": 1}),
+                    status,
+                );
+                let mut now = seen.clone();
+                match change {
+                    "protected" => now.spec.delete_protection = true,
+                    "kept" => now.status.owner = None,
+                    _ => {}
+                }
+                let value = serde_json::to_vec(&now).unwrap();
+                store
+                    .put(vkey.clone(), value, Precondition::None)
+                    .await
+                    .unwrap();
+                let count = delete_volume(&store, &seen).await.unwrap();
+                let left = read().await;
+                if change == "none" {
+                    assert_eq!(count, 1, "{what}");
+                    let deleting = left.map(|v| v.metadata.delete_time.is_some());
+                    assert_eq!(deleting, placed.then_some(true), "{what}");
+                    continue;
+                }
+                assert_eq!((count, left), (0, Some(now.clone())), "{what}");
+                disks_once(ctl.sched()).await.unwrap();
+                now.status.owner = None;
+                assert_eq!(read().await, Some(now), "{what}");
+            }
+        }
+        store.shutdown().await.unwrap();
     }
 }
