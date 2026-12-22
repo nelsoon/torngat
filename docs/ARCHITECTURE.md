@@ -695,7 +695,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   that generation or a later one, the controller's pass (`crates/controller/src/deletes.rs`)
   completes the operation and removes the object; then, as for any instance that is gone, the
   interface pass releases its addresses, the disks pass its volumes once the node closed them
-  (its boot disk deleted if it was to be), and the node gets its `Remove`. Until then its
+  (its boot disk deleted, unless the write that removed the object found `boot_disk.keep` set in
+  it: that write settles it, whatever the passes did), and the node gets its `Remove`. Until then its
   address is given to no other instance, its volumes stay attached to it, and the scheduler
   never places it and counts it on its node. A node that does not answer keeps the instance
   deleting, with all of that held; nothing forces it yet. An instance with no node runs nowhere
