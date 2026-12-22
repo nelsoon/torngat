@@ -1,0 +1,44 @@
+name: web
+# The checks of web/ (scripts/web-check.sh), only for a change to it. Not a required check: a
+# required one that a paths filter skips would never report. ci.yml, whose `check` is required,
+# has no filter, so a pull request that touches only web/ still gets every required check.
+on:
+  pull_request:
+    paths:
+      - web/**
+      - scripts/web-check.sh
+      - .github/workflows/web.yml
+  push:
+    branches: [main]
+    paths:
+      - web/**
+      - scripts/web-check.sh
+      - .github/workflows/web.yml
+permissions:
+  contents: read
+concurrency:
+  group: web-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  web:
+    runs-on: ubuntu-26.04
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: web/.nvmrc
+          package-manager-cache: false
+      # The pinned, offline install: everything the lock file names is fetched, then installed with
+      # no network. corepack fetches the pnpm of package.json and checks its hash.
+      - run: corepack pnpm fetch
+        working-directory: web
+      - run: corepack pnpm install --offline --frozen-lockfile
+        working-directory: web
+      # Outside npm: the browser build that the pinned @playwright/test names.
+      - run: corepack pnpm exec playwright install --with-deps --only-shell chromium
+        working-directory: web
+      - run: scripts/web-check.sh

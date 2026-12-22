@@ -45,4 +45,9 @@ else
   cargo test --workspace --all-features --locked
 fi
 cargo deny check
+if command -v pnpm >/dev/null; then
+  scripts/web-check.sh
+else
+  echo "ci-local: pnpm is not installed: the checks of web/ are skipped (CI runs them)" >&2
+fi
 echo "ci-local: all checks passed"
