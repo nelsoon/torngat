@@ -15,10 +15,12 @@
 //! There is no name, key form or code for `none` or for a symmetric algorithm ([`Algorithm`]).
 //!
 //! Stated limit: a token is known for a person's sign-in by its audience alone. An access token that
-//! carries no mark of its kind (neither the header's `typ` nor a claim `typ`), or the token of a CI
-//! job, whose author may choose its audience, passes when it has the same issuer and names one of the
-//! record's audiences. So [`Provider::audiences`] must hold client ids made for signing in and
-//! nothing else.
+//! carries no mark of its kind (neither the header's `typ` nor a claim `typ`) passes when it has the
+//! same issuer and names one of the record's audiences. So does the token of a CI job, and client
+//! ids made for signing in alone do not stop it: the job's author chooses the audience and can name
+//! that very client id. It passes as its own subject (at GitLab `project_path:...`), so only the
+//! lack of a grant stops it; and where the record's `groups_claim` is one that CI tokens carry too
+//! (`groups_direct`), it has those groups.
 
 #![forbid(unsafe_code)]
 
