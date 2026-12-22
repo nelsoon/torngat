@@ -97,7 +97,14 @@ impl Catalogue {
 /// until someone puts it there (`every_permission_is_in_a_role_or_named_key_only`).
 fn predefined_roles() -> [Role; 6] {
     use Permission as P;
-    let viewer = [
+    // What there is and its settings, for each tenant role. All an auditor has until grants and
+    // identity providers have routes.
+    let structure = [
+        P::TenancyOrganizationsGet,
+        P::TenancyProjectsList,
+        P::TenancyProjectsGet,
+    ];
+    let viewer_adds = [
         P::ComputeInstancesList,
         P::ComputeInstancesGet,
         P::ComputeImagesList,
@@ -125,11 +132,12 @@ fn predefined_roles() -> [Role; 6] {
         P::NetworkNetworksCreate,
         P::NetworkNetworksUpdate,
         P::NetworkNetworksDelete,
+        P::TenancyProjectsCreate,
     ];
-    // What an auditor reads (the structure, the settings, the grants, the identity providers) has
-    // no route yet, so no permission.
-    let auditor = [];
+    let admin_adds = [P::TenancyOrganizationsUpdate, P::TenancyProjectsUpdate];
     let platform_viewer = [
+        P::PlatformOrganizationsList,
+        P::PlatformOrganizationsGet,
         P::PlatformNodesList,
         P::PlatformNodesGet,
         P::PlatformMembersList,
@@ -146,6 +154,7 @@ fn predefined_roles() -> [Role; 6] {
         P::PlatformImagesGet,
     ];
     let platform_admin_adds = [
+        P::PlatformOrganizationsCreate,
         P::PlatformNodesUpdate,
         P::PlatformNodesDelete,
         P::PlatformNodesCreateRenewalToken,
@@ -202,25 +211,25 @@ fn predefined_roles() -> [Role; 6] {
             "viewer",
             "Viewer",
             "Reads the description of everything below. No console, no console output, no grants.",
-            &[&viewer],
+            &[&structure, &viewer_adds],
         ),
         role(
             "editor",
             "Editor",
             "Viewer, and creates, changes and deletes resources; the console; uploads; creates folders and projects.",
-            &[&viewer, &editor_adds],
+            &[&structure, &viewer_adds, &editor_adds],
         ),
         role(
             "admin",
             "Administrator",
             "Editor and auditor, and the object itself: settings, delete, move, grants, identity providers.",
-            &[&viewer, &editor_adds, &auditor],
+            &[&structure, &viewer_adds, &editor_adds, &admin_adds],
         ),
         role(
             "auditor",
             "Auditor",
             "Reads the structure, the settings, the grants and the identity providers. No resource, no console.",
-            &[&auditor],
+            &[&structure],
         ),
         role(
             "platform.viewer",

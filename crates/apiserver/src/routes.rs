@@ -1726,11 +1726,19 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
     /// route, and it always may. A route added has no line until someone has decided who may call
     /// it.
     ///
-    /// `auditor` is in no line: no route shows what it reads yet. An operation is the key's alone
-    /// until its path says which project it is of.
+    /// An operation is the key's alone until its path says which project it is of.
     #[test]
     fn the_route_role_matrix_known_answer() {
         const KNOWN: &str = "\
+GET /v1/platform/organizations: platform.viewer, platform.admin
+POST /v1/platform/organizations: platform.admin
+GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
+GET /v1/orgs/{org}: viewer, editor, admin, auditor
+PATCH /v1/orgs/{org}: admin
+GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
+POST /v1/orgs/{org}/projects: editor, admin
+GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
+PATCH /v1/orgs/{org}/projects/{project}: admin
 GET /v1/orgs/{org}/projects/{project}/instances: viewer, editor, admin
 POST /v1/orgs/{org}/projects/{project}/instances: editor, admin
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}: viewer, editor, admin

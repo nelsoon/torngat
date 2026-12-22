@@ -640,8 +640,7 @@ fn no_one_grants_a_role_they_do_not_hold() {
     }
 }
 
-/// I10: an administrator gives the tenant roles and no platform role; a role that holds nothing
-/// yet is given by the key alone.
+/// I10: an administrator gives the tenant roles, and no platform role.
 #[test]
 fn an_admin_grants_the_four_tenant_roles() {
     let catalogue = Catalogue::predefined();
@@ -665,12 +664,7 @@ fn an_admin_grants_the_four_tenant_roles() {
                 continue;
             }
             assert_eq!(ask(&Who::Key), Give::Yes, "{what}");
-            let holds_something = !r.permissions.is_empty();
-            assert_eq!(
-                ask(&ann()) == Give::Yes,
-                of_acme && holds_something,
-                "{what}"
-            );
+            assert_eq!(ask(&ann()) == Give::Yes, of_acme, "{what}");
             let platform = on == Node::Platform;
             assert_eq!(ask(&operator) == Give::Yes, platform, "{what}");
         }
@@ -684,6 +678,21 @@ fn an_admin_grants_the_four_tenant_roles() {
             .iter()
             .all(|r| catalogue.role(&role(r)).is_some())
     );
+}
+
+/// I10: a role that holds nothing yet is given by the key alone: whoever had it would have what it
+/// comes to hold.
+#[test]
+fn a_role_that_holds_nothing_is_the_key_s_to_give() {
+    let mut empty = net_ops();
+    empty.permissions.clear();
+    let catalogue = Catalogue::predefined().with([empty]).unwrap();
+    let web = project("acme", "web");
+    let mut w = world();
+    w.grant(100, &web, "admin", principal(CORP, "ann"));
+    let ask = |who: &Who| give(&w, &catalogue, who, "net-ops", &web);
+    assert_eq!(ask(&ann()), Give::NotHeld(None));
+    assert_eq!(ask(&Who::Key), Give::Yes);
 }
 
 /// I10, I12: what cannot be decided is not given, and on an operation nothing is.

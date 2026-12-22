@@ -195,10 +195,10 @@ pub enum Origin {
     Direct,
     /// With the organization's first provider, by the platform's operator.
     Setup,
+    /// To who set the organization up with the one-time code its operator gave them.
+    SetupCode,
     /// By the platform's operator, for an organization that had lost its administrators.
     Recovery,
-    /// With the organization's own emergency key.
-    BreakGlass,
 }
 
 /// What the server says of a role binding. All of it is server-set.
@@ -396,7 +396,7 @@ mod tests {
                 "node_uid": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c",
                 "create_time": "2026-12-14T10:00:00Z",
                 "created_by": "laptop",
-                "origin": "break_glass",
+                "origin": "setup_code",
             },
             "spec": {
                 "role": "viewer",

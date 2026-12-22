@@ -306,7 +306,12 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
     }
     match role {
         "viewer" => !platform && reads,
-        "editor" | "admin" => !platform,
+        // What an organization or a project says of itself is its administrator's to change.
+        "editor" => {
+            !platform && !(permission.starts_with("tenancy.") && permission.ends_with(".update"))
+        }
+        "admin" => !platform,
+        "auditor" => permission.starts_with("tenancy.") && reads,
         "net-ops" => permission.starts_with("network."),
         "platform.viewer" => {
             let secret = [
