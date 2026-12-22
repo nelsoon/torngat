@@ -26,6 +26,22 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Operations are kept with their project (breaking)
+
+- An operation now says its own name (`name`), when it began and ended (`create_time`, `end_time`), and the
+  `request_id` of the create that made it, if it had one. Its address, `/v1/operations/{id}`, is the same.
+- No migration: an operation recorded before the update can no longer be read (`404`). Its record stays in the store,
+  unused. An instance that was being created or deleted during the update still finishes. Until then, a second
+  delete of an instance already `deleting` answers `404` for its operation; the first delete goes on.
+- A create sent before the update cannot be sent again with its request id: it is refused with `409` if the instance
+  exists, and with `503` each time if the instance is gone. Send it with a new request id.
+- Update all controllers together: a controller of the earlier version does not find the new operations, nor this one
+  the earlier ones.
+- Deleting an instance records its operation, and cancels a create still in progress, in the same write as the delete
+  itself. A delete that is refused changes nothing: the create goes on.
+- An instance on a node is removed and its delete's operation is done in the same write. If that operation's stored
+  record cannot be read, the delete now ends all the same; before, the instance stayed `deleting`.
+
 ## Backups are saved with `torngat backup save` (breaking)
 
 - **A backup file made with `torngat api GET /v1/platform/backup > file` is damaged and does not restore**, although

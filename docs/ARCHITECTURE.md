@@ -26,7 +26,8 @@ Infrastructure: Region ─ Zone ─ Cell ─ Node
 Every object has metadata (validated name, scope, uid, cell, generation, etag, timestamps), a
 `spec` (desired state) and a `status` (observed state). API conventions follow Google's API
 Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time return an
-`Operation`. Creates accept a `request_id` for idempotency; an instance create, and a volume create
+`Operation`, stored under the project it was made in (`ops/operations/<project's path>/<id>`; one
+of the platform under `ops/operations/platform/`), with the times it began and ended. Creates accept a `request_id` for idempotency; an instance create, and a volume create
 with a `request_id`, run to their end in a task of their own when the client goes away (hyper
 drops the request's future). Updates carry an `etag`. An etag is a
 revision token (`crates/apiserver/src/revision.rs`): a format version, the cluster uid and the store
@@ -370,7 +371,8 @@ that does not agree with its object, answers `503`, never "free".
   the API server's change of `compute` in a node's roles and its node deletion (the node record and its removal record in one
   write, #240 RR-6), the leader's repair open of a removal of `compute` (conditioned on the
   node record as read), the API server's creation of an instance with its operation (conditioned
-  on the name being free) and the leader's completion of an operation with its instance's link
+  on the name being free), its delete of an instance with the delete's operation and the end of a
+  create still pending (conditioned on both as read) and the leader's completion of an operation with its instance's link
   cleared (conditioned on the instance as read, #157), with no gate: the operator must update every controller to a release that
   reads the entry before the next of them (alpha: all are updated together); nothing checks it. A member on a build before #408 refuses the appends that
   hold it: if they are half or more of the voters, nothing commits from the first join on until
@@ -728,7 +730,7 @@ that does not agree with its object, answers `503`, never "free".
   treats it as stopped: it never starts it, stops it if it runs (a clean stop, then a hard stop;
   its taps go), and reports it `stopped` at the generation it saw. On that report, and only for
   that generation or a later one, the controller's pass (`crates/controller/src/deletes.rs`)
-  completes the operation and removes the object; then, as for any instance that is gone, the
+  completes the operation and removes the object, in one write; then, as for any instance that is gone, the
   interface pass releases its addresses, the disks pass its volumes once the node closed them
   (its boot disk deleted, unless the write that removed the object found `boot_disk.keep` set in
   it: that write settles it, whatever the passes did), and the node gets its `Remove`. Until then its

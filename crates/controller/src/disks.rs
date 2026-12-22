@@ -1256,7 +1256,7 @@ mod tests {
         let rev = put(&ikey, serde_json::to_vec(&inst).unwrap())
             .await
             .unwrap();
-        let nothing = async { Ok::<_, StoreError>(()) };
+        let nothing = async { Ok::<_, StoreError>(Default::default()) };
         torngat_seam::remove_instance(&store, &inst, rev, nothing)
             .await
             .unwrap();
