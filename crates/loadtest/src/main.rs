@@ -119,7 +119,7 @@ enum Cmd {
 
 #[derive(Subcommand, Clone)]
 enum ApiOp {
-    /// Create `<prefix><n>` for n in `from..from+count`.
+    /// Create `<prefix><n>` for n in `from..from+count`, and the project first if there is none.
     Create {
         #[arg(long)]
         prefix: String,
@@ -808,6 +808,9 @@ async fn api_op(
     stats.rotate("api");
     let api = Api::new(&args.api, &args.ca_file, &args.key_file, stats.clone())?;
     let base = project_path(&project);
+    if matches!(op, ApiOp::Create { .. }) {
+        api.make_project(&project).await?;
+    }
     let started = Instant::now();
     match op {
         ApiOp::Create {

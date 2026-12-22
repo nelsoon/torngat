@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use torngat_api::Name;
-use torngat_store::{Leadership, NodeId, Prefix, Rows, Unconfirmed};
+use torngat_store::{Leadership, NodeId, Prefix, ReadSet, Rows, SetRead, Unconfirmed};
 
 use crate::{API_PORT, CONTROL_PORT, JOIN_PORT, api_address, control_address, join_address};
 
@@ -283,6 +283,15 @@ pub trait ReadIndexed: Send + Sync + 'static {
         deadline: tokio::time::Instant,
     ) -> Answer<'_, Read> {
         let _ = (prefixes, deadline);
+        Box::pin(async { Err("this source makes no reads".into()) })
+    }
+
+    /// One read of `set`, as [`ReadIndexed::read_prefixes`] (one index, one view, by `deadline`)
+    /// and within the set's bounds, as `torngat_store::Store::read_set` gives it: over one, the
+    /// error is that [`torngat_store::StoreError::SetTooLarge`] itself, boxed. A source that makes
+    /// no reads refuses.
+    fn read_set(&self, set: ReadSet, deadline: tokio::time::Instant) -> Answer<'_, SetRead> {
+        let _ = (set, deadline);
         Box::pin(async { Err("this source makes no reads".into()) })
     }
 }

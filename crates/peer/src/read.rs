@@ -241,6 +241,14 @@ impl torngat_members::leader::ReadIndexed for ReadIndexClient {
     ) -> torngat_members::leader::Answer<'_, torngat_members::leader::Read> {
         Box::pin(async move { Ok(self.read(deadline).await?.read_prefixes(&prefixes)?) })
     }
+
+    fn read_set(
+        &self,
+        set: torngat_store::ReadSet,
+        deadline: tokio::time::Instant,
+    ) -> torngat_members::leader::Answer<'_, torngat_store::SetRead> {
+        Box::pin(async move { Ok(self.read(deadline).await?.read_set(&set)?) })
+    }
 }
 
 impl Dialer {

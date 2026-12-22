@@ -112,6 +112,7 @@ echo "ok: $file with a NoCloud seed"
 truncate -s 10G "$work/data.raw"
 qemu_args+=(-drive "file=$work/data.raw,if=none,id=data,format=raw" -device "virtio-blk-pci,drive=data,serial=data")
 boot_node
+make_project
 
 make_pool "$driver"
 call POST "/v1/platform/volumeTypes?volume_type_id=std" '{"spec": {"pools": ["n1-data"]}}' >/dev/null

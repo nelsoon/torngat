@@ -118,8 +118,8 @@ where
 /// of every write the request makes in it.
 #[derive(Debug, Clone)]
 pub(crate) struct Resolved {
-    of: Scope,
-    uid: Uuid,
+    pub(crate) of: Scope,
+    pub(crate) uid: Uuid,
     /// The state key's, for this request only.
     revision: u64,
 }
@@ -142,6 +142,17 @@ pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiEr
         ))),
         Life::Gone(_) => Err(missing()),
     }
+}
+
+/// The uid of the organization or project that has the name `of` now, also while it is being
+/// deleted; `None`: there is none. For a write that makes nothing in it, which [`resolve`]'s
+/// refusals are not for. A state key that cannot be read is an error, never "none".
+pub(crate) async fn uid_now(st: &AppState, of: &Scope) -> Result<Option<Uuid>, ApiError> {
+    let Some(v) = st.seam.get(&state_key(of)?).await? else {
+        return Ok(None);
+    };
+    let state = decode_state(of, &v)?;
+    Ok((!matches!(state.state, Life::Gone(_))).then_some(state.uid))
 }
 
 fn changed(of: &Scope) -> ApiError {
@@ -550,7 +561,7 @@ pub async fn create_organization(
 
 /// The rest of [`create_organization`], in a task of its own: a write is logged also when its
 /// client goes away meanwhile. As the three other writes here.
-async fn create_organization_as(
+pub(crate) async fn create_organization_as(
     st: &AppState,
     by: &Principal,
     n: Name,
@@ -663,7 +674,7 @@ pub async fn create_project(
 }
 
 /// The rest of [`create_project`], in its organization as resolved.
-async fn create_project_in(
+pub(crate) async fn create_project_in(
     st: &AppState,
     by: &Principal,
     within: Resolved,
@@ -805,7 +816,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "test-util"))]
-mod race_tests {
+pub(crate) mod race_tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use serde_json::json;
     use torngat_store::Precondition;
@@ -814,7 +825,7 @@ mod race_tests {
 
     /// What is written to the state key between a request's reading of it and its write.
     #[derive(Debug, Clone, Copy)]
-    enum Meanwhile {
+    pub(crate) enum Meanwhile {
         Nothing,
         /// A delete began and was refused: the same object, active, at another revision.
         PutBack,
@@ -826,7 +837,7 @@ mod race_tests {
     }
 
     /// Writes `change` over the state key of `of`, whose object has `uid`.
-    async fn change_state(st: &AppState, of: &Scope, uid: Uuid, change: Meanwhile) {
+    pub(crate) async fn change_state(st: &AppState, of: &Scope, uid: Uuid, change: Meanwhile) {
         let at = crate::handlers::now();
         let state = |uid, state| StateKey { uid, state }.encode().unwrap();
         let value = match change {

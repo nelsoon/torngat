@@ -16,10 +16,12 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
+use crate::creates::{NotMade, create_in};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
 use crate::revision::{check_etag, etag};
+use crate::tenancy::{Resolved, resolve};
 use crate::{ApiError, AppState};
 
 pub(crate) const CAS_RETRIES: usize = 10;
@@ -214,6 +216,8 @@ impl Kind {
         list(st, query(q)?, &self.prefix(scope)?, |n| self.key(scope, n)).await
     }
 
+    /// Makes an object of the platform, or of a project ([`Kind::create_in`]) that exists and is
+    /// not being deleted.
     pub(crate) async fn create<S, So>(
         &self,
         st: &AppState,
@@ -226,8 +230,15 @@ impl Kind {
         S: Serialize,
         So: Serialize + Default,
     {
-        let key = self.key(&scope, &n)?;
         let full_name = self.full_name(&scope, &n);
+        if scope != Scope::Platform {
+            let within = resolve(st, &scope).await?;
+            let made = self.create_in(st, &within, (n, uid), input, None).await?;
+            return made
+                .map(|(obj, _)| Json(obj))
+                .map_err(|_| ApiError::AlreadyExists(full_name));
+        }
+        let key = self.key(&scope, &n)?;
         let mut obj = new_object((scope, n, uid), input, So::default())?;
         let rev = st
             .seam
@@ -239,6 +250,30 @@ impl Kind {
             })?;
         obj.metadata.etag = Some(etag(st.cluster, rev));
         Ok(Json(obj))
+    }
+
+    /// Makes the object `n` in the project `within`, with the `claim` of its request id if it has
+    /// one ([`create_in`]). The object, and the revision it was made at.
+    pub(crate) async fn create_in<S, So>(
+        &self,
+        st: &AppState,
+        within: &Resolved,
+        (n, uid): (Name, Uuid),
+        input: Input<S>,
+        claim: Option<(Condition, Operation)>,
+    ) -> Result<Result<(Object<S, So>, u64), NotMade>, ApiError>
+    where
+        S: Serialize,
+        So: Serialize + Default,
+    {
+        let key = self.key(&within.of, &n)?;
+        let mut obj = new_object((within.of.clone(), n, uid), input, So::default())?;
+        let object = (key, serde_json::to_vec(&obj)?);
+        let made = create_in(st, within, object, None, claim).await?;
+        Ok(made.map(|revision| {
+            obj.metadata.etag = Some(etag(st.cluster, revision));
+            (obj, revision)
+        }))
     }
 
     /// [`Kind::create`] for an object made on the node `node` (a storage pool, a host network;
@@ -379,7 +414,8 @@ impl Kind {
         W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
     {
         let key = self.key(scope, n)?;
-        let mut first: Option<(S, BTreeMap<String, String>)> = None;
+        // The uid too: an object made again under the name is not the one asked for.
+        let mut first: Option<(Uuid, S, BTreeMap<String, String>)> = None;
         let mut attempts = if upd.etag.is_some() { 1 } else { CAS_RETRIES };
         loop {
             attempts -= 1;
@@ -387,8 +423,10 @@ impl Kind {
             check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
             let rev = cur.revision;
             let old = read(cur)?;
-            let seen = first.get_or_insert_with(|| (old.spec.clone(), old.metadata.labels.clone()));
-            if (&seen.0, &seen.1) != (&old.spec, &old.metadata.labels) {
+            let meta = &old.metadata;
+            let seen =
+                first.get_or_insert_with(|| (meta.uid, old.spec.clone(), meta.labels.clone()));
+            if (&seen.0, &seen.1, &seen.2) != (&meta.uid, &old.spec, &meta.labels) {
                 return Err(ApiError::Aborted("the object changed; retry".into()));
             }
             if old.metadata.delete_time.is_some() {
@@ -618,6 +656,54 @@ mod tests {
             "spec": {"roles": ["compute"]}, "status": {"phase": phase},
         }))
         .unwrap()
+    }
+
+    /// An update whose object is deleted and made again under its name, with the same spec and
+    /// labels, between its read and its write is refused: the new one stays as it was made. After a
+    /// status write there it is tried again and made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_does_not_land_in_an_object_made_again_under_its_name() {
+        use torngat_api::storage::{Volume, VolumeSpec};
+
+        use crate::storage::VOLUMES;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let scope = crate::handlers::project_scope("acme", "web").unwrap();
+        let v1 = n("v1");
+        let key = VOLUMES.key(&scope, &v1).unwrap();
+        let volume = |uid: Uuid| {
+            let meta = json!({"name": "v1", "scope": scope, "uid": uid, "generation": 1});
+            let spec = json!({"volume_type": "fast", "size_gib": 1});
+            serde_json::to_vec(&json!({"metadata": meta, "spec": spec, "status": {}})).unwrap()
+        };
+        let put = async |v| store.put(key.clone(), v, Precondition::None).await.unwrap();
+        for made_again in [true, false] {
+            let old = Uuid::now_v7();
+            let now = if made_again { Uuid::now_v7() } else { old };
+            put(volume(old)).await;
+            let grown = json!({"spec": {"volume_type": "fast", "size_gib": 2}});
+            let upd: Update<VolumeSpec> = serde_json::from_value(grown).unwrap();
+            let tries = std::sync::atomic::AtomicUsize::new(0);
+            // Runs between the read and the write of each attempt.
+            let check = async |_: Volume, _: VolumeSpec| {
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    put(volume(now)).await;
+                }
+                Ok(())
+            };
+            let r = VOLUMES.update(&st, &scope, &v1, upd, check).await;
+            let stored = store.get(&key).await.unwrap().unwrap().value;
+            let tries = tries.into_inner();
+            if made_again {
+                assert!(matches!(r, Err(ApiError::Aborted(_))), "{r:?}");
+                assert_eq!((tries, stored), (1, volume(now)));
+            } else {
+                assert_eq!((tries, r.unwrap().0.metadata.uid), (2, old));
+                assert_ne!(stored, volume(now));
+            }
+        }
+        store.shutdown().await.unwrap();
     }
 
     /// What is written to the node's record between the creation's read and its write.
