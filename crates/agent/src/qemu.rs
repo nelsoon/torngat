@@ -172,8 +172,8 @@ const MAX_FILE: u64 = 256 * MIB;
 /// the rest, and says how many once the unit writes again later. QEMU writes a few lines, at its
 /// start and on errors: 100 leaves room for them, and is a hundredth of journald's default (10000
 /// in 30 s). journald takes some times more where the disk has much free space
-/// (journald.conf(5)), and counts by groups of priorities, which the program can choose: up to
-/// 1,875 were seen from one unit.
+/// (journald.conf(5)): 375 were seen. It counts each group of priorities apart: with
+/// `SyslogLevelPrefix=no` the program cannot choose them (1,875 were seen without).
 const LOG_BURST: u32 = 100;
 const LOG_INTERVAL: u32 = 30;
 
@@ -720,7 +720,9 @@ pub fn properties(inst: &Instance) -> Vec<String> {
         format!("TasksMax={tasks}"),
         // Its vCPUs and half a CPU for QEMU's own work.
         format!("CPUQuota={}%", 100 * u64::from(inst.spec.vcpus) + 50),
-        // Its messages in the journal: a QEMU taken over by its guest must not fill it.
+        // Its messages in the journal, all of one priority: the limit slows a flood by a QEMU
+        // taken over by its guest, it does not prevent it (a line can be long).
+        "SyslogLevelPrefix=no".into(),
         format!("LogRateLimitIntervalSec={LOG_INTERVAL}"),
         format!("LogRateLimitBurst={LOG_BURST}"),
         // Devices: a /dev of its own (null, zero, random, ..., no shared /dev/shm) and /dev/kvm.
@@ -2359,9 +2361,17 @@ mod tests {
                 ("PrivateIPC", &["yes"]),
                 ("PrivateNetwork", &["yes"]),
                 ("RestrictAddressFamilies", &["AF_UNIX"]),
+                ("IPAddressDeny", &["any"]),
+                ("RestrictNamespaces", &["yes"]),
                 ("MemoryDenyWriteExecute", &["yes"]),
                 ("ProtectSystem", &["strict"]),
                 ("ProtectHome", &["yes"]),
+                ("ProtectProc", &["invisible"]),
+                ("ProcSubset", &["pid"]),
+                ("ProtectControlGroups", &["yes"]),
+                ("ProtectKernelTunables", &["yes"]),
+                ("ProtectKernelModules", &["yes"]),
+                ("ProtectKernelLogs", &["yes"]),
                 ("BindReadOnlyPaths", &["-/etc/ld.so.cache"]),
                 (
                     "TemporaryFileSystem",
@@ -2413,6 +2423,7 @@ mod tests {
             ("ReadWritePaths", &[&format!("{vars} {log}")]),
             ("MemorySwapMax", &["0"]),
             ("CPUQuota", &["250%"]),
+            ("SyslogLevelPrefix", &["no"]),
             ("LogRateLimitIntervalSec", &["30"]),
             ("LogRateLimitBurst", &["100"]),
         ] {

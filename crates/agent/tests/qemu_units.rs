@@ -725,6 +725,9 @@ fn active(unit: &str) -> bool {
 /// is; a unit in the image tool's slice (`torngat-images.slice`) runs on. The guests' step is given a
 /// few seconds here, not its 120 s (a guest without an operating system does not power off).
 ///
+/// Stops every instance on this machine and deletes the state of all of them (console logs, UEFI
+/// variables): only on a machine with nothing to keep.
+///
 ///   cargo test -p torngat-agent --test qemu_units --no-run
 ///   sudo <binary> --ignored --exact the_forced_sweep_empties_the_vm_slice --test-threads=1
 #[tokio::test]
