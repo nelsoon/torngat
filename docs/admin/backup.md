@@ -27,30 +27,50 @@ the old code back.
 ## Back up
 
 From your own machine, with your administrator's key file and your copy of the CA ([Connect](cli.md#connect)), while
-the controller runs. Use `umask 077`. Keep the file away from the cluster; make one every day and after important
+the controller runs. Any controller works. Keep the file away from the cluster; make one every day and after important
 changes:
 
 ```sh
-curl -fsS --cert ~/.config/torngat/admin.pem \
-  --cacert ~/.config/torngat/ca.pem --resolve api.torngat:8443:<controller address> \
-  -o torngat-backup https://api.torngat:8443/v1/platform/backup
+name=torngat-backup-$(date +%Y%m%dT%H%M%S)
+torngat backup save "$name" > "$name.sha256"
 ```
 
-The API is served with TLS only, for the name `api.torngat`: `--resolve` sends that name to the controller's
-address, `--cacert` checks it against the cluster's CA, and `--cert` proves your key.
+It saves the backup, encrypted, in a new file only you can read, and its SHA-256 beside it. Give both a new name every
+time, as above, and never repeat one: the command refuses the name of an existing backup file and does not replace it,
+but the shell empties the file after `>` before the command runs, so the SHA-256 you kept there is lost.
 
-With several controllers, send the request to the controller that leads. A controller that does not lead answers with
-a redirect to the leader's IP address, and the API's certificate names only `api.torngat`, so a client such as `curl`
-that follows the redirect refuses the connection with a TLS name error. `torngat member list` shows which controller
-leads (`leader` in the `RAFT` column); give that controller's IP address (not its peer port) to `--resolve`, and ask again after a change of
-leader. The `torngat` command line does not have this limit: it checks the name itself, so any controller works.
+The backup has its name only once it is whole and checked: when the command fails, or a Ctrl-C stops it while the
+backup is made or arrives, there is no backup file (delete the empty `.sha256`). A Ctrl-C at the very end can come too
+late: the backup is then complete and saved, and the command says so. A command that is killed, or a power loss, can
+leave a `.torngat-backup-...` file beside it: it is not a backup, delete it.
+
+Check a copy later, on any machine, with both files in the current folder and `name` set to the backup's:
+
+```sh
+echo "$(cat "$name.sha256")  $name" | sha256sum -c      # torngat-backup-...: OK
+```
+
+- **What the SHA-256 proves:** the file is, byte for byte, the one the cluster sent. The cluster sends it with the
+  backup, and the command compares it with what it received and with what it reads back from the file; it refuses a
+  difference, and a cluster that sends none (an earlier release).
+- **What it does not prove:** that the backup opens with the recovery code you hold, or that a restore works. Only a
+  restore proves that. It does not prove who made the file either: whoever can change both the file and the SHA-256
+  you kept can make them agree.
+
+If it says that another backup is being made, try again when that one is done; that the cluster cannot make one now
+(no controller leads), try again in a moment; that there is no recovery code, [make one](#recovery-code).
 
 A backup opens only whole and unchanged. Test restoring from time to time, on a machine with no network.
 
 ## Restore
 
 1. Make sure that the old controllers are all off and never come back: two at once corrupt the cluster. If one was
-   stolen, do not restore: its disk may hold the CA and platform keys. Reinstall.
+   stolen, do not restore: its disk may hold the CA and platform keys. Reinstall. Off means powered off for good, or
+   its agent masked and stopped. A stop alone is not enough, and neither is a `--runtime` mask: `torngatd` starts
+   again at the next boot. On each old controller that runs, or may be started again, except one you restore on in
+   place, run `systemctl mask torngatd` (without `--runtime`), then `systemctl stop torngatd torngat-controller`.
+   Its instances keep running. To use that machine again, after you have cleared it (see "Controllers of then",
+   below), also run `systemctl unmask torngatd` before you start `torngatd`.
 2. Choose the machine. Either:
    - a new machine: [install](install.md) a node up to sealing it, with the **address the other nodes know the
      controller by**, and the new disks or the old ones with the volumes; or
@@ -60,10 +80,15 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 3. Check the backup's date and cluster when asked, then go on:
 
    ```sh
-   torngatd restore --backup torngat-backup --admin-key torngatk1-sha256:...
+   torngatd restore --backup torngat-backup-... --admin-key torngatk1-sha256:...
+   # A machine installed again with LVM data disks, once for each disk: lvm lvmdevices --adddev <disk>
    systemctl unmask --runtime torngatd
    systemctl start torngatd
    ```
+
+   A machine installed again does not find an LVM pool until each of its data disks is added again, and the
+   instances that use the pool cannot start until then: add them before you start `torngatd`
+   ([storage](storage.md#nothing-is-opened-by-itself)).
 
    `torngatd restore` asks for the recovery code: type it and press Enter. On a terminal it is not shown as you type
    it; it can also come from a pipe on standard input. A Ctrl-C at that prompt leaves the terminal without echo: bash
@@ -89,7 +114,8 @@ become the new machine's): to make such a node the controller, restore in place 
 own name (`--name` is refused).
 
 The restored node keeps the node id (`metadata.uid`) of the backup's record of its name, whatever key it holds now:
-a controller installed again on the same machine, with its data disks, finds its pools and volumes again. Restore
+a controller installed again on the same machine, with its data disks, finds its pools and volumes again (an LVM
+pool once its disks are added again, step 3). Restore
 under the name of the machine you restore on: under another node's name, the restored machine takes that node's
 pools, host networks and instances. A name the backup has no record of gets a new id.
 
@@ -210,7 +236,7 @@ The cluster is then as it was at the backup:
   being taken away stay so, and end by themselves.
 
   ```sh
-  torngatd restore --backup torngat-backup --keep-standby n2 --keep-standby n3
+  torngatd restore --backup torngat-backup-... --admin-key torngatk1-sha256:... --keep-standby n2 --keep-standby n3
   ```
 - Controllers of then (voting or not, see [More controllers](nodes.md#more-controllers)): none is kept but the
   restored node. Their copy of the store and the keys they hold are of the old cluster. Each membership ends
