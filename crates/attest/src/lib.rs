@@ -426,6 +426,42 @@ mod tests {
         assert!(activate(&other.ek, &ak_name, &ch).is_none());
     }
 
+    /// EK trust is one hop: a certificate signed by an intermediate is not trusted for the root
+    /// above it, only for the intermediate itself put among the anchors; and an anchor signs only
+    /// if it is a CA.
+    #[test]
+    fn an_endorsement_certificate_is_trusted_only_when_an_anchor_signed_it_directly() {
+        let issued = |cn: &str, by: Option<&rcgen::Issuer<'_, rcgen::KeyPair>>, ca: bool| {
+            let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.distinguished_name.push(rcgen::DnType::CommonName, cn);
+            if ca {
+                p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            }
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = match by {
+                Some(i) => p.signed_by(&key, i),
+                None => p.self_signed(&key),
+            };
+            (cert.unwrap().der().to_vec(), rcgen::Issuer::new(p, key))
+        };
+        let (root_der, root) = issued("vendor root", None, true);
+        let (intermediate_der, intermediate) = issued("intermediate", Some(&root), true);
+        let (leaf_der, leaf) = issued("no CA", Some(&root), false);
+        let trust = |t: &Tpm, anchors: &[&Vec<u8>]| {
+            let anchors: Vec<Vec<u8>> = anchors.iter().map(|a| (*a).clone()).collect();
+            verify_endorsement(&t.ek_cert, &anchors, None).map(|_| ())
+        };
+        let refused = Err(AttestError::UntrustedEndorsement);
+
+        let below = tpm(&intermediate);
+        assert_eq!(trust(&below, &[&root_der]), refused);
+        assert_eq!(trust(&below, &[&intermediate_der]), Ok(()));
+        let of_root = tpm(&root);
+        assert_eq!(trust(&of_root, &[&root_der]), Ok(()));
+        assert_eq!(trust(&of_root, &[&intermediate_der]), refused);
+        assert_eq!(trust(&tpm(&leaf), &[&leaf_der]), refused);
+    }
+
     #[test]
     fn keys_and_endorsements_are_checked() {
         let (anchor_der, issuer) = anchor();

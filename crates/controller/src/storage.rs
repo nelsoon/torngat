@@ -821,3 +821,6 @@ pub(crate) async fn assigned_storage(
         volume_types,
     })
 }
+
+#[cfg(test)]
+mod tests;

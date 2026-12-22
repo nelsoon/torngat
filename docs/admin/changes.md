@@ -65,6 +65,16 @@ node; without them no update can be made.
 - An instance on a node is removed and its delete's operation is done in the same write. If that operation's stored
   record cannot be read, the delete now ends all the same; before, the instance stayed `deleting`.
 
+## Backups are saved with `torngat backup save` (breaking)
+
+- **A backup file made with `torngat api GET /v1/platform/backup > file` is damaged and does not restore**, although
+  the command ended without an error. Make a new backup now, with
+  [`torngat backup save`](backup.md#back-up), and delete the damaged file. A backup made with `curl` is not concerned.
+- `torngat api` refuses an answer that is not text: a backup, and console output. It prints nothing and fails. Use
+  `torngat backup save` and `torngat instance console`.
+- `torngat backup save` needs controllers of this release: an earlier one sends no SHA-256 with the backup, and the
+  command refuses it.
+
 ## Organizations and projects can be made
 
 - `torngat org` and `torngat project` create, list, show and change organizations and projects

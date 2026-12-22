@@ -922,6 +922,22 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// The image pass reads the volumes before the images: a volume it read whose image it did not
+    /// read is one of an image that is gone, never of one made since. A source check: the pass has
+    /// no moment between the two that a test can take.
+    #[test]
+    fn the_image_pass_reads_volumes_before_images() {
+        let src = include_str!("images.rs");
+        let (_, pass) = src.split_once("pub async fn images_once(").unwrap();
+        let (pass, _) = pass.split_once("\n}\n").unwrap();
+        let read = |what: &str| {
+            let found: Vec<usize> = pass.match_indices(what).map(|(i, _)| i).collect();
+            assert_eq!(found.len(), 1, "{what}");
+            found[0]
+        };
+        assert!(read("all::<Volume>(") < read("all::<Image>("));
+    }
+
     /// An image that node n1 imports, whose two sizes are reported and whose volumes are not made
     /// yet, on the store of a controller.
     async fn importing() -> (tempfile::TempDir, torngat_store::Store, Controller, Image) {

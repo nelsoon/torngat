@@ -1,0 +1,572 @@
+//! The API boundary (`docs/SECURITY-NOTES.md`, **apiserver**): what a client may not set is
+//! ignored, and every `validate()` runs, for every kind of object with a spec that a client creates
+//! or changes; and for the requests that carry no such object.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
+use torngat_api::settings::{BootSettings, ImageSettings};
+use torngat_api::{compute, image, network, node, storage, tenancy};
+use torngat_apiserver::{router, routes, testing};
+use torngat_store::{Key, Precondition, Store};
+use tower::ServiceExt;
+
+const PROJECT: &str = "/v1/orgs/acme/projects/web";
+/// What a forged object says of itself, never a value the server gives.
+const FORGED_ID: &str = "00000000-0000-4000-8000-0000000f0f0f";
+const FORGED_TIME: &str = "2001-02-03T04:05:06Z";
+
+struct Env {
+    app: Router,
+    store: Store,
+    _dir: TempDir,
+}
+
+/// The API on a store that holds the node `n1`, as the controller adds it.
+async fn env() -> Env {
+    let dir = TempDir::new().unwrap();
+    let store = testing::open_store(dir.path()).await;
+    let node = json!({
+        "metadata": {"name": "n1", "scope": {"kind": "platform"},
+                     "uid": "00000000-0000-4000-8000-000000000001"},
+        "spec": {"roles": ["compute"]},
+        "status": {},
+    });
+    store
+        .put(
+            Key::new("platform", ["nodes", "n1"]).unwrap(),
+            serde_json::to_vec(&node).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    Env {
+        app: router(testing::state(&store, dir.path())),
+        store,
+        _dir: dir,
+    }
+}
+
+/// A request as the administrator.
+async fn call(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .extension(testing::admin())
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// What the `validate()` of a body says of it; `None` when it passes, or does not even
+/// deserialize.
+type Refusal = fn(&Value) -> Option<String>;
+
+macro_rules! refusal {
+    ($t:ty) => {
+        |v| {
+            let read = serde_json::from_value::<$t>(v.clone()).ok()?;
+            read.validate().err().map(|e| e.to_string())
+        }
+    };
+}
+
+/// One kind of object, with metadata, a spec and a status, that a client creates or changes.
+struct Kind {
+    /// Its collection, and the query parameter that names a new object. `None`: not created
+    /// through the API (a node).
+    create: Option<(String, &'static str)>,
+    name: &'static str,
+    /// The object of that name.
+    one: String,
+    spec: Value,
+    /// The same with what only its `validate()` refuses.
+    bad: Value,
+    refusal: Refusal,
+}
+
+/// Every kind, each after the kinds it names.
+fn kinds() -> Vec<Kind> {
+    let kind = |collection: String,
+                id: &'static str,
+                name: &'static str,
+                spec: Value,
+                (field, value): (&str, Value),
+                refusal: Refusal| {
+        let mut bad = spec.clone();
+        bad[field] = value;
+        Kind {
+            one: format!("{collection}/{name}"),
+            create: (!id.is_empty()).then_some((collection, id)),
+            name,
+            spec,
+            bad,
+            refusal,
+        }
+    };
+    let image = json!({"source": {"url": "https://cloud.example/x.qcow2",
+                                  "checksum": {"sha256": "a".repeat(64)}},
+                       "volume_type": "fast"});
+    vec![
+        Kind {
+            // Created in the platform's collection, read and changed at its own path.
+            one: "/v1/orgs/acme".into(),
+            ..kind(
+                "/v1/platform/organizations".into(),
+                "organization_id",
+                "acme",
+                json!({"display_name": "Acme"}),
+                ("description", json!("a\nb")),
+                refusal!(tenancy::OrganizationSpec),
+            )
+        },
+        kind(
+            "/v1/orgs/acme/projects".into(),
+            "project_id",
+            "web",
+            json!({"display_name": "Web"}),
+            ("description", json!("a\nb")),
+            refusal!(tenancy::ProjectSpec),
+        ),
+        kind(
+            "/v1/platform/nodes".into(),
+            "",
+            "n1",
+            json!({"roles": ["compute"]}),
+            ("peer_address", json!("127.0.0.1:7445")),
+            refusal!(node::NodeSpec),
+        ),
+        kind(
+            "/v1/platform/storagePools".into(),
+            "storage_pool_id",
+            "n1-data",
+            json!({"node": "n1", "driver": "lvm", "source": "data"}),
+            ("scrub_interval_days", json!(u32::MAX)),
+            refusal!(storage::StoragePoolSpec),
+        ),
+        kind(
+            "/v1/platform/volumeTypes".into(),
+            "volume_type_id",
+            "fast",
+            json!({"pools": ["n1-data"]}),
+            ("description", json!("a\nb")),
+            refusal!(storage::VolumeTypeSpec),
+        ),
+        kind(
+            format!("{PROJECT}/volumes"),
+            "volume_id",
+            "data",
+            json!({"volume_type": "fast", "size_gib": 10}),
+            ("size_gib", json!(0)),
+            refusal!(storage::VolumeSpec),
+        ),
+        kind(
+            "/v1/platform/images".into(),
+            "image_id",
+            "debian",
+            image.clone(),
+            ("description", json!("a\nb")),
+            refusal!(image::ImageSpec),
+        ),
+        kind(
+            format!("{PROJECT}/images"),
+            "image_id",
+            "debian",
+            image,
+            ("description", json!("a\nb")),
+            refusal!(image::ImageSpec),
+        ),
+        kind(
+            "/v1/platform/hostNetworks".into(),
+            "host_network_id",
+            "n1-prov",
+            json!({"node": "n1", "uplink": "eno1", "vlan": 100, "roles": ["provider"],
+                   "physnet": "physnet1"}),
+            ("mtu", json!(100)),
+            refusal!(network::HostNetworkSpec),
+        ),
+        kind(
+            "/v1/platform/providerNetworks".into(),
+            "provider_network_id",
+            "public",
+            json!({"physnet": "physnet1", "tenants": false,
+                   "pool": {"scope": "external", "cidr": "203.0.113.0/24",
+                            "gateway": "203.0.113.1", "first": "203.0.113.10",
+                            "last": "203.0.113.20"}}),
+            (
+                "dns",
+                json!(["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"]),
+            ),
+            refusal!(network::ProviderNetworkSpec),
+        ),
+        kind(
+            format!("{PROJECT}/networks"),
+            "network_id",
+            "lan",
+            json!({"private": {"cidr": "10.0.0.0/24"}}),
+            ("private", json!({"cidr": "10.0.0.0/8"})),
+            refusal!(network::NetworkSpec),
+        ),
+        kind(
+            format!("{PROJECT}/instances"),
+            "instance_id",
+            "web",
+            json!({"vcpus": 2, "memory_mib": 2048}),
+            ("vcpus", json!(0)),
+            refusal!(compute::InstanceSpec),
+        ),
+    ]
+}
+
+/// `body` with every server-set part a client could try.
+fn forge(mut body: Value) -> Value {
+    body["metadata"] = json!({
+        "name": "forged", "scope": {"kind": "platform"}, "uid": FORGED_ID, "cell": "forged",
+        "labels": {"forged": "yes"}, "generation": 99, "etag": "forged",
+        "create_time": FORGED_TIME, "update_time": FORGED_TIME, "delete_time": FORGED_TIME,
+    });
+    body["status"] = json!({
+        "phase": "running", "runtime": "running", "node": "n1", "node_uid": FORGED_ID,
+        "message": "forged", "observed_generation": 99, "pending_operation": FORGED_ID,
+        "granted_bytes": 99, "formatted": true, "format_started": true, "capacity_bytes": 99,
+        "allocations": {"10.0.0.9": FORGED_ID}, "agent_version": "forged",
+    });
+    for k in [
+        "uid",
+        "cell",
+        "generation",
+        "create_time",
+        "update_time",
+        "delete_time",
+    ] {
+        body[k] = body["metadata"][k].clone();
+    }
+    body
+}
+
+/// Every object as read back after its create and after an update, each body passed through
+/// `send` first.
+async fn made(send: fn(Value) -> Value) -> Vec<Value> {
+    let e = env().await;
+    let mut out = Vec::new();
+    for k in kinds() {
+        let body = |env: &str| send(json!({"spec": k.spec, "labels": {"env": env}}));
+        let mut writes = vec![(Method::PATCH, k.one.clone(), body("dev"))];
+        if let Some((collection, id)) = &k.create {
+            let uri = format!("{collection}?{id}={}", k.name);
+            writes.insert(0, (Method::POST, uri, body("test")));
+        }
+        for (method, uri, body) in writes {
+            let (s, v) = call(&e.app, method, &uri, Some(&body)).await;
+            assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+            let (s, v) = call(&e.app, Method::GET, &k.one, None).await;
+            assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+            out.push(v);
+        }
+    }
+    e.store.shutdown().await.unwrap();
+    out
+}
+
+/// A client sets an object's labels and spec, nothing else: with the metadata and the status of
+/// its own making in the body (and their fields beside them), at the create and at the update, an
+/// object is the one the same request without them makes, for every kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_server_sets_is_never_taken_from_a_client() {
+    let (honest, forged) = (made(|b| b).await, made(forge).await);
+    assert_eq!(honest.len(), forged.len());
+    for (mut h, mut f) in honest.into_iter().zip(forged) {
+        // What differs from one run to the next: looked at here, then left out of the comparison.
+        for (part, field, bad) in [
+            ("metadata", "uid", FORGED_ID),
+            ("metadata", "etag", "forged"),
+            ("metadata", "create_time", FORGED_TIME),
+            ("metadata", "update_time", FORGED_TIME),
+            ("status", "pending_operation", FORGED_ID),
+        ] {
+            assert_ne!(f[part][field], json!(bad), "{f}");
+            for v in [&mut h, &mut f] {
+                if let Some(x) = v[part].get_mut(field) {
+                    *x = Value::Null;
+                }
+            }
+        }
+        assert_eq!(f, h);
+    }
+}
+
+/// The message of a request refused as invalid.
+fn refused(what: &str, (s, v): &(StatusCode, Value)) -> String {
+    assert_eq!(*s, StatusCode::BAD_REQUEST, "{what}: {v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{what}: {v}");
+    v["error"]["message"].as_str().unwrap().to_owned()
+}
+
+/// A spec that deserializes and that its `validate()` refuses, and labels the metadata's refuses,
+/// are refused at the create and at the update, for every kind, and nothing is written. (A
+/// network's update is refused because its spec never changes.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_validate_runs_at_the_create_and_at_the_update() {
+    let e = env().await;
+    let bad_labels = json!({"Bad Key": "v"});
+    for k in kinds() {
+        let why = (k.refusal)(&k.bad).expect("it deserializes, and only validate() refuses it");
+        assert_eq!((k.refusal)(&k.spec), None, "{}", k.one);
+        if let Some((collection, id)) = &k.create {
+            let uri = format!("{collection}?{id}={}", k.name);
+            let create = async |b: Value| call(&e.app, Method::POST, &uri, Some(&b)).await;
+            let said = refused(&uri, &create(json!({"spec": k.bad})).await);
+            assert!(said.contains(&why), "{uri}: {said:?}, not {why:?}");
+            refused(
+                &uri,
+                &create(json!({"spec": k.spec, "labels": bad_labels})).await,
+            );
+            let (s, v) = call(&e.app, Method::GET, &k.one, None).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+            let (s, v) = create(json!({"spec": k.spec})).await;
+            assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        }
+        let before = call(&e.app, Method::GET, &k.one, None).await;
+        assert_eq!(before.0, StatusCode::OK, "{}: {}", k.one, before.1);
+        let update = async |b: Value| call(&e.app, Method::PATCH, &k.one, Some(&b)).await;
+        let said = refused(&k.one, &update(json!({"spec": k.bad})).await);
+        // A network's spec never changes: any other one is refused for that, `validate()` not run.
+        let why = if k.one == format!("{PROJECT}/networks/lan") {
+            network::NetworkError::Immutable.to_string()
+        } else {
+            why
+        };
+        assert!(said.contains(&why), "{}: {said:?}, not {why:?}", k.one);
+        refused(&k.one, &update(json!({"labels": bad_labels})).await);
+        let after = call(&e.app, Method::GET, &k.one, None).await;
+        assert_eq!(after, before, "a refused update changed it");
+    }
+    // The scope and the names, checked as they are parsed.
+    let body = json!({"spec": {"vcpus": 2, "memory_mib": 2048}});
+    for uri in [
+        "/v1/orgs/Acme/projects/web/instances?instance_id=x",
+        "/v1/orgs/acme/projects/we_b/instances?instance_id=x",
+        "/v1/orgs/acme/projects/web/instances?instance_id=X",
+    ] {
+        refused(uri, &call(&e.app, Method::POST, uri, Some(&body)).await);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The bodies that are no object's: each refused with what its `validate()` says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_validate_runs_on_the_other_requests() {
+    let e = env().await;
+    let cases: [(Method, &str, Value, Refusal); 7] = [
+        (
+            Method::POST,
+            "/v1/platform/joinTokens",
+            json!({"ttl_seconds": 1}),
+            refusal!(CreateJoinTokenRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/platform/nodes/n1:renewalToken",
+            json!({"ttl_seconds": 1}),
+            refusal!(CreateRenewalTokenRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/platform/nodes/n1:forceRemoveRole",
+            json!({"role": "compute", "number": 0}),
+            refusal!(node::ForceRemoveRole),
+        ),
+        (
+            Method::POST,
+            "/v1/platform/nodes/n1:withdrawForce",
+            json!({"role": "compute", "number": 0}),
+            refusal!(node::WithdrawForce),
+        ),
+        (
+            Method::POST,
+            "/v1/platform/members/n1:forget",
+            json!({"member": 0}),
+            refusal!(node::ForgetMember),
+        ),
+        (
+            Method::PUT,
+            "/v1/platform/settings/boot",
+            json!({"required": false, "pk": ["ab"], "kek": [], "db": [], "boot": []}),
+            refusal!(BootSettings),
+        ),
+        (
+            Method::PUT,
+            "/v1/platform/settings/images",
+            json!({"max_image_gib": 0}),
+            refusal!(ImageSettings),
+        ),
+    ];
+    for (method, uri, body, refusal) in cases {
+        let why = refusal(&body).expect("it deserializes, and only validate() refuses it");
+        let said = refused(uri, &call(&e.app, method, uri, Some(&body)).await);
+        assert!(said.contains(&why), "{uri}: {said:?}, not {why:?}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The kinds above are all of them: every route that changes an object (`PATCH`), and every
+/// collection a client creates one in. Not among them, as they take no object with metadata, a spec
+/// and a status: node registrations, administrator keys, join tokens and the settings (`PUT`);
+/// those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
+#[test]
+fn the_kinds_checked_are_every_kind_a_client_writes() {
+    let kinds = kinds();
+    let checked = |path: &str| {
+        let is = |uri: &str| {
+            let (uri, path) = (uri.split('/'), path.split('/'));
+            uri.clone().count() == path.clone().count()
+                && uri.zip(path).all(|(u, p)| u == p || p.starts_with('{'))
+        };
+        kinds
+            .iter()
+            .any(|k| is(&k.one) || k.create.as_ref().is_some_and(|(c, _)| is(c)))
+    };
+    let table = routes::table();
+    let written: Vec<&str> = table
+        .routes()
+        .iter()
+        .filter(|r| {
+            r.verb == routes::Verb::Patch
+                || (r.verb == routes::Verb::Post && r.group == routes::Group::Writes)
+        })
+        .map(|r| r.path)
+        .collect();
+    assert!(written.len() > 15, "{written:?}");
+    for path in written {
+        assert!(
+            checked(path),
+            "{path} is written by clients and not in `kinds`"
+        );
+    }
+}
+
+/// The lines of `text` but those of its test modules: from a `mod` marked `#[cfg(test)]` to the `}`
+/// at column 0 that closes it (a comment may follow), under rustfmt. A test item of another form is
+/// kept, so that no code is ever left out with it.
+fn without_test_modules(text: &str) -> Vec<&str> {
+    let (mut kept, mut marked, mut skipped) = (Vec::new(), false, false);
+    for line in text.lines() {
+        if skipped {
+            skipped = line != "}" && !line.starts_with("} //");
+            continue;
+        }
+        let module = line.starts_with("mod ") || line.starts_with("pub(crate) mod ");
+        skipped = marked && module && line.ends_with('{');
+        if !skipped {
+            kept.push(line);
+        }
+        marked = line == "#[cfg(test)]";
+    }
+    kept
+}
+
+#[test]
+fn the_scan_leaves_out_test_modules_only() {
+    let text = "a\n#[cfg(test)]\nmod testdisk;\nb {\n    #[cfg(test)]\n    c: D,\n}\n\
+                #[cfg(test)]\nmod tests {\n    fn t() {\n    }\n}\ne\n\
+                #[cfg(test)]\nmod more {\n    f\n} // mod more\ng\n";
+    let kept: Vec<&str> = without_test_modules(text)
+        .into_iter()
+        .map(str::trim)
+        .collect();
+    let mark = "#[cfg(test)]";
+    let want = [
+        "a",
+        mark,
+        "mod testdisk;",
+        "b {",
+        mark,
+        "c: D,",
+        "}",
+        mark,
+        "e",
+        mark,
+        "g",
+    ];
+    assert_eq!(kept, want);
+}
+
+/// A source check: the router is served over TLS streams alone. In the code of every crate it is
+/// mounted only by the API crate's two serving functions, which take nothing but TLS streams, and
+/// HTTP is served in two files: theirs, and the node's metadata service, which is not the API.
+#[test]
+fn the_api_is_served_only_over_tls() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let mut mounts = Vec::new();
+    let mut servers = BTreeSet::new();
+    let mut dirs: Vec<_> = std::fs::read_dir(crates)
+        .unwrap()
+        .map(|c| c.unwrap().path().join("src"))
+        .filter(|d| d.is_dir())
+        .collect();
+    assert!(dirs.len() > 10, "{dirs:?}");
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                // A module's own tests may call the router directly.
+                if path.file_name().is_some_and(|n| n != "tests") {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let file = path.strip_prefix(crates).unwrap().display().to_string();
+            for line in without_test_modules(&text).into_iter().map(str::trim) {
+                let has = |what: &str| line.contains(what) && !line.starts_with("//");
+                let mounted = has("router(") || has("router_with(");
+                if mounted && !line.contains("fn router") {
+                    mounts.push(format!("{file}: {line}"));
+                }
+                if has("serve_connection") || has("axum::serve") {
+                    servers.insert(file.clone());
+                }
+            }
+        }
+    }
+    mounts.sort();
+    assert_eq!(
+        mounts,
+        [
+            "apiserver/src/lib.rs: router_with(state, Arc::new(AllowEvery))",
+            "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, (stop, grace)).await",
+            "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, never).await",
+        ]
+    );
+    let want = ["agent/src/metadata.rs", "apiserver/src/lib.rs"];
+    assert_eq!(servers, want.map(str::to_owned).into());
+    let lib = std::fs::read_to_string(crates.join("apiserver/src/lib.rs")).unwrap();
+    for f in ["serve_tls", "serve_tls_until", "serve_app"] {
+        let from = lib.find(&format!("async fn {f}<S>(")).expect(f);
+        let head = &lib[from..from + lib[from..].find("\n{").unwrap()];
+        let takes = "S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>";
+        assert!(head.contains(takes), "{head}");
+    }
+}
