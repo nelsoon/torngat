@@ -1245,22 +1245,25 @@ async fn a_controller_back_as_a_follower_sends_nodes_on() {
     let next = three
         .served_by_leader("n1", &[first], Duration::from_secs(30))
         .await;
-    // Its session there settled: the same stream for 2 s (a stream opened before the new
-    // leader's index serves ends with "retry", and the node opens another).
+    // Its session there settled: one stream, the same for 2 s (a stream opened before the new
+    // leader's index serves ends with "retry", and the node opens another after its wait, which
+    // with the connection can take longer than that: no stream does not count).
     let mut stream = three
         .member(next)
         .ctl
         .links
         .stream_of(common::node_uid("n1"));
     let mut since = Instant::now();
+    let deadline = since + Duration::from_secs(30);
     while since.elapsed() < Duration::from_secs(2) {
+        assert!(Instant::now() < deadline, "no settled stream: {stream:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
         let now = three
             .member(next)
             .ctl
             .links
             .stream_of(common::node_uid("n1"));
-        if now != stream {
+        if now != stream || now.is_none() {
             (stream, since) = (now, Instant::now());
         }
     }
