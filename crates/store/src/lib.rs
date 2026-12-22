@@ -37,6 +37,8 @@ use tokio::sync::{broadcast, oneshot};
 pub use cached::Cached;
 pub use cluster::ClusterUid;
 pub use key::{Key, KeyError, Prefix};
+#[cfg(feature = "test-util")]
+pub use recover::stored_snapshot;
 pub use recover::{
     Forced, HeldMembership, LogPosition, OfflineError, StoredVote, Summary, force_single_voter,
     summary,
