@@ -2216,7 +2216,12 @@ async fn a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead() {
     let level = torngat_controller::level::own().unwrap();
     torngat_members::level::write_first(s, level).await.unwrap();
 
-    // Its node does not report that it runs the controller's services.
+    // Its node does not report that it runs the controller's services, which alone is missing: its
+    // release is at the level.
+    let released = |n: &mut torngat_api::node::Node| {
+        n.status.agent_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    };
+    edit_node(s, &node, released).await;
     let steps = passes(s).await;
     assert!(!steps.contains(&Step::Promote(2)), "{steps:?}");
     // It does, with no release, then with one below the level.
@@ -2231,10 +2236,7 @@ async fn a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead() {
         assert_eq!(RaftView::of(s).0.voters, BTreeSet::from([1]));
     }
     // At the level: a voter, then its record follows.
-    edit_node(s, &node, |n| {
-        n.status.agent_version = Some(env!("CARGO_PKG_VERSION").to_owned());
-    })
-    .await;
+    edit_node(s, &node, released).await;
     let steps = reconcile_until(s, 2, MemberState::Voter).await;
     assert_eq!(steps, vec![Step::Promote(2), Step::Voter(2)]);
     let (raft, _) = RaftView::of(s);

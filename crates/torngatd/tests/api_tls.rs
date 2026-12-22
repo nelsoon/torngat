@@ -266,16 +266,18 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         status_over_tls(&api, &node_ca, Some(&KEY.0)),
         "HTTP/1.1 200 OK"
     );
-    let mut plain = TcpStream::connect(&api).unwrap();
-    plain
-        .write_all(b"GET /v1/version HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut got = Vec::new();
-    let _ = plain.read_to_end(&mut got);
-    assert!(
-        !got.starts_with(b"HTTP/"),
-        "plain HTTP answered on loopback"
-    );
+    for listener in [&api, &api_tls] {
+        let mut plain = TcpStream::connect(listener).unwrap();
+        plain
+            .write_all(b"GET /v1/version HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut got = Vec::new();
+        let _ = plain.read_to_end(&mut got);
+        assert!(
+            !got.starts_with(b"HTTP/"),
+            "plain HTTP answered on {listener}"
+        );
+    }
     assert!(tls.join("api.pem").exists() && tls.join("api.key").exists());
     let end = Instant::now() + Duration::from_secs(20);
     while issued.exists() {

@@ -352,3 +352,32 @@ async fn a_call_is_cut_at_the_server_timeout_but_not_its_stream() {
     let waited = tokio::time::timeout(Duration::from_millis(1200), down.message()).await;
     assert!(waited.is_err(), "the stream is still open: {waited:?}");
 }
+
+/// At most 32 streams on a connection: a call beyond them is not taken until one of them ends. The
+/// same limit is on the endpoint that points nodes to the leader (a source check).
+#[tokio::test]
+async fn a_connection_has_at_most_32_streams() {
+    let (_svc, c) = connect(CONTROL_LIMITS).await;
+    // One by one: each was answered, so the server's limit is known to the client.
+    let mut open = Vec::new();
+    for _ in 0..32 {
+        let (tx, rx) = tokio::sync::mpsc::channel::<SyncUp>(1);
+        let up = tokio_stream::wrappers::ReceiverStream::new(rx);
+        open.push((tx, c.clone().sync(up).await.unwrap()));
+    }
+    let mut last = c.clone();
+    let mut beyond = std::pin::pin!(last.heartbeat(HeartbeatRequest::default()));
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut beyond).await;
+    assert!(early.is_err(), "a 33rd stream: {early:?}");
+    // Both its ways end: the server has one stream less.
+    open.pop();
+    let taken = tokio::time::timeout(Duration::from_secs(30), beyond).await;
+    taken.expect("taken once a stream ended").unwrap();
+
+    let src = include_str!("lib.rs");
+    assert_eq!(
+        src.matches("tonic::transport::Server::builder()").count(),
+        2
+    );
+    assert_eq!(src.matches(".max_concurrent_streams(32)").count(), 2);
+}
