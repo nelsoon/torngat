@@ -900,6 +900,18 @@ mod tests {
         let (asker, asked) = signing(&ca, Some(now()));
         finish(d, role, &asker, now()).await.unwrap();
         assert!(asked.lock().unwrap().is_empty(), "asked with no key");
+        // Damaged or empty: refused, the file named and nothing of it shown, and left as it is.
+        for damaged in ["", "-----BEGIN damaged-text"] {
+            std::fs::write(d.join(key_file), damaged).unwrap();
+            let e = finish(d, role, &asker, now())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&d.join(key_file).display().to_string()), "{e}");
+            assert!(!e.contains("damaged-text"), "{e}");
+            assert_eq!(std::fs::read_to_string(d.join(key_file)).unwrap(), damaged);
+        }
+        assert!(asked.lock().unwrap().is_empty(), "asked for a damaged key");
         let key = ca.issue_server(role).unwrap().key_pem.unwrap();
         std::fs::write(d.join(key_file), &key).unwrap();
         assert!(finish(d, role, &refusing(&ca), now()).await.is_err());
