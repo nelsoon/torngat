@@ -45,4 +45,10 @@ else
   cargo test --workspace --all-features --locked
 fi
 cargo deny check
-echo "ci-local: all checks passed"
+web=""
+if command -v corepack >/dev/null || command -v pnpm >/dev/null; then
+  scripts/web-check.sh
+else
+  web=", but the checks of web/ were skipped: neither corepack nor pnpm is installed (CI runs them)"
+fi
+echo "ci-local: all checks passed$web"
