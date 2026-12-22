@@ -7,12 +7,11 @@
 //! at the leader it was sent to), or it answered `503` with `Retry-After` (no leader known, said
 //! before any handler) or `429` (its address held back after refused requests, or with too many
 //! key checks in flight; its key, or the controller, with too many requests served at once: all
-//! before any handler), or `503` to a `GET` or `HEAD` (a read changes
-//! nothing). Any other answer, a `503` to a write included (its outcome
-//! may be unknown), is the answer; so is a write sent whose answer is lost, with a note that it
-//! may have been made. After a round of every
-//! address in which nothing was done and one said `Retry-After`, it waits that long (at most
-//! [`MAX_RETRY_WAIT`]) and makes one more round. A controller that does not lead sends the
+//! before any handler), or `503` to a `GET` or `HEAD` (a read changes nothing). Any other answer, a
+//! `503` to a write included (its outcome may be unknown), is the answer; so is a write sent whose
+//! answer is lost, with a note that it may have been made. After a round of every address in which
+//! nothing was done and one said `Retry-After`, it waits that long (at most [`MAX_RETRY_WAIT`]) and
+//! makes one more round. A controller that does not lead sends the
 //! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times (past them,
 //! nothing was done: the next address), only to `https://` at an IP address and the same path
 //! and query, under the same checks as any address (the cluster CA, `api.torngat`, the same key
