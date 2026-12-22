@@ -7,6 +7,7 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, State};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus};
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
@@ -123,10 +124,40 @@ pub struct CreateQuery {
     request_id: Option<Uuid>,
 }
 
+/// What the request id of an instance's create was used for: what was asked, and its operation.
+/// Written with the instance, and never after: the instance may change since.
+///
+/// The user data is kept as its SHA-256 only: nothing removes the record, and it must not hold what
+/// a tenant wrote there once the instance is deleted.
 #[derive(Debug, Deserialize, Serialize)]
-struct RequestRecord {
+pub(crate) struct RequestRecord {
     target: String,
     operation: Uuid,
+    /// Without its `user_data`.
+    spec: InstanceSpec,
+    labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_data_sha256: Option<String>,
+}
+
+impl RequestRecord {
+    pub(crate) fn new(target: String, operation: Uuid, input: &InstanceInput) -> Self {
+        let mut spec = input.spec.clone();
+        let user_data = spec.user_data.take();
+        Self {
+            target,
+            operation,
+            spec,
+            labels: input.labels.clone(),
+            user_data_sha256: user_data.map(|u| torngat_pki::hex(&Sha256::digest(u))),
+        }
+    }
+
+    /// Whether both ask for the same.
+    pub(crate) fn asks_as(&self, other: &Self) -> bool {
+        (&self.target, &self.spec, &self.labels) == (&other.target, &other.spec, &other.labels)
+            && self.user_data_sha256 == other.user_data_sha256
+    }
 }
 
 pub(crate) fn project_scope(org: &str, project: &str) -> Result<Scope, ApiError> {
@@ -181,6 +212,10 @@ pub(crate) async fn create(
         ..InstanceStatus::default()
     };
     let key = instance_key(scope, &n)?;
+    let mut request = request_id.map(|request| {
+        let asked = RequestRecord::new(target.clone(), id, &input);
+        (RequestId::new("requests", &within, request), asked)
+    });
     let input = Input {
         labels: input.labels,
         spec: input.spec,
@@ -194,23 +229,19 @@ pub(crate) async fn create(
         key: op_key(scope, id)?,
         value: serde_json::to_vec(&op)?,
     };
-    let mut request = request_id.map(|id| RequestId::new("requests", &within, id));
-    let record = RequestRecord {
-        target: target.clone(),
-        operation: id,
-    };
     for _ in 0..CAS_RETRIES {
-        let claim = request.as_ref().map(|r| r.claim(&record)).transpose()?;
+        let claim = request.as_ref().map(|(r, asked)| r.claim(asked));
+        let claim = claim.transpose()?;
         let (object, operation) = (object.clone(), Some(operation.clone()));
         match create_in(&st, &within, object, operation, claim).await? {
             Ok(_) => return Ok(op),
             Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
             Err(NotMade::IdUsed) => {}
         }
-        if let Some(r) = &mut request
+        if let Some((r, asked)) = &mut request
             && let Some((earlier, _)) = r.earlier(&st).await?
         {
-            return replay(&st, scope, earlier, &target).await;
+            return replay(&st, scope, earlier, asked).await;
         }
     }
     Err(ApiError::Aborted("the request id changed; retry".into()))
@@ -221,8 +252,8 @@ fn op_key(scope: &Scope, id: Uuid) -> Result<Key, ApiError> {
     torngat_seam::operation_key(scope, id).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// Answers a create whose request id was used by an earlier one in the same project, `rec` its
-/// record.
+/// Answers the create `asked`, whose request id was used by an earlier one in the same project,
+/// `rec` its record.
 ///
 /// Its reads must stay linearizable (`Store::get`): with a stale read, the operation's second read
 /// could miss an operation written with an instance already seen, and answer a false
@@ -231,9 +262,9 @@ async fn replay(
     st: &AppState,
     scope: &Scope,
     rec: RequestRecord,
-    target: &str,
+    asked: &RequestRecord,
 ) -> Result<Operation, ApiError> {
-    if rec.target != target {
+    if !rec.asks_as(asked) {
         return Err(ApiError::InvalidArgument(
             "request_id was already used for a different request".into(),
         ));
@@ -245,11 +276,11 @@ async fn replay(
             // #555). The id is never taken for unused then, which could make the instance twice.
             // No instance: the client is asked to retry. One whose operation is still missing
             // after it was seen is not this request's: its name is taken.
-            if !target_exists(st, target).await? {
+            if !target_exists(st, &rec.target).await? {
                 return Err(ApiError::Unavailable);
             }
             match get_op(st, scope, rec.operation).await {
-                Err(ApiError::NotFound(_)) => Err(ApiError::AlreadyExists(target.to_owned())),
+                Err(ApiError::NotFound(_)) => Err(ApiError::AlreadyExists(rec.target)),
                 found => found,
             }
         }
@@ -405,8 +436,9 @@ async fn update_then(
     let key = instance_key(scope, n)?;
     // Without an etag the update is read-modify-write: a status the controller writes in between
     // is read again and the update made on it, as `crud::Kind::update` does. A change of spec or
-    // labels in between (another client's) is refused. With an etag, one attempt.
-    let mut first: Option<(InstanceSpec, BTreeMap<String, String>)> = None;
+    // labels in between (another client's), or another instance made under the name, is refused.
+    // With an etag, one attempt.
+    let mut first: Option<(Uuid, InstanceSpec, BTreeMap<String, String>)> = None;
     let mut attempts = if upd.etag.is_some() { 1 } else { CAS_RETRIES };
     loop {
         attempts -= 1;
@@ -418,8 +450,9 @@ async fn update_then(
         let rev = cur.revision;
         check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
         let mut obj: Instance = decode(st, cur)?;
-        let seen = first.get_or_insert_with(|| (obj.spec.clone(), obj.metadata.labels.clone()));
-        if (&seen.0, &seen.1) != (&obj.spec, &obj.metadata.labels) {
+        let meta = &obj.metadata;
+        let seen = first.get_or_insert_with(|| (meta.uid, obj.spec.clone(), meta.labels.clone()));
+        if (&seen.0, &seen.1, &seen.2) != (&meta.uid, &obj.spec, &meta.labels) {
             return Err(ApiError::Aborted("the object changed; retry".into()));
         }
         // As for every kind deleted in steps: nothing changes it once its delete started.

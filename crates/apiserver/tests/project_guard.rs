@@ -315,8 +315,8 @@ async fn a_create_and_its_request_record_are_one_write() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The record of a request id used in an earlier project of the name (or by a version that did not
-/// record the project) says nothing in the project there is now: the create is made, and the
+/// The record of a request id used in an earlier project of the name (or by a version that recorded
+/// neither the project nor a format version) says nothing in the project there is now: the create is made, and the
 /// record is then its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_record_of_an_earlier_project_is_not_replayed() {
@@ -342,7 +342,9 @@ async fn a_request_record_of_an_earlier_project_is_not_replayed() {
         }
         if without_uid {
             let (key, _, mut old) = e.record(record).await;
-            old.as_object_mut().unwrap().remove("project_uid").unwrap();
+            for field in ["project_uid", "v"] {
+                old.as_object_mut().unwrap().remove(field).unwrap();
+            }
             let (keyspace, segs) = key.split_once('/').unwrap();
             let segs: Vec<_> = segs.split('/').collect();
             e.put(keyspace, &segs, &old).await;

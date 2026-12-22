@@ -414,7 +414,8 @@ impl Kind {
         W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
     {
         let key = self.key(scope, n)?;
-        let mut first: Option<(S, BTreeMap<String, String>)> = None;
+        // The uid too: an object made again under the name is not the one asked for.
+        let mut first: Option<(Uuid, S, BTreeMap<String, String>)> = None;
         let mut attempts = if upd.etag.is_some() { 1 } else { CAS_RETRIES };
         loop {
             attempts -= 1;
@@ -422,8 +423,10 @@ impl Kind {
             check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
             let rev = cur.revision;
             let old = read(cur)?;
-            let seen = first.get_or_insert_with(|| (old.spec.clone(), old.metadata.labels.clone()));
-            if (&seen.0, &seen.1) != (&old.spec, &old.metadata.labels) {
+            let meta = &old.metadata;
+            let seen =
+                first.get_or_insert_with(|| (meta.uid, old.spec.clone(), meta.labels.clone()));
+            if (&seen.0, &seen.1, &seen.2) != (&meta.uid, &old.spec, &meta.labels) {
                 return Err(ApiError::Aborted("the object changed; retry".into()));
             }
             if old.metadata.delete_time.is_some() {

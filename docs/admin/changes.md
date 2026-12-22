@@ -42,6 +42,13 @@ node; without them no update can be made.
 - **Do not send a create again across this update with the `request_id` it had before.** The earlier version did not
   record which project an id was used in, so the id counts as not used: if what the first create made was deleted since,
   it is made again. If it is still there, the answer is `409 ALREADY_EXISTS`.
+- The `request_id` of an instance's create sent again with another `spec` or other labels is refused with
+  `400 INVALID_ARGUMENT`, as a volume's was; before, it answered the first create's operation.
+- As before, one case is left where a create sent again makes a deleted volume again, empty: its first create was cut
+  short between its two writes (the volume, then the time it was made), and the volume was deleted before the create
+  was sent again.
+- A change of an instance, a volume, an image or a network that meets another object made meanwhile under the same name
+  is refused with `409 ABORTED`; before, it could be made on the new one if that had the same `spec` and labels.
 - The operations of creates and deletes say the uid of their project (`project_uid`).
 
 ## Operations are kept with their project (breaking)
