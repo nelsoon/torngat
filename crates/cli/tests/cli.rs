@@ -1045,7 +1045,8 @@ async fn serve_app(app: axum::Router, listener: Listener, chain: &[u8], key: &[u
     let slot = std::sync::Arc::new(torngat_controller::CertSlot::from_pem(chain, key).unwrap());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}", l.local_addr().unwrap());
-    let conns = torngat_controller::tls::api_incoming(l, slot).unwrap();
+    let conns =
+        torngat_controller::tls::api_incoming(l, slot, torngat_controller::Stop::never()).unwrap();
     tokio::spawn(testing::serve_tls_app(conns, app, listener));
     url
 }
@@ -1226,7 +1227,7 @@ async fn over_tls_the_cli_and_the_api_negotiate_the_hybrid_key_exchange() {
     let url = format!("https://{}", l.local_addr().unwrap());
     let groups = Arc::new(Mutex::new(Vec::new()));
     let seen = groups.clone();
-    let conns = torngat_controller::tls::api_incoming(l, slot)
+    let conns = torngat_controller::tls::api_incoming(l, slot, torngat_controller::Stop::never())
         .unwrap()
         .map(move |c| {
             if let Ok(s) = &c {

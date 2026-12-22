@@ -334,6 +334,8 @@ pub struct Three {
     config: Arc<rustls::ServerConfig>,
     /// Where member `id` is found, as the peer roster gives it.
     records: torngat_members::leader::Records,
+    /// The bounds `(confirmed_for, grace)` of every member's `Current`.
+    bounds: (Duration, Duration),
 }
 
 impl std::fmt::Debug for Three {
@@ -365,7 +367,8 @@ impl Three {
 
     /// [`Three::form`], member `id` reaching consoles through `consoles(id)`, and whether it is
     /// current as the leader kept with the bounds `(confirmed_for, grace)` ([`Three::current`]:
-    /// the test records the confirmations).
+    /// the test records the confirmations), as is each member served without the controller's
+    /// services ([`Three::serve_without_services`]).
     pub async fn form_with(
         base: &Path,
         listener: crate::Listener,
@@ -427,6 +430,7 @@ impl Three {
             others_currents: std::sync::Mutex::default(),
             config,
             records,
+            bounds: (confirmed_for, grace),
         };
         // At the leader, again while leadership moves.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -547,7 +551,7 @@ impl Three {
         ip: std::net::IpAddr,
         listener: crate::Listener,
     ) -> std::net::SocketAddr {
-        use torngat_members::leader::Leader;
+        use torngat_members::leader::{Current, Leader};
         let front = tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, 0))
             .await
             .unwrap();
@@ -556,6 +560,8 @@ impl Three {
         state.uploads = None;
         state.runs = crate::Runs::NoServices;
         state.leader = Leader::new(store.clone(), self.records.clone()).with_ports(7443, self.port);
+        let (confirmed_for, grace) = self.bounds;
+        state.current = Current::with_bounds(store.clone(), confirmed_for, grace);
         state.current.read_from(reads_in_process(
             self.net.clone(),
             store.clone(),

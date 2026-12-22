@@ -93,9 +93,9 @@ pub const PLACEMENT_HOLD: Duration = Duration::from_secs(20);
 
 /// Where the scheduling code reads liveness (#144 S2-4c, spec-144-s2-4 5.1, owner's decision
 /// Q311 a): when each node was last heard, and since when the source has listened without a
-/// break. In the controller's process the source is the serving side's table ([`Liveness`]); once
-/// the programs are apart it is fed from the serving program (S2-8). The scheduling code only
-/// reads it, and counts nothing heard before [`Heard::since`]: a source that just opened, or
+/// break. In the scheduling program the source is the liveness stream from the serving
+/// program ([`Streamed`], S2-8); in one process it is the serving side's table ([`Liveness`]).
+/// The scheduling code only reads it, and counts nothing heard before [`Heard::since`]: a source that just opened, or
 /// cannot tell, delays `offline` and placements, with the placement hold, and widens nothing
 /// (`listening_since`).
 pub trait Heard: Send + Sync + std::fmt::Debug {
@@ -186,12 +186,17 @@ impl torngat_seam::heard::Table for Liveness {
             .map(|(node, (at, _))| (*node, *at));
         (after.collect(), heard.last)
     }
+
+    fn since(&self) -> Option<Instant> {
+        Heard::since(self)
+    }
 }
 
 /// The liveness source of a scheduling program apart from the serving program (#144 S2-8a,
 /// spec-144-s2-8 3.4): the client of the liveness stream ([`torngat_seam::heard::Listener`]).
 /// Without a stream, or before its opening is whole, it cannot tell: `since` is `None` and no
-/// node is live or heard; its opening is later after every gap. Nothing runs it until S2-8c.
+/// node is live or heard; its opening is later after every gap. The
+/// scheduling program's (S2-8c).
 #[derive(Debug, Clone)]
 pub struct Streamed(pub torngat_seam::heard::Listener);
 
@@ -345,7 +350,7 @@ impl Controller {
     }
 
     /// [`Sched::with_placement_hold`] on its scheduling code's context (tests: `torngatd`'s
-    /// serving program sets it on its own).
+    /// scheduling program sets it on its own).
     pub fn with_placement_hold(mut self, hold: Duration) -> Self {
         self.sched = self.sched.with_placement_hold(hold);
         self
@@ -1132,15 +1137,22 @@ pub enum ServeError {
     Transport(#[from] tonic::transport::Error),
 }
 
-/// When a server stops ([`serve`], [`join_service::serve_join`]): at once it stops accepting (its
-/// listening socket is closed, so new connections are refused by the kernel), then it ends once its
-/// connections have closed, or [`STOP_GRACE`] after the stop at the latest. Calls still running
-/// then (a node's sync stream) go on with the process, and end with the store.
+/// When a server stops ([`serve`], [`join_service::serve_join`], the API's listeners): at once it
+/// takes the connections already queued, a bounded number, and closes its listening socket, so new
+/// connections are refused by the kernel; the TLS handshakes in progress have [`STOP_HANDSHAKES`] to
+/// end and are served ([`tls::incoming_diverted`]); then its connections are told to end once their
+/// calls in progress are answered. It ends once they have closed, or [`STOP_GRACE`] after the stop
+/// at the latest. Calls still running then (a node's sync stream) go on with the process, and end
+/// with the store.
 #[derive(Debug, Clone)]
 pub struct Stop(tokio::sync::watch::Receiver<bool>);
 
 /// How long a stopping server lets its calls in progress finish.
 pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a stopping server waits for the TLS handshakes in progress, within [`STOP_GRACE`]: the
+/// rest is left to answer the requests that come with them.
+pub const STOP_HANDSHAKES: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Stop {
     /// A stop, and what requests it (`send(true)`). Dropping the sender never requests it.
@@ -1161,14 +1173,26 @@ impl Stop {
         }
     }
 
+    /// Whether the stop is requested.
+    pub fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Returns [`STOP_HANDSHAKES`] after the stop is requested: when a server drops its connections
+    /// ([`tls::incoming_diverted`]), unless they ended before, with no handshake left.
+    pub async fn handshakes_over(self) {
+        self.requested().await;
+        tokio::time::sleep(STOP_HANDSHAKES).await;
+    }
+
     /// Runs `server` (which stops accepting on this stop) until it ends, or [`STOP_GRACE`] after
-    /// the stop.
-    async fn bound(
+    /// the stop (`Ok`).
+    pub async fn bound<E>(
         self,
-        server: impl std::future::Future<Output = Result<(), tonic::transport::Error>>,
-    ) -> Result<(), ServeError> {
+        server: impl std::future::Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
         tokio::select! {
-            r = server => Ok(r?),
+            r = server => r,
             () = async {
                 self.requested().await;
                 tokio::time::sleep(STOP_GRACE).await;
@@ -1213,7 +1237,7 @@ pub async fn serve(
 ) -> Result<(), ServeError> {
     let ctl = ctl.into();
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
-    let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
+    let incoming = tls::incoming_diverted(listener, config, CONTROL_HANDSHAKES, None, stop.clone());
     let leader = ctl.leader.clone();
     let service = ControlService::new(ctl);
     let index = service.index().clone();
@@ -1225,8 +1249,8 @@ pub async fn serve(
             leader,
             index,
         })
-        .serve_with_incoming_shutdown(incoming, stop.clone().requested());
-    stop.bound(server).await
+        .serve_with_incoming_shutdown(incoming, stop.clone().handshakes_over());
+    Ok(stop.bound(server).await?)
 }
 
 /// The control endpoint's gate ([`leader::admit`]), in front of the service: it sees which call
@@ -1333,12 +1357,12 @@ pub async fn serve_pointing(
     stop: Stop,
 ) -> Result<(), ServeError> {
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
-    let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
+    let incoming = tls::incoming_diverted(listener, config, CONTROL_HANDSHAKES, None, stop.clone());
     let server = tonic::transport::Server::builder()
         .max_concurrent_streams(32)
         .add_service(Pointing(Arc::new(leader)))
-        .serve_with_incoming_shutdown(incoming, stop.clone().requested());
-    stop.bound(server).await
+        .serve_with_incoming_shutdown(incoming, stop.clone().handshakes_over());
+    Ok(stop.bound(server).await?)
 }
 
 #[cfg(test)]
