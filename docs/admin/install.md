@@ -175,6 +175,34 @@ When you are held back (`429`), the way in is the controller that leads (`tornga
 that controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
 who can open a tunnel to it reach that listener, and they still need an administrator's key.
 
+### Too many requests at once
+
+A controller serves at most 320 API requests at once. One administrator key may have 128 of them at once from the
+network, and 32 of the 320 are kept for the controller's own loopback listener. One request more is answered
+`429 RESOURCE_EXHAUSTED` with `Retry-After: 1`. Nothing was done, a create or a delete neither: send the same request
+again after a second. The message says which limit it was, and a program can read it in `error.details[0].reason`:
+
+| Message | `reason` | What to do |
+|---|---|---|
+| `too many requests of this key are being served at once by this controller: retry` | `PRINCIPAL_IN_FLIGHT` | your scripts send too much at once with this key: send fewer at a time, or give a script [a key of its own](cli.md#administrator-keys) |
+| `this controller is serving as many requests at once as it can: retry` | `API_BUSY` | all callers together fill the controller: wait a little, and look in its log for the keys that send the most |
+
+`torngat` waits and tries once more by itself.
+
+- When the network is full, you still get in on the controller that leads: its loopback listener (`torngat` on that
+  controller, or an SSH tunnel to `127.0.0.1:8080`) has its 32 places, which no caller from the network can take, and no
+  limit per key. Do not run heavy scripts there: they would fill the places kept for you.
+- `torngat version` is always answered, so it still tells you that a controller is up.
+- A create or a node removal whose client went away goes on to its end, and counts until then.
+- Each part of an image being uploaded counts as one request for as long as it is being sent; an open console does not
+  count.
+- The limits are per controller and cannot be changed. The controller that leads serves nearly all requests.
+- When requests were refused, or more than half of a limit was in use, the controller's log says so once a minute, in a
+  line `API requests at once`: the most requests at once in all (`peak`) and of one key (`peak_of_one_key`), how many were
+  refused (`refused_busy`, `refused_one_key`), and the three keys refused most, with their fingerprints.
+
+### Connections from one address
+
 There is no limit per source on connections or on pending handshakes. One address can keep the network listener full
 (256 pending handshakes, renewed every 10 seconds as they time out, or 1024 open silent connections) and so keep every
 other client off it, you included. The refusal limit above does not help, because nothing is refused. A flood from many

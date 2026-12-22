@@ -653,6 +653,10 @@ then proves it. The scheduler makes volumes in a project on the condition of the
   wildcard) and the evaluator, and does no I/O. Its one evaluator, `AllowEvery`, allows the
   administrator's key everything; roles come behind the same trait. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
+- An authenticated request that is served here takes a place, or is answered `429` at once
+  (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
+  listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the
+  permission; it is given back when the request, or the task that finishes its work, ends. The version takes none.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
@@ -678,8 +682,8 @@ then proves it. The scheduler makes volumes in a project on the condition of the
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing
   sent, a `503` with `Retry-After`, a `429`, a `503` to a read, 3 redirects, each a `307` before
-  any handler), with one more round after `Retry-After` (at most 2 s) when no address had a
-  leader; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
+  any handler), with one more round after `Retry-After` (at most 2 s) when nothing was done at any
+  address; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
   same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd run`
   warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
   controller from its own copy come later, group by group, from the same table. A console session

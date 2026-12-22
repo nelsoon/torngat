@@ -6,7 +6,8 @@
 //! when nothing was done at one: nothing could be sent (no connection, no verified handshake, also
 //! at the leader it was sent to), or it answered `503` with `Retry-After` (no leader known, said
 //! before any handler) or `429` (its address held back after refused requests, or with too many
-//! key checks in flight: both before any handler), or `503` to a `GET` or `HEAD` (a read changes
+//! key checks in flight; its key, or the controller, with too many requests served at once: all
+//! before any handler), or `503` to a `GET` or `HEAD` (a read changes
 //! nothing). Any other answer, a `503` to a write included (its outcome
 //! may be unknown), is the answer; so is a write sent whose answer is lost, with a note that it
 //! may have been made. After a round of every
@@ -164,12 +165,13 @@ impl std::fmt::Display for Api {
 /// How one try of a request ended, when it gave no answer to keep.
 enum Failed {
     /// Nothing was done: nothing was sent (no connection, or no verified handshake), or the
-    /// caller's address is held back, or has too many key checks in flight (`429`, either one
-    /// answered before any handler).
+    /// caller's address is held back after refused requests (`429` without `Retry-After`, answered
+    /// before any handler).
     NothingDone(ApiError),
-    /// `503` with `Retry-After`: no leader known (or a controller that has not caught up), said
-    /// before any handler, so nothing was done. Its wait, in seconds as the server said it.
-    NoLeader(ApiError, Duration),
+    /// `503` with `Retry-After` (no leader known, or a controller that has not caught up) or `429`
+    /// with it (too many key checks in flight, or requests served, at once): said before any
+    /// handler, so nothing was done. Its wait, in seconds as the server said it.
+    ComeBack(ApiError, Duration),
     /// The request was sent and refused, or its outcome is not known: never sent again, but a
     /// read answered `503` to the next address.
     Sent(ApiError),
@@ -341,7 +343,7 @@ impl Client {
     /// Sends a request; the body of a 2xx answer, or the error. To each address in turn while
     /// nothing was done at one, following its redirects to the leader; one more round, after
     /// `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was done anywhere and a controller
-    /// said there was no leader (see the module's documentation).
+    /// said to come back (see the module's documentation).
     pub async fn request(
         &self,
         method: &str,
@@ -369,7 +371,7 @@ impl Client {
                 match self.follow(api, &method, path, body.as_ref()).await {
                     Ok(answer) => return Ok(answer),
                     Err(Failed::NothingDone(e)) => failed.push(e),
-                    Err(Failed::NoLeader(e, after)) => {
+                    Err(Failed::ComeBack(e, after)) => {
                         failed.push(e);
                         wait = wait.max(Some(after));
                     }
@@ -427,14 +429,14 @@ impl Client {
             if answer.status != 307 {
                 let (status, text) = (answer.status, error_text(answer.status, &answer.body));
                 return Err(match (status, answer.retry_after) {
-                    (503, Some(after)) => Failed::NoLeader(ApiError { status, text }, after),
+                    (503 | 429, Some(after)) => Failed::ComeBack(ApiError { status, text }, after),
                     (503, None) if !is_read(method) => Failed::Sent(ApiError {
                         status,
                         text: text + UNKNOWN_OUTCOME,
                     }),
-                    // The refusal limit, or the cap on key checks in flight: both before the
-                    // key is looked at, nothing was done.
-                    (429, _) => Failed::NothingDone(ApiError { status, text }),
+                    // The refusal limit, before the key is looked at: nothing was done, and a
+                    // short wait does not help.
+                    (429, None) => Failed::NothingDone(ApiError { status, text }),
                     _ => Failed::Sent(ApiError { status, text }),
                 });
             }

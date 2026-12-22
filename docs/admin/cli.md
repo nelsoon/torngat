@@ -63,10 +63,12 @@ no option to skip the check.
   seconds) or its certificate does not check, the leader it sent the client to cannot be reached, it answers `503`
   with `Retry-After` (no controller leads at that moment, it cannot check your key at that moment, or it cannot
   reach the leader), `429` (your address is held back after too many refused requests, or has too many requests
-  being authenticated at once there: nothing was done, try another controller), `503` to a read, or 3 redirects in
-  a row (below). When every address failed in one of these ways and a `503` said `Retry-After`, the client waits
-  that long (at most 2 seconds) and tries the list once more. It does not wait for the `Retry-After` of a `429`: when
-  every address answered `429`, the command fails with the server's message; run it again a second later. Any other
+  being authenticated at once there; or your key, or all callers together, have too many requests being served at
+  once there: nothing was done, see [too many requests at once](install.md#too-many-requests-at-once)), `503` to a
+  read, or 3 redirects in a row (below). When every address failed in one of these ways and a `503` or a `429` said
+  `Retry-After`, the client waits that long (at most 2 seconds) and tries the list once more; then the command fails
+  with the server's message: run it again a little later. The `429` of an address held back after refused requests
+  has no `Retry-After`: the client does not wait for it. Any other
   answer is the answer, a `503` to a change included: that change may have been made (see below).
   Any controller sends the request on to the one that leads; the client follows at most 3 such redirects, only to
   `https://` at an IP address (never to a name) where the API's certificate checks as above, proves your key there

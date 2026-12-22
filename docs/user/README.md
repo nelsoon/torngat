@@ -22,6 +22,9 @@ then repeat only what is missing (a create repeated after it was made answers `4
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
 you sent a create or delete again may mean that the first one was done.
 
+`429 RESOURCE_EXHAUSTED` with a `Retry-After` header means that too many requests are being served at once, yours or
+everyone's. Nothing was done: send the same request again after that many seconds, and fewer at a time if it comes back.
+
 To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept for
 its retries; ids are per project (a project's own create takes none). A create sent again with the same `request_id`
 makes nothing twice: it answers what the first one made (for an instance, its operation; for a volume, the volume, or

@@ -26,6 +26,16 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A limit on API requests at once
+
+- A controller serves at most 320 API requests at once, and at most 128 of one administrator key from the network. One
+  more is answered `429 RESOURCE_EXHAUSTED` with `Retry-After: 1`; nothing was done, send it again. Before, there was no
+  limit.
+- 32 of the 320 are kept for the controller's own loopback listener, so a busy script cannot keep you out. See
+  [Too many requests at once](install.md#too-many-requests-at-once).
+- `torngat` now waits and tries once more when every controller answered such a `429`.
+- **Scripts that send more than 128 requests at once with one key** must send fewer, or try again after a `429`.
+
 ## Nothing is created in a project that does not exist (breaking)
 
 - Creating an instance, a volume, an image or a network in a project that nobody made is refused with `404 NOT_FOUND`,
