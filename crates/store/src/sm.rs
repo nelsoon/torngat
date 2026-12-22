@@ -310,36 +310,32 @@ impl StateMachine {
     }
 
     /// The stored rows under `prefix` in key order, after `start_after`, each loaded as it is
-    /// taken.
+    /// taken: the key `p` itself, then the range of `p/...`. A range from `p` on would load every
+    /// row of a sibling `p-x` too, which sorts between the two.
     fn under<R: Readable>(
         &self,
         view: &R,
         prefix: &Prefix,
         start_after: Option<&Key>,
     ) -> impl Iterator<Item = io::Result<(fjall::UserKey, fjall::UserValue)>> {
-        let p = prefix.as_str().as_bytes().to_vec();
-        // Keys under `p` are `p` itself or `p/...`. They all sort below `p0` ('0' follows '/'),
-        // so the scan is bounded; seek past `start_after` instead of skipping one by one.
-        let mut end = p.clone();
-        end.push(b'0');
-        let start: Vec<u8> = match start_after {
-            Some(s) if s.as_str().as_bytes() >= p.as_slice() => {
-                let mut v = s.as_str().as_bytes().to_vec();
-                v.push(0); // smallest key strictly greater than `start_after`
-                v
-            }
-            _ => p.clone(),
+        let p = prefix.as_str();
+        let own = if start_after.is_none_or(|a| a.as_str() < p) {
+            view.get(&self.files.data, p).transpose()
+        } else {
+            None
         };
-        (start < end)
-            .then(|| view.range(&self.files.data, start..end))
+        // Every `p/...` sorts below `p0` ('0' follows '/'), so the scan is bounded; seek past
+        // `start_after` instead of skipping one by one.
+        let (mut start, end) = (format!("{p}/"), format!("{p}0"));
+        if let Some(a) = start_after.filter(|a| a.as_str() > start.as_str()) {
+            start = format!("{a}\0"); // smallest key strictly greater than `start_after`
+        }
+        let below = (start < end).then(|| view.range(&self.files.data, start..end));
+        own.map(|v| v.map(|v| (p.into(), v)))
             .into_iter()
-            .flatten()
-            .map(|item| item.into_inner().map_err(io::Error::other))
-            // Cheap byte check first: `p-x` sorts inside the range but is a different segment.
-            .filter(move |item| match item {
-                Ok((k, _)) => k.len() == p.len() || k.get(p.len()) == Some(&b'/'),
-                Err(_) => true,
-            })
+            .chain(below.into_iter().flatten().map(|item| item.into_inner()))
+            .map(|row| row.map_err(io::Error::other))
+            .inspect(|_| loaded_a_row())
     }
 
     /// Every key with its value, in key order, from one view of the local state.
@@ -484,6 +480,12 @@ impl StateMachine {
         let _ = self.events.send(Signal::Reset);
         Ok(())
     }
+}
+
+/// Counts the rows [`StateMachine::under`] loads, for the tests (`tests::ROWS_LOADED`).
+fn loaded_a_row() {
+    #[cfg(test)]
+    tests::ROWS_LOADED.with(|n| n.set(n.get() + 1));
 }
 
 /// Decides a command against the current revision of its key.
@@ -847,6 +849,18 @@ mod tests {
     use crate::read_set::{MAX_SET_KEYS, MAX_SET_PREFIXES};
     use crate::types::{Condition, MAX_OPERATIONS};
 
+    thread_local! {
+        /// The rows loaded by scans on this thread, whether a caller sees them or not.
+        pub(super) static ROWS_LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// What `f` gives, and the rows it loaded.
+    fn loading<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        ROWS_LOADED.set(0);
+        let t = f();
+        (t, ROWS_LOADED.get())
+    }
+
     fn put_stored_snapshot(sm: &StateMachine, data: &[u8]) {
         let mut batch = sm.files.db.batch().durability(Some(PersistMode::SyncAll));
         batch.insert(
@@ -1101,31 +1115,53 @@ mod tests {
     /// the answer is whole as of before it, its index too; the next read is whole as of after it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_write_between_two_parts_of_a_set_is_not_seen_by_either() {
+        a_set_is_of_one_view_while(|sm, new| {
+            let put = |path: &str| Operation::Put {
+                key: at_path(path),
+                value: b"new".to_vec(),
+            };
+            let all = Transaction::new(vec![], new.iter().map(|p| put(p)).collect());
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(apply_at(sm, 5, vec![Command::Transaction(all)]))
+                    .unwrap();
+            });
+        })
+        .await;
+    }
+
+    /// The same of a snapshot installed then, which replaces every row.
+    #[tokio::test]
+    async fn a_snapshot_installed_between_two_parts_of_a_set_is_not_seen_by_either() {
+        a_set_is_of_one_view_while(|sm, new| {
+            let at_5 = |p: &&str| {
+                let v = Versioned {
+                    value: b"new".to_vec(),
+                    revision: 5,
+                };
+                ((*p).to_owned(), v)
+            };
+            let kvs = new.iter().map(at_5).collect();
+            sm.install(&meta_at(Some(5)), snapshot::encode(&kvs).unwrap())
+                .unwrap();
+        })
+        .await;
+    }
+
+    /// `change` writes "new" at the paths it is given, as of index 5, in the middle of a read.
+    async fn a_set_is_of_one_view_while(change: impl FnOnce(&mut StateMachine, &[&str])) {
         let dir = tempfile::tempdir().unwrap();
         let mut sm = StateMachine::open(dir.path()).unwrap();
         let old = ["s/a", "s/b", "s/p/1", "s/q/1"].map(|k| put_at(k, b"old".to_vec()));
         apply_at(&mut sm, 1, old.into()).await.unwrap();
         let asked = set(&["s/a", "s/b", "s/c"], &["s/p", "s/q"]);
-        let new = |path: &str| Operation::Put {
-            key: at_path(path),
-            value: b"new".to_vec(),
-        };
-        let change = Command::Transaction(Transaction::new(
-            vec![],
-            ["s/a", "s/b", "s/c", "s/p/1", "s/p/2", "s/q/1"]
-                .map(new)
-                .into(),
-        ));
+        let new = ["s/a", "s/b", "s/c", "s/p/1", "s/p/2", "s/q/1"];
         let mut change = Some(change);
         let mut writer = sm.clone();
         let read = sm
             .read_set(&asked, || {
                 if let Some(change) = change.take() {
-                    tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current()
-                            .block_on(apply_at(&mut writer, 5, vec![change]))
-                            .unwrap();
-                    });
+                    change(&mut writer, &new);
                 }
             })
             .unwrap();
@@ -1154,7 +1190,8 @@ mod tests {
     }
 
     /// The bounds of a set's read, each at its value and one past it, and the reading stopped
-    /// there: of many rows over a bound, no more are loaded than the bound and the one past it.
+    /// there: of many rows over a bound, no more are taken than the bound's, and no more loaded
+    /// than those and the one past it.
     #[tokio::test]
     async fn a_set_over_a_bound_is_refused_whole_and_read_no_further() {
         let dir = tempfile::tempdir().unwrap();
@@ -1182,9 +1219,10 @@ mod tests {
         assert_eq!(loaded, 2 * MAX_SET_ROWS);
         let more = (MAX_SET_ROWS..2 * MAX_SET_ROWS).map(small).collect();
         apply_at(&mut sm, 1000, more).await.unwrap();
-        let (r, loaded) = read(&sm, &set(&[], &["s/rows"]));
+        let ((r, loaded), scanned) = loading(|| read(&sm, &set(&[], &["s/rows"])));
         over(r, SetBound::Rows);
         assert_eq!(loaded, MAX_SET_ROWS);
+        assert_eq!(scanned, MAX_SET_ROWS + 1);
 
         // Two rows and a key of exactly the bound together, keys counted.
         let half = MAX_SET_BYTES / 2;
@@ -1204,13 +1242,72 @@ mod tests {
         over(read(&sm, &asked).0, SetBound::Bytes);
         let many = (3..9).map(|i| put_at(&format!("s/big/{i}"), vec![3; half / 2]));
         apply_at(&mut sm, 2020, many.collect()).await.unwrap();
-        let (r, loaded) = read(&sm, &asked);
+        let ((r, loaded), scanned) = loading(|| read(&sm, &asked));
         over(r, SetBound::Bytes);
         assert_eq!(loaded, 3);
+        assert_eq!(scanned, 2, "the key is not scanned");
         // Of keys alone too.
         let (r, loaded) = read(&sm, &set(&["s/big/1"; MAX_SET_KEYS], &[]));
         over(r, SetBound::Bytes);
         assert_eq!(loaded, 3);
+    }
+
+    /// The rows of siblings that sort between `p` and `p/` (`p-x`) are not loaded by a
+    /// scan of `p`, whatever their number: a listing, a page of one, and a set's read.
+    #[tokio::test]
+    async fn a_scan_loads_no_row_of_a_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        let siblings = (0..200).flat_map(|i| [format!("s/p-{i}"), format!("s/p-{i}/r")]);
+        let own = ["s/p", "s/p/1", "s/p/2", "s/p0", "s/o"].map(String::from);
+        let all = siblings.chain(own);
+        let all = all.map(|p| put_at(&p, b"v".to_vec())).collect();
+        apply_at(&mut sm, 1, all).await.unwrap();
+        let p = Prefix::from(&at_path("s/p"));
+        let paths = |rows: &crate::Rows| -> Vec<String> {
+            rows.iter().map(|(k, _)| k.as_str().to_owned()).collect()
+        };
+
+        let (rows, loaded) = loading(|| sm.list(&p, None, usize::MAX).unwrap());
+        assert_eq!(paths(&rows), ["s/p", "s/p/1", "s/p/2"]);
+        assert_eq!(loaded, 3);
+        for after in ["s/p", "s/p-5", "s/p-7/r"] {
+            let (rows, loaded) = loading(|| sm.list(&p, Some(&at_path(after)), 1).unwrap());
+            assert_eq!(paths(&rows), ["s/p/1"], "after {after}");
+            assert_eq!(loaded, 1, "after {after}");
+        }
+        let (read, loaded) = loading(|| sm.read_set(&set(&[], &["s/p"]), || {}).unwrap());
+        assert_eq!(paths(&read.prefixes[0]), ["s/p", "s/p/1", "s/p/2"]);
+        assert_eq!(loaded, 3);
+    }
+
+    /// A listing after each key there is, under each prefix, is what a filter of every row gives,
+    /// in the same order.
+    #[tokio::test]
+    async fn a_listing_after_any_key_is_the_rest_of_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        let paths = [
+            "s", "s-a", "s/o", "s/p", "s/p-x", "s/p-x/1", "s/p-y", "s/p/1", "s/p/1-a", "s/p/1/2",
+            "s/p/2", "s/p0", "s/p0/1", "s/q/1", "t",
+        ];
+        let all = paths.map(|p| put_at(p, b"v".to_vec()));
+        apply_at(&mut sm, 1, all.into()).await.unwrap();
+        let dump = sm.dump().unwrap();
+        for p in ["s", "s/p", "s/p/1", "s/q", "s/none"] {
+            let under = |k: &Key| k.as_str() == p || k.as_str().starts_with(&format!("{p}/"));
+            let afters = paths.map(|a| Some(at_path(a)));
+            for after in afters.iter().chain([&None]) {
+                let rest: Vec<_> = dump
+                    .iter()
+                    .filter(|(k, _)| under(k) && after.as_ref().is_none_or(|a| k > a))
+                    .cloned()
+                    .collect();
+                let prefix = Prefix::from(&at_path(p));
+                let listed = sm.list(&prefix, after.as_ref(), usize::MAX).unwrap();
+                assert!(listed == rest, "{p} after {after:?}: {listed:?}");
+            }
+        }
     }
 
     /// A set names at most its bounds' keys and prefixes.
