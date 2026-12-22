@@ -204,7 +204,7 @@ check "approvals-reset: no approval, nothing removed" "" "$(cat "$tmp/deleted")"
 
 # --- Static checks -------------------------------------------------------------------------------
 static=$(python3 - <<'PY'
-import re, yaml
+import re, shlex, yaml
 def load(p): return yaml.safe_load(open(p))
 out = []
 def ok(label, cond): out.append(("pass" if cond else "fail") + "\t" + label)
@@ -259,6 +259,27 @@ for name, a in (("risk-review", risk), ("security-review", sec)):
     ok(f"{name}: no allow rule for git", not any(t.startswith("Bash(git") for t in tools(a, "--allowedTools")))
     ok(f"{name}: git's writing and program-running options are denied",
        {f"Bash(git * {o}*)" for o in ("--output", "--ext-diff", "--textconv", "-o", "-O")} <= set(tools(a, "--disallowedTools")))
+# The whole of both lists, and each flag once with one value: no other rule, no other mode.
+pr_n = "${{ github.event.pull_request.number }}"
+tmpf = "${{ runner.temp }}/risk-body.md"
+edit, comment = f"Bash(gh pr edit {pr_n}", f"Bash(gh pr comment {pr_n} --body:*)"
+view = ["Read", "Grep", "Glob", "Bash(gh pr view:*)", "Bash(gh pr diff:*)", comment]
+allowed = {
+    "risk-review": view + [f"Edit(/{tmpf})", f"{edit} --body-file {tmpf})"]
+    + [f"{edit} --{a}-label risk:{l})" for a in ("add", "remove") for l in ("low", "medium", "high")],
+    "security-review": view + ["Task", "mcp__github_inline_comment__create_inline_comment"]
+    + [f"{edit} --{a}-label tests-weakened)" for a in ("add", "remove")],
+}
+denied = [f"Bash(git * {o}*)" for o in ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-o", "-O")]
+for name, a in (("risk-review", risk), ("security-review", sec)):
+    ok(f"{name}: exactly these allowed tools", sorted(tools(a, "--allowedTools")) == sorted(allowed[name]))
+    ok(f"{name}: exactly these denied tools", sorted(tools(a, "--disallowedTools")) == sorted(denied))
+    words = shlex.split(a)
+    for flag, alias in (("--allowedTools", "--allowed-tools"), ("--disallowedTools", "--disallowed-tools"),
+                        ("--permission-mode", "--permission-mode")):
+        at = [i for i, x in enumerate(words) if x.split("=")[0] in (flag, alias)]
+        ok(f"{name}: {flag} once, with one value",
+           len(at) == 1 and words[at[0]] == flag and (words[at[0] + 2:] or ["--"])[0].startswith("--"))
 ok("security-review prompt: posts its summary with the allowed command",
    '`gh pr comment {PR} --body "..."`' in prompt)
 last = load(".github/workflows/claude-review.yml")["jobs"]["risk-review"]["steps"][-1]
