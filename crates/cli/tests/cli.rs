@@ -2780,7 +2780,8 @@ async fn pasted_key_text_is_never_printed() {
         (&["api", "GET", "/v1/platform/nodes", "--data=@"], "--data"),
         (&["--ca-file=@", "node", "list"], "--ca-file"),
     ];
-    let writes: [(&[&str], &str); 3] = [
+    let writes: [(&[&str], &str); 4] = [
+        (&["backup", "save", "@"], "backup save"),
         (&["trust", "--ca-fingerprint", &ca, "--out=@"], "--out"),
         (&["node", "renewal-token", "n1", "--out=@"], "--out"),
         (&["admin-key", "new", "--key-file=@"], "--key-file"),
@@ -3003,6 +3004,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["node", "set-labels", "n1", "@"],
         vec!["node", "set-host-version", "n1", "@"],
         vec!["node", "register", "n2", "--label=a=@"],
+        vec!["backup", "save", "@"],
     ];
     let run = async |args: &[String], var: Option<(&str, &str)>| {
         exec_with(&e, &api, args, var, b"").await
@@ -3697,3 +3699,386 @@ async fn key_text_is_never_a_confirmation() {
 /// The unique id of test node `n1`: its record holds it, and what is placed on it copies it
 /// (#181).
 const N1_UID: &str = "0193a5b0-7e00-7000-8000-0000000000a1";
+
+/// A server of the API's certificate that answers every request with what `make` returns. Its URL.
+async fn answering(
+    e: &Env,
+    make: impl Fn() -> axum::response::Response + Clone + Send + Sync + 'static,
+) -> String {
+    let app = axum::Router::new().fallback(move || {
+        let make = make.clone();
+        async move { make() }
+    });
+    serve_app(
+        app,
+        Listener::Loopback,
+        e.api_tls.0.as_bytes(),
+        e.api_tls.1.as_bytes(),
+    )
+    .await
+}
+
+/// #619: `torngat api` refuses an answer that is not text, by its content type and by its bytes:
+/// nothing on standard output, a non-zero exit, and the command for a backup named. Shown as text
+/// it would be damaged without a word. Text is still shown, made safe for a terminal.
+#[tokio::test(flavor = "multi_thread")]
+async fn torngat_api_refuses_an_answer_that_is_not_text() {
+    use axum::http::header::CONTENT_TYPE;
+    use axum::response::IntoResponse;
+    let e = Env::new().await;
+    let call = async |kind: Option<&'static str>, body: &'static [u8]| {
+        let api = answering(&e, move || {
+            let mut r = body.into_response();
+            r.headers_mut().remove(CONTENT_TYPE);
+            if let Some(kind) = kind {
+                r.headers_mut().insert(CONTENT_TYPE, kind.parse().unwrap());
+            }
+            r
+        })
+        .await;
+        e.exec(&["api", "GET", "/v1/platform/backup"], "key", &api)
+            .await
+    };
+    let octets = Some("application/octet-stream");
+    for (kind, body) in [
+        (octets, &b"TORNGAT-BACKUP-1\n\x04\xff\xfe\x00\x1b"[..]),
+        // By the type alone, and by the bytes alone (not UTF-8; a NUL).
+        (octets, b"looks like text"),
+        (octets, b"{}"),
+        (Some("image/png"), b"looks like text"),
+        (Some("application/json"), b"\xff\xfe"),
+        (Some("text/plain; charset=utf-8"), b"a\0b"),
+        (None, b"\x80"),
+    ] {
+        let o = call(kind, body).await;
+        let at = format!("{kind:?} {body:?}");
+        assert_eq!(o.code, 1, "{at}: {}", o.stdout);
+        assert_eq!(o.stdout, "", "{at}");
+        assert!(o.stderr.contains("not text"), "{at}: {}", o.stderr);
+        assert!(
+            o.stderr.contains("torngat backup save"),
+            "{at}: {}",
+            o.stderr
+        );
+        assert!(!o.stderr.contains("looks like"), "{at}: {}", o.stderr);
+    }
+    for (kind, body, shown) in [
+        (
+            Some("application/json"),
+            &b"{\"a\":1}"[..],
+            "{\n  \"a\": 1\n}\n",
+        ),
+        (Some("text/plain; charset=utf-8"), b"a\x1b[2J", "a^[[2J\n"),
+        (Some("Text/Plain"), b"a\n", "a\n"),
+        (None, b"a", "a\n"),
+        // Nothing to show is nothing damaged.
+        (octets, b"", ""),
+    ] {
+        let o = call(kind, body).await;
+        assert_eq!(o.code, 0, "{kind:?} {body:?}: {}", o.stderr);
+        assert_eq!(o.stdout, shown, "{kind:?} {body:?}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// `Repr-Digest` of `bytes`, as the API sends it.
+fn repr_digest(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    let hash = torngat_pki::unhex::<32>(&torngat_pki::hex_sha256(bytes)).unwrap();
+    let hash = base64::engine::general_purpose::STANDARD.encode(hash);
+    format!("sha-256=:{hash}:")
+}
+
+/// The folder `backups` in the test's, made empty, and what it holds.
+fn backups(e: &Env) -> std::path::PathBuf {
+    let dir = e.dir.path().join("backups");
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// #619: `torngat backup save` saves the backup the API makes byte for byte, also through a
+/// controller that sends it to the leader: it opens with its recovery code. The file is its
+/// owner's alone, its SHA-256 is printed, and an existing file is not replaced, nor a backup made
+/// for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_backup_opens_with_its_recovery_code() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new().await;
+    let platform = torngat_keys::PlatformKey::generate().unwrap();
+    let code = torngat_keys::RecoveryCode::generate().unwrap();
+    let recovery = std::sync::Arc::new(code.register(&platform).unwrap());
+    let platform = std::sync::Arc::new(platform);
+    // Many parts on the wire.
+    let plain: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+    let made = counter();
+    let state = torngat_apiserver::AppState {
+        backup: torngat_apiserver::Backup::new({
+            let (plain, made) = (plain.clone(), made.clone());
+            move || {
+                made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let sealed = recovery.seal(&platform, &plain).unwrap();
+                async move { Ok(Some(sealed)) }
+            }
+        }),
+        ..testing::state(&e.store, e.dir.path())
+    };
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let leader = serve_api(state, Listener::Loopback, chain, key).await;
+    let to: To = {
+        let leader = leader.clone();
+        std::sync::Arc::new(move |path: &str| format!("{leader}{path}"))
+    };
+    let follower = redirector(&e, to, counter()).await;
+    let dir = backups(&e);
+    // A path with a folder, and a bare name in the current one.
+    for (api, arg, file) in [
+        (&leader, "backups/b1", dir.join("b1")),
+        (&follower, "b2", e.dir.path().join("b2")),
+    ] {
+        let o = e.exec(&["backup", "save", arg], "key", api).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        let saved = std::fs::read(&file).unwrap();
+        assert_eq!(o.stdout, format!("{}\n", torngat_pki::hex_sha256(&saved)));
+        assert!(o.stderr.contains("recovery code"), "{}", o.stderr);
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(*code.open(saved).unwrap() == plain, "another backup");
+    }
+    assert_eq!(files_in(&dir), ["b1"], "no temporary file is left");
+    assert_eq!(count(&made), 2);
+
+    let before = std::fs::read(dir.join("b1")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.join("link")).unwrap();
+    for arg in ["backups/b1", "backups/link", "backups"] {
+        let o = e.exec(&["backup", "save", arg], "key", &leader).await;
+        assert_eq!(o.code, 1, "{arg}");
+        assert_eq!(o.stdout, "", "{arg}");
+        assert!(o.stderr.contains("exists"), "{arg}: {}", o.stderr);
+    }
+    // Not standard output, nor a file of that name.
+    let o = e.exec(&["backup", "save", "-"], "key", &leader).await;
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""));
+    assert!(o.stderr.contains("standard output"), "{}", o.stderr);
+    assert!(!e.dir.path().join("-").exists());
+    let o = e
+        .exec(&["backup", "save", "no-folder/b"], "key", &leader)
+        .await;
+    assert_eq!(o.code, 1);
+    assert!(!o.stderr.contains("no-folder"), "{}", o.stderr);
+    assert!(std::fs::read(dir.join("b1")).unwrap() == before);
+    assert_eq!(files_in(&dir), ["b1", "link"]);
+    assert_eq!(count(&made), 2, "no backup was made for a file refused");
+
+    // `torngat api` does not show the real one.
+    let o = e
+        .exec(&["api", "GET", "/v1/platform/backup"], "key", &leader)
+        .await;
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""));
+    assert!(o.stderr.contains("torngat backup save"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #619: a changed byte, an answer cut short (with its length said, or not), a missing or
+/// unreadable hash, and an answer that is no backup are refused with the reason: no file is left,
+/// and nothing of the content is shown. A file that takes the name meanwhile is not replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_is_not_what_the_cluster_sent_is_not_saved() {
+    use axum::body::{Body, Bytes};
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use tokio_stream::StreamExt as _;
+    const SENT: &[u8] = b"CONTENT of a backup";
+    let e = Env::new().await;
+    let dir = backups(&e);
+    let digest = repr_digest(SENT);
+    let ok = |digest: &str, body: Body| {
+        Response::builder()
+            .header("repr-digest", digest)
+            .body(body)
+            .unwrap()
+    };
+    // Half of it, then the connection ends: after a wait, in which the server sends the half.
+    let cut = || {
+        let parts = tokio_stream::iter([
+            Ok(Bytes::from_static(&SENT[..9])),
+            Err(std::io::Error::other("cut")),
+        ]);
+        Body::from_stream(parts.then(|part| async move {
+            if part.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            part
+        }))
+    };
+    let error = |code: u16, status: &str, message: &str| {
+        let body = json!({"error": {"code": code, "status": status, "message": message}});
+        (StatusCode::from_u16(code).unwrap(), axum::Json(body)).into_response()
+    };
+    type Make = Box<dyn Fn() -> Response + Send + Sync>;
+    let d = || digest.clone();
+    let cases: Vec<(&str, Make, &str)> = vec![
+        (
+            "changed byte",
+            Box::new({
+                let d = d();
+                move || ok(&d, Body::from("CONTENT of a backuq"))
+            }),
+            "not the backup the cluster sent",
+        ),
+        (
+            "short, its length as if whole",
+            Box::new({
+                let d = d();
+                move || ok(&d, Body::from(&SENT[..9]))
+            }),
+            "not the backup the cluster sent",
+        ),
+        (
+            "cut in its parts",
+            Box::new({
+                let d = d();
+                move || ok(&d, cut())
+            }),
+            "did not arrive whole",
+        ),
+        (
+            "cut before its length",
+            Box::new({
+                let d = d();
+                move || {
+                    let mut r = ok(&d, cut());
+                    r.headers_mut().insert("content-length", SENT.len().into());
+                    r
+                }
+            }),
+            "did not arrive whole",
+        ),
+        (
+            "no hash",
+            Box::new(|| SENT.into_response()),
+            "sent no SHA-256",
+        ),
+        (
+            "a hash that cannot be read",
+            Box::new(move || ok("sha-256=:AAAA:", Body::from(SENT))),
+            "sent no SHA-256",
+        ),
+        (
+            "another being made",
+            Box::new(move || error(409, "ABORTED", "a backup is being made; retry")),
+            "another backup is being made now",
+        ),
+        (
+            "no leader",
+            Box::new(move || error(503, "UNAVAILABLE", "no controller leads")),
+            "try again in a moment",
+        ),
+        (
+            "no recovery code",
+            Box::new(move || {
+                error(
+                    400,
+                    "FAILED_PRECONDITION",
+                    "there is no recovery code: run it",
+                )
+            }),
+            "there is no recovery code",
+        ),
+    ];
+    for (name, make, why) in cases {
+        let make = std::sync::Arc::new(make);
+        let api = answering(&e, move || make()).await;
+        let o = e.exec(&["backup", "save", "backups/b"], "key", &api).await;
+        assert_eq!(o.code, 1, "{name}: {}", o.stderr);
+        assert_eq!(o.stdout, "", "{name}");
+        assert!(o.stderr.contains(why), "{name}: {}", o.stderr);
+        assert!(
+            o.stderr.contains("Nothing was saved") && !o.stderr.contains("CONTENT"),
+            "{name}: {}",
+            o.stderr
+        );
+        assert!(files_in(&dir).is_empty(), "{name}: {:?}", files_in(&dir));
+    }
+    // Made by another while the backup is on its way: kept as it is.
+    let theirs = dir.join("b");
+    let api = answering(&e, {
+        let (theirs, d) = (theirs.clone(), d());
+        move || {
+            std::fs::write(&theirs, "theirs").unwrap();
+            ok(&d, Body::from(SENT))
+        }
+    })
+    .await;
+    let o = e.exec(&["backup", "save", "backups/b"], "key", &api).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("exists"), "{}", o.stderr);
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+    assert_eq!(files_in(&dir), ["b"]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #619: Ctrl-C while the backup arrives removes the temporary file, which only its owner can
+/// read meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_backup_leaves_no_file() {
+    use axum::body::{Body, Bytes};
+    use std::os::unix::fs::PermissionsExt;
+    use tokio_stream::StreamExt as _;
+    let e = Env::new().await;
+    let dir = backups(&e);
+    let api = answering(&e, || {
+        let first = tokio_stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"half"))]);
+        axum::response::Response::builder()
+            .header("repr-digest", repr_digest(b"half and half"))
+            .body(Body::from_stream(first.chain(tokio_stream::pending())))
+            .unwrap()
+    })
+    .await;
+    let child = Command::new(env!("CARGO_BIN_EXE_torngat"))
+        .args(["backup", "save", "backups/b"])
+        .current_dir(e.dir.path())
+        .env("TORNGAT_API", &api)
+        .env("TORNGAT_KEY_FILE", "key")
+        .env("TORNGAT_CA_FILE", CA)
+        .env("HOME", e.dir.path().join("home"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // The first part is in the temporary file: the command waits for the rest.
+    let tmp = loop {
+        if let [name] = files_in(&dir).as_slice() {
+            let tmp = std::fs::metadata(dir.join(name)).unwrap();
+            if tmp.len() == 4 {
+                break (name.clone(), tmp);
+            }
+        }
+        assert!(std::time::Instant::now() < end, "nothing arrived");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_ne!(tmp.0, "b", "not under its name before it is whole");
+    assert_eq!(tmp.1.permissions().mode() & 0o777, 0o600);
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let o = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("interrupted"), "{stderr}");
+    assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
+    e.store.shutdown().await.unwrap();
+}

@@ -1033,6 +1033,83 @@ mod tests {
         assert!(!imp.importing(uid), "stopped once it left the list");
     }
 
+    /// An image tool that does nothing but note where a download may reach.
+    #[derive(Clone, Default)]
+    struct Reaches(Arc<std::sync::Mutex<Vec<Reach>>>);
+
+    impl ImageTool for Reaches {
+        async fn length(&self, _: &str, reach: Reach, _: u64) -> Result<u64, String> {
+            self.0.lock().unwrap().push(reach);
+            Err("notes only".into())
+        }
+        async fn download(
+            &self,
+            _: &str,
+            reach: Reach,
+            _: u64,
+            _: u64,
+            _: &Checksum,
+            _: &mut tokio::fs::File,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push(reach);
+            Err("notes only".into())
+        }
+        async fn qcow2_size(&self, _: Uuid, _: &Path, _: u64) -> Result<u64, String> {
+            Err("notes only".into())
+        }
+        async fn convert(
+            &self,
+            _: Uuid,
+            _: &Path,
+            _: u64,
+            _: ImageFormat,
+            _: &Path,
+        ) -> Result<(), String> {
+            Err("notes only".into())
+        }
+        async fn stop(&self, _: Uuid) {}
+    }
+
+    /// An import reaches public addresses only. The one exception is a platform image while the
+    /// operator has `platform_private_sources` set (off by default): never a project's image.
+    #[tokio::test]
+    async fn only_a_platform_image_reaches_private_addresses_and_only_by_the_setting() {
+        assert!(!ImageSettings::default().platform_private_sources);
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
+        let mut client = ControlClient::new(channel);
+        let project = Scope::Project {
+            org: torngat_api::Name::new("acme").unwrap(),
+            project: torngat_api::Name::new("web").unwrap(),
+        };
+        for (scope, set, want) in [
+            (Scope::Platform, false, Reach::Public),
+            (Scope::Platform, true, Reach::Private),
+            (project.clone(), false, Reach::Public),
+            (project, true, Reach::Public),
+        ] {
+            let image: Image = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "i1", "scope": scope, "uid": Uuid::now_v7(), "generation": 1},
+                "spec": {"source": {"url": "https://example.com/i.raw",
+                                    "checksum": {"sha256": "ab".repeat(32)}},
+                         "volume_type": "t0"},
+                "status": {"phase": "importing", "node": "n1"},
+            }))
+            .unwrap();
+            let settings = ImageSettings {
+                platform_private_sources: set,
+                ..Default::default()
+            };
+            let tool = Reaches::default();
+            let mut imp = Importer::new(tool.clone());
+            let images = std::slice::from_ref(&image);
+            let mut holdback = HeldBack::default();
+            imp.reconcile(&mut client, images, &settings, |_, _| None, &mut holdback)
+                .await;
+            imp.done.notified().await;
+            assert_eq!(*tool.0.lock().unwrap(), [want], "{scope:?}, set: {set}");
+        }
+    }
+
     /// A result to report while reports are held back for the write budget: not sent (nothing is
     /// dialed), kept pending, and sent once the wait is over.
     #[tokio::test]

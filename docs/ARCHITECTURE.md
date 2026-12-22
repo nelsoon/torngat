@@ -26,7 +26,8 @@ Infrastructure: Region ─ Zone ─ Cell ─ Node
 Every object has metadata (validated name, scope, uid, cell, generation, etag, timestamps), a
 `spec` (desired state) and a `status` (observed state). API conventions follow Google's API
 Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time return an
-`Operation`. Creates accept a `request_id` for idempotency; an instance create, and a volume create
+`Operation`, stored under the project it was made in (`ops/operations/<project's path>/<id>`; one
+of the platform under `ops/operations/platform/`), with the times it began and ended. Creates accept a `request_id` for idempotency; an instance create, and a volume create
 with a `request_id`, run to their end in a task of their own when the client goes away (hyper
 drops the request's future). Updates carry an `etag`. An etag is a
 revision token (`crates/apiserver/src/revision.rs`): a format version, the cluster uid and the store
@@ -37,6 +38,12 @@ token of another cluster (one from before a restore) or of an older write is ref
 that does not decode is a bad request. An update without an etag is read-modify-write: when its
 compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
+
+What a tenant may read of an instance, a volume, an image or a network is a type of its own, a
+view (`api/src/view.rs`): it lists the fields shown, and leaves out what is the operator's (the
+node, the pool, the format state). A field added to the stored metadata or status is hidden until
+it is added to the view and to the pinned list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
+answer the stored objects.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
 read and changed; no delete, no folder, and the creates of other objects do not check their project yet). In the
@@ -370,7 +377,8 @@ that does not agree with its object, answers `503`, never "free".
   the API server's change of `compute` in a node's roles and its node deletion (the node record and its removal record in one
   write, #240 RR-6), the leader's repair open of a removal of `compute` (conditioned on the
   node record as read), the API server's creation of an instance with its operation (conditioned
-  on the name being free) and the leader's completion of an operation with its instance's link
+  on the name being free), its delete of an instance with the delete's operation and the end of a
+  create still pending (conditioned on both as read) and the leader's completion of an operation with its instance's link
   cleared (conditioned on the instance as read, #157), with no gate: the operator must update every controller to a release that
   reads the entry before the next of them (alpha: all are updated together); nothing checks it. A member on a build before #408 refuses the appends that
   hold it: if they are half or more of the voters, nothing commits from the first join on until
@@ -728,7 +736,7 @@ that does not agree with its object, answers `503`, never "free".
   treats it as stopped: it never starts it, stops it if it runs (a clean stop, then a hard stop;
   its taps go), and reports it `stopped` at the generation it saw. On that report, and only for
   that generation or a later one, the controller's pass (`crates/controller/src/deletes.rs`)
-  completes the operation and removes the object; then, as for any instance that is gone, the
+  completes the operation and removes the object, in one write; then, as for any instance that is gone, the
   interface pass releases its addresses, the disks pass its volumes once the node closed them
   (its boot disk deleted, unless the write that removed the object found `boot_disk.keep` set in
   it: that write settles it, whatever the passes did), and the node gets its `Remove`. Until then its
@@ -844,6 +852,11 @@ instance's link cleared (one transaction).
 
 - Organization → folder → project hierarchy with inherited role bindings, deny policies and
   resource tags. Policy decisions use Cedar; organization constraints use CEL.
+- Sign-in with an organization's OpenID Connect provider (#557, being built): `crates/oidc` checks a
+  provider's key set and its ID tokens, with no I/O and the time as an argument. A token goes through
+  types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
+  subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
+  how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
@@ -942,7 +955,9 @@ instance's link cleared (one transaction).
   versioned, `crates/torngatd/src/replaced.rs`), never deleted but by `torngatd member reset
   --replaced`; once confirmed, and before that move, it names the other controllers the old store
   holds (opened offline, `torngat_store::applied_rows`), which keep the old cluster's keys until
-  reset. Backups record their cluster uid (contents version 2; version 1 still opens), and
+  reset. The API sends a backup with its SHA-256 (`Repr-Digest`, RFC 9530), which `torngat backup
+  save` (`crates/cli/src/backup.rs`) checks before the file takes its name.
+  Backups record their cluster uid (contents version 2; version 1 still opens), and
   nodes' renewal tokens are dropped at restore. It makes no standby member: the role stays only
   on the nodes the operator names (`--keep-standby`), every other node loses it, and the running
   leader's reconciler makes a kept one a member again under a new id with the grant's checks,

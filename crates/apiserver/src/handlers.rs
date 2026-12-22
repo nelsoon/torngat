@@ -15,7 +15,9 @@ use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_iam::Principal;
 use torngat_seam::OpError;
-use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
+use torngat_store::{
+    Condition, Key, Operation as Write, Precondition, Prefix, StoreError, Transaction, Versioned,
+};
 use uuid::Uuid;
 
 use crate::crud::{CAS_RETRIES, Kind, Update, retry_wait};
@@ -170,14 +172,9 @@ async fn create(
 ) -> Result<Operation, ApiError> {
     let target = resource_path(&scope, "instances", &n);
 
-    let op = Operation {
-        id: Uuid::now_v7(),
-        target: target.clone(),
-        done: false,
-        error: None,
-        message: None,
-        project_uid: None,
-    };
+    // No project has a uid yet (#555).
+    let mut op = Operation::in_project(&scope, None, Uuid::now_v7(), target.clone(), now());
+    op.request_id = request_id;
 
     // Idempotency (AIP-155): claim the request_id *before* creating anything, so concurrent or
     // crashed-and-retried duplicates always converge on the same operation.
@@ -199,7 +196,9 @@ async fn create(
             .await
         {
             Ok(_) => claimed = Some(k),
-            Err(StoreError::PreconditionFailed { .. }) => return replay(&st, &k, &target).await,
+            Err(StoreError::PreconditionFailed { .. }) => {
+                return replay(&st, &scope, &k, &target).await;
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -231,7 +230,6 @@ async fn create(
         // The instance and its operation in one write (#157, owner's decision Q297 a+): on the
         // condition that no instance has the name. The operation's id is new: nothing writes
         // it before this (a replay only reads it; a delete cancels it once the instance exists).
-        use torngat_store::{Condition, Operation as Write, Transaction};
         let key = instance_key(&scope, &n)?;
         let txn = Transaction::new(
             vec![Condition::Absent { key: key.clone() }],
@@ -241,7 +239,7 @@ async fn create(
                     value: serde_json::to_vec(&obj)?,
                 },
                 Write::Put {
-                    key: op_key(op.id)?,
+                    key: op_key(&scope, op.id)?,
                     value: serde_json::to_vec(&op)?,
                 },
             ],
@@ -265,25 +263,9 @@ async fn create(
     Ok(op)
 }
 
-/// The key of operation `id`.
-fn op_key(id: Uuid) -> Result<Key, ApiError> {
-    store_key("ops", &["operations", &id.hyphenated().to_string()])
-}
-
-/// Writes `op` unless it already exists.
-async fn put_op_if_absent(st: &AppState, op: &Operation) -> Result<(), ApiError> {
-    match st
-        .seam
-        .put(
-            op_key(op.id)?,
-            serde_json::to_vec(op)?,
-            Precondition::Absent,
-        )
-        .await
-    {
-        Ok(_) | Err(StoreError::PreconditionFailed { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+/// The key of the operation `id` of `scope`.
+fn op_key(scope: &Scope, id: Uuid) -> Result<Key, ApiError> {
+    torngat_seam::operation_key(scope, id).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// Answers a create whose request_id was already claimed.
@@ -291,7 +273,12 @@ async fn put_op_if_absent(st: &AppState, op: &Operation) -> Result<(), ApiError>
 /// Its reads must stay linearizable (`Store::get`): with a stale read, the operation's second read
 /// could miss an operation written with an instance already seen, and answer a false
 /// `AlreadyExists` to the request that made it.
-async fn replay(st: &AppState, k: &Key, target: &str) -> Result<Operation, ApiError> {
+async fn replay(
+    st: &AppState,
+    scope: &Scope,
+    k: &Key,
+    target: &str,
+) -> Result<Operation, ApiError> {
     let v = st.seam.get(k).await?.ok_or(ApiError::Unavailable)?; // released concurrently: let the client retry
     let rec: RequestRecord = serde_json::from_slice(&v.value)?;
     if rec.target != target {
@@ -299,7 +286,7 @@ async fn replay(st: &AppState, k: &Key, target: &str) -> Result<Operation, ApiEr
             "request_id was already used for a different request".into(),
         ));
     }
-    match get_op(st, rec.operation).await {
+    match get_op(st, scope, rec.operation).await {
         Ok(op) => Ok(op),
         Err(ApiError::NotFound(_)) => {
             // The first attempt claimed the id but has not (or never will) write its operation.
@@ -312,7 +299,7 @@ async fn replay(st: &AppState, k: &Key, target: &str) -> Result<Operation, ApiEr
             if !target_exists(st, target).await? {
                 return Err(ApiError::Unavailable);
             }
-            match get_op(st, rec.operation).await {
+            match get_op(st, scope, rec.operation).await {
                 Err(ApiError::NotFound(_)) => Err(ApiError::AlreadyExists(target.to_owned())),
                 found => found,
             }
@@ -526,6 +513,10 @@ pub struct DeleteQuery {
 /// both cases the write that removes it settles its boot disk by its `boot_disk.keep`
 /// ([`torngat_seam::remove_instance`]). The answer is the delete's operation; a second delete
 /// answers the same one.
+///
+/// The instance's change, the delete's operation and the end of a create still in flight are one
+/// transaction, on the condition that the instance (and that create's operation) is as read: a
+/// delete cut short, or whose answer is lost, did all of it or nothing.
 pub async fn delete_instance(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
@@ -571,63 +562,73 @@ async fn delete_then(
         }
         // Already being deleted: whatever etag, nothing changes.
         if inst.metadata.delete_time.is_some() {
-            return deleting(st, &inst, target).await;
+            let Some(id) = inst.status.pending_operation else {
+                return Err(ApiError::Internal("a delete without its operation".into()));
+            };
+            return get_op(st, scope, id).await;
         }
         etag?;
-        // A create still in flight ends now, cancelled: before the write that replaces its link,
-        // so that no outcome of that write leaves it pending (again on a retry: it is idempotent).
+        let now = now();
+        // No project has a uid yet (#555). The id is new: nothing else writes its key.
+        let mut op = Operation::in_project(scope, None, Uuid::now_v7(), target.clone(), now);
+        if inst.status.node.is_some() {
+            op.message = Some(WAITING.to_owned());
+        } else {
+            op = op.ended(None, now);
+        }
+        // What is written with the instance: the end of a create still in flight, cancelled, and
+        // the delete's operation.
         let pending = inst.status.pending_operation;
-        let first = async {
-            if let Some(id) = pending {
-                cancel(st, id, &target).await?;
-            }
+        let with = async {
+            let cancelled = match pending {
+                Some(id) => cancelled(st, scope, id, &target, now).await?,
+                None => None,
+            };
+            let (conditions, mut writes): (Vec<_>, Vec<_>) = cancelled.into_iter().unzip();
+            writes.push(Write::Put {
+                key: op_key(scope, op.id)?,
+                value: serde_json::to_vec(&op)?,
+            });
             between().await;
-            Ok::<_, ApiError>(())
+            Ok::<_, ApiError>((conditions, writes))
         };
         let written = match inst.status.node {
-            // With what becomes of its boot disk (#602); one that does not decode stops it before
-            // the create is cancelled.
-            None => torngat_seam::remove_instance(&st.seam, &inst, rev, first).await,
+            // With what becomes of its boot disk (#602).
+            None => torngat_seam::remove_instance(&st.seam, &inst, rev, with).await,
             Some(_) => {
-                first.await?;
-                inst.metadata.delete_time = Some(now());
+                let (mut conditions, mut writes) = with.await?;
+                inst.metadata.delete_time = Some(now);
                 inst.metadata.update_time = inst.metadata.delete_time;
                 // The generation its node sees, and reports stopped at.
                 inst.metadata.generation += 1;
                 inst.metadata.etag = None;
-                inst.status.pending_operation = Some(Uuid::now_v7());
-                st.seam
-                    .put(
-                        key.clone(),
-                        serde_json::to_vec(&inst)?,
-                        Precondition::Revision(rev),
-                    )
-                    .await
-                    .map_err(ApiError::from)
+                inst.status.pending_operation = Some(op.id);
+                conditions.push(Condition::Revision {
+                    key: key.clone(),
+                    revision: rev,
+                });
+                writes.push(Write::Put {
+                    key: key.clone(),
+                    value: serde_json::to_vec(&inst)?,
+                });
+                let written = st.seam.transact(Transaction::new(conditions, writes)).await;
+                written.map_err(|e| match e {
+                    StoreError::ConditionFailed { .. } => {
+                        ApiError::Aborted("the object changed; re-read it and retry".into())
+                    }
+                    e => e.into(),
+                })
             }
         };
         match written {
-            Ok(_) => {}
-            // It or its boot volume changed meanwhile (placed, reported on, gone): read again.
+            Ok(_) => return Ok(op),
+            // It, its boot volume or its create's operation changed meanwhile (placed, reported
+            // on, completed, gone): read again.
             Err(ApiError::Aborted(_)) if attempts > 0 => {
                 retry_wait(CAS_RETRIES - attempts).await;
-                continue;
             }
             Err(e) => return Err(e),
         }
-        if inst.status.node.is_none() {
-            let op = Operation {
-                id: Uuid::now_v7(),
-                target,
-                done: true,
-                error: None,
-                message: None,
-                project_uid: None,
-            };
-            put_op_if_absent(st, &op).await?;
-            return Ok(op);
-        }
-        return deleting(st, &inst, target).await;
     }
 }
 
@@ -635,75 +636,77 @@ async fn delete_then(
 /// where their instances run.
 const WAITING: &str = "waiting for the instance's node to stop it";
 
-/// The operation of `inst`'s delete, under way. Read; written only if it is missing (a first
-/// delete that could not write it).
-async fn deleting(st: &AppState, inst: &Instance, target: String) -> Result<Operation, ApiError> {
-    let Some(id) = inst.status.pending_operation else {
-        return Err(ApiError::Internal("a delete without its operation".into()));
-    };
-    match get_op(st, id).await {
-        Err(ApiError::NotFound(_)) => {}
-        found => return found,
+/// What a delete writes to end the create operation `id` as cancelled, on the condition that it is
+/// as read; nothing if it already finished. One that is missing (recorded by an earlier version, at
+/// another key) or does not decode is made again, with no project uid: neither holds up the delete.
+async fn cancelled(
+    st: &AppState,
+    scope: &Scope,
+    id: Uuid,
+    target: &str,
+    now: OffsetDateTime,
+) -> Result<Option<(Condition, Write)>, ApiError> {
+    let key = op_key(scope, id)?;
+    let read = st.seam.get(&key).await?;
+    let stored = read
+        .as_ref()
+        .and_then(|v| serde_json::from_slice::<Operation>(&v.value).ok());
+    if stored.as_ref().is_some_and(|op| op.done) {
+        return Ok(None);
     }
-    let op = Operation {
-        id,
-        target,
-        done: false,
-        error: None,
-        message: inst.status.node.as_ref().map(|_| WAITING.to_owned()),
-        project_uid: None,
-    };
-    put_op_if_absent(st, &op).await?;
-    get_op(st, id).await
-}
-
-/// Ends the create operation `id` as cancelled, unless it already finished.
-async fn cancel(st: &AppState, id: Uuid, target: &str) -> Result<(), ApiError> {
-    let op = Operation {
-        id,
-        target: target.to_owned(),
-        done: true,
-        error: Some(torngat_api::operation::OperationError {
-            code: "CANCELLED".into(),
-            message: "the instance was deleted".into(),
-        }),
-        message: None,
-        project_uid: None,
-    };
-    let k = op_key(id)?;
-    // Never overwrite an operation that already finished.
-    let pre = match st.seam.get(&k).await? {
-        Some(v) if serde_json::from_slice::<Operation>(&v.value).is_ok_and(|o| o.done) => None,
-        Some(v) => Some(Precondition::Revision(v.revision)),
-        None => Some(Precondition::Absent),
-    };
-    if let Some(pre) = pre
-        && let Err(e) = st.seam.put(k, serde_json::to_vec(&op)?, pre).await
-    {
-        tracing::warn!(error = %e, "could not cancel operation of deleted instance");
+    if read.is_some() && stored.is_none() {
+        tracing::warn!(operation = %id, "a create's operation does not decode: made again, cancelled");
     }
-    Ok(())
+    let as_read = torngat_seam::allocations::as_read(&key, read.as_ref());
+    let error = torngat_api::operation::OperationError {
+        code: "CANCELLED".into(),
+        message: "the instance was deleted".into(),
+    };
+    let op = stored
+        .unwrap_or_else(|| Operation::in_project(scope, None, id, target.to_owned(), now))
+        .ended(Some(error), now);
+    let value = serde_json::to_vec(&op)?;
+    Ok(Some((as_read, Write::Put { key, value })))
 }
 
 // ---------- operations ----------
 
-async fn get_op(st: &AppState, id: Uuid) -> Result<Operation, ApiError> {
-    let k = op_key(id)?;
+fn no_operation(id: Uuid) -> ApiError {
+    ApiError::NotFound(format!("operations/{id}"))
+}
+
+async fn get_op(st: &AppState, scope: &Scope, id: Uuid) -> Result<Operation, ApiError> {
     let v = st
         .seam
-        .get(&k)
+        .get(&op_key(scope, id)?)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("operations/{id}")))?;
+        .ok_or_else(|| no_operation(id))?;
     Ok(serde_json::from_slice(&v.value)?)
 }
 
+/// `GET /v1/operations/{id}`, whose path does not say the operation's owner: the id is looked for
+/// under every project, page by page, for the administrator's key alone (the route's scope). An
+/// operation recorded by an earlier version, under no project, is not found.
+///
+/// R3-4b deletes this with its route, which gives way to one under the project (#555). Nothing
+/// else may call it.
 pub async fn get_operation(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Operation>, ApiError> {
     let id = Uuid::parse_str(&id)
         .map_err(|_| ApiError::InvalidArgument("invalid operation id".into()))?;
-    get_op(&st, id).await.map(Json)
+    let segment = id.hyphenated().to_string();
+    let all = Prefix::new("ops", ["operations", "orgs"])
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut after = None;
+    loop {
+        let rows = st.seam.list(&all, after.as_ref(), MAX_PAGE).await?;
+        after = Some(rows.last().ok_or_else(|| no_operation(id))?.0.clone());
+        if let Some((_, v)) = rows.iter().find(|(k, _)| last_segment(k) == segment) {
+            return Ok(Json(serde_json::from_slice(&v.value)?));
+        }
+    }
 }
 
 // ---------- nodes (operator API: agents register through the controller) ----------
