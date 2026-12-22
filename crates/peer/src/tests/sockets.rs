@@ -366,31 +366,40 @@ pub(super) async fn connect_from(source: u8, to: SocketAddr) -> tokio::net::TcpS
         .unwrap()
 }
 
-/// [`MAX_HANDSHAKES`] silent connections from members' addresses are held (at most
-/// [`MAX_HANDSHAKES_PER_ADDRESS`] from each, #205 item 8a); one more, from an address that has
-/// none in progress, is closed at once.
+/// Silent connections from members' addresses are held, [`MAX_HANDSHAKES_PER_ADDRESS`] from each
+/// current member's and [`MAX_HANDSHAKES_SHARED`] from the two former members' together (#205
+/// 205-C, Q476 b); one more, from whichever of them, is closed at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handshakes_in_progress_are_capped_at_n() {
-    let mut c = solo(Limits::DEFAULT).await;
-    let per = MAX_HANDSHAKES_PER_ADDRESS;
-    let addresses = MAX_HANDSHAKES.div_ceil(per) as NodeId;
-    for id in 4..=addresses + 1 {
+    let mut c = super::places::voter_solo(Limits::DEFAULT).await;
+    for id in 4..=7 {
         c.add(id, Kind::Controller).await;
+    }
+    for former in [6, 7] {
+        c.change(former, |m| m.removed = true);
     }
     let stats = c.stats(1);
     let to = c.record(1).address;
     let mut held = Vec::new();
-    for i in 0..MAX_HANDSHAKES {
-        held.push(connect_from((1 + i / per) as u8, to).await);
+    for member in 2..=5 {
+        for _ in 0..MAX_HANDSHAKES_PER_ADDRESS {
+            held.push(connect_from(member, to).await);
+        }
     }
+    for i in 0..MAX_HANDSHAKES_SHARED {
+        held.push(connect_from(6 + (i % 2) as u8, to).await);
+    }
+    assert_eq!(held.len(), 4 * 4 + 4);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(get(&stats.shed), 0);
-    let mut one_more = connect_from(addresses as u8 + 1, to).await;
-    assert!(
-        closed(&mut one_more, Duration::from_secs(2)).await,
-        "n + 1 closed"
-    );
-    assert_eq!(get(&stats.shed), 1);
+    for (n, source) in (2..=7).enumerate() {
+        let mut one_more = connect_from(source, to).await;
+        assert!(
+            closed(&mut one_more, Duration::from_secs(2)).await,
+            "n + 1 closed, from {source}"
+        );
+        assert_eq!(get(&stats.shed), n as u64 + 1);
+    }
     for s in &mut held {
         assert!(!closed(s, Duration::from_millis(50)).await, "n held");
     }

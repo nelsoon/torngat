@@ -120,6 +120,8 @@ async fn instances_are_units_of_their_own() {
         // Seccomp filters (systemd's, then QEMU's own).
         assert_eq!(status(&pid, "Seccomp"), "2");
         assert_eq!(show(u, "CPUQuotaPerSecUSec"), "1.500000s");
+        assert_eq!(show(u, "LogRateLimitBurst"), "100");
+        assert_eq!(show(u, "LogRateLimitIntervalUSec"), "30s");
         // What it sees of the host: no configuration, no other state, no node data.
         let root = format!("/proc/{pid}/root");
         let etc: BTreeSet<_> = std::fs::read_dir(format!("{root}/etc"))
@@ -132,6 +134,8 @@ async fn instances_are_units_of_their_own() {
             "/var/log",
             "/run/systemd/private",
             "/home",
+            // The names of the node's other units.
+            "/sys/fs/cgroup",
         ] {
             let seen = std::fs::read_dir(format!("{root}{hidden}"));
             assert!(seen.map_or(true, |d| d.count() == 0), "QEMU sees {hidden}");
@@ -674,7 +678,8 @@ async fn a_deleted_instance_s_state_is_removed_under_the_agent_s_bound() {
     let made = c
         .args(["--", "/bin/sh", "-c"])
         .arg(format!(
-            "cd /var/lib/torngat-vm/{gone} && : >uefi-vars.fd && : >console.log && chmod 0606 console.log && mkdir sub && : >sub/deep"
+            // The host's /etc and control groups are not seen, and the state is writable.
+            "test ! -e /etc/passwd && ! ls /sys/fs/cgroup && cd /var/lib/private/torngat-vm/{gone} && : >uefi-vars.fd && : >console.log && chmod 0606 console.log && mkdir sub && : >sub/deep"
         ))
         .status()
         .unwrap();
@@ -719,6 +724,9 @@ fn active(unit: &str) -> bool {
 /// all stopped, and the kernel then lists no process in the slice, read where systemd says it
 /// is; a unit in the image tool's slice (`torngat-images.slice`) runs on. The guests' step is given a
 /// few seconds here, not its 120 s (a guest without an operating system does not power off).
+///
+/// Stops every instance on this machine and deletes the state of all of them (console logs, UEFI
+/// variables): only on a machine with nothing to keep.
 ///
 ///   cargo test -p torngat-agent --test qemu_units --no-run
 ///   sudo <binary> --ignored --exact the_forced_sweep_empties_the_vm_slice --test-threads=1

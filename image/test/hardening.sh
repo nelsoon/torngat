@@ -89,9 +89,93 @@ scenario_tpm() {
   ok "without group tss, the TPM is refused under the agent's bound (the group is what opens it)"
 }
 
+# As USER, in no other group, COMMAND (one line for a shell): as_user USER COMMAND. With as_pid= a
+# process, in that process's own view of the files.
+as_user() {
+  guest "${as_pid:+nsenter -t $as_pid -m -- }setpriv --reuid $1 --regid $1 --clear-groups /bin/sh -c $(printf %q "$2")"
+}
+# S6-N1, S8-N1 (#144 S2-6e, S2-8c, S2-8d): the three programs, on every kind of member: each runs as
+# its own user, with no capability, no new privileges, its system call filter, an IPC namespace of
+# its own and no shared memory of the host's; it writes in its own places only, and neither opens
+# nor lists what the others keep. The scheduling program has no network. After scenario_unit set
+# $services (whether the controller's services run here).
+check_programs() {
+  local ctl=$ctl_dir srv=/var/lib/torngat-controller-serve run=/run/torngat-controller
+  local users="torngat-controller torngat-serving torngat-scheduling"
+  local host_ipc host_net name user pid uid got places d f owner
+  host_ipc=$(guest readlink /proc/1/ns/ipc) && host_net=$(guest readlink /proc/1/ns/net) ||
+    fail "cannot read the host's namespaces"
+  # The lists are read on descriptor 3: ssh takes the standard input. The scheduling program is the
+  # last one, $pid after the loop.
+  while read -r name user places <&3; do
+    pid=$(guest systemctl show -P MainPID "torngat-$name.service")
+    [ "$pid" != 0 ] || fail "torngat-$name is not running"
+    uid=$(guest id -u "$user")
+    [ "$(guest "awk '/^Uid:/ { print \$2, \$3, \$4, \$5 }' /proc/$pid/status")" = "$uid $uid $uid $uid" ] ||
+      fail "torngat-$name does not run as $user"
+    got=$(guest "awk '/^Groups:/ { \$1 = \"\"; print }' /proc/$pid/status" | xargs)
+    [ -z "$got" ] || [ "$got" = "$(guest id -g "$user")" ] || fail "torngat-$name is in other groups than its own: $got"
+    [ "$(guest "awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ && \$2 ~ /^0+\$/' /proc/$pid/status | wc -l")" = 5 ] ||
+      fail "torngat-$name has a capability (not all five sets are there and empty)"
+    guest "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/$pid/status && grep -q '^Seccomp:[[:space:]]*2' /proc/$pid/status" ||
+      fail "torngat-$name runs without NoNewPrivs or without its system call filter"
+    got=$(guest readlink "/proc/$pid/ns/ipc")
+    [ -n "$got" ] && [ "$got" != "$host_ipc" ] || fail "torngat-$name is in the host's IPC namespace"
+    # Where it may write, in its own view of the files (/tmp and /var/tmp are its private ones):
+    # each place it needs is found (the control), and nothing else.
+    got=$(as_pid=$pid as_user "$user" 'find / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print 2>/dev/null; true')
+    for d in /tmp /var/tmp $places; do
+      grep -qx "$d" <<<"$got" || fail "torngat-$name: $d is not among the directories it may write in: $(xargs <<<"$got")"
+      got=$(grep -vE "^$d(/|\$)" <<<"$got" || true)
+    done
+    [ -z "$got" ] || fail "torngat-$name may write in $(xargs <<<"$got")"
+    for d in $ctl $srv; do
+      [[ " $places " != *" $d "* ]] || continue
+      got=$(guest "ls -l /proc/$pid/fd") || fail "cannot read the descriptors of torngat-$name"
+      ! grep -q " $d/" <<<"$got" || fail "torngat-$name has a file of $d open"
+    done
+  done 3<<EOF
+controller torngat-controller $ctl $run/serve $run/schedule
+controller-serve torngat-serving $srv $run/heard
+controller-schedule torngat-scheduling
+EOF
+  # What a program keeps, by its modes alone (outside the units nothing hides it): its own user lists
+  # the directory and opens the key (the controls; nothing of it is printed), the other two do not.
+  while read -r owner d f <&3; do
+    [ "$(guest stat -c '%U:%G %a' "$d")" = "$owner:$owner 700" ] || fail "$d is not $owner:$owner 0700"
+    as_user "$owner" "ls $d" >/dev/null || fail "$owner cannot list $d (the control)"
+    # Only a member without the controller's services may lack the CA's key.
+    if [ "$f" = "$ca_key" ] && [ "$services" = 0 ] && ! guest test -e "$f"; then
+      note "no $f: a member without the controller's services (7443 does not listen)"
+      f=
+    else
+      [ "$(guest stat -c '%F %U:%G %a' "$f")" = "regular file $owner:$owner 600" ] ||
+        fail "$f is not a file of $owner:$owner 0600"
+      as_user "$owner" ": <$f" || fail "$owner cannot open $f (the control)"
+    fi
+    for user in $users; do
+      [ "$user" != "$owner" ] || continue
+      ! as_user "$user" "ls $d" >/dev/null 2>&1 || fail "$user lists $d"
+      [ -z "$f" ] || ! as_user "$user" ": <$f" 2>/dev/null || fail "$user opens $f"
+    done
+  done 3<<EOF
+torngat-controller $ctl $ca_key
+torngat-serving $srv $srv/tls/api.key
+EOF
+  # The scheduling program: a network namespace of its own, the loopback alone in it, nobody
+  # listening.
+  got=$(guest readlink "/proc/$pid/ns/net")
+  [ -n "$got" ] && [ "$got" != "$host_net" ] || fail "torngat-controller-schedule is in the host's network namespace"
+  [ "$(guest "awk -F: 'NR > 2 { print \$1 }' /proc/$pid/net/dev" | xargs)" = lo ] ||
+    fail "torngat-controller-schedule sees another interface than the loopback"
+  got=$(guest "nsenter -t $pid -n ss -Hltun") || fail "cannot read the listeners of torngat-controller-schedule"
+  [ -z "$got" ] || fail "something listens in torngat-controller-schedule's network namespace: $got"
+  ok "the three programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program"
+}
+
 # N7: the agent's unit as shipped, and its process.
 scenario_unit() {
-  local got pid serve
+  local got pid
   got=$(guest systemctl show -P CapabilityBoundingSet torngatd.service)
   [ "$(tr ' ' '\n' <<<"${got^^}" | sort | xargs)" = "$(tr ' ' '\n' <<<"$agent_caps" | sort | xargs)" ] ||
     fail "torngatd's bounding set is $got"
@@ -135,11 +219,13 @@ scenario_unit() {
   listens=$(guest "ss -Hltn 'sport = :7443'") || fail "cannot read the node's listening ports"
   if [ -n "$listens" ]; then services=1; else services=0; fi
   for d in serve schedule; do
-    [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "torngat-controller:torngat-serving 2750" ] ||
-      fail "/run/torngat-controller/$d is not torngat-controller:torngat-serving 2750"
+    # Each of the group of the one user its socket admits (#144 S2-8c).
+    if [ "$d" = serve ]; then group=torngat-serving; else group=torngat-scheduling; fi
+    [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "torngat-controller:$group 2750" ] ||
+      fail "/run/torngat-controller/$d is not torngat-controller:$group 2750"
     if guest test -S "/run/torngat-controller/$d/seam.sock"; then
-      [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d/seam.sock")" = "torngat-controller:torngat-serving 660" ] ||
-        fail "the seam's $d socket is not torngat-controller:torngat-serving 0660"
+      [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d/seam.sock")" = "torngat-controller:$group 660" ] ||
+        fail "the seam's $d socket is not torngat-controller:$group 0660"
     elif [ "$services" = 1 ]; then
       fail "no seam socket in /run/torngat-controller/$d though the controller's services run (7443 listens)"
     elif [ "$d" = serve ]; then
@@ -148,20 +234,7 @@ scenario_unit() {
       note "no seam socket in /run/torngat-controller/$d: a member without the controller's services (7443 does not listen)"
     fi
   done
-  # S6-N1 (#144 S2-6e): the serving program runs as its own user with no capability, and that user
-  # reads nothing of the controller program's directory.
-  serve=$(guest systemctl show -P MainPID torngat-controller-serve.service)
-  [ "$serve" != 0 ] || fail "the serving program is not running"
-  [ "$(guest "awk '/^Uid:/ { print \$3 }' /proc/$serve/status")" = "$(guest id -u torngat-serving)" ] ||
-    fail "the serving program does not run as torngat-serving"
-  [ "$(guest "awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ && \$2 !~ /^0+\$/' /proc/$serve/status")" = "" ] ||
-    fail "the serving program has a capability"
-  [ "$(guest stat -c '%U:%G %a' /var/lib/torngat-controller-serve)" = "torngat-serving:torngat-serving 700" ] ||
-    fail "/var/lib/torngat-controller-serve is not torngat-serving:torngat-serving 0700"
-  ! guest setpriv --reuid torngat-serving --regid torngat-serving --clear-groups \
-    ls /var/lib/torngat-controller >/dev/null 2>&1 || fail "torngat-serving lists the controller program's directory"
-  ! guest "ls -l /proc/$serve/fd" | grep -q '/var/lib/torngat-controller/' ||
-    fail "the serving program has a file of the controller program's directory open"
+  check_programs
   # S8-N2 (#144 S2-8b): the liveness stream's directory, made by the serving unit's root step, and
   # its socket, on a controller only.
   [ "$(guest stat -c '%U:%G %a' /run/torngat-controller/heard)" = "torngat-serving:torngat-scheduling 2750" ] ||
@@ -673,7 +746,8 @@ scenario_wipe() {
     [ "$(guest "stat -c '%n %i' $dir/tls/*.key")" = "$before" ] || fail "$unit removed a member's server keys"
     guest systemctl restart torngatd
     trap - EXIT
-    until guest "systemctl -q is-active torngat-controller && systemctl -q is-active torngat-controller-serve"; do
+    until guest "systemctl -q is-active torngat-controller && systemctl -q is-active torngat-controller-serve &&
+      systemctl -q is-active torngat-controller-schedule"; do
       sleep 2; t=$((t + 2)); ((t < 60)) || fail "the controller's programs did not start again"
     done
     ok "S6-N5: on a member the serving program's wipe is refused, its keys as they were"

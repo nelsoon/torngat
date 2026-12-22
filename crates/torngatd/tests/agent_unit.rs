@@ -637,8 +637,19 @@ fn only_the_agent_starts_the_controller_program() {
 /// it.
 #[test]
 fn only_the_controller_program_s_unit_starts_the_serving_program() {
-    const STEM: &str = "torngat-controller-serve";
-    const UNIT: &str = "torngat-controller-serve.service";
+    only_the_controller_program_s_unit_starts("torngat-controller-serve");
+}
+
+/// S8-N4 (#144 S2-8c): the same of the scheduling program's unit.
+#[test]
+fn only_the_controller_program_s_unit_starts_the_scheduling_program() {
+    only_the_controller_program_s_unit_starts("torngat-controller-schedule");
+}
+
+/// The rule of `only_the_controller_program_s_unit_starts_the_serving_program` for the unit
+/// `<stem>.service`.
+fn only_the_controller_program_s_unit_starts(stem: &str) {
+    let unit = &format!("{stem}.service");
     const CONTROLLER: &str = "torngat-controller.service";
     const STARTS: [&str; 12] = [
         "Wants",
@@ -657,15 +668,15 @@ fn only_the_controller_program_s_unit_starts_the_serving_program() {
     let names = |value: &str| {
         value
             .split_whitespace()
-            .any(|u| u.strip_suffix(".service").unwrap_or(u) == STEM)
+            .any(|u| u.strip_suffix(".service").unwrap_or(u) == stem)
     };
     let controller = image_file(&format!("sysext/tree/usr/lib/systemd/system/{CONTROLLER}"));
     let text = std::fs::read_to_string(&controller).unwrap();
     assert!(
         values(&text, "Wants").into_iter().any(names),
-        "{CONTROLLER} does not want {UNIT}"
+        "{CONTROLLER} does not want {unit}"
     );
-    let own = image_file(&format!("sysext/tree/usr/lib/systemd/system/{UNIT}"));
+    let own = image_file(&format!("sysext/tree/usr/lib/systemd/system/{unit}"));
     // Its own unit (#144 S2-6e) names the controller program under these two only, so that it
     // never starts it (N11) and is stopped before it.
     let text = std::fs::read_to_string(&own).unwrap();
@@ -676,7 +687,7 @@ fn only_the_controller_program_s_unit_starts_the_serving_program() {
         .map(|(k, _)| k)
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["After", "PartOf"], "{UNIT} names {CONTROLLER}");
+    assert_eq!(keys, ["After", "PartOf"], "{unit} names {CONTROLLER}");
     let drop_ins = own.with_extension("service.d");
     let mut paths = Vec::new();
     for dir in UNIT_DIRS {
@@ -692,14 +703,14 @@ fn only_the_controller_program_s_unit_starts_the_serving_program() {
             path == own
                 || in_drop_ins
                 || path == drop_ins
-                || name.split(['.', '@']).next() != Some(STEM),
-            "a unit or link of the serving program's name: {}",
+                || name.split(['.', '@']).next() != Some(stem),
+            "a unit or link of {stem}'s name: {}",
             path.display()
         );
         if let Ok(target) = std::fs::read_link(&path) {
             assert!(
-                target.file_name().and_then(|n| n.to_str()) != Some(UNIT),
-                "{} links to {UNIT}",
+                target.file_name().and_then(|n| n.to_str()) != Some(unit),
+                "{} links to {unit}",
                 path.display()
             );
         }
@@ -709,14 +720,14 @@ fn only_the_controller_program_s_unit_starts_the_serving_program() {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             !(path == own || in_drop_ins) || !lines(&text).contains(&"[Install]"),
-            "{} gives {UNIT} an [Install] section",
+            "{} gives {unit} an [Install] section",
             path.display()
         );
         for key in STARTS {
             for value in values(&text, key) {
                 assert!(
                     !names(value) || (path == controller && key == "Wants"),
-                    "{} starts {UNIT} ({key}={value})",
+                    "{} starts {unit} ({key}={value})",
                     path.display()
                 );
             }
