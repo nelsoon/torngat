@@ -84,6 +84,10 @@ pub struct Timing {
     pub ahead: Duration,
     /// The least and the most time between two calls of the reader after a break.
     pub backoff: (Duration, Duration),
+    /// How long a scheduling program is away before the server's program says so, and how long a
+    /// call must live to count as one that is there ([`Calls::last`]): more than that program's
+    /// restart (2 s) and the reader's longest wait between two calls.
+    pub away_after: Duration,
 }
 
 /// The stream's times in a running program.
@@ -94,6 +98,7 @@ pub const TIMING: Timing = Timing {
     stale_after: Duration::from_secs(2),
     ahead: Duration::from_millis(100),
     backoff: (Duration::from_millis(100), Duration::from_secs(2)),
+    away_after: Duration::from_secs(5),
 };
 
 /// Most states of the scheduler a second on one call; one more ends it.

@@ -68,9 +68,8 @@ const FIRST_READ: Duration = Duration::from_secs(5);
 /// The wait before the member records are read again after a read that failed.
 const READ_AGAIN: Duration = Duration::from_secs(1);
 /// How long a controller that leads has had no scheduling program before the API says so
-/// (`scheduler_not_running`): more than that program's restart (2 s) and its client's longest wait
-/// between two calls (2 s).
-const NOT_RUNNING_AFTER: Duration = Duration::from_secs(5);
+/// (`scheduler_not_running`): the time the liveness stream's server counts its calls by.
+const NOT_RUNNING_AFTER: Duration = heard::TIMING.away_after;
 /// How often what the API shows of the scheduler is looked at again, beside each change.
 const SHOW_EVERY: Duration = Duration::from_millis(500);
 /// How often the log says again that the leader has no scheduling program.
@@ -474,8 +473,10 @@ enum Shows {
 /// What is shown of the scheduler at `now` on a controller that has led since `led` (`None`: it
 /// does not take itself for the leader) and whose program began at `started`, from what the
 /// liveness stream's server knows of its `calls` (#144 S2-8c, owner's decision Q525 a):
-/// - no call open for `after`, counted from the latest of the program's start, the new lead and
-///   the last call (also one refused the table at once): `scheduler_not_running`, since then;
+/// - no call open, and none that stayed for `after`, counted from the latest of the program's
+///   start, the new lead and the end of the last call that stayed or was refused the table
+///   ([`heard::Calls::last`]): `scheduler_not_running`, since then, also between the calls of a
+///   program that ends again and again;
 /// - the scheduling program calls and is not given the table, since heartbeats may be missed: it
 ///   places nothing until it is, which is `waiting_for_nodes`, not a scheduling program away;
 /// - else what it says on its call.
@@ -1131,6 +1132,43 @@ mod tests {
             shows(305, Some(100), &calls(false, Some(300), Some(250))),
             away(300)
         );
+        // A program that ends again and again (fails first: each call began the 5 s again): it
+        // stayed until 400, then calls that live 1 s every 3 s. Between them it is away since 400,
+        // one beginning, from 405 on; while a call is open, its word.
+        let mut c = heard::Calls::default();
+        let call = c.came(at(300), NOT_RUNNING_AFTER);
+        assert!(c.ended(call, at(400), false, NOT_RUNNING_AFTER));
+        for n in 0..90 {
+            let came = 402 + 3 * n;
+            let between = if came < 405 {
+                Shows::Nothing
+            } else {
+                away(400)
+            };
+            assert_eq!(
+                shows(came, Some(100), &c),
+                between,
+                "before the call at {came}"
+            );
+            let call = c.came(at(came), NOT_RUNNING_AFTER);
+            assert_eq!(shows(came, Some(100), &c), Shows::Said);
+            assert!(c.ended(call, at(came + 1), false, NOT_RUNNING_AFTER));
+        }
+        // Calls as short that end for a gap are of a program that is there.
+        for n in 0..10 {
+            let call = c.came(at(700 + 2 * n), NOT_RUNNING_AFTER);
+            assert!(c.ended(call, at(700 + 2 * n), true, NOT_RUNNING_AFTER));
+            assert_eq!(shows(702 + 2 * n, Some(100), &c), waits(700));
+        }
+        // One replaced by a newer call: the older one had stayed, so the newer one's early end
+        // counts from the change.
+        let mut c = heard::Calls::default();
+        let older = c.came(at(800), NOT_RUNNING_AFTER);
+        let newer = c.came(at(900), NOT_RUNNING_AFTER);
+        assert!(!c.ended(older, at(900), false, NOT_RUNNING_AFTER));
+        assert!(c.ended(newer, at(901), false, NOT_RUNNING_AFTER));
+        assert_eq!(shows(904, Some(100), &c), Shows::Nothing);
+        assert_eq!(shows(905, Some(100), &c), away(900));
     }
 
     /// S8 (#144 S2-8c, Q525 a; fails first: the state shown was the loops' own, in this program):
@@ -1155,14 +1193,18 @@ mod tests {
             }
         }
         let table = Arc::new(Listens(true.into(), Instant::now()));
+        let after = Duration::from_secs(2);
+        let timing = heard::Timing {
+            away_after: after,
+            ..HEARD_TIMING
+        };
         let (said, shown) = (
             SchedulerStatusHandle::default(),
             SchedulerStatusHandle::default(),
         );
-        let mut server = HeardOverSocket::new(table.clone(), said.clone(), HEARD_TIMING);
+        let mut server = HeardOverSocket::new(table.clone(), said.clone(), timing);
         server.start();
         let leads = Arc::new(AtomicBool::new(true));
-        let after = Duration::from_secs(2);
         let (of, calls, writes) = (leads.clone(), server.calls(), shown.clone());
         let shows = tokio::spawn(async move {
             show_scheduler(|| of.load(SeqCst), calls, said, writes, after).await
@@ -1198,6 +1240,14 @@ mod tests {
         let first = shown.get();
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(shown.get(), first, "one pause, one beginning");
+        // It ends again and again, soon after it called: still away between its calls.
+        for _ in 0..5 {
+            let l = client();
+            until("its word", || shown.get().as_ref() == Some(&placing)).await;
+            drop(l);
+            until("not its word", || shown.get().as_ref() != Some(&placing)).await;
+            until("away between its calls", || shown.get() == first).await;
+        }
 
         let l = client();
         until("its word again", || shown.get().as_ref() == Some(&placing)).await;

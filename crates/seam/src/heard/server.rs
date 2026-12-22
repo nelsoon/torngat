@@ -33,12 +33,51 @@ pub struct Calls {
     number: u64,
     /// A call is open, also one before its `opened`.
     pub open: bool,
-    /// When the last call came (one ended for a gap at once counts, one refused for its protocol
-    /// number or release does not), or ended.
+    /// When the last call came: its beginning.
+    began: Option<Instant>,
+    /// When a scheduling program was last seen to stay: the end of the last call that lived for
+    /// [`Timing::away_after`], or that ended for a gap of the table (the server's doing, however
+    /// soon). A shorter call does not move it, so a program that ends again and again after it
+    /// called is away.
     pub last: Option<Instant>,
     /// Since when no call was given the table, because it may have missed a heartbeat
     /// ([`Table::since`]): from the first call ended for it until a call's `opened`.
     pub withheld: Option<Instant>,
+}
+
+impl Calls {
+    /// A call came at `now`, in place of the one open, if any, which ends: its number.
+    pub fn came(&mut self, now: Instant, away_after: std::time::Duration) -> u64 {
+        if self.open {
+            self.ended(self.number, now, false, away_after);
+        }
+        self.number += 1;
+        (self.open, self.began) = (true, Some(now));
+        self.number
+    }
+
+    /// Call `call` ended at `now`, for a gap of the table if `gap`; whether it was the one open (a
+    /// newer one in its place stays).
+    pub fn ended(
+        &mut self,
+        call: u64,
+        now: Instant,
+        gap: bool,
+        away_after: std::time::Duration,
+    ) -> bool {
+        if self.number != call {
+            return false;
+        }
+        self.open = false;
+        let lived = self.began.map(|b| now.saturating_duration_since(b));
+        if gap || lived.is_some_and(|l| l >= away_after) {
+            self.last = Some(now);
+        }
+        if gap {
+            self.withheld.get_or_insert(now);
+        }
+        true
+    }
 }
 
 /// The serving program's side of the liveness stream: its table, and where the scheduler's state
@@ -189,10 +228,7 @@ impl Server {
     fn attach(&self) -> u64 {
         let mut call = 0;
         self.calls.send_modify(|c| {
-            c.number += 1;
-            c.open = true;
-            c.last = Some(Instant::now());
-            call = c.number;
+            call = c.came(Instant::now(), self.timing.away_after);
             // Under the calls' lock, as `show` reads it.
             self.shown.set(None);
         });
@@ -203,14 +239,8 @@ impl Server {
     /// is open in its place.
     fn detach(&self, call: u64, gap: bool) {
         self.calls.send_if_modified(|c| {
-            let mine = c.number == call;
+            let mine = c.ended(call, Instant::now(), gap, self.timing.away_after);
             if mine {
-                let now = Instant::now();
-                c.open = false;
-                c.last = Some(now);
-                if gap {
-                    c.withheld.get_or_insert(now);
-                }
                 self.shown.set(None);
             }
             mine

@@ -30,13 +30,13 @@ controllers](backup.md#a-cluster-that-lost-most-of-its-controllers).
 
 **Agent**: the program `torngatd run` (the unit `torngatd.service`) that every node runs as root. It holds the node's
 identity and its connection to the controllers, and runs its instances, storage, networks and host updates. It is not
-the [controller program](#controller-program). See [The two programs of a node](nodes.md#the-two-programs-of-a-node).
+the [controller program](#controller-program). See [The programs of a node](nodes.md#the-programs-of-a-node).
 
 **Controller program**: the program `torngatd controller` (the unit `torngat-controller.service`) that the agent
 starts, as a user of its own, on a node that holds a copy of the store (a controller or a standby controller). It
 holds the store and the cluster's keys; the serving program (`torngatd serve`, the unit
 `torngat-controller-serve.service`), which starts and stops with it, serves the API and the endpoints. It is a program; the [controller role](#controller-role) is
-what an administrator gives a node. See [The two programs of a node](nodes.md#the-two-programs-of-a-node).
+what an administrator gives a node. See [The programs of a node](nodes.md#the-programs-of-a-node).
 
 **Instance**: a virtual machine that the cluster runs. It is placed on a node with the compute role and runs there as
 a unit of its own. See [Instances on a node](nodes.md#instances-on-a-node).

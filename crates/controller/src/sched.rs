@@ -49,7 +49,7 @@ pub struct Sched {
 impl Sched {
     /// The context of the scheduling code on `seam` (a scheduling caller's handle, of either
     /// form), reading `live`: a new run, no placement in flight, no view, no hold.
-    pub fn new(seam: Seam, live: Arc<dyn Heard>) -> Self {
+    pub(crate) fn new(seam: Seam, live: Arc<dyn Heard>) -> Self {
         Self {
             seam,
             live,

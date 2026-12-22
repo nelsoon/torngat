@@ -1343,16 +1343,23 @@ fn the_scheduling_program_killed_mid_burst_places_nothing_twice() {
     };
 
     // Killed with placements in flight: a third of the burst is asked for before each kill, and
-    // the next third while it is away.
+    // the next third while it is away. Before the second and the third kill, an instance of the
+    // new third is placed: the program killed is one that places.
+    let runs = || workers.each_ref().map(|w| w.runs(&rt));
+    let all = || runs().iter().map(|r| r.len()).sum::<usize>();
     for i in 0..3 {
         ask_for(&n, i * BURST / 3..(i + 1) * BURST / 3);
+        let end = Instant::now() + Duration::from_secs(60);
+        while i > 0 && all() <= i * BURST / 3 {
+            assert!(Instant::now() < end, "round {i}: {:?}", runs());
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let pid = kill(&program);
         assert!(n.api_up(), "the API stopped with the scheduling program");
         another(&program.scheduling, pid);
     }
-    let runs = || workers.each_ref().map(|w| w.runs(&rt));
     let end = Instant::now() + Duration::from_secs(90);
-    while runs().iter().map(|r| r.len()).sum::<usize>() < BURST {
+    while all() < BURST {
         assert!(Instant::now() < end, "never all placed: {:?}", runs());
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -1398,7 +1405,8 @@ fn the_scheduling_program_killed_mid_burst_places_nothing_twice() {
 /// scheduling program never came, then came, then is held down. Its own node, and no other, shows
 /// `scheduler_not_running` after about 5 s, with the `controller` role in `error`; the controller
 /// program leads on, nothing is placed and the API answers. With the program there the state is
-/// its own again and what waited is placed.
+/// its own again and what waited is placed. The cluster has one voter, so that the lead stays shows
+/// no hand-over refused or made: there is nobody to take it.
 #[test]
 fn a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead() {
     let dir = tempfile::tempdir().unwrap();
@@ -1496,6 +1504,30 @@ fn a_scheduling_program_without_its_controller_program_opens_nothing() {
     controller.kill();
     let status = scheduling.exit_within(Duration::from_secs(30));
     assert!(!status.success(), "a clean exit is not started again");
+}
+
+/// S8-N4 (#144 S2-8c): a second scheduling program beside the one of the unit takes its liveness
+/// call: the first ends with a failure and says why, so that two never place side by side for
+/// long; the second goes on.
+#[test]
+fn a_scheduling_program_ends_once_another_took_its_liveness_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_api(&mut serving);
+    let mut first = n.schedule();
+    n.until("placing", |r| scheduler_of(r).0 == "placing");
+    let mut second = n.schedule();
+    let status = first.exit_within(Duration::from_secs(30));
+    assert!(!status.success(), "a clean exit is not started again");
+    let said = plain(&first.stderr());
+    let why = "another scheduling program took the liveness stream";
+    assert!(said.contains(why), "{said}");
+    n.until("placing by the second", |r| scheduler_of(r).0 == "placing");
+    assert!(second.running(), "{}", second.stderr());
 }
 
 /// E12, S8-N3 (#144 S2-8c): on a leader that led and heard its nodes for more than a minute, the

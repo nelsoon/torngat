@@ -3045,13 +3045,15 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 /// close, `CLOSE_TIMEOUT`: 60 s together), 91 s.
 /// `systemctl stop torngat-controller`, which the agent's own stop may be waiting for, first waits
 /// for the scheduling program (its unit's `TimeoutStopSec=`, 10 s, #144 S2-8c), then for the
-/// serving program (8 s, #144 S2-6e): 109 s. The rest is the room for what has no bound of its own: the peer listener's graceful close, Raft's stop (a disk
-/// frozen in one of its storage calls holds it) and running volume formats (seconds). So the store
+/// serving program (8 s, #144 S2-6e): 109 s; measured with systemd killing the first two at their
+/// limits, 109.3 s. The rest is the room for that and for what has no bound of its own: the peer
+/// listener's graceful close, Raft's stop (a disk frozen in one of its storage calls holds it) and
+/// running volume formats (seconds). So the store
 /// reports a slow close itself rather than being cut short by this limit (issue 397). Within the
 /// units' `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds the stop longer still ends
 /// here, before systemd's SIGKILL. The store survives an abrupt end by design (as after a power
 /// loss). 90 s before S2-6d, 100 s before S2-8c.
-const STOP_LIMIT: Duration = Duration::from_secs(110);
+const STOP_LIMIT: Duration = Duration::from_secs(112);
 
 /// How a stop sequence ended ([`race_stop`]).
 #[derive(Debug, PartialEq)]
@@ -4529,7 +4531,8 @@ mod tests {
         ));
         let scheduling = scheduling.expect("an explicit TimeoutStopSec in seconds");
         assert_eq!(scheduling + serving + parts, Duration::from_secs(109));
-        assert!(scheduling + serving + parts < STOP_LIMIT);
+        // With room for systemd's own time around the two it kills (0.3 s measured).
+        assert!(scheduling + serving + parts + Duration::from_secs(2) < STOP_LIMIT);
         for unit in [
             include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service"),
             include_str!(
@@ -5348,14 +5351,20 @@ mod tests {
         let hold = at("sched.with_placement_hold(torngat_controller::PLACEMENT_HOLD);");
         let run = at("sched.run(ROUND)");
         assert!(made < hold && hold < run);
+        // The leader's passes read the stream, which is served after the control endpoint, so that
+        // no node is found silent that could not be heard.
+        let code = serve_code();
+        let services = item(&code, "\nasync fn services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let listens = at("torngat_controller::tls::listen(at.control,");
+        let serves = at("control endpoint stopped");
+        let streams = at("stream.serve(heard_socket,");
+        assert!(listens < serves && serves < streams);
         // Once: one context, one hold, one pair of loops.
         assert_eq!(schedule.matches("with_placement_hold(").count(), 1);
         assert_eq!(schedule.matches("Sched::streamed(").count(), 1);
         assert_eq!(schedule.matches("sched.run(").count(), 1);
         // The API's handle, in the serving program.
-        let code = serve_code();
-        let services = item(&code, "\nasync fn services(");
-        let at = |s: &str| services.find(s).expect(s);
         let one = at("let shown = SchedulerStatusHandle::default();");
         let handed = at("scheduler: shown.clone(),");
         let written = at("show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER)");
@@ -5409,7 +5418,7 @@ mod tests {
     /// API's is written by `show_scheduler` alone, from that value and from what the server knows
     /// of its calls. A scan of the source, so a signal.
     #[test]
-    fn the_liveness_stream_shows_its_state_apart_from_the_loops() {
+    fn the_liveness_stream_shows_its_state_apart_from_the_api_s() {
         let code = serve_code();
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);

@@ -307,9 +307,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   program: the seam's
   two servers (their calls and running writes given `CALL_WITHIN`, 30 s; a connection with no
   running call is cut after 1 s), then the peer listener and the store, within `STOP_LIMIT`
-  (110 s; the agent's stop, which waits for the three programs, has the same one) or until a second
+  (112 s; the agent's stop, which waits for the three programs, has the same one) or until a second
   signal. The bounded parts are the scheduling unit's 10 s, the serving unit's 8 s, that second, that
-  grace and the store's two waits (30 s each), 109 s
+  grace and the store's two waits (30 s each), 109 s (109.3 s measured)
   (`the_stop_fits_in_the_units_stop_timeout`); the peer listener's graceful close and Raft's stop
   have no bound of their own. Then the program exits without dropping its runtime (`exit_now`), so
   the agent's tasks and the tools they run are left to systemd as before. A call that meets the
@@ -766,9 +766,11 @@ or `paused` with its reason and since when), from memory and never stored. Since
 scheduling program says it on the liveness stream and the serving program shows it
 (`serve::show_scheduler`); on a controller that leads, the serving program says itself what it
 knows and the scheduling program cannot: `waiting_for_nodes` while it gives that program no table
-(the stream's gaps, below), and `scheduler_not_running` once no liveness call was open for 5 s
-(`NOT_RUNNING_AFTER`), counted from the latest of its own start, the lead's beginning and the last
-call, so that neither a gap nor a new lead shows it. `store_unanswered` and
+(the stream's gaps, below), and `scheduler_not_running` once no liveness call is open and none stayed for
+5 s (`Timing::away_after`), counted from the latest of its own start, the lead's beginning and the
+end of the last call that stayed or was ended for a gap, so that neither a gap nor a new lead shows
+it, and a program that ends again and again does. A pass under way ends when the stream opens again
+under it (`scheduler::place`): the next one holds for the nodes not heard since. `store_unanswered` and
 `scheduler_not_running` show the `controller` role in `error`.
 
 A new instance without disks costs four store writes: the API's create (the instance and its
@@ -1157,13 +1159,13 @@ the steps below, each in its own pull request. This section changes as the steps
 
 ### The two programs of a member node (step 1)
 
-One executable, two programs in step 1 (three on a member since step 2's S2-6e, which took the
-API and the services out of the controller program: below):
+One executable, two programs in step 1. A member runs four since step 2: S2-6e took the API and the
+services out of the controller program, and S2-8c the scheduling loops (below):
 
 | Program | Command | Runs as | Holds |
 |---|---|---|---|
 | Agent | `torngatd run` | root, bounded to `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO` and `CAP_IPC_LOCK`, no new privileges, a device list, under AppArmor profiles (below) | the node's identity, the connection to the leader, host status and update, storage, instances |
-| Controller | `torngatd controller` | the user `torngat-controller`, no capability | the store, the cluster CA key, the platform key, the member key (the API and the services too until S2-6e) |
+| Controller | `torngatd controller` | the user `torngat-controller`, no capability | the store, the cluster CA key, the platform key, the member key (the API and the services too until S2-6e, the scheduling loops until S2-8c) |
 
 - The controller program has its own user and its own state directory,
   `/var/lib/torngat-controller`, mode 0700, made by systemd for that user. The running
@@ -1426,7 +1428,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   cannot start does not keep the store from starting), and nothing else starts them
   (`only_the_controller_program_s_unit_starts_the_serving_program`,
   `only_the_controller_program_s_unit_starts_the_scheduling_program`). The scheduling program's unit
-  is the serving program's line by line but for its network and its directory, which it lacks; it
+  is the serving program's line by line but for its network and its directory, which it lacks, and
+  the host's shared memory and message queues, which it does not see (`PrivateIPC=yes`); it
   is ordered after the serving program's, so that it stops first. The serving program's unit
   (S2-6e) has no `[Install]`, names the controller program's under `After=` and `PartOf=` only, so
   that a stop or a restart of that unit takes it along and stops it first; its one root step makes

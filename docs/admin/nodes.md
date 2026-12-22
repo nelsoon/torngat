@@ -437,12 +437,15 @@ The controller that leads places the new instances. `torngat node get <node>` on
 (`torngat member list` shows which one leads) shows what its scheduler says of itself in `status.scheduler`:
 
 - `{"state": "placing"}`: it places.
-- `{"state": "paused", "reason": "waiting_for_nodes", "since": ...}`: it has just started to lead (after a restart or
-  a change of leader) and waits, before it places anything, until it has heard every `active` node that takes
-  instances, for 20 seconds at most. A controller that has just taken over has heard no node yet: placing at once would
-  put every new instance on the first nodes that come back. It ends by itself, within 20 seconds; the `controller`
-  role stays as it was. A node that is down while its record still says `active` and its `compute` `ready` makes every
-  new lead wait the whole 20 seconds.
+- `{"state": "paused", "reason": "waiting_for_nodes", "since": ...}`: it does not know yet which nodes are up, and
+  waits until it does before it places anything. The `controller` role stays as it was. There are two causes:
+  - It has just started to lead (after a restart or a change of leader), or its programs lost touch for a moment. It
+    waits until it has heard every `active` node that takes instances, for 20 seconds at most: placing at once would put
+    every new instance on the first nodes that come back. This ends by itself. A node that is down while its record
+    still says `active` and its `compute` `ready` makes every such wait last the whole 20 seconds.
+  - The serving program on that controller may be missing the nodes' heartbeats, because the controller program does not
+    answer it in time. This lasts as long as the trouble does. If the state stays longer than a minute, look at the logs
+    of both on that controller: `journalctl -u torngat-controller -u torngat-controller-serve`.
 - `{"state": "paused", "reason": "store_unanswered", "since": ...}`: its store answers it nothing in time (its disk is
   stalled or very slow, or the other controllers are slow to answer), so it cannot tell what is already placed, and
   places nothing until the store answers. The `controller` role of that node shows `error` with the same reason. The
@@ -609,7 +612,7 @@ status:
 A node of an earlier release sends no `status.compute`. After a [restore](backup.md) or a recovery of the store,
 every node's report is dropped until the node reports again.
 
-## The two programs of a node
+## The programs of a node
 
 Every node runs `torngatd.service`, the node's **agent** (`torngatd run`, as root): it holds the node's identity, its
 connection to the controllers, its instances, storage and networks, and host updates. On a node that holds a copy of
@@ -625,13 +628,17 @@ leads it places instances and does the other periodic work on resources. It has 
 is started, stopped and restarted with the other two; its log is `journalctl -u torngat-controller-schedule`.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of
-  the store, and that starts the serving program. Do not enable or start `torngat-controller` or
-  `torngat-controller-serve` yourself.
+  the store, and that starts the serving and the scheduling program. Do not enable or start `torngat-controller`,
+  `torngat-controller-serve` or `torngat-controller-schedule` yourself.
 - The serving program stops and restarts with the controller program. Restarted alone (`systemctl restart
   torngat-controller-serve`), it costs a few seconds without the API and the endpoints on that controller, and does not
   change which controller leads. While it does not run on the controller that leads, the cluster's API and endpoints do
   not answer, and nothing is handed to another controller by itself: look at its log, or stop `torngatd` and
   `torngat-controller` there for another controller to lead.
+- The scheduling program, too, stops and restarts with the controller program. Restarted alone (`systemctl restart
+  torngat-controller-schedule`), it costs a few seconds in which nothing new is placed and no delete finishes; the API
+  answers on, and no other controller takes the lead. While it does not run on the controller that leads,
+  `status.scheduler` of that node shows `scheduler_not_running` ([A paused scheduler](#a-paused-scheduler)).
 - Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
   while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
   restart it.
@@ -648,14 +655,14 @@ is started, stopped and restarted with the other two; its log is `journalctl -u 
   `torngat node list` does not show it: the node keeps its phase and the versions it last reported, and only its
   certificate's `WARNING` appears, when expiry is near. On the node, `systemctl show -P LoadState torngatd` prints
   `masked`.
-- Logs: `journalctl -u torngatd -u torngat-controller -u torngat-controller-serve`.
-- When the node's membership ends, the agent stops both programs and has their directories emptied, each as its own
-  user: first `/var/lib/torngat-controller` by `torngat-controller-wipe.service`, then, only if that succeeded,
+- Logs: `journalctl -u torngatd -u torngat-controller -u torngat-controller-serve -u torngat-controller-schedule`.
+- When the node's membership ends, the agent stops the three programs and has the directories of the two that have one
+  emptied, each as its own user: first `/var/lib/torngat-controller` by `torngat-controller-wipe.service`, then, only if that succeeded,
   `/var/lib/torngat-controller-serve` by `torngat-controller-serve-wipe.service` (the keys and certificates of the API
   and the endpoints, and every image upload not yet imported). A wipe cut short or failed is tried again every minute,
   and at the agent's next start. Do not start either unit yourself: on a controller or a standby controller it stops
-  both programs and is then refused, and nothing starts them again by itself. To bring them back, run `systemctl
-  restart torngatd`: at its start the agent starts the controller program, and with it the serving program. (During a
+  the programs and is then refused, and nothing starts them again by itself. To bring them back, run `systemctl
+  restart torngatd`: at its start the agent starts the controller program, and with it the other two. (During a
   `torngatd restore` in place that was cut short, `torngat-controller-serve-wipe.service` is not refused: it deletes
   the server keys, which are made again, and the image uploads.) The controller program keeps its own copy of the
   membership in `/var/lib/torngat-controller/member/membership.json`; the directories are emptied only once that copy

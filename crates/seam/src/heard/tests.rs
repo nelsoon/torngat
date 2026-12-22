@@ -1048,13 +1048,59 @@ async fn the_whole_table_is_read_at_a_bounded_rate() {
     assert!(u128::from(reads() - 5) <= most, "{} of {most}", reads() - 5);
 }
 
+/// #144 S2-8c (review round 1): each opening is logged with its count, so that a stream that opens
+/// again and again, which delays placements and `offline` each time, shows in the log.
+#[tokio::test]
+async fn each_opening_is_logged_with_its_count() {
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Logged {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logged = Logged::default();
+    let writer = logged.clone();
+    // This test's runtime runs on this thread alone, its client included.
+    let _on = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let (server, table, _) = served(HEARD_TIMING);
+    let l = listen(server.config(), HEARD_TIMING);
+    for n in 1..=3 {
+        until("opened", || l.since().is_some()).await;
+        let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|l| l.contains("the liveness stream opened"))
+            .collect();
+        assert_eq!(lines.len(), n, "{text}");
+        assert!(lines[n - 1].contains(&format!("openings={n} ")), "{text}");
+        table.listens(None);
+        until("a gap", || l.since().is_none()).await;
+        table.listens(Some(Instant::now()));
+    }
+}
+
 /// #144 S2-8c (spec-144-s2-8 section 17): what the server knows of its calls tells a scheduling
 /// program that is away (no call open, the last one's end) from one that calls and is not given the
 /// table (`withheld`, from the first call ended for it, through the calls that follow, until one
 /// opens), and from one that has it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_server_tells_a_program_that_is_away_from_one_without_its_table() {
-    let (server, table, _) = served(HEARD_TIMING);
+    // Its calls are short: each counts as one that stayed.
+    let timing = Timing {
+        away_after: Duration::ZERO,
+        ..HEARD_TIMING
+    };
+    let (server, table, _) = served(timing);
     let calls = server.calls();
     let now = || calls.borrow().clone();
     assert!(!now().open && now().last.is_none() && now().withheld.is_none());

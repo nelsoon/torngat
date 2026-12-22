@@ -153,11 +153,12 @@ mod tests {
     }
 
     /// S8-N1 (#144 S2-8c): its unit runs it as its own user, with no capability, no network (a
-    /// network namespace of its own, Unix sockets only, every address denied), no directory of its
-    /// own and none it may write in, no root step, and no access to the other two programs'
+    /// network namespace of its own, Unix sockets only, every address denied), no shared memory or
+    /// message queue of the host's, no directory of its own and none it may write in but its
+    /// private `/tmp` and `/var/tmp`, no root step, and no access to the other two programs'
     /// directories, the agent's socket nor the serving program's socket directory. Nothing enables
     /// it. Its sandbox is the serving program's, line by line, but for those three network lines,
-    /// the directory the serving program writes in, and what each hides.
+    /// the IPC namespace, the directory the serving program writes in, and what each hides.
     #[test]
     fn the_scheduling_unit_has_no_network_no_state_and_no_capability() {
         let unit = include_str!(
@@ -177,6 +178,8 @@ mod tests {
             ("AmbientCapabilities", ""),
             ("NoNewPrivileges", "yes"),
             ("PrivateNetwork", "yes"),
+            ("PrivateTmp", "yes"),
+            ("PrivateIPC", "yes"),
             ("IPAddressDeny", "any"),
             ("RestrictAddressFamilies", "AF_UNIX"),
             ("UMask", "0077"),
@@ -217,6 +220,8 @@ mod tests {
             "-/var/lib/torngat-controller-serve",
             "-/run/torngat",
             "-/run/torngat-controller/serve",
+            "-/dev/shm",
+            "-/dev/mqueue",
         ] {
             assert!(its.contains(p), "{p}");
         }
@@ -226,6 +231,7 @@ mod tests {
                 "ReadWritePaths",
                 "InaccessiblePaths",
                 "PrivateNetwork",
+                "PrivateIPC",
                 "IPAddressDeny",
                 "RestrictAddressFamilies",
             ];
@@ -240,16 +246,5 @@ mod tests {
         let users = include_str!("../../../image/mkosi.extra/usr/lib/sysusers.d/torngat.conf");
         let made = format!("u! {SCHEDULING_USER} ");
         assert!(users.lines().any(|l| l.starts_with(&made)));
-    }
-
-    /// Without its controller program it waits (S8-N4): nothing of the liveness stream is opened
-    /// before the scheduling socket's client is connected. The order in the source, so a signal
-    /// (the program itself: `a_scheduling_program_without_its_controller_program_opens_nothing`,
-    /// `tests/split.rs`).
-    #[test]
-    fn it_opens_the_liveness_stream_only_once_its_controller_program_answered() {
-        let at = |s: &str| code().find(s).expect(s);
-        assert!(at(".connect(SCHEDULE, Caller::Scheduling") < at("Sched::streamed("));
-        assert_eq!(code().matches("Sched::streamed(").count(), 1);
     }
 }

@@ -36,6 +36,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 PrivateDevices=yes
 PrivateTmp=yes
+# No shared memory nor message queue of the host's: an IPC namespace of its own (System V, POSIX
+# queues), and /dev/shm and /dev/mqueue hidden below, which PrivateDevices= leaves the host's.
+PrivateIPC=yes
 ProtectSystem=strict
 # /run read-only. ProtectSystem=strict alone does not keep it so: ProtectProc=,
 # ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again
@@ -65,4 +68,4 @@ RestrictAddressFamilies=AF_UNIX
 # platform key; the server keys, the uploads), the serving program's socket directory, the agent's
 # socket, the node's own state, the instances', the boot partition. It asks the controller program
 # on its scheduling socket, and hears of the nodes on the serving program's liveness socket.
-InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
