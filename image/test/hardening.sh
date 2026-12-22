@@ -135,11 +135,13 @@ scenario_unit() {
   listens=$(guest "ss -Hltn 'sport = :7443'") || fail "cannot read the node's listening ports"
   if [ -n "$listens" ]; then services=1; else services=0; fi
   for d in serve schedule; do
-    [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "torngat-controller:torngat-serving 2750" ] ||
-      fail "/run/torngat-controller/$d is not torngat-controller:torngat-serving 2750"
+    # Each of the group of the one user its socket admits (#144 S2-8c).
+    if [ "$d" = serve ]; then group=torngat-serving; else group=torngat-scheduling; fi
+    [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "torngat-controller:$group 2750" ] ||
+      fail "/run/torngat-controller/$d is not torngat-controller:$group 2750"
     if guest test -S "/run/torngat-controller/$d/seam.sock"; then
-      [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d/seam.sock")" = "torngat-controller:torngat-serving 660" ] ||
-        fail "the seam's $d socket is not torngat-controller:torngat-serving 0660"
+      [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d/seam.sock")" = "torngat-controller:$group 660" ] ||
+        fail "the seam's $d socket is not torngat-controller:$group 0660"
     elif [ "$services" = 1 ]; then
       fail "no seam socket in /run/torngat-controller/$d though the controller's services run (7443 listens)"
     elif [ "$d" = serve ]; then

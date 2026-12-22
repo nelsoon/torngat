@@ -4,10 +4,10 @@
 Description=Torngat controller program (store, cluster keys, peer listener)
 Documentation=https://github.com/nelsoon/torngat
 After=network-online.target systemd-sysext.service
-# Its serving program (#144 S2-6): started by this unit only, never by the agent; its unit names
-# this one under PartOf= and After= only (N11). Wants=, not Requires=: a serving program that
-# cannot start does not keep the store from starting.
-Wants=torngat-controller-serve.service
+# Its serving program (#144 S2-6) and its scheduling program (S2-8): started by this unit only,
+# never by the agent; their units name this one under PartOf= and After= only (N11). Wants=, not
+# Requires=: one of them that cannot start does not keep the store from starting.
+Wants=torngat-controller-serve.service torngat-controller-schedule.service
 # Started again every 2 s after a failure (RestartSec=), never given up on: a refusal it
 # cannot get past (a recovery cut short) keeps it trying until an operator acts.
 StartLimitIntervalSec=0
@@ -24,11 +24,10 @@ StateDirectoryMode=0700
 # sandbox below), each for its client's group, in /run/torngat-controller, a directory of root's.
 # GNU install -d follows a link and changes its target: with the parent root's, only root can put
 # one at serve or schedule. The program binds seam.sock (0660) in each itself, and checks the
-# directory (its own user, the client's group, 2750, not a link) before it does. The scheduling
-# directory has the serving program's group until the scheduling program is its own (S2-8).
+# directory (its own user, the client's group, 2750, not a link) before it does.
 ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /run/torngat-controller
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-serving /run/torngat-controller/serve
-ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-serving /run/torngat-controller/schedule
+ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-scheduling /run/torngat-controller/schedule
 ExecStart=/usr/bin/torngatd controller
 Restart=on-failure
 RestartSec=2s

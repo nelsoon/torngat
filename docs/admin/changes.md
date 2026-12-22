@@ -26,6 +26,17 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The scheduling runs in a program of its own (breaking)
+
+- A controller has a third program: the scheduling program, `torngatd schedule`, unit
+  `torngat-controller-schedule.service`, as the user `torngat-scheduling`. It places instances and does the other
+  periodic work on resources, on the controller that leads; it has no files, no keys and no network. It starts, stops
+  and restarts with the controller program: do not enable or start it yourself. Its log is
+  `journalctl -u torngat-controller-schedule`.
+- When it does not run on the controller that leads, nothing is placed, `torngat node get` of that controller's node
+  shows `status.scheduler` `paused` with the new reason `scheduler_not_running`, and its `controller` role is in
+  `error` ([A paused scheduler](nodes.md#a-paused-scheduler)). The lead does not move for it.
+
 ## The API and the endpoints run in a program of their own (breaking)
 
 - A controller has a second program: the serving program, `torngatd serve`, unit `torngat-controller-serve.service`, as
@@ -54,10 +65,10 @@ node; without them no update can be made.
 - When a node's membership ends, and at `torngatd member reset`, `/var/lib/torngat-controller-serve` is emptied after
   `/var/lib/torngat-controller`: the two keys go, and so do **image uploads that were not imported yet** (send them again
   to another controller). The node reports the membership `cleared` only once both are empty
-  ([the programs of a node](nodes.md#the-two-programs-of-a-node)).
+  ([the programs of a node](nodes.md#the-programs-of-a-node)).
 - A host update's trial boot is marked good on a member of the store only when the serving program has also run for 30
   seconds without restarting, as the controller program must.
-- Logs of the API, the endpoints and the scheduling: `journalctl -u torngat-controller-serve`.
+- Logs of the API and the endpoints: `journalctl -u torngat-controller-serve`.
 - Restarting the serving program does not change which controller leads. While it does not run on the controller that
   leads, the API and the endpoints do not answer; another controller does not take over by itself yet.
 
@@ -65,16 +76,16 @@ node; without them no update can be made.
 
 - The base image makes two more users, `torngat-serving` and `torngat-scheduling`. When the controller program's unit
   starts, it makes `/run/torngat-controller` (root's) and in it `serve` and `schedule`, and the controller program
-  listens on a local socket in each (`seam.sock`, mode 0660, for the user `torngat-serving` only) once it can serve.
-  They are for the serving program (above).
+  listens on a local socket in each (`seam.sock`, mode 0660; `serve` for the user `torngat-serving` only, `schedule`
+  for `torngat-scheduling` only) once it can serve. They are for the serving and the scheduling programs (above).
 - The serving program's unit makes a third directory there, `heard`, and on a controller the serving program listens
-  on a local socket in it (`heard.sock`, mode 0660, for the user `torngat-scheduling` only). Nothing uses it yet.
+  on a local socket in it (`heard.sock`, mode 0660, for the user `torngat-scheduling` only).
 - A platform extension of this release needs this release's base image: on an older one the controller program's unit
   fails at its start, for want of the `torngat-serving` group, and is tried again every 2 seconds, so the node's
   controller program does not run. Install the node again from this release's host image: that erases it, so
   [back up first](backup.md#before-you-install-a-controller-again).
-- The controller program's stop may take up to 100 seconds before it ends anyway (90 before): it gives the calls on its
-  local sockets up to 30 seconds to end. The node agent's stop shares this limit, so it too may take up to 100 seconds
+- The controller program's stop may take up to 112 seconds before it ends anyway (90 before): it gives the calls on its
+  local sockets up to 30 seconds to end. The node agent's stop shares this limit, so it too may take up to 112 seconds
   (90 before). Both stay within the units' 120-second stop timeout.
 
 ## A controller whose services wait for a read tries again within seconds
@@ -434,7 +445,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
   set-controller, set-admin-key) now mask it first (`systemctl mask --runtime torngatd`) and unmask it before they
   start it again, so that nothing starts it meanwhile. `torngat-install-extension` leaves a masked daemon stopped and says so. A
   forgotten unmask leaves the node without its daemon until it reboots, and `torngat node list` does not show it
-  ([The two programs of a node](nodes.md#the-two-programs-of-a-node)).
+  ([The programs of a node](nodes.md#the-programs-of-a-node)).
 - The profiles deny the node daemon the node's password hashes (`/etc/shadow`, `/etc/gshadow` and their backups), its old passwords (`/etc/security/opasswd`) and its SSH host keys.
 
 ## One join at a time on a node
@@ -713,7 +724,7 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   `set-admin-key`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
   after (it starts the controller program). Run them as root, as before. Since the release whose agent runs
   under AppArmor profiles, mask the agent first and unmask it before the start
-  ([The two programs of a node](nodes.md#the-two-programs-of-a-node)).
+  ([The programs of a node](nodes.md#the-programs-of-a-node)).
 - `init`, `restore`, `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` do their work in
   `/var/lib/torngat-controller` as the user `torngat-controller`, under the controller program's restrictions; nothing
   to type differently. They refuse while any process of that user runs, and take no `--data` other than
@@ -949,7 +960,7 @@ systemctl start torngatd
 ```
 
 The mask keeps anything from starting the agent meanwhile; a start before the unmask is refused, and a reboot
-unmasks it ([The two programs of a node](nodes.md#the-two-programs-of-a-node)).
+unmasks it ([The programs of a node](nodes.md#the-programs-of-a-node)).
 
 It refuses, and changes nothing, while `torngatd` runs, on a node that is not the controller, and when the cluster has
 more than one voting controller: a lost key on such a cluster means a [restore](backup.md#restore) with `--admin-key`.

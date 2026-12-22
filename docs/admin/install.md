@@ -209,7 +209,7 @@ user's alone (mode 0700). Every image also closes the ways other processes on th
   `cat /sys/kernel/security/apparmor/profiles` lists them; `cat /proc/$(systemctl show -P MainPID torngatd)/attr/apparmor/current`
   shows the daemon's (`torngat-agent (enforce)`). `torngat-install-extension` restarts the daemon after an install
   so that it runs under the new profiles, except while it is masked for maintenance
-  ([The two programs of a node](nodes.md#the-two-programs-of-a-node)): then it says so, and the daemon starts under
+  ([The programs of a node](nodes.md#the-programs-of-a-node)): then it says so, and the daemon starts under
   them once unmasked.
 
 A root login (SSH, console) still has every capability: it can read the controller's files, and it keeps another
