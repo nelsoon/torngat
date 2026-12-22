@@ -102,6 +102,28 @@ fn network_view_shown_fields() {
     check::<NetworkStatusView, _, _>(samples::networks(), NETWORK_SHOWN, NETWORK_HIDDEN);
 }
 
+#[test]
+fn organization_view_shown_fields() {
+    use samples::{ORGANIZATION_HIDDEN, ORGANIZATION_SHOWN};
+    check::<OrganizationStatusView, _, _>(
+        samples::organizations(),
+        ORGANIZATION_SHOWN,
+        ORGANIZATION_HIDDEN,
+    );
+}
+
+#[test]
+fn folder_view_shown_fields() {
+    use samples::{FOLDER_HIDDEN, FOLDER_SHOWN};
+    check::<FolderStatusView, _, _>(samples::folders(), FOLDER_SHOWN, FOLDER_HIDDEN);
+}
+
+#[test]
+fn project_view_shown_fields() {
+    use samples::{PROJECT_HIDDEN, PROJECT_SHOWN};
+    check::<ProjectStatusView, _, _>(samples::projects(), PROJECT_SHOWN, PROJECT_HIDDEN);
+}
+
 /// A view reads what the stored object reads, with the same values for what is not there.
 #[test]
 fn a_view_reads_with_the_stored_defaults() {
@@ -124,6 +146,11 @@ fn a_view_reads_with_the_stored_defaults() {
     same::<VolumeStatusView, VolumeSpec, VolumeStatus>(to_json(&samples::volume().spec));
     same::<ImageStatusView, ImageSpec, ImageStatus>(to_json(&samples::image().spec));
     same::<NetworkStatusView, NetworkSpec, NetworkStatus>(to_json(&samples::network().spec));
+    same::<OrganizationStatusView, OrganizationSpec, OrganizationStatus>(to_json(
+        &samples::organization().spec,
+    ));
+    same::<FolderStatusView, FolderSpec, FolderStatus>(to_json(&samples::folder().spec));
+    same::<ProjectStatusView, ProjectSpec, ProjectStatus>(to_json(&samples::project().spec));
 }
 
 /// An operation is shown whole: a field added to it is shown once it is in the pinned list.
@@ -147,6 +174,9 @@ fn every_marker_is_in_a_stored_object() {
         to_json(&samples::volume()),
         to_json(&samples::image()),
         to_json(&samples::network()),
+        to_json(&samples::organization()),
+        to_json(&samples::folder()),
+        to_json(&samples::project()),
     ];
     let stored = json!(stored).to_string();
     for m in MARKERS {

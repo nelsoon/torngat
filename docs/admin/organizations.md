@@ -25,7 +25,11 @@ Each organization and each project has three things that say which one it is:
 - A project's name is unique in its organization. Two organizations can each have a project `web`.
 - No organization can be named `platform`, `system`, `torngat` or `default`.
 
-There is also a description, at most 256 bytes, which can change.
+There is also a description, at most 256 bytes, which can change, and labels (`metadata.labels`), which a program can set.
+
+**The customer can read its organization's description and labels**, once there are accounts for tenants, as it can the
+display name. Write nothing there that it should not see: keep contract numbers, prices and notes about the customer in
+your own system.
 
 ## By hand
 
@@ -33,7 +37,7 @@ There is also a description, at most 256 bytes, which can change.
 torngat org create acme --display-name "Acme Inc."
 torngat org list
 torngat org show acme
-torngat org update acme --display-name "Acme Group" --description "contract 1042"
+torngat org update acme --display-name "Acme Group" --description "web shop and its tests"
 
 torngat project create acme/web --display-name "Website"
 torngat project list --org acme

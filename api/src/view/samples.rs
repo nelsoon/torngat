@@ -22,6 +22,10 @@ use crate::image::{Checksum, Image, ImageFormat, ImagePhase, ImageSource, ImageS
 use crate::meta::Cell;
 use crate::network::{Cidr, InterfaceRef, InterfaceStatus, Network, NetworkSpec, NetworkStatus};
 use crate::storage::{Fill, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
+use crate::tenancy::{
+    Folder, FolderSpec, FolderStatus, Organization, OrganizationSpec, OrganizationStatus, Project,
+    ProjectSpec, ProjectStatus, TenancyPhase,
+};
 use crate::{Name, ObjectMeta, Scope};
 
 const MARKER_UID: &str = "0193b2a4-dead-7000-8000-00000000dead";
@@ -138,6 +142,33 @@ pub const NETWORK_SHOWN: &[&str] = &[
 
 pub const NETWORK_HIDDEN: &[&str] = &["status.message"];
 
+/// The operator writes the description and the labels, and the tenant reads them (owner's
+/// decision Q663 a).
+pub const ORGANIZATION_SHOWN: &[&str] = &["spec.description", "spec.display_name", "status.phase"];
+
+// An organization, a folder and a project hide only what `META_HIDDEN` has.
+pub const ORGANIZATION_HIDDEN: &[&str] = &[];
+
+pub const FOLDER_SHOWN: &[&str] = &[
+    "spec.description",
+    "spec.display_name",
+    "spec.parent",
+    "status.ancestors[]",
+    "status.phase",
+];
+
+pub const FOLDER_HIDDEN: &[&str] = &[];
+
+pub const PROJECT_SHOWN: &[&str] = &[
+    "spec.description",
+    "spec.display_name",
+    "spec.parent",
+    "status.ancestors[]",
+    "status.phase",
+];
+
+pub const PROJECT_HIDDEN: &[&str] = &[];
+
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
 pub const OPERATION_SHOWN: &[&str] = &[
     "create_time",
@@ -196,16 +227,20 @@ macro_rules! every {
     }};
 }
 
-/// Every form of a scope. A tenant's objects are in a project; a view would show any.
+/// Every form of a scope. A view would show any.
 pub fn scopes() -> [Scope; 3] {
     every!(Scope:
         Scope::Platform => Scope::Platform,
-        Scope::Organization { org: _ } => Scope::Organization { org: name("acme") },
-        Scope::Project { org: _, project: _ } => project()
+        Scope::Organization { org: _ } => in_organization(),
+        Scope::Project { org: _, project: _ } => in_project()
     )
 }
 
-fn project() -> Scope {
+fn in_organization() -> Scope {
+    Scope::Organization { org: name("acme") }
+}
+
+fn in_project() -> Scope {
     Scope::Project {
         org: name("acme"),
         project: name("web"),
@@ -233,10 +268,10 @@ fn time(seconds: i64) -> OffsetDateTime {
     OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_000_000_000 + seconds)
 }
 
-fn meta(n: &str, uid: u128) -> ObjectMeta {
+fn meta(scope: Scope, n: &str, uid: u128) -> ObjectMeta {
     ObjectMeta {
         name: name(n),
-        scope: project(),
+        scope,
         uid: Uuid::from_u128(uid),
         cell: Some(Cell(name("marker-cell"))),
         labels: BTreeMap::from([("env".to_owned(), "prod".to_owned())]),
@@ -252,7 +287,7 @@ fn meta(n: &str, uid: u128) -> ObjectMeta {
 /// An instance, `vm`.
 pub fn instance() -> Instance {
     Instance {
-        metadata: meta("vm", 1),
+        metadata: meta(in_project(), "vm", 1),
         spec: InstanceSpec {
             vcpus: 2,
             memory_mib: 2048,
@@ -315,7 +350,7 @@ pub fn instances() -> Vec<Instance> {
 /// The volume of [`instance`]'s boot disk, `vm-boot`.
 pub fn volume() -> Volume {
     Volume {
-        metadata: meta("vm-boot", 2),
+        metadata: meta(in_project(), "vm-boot", 2),
         spec: VolumeSpec {
             volume_type: name("fast"),
             size_gib: 10,
@@ -367,7 +402,7 @@ pub fn volumes() -> Vec<Volume> {
 /// An image, `debian`.
 pub fn image() -> Image {
     Image {
-        metadata: meta("debian", 3),
+        metadata: meta(in_project(), "debian", 3),
         spec: ImageSpec {
             source: ImageSource {
                 url: Some("https://images.example/debian.qcow2".to_owned()),
@@ -409,7 +444,7 @@ pub fn images() -> Vec<Image> {
 /// A private network, `net`.
 pub fn network() -> Network {
     Network {
-        metadata: meta("net", 4),
+        metadata: meta(in_project(), "net", 4),
         spec: NetworkSpec::Private {
             cidr: Cidr {
                 addr: Ipv4Addr::new(192, 0, 2, 0),
@@ -431,5 +466,77 @@ pub fn networks() -> Vec<Network> {
         NetworkSpec::Provider { network: _ } => NetworkSpec::Provider { network: name("public") }
     );
     vary(&mut all, specs, |n, s| n.spec = s);
+    all
+}
+
+/// Every phase of an organization, a folder or a project.
+fn tenancy_phases() -> [TenancyPhase; 2] {
+    every!(TenancyPhase: Active, Deleting)
+}
+
+/// An organization, `acme`.
+pub fn organization() -> Organization {
+    Organization {
+        metadata: meta(Scope::Platform, "acme", 6),
+        spec: OrganizationSpec {
+            display_name: "Acme Inc.".to_owned(),
+            description: "web shop".to_owned(),
+        },
+        status: OrganizationStatus {
+            phase: Some(TenancyPhase::Active),
+        },
+    }
+}
+
+/// [`organization`], and one with each variant.
+pub fn organizations() -> Vec<Organization> {
+    let mut all = vec![organization()];
+    vary(&mut all, tenancy_phases(), |o, p| o.status.phase = Some(p));
+    all
+}
+
+/// A folder, `sites`.
+pub fn folder() -> Folder {
+    Folder {
+        metadata: meta(in_organization(), "sites", 7),
+        spec: FolderSpec {
+            display_name: "Sites".to_owned(),
+            description: "public sites".to_owned(),
+            parent: Some(name("products")),
+        },
+        status: FolderStatus {
+            phase: Some(TenancyPhase::Active),
+            ancestors: Some(vec![name("products")]),
+        },
+    }
+}
+
+/// [`folder`], and one with each variant.
+pub fn folders() -> Vec<Folder> {
+    let mut all = vec![folder()];
+    vary(&mut all, tenancy_phases(), |o, p| o.status.phase = Some(p));
+    all
+}
+
+/// A project, `web`.
+pub fn project() -> Project {
+    Project {
+        metadata: meta(in_organization(), "web", 8),
+        spec: ProjectSpec {
+            display_name: "Website".to_owned(),
+            description: "public site".to_owned(),
+            parent: Some(name("sites")),
+        },
+        status: ProjectStatus {
+            phase: Some(TenancyPhase::Active),
+            ancestors: Some(vec![name("sites"), name("products")]),
+        },
+    }
+}
+
+/// [`project`], and one with each variant.
+pub fn projects() -> Vec<Project> {
+    let mut all = vec![project()];
+    vary(&mut all, tenancy_phases(), |o, p| o.status.phase = Some(p));
     all
 }
