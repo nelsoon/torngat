@@ -232,6 +232,21 @@ The cluster is then as it was at the backup:
   member and takes the restored cluster's keys once, as the first time.
 - A backup made by an earlier version is refused before anything is written.
 
+## Before you install a controller again
+
+Installing a node again **erases everything on the disk it is installed on**: on a controller, its copy of the store,
+the cluster's CA key and the platform key. On the cluster's only controller they are the only ones: without a backup
+and its recovery code, **the cluster is gone**. On any controller or standby controller:
+
+1. [Back up](#back-up) first. Check that you have the file, outside the cluster, and the [recovery
+   code](#recovery-code) that opens it.
+2. The only controller, with or without standby controllers: install it, then [restore](#restore) the backup on it, in
+   place of `torngatd init`. The restore ends the memberships of the standby controllers and says what to do with them.
+3. One of several controllers, or a standby controller: **one at a time**, never two at once. Take the member's
+   role away ([Removing a controller](nodes.md#removing-a-controller)) and wait until `torngat member list` no longer
+   shows it, [remove the node](nodes.md#remove-a-node), install it, join it and give it its role again. Go on to the
+   next only when `torngat member list` shows it back (`voter` for a controller, `ready` for a standby controller).
+
 ## A cluster that lost most of its controllers
 
 The controllers' store needs a majority of its voters (see [More controllers](nodes.md#more-controllers)). When most

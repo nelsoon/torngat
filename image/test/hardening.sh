@@ -640,6 +640,9 @@ scenario_wipe() {
   member=$(guest "if test -e $ctl_dir/member; then echo yes; else echo no; fi") || fail "cannot look at $ctl_dir"
   if [ "$member" = yes ]; then
     before=$(guest "stat -c '%n %i' $dir/tls/*.key") || fail "no server key in $dir/tls"
+    # Refused or not, the start stops both programs (Conflicts=), and only the agent's start brings
+    # them back: asked for whatever fails below.
+    trap 'guest systemctl restart torngatd || true' EXIT
     # Exit 1 is a start that failed; ssh's own failure is 255. Only the message says that the assertion
     # refused it: systemd forgets an inactive unit at once, and `systemctl show` then says
     # AssertResult=no with no time, whatever happened.
@@ -654,8 +657,8 @@ scenario_wipe() {
       *) fail "torngat-controller still runs after $unit was started" ;;
     esac
     [ "$(guest "stat -c '%n %i' $dir/tls/*.key")" = "$before" ] || fail "$unit removed a member's server keys"
-    # It stopped both programs (Conflicts=): the agent starts them again.
     guest systemctl restart torngatd
+    trap - EXIT
     until guest "systemctl -q is-active torngat-controller && systemctl -q is-active torngat-controller-serve"; do
       sleep 2; t=$((t + 2)); ((t < 60)) || fail "the controller's programs did not start again"
     done
