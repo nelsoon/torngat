@@ -643,7 +643,14 @@ is started, stopped and restarted with the other two; its log is `journalctl -u 
   controller program runs.
 - Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
   while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
-  restart it.
+  restart it. The API and the endpoints of that controller refuse connections for a few seconds meanwhile; a request
+  sent just before is normally answered. What can still be cut, without an answer:
+  - a request that takes longer than a second, or less for one sent on an open connection after the stop began: if it
+    was a change, it may have been made (the CLI says so), so read before you send it again;
+  - a request on a slow connection, whose TLS handshake takes more than half a second after the stop;
+  - a connection beyond the number that may be opening at once (256 on each API address and on the join endpoint);
+  - a request sent on an idle connection just as the controller closes it;
+  - a join through a controller that does not lead, whose connection was not taken yet: run the same command again.
 - Before a command that works on the store with the controller stopped (`member reset`, `recover-store`, `restore` in
   place, `new-recovery-code`, `set-admin-key`, `set-controller`), mask the agent, then stop both:
   `systemctl mask --runtime torngatd`, then `systemctl stop torngatd torngat-controller`. The mask keeps anything from
@@ -1119,7 +1126,7 @@ reports, a hint, and nothing acts on it: before you run `recover-store`, check o
 at most one of three parts:
 
 - `held`: the node is a member (`cluster_uid`, `id`, `kind`: `controller` or `non_voting`);
-- `cleared`: its membership ended, and the directories of its two programs (`/var/lib/torngat-controller` and
+- `cleared`: its membership ended, and the directories of its controller and serving programs (`/var/lib/torngat-controller` and
   `/var/lib/torngat-controller-serve`) were emptied since the agent last started (or there were none): the node holds nothing of that cluster's memberships at that `id` or below;
 - `clearing`: its membership ended, and one of the two directories is not emptied yet. `reason` says why:
   - `pending`: the wipe has not finished yet (seconds);

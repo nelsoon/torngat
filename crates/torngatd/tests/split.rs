@@ -102,6 +102,12 @@ impl Running {
         self.0.try_wait().unwrap().is_none()
     }
 
+    /// Asks it to stop, as systemd does.
+    fn term(&self) {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(self.0.id()).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    }
+
     /// Its exit, within `within`.
     fn exit_within(&mut self, within: Duration) -> std::process::ExitStatus {
         let end = Instant::now() + within;
@@ -750,6 +756,81 @@ fn a_serving_program_that_cannot_bind_the_liveness_socket_fails() {
     let said = serving.stderr();
     assert!(said.contains(heard.to_str().unwrap()), "{said}");
     assert!(TcpStream::connect(&n.control).is_err());
+}
+
+/// A connection whose TLS handshake is in progress when the serving program is told to stop is
+/// served: the handshake ends and the request sent with it is answered, on both of the API's
+/// listeners (it was dropped before). Then the program ends with 0. The time given is short
+/// (`STOP_HANDSHAKES`) and a loaded machine may be late: one of several rounds must be answered.
+#[test]
+fn the_serving_program_serves_a_handshake_under_way_at_its_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let answered = |_| {
+        let mut serving = n.serve();
+        n.wait_api(&mut serving);
+        let mut begun = [&n.api, &n.api_tls].map(|api| {
+            let tcp = TcpStream::connect(api).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut tls = common::tls_over(tcp, &ca, Some(&KEY.0));
+            common::all_but_the_last_flight(&mut tls);
+            tls
+        });
+        serving.term();
+        // Told. (A probe of the port could wait a second for the kernel's retry.)
+        std::thread::sleep(Duration::from_millis(50));
+        for tls in &mut begun {
+            let _ = tls.write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n\r\n");
+        }
+        let got = begun.map(|mut tls| {
+            let mut got = Vec::new();
+            let _ = tls.read_to_end(&mut got);
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let status = serving.exit_within(Duration::from_secs(10));
+        assert!(status.success(), "{}", serving.stderr());
+        got.iter().all(|got| got.starts_with("HTTP/1.1 200 OK"))
+    };
+    assert!((0..5).any(answered), "dropped at every stop");
+}
+
+/// The stop's second counts from the stop, not from the end of the handshakes: a client silent in
+/// its TLS handshake and an unfinished request on the same listener hold it no longer together.
+/// (A loaded machine may be late: one of several rounds must be in time.)
+#[test]
+fn a_silent_client_and_an_unfinished_request_hold_the_stop_for_one_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let took = |_| {
+        let mut serving = n.serve();
+        n.wait_api(&mut serving);
+        let _silent = TcpStream::connect(&n.api).unwrap();
+        let mut unfinished =
+            common::tls_over(TcpStream::connect(&n.api).unwrap(), &ca, Some(&KEY.0));
+        unfinished
+            .write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n")
+            .unwrap();
+        // Read by the server.
+        std::thread::sleep(Duration::from_millis(300));
+        let told = Instant::now();
+        serving.term();
+        let status = serving.exit_within(Duration::from_secs(10));
+        assert!(status.success(), "{}", serving.stderr());
+        told.elapsed()
+    };
+    let one_after_the_other = torngat_controller::STOP_HANDSHAKES + torngat_controller::STOP_GRACE;
+    assert!(
+        (0..5).map(took).any(|took| took < one_after_the_other),
+        "held for both"
+    );
 }
 
 /// Q521 a (#144 S2-6e): a controller whose serving program is away does not report that it runs

@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
 use torngat_api::node::{SchedulerRunState, SchedulerStatus};
-use torngat_apiserver::{AppState, Listener, Runs, serve_tls_until};
+use torngat_apiserver::{AppState, Listener, Runs, ServeError, serve_tls_until};
 use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop};
 use torngat_members::leader::{Current, Leader, Leading};
 use torngat_pki::ServerRole;
@@ -180,8 +180,8 @@ impl Running {
         ended.unwrap_or_else(|e| format!("a task stopped: {e}"))
     }
 
-    /// Closes the listeners at once, with `STOP_GRACE` for the requests and calls in progress, and
-    /// waits for them.
+    /// Closes the listeners at once, with `STOP_GRACE` for the requests and calls in progress and
+    /// for the connections accepted before ([`Stop`]), and waits for them.
     pub(crate) async fn stop(mut self) {
         let _ = self.stop.send(true);
         while self.listeners.join_next().await.is_some() {}
@@ -715,11 +715,15 @@ fn api_listener(
 ) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
     let l = torngat_controller::tls::listen(addr, torngat_controller::tls::API_BACKLOG)
         .map_err(|e| format!("API on {addr}: {e}"))?;
-    let conns = torngat_controller::tls::api_incoming(l, slot)?;
+    let conns = torngat_controller::tls::api_incoming(l, slot, stop.clone())?;
     Ok(async move {
-        serve_tls_until(conns, state, which, stop.requested(), STOP_GRACE)
-            .await
-            .map_err(|e| format!("API on {addr}: {e}"))
+        let over = stop.clone().handshakes_over();
+        let served = serve_tls_until(conns, state, which, over, STOP_GRACE);
+        match stop.clone().bound(served).await {
+            // Its connections end with the stop, once its last handshake did.
+            Err(ServeError::Stopped) if stop.is_requested() => Ok(()),
+            r => r.map_err(|e| format!("API on {addr}: {e}")),
+        }
     })
 }
 
