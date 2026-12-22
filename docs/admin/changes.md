@@ -75,7 +75,7 @@ a project made later under the same name never gets the key of an earlier one. K
   `400 INVALID_ARGUMENT`, as a volume's was; before, it answered the first create's operation.
 - As before, one case is left where a create sent again makes a deleted volume again, empty: its first create was cut
   short between its two writes (the volume, then the time it was made), and the volume was deleted before the create
-  was sent again.
+  was sent again. That volume may never become usable: delete it, and create it with a new `request_id`.
 - A change of an instance, a volume, an image or a network that meets another object made meanwhile under the same name
   is refused with `409 ABORTED`; before, it could be made on the new one if that had the same `spec` and labels.
 - The operations of creates and deletes say the uid of their project (`project_uid`).
