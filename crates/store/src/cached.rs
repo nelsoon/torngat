@@ -72,6 +72,7 @@ fn again(e: &StoreError) -> StoreError {
         StoreError::Raft(m) => StoreError::Raft(m.clone()),
         StoreError::Io(e) => StoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
         StoreError::Refused(m) => StoreError::Refused(m.clone()),
+        StoreError::SetTooLarge(b) => StoreError::SetTooLarge(*b),
     }
 }
 

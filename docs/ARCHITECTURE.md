@@ -1306,7 +1306,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 6 since S2-6b, with its conversions in
+(`crates/proto/proto/seam.proto`, protocol 7 since #556 R3-5b, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -1520,6 +1520,12 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   (the client cannot tell). A request over its message's bound is refused by the client unsent
   (`OpError::Invalid`): the join endpoint's bounds are below it, but the control service's CSR
   or certificate DER over 64 KiB is refused with the client's text, not the operation's.
+  `Store.ReadSet` (protocol 7, #556 R3-5b; the serving caller only, `Seam::read_set`) reads up to
+  16 keys and every key under up to 8 prefixes from one view, behind a read index of the leader
+  asked after the call, on any replica: every key and prefix checked against the caller's list
+  before anything is asked, at most 256 rows under each prefix and 2 MiB of keys and values in
+  all, one message, whole or an error that names the bound passed. It is a call among the calls in
+  flight, not a full reading. Nothing calls it yet: the load of a principal's grants will (R3-5c).
   `Backup.Make` is a stream: its length, then chunks of at most 1 MiB that must add up to it; one
   at a time on the server, a second answered `conflict` with the API's text, and one of the 4
   full readings until its last part has left the server's queue for the transport. Its head is

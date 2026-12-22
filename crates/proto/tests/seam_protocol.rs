@@ -120,6 +120,7 @@ fn the_seam_s_calls_are_the_pinned_list() {
         "LocalGet",
         "ApplyReadIndex",
         "ReadBehindLeader",
+        "ReadSet",
         "LeadToken",
         "Barrier",
         "TransactIn",
@@ -578,4 +579,67 @@ fn seam_relay_and_state_encode_as_known_answers() {
     assert_eq!(failed.encode_to_vec(), [0x08, 5, 0x20, 3]); // id, failed: NO_ANSWER
     let serving = v1::ServingState { serving: true };
     assert_eq!(serving.encode_to_vec(), [0x08, 1]); // serving: true
+}
+
+/// Protocol 7 (#556 R3-5b): the encoding of a read of a set, of its answer with a key found, one
+/// absent and a prefix's rows, and of the failure that names the bound passed. Added beside the
+/// vectors above, which are never edited.
+#[test]
+fn seam_read_set_encodes_as_known_answers() {
+    let asked = v1::ReadSetRequest {
+        keys: vec!["a".into(), "b".into()],
+        prefixes: vec!["p".into()],
+        within_ms: 300,
+    };
+    assert_eq!(
+        asked.encode_to_vec(),
+        [
+            0x0a, 1, b'a', 0x0a, 1, b'b', // keys
+            0x12, 1, b'p', // prefixes
+            0x18, 0xac, 0x02 // within_ms: 300
+        ]
+    );
+    let versioned = || v1::Versioned {
+        revision: 3,
+        value: vec![9],
+    };
+    let state = |state| v1::KeyState { state: Some(state) };
+    let read = v1::ReadSetAnswer {
+        answer: Some(v1::read_set_answer::Answer::Read(v1::SetRead {
+            index: 7,
+            keys: vec![
+                state(v1::key_state::State::Found(versioned())),
+                state(v1::key_state::State::Absent(v1::Unit {})),
+            ],
+            prefixes: vec![
+                v1::PrefixRows {
+                    rows: vec![v1::Row {
+                        key: "p".into(),
+                        value: Some(versioned()),
+                    }],
+                },
+                v1::PrefixRows { rows: vec![] },
+            ],
+        })),
+    };
+    assert_eq!(
+        read.encode_to_vec(),
+        [
+            0x0a, 31, // read {
+            0x08, 7, // index: 7
+            0x12, 7, 0x0a, 5, 0x08, 3, 0x12, 1, 9, // keys[0] { found { revision: 3, value } }
+            0x12, 2, 0x12, 0, // keys[1] { absent {} }
+            0x1a, 12, 0x0a, 10, 0x0a, 1, b'p', // prefixes[0] { rows[0] { key
+            0x12, 5, 0x08, 3, 0x12, 1, 9, // value { revision: 3, value } } }
+            0x1a, 0 // prefixes[1] {} }
+        ]
+    );
+    let failed = v1::ReadSetAnswer {
+        answer: Some(v1::read_set_answer::Answer::Failed(v1::StoreFailure {
+            kind: Some(v1::store_failure::Kind::SetTooLarge(
+                v1::SetBound::Rows.into(),
+            )),
+        })),
+    };
+    assert_eq!(failed.encode_to_vec(), [0x12, 2, 0x68, 3]); // failed { set_too_large: ROWS }
 }

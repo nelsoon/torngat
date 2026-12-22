@@ -90,7 +90,7 @@ const SHARED_CALLS: &[&str] = store_calls![
 /// and its state.
 pub const SERVING_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
-    store_calls!["LocalGet", "ApplyReadIndex", "ReadBehindLeader"],
+    store_calls!["LocalGet", "ApplyReadIndex", "ReadBehindLeader", "ReadSet"],
     operations![
         "VolumeDestroyKey",
         "NodeRenewalToken",
@@ -427,7 +427,7 @@ impl Server {
         let calls = calls(seam.caller());
         let bounds = Bounds::of(seam.caller());
         Ok(Self {
-            seam,
+            seam: seam.with_read_index(source.clone()),
             program,
             release: RELEASE,
             relay: RelayOverSeam::default(),
@@ -1173,6 +1173,28 @@ impl v1::store_server::Store for Handler {
             }
         };
         Ok(stream(pages, place))
+    }
+
+    /// One message, whole or a failure; its place is a call's, held until it is sent.
+    async fn read_set(
+        &self,
+        r: Request<v1::ReadSetRequest>,
+    ) -> Result<Response<v1::ReadSetAnswer>, Status> {
+        let place = place(&conn(&r)?.calls, "calls")?;
+        let m = r.into_inner();
+        let set = wire::read_set(m.keys, m.prefixes).map_err(invalid)?;
+        let deadline = tokio::time::Instant::now() + within(m.within_ms);
+        use v1::read_set_answer::Answer;
+        let answer = match self.0.seam.read_set(set, deadline).await {
+            Ok(read) => Answer::Read(wire::set_read_to_wire(read)),
+            Err(e) => Answer::Failed(e.to_wire()),
+        };
+        Ok(holding(
+            v1::ReadSetAnswer {
+                answer: Some(answer),
+            },
+            place,
+        ))
     }
 
     async fn lead_token(

@@ -23,7 +23,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{broadcast, oneshot};
 
+use crate::StoreError;
 use crate::key::{Key, KeyError, Prefix};
+use crate::read_set::{MAX_SET_BYTES, MAX_SET_ROWS, ReadSet, SetBound, SetRead};
 use crate::snapshot;
 use crate::types::{
     Command, FailedCondition, MAX_VALUE_LEN, Operation, Precondition, Response, Transaction,
@@ -246,6 +248,54 @@ impl StateMachine {
         Ok((rows, applied))
     }
 
+    /// `set` from one view of the local state, stopping at the first row over a bound
+    /// ([`crate::Store::read_set`]): it holds at most [`MAX_SET_BYTES`] of keys and values and the
+    /// one row it looks at. `step` runs after each key found and each row it loads (tests).
+    pub(crate) fn read_set(
+        &self,
+        set: &ReadSet,
+        mut step: impl FnMut(),
+    ) -> Result<SetRead, StoreError> {
+        let view = self.files.db.snapshot();
+        // A replica that may answer a read has applied an entry.
+        let index = self.applied_in(&view)?.ok_or(StoreError::Unavailable)?;
+        let mut left = MAX_SET_BYTES;
+        let mut take = |key: &Key, v: &Versioned| {
+            step();
+            left = left
+                .checked_sub(key.as_str().len() + v.value.len())
+                .ok_or(StoreError::SetTooLarge(SetBound::Bytes))?;
+            Ok::<_, StoreError>(())
+        };
+        let mut keys = Vec::with_capacity(set.keys().len());
+        for key in set.keys() {
+            let found = read(&view, &self.files.data, key.as_str())?;
+            if let Some(v) = &found {
+                take(key, v)?;
+            }
+            keys.push(found);
+        }
+        let mut prefixes = Vec::with_capacity(set.prefixes().len());
+        for prefix in set.prefixes() {
+            let mut rows = crate::Rows::new();
+            for item in self.under(&view, prefix, None) {
+                if rows.len() == MAX_SET_ROWS {
+                    return Err(StoreError::SetTooLarge(SetBound::Rows));
+                }
+                let (k, v) = item?;
+                let (key, v) = decode_entry(&k, &v)?;
+                take(&key, &v)?;
+                rows.push((key, v));
+            }
+            prefixes.push(rows);
+        }
+        Ok(SetRead {
+            keys,
+            prefixes,
+            index,
+        })
+    }
+
     fn list_in<R: Readable>(
         &self,
         view: &R,
@@ -253,39 +303,43 @@ impl StateMachine {
         start_after: Option<&Key>,
         limit: usize,
     ) -> io::Result<Vec<(Key, Versioned)>> {
-        let mut out = Vec::new();
-        if limit == 0 {
-            return Ok(out);
-        }
-        let p = prefix.as_str().as_bytes();
+        self.under(view, prefix, start_after)
+            .take(limit)
+            .map(|item| item.and_then(|(k, v)| decode_entry(&k, &v)))
+            .collect()
+    }
+
+    /// The stored rows under `prefix` in key order, after `start_after`, each loaded as it is
+    /// taken.
+    fn under<R: Readable>(
+        &self,
+        view: &R,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+    ) -> impl Iterator<Item = io::Result<(fjall::UserKey, fjall::UserValue)>> {
+        let p = prefix.as_str().as_bytes().to_vec();
         // Keys under `p` are `p` itself or `p/...`. They all sort below `p0` ('0' follows '/'),
         // so the scan is bounded; seek past `start_after` instead of skipping one by one.
-        let mut end = p.to_vec();
+        let mut end = p.clone();
         end.push(b'0');
         let start: Vec<u8> = match start_after {
-            Some(s) if s.as_str().as_bytes() >= p => {
+            Some(s) if s.as_str().as_bytes() >= p.as_slice() => {
                 let mut v = s.as_str().as_bytes().to_vec();
                 v.push(0); // smallest key strictly greater than `start_after`
                 v
             }
-            _ => p.to_vec(),
+            _ => p.clone(),
         };
-        if start >= end {
-            return Ok(out);
-        }
-        for item in view.range(&self.files.data, start..end) {
-            let (k, v) = item.into_inner().map_err(io::Error::other)?;
+        (start < end)
+            .then(|| view.range(&self.files.data, start..end))
+            .into_iter()
+            .flatten()
+            .map(|item| item.into_inner().map_err(io::Error::other))
             // Cheap byte check first: `p-x` sorts inside the range but is a different segment.
-            let under = k.len() == p.len() || k.get(p.len()) == Some(&b'/');
-            if !under {
-                continue;
-            }
-            out.push(decode_entry(&k, &v)?);
-            if out.len() >= limit {
-                break;
-            }
-        }
-        Ok(out)
+            .filter(move |item| match item {
+                Ok((k, _)) => k.len() == p.len() || k.get(p.len()) == Some(&b'/'),
+                Err(_) => true,
+            })
     }
 
     /// Every key with its value, in key order, from one view of the local state.
@@ -790,6 +844,7 @@ fn deserialize<T: DeserializeOwned>(b: &[u8]) -> io::Result<T> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::read_set::{MAX_SET_KEYS, MAX_SET_PREFIXES};
     use crate::types::{Condition, MAX_OPERATIONS};
 
     fn put_stored_snapshot(sm: &StateMachine, data: &[u8]) {
@@ -1020,6 +1075,162 @@ mod tests {
 
     fn change(name: &str, revision: u64, value: Option<&str>) -> (String, u64, Option<String>) {
         (name.to_owned(), revision, value.map(str::to_owned))
+    }
+
+    fn at_path(path: &str) -> Key {
+        Key::try_from(path.to_owned()).unwrap()
+    }
+
+    fn put_at(path: &str, value: Vec<u8>) -> Command {
+        Command::Put {
+            key: at_path(path),
+            value,
+            precondition: Precondition::None,
+        }
+    }
+
+    fn set(keys: &[&str], prefixes: &[&str]) -> ReadSet {
+        ReadSet::new(
+            keys.iter().map(|k| at_path(k)).collect(),
+            prefixes.iter().map(|p| Prefix::from(&at_path(p))).collect(),
+        )
+        .unwrap()
+    }
+
+    /// One entry that changes every part of a set, applied once the set's first key was read:
+    /// the answer is whole as of before it, its index too; the next read is whole as of after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_between_two_parts_of_a_set_is_not_seen_by_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        let old = ["s/a", "s/b", "s/p/1", "s/q/1"].map(|k| put_at(k, b"old".to_vec()));
+        apply_at(&mut sm, 1, old.into()).await.unwrap();
+        let asked = set(&["s/a", "s/b", "s/c"], &["s/p", "s/q"]);
+        let new = |path: &str| Operation::Put {
+            key: at_path(path),
+            value: b"new".to_vec(),
+        };
+        let change = Command::Transaction(Transaction::new(
+            vec![],
+            ["s/a", "s/b", "s/c", "s/p/1", "s/p/2", "s/q/1"]
+                .map(new)
+                .into(),
+        ));
+        let mut change = Some(change);
+        let mut writer = sm.clone();
+        let read = sm
+            .read_set(&asked, || {
+                if let Some(change) = change.take() {
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current()
+                            .block_on(apply_at(&mut writer, 5, vec![change]))
+                            .unwrap();
+                    });
+                }
+            })
+            .unwrap();
+        assert!(change.is_none(), "nothing was written during the read");
+        let values = |read: &SetRead| {
+            let text = |v: &Versioned| String::from_utf8(v.value.clone()).unwrap();
+            let keys: Vec<_> = read.keys.iter().map(|v| v.as_ref().map(text)).collect();
+            let rows = |p: &crate::Rows| p.iter().map(|(_, v)| text(v)).collect::<Vec<_>>();
+            (keys, read.prefixes.iter().map(rows).collect::<Vec<_>>())
+        };
+        let (o, n) = (|| "old".to_owned(), || "new".to_owned());
+        assert_eq!(read.index, 4);
+        assert_eq!(
+            values(&read),
+            (vec![Some(o()), Some(o()), None], vec![vec![o()], vec![o()]])
+        );
+        let after = sm.read_set(&asked, || {}).unwrap();
+        assert_eq!(after.index, 5);
+        assert_eq!(
+            values(&after),
+            (
+                vec![Some(n()), Some(n()), Some(n())],
+                vec![vec![n(), n()], vec![n()]]
+            )
+        );
+    }
+
+    /// The bounds of a set's read, each at its value and one past it, and the reading stopped
+    /// there: of many rows over a bound, no more are loaded than the bound and the one past it.
+    #[tokio::test]
+    async fn a_set_over_a_bound_is_refused_whole_and_read_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        let read = |sm: &StateMachine, asked: &ReadSet| {
+            let mut loaded = 0;
+            (sm.read_set(asked, || loaded += 1), loaded)
+        };
+        let lens = |r: Result<SetRead, StoreError>| -> Vec<usize> {
+            r.unwrap().prefixes.iter().map(Vec::len).collect()
+        };
+        let over = |r: Result<SetRead, StoreError>, bound: SetBound| {
+            assert!(
+                matches!(r, Err(StoreError::SetTooLarge(b)) if b == bound),
+                "{r:?}"
+            );
+        };
+
+        let small = |i: usize| put_at(&format!("s/rows/{i:04}"), b"v".to_vec());
+        let full = (0..MAX_SET_ROWS).map(small).collect();
+        apply_at(&mut sm, 1, full).await.unwrap();
+        // The bound is each prefix's: the same one twice is two full ones.
+        let (r, loaded) = read(&sm, &set(&[], &["s/rows", "s/rows"]));
+        assert_eq!(lens(r), [MAX_SET_ROWS, MAX_SET_ROWS]);
+        assert_eq!(loaded, 2 * MAX_SET_ROWS);
+        let more = (MAX_SET_ROWS..2 * MAX_SET_ROWS).map(small).collect();
+        apply_at(&mut sm, 1000, more).await.unwrap();
+        let (r, loaded) = read(&sm, &set(&[], &["s/rows"]));
+        over(r, SetBound::Rows);
+        assert_eq!(loaded, MAX_SET_ROWS);
+
+        // Two rows and a key of exactly the bound together, keys counted.
+        let half = MAX_SET_BYTES / 2;
+        let key = put_at("s/key", vec![7; 10]);
+        let first = put_at("s/big/1", vec![1; half - "s/big/1".len()]);
+        let second = |more: usize| {
+            let rest = half - "s/big/2".len() - "s/key".len() - 10;
+            put_at("s/big/2", vec![2; rest + more])
+        };
+        apply_at(&mut sm, 2000, vec![key, first, second(0)])
+            .await
+            .unwrap();
+        let asked = set(&["s/key"], &["s/big"]);
+        let (r, _) = read(&sm, &asked);
+        assert_eq!(lens(r), [2]);
+        apply_at(&mut sm, 2010, vec![second(1)]).await.unwrap();
+        over(read(&sm, &asked).0, SetBound::Bytes);
+        let many = (3..9).map(|i| put_at(&format!("s/big/{i}"), vec![3; half / 2]));
+        apply_at(&mut sm, 2020, many.collect()).await.unwrap();
+        let (r, loaded) = read(&sm, &asked);
+        over(r, SetBound::Bytes);
+        assert_eq!(loaded, 3);
+        // Of keys alone too.
+        let (r, loaded) = read(&sm, &set(&["s/big/1"; MAX_SET_KEYS], &[]));
+        over(r, SetBound::Bytes);
+        assert_eq!(loaded, 3);
+    }
+
+    /// A set names at most its bounds' keys and prefixes.
+    #[test]
+    fn a_set_of_too_many_keys_or_prefixes_is_not_made() {
+        let of = |keys: usize, prefixes: usize| {
+            ReadSet::new(
+                vec![at_path("s/a"); keys],
+                vec![Prefix::from(&at_path("s/p")); prefixes],
+            )
+        };
+        assert!(of(MAX_SET_KEYS, MAX_SET_PREFIXES).is_ok());
+        assert!(matches!(
+            of(MAX_SET_KEYS + 1, 0),
+            Err(StoreError::SetTooLarge(SetBound::Keys))
+        ));
+        assert!(matches!(
+            of(0, MAX_SET_PREFIXES + 1),
+            Err(StoreError::SetTooLarge(SetBound::Prefixes))
+        ));
     }
 
     /// Each kind of condition, true and false, against the state before the entry; every failed

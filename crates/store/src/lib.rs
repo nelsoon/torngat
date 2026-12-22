@@ -12,6 +12,7 @@ pub mod cached;
 pub mod cluster;
 pub mod key;
 pub mod nonet;
+pub mod read_set;
 pub mod recover;
 pub mod sm;
 pub mod snapshot;
@@ -37,6 +38,9 @@ use tokio::sync::{broadcast, oneshot};
 pub use cached::Cached;
 pub use cluster::ClusterUid;
 pub use key::{Key, KeyError, Prefix};
+pub use read_set::{
+    MAX_SET_BYTES, MAX_SET_KEYS, MAX_SET_PREFIXES, MAX_SET_ROWS, ReadSet, SetBound, SetRead,
+};
 #[cfg(feature = "test-util")]
 pub use recover::stored_snapshot;
 pub use recover::{
@@ -103,6 +107,10 @@ pub enum StoreError {
     /// prefixes). Definite, nothing was done. The text names the key or prefix, never a value.
     #[error("refused: {0}")]
     Refused(String),
+    /// A read of a set over one of its bounds ([`ReadSet`], [`Store::read_set`]): definite, and
+    /// nothing of what was read is given.
+    #[error("a read of a set is over its bound: {0}")]
+    SetTooLarge(SetBound),
 }
 
 impl From<TransactionError> for StoreError {
@@ -1247,6 +1255,14 @@ impl Store {
         self.linearize().await?.read_prefixes(prefixes)
     }
 
+    /// Linearizable read of `set`'s keys and of every key under each of its prefixes, all from one
+    /// view of the state, with the index of the last log entry applied in it. Bounded while it
+    /// reads ([`MAX_SET_ROWS`] under each prefix, [`MAX_SET_BYTES`] in all): it stops at the first
+    /// row over a bound, and the answer is then [`StoreError::SetTooLarge`], never a part.
+    pub async fn read_set(&self, set: &ReadSet) -> Result<SetRead, StoreError> {
+        self.linearize().await?.read_set(set)
+    }
+
     /// **Not linearizable.** Every key under each of `prefixes` as *this replica* has applied it,
     /// from one view, with the index of the last entry applied in that view, without asking the
     /// leader. What [`Store::read_prefixes`] reads, minus the guarantee.
@@ -1775,6 +1791,11 @@ impl Linearized {
     /// [`Store::read_prefixes`]).
     pub fn read_prefixes(self, prefixes: &[Prefix]) -> Result<(Rows, Option<u64>), StoreError> {
         Ok(self.sm.list_applied(prefixes)?)
+    }
+
+    /// `set`, from one view, within its bounds (see [`Store::read_set`]).
+    pub fn read_set(self, set: &ReadSet) -> Result<SetRead, StoreError> {
+        self.sm.read_set(set, || {})
     }
 }
 

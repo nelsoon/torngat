@@ -21,7 +21,8 @@ async fn a_client_of_protocol_5_is_refused() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
-    assert!(status.message().contains("protocol 6"), "{status:?}");
+    let ours = format!("protocol {SEAM_PROTOCOL}");
+    assert!(status.message().contains(&ours), "{status:?}");
     s.stop().await;
 }
 

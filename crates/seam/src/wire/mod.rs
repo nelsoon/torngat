@@ -27,7 +27,7 @@ use torngat_members::{Form, MemberError, cleared::How, removal::NotAStep};
 use torngat_proto::seam::{MAX_PREFIXES, v1};
 use torngat_store::{
     Condition, Event, FailedCondition, Key, KeyError, LeadToken, Operation, Precondition, Prefix,
-    StoreError, Transaction, Unconfirmed, Versioned,
+    ReadSet, SetBound, SetRead, StoreError, Transaction, Unconfirmed, Versioned,
 };
 
 use crate::{Fence, OpError, Run};
@@ -344,6 +344,7 @@ impl Wire for StoreError {
             StoreError::Raft(m) => Kind::Raft(m),
             StoreError::Io(e) => Kind::Io(e.to_string()),
             StoreError::Refused(m) => Kind::Refused(m),
+            StoreError::SetTooLarge(b) => Kind::SetTooLarge(b.to_wire()),
         };
         v1::StoreFailure { kind: Some(kind) }
     }
@@ -369,6 +370,7 @@ impl Wire for StoreError {
             // Its kind does not cross: its text does, and the variant.
             Kind::Io(m) => StoreError::Io(std::io::Error::other(m)),
             Kind::Refused(m) => StoreError::Refused(m),
+            Kind::SetTooLarge(b) => StoreError::SetTooLarge(SetBound::from_wire(b)?),
         })
     }
 }
@@ -536,6 +538,15 @@ wire_enum!(
     Busy,
     NoAnswer,
     Failed
+);
+wire_enum!(
+    SetBound,
+    SetBound,
+    "a set's bound",
+    Keys,
+    Prefixes,
+    Rows,
+    Bytes
 );
 wire_enum!(
     How,
@@ -740,6 +751,70 @@ pub fn delete_from_wire(m: v1::DeleteRequest) -> Result<(Key, Precondition), Wir
 /// `Transact`'s argument from its request: the transaction, which must be set ([`required`]).
 pub fn transact_from_wire(m: v1::TransactRequest) -> Result<Transaction, WireError> {
     required(m.transaction, "a transaction")
+}
+
+/// `ReadSet`'s set from its request's keys and prefixes: refused over the bounds of either.
+pub fn read_set(keys: Vec<String>, prefixes: Vec<String>) -> Result<ReadSet, WireError> {
+    fn all<T: Wire<Message = String>>(of: Vec<String>) -> Result<Vec<T>, WireError> {
+        of.into_iter().map(T::from_wire).collect()
+    }
+    ReadSet::new(all(keys)?, all(prefixes)?).map_err(|e| refused(e.to_string()))
+}
+
+/// One key of a set: absent is said, never left unset.
+impl Wire for Option<Versioned> {
+    type Message = v1::KeyState;
+    fn to_wire(self) -> v1::KeyState {
+        use v1::key_state::State;
+        v1::KeyState {
+            state: Some(match self {
+                Some(v) => State::Found(v.to_wire()),
+                None => State::Absent(v1::Unit {}),
+            }),
+        }
+    }
+    fn from_wire(m: v1::KeyState) -> Result<Self, WireError> {
+        use v1::key_state::State;
+        Ok(match m.state.ok_or_else(|| unknown("a key's state"))? {
+            State::Found(v) => Some(Versioned::from_wire(v)?),
+            State::Absent(_) => None,
+        })
+    }
+}
+
+/// What a set found, as `ReadSet` answers it.
+pub fn set_read_to_wire(read: SetRead) -> v1::SetRead {
+    v1::SetRead {
+        index: read.index,
+        keys: read.keys.into_iter().map(Wire::to_wire).collect(),
+        prefixes: read
+            .prefixes
+            .into_iter()
+            .map(|rows| v1::PrefixRows {
+                rows: rows.into_iter().map(Wire::to_wire).collect(),
+            })
+            .collect(),
+    }
+}
+
+/// What `asked` found, whole: refused without one part for each key and each prefix of it.
+pub fn set_read_from_wire(m: v1::SetRead, asked: &ReadSet) -> Result<SetRead, WireError> {
+    if (m.keys.len(), m.prefixes.len()) != (asked.keys().len(), asked.prefixes().len()) {
+        return Err(refused("an answer to another set"));
+    }
+    Ok(SetRead {
+        index: m.index,
+        keys: m
+            .keys
+            .into_iter()
+            .map(Wire::from_wire)
+            .collect::<Result<_, _>>()?,
+        prefixes: m
+            .prefixes
+            .into_iter()
+            .map(|p| p.rows.into_iter().map(Wire::from_wire).collect())
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 // ---- The scheduling caller's calls (#144 S2-5d-3) ----

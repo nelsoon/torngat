@@ -78,8 +78,8 @@ use torngat_members::cleared::Mark;
 use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_store::{
-    GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, Rows, Store,
-    StoreError, Transaction, TypeConfig, Unconfirmed, Versioned,
+    GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, ReadSet, Rows,
+    SetRead, Store, StoreError, Transaction, TypeConfig, Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
@@ -376,6 +376,9 @@ struct Here {
     /// The fence of the scheduling caller's barriers and pinned writes, shared by the clones of
     /// the handle [`Seam::scheduling`] made; `None` on every other handle.
     fence: Option<Arc<fence::Table>>,
+    /// Where [`Seam::read_set`] reads: behind a read index of the leader, on any replica
+    /// ([`Seam::with_read_index`]). `None`: the store itself, which must lead.
+    source: Option<Arc<dyn ReadIndexed>>,
     /// What the controller program answers the scheduling caller ([`SchedulingQuestions`]).
     questions: Option<Arc<dyn SchedulingQuestions>>,
     /// Tests: the next `Members.MakeController` held ([`Seam::with_held_make_controller`]).
@@ -471,6 +474,7 @@ impl Seam {
                 backup: None,
                 server_certificates: None,
                 fence,
+                source: None,
                 questions: None,
                 #[cfg(feature = "test-util")]
                 held: Arc::default(),
@@ -578,6 +582,16 @@ impl Seam {
     pub fn with_scheduling_questions(mut self, questions: Arc<dyn SchedulingQuestions>) -> Self {
         if let Some(h) = self.here_mut() {
             h.questions = Some(questions);
+        }
+        self
+    }
+
+    /// This handle, its [`Seam::read_set`] made by `source` (the peer transport's), so that it is
+    /// answered on a replica that does not lead too: the seam's server gives its own. In the
+    /// second form the handle is returned unchanged: the server's handle reads.
+    pub fn with_read_index(mut self, source: Arc<dyn ReadIndexed>) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.source = Some(source);
         }
         self
     }
@@ -820,6 +834,41 @@ impl Seam {
             }
         }
         source.read_prefixes(prefixes, deadline).await
+    }
+
+    /// `ReadSet`, the serving caller's alone (#556 R3-5b): as [`Store::read_set`], the keys and
+    /// the rows of `set` from one view, whole or refused ([`StoreError::SetTooLarge`]), by
+    /// `deadline` ([`StoreError::Unavailable`] past it). Every key and every prefix is checked
+    /// against the read list before anything is asked: one off it refuses the call. With a read
+    /// index source ([`Seam::with_read_index`]; always so across the socket) it is behind a read
+    /// index of the leader asked after the call, on any replica, and its failures but the bound's
+    /// are `Unavailable`, why in this program's log; without one it is the store's own, which
+    /// must lead.
+    pub async fn read_set(
+        &self,
+        set: ReadSet,
+        deadline: tokio::time::Instant,
+    ) -> Result<SetRead, StoreError> {
+        self.may_call(server::STORE, "ReadSet")?;
+        let h = match &self.form {
+            Form::Here(h) => h,
+            Form::There(c) => return c.read_set(set, deadline).await,
+        };
+        for k in set.keys() {
+            self.may_read_key(k)?;
+        }
+        for p in set.prefixes() {
+            self.may_read_prefix(p)?;
+        }
+        let read = async {
+            match &h.source {
+                None => h.store.read_set(&set).await,
+                Some(source) => source.read_set(set, deadline).await.map_err(set_failure),
+            }
+        };
+        tokio::time::timeout_at(deadline, read)
+            .await
+            .unwrap_or(Err(StoreError::Unavailable))
     }
 
     /// `ConfirmLeader`: as [`Store::confirm_leader_index_within`].
@@ -1264,6 +1313,16 @@ impl Seam {
         };
         certificates.server_certificate(role, csr_der).await
     }
+}
+
+/// Why a read index source gave no set: a bound passed, as itself; anything else is logged, and
+/// `Unavailable`.
+fn set_failure(e: ReadIndexError) -> StoreError {
+    if let Some(StoreError::SetTooLarge(bound)) = e.downcast_ref() {
+        return StoreError::SetTooLarge(*bound);
+    }
+    tracing::info!(error = %e, "a read of a set behind the leader failed");
+    StoreError::Unavailable
 }
 
 impl Leadership for Seam {
