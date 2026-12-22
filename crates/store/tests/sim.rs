@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{copy_dir, current_leader, files, members, open_unregistered};
+use common::{copy_dir, current_leader, files, members, open_unregistered, stopped_before_purge};
 use openraft::alias::LogIdOf;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
@@ -44,8 +44,8 @@ use tokio::task::JoinHandle;
 use torngat_store::nonet::NoNetwork;
 use torngat_store::testnet::{SplitMix64, TestNet};
 use torngat_store::{
-    Condition, Key, Node, NodeId, Operation, Precondition, Prefix, Store, StoreError, Transaction,
-    TypeConfig, Versioned, force_single_voter, summary,
+    Condition, Key, Node, NodeId, OfflineError, Operation, Precondition, Prefix, Store, StoreError,
+    Summary, Transaction, TypeConfig, Versioned, force_single_voter, summary,
 };
 
 /// Virtual time a client waits for a write or read before calling the outcome unknown.
@@ -1768,19 +1768,23 @@ struct Recovered {
     /// How many entries its log held past its applied one, and whether one was a membership.
     tail: u64,
     tail_membership: bool,
+    /// Whether its log ended before its applied entry, so that it was repaired by a start first.
+    repaired: bool,
 }
 
 /// The recovery after the loss of a majority (#234, `torngat_store::force_single_voter`), once
 /// the clients and both nemeses are done and before the cluster heals (its cuts still in place):
 /// every node is stopped; a voter of the latest membership is drawn (then the next ones in turn,
 /// until one is a voter in every membership its copy holds) and its directory copied; the copy is
-/// forced and started alone, with no network. It must lead at once, the only voter of its
-/// committed membership, and take a write; its state, once it applied its whole log, is checked
-/// against the history ([`check_recovered`], invariants 8 and 9). Then every original directory
-/// must be byte for byte as it was before the copy (10: a check of this harness, which copies
-/// before anything writes, not of the store's code), and every node is started again from it:
-/// the run goes on as before and invariants 1 to 7 are checked on the originals at its end. A
-/// seed where no voter's copy can be forced fails.
+/// forced and started alone, with no network (when the survivor was stopped between a snapshot's
+/// install and the purge of its log, the copy is first started once and stopped, as the recovery
+/// command always does). It must lead at once, the only voter of its committed membership, and
+/// take a write; its state, once it applied its whole log, is checked against the history
+/// ([`check_recovered`], invariants 8 and 9). Then every original directory must be byte for byte
+/// as it was before the copy (10: a check of this harness, which copies before anything writes,
+/// not of the store's code), and every node is started again from it: the run goes on as before
+/// and invariants 1 to 7 are checked on the originals at its end. A seed where no voter's copy can
+/// be forced fails.
 async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
     let voters = sim.voters_now();
     let stopped = sim.started();
@@ -1802,15 +1806,41 @@ async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
         let id = voters[(first + i) % voters.len()];
         let copy = TempDir::new().unwrap();
         copy_dir(sim.dirs[&id].path(), copy.path());
-        let seen = summary(copy.path()).await.unwrap();
+        let alone = || Store::open(copy.path(), id, (sim.config)(), NoNetwork);
+        let mut seen = summary(copy.path()).await.unwrap();
         if !seen.votes_in_each(id) || seen.voters().len() < 2 {
             continue;
         }
+        let force = async |seen: &Summary| {
+            force_single_voter(copy.path(), id, seen.last_log.unwrap(), seen.vote.unwrap()).await
+        };
+        let mut forced = force(&seen).await;
+        let repaired = matches!(forced, Err(OfflineError::LogBehindApplied { .. }));
+        if repaired {
+            // Every stop here is graceful (`Store::shutdown`, also in `crash_restart`), and then
+            // the one way there is a stop between the install of a leader's snapshot and the
+            // purge of the log; anything else is a log that lost entries, and fails. (A crash
+            // that applied an entry before its append was flushed is not made here.) Repaired as
+            // the recovery command does, by one start with no network, which must keep what was
+            // applied.
+            let applied = seen.applied;
+            ensure!(
+                seed,
+                stopped_before_purge(&sim.net, id, copy.path(), &seen).await,
+                "the log of {id} lost entries, no snapshot sent to it covers them: {seen:?}"
+            );
+            alone().await.unwrap().shutdown().await.unwrap();
+            seen = summary(copy.path()).await.unwrap();
+            ensure!(
+                seed,
+                seen.applied == applied && seen.last_log == applied,
+                "a start of the copy of {id}, which had applied {applied:?}, left {seen:?}"
+            );
+            forced = force(&seen).await;
+        }
+        let forced = forced.unwrap_or_else(|e| panic!("sim seed {seed}: forcing {id}: {e}"));
         let last = seen.last_log.unwrap();
-        let forced = force_single_voter(copy.path(), id, last, seen.vote.unwrap())
-            .await
-            .unwrap_or_else(|e| panic!("sim seed {seed}: forcing {id}: {e}"));
-        let s = Store::open(copy.path(), id, (sim.config)(), NoNetwork)
+        let s = alone()
             .await
             .unwrap()
             .with_timeouts(STORE_READ_TIMEOUT, STORE_WRITE_TIMEOUT);
@@ -1882,6 +1912,7 @@ async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
             last: last.index,
             rows: dump.len(),
             tail: seen.tail_len(),
+            repaired,
             tail_membership: seen.memberships.iter().any(|m| m.at > seen.applied),
         });
         break;

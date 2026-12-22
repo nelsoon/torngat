@@ -875,6 +875,16 @@ mod tests {
             let _ = install_into(&path, "c.efi", b"c", Some(StopPoint::Rename));
             let _ = tx.send(());
         });
+        // Its stop comes after the rename, and the rename after a sync that a busy disk makes long:
+        // whether it goes past the stop is asked only once it is there (#139).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !dir.path().join("c.efi").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the boot image is not renamed within 60 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_millis(300)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout),
