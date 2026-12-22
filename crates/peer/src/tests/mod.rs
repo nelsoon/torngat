@@ -8,6 +8,7 @@ mod api_cert;
 mod append;
 mod cluster;
 mod hand_over;
+mod handshakes;
 mod keys;
 mod known_answers;
 mod leader;
@@ -23,7 +24,7 @@ mod unit;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rcgen::{KeyPair, PublicKeyData};
@@ -69,12 +70,54 @@ pub(crate) fn chain(ca: &Ca, issued: &Issued) -> Vec<CertificateDer<'static>> {
     ]
 }
 
+/// How slowly a [`Counting`] key signs: while a [`Held`] is there, a signature sleeps (its thread
+/// with it, as with a TPM's) and ends once it is dropped, or after 30 s, so that a test that fails
+/// ends.
+#[derive(Debug, Default)]
+pub(crate) struct Slow {
+    held: AtomicBool,
+    signing: AtomicUsize,
+}
+
+impl Slow {
+    /// Signatures sleep from now on, until what this returns is dropped.
+    pub fn hold(self: &Arc<Self>) -> Held {
+        self.held.store(true, Ordering::SeqCst);
+        Held(self.clone())
+    }
+
+    /// Signatures asleep now.
+    pub fn signing(&self) -> usize {
+        self.signing.load(Ordering::SeqCst)
+    }
+
+    fn sleep(&self) {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        self.signing.fetch_add(1, Ordering::SeqCst);
+        while self.held.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.signing.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// See [`Slow::hold`].
+#[derive(Debug)]
+pub(crate) struct Held(Arc<Slow>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.held.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A signing key that counts its signatures (the TPM signs slowly, and only after the source
-/// address check).
+/// address check), and signs as [`Slow`] says.
 #[derive(Debug)]
 pub(crate) struct Counting {
     inner: Arc<dyn SigningKey>,
     signed: Arc<AtomicUsize>,
+    slow: Arc<Slow>,
 }
 
 impl SigningKey for Counting {
@@ -86,6 +129,7 @@ impl SigningKey for Counting {
         Some(Box::new(CountingSigner {
             inner,
             signed: self.signed.clone(),
+            slow: self.slow.clone(),
         }))
     }
 
@@ -102,11 +146,13 @@ impl SigningKey for Counting {
 struct CountingSigner {
     inner: Box<dyn rustls::sign::Signer>,
     signed: Arc<AtomicUsize>,
+    slow: Arc<Slow>,
 }
 
 impl rustls::sign::Signer for CountingSigner {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         self.signed.fetch_add(1, Ordering::SeqCst);
+        self.slow.sleep();
         self.inner.sign(message)
     }
 
@@ -147,14 +193,21 @@ impl Cred {
     /// Its peer certificate, with a key that counts its signatures.
     pub fn counting_cert(&self, ca: &Ca) -> (Arc<PeerCert>, Arc<AtomicUsize>) {
         let signed = Arc::new(AtomicUsize::new(0));
+        (self.cert_with(ca, signed.clone(), Arc::default()), signed)
+    }
+
+    /// Its peer certificate, with a key that signs as `slow` says.
+    pub fn slow_cert(&self, ca: &Ca, slow: &Arc<Slow>) -> Arc<PeerCert> {
+        self.cert_with(ca, Arc::default(), slow.clone())
+    }
+
+    fn cert_with(&self, ca: &Ca, signed: Arc<AtomicUsize>, slow: Arc<Slow>) -> Arc<PeerCert> {
         let key = Arc::new(Counting {
             inner: tls_key(&self.key),
-            signed: signed.clone(),
-        });
-        (
-            Arc::new(PeerCert::new(chain(ca, &self.issued), key).unwrap()),
             signed,
-        )
+            slow,
+        });
+        Arc::new(PeerCert::new(chain(ca, &self.issued), key).unwrap())
     }
 }
 
@@ -206,6 +259,8 @@ pub(crate) struct Cluster {
     pub creds: BTreeMap<NodeId, Cred>,
     pub skew: Skew,
     pub limits: Limits,
+    /// How slowly the listeners' keys sign ([`Cluster::start`]).
+    pub slow: Arc<Slow>,
     /// Each member's protocol numbers (this release's when not set), shared by its listener and
     /// its dialers.
     pub protocols: BTreeMap<NodeId, Protocol>,
@@ -241,6 +296,7 @@ impl Cluster {
             creds: BTreeMap::new(),
             skew: Skew::default(),
             limits: Limits::DEFAULT,
+            slow: Arc::default(),
             protocols: BTreeMap::new(),
             config: torngat_store::default_config(),
             nodes: BTreeMap::new(),
@@ -311,7 +367,7 @@ impl Cluster {
 
     /// Starts member `id` (added before): its store, opened in a new directory, and its listener.
     pub async fn start(&mut self, id: NodeId, bootstrap: Option<Bootstrap>) {
-        let cert = self.creds[&id].cert(&self.ca);
+        let cert = self.creds[&id].slow_cert(&self.ca, &self.slow);
         self.start_with_cert(id, bootstrap, cert).await;
     }
 

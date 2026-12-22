@@ -158,12 +158,27 @@ mod tests {
         assert!(tail(&fifo, 10).is_err());
     }
 
+    /// A regular file of root's is not a console log, even one that all may read.
+    #[test]
+    fn a_file_of_root_s_is_not_read() {
+        if skip() {
+            return;
+        }
+        let path = Path::new("/etc/passwd");
+        assert_eq!(std::fs::metadata(path).unwrap().uid(), 0);
+        let e = tail(path, 10).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+    }
+
     #[test]
     fn a_long_log_keeps_its_end() {
         if skip() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        // Beside this test's program: on a disk's file system, where /tmp may be in memory (tmpfs
+        // cannot cut files).
+        let target = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(target.parent().unwrap()).unwrap();
         let path = dir.path().join("console.log");
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -178,13 +193,16 @@ mod tests {
         f.sync_all().unwrap();
         trim(&path).unwrap();
         let m = std::fs::metadata(&path).unwrap();
-        // Cut, or started over where the file system cannot cut files.
+        // Cut, or started over only where the file system cannot cut files.
+        let mut probe = tempfile::tempfile_in(dir.path()).unwrap();
+        probe.write_all(&vec![0; 2 * BLOCK as usize]).unwrap();
+        let cuts = rustix::fs::fallocate(&probe, FallocateFlags::COLLAPSE_RANGE, 0, BLOCK).is_ok();
         assert!(
             (KEEP..KEEP + BLOCK).contains(&m.len()) && m.blocks() * 512 <= KEEP + 2 * BLOCK
-                || m.len() == 0,
+                || !cuts && m.len() == 0,
             "{m:?}"
         );
-        if m.len() > 0 {
+        if cuts {
             let end = tail(&path, KEEP).unwrap();
             assert_eq!(end.len() as u64, KEEP);
             assert!(end.chunks(line.len()).all(|c| c == line));

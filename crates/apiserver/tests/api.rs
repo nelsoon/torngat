@@ -4496,6 +4496,50 @@ async fn console_output_needs_a_node() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Console output is asked of the node in the instance's status, whatever the request says, and
+/// the guest's bytes are served as they are, as a type no browser renders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_output_comes_from_the_status_node_and_is_served_as_bytes() {
+    use torngat_apiserver::{ConsoleError, Consoles};
+    const GUEST: &[u8] = b"<script>\x1b[2J\xff";
+    let e = env().await;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let mut state = testing::state(&e.store, e._dir.path());
+    state.consoles = Consoles::new(
+        move |node, _, _| {
+            log.lock().unwrap().push((node.name.to_string(), node.uid));
+            async { Ok(GUEST.to_vec()) }
+        },
+        |_, _, _| async { Err(ConsoleError::Unreachable) },
+    );
+    let app = router(state);
+    for node in ["n1", "n2"] {
+        add_node(&e.store, node).await;
+    }
+    let create = format!("{BASE}?instance_id=vm-1");
+    let (s, v) = call(&app, "POST", &create, Some(json!({"spec": spec()})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let segs = ["orgs", "acme", "projects", "web", "instances", "vm-1"];
+    edit(&e.store, &segs, "compute", |v| {
+        v["status"]["node"] = json!("n1");
+        v["status"]["node_uid"] = json!(uid_of("n1"));
+    })
+    .await;
+    let mut req = Request::get(format!("{BASE}/vm-1/consoleOutput?node=n2"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(testing::admin());
+    let r = app.oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "application/octet-stream");
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(body, GUEST);
+    assert_eq!(*asked.lock().unwrap(), [("n1".to_owned(), uid_of("n1"))]);
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_status_shows_the_certificate_from_the_identity() {
     let e = env().await;
