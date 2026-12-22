@@ -1032,7 +1032,10 @@ async fn joined(three: &Three, standby: &torngat_store::Store) {
 /// written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_standby_sends_the_administrator_to_the_leader() {
-    let three = Three::form(Listener::Network).await;
+    // The standby's copy, made fresh once below, stays fresh to the test's end: with the production
+    // bound (3 s) a loaded machine took longer, and the copy caught up again, which counts as a
+    // read (#139).
+    let three = Three::form_lasting(Listener::Network).await;
     let leader = three.leader_id().await;
     let dir = three._dir.path().join("m4");
     let (standby, at) = three
