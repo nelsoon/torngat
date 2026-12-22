@@ -615,7 +615,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
      in the path, or any authenticated caller (`GET /v1/version`). The evaluator
      (`torngat_iam::Evaluator`) decides; only an allow goes on, a denial is `403`, an evaluation
-     that fails `503`. Then the request is served here or sent to the leader.
+     that fails `503`. Then the request is served here or sent to the leader. (A path that does
+     not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
   wildcard) and the evaluator, and does no I/O. Its one evaluator, `AllowEvery`, allows the

@@ -1,6 +1,6 @@
 //! Request handlers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::PoisonError;
 
 use axum::Json;
@@ -836,8 +836,8 @@ pub async fn update_node(
     if let Some(before) = &before
         && before.roles != node.spec.roles
     {
-        tracing::info!(node = %n, old = %role_names(&before.roles),
-            new = %role_names(&node.spec.roles), by_name = %by.name(), "roles changed");
+        let names = |s: &NodeSpec| s.roles.iter().map(|r| r.name()).collect::<Vec<_>>();
+        tracing::info!(node = %n, old = ?names(before), new = ?names(&node.spec), by_name = %by.name(), "roles changed");
     }
     if let Some((node_placement, compute)) =
         placed.into_inner().unwrap_or_else(PoisonError::into_inner)
@@ -855,15 +855,6 @@ pub async fn update_node(
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     with_server_status(&st, &mut node, &members, &mut None).await?;
     Ok(Json(node))
-}
-
-/// `roles` for a log line: their names, `none` for no role.
-fn role_names(roles: &BTreeSet<Role>) -> String {
-    if roles.is_empty() {
-        return "none".into();
-    }
-    let names: Vec<_> = roles.iter().map(|r| r.name()).collect();
-    names.join(",")
 }
 
 /// The body of a node update, read as every update's (strict reader) once the forms of

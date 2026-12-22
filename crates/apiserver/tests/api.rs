@@ -7231,9 +7231,9 @@ async fn host_target_and_role_changes_log_the_administrator_key_s_name() {
         ],
     );
     for (old, new) in [
-        ("compute", "none"),
-        ("none", "compute"),
-        ("compute", "compute,standby-controller"),
+        (r#"["compute"]"#, "[]"),
+        ("[]", r#"["compute"]"#),
+        (r#"["compute"]"#, r#"["compute", "standby-controller"]"#),
     ] {
         let roles = format!("old={old} new={new} by_name=test");
         assert_eq!(text.matches(&roles).count(), 1, "{roles}: {text}");
