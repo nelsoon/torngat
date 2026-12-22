@@ -446,13 +446,13 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
 }
 
 /// The lines of `text` but those of its test modules: from a `mod` marked `#[cfg(test)]` to the `}`
-/// at column 0 that closes it, under rustfmt. A test item of another form is kept, so that no code
-/// is ever left out with it.
+/// at column 0 that closes it (a comment may follow), under rustfmt. A test item of another form is
+/// kept, so that no code is ever left out with it.
 fn without_test_modules(text: &str) -> Vec<&str> {
     let (mut kept, mut marked, mut skipped) = (Vec::new(), false, false);
     for line in text.lines() {
         if skipped {
-            skipped = line != "}";
+            skipped = line != "}" && !line.starts_with("} //");
             continue;
         }
         let module = line.starts_with("mod ") || line.starts_with("pub(crate) mod ");
@@ -468,7 +468,8 @@ fn without_test_modules(text: &str) -> Vec<&str> {
 #[test]
 fn the_scan_leaves_out_test_modules_only() {
     let text = "a\n#[cfg(test)]\nmod testdisk;\nb {\n    #[cfg(test)]\n    c: D,\n}\n\
-                #[cfg(test)]\nmod tests {\n    fn t() {\n    }\n}\ne\n";
+                #[cfg(test)]\nmod tests {\n    fn t() {\n    }\n}\ne\n\
+                #[cfg(test)]\nmod more {\n    f\n} // mod more\ng\n";
     let kept: Vec<&str> = without_test_modules(text)
         .into_iter()
         .map(str::trim)
@@ -484,6 +485,8 @@ fn the_scan_leaves_out_test_modules_only() {
         "}",
         mark,
         "e",
+        mark,
+        "g",
     ];
     assert_eq!(kept, want);
 }

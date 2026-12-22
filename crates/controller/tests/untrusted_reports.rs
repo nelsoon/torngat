@@ -33,8 +33,10 @@ const IMAGE: Uuid = Uuid::from_u128(4);
 const NETWORK: Uuid = Uuid::from_u128(5);
 /// A volume no report names: its space in the pool is not another volume's to give back.
 const OTHER: Uuid = Uuid::from_u128(6);
-/// A pool that holds nothing.
+/// A pool with no reservation.
 const IDLE: Uuid = Uuid::from_u128(7);
+/// A volume on it all the same.
+const STRAY: Uuid = Uuid::from_u128(8);
 const LIE: Uuid = Uuid::from_u128(0xf0f0);
 const LIE_TIME: &str = "2001-02-03T04:05:06Z";
 
@@ -79,10 +81,9 @@ async fn leaves(e: &Env) -> BTreeMap<String, Value> {
     for keyspace in ["platform", "compute", "storage", "images", "network", "ops"] {
         let all = Prefix::new(keyspace, []).unwrap();
         for (k, v) in e.store.list(&all, None, 1000).await.unwrap() {
-            let name = k.as_str().rsplit('/').next().unwrap().to_owned();
             // Not every platform value is JSON; those are compared whole.
             let json = serde_json::from_slice(&v.value).unwrap_or(json!(v.value));
-            walk(format!("{keyspace}/{name}:"), &json, &mut out);
+            walk(format!("{}:", k.as_str()), &json, &mut out);
         }
     }
     out
@@ -134,7 +135,7 @@ async fn a_registration_changes_only_what_a_node_reports_of_itself() {
         "membership_time": LIE_TIME,
         "compute_since": LIE_TIME,
         "role_removals": [{"role": "compute", "state": "requested", "since": LIE_TIME}],
-        "roles": [],
+        "roles": [{"role": "controller"}],
         "reachability": {"state": "offline", "since": LIE_TIME},
         "scheduler": {"state": "placing"},
     });
@@ -181,8 +182,8 @@ async fn a_registration_changes_only_what_a_node_reports_of_itself() {
     assert_eq!(
         changed(&before, &leaves(&e).await),
         paths(&[
-            "platform/n1:.metadata.update_time",
-            "platform/n1:.status.agent_version",
+            "platform/nodes/n1:.metadata.update_time",
+            "platform/nodes/n1:.status.agent_version",
         ])
     );
     e.store.shutdown().await.unwrap();
@@ -369,41 +370,47 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
     assert_eq!(
         changed(&before, &after),
         paths(&[
-            "compute/vm:.status.message",
-            "compute/vm:.status.observed_generation",
-            "compute/vm:.status.phase",
-            "compute/vm:.status.runtime",
-            "images/img:.status.download_bytes",
-            "images/img:.status.format",
-            "images/img:.status.message",
-            "images/img:.status.progress_time",
-            "images/img:.status.size_bytes",
-            "platform/data:.status.allocation_unit_bytes",
-            "platform/data:.status.capabilities.checksums",
-            "platform/data:.status.capabilities.snapshots",
-            "platform/data:.status.capacity_bytes",
-            "platform/data:.status.health.checksum_errors",
-            "platform/data:.status.health.last_scrub_errors",
-            "platform/data:.status.health.last_scrub_time",
-            "platform/data:.status.health.message",
-            "platform/data:.status.health.read_errors",
-            "platform/data:.status.health.scan.kind",
-            "platform/data:.status.health.scan.percent",
-            "platform/data:.status.health.state",
-            "platform/data:.status.health.write_errors",
-            "platform/data:.status.message",
-            "platform/data:.status.ready",
-            "storage/vol:.status.format_started",
-            "storage/vol:.status.formatted",
-            "storage/vol:.status.message",
-            "storage/vol:.status.open",
-            "storage/vol:.status.phase",
-            "storage/vol:.status.size_bytes",
+            "compute/orgs/acme/projects/web/instances/vm:.status.message",
+            "compute/orgs/acme/projects/web/instances/vm:.status.observed_generation",
+            "compute/orgs/acme/projects/web/instances/vm:.status.phase",
+            "compute/orgs/acme/projects/web/instances/vm:.status.runtime",
+            "images/orgs/acme/projects/web/images/img:.status.download_bytes",
+            "images/orgs/acme/projects/web/images/img:.status.format",
+            "images/orgs/acme/projects/web/images/img:.status.message",
+            "images/orgs/acme/projects/web/images/img:.status.progress_time",
+            "images/orgs/acme/projects/web/images/img:.status.size_bytes",
+            "platform/storagepools/data:.status.allocation_unit_bytes",
+            "platform/storagepools/data:.status.capabilities.checksums",
+            "platform/storagepools/data:.status.capabilities.snapshots",
+            "platform/storagepools/data:.status.capacity_bytes",
+            "platform/storagepools/data:.status.health.checksum_errors",
+            "platform/storagepools/data:.status.health.last_scrub_errors",
+            "platform/storagepools/data:.status.health.last_scrub_time",
+            "platform/storagepools/data:.status.health.message",
+            "platform/storagepools/data:.status.health.read_errors",
+            "platform/storagepools/data:.status.health.scan.kind",
+            "platform/storagepools/data:.status.health.scan.percent",
+            "platform/storagepools/data:.status.health.state",
+            "platform/storagepools/data:.status.health.write_errors",
+            "platform/storagepools/data:.status.message",
+            "platform/storagepools/data:.status.ready",
+            "storage/orgs/acme/projects/web/volumes/vol:.status.format_started",
+            "storage/orgs/acme/projects/web/volumes/vol:.status.formatted",
+            "storage/orgs/acme/projects/web/volumes/vol:.status.message",
+            "storage/orgs/acme/projects/web/volumes/vol:.status.open",
+            "storage/orgs/acme/projects/web/volumes/vol:.status.phase",
+            "storage/orgs/acme/projects/web/volumes/vol:.status.size_bytes",
         ])
     );
     // Never past what the controller gave.
-    assert_eq!(after["compute/vm:.status.observed_generation"], json!(1));
-    assert_eq!(after["storage/vol:.status.size_bytes"], json!(10 * GIB));
+    assert_eq!(
+        after["compute/orgs/acme/projects/web/instances/vm:.status.observed_generation"],
+        json!(1)
+    );
+    assert_eq!(
+        after["storage/orgs/acme/projects/web/volumes/vol:.status.size_bytes"],
+        json!(10 * GIB)
+    );
 
     // Nothing is being deleted, and the image's volume is not there.
     let released = PoolReport {
@@ -433,7 +440,7 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
         uid: IDLE.to_string(),
         ..released.clone()
     };
-    assert_eq!(code(c.report_pool(idle).await), not_now);
+    assert_eq!(code(c.report_pool(idle.clone()).await), not_now);
     assert_eq!(code(c.report_volume(deleted.clone()).await), not_now);
     assert_eq!(code(c.report_image(done).await), not_now);
     let invalid = tonic::Code::InvalidArgument;
@@ -444,8 +451,8 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
     assert_eq!(
         changed(&after, &leaves(&e).await),
         paths(&[
-            "images/img:.status.phase",
-            "images/img:.status.progress_time"
+            "images/orgs/acme/projects/web/images/img:.status.phase",
+            "images/orgs/acme/projects/web/images/img:.status.progress_time"
         ])
     );
 
@@ -462,10 +469,25 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
     c.report_volume(deleted).await.unwrap();
     let elsewhere: BTreeSet<String> = changed(&before, &leaves(&e).await)
         .into_iter()
-        .filter(|l| !l.starts_with("storage/vol:"))
+        .filter(|l| !l.starts_with("storage/orgs/acme/projects/web/volumes/vol:"))
         .collect();
-    let its_own = format!("platform/data:.status.reservations.{VOLUME}");
+    let its_own = format!("platform/storagepools/data:.status.reservations.{VOLUME}");
     assert_eq!(elsewhere, paths(&[&its_own]));
     assert_eq!(code(c.report_pool(released).await), not_now);
+
+    // Nor while a volume is on it that has no reservation there. Without the volume, it is.
+    let stray = keys::volume(&p, &n("stray")).unwrap();
+    put::<Volume>(
+        &e,
+        stray.clone(),
+        json!({"metadata": meta("stray", &p, STRAY),
+               "spec": {"volume_type": "fast", "size_gib": 1},
+               "status": {"phase": "deleting", "pool": {"name": "idle", "uid": IDLE}}}),
+    )
+    .await;
+    delete::<StoragePool>(&e, keys::storage_pool(&n("idle")).unwrap(), |_| {}).await;
+    assert_eq!(code(c.report_pool(idle.clone()).await), not_now);
+    e.store.delete(stray, Precondition::None).await.unwrap();
+    c.report_pool(idle).await.unwrap();
     e.store.shutdown().await.unwrap();
 }
