@@ -6,7 +6,8 @@
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::KeySize;
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, RSA_PKCS1_SHA256, RsaKeyPair,
+    ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING,
+    ML_DSA_87_SIGNING, PqdsaKeyPair, RSA_PKCS1_SHA256, RsaKeyPair,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -33,6 +34,8 @@ pub fn at(seconds: i64) -> OffsetDateTime {
 pub enum Signer {
     Ec(EcdsaKeyPair),
     Rsa(RsaKeyPair),
+    /// With its name.
+    MlDsa(PqdsaKeyPair, &'static str),
 }
 
 impl Signer {
@@ -42,6 +45,16 @@ impl Signer {
 
     pub fn rsa() -> Self {
         Self::Rsa(RsaKeyPair::generate(KeySize::Rsa2048).unwrap())
+    }
+
+    /// One of each ML-DSA algorithm, in the order of their names.
+    pub fn ml_dsa() -> [Self; 3] {
+        [
+            (&ML_DSA_44_SIGNING, "ML-DSA-44"),
+            (&ML_DSA_65_SIGNING, "ML-DSA-65"),
+            (&ML_DSA_87_SIGNING, "ML-DSA-87"),
+        ]
+        .map(|(algorithm, name)| Self::MlDsa(PqdsaKeyPair::generate(algorithm).unwrap(), name))
     }
 
     pub fn sign(&self, data: &[u8]) -> Vec<u8> {
@@ -54,10 +67,15 @@ impl Signer {
                     .unwrap();
                 signature
             }
+            Self::MlDsa(key, _) => {
+                let mut signature = vec![0; key.algorithm().signature_len()];
+                key.sign(data, &mut signature).unwrap();
+                signature
+            }
         }
     }
 
-    /// The public key as a key set lists it, with nothing optional.
+    /// The public key as a key set lists it, with nothing optional (an `AKP` key needs its `alg`).
     pub fn jwk(&self, kid: &str) -> Value {
         match self {
             Self::Ec(key) => {
@@ -71,6 +89,9 @@ impl Signer {
                 assert_eq!((der.len(), &der[265..]), (270, &[2, 3, 1, 0, 1][..]));
                 json!({"kty": "RSA", "kid": kid, "n": b64(&der[9..265]), "e": "AQAB"})
             }
+            Self::MlDsa(key, name) => {
+                json!({"kty": "AKP", "kid": kid, "alg": name, "pub": b64(key.public_key())})
+            }
         }
     }
 
@@ -78,6 +99,7 @@ impl Signer {
         match self {
             Self::Ec(_) => "ES256",
             Self::Rsa(_) => "RS256",
+            Self::MlDsa(_, name) => name,
         }
     }
 

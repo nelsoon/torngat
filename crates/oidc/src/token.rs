@@ -13,7 +13,7 @@ use crate::provider::Provider;
 use crate::refusal::Refusal;
 use crate::{base64url, fits, is_name};
 
-/// Longest token. An ML-DSA-87 signature alone would be 6.2 kB of it.
+/// Longest token. An ML-DSA-87 signature alone is 6.2 kB of it.
 pub const MAX_TOKEN_BYTES: usize = 16 << 10;
 /// Longest header, as sent (base64url).
 pub const MAX_HEADER_BYTES: usize = 1 << 10;
@@ -118,6 +118,9 @@ impl<'t> Unverified<'t> {
             .filter(|kid| fits(kid))
             .ok_or(Refusal::NoKeyId)?
             .to_owned();
+        if !algorithm.may_sign_with(token.signature.len()) {
+            return Err(Refusal::Signature);
+        }
         Ok(Self {
             signed: token.signed,
             signature: token.signature,
