@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use torngat_apiserver::admin_keys::{AdminKey, AdminKeys};
 use torngat_apiserver::auth::{MAX_CHECKS_IN_FLIGHT, MAX_REFUSALS};
-use torngat_apiserver::{HEAD_TIMEOUT, Listener, MAX_HEAD, serve_tls, testing};
+use torngat_apiserver::{HEAD_TIMEOUT, Listener, MAX_HEAD, serve_tls, serve_tls_until, testing};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_pki::{Ca, ServerRole};
 
@@ -43,6 +43,17 @@ struct Server {
 /// The API's `listener` over TLS with the API's certificate from a new cluster CA. Handshakes are
 /// done one at a time here (the daemon bounds them with the controller's TLS listener).
 async fn server(listener: Listener) -> Server {
+    server_until(listener, None).await.0
+}
+
+/// [`server`], until the stop given and with that grace after it; and its end.
+async fn server_until(
+    listener: Listener,
+    until: Option<(tokio::sync::oneshot::Receiver<()>, Duration)>,
+) -> (
+    Server,
+    tokio::task::JoinHandle<Result<(), torngat_apiserver::ServeError>>,
+) {
     let dir = tempfile::TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
     let state = testing::state(&store, dir.path());
@@ -57,12 +68,56 @@ async fn server(listener: Listener) -> Server {
         let tls = a.accept(tcp).await;
         Some((tls, (l, a)))
     });
-    tokio::spawn(serve_tls(incoming, state, listener));
-    Server {
+    let ended = match until {
+        None => tokio::spawn(serve_tls(incoming, state, listener)),
+        Some((stop, grace)) => {
+            let stop = async { stop.await.unwrap() };
+            tokio::spawn(serve_tls_until(incoming, state, listener, stop, grace))
+        }
+    };
+    let server = Server {
         addr,
         ca,
         store,
         _dir: dir,
+    };
+    (server, ended)
+}
+
+/// A server told to stop refuses new connections at once and answers what is under way: a request
+/// whose head has begun to come. It closes a connection that waits for its next request, and ends
+/// once none is left, before its grace; a request that never comes to its end holds it for the
+/// grace and no longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_answers_the_requests_under_way_within_its_grace() {
+    for (grace, whole) in [(30_000, true), (700, false)] {
+        let grace = Duration::from_millis(grace);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (s, ended) = server_until(Listener::Network, Some((stopped, grace))).await;
+        let mut idle = s.connect(admin()).await;
+        idle.write_all(&keep()).await.unwrap();
+        assert_eq!(read_answer(&mut idle).await, "HTTP/1.1 200 OK");
+        let mut begun = s.connect(admin()).await;
+        let (head, rest) = GET.split_at(GET.len() - 2);
+        begun.write_all(head).await.unwrap();
+        // Read by the server.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let told = Instant::now();
+        stop.send(()).unwrap();
+        while TcpStream::connect(s.addr).await.is_ok() {
+            assert!(told.elapsed() < Duration::from_millis(500), "accepting");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(status_line(&mut idle).await, None, "an idle one is kept");
+        if whole {
+            begun.write_all(rest).await.unwrap();
+            assert_eq!(status_line(&mut begun).await.unwrap(), "HTTP/1.1 200 OK");
+        }
+        let within = Duration::from_secs(10);
+        let r = tokio::time::timeout(within, ended).await.unwrap().unwrap();
+        assert!(r.is_ok(), "{r:?}");
+        assert!(whole || told.elapsed() >= grace);
+        s.store.shutdown().await.unwrap();
     }
 }
 

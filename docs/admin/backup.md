@@ -132,10 +132,22 @@ key given with `--admin-key` is the only one the restored cluster takes. The adm
 earlier version is not restored either: that version's `torngatd` refuses to start on the restored store. An
 `admin-token` file left by an earlier version is neither read nor removed (`torngatd member reset` removes it). In
 place on a node whose key the backup does not know (it joined after the backup), restore says that the node cannot
-prove its boot (it has no attestation key on record) until it joins again with its TPM. Either way the controller gets new certificates for its endpoints and its API (the backup holds the
-cluster's CA, not those keys). Clients keep the same CA file. Other nodes connect again by themselves, because the
+prove its boot (it has no attestation key on record) until it joins again with its TPM. Clients keep the same CA file. Other nodes connect again by themselves, because the
 cluster's certificate authority is the backup's. A restored controller is a new cluster: its store gets a new cluster
 identity, which the controller keeps for good. Backups record their cluster's identity, and restore shows it.
+
+The certificates of the API and of the controller's endpoints, and their private keys, are not in the backup. On a
+new machine the controller makes new ones when it first starts. In place it keeps those of the machine, with their
+keys (`/var/lib/torngat-controller-serve/tls`). To replace them (if someone may have read them, for example), remove
+them while the controller is stopped; it makes new ones when it starts, and clients and nodes notice nothing:
+
+```sh
+systemctl stop torngatd torngat-controller
+rm /var/lib/torngat-controller-serve/tls/{api,controller}.{pem,key}
+systemctl start torngatd
+```
+
+A copy of the old keys stays usable until their certificates expire (a year at most).
 
 The cluster is then as it was at the backup:
 

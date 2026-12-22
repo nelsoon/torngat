@@ -82,19 +82,25 @@ pub(crate) fn drop_other_clusters(dir: &Path, cluster_der: &[u8]) -> Res<()> {
     Ok(())
 }
 
-/// Asks the chain missing for the API's key in `dir`, if there is one without it: a member that
-/// does not run the services writes its key before the leader answers
-/// ([`crate::standby_api`]), and may be given them in between. Both there, or no key: nothing.
-pub(crate) async fn finish_api(dir: &Path, asker: &Asker, now: OffsetDateTime) -> Res<()> {
-    let (chain, key) = files(ServerRole::Api);
+/// Asks the chain missing for `role`'s key in `dir`, if there is one without it: a first start cut
+/// between the two writes of [`make`], or, for the API, a member that does not run the services,
+/// which writes its key before the leader answers ([`crate::standby_api`]), and was given them in
+/// between. Both there, or no key: nothing.
+pub(crate) async fn finish(
+    dir: &Path,
+    role: ServerRole,
+    asker: &Asker,
+    now: OffsetDateTime,
+) -> Res<()> {
+    let (chain, key) = files(role);
     let (chain, key) = (dir.join(chain), dir.join(key));
     if chain.try_exists()? || !key.try_exists()? {
         return Ok(());
     }
     let key_pem = crate::promotion::key(&key)?;
-    let (chain_pem, _) = asker.certificate(ServerRole::Api, &key_pem, now).await?;
-    crate::write_private(&chain, &chain_pem)?;
-    tracing::info!("API certificate made for the key held");
+    let (chain_pem, _) = asker.certificate(role, &key_pem, now).await?;
+    replace_private(&chain, &chain_pem)?;
+    tracing::info!("{} certificate made for the key held", label(role));
     Ok(())
 }
 
@@ -187,14 +193,15 @@ fn for_role_alone(cert_der: &[u8], role: ServerRole) -> Res<bool> {
 }
 
 /// Makes a pair for `role` in `dir`, as `init` does but for who makes the key: a new key, here and
-/// in memory only until the answer holds; then the chain is written, then the key (0600; never
-/// over an existing file).
+/// in memory only until the answer holds; then the key is written, then the chain (0600), each
+/// through a temporary file: a start cut anywhere leaves nothing, the key alone, which the next
+/// one asks a chain for ([`finish`]), or the pair, and never half a file.
 async fn make(dir: &Path, role: ServerRole, asker: &Asker, now: OffsetDateTime) -> Res<()> {
     let key_pem = Zeroizing::new(torngat_pki::ca::node_key()?.serialize_pem());
     let (chain_pem, _) = asker.certificate(role, &key_pem, now).await?;
     let (chain, key) = files(role);
-    crate::write_private(&dir.join(chain), &chain_pem)?;
-    crate::write_private(&dir.join(key), key_pem.as_bytes())
+    replace_private(&dir.join(key), key_pem.as_bytes())?;
+    replace_private(&dir.join(chain), &chain_pem)
 }
 
 /// One of the controller's server certificate chains (PEM) as its endpoints present it, and its key
@@ -874,33 +881,73 @@ mod tests {
         );
     }
 
-    /// #144 S2-6e: a member without the services that is given them between its API key's write and
-    /// the leader's answer holds a key without a chain: the chain is asked for that key, once, and
-    /// the pair then loads; a refusal writes nothing. A chain without its key stays refused
-    /// (`half_an_api_pair_is_refused`).
+    /// #144 S2-6e: a first start cut between the two files of a pair, or a member without the
+    /// services that is given them between its API key's write and the leader's answer, holds a key
+    /// without a chain: the chain is asked for that key, once, and the pair then loads; a refusal
+    /// writes nothing. A chain without its key stays refused (`half_an_api_pair_is_refused`).
     #[tokio::test]
-    async fn an_api_key_without_its_chain_is_finished_for_that_key() {
+    async fn a_key_without_its_chain_is_finished_for_that_key() {
+        for role in [ServerRole::Controller, ServerRole::Api] {
+            finishes(role).await;
+        }
+    }
+
+    async fn finishes(role: ServerRole) {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
+        let (chain, key_file) = files(role);
         let ca = Ca::generate().unwrap();
         let (asker, asked) = signing(&ca, Some(now()));
-        finish_api(d, &asker, now()).await.unwrap();
+        finish(d, role, &asker, now()).await.unwrap();
         assert!(asked.lock().unwrap().is_empty(), "asked with no key");
-        let key = ca.issue_server(ServerRole::Api).unwrap().key_pem.unwrap();
-        std::fs::write(d.join("api.key"), &key).unwrap();
-        assert!(finish_api(d, &refusing(&ca), now()).await.is_err());
-        assert!(!d.join("api.pem").exists());
+        let key = ca.issue_server(role).unwrap().key_pem.unwrap();
+        std::fs::write(d.join(key_file), &key).unwrap();
+        assert!(finish(d, role, &refusing(&ca), now()).await.is_err());
+        assert!(!d.join(chain).exists());
         for _ in 0..2 {
-            finish_api(d, &asker, now()).await.unwrap();
+            finish(d, role, &asker, now()).await.unwrap();
         }
         assert_eq!(asked.lock().unwrap().len(), 1);
-        assert_eq!(std::fs::read(d.join("api.key")).unwrap(), key.as_bytes());
-        ServerCert::load(d, ServerRole::Api, &asker, now())
-            .await
-            .unwrap();
-        std::fs::remove_file(d.join("api.key")).unwrap();
-        finish_api(d, &asker, now()).await.unwrap();
-        assert!(!d.join("api.key").exists(), "a key made for a chain");
+        assert_eq!(std::fs::read(d.join(key_file)).unwrap(), key.as_bytes());
+        ServerCert::load(d, role, &asker, now()).await.unwrap();
+        std::fs::remove_file(d.join(key_file)).unwrap();
+        finish(d, role, &asker, now()).await.unwrap();
+        assert!(!d.join(key_file).exists(), "a key made for a chain");
+    }
+
+    /// #144 S2-6e, review round 1: a first start cut at any point of a pair's making is finished by
+    /// the next one. A write that fails (a directory in its temporary file's place) stands for the
+    /// cut: of the key, nothing is there; of the chain, the key alone, and the next start asks a
+    /// chain for that key. Temporary files a cut left, half written, are replaced.
+    #[tokio::test]
+    async fn a_pair_cut_while_it_is_made_is_finished_at_the_next_start() {
+        let ca = Ca::generate().unwrap();
+        for role in [ServerRole::Controller, ServerRole::Api] {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            let (chain, key) = files(role);
+            let (asker, _) = signing(&ca, Some(now()));
+            let start = async || {
+                finish(d, role, &asker, now()).await?;
+                ServerCert::load_or_issue(d, role, &asker, now()).await
+            };
+            let tmp = |f: &str| d.join(format!("{f}.tmp"));
+            std::fs::create_dir(tmp(key)).unwrap();
+            assert!(start().await.is_err());
+            assert!(!d.join(key).exists() && !d.join(chain).exists());
+            std::fs::remove_dir(tmp(key)).unwrap();
+            std::fs::create_dir(tmp(chain)).unwrap();
+            assert!(start().await.is_err());
+            assert!(!d.join(chain).exists(), "a chain before its key");
+            let held = std::fs::read_to_string(d.join(key)).unwrap();
+            std::fs::remove_dir(tmp(chain)).unwrap();
+            for f in [key, chain] {
+                std::fs::write(tmp(f), "-----BEGIN").unwrap();
+            }
+            let made = start().await.unwrap();
+            assert_eq!(*made.key_pem, held, "another key");
+            made.slot().unwrap();
+        }
     }
 
     /// `src` without its comments, line by line: a line that starts with `//`, and the end of a

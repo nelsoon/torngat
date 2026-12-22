@@ -189,6 +189,16 @@ const WIDER: &[&str] = &[
     "platform/settings",
 ];
 
+/// S6-N6 (#144 S2-6e): every key the scheduling program may write, the serving program may too, so
+/// until S2-8, while the scheduling loops run in it on a socket of their own, its user can write
+/// nothing more for it.
+#[test]
+fn the_scheduling_caller_writes_nothing_the_serving_one_may_not() {
+    for w in SCHEDULING_WRITES.allowed {
+        assert!(SERVING_WRITES.holds_prefix(w), "{w}");
+    }
+}
+
 /// The lists by whole segments: a key next to a listed one with a longer last segment is not on
 /// it; a key under an exception is not either.
 #[test]
@@ -1620,6 +1630,58 @@ async fn a_handle_over_the_socket_takes_no_operations_of_its_own() {
     assert!(is_fake(&key.key));
     assert!(is_fake(&there.make_backup().await));
     drop(signing);
+    store.shutdown().await.unwrap();
+}
+
+/// #144 S2-6e, review round 1: describing itself to the scheduling program, whose list holds no
+/// certificate operation, is no refusal and logs none (it says that it does not sign); the
+/// operation asked for by that caller is refused, and logged.
+#[tokio::test]
+async fn a_description_is_no_refusal_and_a_refusal_is_logged() {
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Logged {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logged = Logged::default();
+    let writer = logged.clone();
+    // This test's runtime runs on this thread alone, its server included.
+    let _on = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let refusals = || {
+        let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        text.matches("a call outside the caller's list was refused")
+            .count()
+    };
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let here = Seam::scheduling(store.clone()).with_operations(std::sync::Arc::new(Signs));
+    let over = crate::testing::over_socket(
+        here.clone(),
+        std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),
+        std::sync::Arc::new(|_| None),
+        torngat_store::ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await;
+    assert!(!over.seam.client().unwrap().signs());
+    assert_eq!(refusals(), 0, "a description logged as a refusal");
+    assert!(matches!(
+        here.renews_certificates(),
+        Err(OpError::Store(StoreError::Refused(_)))
+    ));
+    assert_eq!(refusals(), 1);
+    drop(over);
     store.shutdown().await.unwrap();
 }
 

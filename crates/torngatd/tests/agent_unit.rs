@@ -86,7 +86,12 @@ fn the_agent_is_root_bounded_to_four_capabilities() {
         .iter()
         .flat_map(|v| v.split_whitespace())
         .collect();
-    for p in ["-/efi", "-/boot", "-/var/lib/torngat-controller"] {
+    for p in [
+        "-/efi",
+        "-/boot",
+        "-/var/lib/torngat-controller",
+        "-/var/lib/torngat-controller-serve",
+    ] {
         assert!(hidden.contains(&p), "{p}");
     }
 }

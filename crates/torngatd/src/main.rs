@@ -2398,6 +2398,7 @@ async fn run_void(
                 }),
             )
         };
+        certs::finish(&pki, ServerRole::Controller, &asker, now).await?;
         let cert =
             certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?;
         let tls = torngat_controller::TlsConfig {
@@ -3007,10 +3008,11 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 
 /// How long the controller program's stop (and the agent's, which shares it) may take before
 /// `torngatd` ends anyway. Its bounded parts: the seam's servers' `CALL_WITHIN` (30 s, #144
-/// S2-6d), then the store's two waits (for its files' holders to let go,
-/// `torngat_store::RELEASE_TIMEOUT`, then for their close, `CLOSE_TIMEOUT`: 60 s together), 90 s.
+/// S2-6d) and the second after which they cut a connection without a call, then the store's two
+/// waits (for its files' holders to let go, `torngat_store::RELEASE_TIMEOUT`, then for their
+/// close, `CLOSE_TIMEOUT`: 60 s together), 91 s.
 /// `systemctl stop torngat-controller`, which the agent's own stop may be waiting for, first waits
-/// for the serving program (its unit's `TimeoutStopSec=`, 8 s, #144 S2-6e): 98 s. The rest is the
+/// for the serving program (its unit's `TimeoutStopSec=`, 8 s, #144 S2-6e): 99 s. The rest is the
 /// room for what has no bound of its own: the peer listener's graceful close, Raft's stop (a disk
 /// frozen in one of its storage calls holds it) and running volume formats (seconds). So the store
 /// reports a slow close itself rather than being cut short by this limit (issue 397). Within the
@@ -4476,6 +4478,8 @@ mod tests {
         assert!(torngat_controller::STOP_GRACE < serve::STOP_LIMIT);
         assert!(serve::STOP_LIMIT + torngat_controller::STOP_GRACE < serving);
         assert!(serving + parts < STOP_LIMIT, "{serving:?} and {parts:?}");
+        // What the texts say (the constant's, docs/ARCHITECTURE.md, docs/SECURITY-NOTES.md).
+        assert_eq!(serving + parts, Duration::from_secs(99));
         for unit in [
             include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service"),
             include_str!(
@@ -5331,6 +5335,8 @@ mod tests {
         let handle = at("let seam = Seam::connected(client.clone());");
         let joins = at("let joins = torngat_controller::JoinService::new(seam);");
         let served = at("torngat_controller::serve_join(joins,");
+        // The passes to the leader leave from this member's address as it is known at each one.
+        assert!(serving.contains(".from(move || ours.own_address(&asked)"));
         assert!(handle < joins && joins < served);
         assert_eq!(serve.matches("JoinService::new(").count(), 1);
         assert!(
@@ -5359,6 +5365,16 @@ mod tests {
         ];
         assert!(loads.iter().all(|l| asker < *l));
         assert_eq!(services.matches("load_or_issue(").count(), 2);
+        // S6-N3: it says that it serves only with both pairs loaded and its listeners open.
+        let says = at("client.report_serving(");
+        for opened in [
+            at("api_listeners((at.api, at.api_tls),"),
+            at("torngat_controller::tls::listen(at.control,"),
+            at("torngat_controller::tls::listen(at.join,"),
+        ] {
+            assert!(loads.iter().all(|l| *l < opened) && opened < says);
+        }
+        assert_eq!(code.matches("report_serving(").count(), 1);
         assert!(services.contains("asker,"), "the renewer asks the same way");
         assert_eq!(services.matches("Asker::").count(), 1);
         // The controller program asks none but the pointing endpoint's (`run_void`).
@@ -5405,7 +5421,7 @@ mod tests {
         let at = |s: &str| services.find(s).expect(s);
         let temporary = at("let uploads = uploads(data).await?;");
         let source = at("current.read_from(");
-        let listeners = at("api_listener(");
+        let listeners = at("api_listeners(");
         let runs = at("torngat_controller::uploads::run(swept, uploads, every).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
         assert!(services.contains("let every = torngat_controller::uploads::UPLOADS_EVERY;"));

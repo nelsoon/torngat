@@ -880,7 +880,7 @@ impl v1::store_server::Store for Handler {
             node: self.0.seam.node().map(ToString::to_string),
             ca_certificate_pem: self.0.ca_certificate_pem.clone(),
             election_timeout_max_ms: millis(view.election_timeout_max()),
-            signs: self.0.seam.renews_certificates().is_ok(),
+            signs: self.0.seam.signs(),
             mode: self.0.program.mode.to_wire(),
             run: self.0.program.run.to_wire(),
             release: self.0.release.to_owned(),

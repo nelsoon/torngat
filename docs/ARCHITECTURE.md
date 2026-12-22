@@ -300,13 +300,14 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `Register` as a malformed node status. A restore or a recovery drops it. The node is told a
   removal forced only from the leader's stored start of its force (below, RR-6).
 - A controller stops (SIGINT or SIGTERM) in this order: its serving program (#144 S2-6e; systemd
-  stops it first, as its unit is ordered after the controller program's), whose API listeners stop,
-  then the control and join endpoints (`Stop`: listening sockets closed at once, calls in progress
-  given `STOP_GRACE`, 1 s), within 5 s and its unit's 8 s; then the controller program: the seam's
+  stops it first, as its unit is ordered after the controller program's), whose API listeners and
+  control and join endpoints stop together (`Stop`: listening sockets closed at once, requests and
+  calls in progress given `STOP_GRACE`, 1 s), within 5 s and its unit's 8 s; then the controller program: the seam's
   two servers (their calls and running writes given `CALL_WITHIN`, 30 s; a connection with no
   running call is cut after 1 s), then the peer listener and the store, within `STOP_LIMIT`
   (100 s; the agent's stop, which waits for both programs, has the same one) or until a second
-  signal. The bounded parts are the serving unit's 8 s, that grace and the store's two waits, 98 s
+  signal. The bounded parts are the serving unit's 8 s, that second, that grace and the store's two
+  waits (30 s each), 99 s
   (`the_stop_fits_in_the_units_stop_timeout`); the peer listener's graceful close and Raft's stop
   have no bound of their own. Then the program exits without dropping its runtime (`exit_now`), so
   the agent's tasks and the tools they run are left to systemd as before. A call that meets the

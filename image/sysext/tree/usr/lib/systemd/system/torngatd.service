@@ -123,9 +123,10 @@ ExecStartPre=+/usr/bin/install -d -m 2750 -o root -g torngat-meta /run/torngat-m
 ProtectHome=yes
 # The boot partition (on /efi when used) holds the boot loader, the UKIs and, on a node without a TPM,
 # the root's key: torngatd needs none of it. (An update of the host writes there through a command an
-# administrator runs, not from this service.) The controller's directory: not the agent's (a second
-# line of defence only, which CAP_SYS_ADMIN can undo; it hides only a directory there at the start).
-InaccessiblePaths=-/efi -/boot -/var/lib/torngat-controller
+# administrator runs, not from this service.) The controller's directory and its
+# serving program's: not the agent's (a second line of defence only, which CAP_SYS_ADMIN can undo;
+# it hides only a directory there at the start).
+InaccessiblePaths=-/efi -/boot -/var/lib/torngat-controller -/var/lib/torngat-controller-serve
 PrivateTmp=yes
 ProtectKernelTunables=yes
 # Except the network's (owner's decision Q160 a, a widening of ProtectKernelTunables): the agent

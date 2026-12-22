@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -546,6 +546,50 @@ fn the_serving_program_ends_when_its_controller_program_is_another_run() {
     let _controller = n.controller();
     n.wait_api(&mut serving);
     assert!(serving.running());
+}
+
+/// #144 S2-6e, review round 1: the serving program told to stop refuses new connections at once,
+/// answers the API's requests under way, then ends with 0; one that never comes to its end holds
+/// the stop no longer than the servers' grace.
+#[test]
+fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_api(&mut serving);
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let begun = |api: &str| {
+        let tcp = TcpStream::connect(api).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut tls = common::tls_over(tcp, &ca, Some(&KEY.0));
+        tls.write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n")
+            .unwrap();
+        tls
+    };
+    let mut requests = [begun(&n.api), begun(&n.api_tls)];
+    let _never_ends = begun(&n.api_tls);
+    // Read by the server.
+    std::thread::sleep(Duration::from_millis(500));
+    let stopped = Instant::now();
+    let pid = rustix::process::Pid::from_raw(i32::try_from(serving.0.id()).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    while TcpStream::connect(&n.api).is_ok() || TcpStream::connect(&n.api_tls).is_ok() {
+        assert!(stopped.elapsed() < Duration::from_millis(800), "accepting");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for tls in &mut requests {
+        tls.write_all(b"\r\n").unwrap();
+        let mut got = Vec::new();
+        let _ = tls.read_to_end(&mut got);
+        let got = String::from_utf8_lossy(&got).into_owned();
+        assert!(got.starts_with("HTTP/1.1 200 OK"), "{got:?}");
+    }
+    let status = serving.exit_within(Duration::from_secs(10));
+    assert!(status.success(), "{}", serving.stderr());
+    assert!(!serving.stderr().contains("the stop took too long"));
 }
 
 /// Q521 a (#144 S2-6e): a controller whose serving program is away does not report that it runs

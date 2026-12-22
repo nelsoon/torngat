@@ -2177,11 +2177,20 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
         .await
         .expect("the serving program outlived its controller program");
     assert_eq!(why, torngat_seam::client::Fault::NoServer.to_string());
-    drop(serving);
-    assert!(
-        api_get(&admin, at.api_tls, "/v1/version").await.is_none(),
-        "the API outlived the member"
-    );
+    // Then it stops, as `torngatd serve` does: its listeners stand until that stop and are closed
+    // by it, both (a process that ends would close them anyway: the stop itself is tested here).
+    for up in [at.api, at.api_tls] {
+        assert!(tokio::net::TcpStream::connect(up).await.is_ok(), "{up}");
+    }
+    tokio::time::timeout(crate::serve::STOP_LIMIT, serving.stop())
+        .await
+        .expect("the serving program's stop took too long");
+    for down in [at.api, at.api_tls] {
+        assert!(
+            tokio::net::TcpStream::connect(down).await.is_err(),
+            "the API outlived the member: {down}"
+        );
+    }
     leader.stop().await;
 }
 

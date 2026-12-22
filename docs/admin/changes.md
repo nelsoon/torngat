@@ -38,7 +38,8 @@ node; without them no update can be made.
   option of both: give the same one to both.
 - Its files are in `/var/lib/torngat-controller-serve`: `tls/` (the certificates of the API and the endpoints, with their
   keys) and `uploads/`. At its first start it makes both certificates anew, for new keys, signed by the same cluster CA:
-  clients and nodes notice nothing. `torngatd init` and `torngatd restore` make none any more.
+  clients and nodes notice nothing. `torngatd init` and `torngatd restore` make none any more: a restore in place
+  keeps the ones of the machine ([how to replace them](backup.md)).
 - On a node updated in place, the old files stay where they were and nothing reads them: `pki/api.pem`, `pki/api.key`,
   `pki/controller.pem`, `pki/controller.key` and `uploads/` in `/var/lib/torngat-controller`. Remove them by hand if you
   want, **but no other file of `pki/`, which holds the cluster's CA key**; leave `pki/controller.*` on a

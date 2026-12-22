@@ -632,7 +632,7 @@ async fn until(done: impl Fn() -> bool) {
 /// liveness source ([`Heard::since`]); `None` while either cannot tell. The reachability pass
 /// counts its minute from it, and the placement hold its time: a source that opened after the lead
 /// only delays both.
-pub(crate) fn listening_since(led: Option<Instant>, heard: Option<Instant>) -> Option<Instant> {
+pub fn listening_since(led: Option<Instant>, heard: Option<Instant>) -> Option<Instant> {
     Some(led?.max(heard?))
 }
 
@@ -1155,7 +1155,7 @@ impl Stop {
     }
 
     /// Returns once the stop is requested.
-    async fn requested(mut self) {
+    pub async fn requested(mut self) {
         if self.0.wait_for(|stop| *stop).await.is_err() {
             std::future::pending::<()>().await;
         }
