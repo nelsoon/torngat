@@ -180,10 +180,11 @@ pub enum OfflineError {
     /// The node named is not a voter in every membership the store holds.
     #[error("member {0} is not a voter in every membership the store holds")]
     NotAVoter(NodeId),
-    /// The state machine applied an entry above the log's last one, at a higher index (a log
-    /// entry lost in a crash after its commit was applied). Raft repairs it at its next start (it
-    /// purges the log up to the applied entry); started once with no network and stopped, the
-    /// store can be read again.
+    /// The state machine applied an entry above the log's last one, at a higher index: a stop
+    /// between the install of a leader's snapshot and the purge of the log, or a log entry lost
+    /// in a crash after its commit was applied (and before it was flushed here, so never
+    /// acknowledged to the leader). Raft repairs it at its next start (it purges the log up to
+    /// the applied entry); started once with no network and stopped, the store can be read again.
     #[error(
         "the state machine applied {applied}, past the log's last entry {last}: start the store \
          once with no network so that Raft repairs its log, then read it again"
@@ -347,6 +348,19 @@ pub async fn summary(dir: &Path) -> Result<Summary, OfflineError> {
     let read = opened.read().await;
     opened.close().await;
     Ok(read?.summary)
+}
+
+/// The last entry covered by the snapshot stored in the stopped store in `dir` (`None`: it holds
+/// no snapshot). For tests: it tells a store stopped between the install of a leader's snapshot
+/// and the purge of its log (its applied entry is this one) from a log that lost entries.
+#[cfg(feature = "test-util")]
+pub async fn stored_snapshot(dir: &Path) -> io::Result<Option<LogPosition>> {
+    let mut sm = StateMachine::open(dir.join("sm"))?;
+    let released = sm.released();
+    let snapshot = sm.get_current_snapshot().await;
+    drop(sm);
+    let _ = released.await;
+    Ok(snapshot?.and_then(|s| s.meta.last_log_id.as_ref().map(LogPosition::from)))
 }
 
 /// What [`force_single_voter`] wrote, or found already written.

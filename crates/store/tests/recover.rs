@@ -17,7 +17,7 @@ use torngat_store::nonet::NoNetwork;
 use torngat_store::testnet::TestNet;
 use torngat_store::{
     Forced, HeldMembership, Key, LogPosition, NodeId, OfflineError, Precondition, Store,
-    StoredVote, Summary, TypeConfig, default_config, force_single_voter, summary,
+    StoredVote, Summary, TypeConfig, default_config, force_single_voter, stored_snapshot, summary,
 };
 mod common;
 
@@ -903,6 +903,8 @@ async fn forcing_is_refused_when_the_log_is_behind_its_state_machine() {
     copy_dir(&older.path().join("log"), &copy.path().join("log"));
     let seen = summary(copy.path()).await.unwrap();
     assert!(seen.applied.unwrap().index > seen.last_log.unwrap().index);
+    // Entries lost from the log, not a snapshot's: what the store simulation tells apart.
+    assert_ne!(stored_snapshot(copy.path()).await.unwrap(), seen.applied);
     let log = files(&copy.path().join("log"));
     let res = force_single_voter(
         copy.path(),
@@ -917,6 +919,102 @@ async fn forcing_is_refused_when_the_log_is_behind_its_state_machine() {
     );
     assert_eq!(summary(copy.path()).await.unwrap(), seen);
     assert!(files(&copy.path().join("log")) == log, "the log changed");
+}
+
+/// A replica stopped (gracefully) between the install of the leader's snapshot and the purge of
+/// its log has applied past its log's last entry. Nothing is lost: the snapshot covers it. An
+/// ordinary start repairs it and it follows again; its copy is refused by the forced write until
+/// one start with no network, as the recovery command makes, repaired it, and then leads with
+/// everything the snapshot held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_stopped_before_its_log_was_purged_is_repaired_by_a_start() {
+    let net = TestNet::default();
+    let dirs = dirs();
+    let stores = three(&net, &dirs).await;
+    let (leader, survivor, other) = roles(&stores).await;
+    let (l, s) = (of(&stores, leader), of(&stores, survivor));
+    let wait = |s: &Store| s.raft().wait(Some(Duration::from_secs(15)));
+
+    // The survivor's state machine stalls on a committed entry, so the snapshot it gets next waits
+    // behind it, and the purge of its log behind the snapshot.
+    s.stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    let first = l
+        .put(key("first"), vec![9], Precondition::None)
+        .await
+        .unwrap();
+    wait(s)
+        .metrics(
+            |m| m.local_committed.map(|l| l.index) >= Some(first),
+            "committed",
+        )
+        .await
+        .unwrap();
+    net.isolate(survivor);
+    let mut last = 0;
+    for i in 0..5 {
+        last = l
+            .put(key(&format!("k{i}")), vec![i], Precondition::None)
+            .await
+            .unwrap();
+    }
+    let id = log_id(term_of(l), leader, last);
+    for s in [l, of(&stores, other)] {
+        applied(&[s], last).await;
+        s.raft().trigger().snapshot().await.unwrap();
+        wait(s).snapshot(id, "snapshot").await.unwrap();
+        s.raft().trigger().purge_log(last).await.unwrap();
+        wait(s).purged(Some(id), "purged").await.unwrap();
+    }
+    net.heal();
+    // Taken, not installed yet; the stop lets the state machine end what it was given.
+    holds(s, last).await;
+    net.unregister(survivor);
+    s.shutdown().await.unwrap();
+
+    let dir = dirs[survivor as usize - 1].path();
+    let copy = copy_of(dir);
+    let seen = summary(copy.path()).await.unwrap();
+    let ends = seen.last_log.unwrap();
+    assert!(ends.index < last, "its log was not purged: {seen:?}");
+    assert_eq!(seen.applied.map(|a| a.index), Some(last));
+    assert_eq!(stored_snapshot(copy.path()).await.unwrap(), seen.applied);
+    let res = force_single_voter(copy.path(), survivor, ends, seen.vote.unwrap()).await;
+    assert!(
+        matches!(res, Err(OfflineError::LogBehindApplied { .. })),
+        "{res:?}"
+    );
+
+    // The copy: one start with no network, then forced.
+    let started = Store::open(copy.path(), survivor, default_config(), NoNetwork)
+        .await
+        .unwrap();
+    started.shutdown().await.unwrap();
+    let (repaired, forced) = force(copy.path(), survivor).await;
+    assert_eq!(repaired.applied, seen.applied);
+    assert_eq!(repaired.last_log, seen.applied);
+    let c = open_alone(copy.path(), survivor).await;
+    leads_alone(&c, survivor, &forced).await;
+    // The original: an ordinary start in its cluster.
+    let s = open(&net, dir, survivor).await;
+    let r = l
+        .put(key("later"), vec![7], Precondition::None)
+        .await
+        .unwrap();
+    applied(&[&s], r).await;
+    for s in [&c, &s] {
+        let rows: Vec<_> = s.local_dump().unwrap();
+        let value = |name: &str| {
+            let v = rows.iter().find(|(k, _)| *k == key(name));
+            v.map(|(_, v)| v.value.clone())
+        };
+        assert_eq!(value("first"), Some(vec![9]));
+        for i in 0..5 {
+            assert_eq!(value(&format!("k{i}")), Some(vec![i]));
+        }
+        s.shutdown().await.unwrap();
+    }
+    stop(&stores).await;
 }
 
 /// Row 11: after the forced start the store grows again: a new member is added as a learner and

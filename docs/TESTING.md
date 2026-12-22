@@ -494,7 +494,12 @@ Each seed also recovers from the loss of a majority (#234), once the clients and
 done and before the heal (the cuts still in place): every node is stopped; a voter of the latest
 membership is drawn (then the next ones in turn, until one is a voter in every membership its copy
 holds and that copy holds at least 2 voters in all) and its directory copied; the copy is forced to be the only voter
-(`torngat_store::force_single_voter`) and started alone with no network. It must lead at once, be
+(`torngat_store::force_single_voter`) and started alone with no network. A voter stopped between the
+install of the leader's snapshot and the purge of its log has applied past its log's last entry, and
+forcing its copy is refused: the copy is then started once with no network and stopped, as the
+recovery command always does first, must hold what it had applied, and is forced (the seed's summary
+line says `repaired: true`). The seed fails if such a log's end is not explained by the copy's stored
+snapshot: a node stopped gracefully loses no log entry. The forced copy must lead at once, be
 the only voter of its committed membership and take a write (one that answers `Unavailable`, an
 unknown outcome at the clients' bound, counts only once the copy applies it, with its value, within
 the 60 s of virtual time the copy had to lead: a loaded disk turns slow fsyncs into virtual time,
