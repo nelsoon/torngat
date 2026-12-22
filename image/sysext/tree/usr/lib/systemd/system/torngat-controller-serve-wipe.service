@@ -31,6 +31,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 PrivateDevices=yes
 PrivateTmp=yes
+# No shared memory nor message queue of the host's (#144 S2-8d): see
+# torngat-controller-schedule.service.
+PrivateIPC=yes
 PrivateNetwork=yes
 ProtectSystem=strict
 # /run read-only (see torngat-controller-serve.service).
@@ -51,4 +54,4 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_UNIX
-InaccessiblePaths=-/var/lib/torngat-controller -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot
+InaccessiblePaths=-/var/lib/torngat-controller -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

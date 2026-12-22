@@ -189,9 +189,9 @@ const WIDER: &[&str] = &[
     "platform/settings",
 ];
 
-/// S6-N6 (#144 S2-6e): every key the scheduling program may write, the serving program may too, so
-/// until S2-8, while the scheduling loops run in it on a socket of their own, its user can write
-/// nothing more for it.
+/// S6-N6 (#144 S2-6e): every key the scheduling program may write, the serving program may too: a
+/// serving program that is taken over writes nothing more if it reaches the scheduling caller's
+/// calls as well.
 #[test]
 fn the_scheduling_caller_writes_nothing_the_serving_one_may_not() {
     for w in SCHEDULING_WRITES.allowed {

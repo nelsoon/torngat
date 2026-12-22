@@ -1256,8 +1256,8 @@ pub struct NodeStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerStatus {
     pub state: SchedulerRunState,
-    /// With `paused`: why ([`SCHEDULER_STORE_UNANSWERED`], [`SCHEDULER_WAITING_FOR_NODES`]). A
-    /// lowercase token, so that one a later release adds reads here too.
+    /// With `paused`: why ([`SCHEDULER_STORE_UNANSWERED`], [`SCHEDULER_WAITING_FOR_NODES`],
+    /// [`SCHEDULER_NOT_RUNNING`]). A lowercase token, so that one a later release adds reads here too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// With `paused`: since when, on the clock of the controller that leads.
@@ -1298,8 +1298,13 @@ impl SchedulerRunState {
 pub const SCHEDULER_STORE_UNANSWERED: &str = "store_unanswered";
 
 /// `status.scheduler.reason`: a new lead waits, at most 20 s, for the nodes that take instances
-/// to be heard before it places, so that it does not place everything on the first nodes back.
+/// to be heard before it places, so that it does not place everything on the first nodes back. Also
+/// for as long as the controller cannot tell which nodes it hears.
 pub const SCHEDULER_WAITING_FOR_NODES: &str = "waiting_for_nodes";
+
+/// `status.scheduler.reason` (#144 S2-8c): the controller that leads has had no scheduling program
+/// for 5 s or more: nothing is placed, and no delete finishes, until it is back.
+pub const SCHEDULER_NOT_RUNNING: &str = "scheduler_not_running";
 
 /// `status.reachability` (#167 PR 7): whether the leader hears the node, as it last changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3572,6 +3577,14 @@ mod tests {
             (SCHEDULER_STORE_UNANSWERED, SCHEDULER_WAITING_FOR_NODES),
             ("store_unanswered", "waiting_for_nodes")
         );
+        // #144 S2-8c: a reason added; the previous release reads it as it comes (`reason` is a
+        // string there too).
+        let text =
+            r#"{"state":"paused","reason":"scheduler_not_running","since":"2026-12-14T10:00:00Z"}"#;
+        let away: SchedulerStatus = serde_json::from_str(text)?;
+        assert_eq!(away.reason.as_deref(), Some(SCHEDULER_NOT_RUNNING));
+        assert_eq!(away.since, Some(since));
+        assert_eq!(serde_json::to_string(&away)?, text);
         let later: SchedulerStatus = serde_json::from_str(
             r#"{"state":"resting","reason":"a_later_reason","more":{"x":1}}"#,
         )?;

@@ -4,7 +4,7 @@
 //! Step 2 splits the controller: the store and the keys stay in the controller program; the API,
 //! the control and join endpoints and the node index are the serving program's (`torngatd serve`,
 //! a process of its own since S2-6e); the leader's passes over resources go to the scheduling
-//! program (`torngatd schedule`, S2-8: until then the serving program runs them, over a socket of
+//! program (`torngatd schedule`, a process of its own since S2-8c, over a socket of
 //! their own). The two reach the store only through the controller program, each under a list of
 //! the key prefixes it may read and write, and the keys only through named operations. Since S2-2
 //! the serving code reaches the store through its handle, `torngat_seam::Seam`, whose calls are
@@ -34,7 +34,9 @@
 //!   names no store, and calls no `raft()` and no `local_` read, only its handle
 //!   (`the_scheduling_side_calls_no_store_but_through_the_seam`); its keys are on the scheduling
 //!   caller's lists (`the_scheduling_side_s_keys_are_on_the_seam_s_lists`); its files name no key,
-//!   no CA and no link (`the_scheduling_side_names_no_key_no_ca_and_no_link`); and the scheduling
+//!   no CA and no link (`the_scheduling_side_names_no_key_no_ca_and_no_link`) and, since S2-8c, no
+//!   listener, no upload and no TCP
+//!   (`the_scheduling_program_names_no_listener_no_upload_and_no_tcp`); and the scheduling
 //!   round and the controller's own loop have one side each (`each_round_has_one_side`).
 //!
 //! The boundary of each side is its handle's checks at run time, not this scan: the scan is
@@ -165,8 +167,7 @@ const SIDES: &[(&str, &[Side])] = &[
         &[Op("Volume.DestroyKey")],
     ),
     // The daemon by file (start-up, the controllers' meeting, the offline commands' controller
-    // half, recovery, the backup), so that a new file there, `schedule` (S2-8) among them, fails
-    // until it is given a side.
+    // half, recovery, the backup), so that a new file there fails until it is given a side.
     ("crates/torngatd/src/backup.rs", &[Controller]),
     // The server certificates (#144 Q364 c): the serving program's, which asks
     // `Server.Certificate` on its handle (and `run_void`'s, on the function itself).
@@ -2436,6 +2437,76 @@ fn the_scheduling_side_calls_no_store_but_through_the_seam() {
     }
 }
 
+/// Files of the scheduling side that make no store call, so that [`SIDES`] cannot list them: the
+/// names scans of the scheduling side read them beside the paths of [`SIDES`] with that side. Each
+/// must exist and have no path of [`SIDES`] of its own.
+const SCHEDULING_FILES_WITHOUT_SITES: &[&str] = &[
+    // The scheduling program's start (#144 S2-8c).
+    "crates/torngatd/src/schedule.rs",
+];
+
+/// Whether the names scans read `p` as a file of the scheduling side.
+fn is_scheduling(p: &str) -> bool {
+    SCHEDULING_FILES_WITHOUT_SITES.contains(&p)
+        || path_of(p).is_some_and(|(_, s)| s.contains(&Scheduling))
+}
+
+/// The words of `t` (code without comments and tests) that name a listener, TCP or UDP, an HTTP or
+/// gRPC server, or uploads.
+fn names_a_listener_tcp_or_an_upload(t: &[Tok]) -> BTreeSet<&'static str> {
+    const WORDS: &[&str] = &[
+        "TcpListener",
+        "TcpStream",
+        "TcpSocket",
+        "UdpSocket",
+        "UnixListener",
+        "TcpIncoming",
+        "bind",
+        "bind_named",
+        "axum",
+        "hyper",
+        "reqwest",
+        "Uploads",
+        "torngat_uploads",
+    ];
+    let named = |x: &Tok| match x {
+        Tok::Ident(w) => WORDS.iter().find(|k| **k == w.as_str()).copied(),
+        _ => None,
+    };
+    t.iter().filter_map(named).collect()
+}
+
+/// S8-N1 (#144 S2-8c): the files of the scheduling side, the program's start among them, name no
+/// listener, no TCP and no upload ([`names_a_listener_tcp_or_an_upload`]). A source check: the
+/// boundary is the unit's sandbox (`the_scheduling_unit_has_no_network_no_state_and_no_capability`).
+#[test]
+fn the_scheduling_program_names_no_listener_no_upload_and_no_tcp() {
+    let files = read_files(&root());
+    for f in SCHEDULING_FILES_WITHOUT_SITES {
+        assert!(path_of(f).is_none(), "{f} has a path of SIDES");
+        assert!(files.iter().any(|x| x.path == *f), "{f} is not read");
+    }
+    let found: Vec<_> = files
+        .iter()
+        .filter(|f| is_scheduling(&f.path))
+        .flat_map(|f| {
+            let words = names_a_listener_tcp_or_an_upload(&f.toks).into_iter();
+            words.map(|w| (f.path.clone(), w))
+        })
+        .collect();
+    assert!(found.is_empty(), "{found:?}");
+    // The matcher sees them, in the serving program's start and as written.
+    let serve = files
+        .iter()
+        .find(|f| f.path == "crates/torngatd/src/serve.rs")
+        .unwrap();
+    assert!(names_a_listener_tcp_or_an_upload(&serve.toks).contains("Uploads"));
+    let seen = names_a_listener_tcp_or_an_upload(&lex(
+        "tokio::net::TcpListener::bind(a); x.unbind(); \"TcpStream\"; upload(1)",
+    ));
+    assert_eq!(seen, ["TcpListener", "bind"].into());
+}
+
 /// The words of `t` (code without comments and tests) that name a key, the CA or a link: the
 /// platform key (`platform_key`, `PlatformKey`), the keys, PKI, attestation and boot trust crates
 /// (`torngat_keys`, `torngat_pki`, `torngat_attest`, `torngat_boottrust`), the controller's key
@@ -2492,9 +2563,8 @@ fn names_a_key_a_ca_or_a_link(t: &[Tok]) -> BTreeSet<&'static str> {
 #[test]
 fn the_scheduling_side_names_no_key_no_ca_and_no_link() {
     let files = read_files(&root());
-    let scheduling = |p: &str| path_of(p).is_some_and(|(_, s)| s.contains(&Scheduling));
-    let checked: Vec<_> = files.iter().filter(|f| scheduling(&f.path)).collect();
-    assert!(checked.len() >= 11, "{} scheduling files", checked.len());
+    let checked: Vec<_> = files.iter().filter(|f| is_scheduling(&f.path)).collect();
+    assert!(checked.len() >= 12, "{} scheduling files", checked.len());
     let found: Vec<_> = checked
         .iter()
         .flat_map(|f| {
