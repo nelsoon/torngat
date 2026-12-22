@@ -1,6 +1,7 @@
 //! Generated gRPC code for the internal control protocol (`proto/control.proto`), the protocol
-//! between members (`proto/peer.proto`) and the seam between a controller's programs on one
-//! machine (`proto/seam.proto`, [`seam`]).
+//! between members (`proto/peer.proto`), the seam between a controller's programs on one
+//! machine (`proto/seam.proto`, [`seam`]) and the liveness stream between two of them
+//! (`proto/heard.proto`, [`heard`]).
 
 #![allow(
     missing_debug_implementations,
@@ -13,6 +14,7 @@
 pub const API_VERSION: &str = "v1alpha1";
 
 pub mod codec;
+pub mod heard;
 pub mod http2;
 pub mod protocol;
 pub mod seam;

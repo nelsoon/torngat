@@ -679,22 +679,35 @@ fn node_name(raw: &str) -> Res<Name> {
     Name::new(raw).map_err(|e| format!("invalid node name {raw:?}: {e}").into())
 }
 
-/// Holds `data`, the node's state directory, for as long as the file returned is open: an
+/// A directory held by [`hold`], let go when dropped. Unlocked, not only closed: a process started
+/// by another thread holds a copy of the descriptor, and the `flock` with it, until it executes its
+/// program, so a directory only closed could still be found busy just after (#139).
+#[derive(Debug)]
+struct Held(std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Nothing to do on an error: the close lets it go.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Holds `data`, the node's state directory, for as long as the [`Held`] returned lives: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
 /// with the process), the node halves of the offline commands ([`offline::node_half`]) take before
 /// they read or change anything, and `join`, `init` and `restore` before they make or write a key
 /// (#227, through [`hold_fresh`]); the controller program and the controller halves take the
 /// controller's directory the same way ([`hold_controller_dir`]). Refused with [`Busy`] while
 /// another process holds it, as [`hold`] and [`hold_fresh`] are.
-fn hold_state(data: &Path) -> Res<std::fs::File> {
+fn hold_state(data: &Path) -> Res<Held> {
     hold(data, STOP_FIRST)
 }
 
 /// [`hold_state`], refused with a [`Busy`] that says `busy`.
-fn hold(data: &Path, busy: &'static str) -> Res<std::fs::File> {
+fn hold(data: &Path, busy: &'static str) -> Res<Held> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
     match dir.try_lock() {
-        Ok(()) => Ok(dir),
+        Ok(()) => Ok(Held(dir)),
         Err(std::fs::TryLockError::WouldBlock) => Err(Box::new(Busy(data.to_path_buf(), busy))),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", data.display()).into()),
     }
@@ -703,7 +716,7 @@ fn hold(data: &Path, busy: &'static str) -> Res<std::fs::File> {
 /// [`hold`], then `fresh` (the command's check for a node already there) again under it: a
 /// `join`, `init` or `restore` may have set up the node between the command's first check and
 /// the lock (#227). The directory is let go when `fresh` refuses.
-fn hold_fresh(data: &Path, busy: &'static str, fresh: fn(&Path) -> Res<()>) -> Res<std::fs::File> {
+fn hold_fresh(data: &Path, busy: &'static str, fresh: fn(&Path) -> Res<()>) -> Res<Held> {
     let held = hold(data, busy)?;
     #[cfg(test)]
     if let Some(meanwhile) = tests::SET_UP_MEANWHILE.take() {
@@ -730,7 +743,7 @@ fn fresh_node_or_busy(data: &Path) -> Res<()> {
 }
 
 /// [`hold`] for the controller program's directory ([`controller_dir`]), which no join takes.
-fn hold_controller_dir(cdata: &Path) -> Res<std::fs::File> {
+fn hold_controller_dir(cdata: &Path) -> Res<Held> {
     hold(cdata, STOP_CONTROLLER)
 }
 
@@ -3519,6 +3532,19 @@ mod tests {
     /// [`hold_fresh`].
     pub(crate) fn set_up_ran() -> bool {
         SET_UP_MEANWHILE.with_borrow(Option::is_none)
+    }
+
+    /// #139: a directory let go is free at once, also while another copy of its descriptor is open,
+    /// as a process just started by another thread has until it executes its program.
+    #[test]
+    fn a_directory_let_go_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = hold_state(dir.path()).unwrap();
+        let copy = held.0.try_clone().unwrap();
+        assert!(hold_state(dir.path()).is_err(), "held");
+        drop(held);
+        drop(hold_state(dir.path()).unwrap());
+        drop(copy);
     }
 
     /// [`hold_fresh`] on a half-set-up directory (`identity/` and no `node.json`), which a check

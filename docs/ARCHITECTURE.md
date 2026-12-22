@@ -748,7 +748,9 @@ the lead, or for 20 s, the agent's longest wait between connection attempts (`PL
 confirmation and the opening of the liveness source the scheduling code reads (`Heard::since`,
 `listening_since`, #144 S2-4c): in one process the table's making, never later than a lead, so
 nothing changes; a source that opened again later starts the hold again, and one that cannot
-tell holds it. Meanwhile it is paused with the reason
+tell holds it. Since S2-8a the hold has one form of that rule: an opening later than the hold's
+start restarts it whenever it is read, at the lead's first confirmation too (the hold no longer
+keeps the opening it saw then). Meanwhile it is paused with the reason
 `waiting_for_nodes`; the hold is over for the rest of the lead once it ends. The same pass
 completes the operations of instances that reached their state, from its view (which keeps them
 as due), up to 256 a pass, 64 in flight in a window of their own beside the placements' (whose
@@ -1683,7 +1685,33 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   key record is missing by clearing `formatted` and `format_started` in the volume's record; it
   cannot write a key record or a tombstone. The operation has no limit of its own on calls.
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
-  heard, every 500 ms, on a socket of its own (Q311 a).
+  heard, every 500 ms, on a socket of its own (Q311 a). The contract is built (S2-8a; nothing
+  runs it before S2-8b and S2-8c): `heard.proto` (package `torngat.heard.v1`, its own protocol
+  number 1, `heard.proto.hashes`, known answers), one call both ways, `Heard.Listen`. The
+  serving program binds `heard.sock` with the seam's own socket code (`Socket::bind_named`, the
+  accept loop `Socket::admit`: the directory's owner, group and mode checked, the scheduling
+  user alone admitted by the kernel's credentials before a byte is read) and serves its table
+  (`torngat_seam::heard::Server`, `Liveness` as a `heard::Table`: the nodes counted after a
+  mark): `opening`, the whole table, `opened`, then a batch every 500 ms, also an empty one. Its
+  times are stamps of the host's monotonic clock (`CLOCK_MONOTONIC`, which `Instant` reads on
+  Linux), so an instant means the same to both programs. The protocol number and the release
+  are matched before the body (`FAILED_PRECONDITION`, and the client's program ends); a newer
+  call replaces the older (`ABORTED`, its client ends); a message the transport does not take in
+  5 s ends the call (the client's windows are 64 KiB). Up the same call the scheduling program
+  sends its scheduler's state after each `opened` and at each change, at most ten a second; the
+  serving program checks it as input (a lowercase token of at most 64 characters, a time not
+  before 1970 nor more than 5 s ahead of its clock; else dropped and warned once a minute), ends
+  the call past 20 a second, and shows what passed in its `SchedulerStatusHandle` while the call
+  lives and until a newer call attaches (Q524 a).
+  The client (`torngat_seam::heard::Listener`, the `Streamed` source of `Heard` in the
+  controller crate) cannot tell (`since` `None`, no node heard) without a call or before its
+  `opened`; at `opened` it takes the table whole and its opening is that moment on its own
+  clock, later after every gap; a batch sent more than 2 s before it is read, a batch sent or a
+  node heard more than 100 ms ahead of its clock, a table of more than 65,536 nodes, or 2 s
+  without a message, breaks the call, and it calls again (100 ms to 2 s apart). Once its last
+  message is more than 2 s old it cannot tell, also before its reader runs. The reachability
+  pass counts from the later of its caller's time and the source's opening when it starts, reads
+  each node's time before the source's opening, and ends once that opening is later.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
   scheduling program: systemd restarts it, and the node's status and the log show the fault
