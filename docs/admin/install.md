@@ -128,9 +128,10 @@ The control and join ports are exposed in the same way.
 
 Both listeners present the API's certificate, `/var/lib/torngat-controller-serve/tls/api.pem` (for `tls/api.key`), signed
 by the cluster's CA at the serving program's first start. It is issued for the name `api.torngat`, which clients check whatever address they
-connect to. The controller renews it like its other certificates ([certificates](nodes.md#certificates)). If only one
-of the two files is there, or one is damaged, the serving program does not start and its log names the file: it never serves
-the API without TLS. Remove the one that is there for a new pair to be made.
+connect to. The controller renews it like its other certificates ([certificates](nodes.md#certificates)). A key without
+its certificate gets one at the next start. If the certificate is there without its key, or a file is damaged, the
+serving program does not start and its log names the file: it never serves the API without TLS. Remove the file it names
+for a new pair to be made (if both are there, remove both).
 
 On a controller set up with a version before the API had TLS, the first start of this version:
 
