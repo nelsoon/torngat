@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 /// A file as a message names it. One the user gave is named by the option it was given to, never
 /// by its path: what was given there could be key text pasted by mistake, which is never printed.
@@ -271,11 +273,26 @@ pub const MEMBERS: Columns = Columns {
     },
 };
 
+/// How long after the keys were given (`keys_sent`) `member list` waits for the node's report
+/// before it advises to take the role away. A normal promotion measured in the lab was a voter up
+/// to about 140 s after the role was given (#629); the keys are sent within that time, so 3 minutes
+/// after them is clearly longer than a whole one.
+const KEYS_REPORT_LIMIT: time::Duration = time::Duration::minutes(3);
+
+/// Whether the keys `keys_sent` says were given [`KEYS_REPORT_LIMIT`] or longer before `now`. A
+/// time that cannot be read is not: the advice stops a promotion that works.
+fn keys_report_overdue(keys_sent: &Value, now: OffsetDateTime) -> bool {
+    keys_sent
+        .as_str()
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .is_some_and(|sent| now - sent >= KEYS_REPORT_LIMIT)
+}
+
 /// What goes with the member list: how many voters there are and how many may be down (with a
 /// warning at exactly 2, which tolerate none), what each
 /// controller member that does not vote waits for, why the Raft columns are empty (not the
 /// leader), and records that cannot be read.
-pub fn member_notes(v: &Value) -> Vec<String> {
+pub fn member_notes(v: &Value, now: OffsetDateTime) -> Vec<String> {
     let mut notes = Vec::new();
     let voters = v
         .pointer("/members")
@@ -310,15 +327,22 @@ pub fn member_notes(v: &Value) -> Vec<String> {
     {
         let waits = match m.pointer("/state").and_then(Value::as_str) {
             Some("adding") => "waits to be added to the store's Raft group as a learner",
-            Some("learner") if m.pointer("/keys_sent").is_some() => {
-                "was given the keys a leader needs and its node has not reported that it holds \
-                 them: look at the node's log; if they never arrived there, take the role \
-                 controller away and give it again (a new membership, which takes them once)"
-            }
-            Some("learner") => {
-                "waits for the keys a leader needs (given once it caught up and its boot is \
-                 proved), then for its node to report that it holds them"
-            }
+            Some("learner") => match m.pointer("/keys_sent") {
+                Some(sent) if keys_report_overdue(sent, now) => {
+                    "was given the keys a leader needs more than 3 minutes ago and its node has \
+                     not reported that it holds them: look at the node's log; if they never \
+                     arrived there, take the role controller away and give it again (a new \
+                     membership, which takes them once)"
+                }
+                Some(_) => {
+                    "was given the keys a leader needs and its node has not yet reported that it \
+                     holds them: the promotion is under way and nothing has to be done"
+                }
+                None => {
+                    "waits for the keys a leader needs (given once it caught up and its boot is \
+                     proved), then for its node to report that it holds them"
+                }
+            },
             Some("ready") => {
                 "holds the keys a leader needs and waits to be made a voter: its node must run the \
                  controller's services (it restarts to do so), a release at least the cluster \
@@ -915,6 +939,40 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), v);
     }
 
+    /// 2027-01-01T00:00:00Z, the clock of the notes' tests.
+    fn new_year() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_798_761_600).unwrap()
+    }
+
+    /// A controller whose node has not reported the keys it was given: under way until
+    /// [`KEYS_REPORT_LIMIT`] after they were given, the advice from then on (#629).
+    #[test]
+    fn keys_not_reported_yet() {
+        let v = json!({"members": [{"id": 4, "node": "c4", "kind": "controller",
+            "state": "learner", "keys_sent": "2027-01-01T00:00:00Z"}]});
+        let said = |seconds: i64| {
+            let notes = member_notes(&v, new_year() + time::Duration::seconds(seconds));
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            notes[0].clone()
+        };
+        // From a clock behind the controller's, through a normal promotion, to the limit.
+        for seconds in [-60, 0, 140, 179] {
+            let note = said(seconds);
+            assert!(
+                note.contains("under way and nothing has to be done"),
+                "{seconds}: {note}"
+            );
+            assert!(!note.contains("away"), "{seconds}: {note}");
+        }
+        for seconds in [180, 3600] {
+            let note = said(seconds);
+            assert!(
+                note.contains("take the role controller away and give it again"),
+                "{seconds}: {note}"
+            );
+        }
+    }
+
     /// The member list's table: Raft's columns as given, `-` when not known; the notes that go with
     /// it, cleaned for the terminal.
     #[test]
@@ -937,13 +995,13 @@ mod tests {
         let v = json!({"members": [], "raft_note": "not the leader\u{1b}[31m",
             "unreadable": [9, 12]});
         assert_eq!(
-            member_notes(&v),
+            member_notes(&v, new_year()),
             [
                 "not the leader^[[31m",
                 "member records that cannot be read: 9, 12"
             ]
         );
-        assert!(member_notes(&json!({"members": []})).is_empty());
+        assert!(member_notes(&json!({"members": []}), new_year()).is_empty());
         // How many voters may be down: the store works while a majority answers.
         let voter =
             |id: u64| json!({"id": id, "node": "c", "kind": "controller", "state": "voter"});
@@ -966,7 +1024,7 @@ mod tests {
             ),
         ] {
             let v = json!({"members": (1..=n).map(voter).collect::<Vec<_>>()});
-            let notes = member_notes(&v);
+            let notes = member_notes(&v, new_year());
             assert_eq!(notes[0], said);
             // Exactly 2 voters: a warning that losing one needs a restore; never otherwise.
             if n == 2 {
@@ -989,7 +1047,7 @@ mod tests {
         given["keys_sent"] = json!("2026-01-02T00:00:00Z");
         let v = json!({"members": [at("voter"), at("removing"), learner.clone(), at("adding"),
             at("learner"), given, at("ready")]});
-        let notes = member_notes(&v);
+        let notes = member_notes(&v, new_year());
         assert_eq!(notes.len(), 5, "{notes:?}");
         assert!(notes[0].starts_with("1 voter:"));
         assert!(notes[1].starts_with("member 4 (c4), a controller: waits to be added"));
@@ -1034,7 +1092,7 @@ mod tests {
             ),
             (None, "its node: nothing known"),
         ] {
-            let notes = member_notes(&json!({"members": [removed(reports)]}));
+            let notes = member_notes(&json!({"members": [removed(reports)]}), new_year());
             assert_eq!(notes.len(), 1, "{notes:?}");
             assert!(
                 notes[0].starts_with(
@@ -1051,7 +1109,7 @@ mod tests {
         let mut unreadable = removed(Some("held\u{1b}[31m"));
         unreadable["removal"] = json!("failed");
         unreadable["removal_error"] = json!("mark 5 cannot be read: nothing is decided from it");
-        let notes = member_notes(&json!({"members": [unreadable]}));
+        let notes = member_notes(&json!({"members": [unreadable]}), new_year());
         assert!(
             notes[0].contains("failed since")
                 && notes[0].contains("its node: held^[[31m")
@@ -1064,14 +1122,17 @@ mod tests {
                 "since": "2026-01-01T00:00:00Z", "node_reports": reports}]})
         };
         assert_eq!(
-            member_notes(&current("cleared")),
+            member_notes(&current("cleared"), new_year()),
             [
                 "member 6 (s6): cleared on the node: renew it (`torngat member renew`) or take its \
               role away"
             ]
         );
         for other in ["held", "nothing", "not_reported"] {
-            assert!(member_notes(&current(other)).is_empty(), "{other}");
+            assert!(
+                member_notes(&current(other), new_year()).is_empty(),
+                "{other}"
+            );
         }
     }
 
