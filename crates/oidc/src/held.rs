@@ -4,7 +4,8 @@
 //! held now, or is told that there are none yet, and a fetch runs in the background.
 //!
 //! - **First use** fetches. Then the first use after half an hour, and once more for a token that
-//!   names a key not held, at most once a minute.
+//!   names a key not held, at most once a minute. Each reads the discovery document too: the keys
+//!   may have moved.
 //! - **An hour** after the last good fetch the keys are used only while a fetch begun before then
 //!   still runs, or when one failed (or found all places taken) within the last hour; a day after
 //!   it, never. So a provider that nobody used for hours is asked before its old keys are trusted.
@@ -13,7 +14,7 @@
 //! - **Another generation** of the record's keys, or `disabled`, throws the held keys away at once.
 //!   What a fetch brings belongs to the generation its record had when it began.
 //! - **Places:** at most 8 fetches at once, 1 per organization. An organization that held its place
-//!   for longer than a fetch may take gets none for 7 times as long, 15 minutes at most.
+//!   for over 15 seconds, longer than any fetch, gets none for 7 times as long, 15 minutes at most.
 //!
 //! Stated limits: a change of the record's `ca` alone fetches nothing; an administrator who raises
 //! the generation again and again causes a fetch each time, one at a time. A provider dropped to
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 use torngat_fetch::{Names, Reach};
 use uuid::Uuid;
 
-use crate::fetch::{Failed, Fetched, Fetcher, Target, unreachable};
+use crate::fetch::{Failed, Fetcher, Target, unreachable};
 use crate::keys::KeySet;
 use crate::provider::{KeySource, Provider};
 
@@ -74,7 +75,7 @@ struct Places {
     /// With a fetch, or with a name lookup that has not ended.
     taken: HashSet<Uuid>,
     /// Given no place before then. Those whose time is over go when another comes: at most as many
-    /// stay as 8 places held for over 10 s each can refuse within 15 minutes.
+    /// stay as 8 places held for over 15 s each can refuse within 15 minutes.
     refused: HashMap<Uuid, tokio::time::Instant>,
 }
 
@@ -99,8 +100,6 @@ struct Entry {
     source: KeySource,
     used: Instant,
     good: Option<Good>,
-    /// Where the discovery document said the keys are, and when it was asked.
-    jwks_uri: Option<(String, Instant)>,
     /// The fetch running for it.
     running: Option<Running>,
     /// When a key not held last caused a fetch.
@@ -134,7 +133,7 @@ struct Place {
     places: Arc<Mutex<Places>>,
     organization: Uuid,
     since: tokio::time::Instant,
-    /// How long a fetch may take.
+    /// How long it may be held.
     fair: Duration,
 }
 
@@ -189,7 +188,7 @@ impl ProviderKeys {
         let mut held = lock(&self.0.held);
         let entry = held.entry(record.provider, now)?;
         if entry.good.as_ref().is_none_or(|good| good.due(now)) {
-            self.begin(&mut held, record, now, DAY);
+            self.begin(&mut held, record, now);
         }
         held.providers
             .get(&record.provider.key_source.provider)?
@@ -197,7 +196,7 @@ impl ProviderKeys {
     }
 
     /// A token of this provider names a key that is not among [`ProviderKeys::keys`]: the provider
-    /// may sign with a new one, and list it at a new address.
+    /// may sign with a new one.
     pub fn unknown_key(&self, record: Record<'_>, now: Instant) {
         let mut held = lock(&self.0.held);
         let Some(entry) = held.entry(record.provider, now) else {
@@ -206,7 +205,7 @@ impl ProviderKeys {
         if entry.asked.is_some_and(|at| since(at, now) < MINUTE) {
             return;
         }
-        if self.begin(&mut held, record, now, HOUR)
+        if self.begin(&mut held, record, now)
             && let Some(entry) = held.entry(record.provider, now)
         {
             entry.asked = Some(now);
@@ -214,14 +213,7 @@ impl ProviderKeys {
     }
 
     /// Begins a fetch in the background, unless one runs, a failure is recent or no place is free.
-    /// The discovery document is asked again when it is `document_age` old.
-    fn begin(
-        &self,
-        held: &mut Held,
-        record: Record<'_>,
-        now: Instant,
-        document_age: Duration,
-    ) -> bool {
+    fn begin(&self, held: &mut Held, record: Record<'_>, now: Instant) -> bool {
         let source = record.provider.key_source;
         let Some(entry) = held.providers.get_mut(&source.provider) else {
             return false;
@@ -245,19 +237,15 @@ impl ProviderKeys {
             began: now,
         };
         entry.running = Some(running);
-        let jwks_uri = entry.jwks_uri.clone();
-        let jwks_uri = jwks_uri.filter(|(_, asked)| since(*asked, now) < document_age);
         let target = Target {
             source,
             issuer: record.provider.issuer.clone(),
             ca: record.ca.map(str::to_owned),
         };
         held.forget_unused(now);
-        let asked = jwks_uri.as_ref().map_or(now, |(_, asked)| *asked);
-        let known = jwks_uri.map(|(uri, _)| uri);
         let inner = self.0.clone();
-        let fetch = async move { inner.fetcher.fetch(&target, known, &place).await };
-        self.0.clone().follow(source, running, asked, fetch);
+        let fetch = async move { inner.fetcher.fetch(&target, &place).await };
+        self.0.clone().follow(source, running, fetch);
         true
     }
 }
@@ -278,7 +266,8 @@ impl Inner {
             places: self.places.clone(),
             organization,
             since: now,
-            fair: self.fetcher.total,
+            // A step more than a fetch may take: one cut off at its end is no lookup that is stuck.
+            fair: self.fetcher.total + self.fetcher.step,
         }))
     }
 
@@ -288,8 +277,7 @@ impl Inner {
         self: Arc<Self>,
         source: KeySource,
         running: Running,
-        asked: Instant,
-        fetch: impl Future<Output = Result<Fetched, Failed>> + Send + 'static,
+        fetch: impl Future<Output = Result<KeySet, Failed>> + Send + 'static,
     ) {
         tokio::spawn(async move {
             // A task of its own: one that panics is a failed fetch, not one that runs for ever.
@@ -298,7 +286,7 @@ impl Inner {
             if let Some(entry) = lock(&self.held).providers.get_mut(&source.provider)
                 && entry.running == Some(running)
             {
-                entry.end(result, running.began, asked);
+                entry.end(result, running.began);
             }
         });
     }
@@ -354,7 +342,6 @@ impl Entry {
             source,
             used: now,
             good: None,
-            jwks_uri: None,
             running: None,
             asked: None,
             failures: 0,
@@ -375,17 +362,16 @@ impl Entry {
         (age <= HOUR || (age < DAY && (missed || replacing))).then(|| good.keys.clone())
     }
 
-    /// The end of the fetch that began at `began`; its discovery document was asked at `asked`.
-    fn end(&mut self, result: Result<Fetched, Failed>, began: Instant, asked: Instant) {
+    /// The end of the fetch that began at `began`.
+    fn end(&mut self, result: Result<KeySet, Failed>, began: Instant) {
         self.running = None;
         match result {
-            Ok(fetched) => {
+            Ok(keys) => {
                 self.good = Some(Good {
-                    keys: Arc::new(fetched.keys),
+                    keys: Arc::new(keys),
                     at: began,
                     refresh: refresh_age(),
                 });
-                self.jwks_uri = Some((fetched.jwks_uri, asked));
                 self.failures = 0;
                 self.missed = None;
                 self.wait_until = None;
@@ -393,8 +379,6 @@ impl Entry {
             Err(Failed { error, why }) => {
                 let provider = self.source.provider;
                 tracing::info!(%provider, %error, why, "no keys fetched");
-                // The keys may have moved.
-                self.jwks_uri = None;
                 self.wait_until = Some(began + wait(self.failures));
                 self.failures = self.failures.saturating_add(1);
                 self.missed = Some(began);

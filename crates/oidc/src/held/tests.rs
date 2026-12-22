@@ -122,6 +122,15 @@ impl Bench {
         requests.iter().filter(|r| r.contains(KEYS)).count()
     }
 
+    /// The document names another address, with no key; the old one answers as before.
+    fn moved_without_keys(&self) {
+        let moved = json!({"issuer": ISSUER, "jwks_uri": "https://keys.test/moved"});
+        let none = Answer::ok(r#"{"keys": []}"#);
+        self.double
+            .answer(DISCOVERY, Some(Answer::ok(moved.to_string())));
+        self.double.answer("/moved", Some(none));
+    }
+
     fn down(&self, down: bool) {
         let gone = b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n".to_vec();
         for path in [DISCOVERY, KEYS] {
@@ -184,31 +193,27 @@ async fn an_organization_s_provider_is_never_fetched_outside_its_reach() {
 }
 
 #[tokio::test]
-async fn keys_are_fetched_again_after_half_an_hour_and_the_document_every_day() {
+async fn keys_and_the_document_are_fetched_again_after_half_an_hour() {
     let mut bench = Bench::new().await;
     let provider = provider(1, 1);
+    let requested = |bench: &Bench| -> Vec<bool> {
+        let requests = bench.double.requests();
+        requests.iter().map(|r| r.contains(DISCOVERY)).collect()
+    };
     bench.after(&provider).await.unwrap();
-    assert_eq!(bench.double.requests().len(), 2);
+    assert_eq!(requested(&bench), [true, false]);
     bench.pass(29);
     bench.after(&provider).await.unwrap();
-    assert_eq!(bench.double.requests().len(), 0);
-    let (mut sets, mut documents) = (0, 0);
-    for _ in 0..22 {
+    assert!(requested(&bench).is_empty());
+    for _ in 0..3 {
         bench.pass(61);
         bench.double.rotate("next");
         // Nobody asked for an hour: not before the provider was asked again.
         assert!(bench.held(&provider).is_none());
         bench.keys.settled().await;
         assert_eq!(bench.held(&provider).unwrap().len(), 1);
-        for request in bench.double.requests() {
-            sets += usize::from(request.contains(KEYS));
-            documents += usize::from(request.contains(DISCOVERY));
-        }
+        assert_eq!(requested(&bench), [true, false]);
     }
-    assert_eq!((sets, documents), (22, 0));
-    bench.pass(70);
-    bench.after(&provider).await.unwrap();
-    assert_eq!(bench.double.requests().len(), 2);
 }
 
 #[test]
@@ -350,19 +355,17 @@ async fn keys_nobody_used_for_hours_wait_for_the_provider() {
     assert!(bench.held(&provider).unwrap().is_empty());
 }
 
+/// The provider moved its key set and dropped a key there; the old address still lists it.
 #[tokio::test]
-async fn keys_that_moved_are_found_after_a_failed_fetch() {
+async fn moved_keys_are_followed_at_the_next_refresh_and_a_dropped_one_goes() {
     let mut bench = Bench::new().await;
     let provider = provider(1, 1);
-    bench.after(&provider).await.unwrap();
-    bench.down(true);
-    let moved = json!({"issuer": ISSUER, "jwks_uri": "https://keys.test/moved"});
-    let (moved, none) = (Answer::ok(moved.to_string()), Answer::ok(r#"{"keys": []}"#));
-    bench.double.answer(DISCOVERY, Some(moved));
-    bench.double.answer("/moved", Some(none));
-    bench.pass(60);
+    let first = bench.after(&provider).await.unwrap();
+    assert_eq!(first.len(), 1);
+    bench.moved_without_keys();
+    bench.pass(29);
     assert_eq!(bench.after(&provider).await.unwrap().len(), 1);
-    bench.pass(1);
+    bench.pass(7);
     assert!(bench.after(&provider).await.unwrap().is_empty());
 }
 
@@ -521,14 +524,17 @@ async fn an_organization_that_holds_its_place_too_long_waits_for_the_next() {
     seconds(15 * 60 - 1).await;
     assert!(refused());
     assert_eq!(lock(&keys.0.places).refused.len(), 1);
-    // A place held for no longer than a fetch may take costs nothing.
+    // A fetch cut off at its own end costs nothing, nor a lookup that ends soon after.
     gate.shut(true);
     assert!(ask(3, 2, 2));
-    hold(9).await;
-    gate.shut(true);
-    assert!(ask(3, 3, 2));
-    // What is over goes when another is refused.
     hold(11).await;
+    gate.shut(true);
+    assert!(ask(3, 4, 2));
+    hold(14).await;
+    gate.shut(true);
+    assert!(ask(3, 5, 2));
+    // What is over goes when another is refused.
+    hold(16).await;
     let places = lock(&keys.0.places);
     assert!(places.refused.keys().eq([&Uuid::from_u128(2)]));
 }
@@ -552,7 +558,7 @@ async fn a_fetch_that_breaks_is_a_failed_fetch() {
         std::iter::empty().next().unwrap()
     };
     let inner = bench.keys.0.clone();
-    inner.follow(provider.key_source, running, bench.now, broken);
+    inner.follow(provider.key_source, running, broken);
     bench.keys.settled().await;
     assert_eq!(fetching(&bench.keys), 0);
     assert!(bench.after(&provider).await.is_none());
@@ -561,23 +567,12 @@ async fn a_fetch_that_breaks_is_a_failed_fetch() {
     assert!(bench.after(&provider).await.is_some());
 }
 
-/// The provider moved its key set, and still answers at the old address with the old keys.
 #[tokio::test]
 async fn an_unknown_key_is_looked_for_where_the_document_says_now() {
-    let mut bench = Bench::new().await;
+    let bench = Bench::new().await;
     let provider = provider(1, 1);
     bench.after(&provider).await.unwrap();
-    let moved = json!({"issuer": ISSUER, "jwks_uri": "https://keys.test/moved"});
-    let (moved, none) = (Answer::ok(moved.to_string()), Answer::ok(r#"{"keys": []}"#));
-    bench.double.answer(DISCOVERY, Some(moved));
-    bench.double.answer("/moved", Some(none));
-    // The document is an hour old, the keys are not.
-    bench.pass(40);
-    bench.after(&provider).await.unwrap();
-    bench.pass(19);
-    bench.unknown(&provider).await;
-    assert_eq!(bench.held(&provider).unwrap().len(), 1);
-    bench.pass(1);
+    bench.moved_without_keys();
     bench.unknown(&provider).await;
     assert!(bench.held(&provider).unwrap().is_empty());
 }

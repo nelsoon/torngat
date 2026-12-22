@@ -17,8 +17,8 @@ fn target(double: &Double) -> Target {
     }
 }
 
-async fn fetch(fetcher: &Fetcher, target: &Target) -> Result<Fetched, FetchError> {
-    let given = fetcher.fetch(target, None, &Arc::new(())).await;
+async fn fetch(fetcher: &Fetcher, target: &Target) -> Result<KeySet, FetchError> {
+    let given = fetcher.fetch(target, &Arc::new(())).await;
     given.map_err(|failed| failed.error)
 }
 
@@ -39,8 +39,8 @@ async fn a_fetch_takes_the_keys_and_sends_nothing_of_ours() {
     let fetcher = Fetcher::new(Reach::Loopback, double.names());
     let steps = (fetcher.step.as_secs(), fetcher.total.as_secs());
     assert_eq!(steps, (5, 10));
-    let fetched = fetch(&fetcher, &target(&double)).await.unwrap();
-    assert_eq!(fetched.keys.len(), 1);
+    let keys = fetch(&fetcher, &target(&double)).await.unwrap();
+    assert_eq!(keys.len(), 1);
     let request = |path: &str, host: &str| {
         format!(
             "GET {path} HTTP/1.1\r\nhost: {host}\r\nuser-agent: torngat\r\n\
@@ -49,11 +49,6 @@ async fn a_fetch_takes_the_keys_and_sends_nothing_of_ours() {
     };
     let both = [request(DISCOVERY, "idp.test"), request(KEYS, "keys.test")];
     assert_eq!(double.requests(), both);
-    // The key set alone, once its address is known.
-    let known = Some(fetched.jwks_uri);
-    let again = fetcher.fetch(&target(&double), known, &Arc::new(())).await;
-    assert_eq!(again.unwrap().keys.len(), 1);
-    assert_eq!(double.requests(), both[1..]);
 }
 
 #[tokio::test]
@@ -74,7 +69,7 @@ async fn the_key_fetch_is_bounded_and_follows_no_redirect() {
     // As long as may be.
     double.answer(DISCOVERY, Some(padded(&document, MAX_DOCUMENT_BYTES)));
     double.answer(KEYS, Some(padded(set, MAX_KEY_SET_BYTES)));
-    assert!(fetch(&fetcher, &target).await.unwrap().keys.is_empty());
+    assert!(fetch(&fetcher, &target).await.unwrap().is_empty());
     double.requests();
     for (path, document, longest) in [
         (DISCOVERY, &document[..], MAX_DOCUMENT_BYTES),

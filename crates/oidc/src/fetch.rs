@@ -67,13 +67,6 @@ pub(crate) struct Target {
 }
 
 #[derive(Debug)]
-pub(crate) struct Fetched {
-    /// Where the discovery document says the keys are.
-    pub(crate) jwks_uri: String,
-    pub(crate) keys: KeySet,
-}
-
-#[derive(Debug)]
 pub(crate) struct Fetcher {
     /// `None`: the system trusts nobody, so only a provider with a `ca` can be fetched.
     system: Option<Arc<rustls::ClientConfig>>,
@@ -96,15 +89,14 @@ impl Fetcher {
         }
     }
 
-    /// The key set, from `jwks_uri` when the discovery document is known already. `place` is held
-    /// by each name lookup until its thread has ended.
+    /// The key set, from where the discovery document says now. `place` is held by each name lookup
+    /// until its thread has ended.
     pub(crate) async fn fetch<P: Send + Sync + 'static>(
         &self,
         target: &Target,
-        jwks_uri: Option<String>,
         place: &Arc<P>,
-    ) -> Result<Fetched, Failed> {
-        timeout(self.total, self.fetch_within(target, jwks_uri, place))
+    ) -> Result<KeySet, Failed> {
+        timeout(self.total, self.fetch_within(target, place))
             .await
             .map_err(|_| unreachable("the time for both documents is over"))?
     }
@@ -112,9 +104,8 @@ impl Fetcher {
     async fn fetch_within<P: Send + Sync + 'static>(
         &self,
         target: &Target,
-        jwks_uri: Option<String>,
         place: &Arc<P>,
-    ) -> Result<Fetched, Failed> {
+    ) -> Result<KeySet, Failed> {
         let tls = match &target.ca {
             Some(ca) => trusting(ca),
             None => self.system.clone(),
@@ -127,21 +118,13 @@ impl Fetcher {
             answer: self.step,
             names: &self.names,
         };
-        let jwks_uri = match jwks_uri {
-            Some(known) => known,
-            None => {
-                let document =
-                    discovery(&target.issuer).ok_or(unreachable("the issuer's address"))?;
-                let document = get(&dial, &document, MAX_DOCUMENT_BYTES, place.clone()).await?;
-                keys_address(&document, &target.issuer)
-                    .ok_or(not_a_document("not the issuer's discovery document"))?
-            }
-        };
+        let document = discovery(&target.issuer).ok_or(unreachable("the issuer's address"))?;
+        let document = get(&dial, &document, MAX_DOCUMENT_BYTES, place.clone()).await?;
+        let jwks_uri = keys_address(&document, &target.issuer)
+            .ok_or(not_a_document("not the issuer's discovery document"))?;
         let address = address(&jwks_uri).ok_or(not_a_document("the key set's address"))?;
         let keys = get(&dial, &address, MAX_KEY_SET_BYTES, place.clone()).await?;
-        let keys = KeySet::parse(target.source, &keys)
-            .map_err(|_| not_a_document("the key set is refused"))?;
-        Ok(Fetched { jwks_uri, keys })
+        KeySet::parse(target.source, &keys).map_err(|_| not_a_document("the key set is refused"))
     }
 }
 
