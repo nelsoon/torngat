@@ -3992,9 +3992,35 @@ async fn a_retry_keeps_a_brought_back_volume_that_a_delete_would_refuse() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A volume request sent again after its volume was deleted answers `404` and makes nothing, also
+/// when the attempt that made the volume stopped before the second write of its record, which says
+/// when the volume was made (owner's decision Q664 a): the record is there because the volume was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_volume_is_not_made_again_by_its_request() {
+    let e = storage_env().await;
+    let rid = "0193a000-0000-7000-8000-000000000008";
+    let uri = format!("{VOLUMES}?volume_id=v1&request_id={rid}");
+    let b = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+    let post = async || call(&e.app, "POST", &uri, Some(b.clone()), true).await;
+    assert_eq!(post().await.0, StatusCode::OK);
+    let rec = ["volumerequests", "orgs", "acme", "projects", "web", rid];
+    edit(&e.store, &rec, "ops", |v| v["created"] = Value::Null).await;
+    let one = format!("{VOLUMES}/v1");
+    let (s, _) = call(&e.app, "DELETE", &one, None, true).await;
+    assert_eq!(s, StatusCode::OK);
+    for _ in 0..2 {
+        let (s, v) = post().await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+        let (s, v) = call(&e.app, "GET", &one, None, true).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// An attempt that finds the volume its request recorded when it comes to undo the one it saw
-/// keeps it and answers it: the client deleted the volume this attempt created, a retry created
-/// the request's volume again and recorded it, and only then this attempt went on (#157).
+/// keeps it and answers it: the client deleted the volume this attempt created, the request's
+/// volume was made again and recorded (by an earlier version: a retry answers `404` now, Q664 a),
+/// and only then this attempt went on (#157).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undo_keeps_the_volume_its_request_recorded() {
     let e = storage_env().await;
@@ -4010,14 +4036,26 @@ async fn an_undo_keeps_the_volume_its_request_recorded() {
         async move { call(&app, "POST", &uri, Some(b), true).await }
     });
     reached.await.unwrap();
-    // The client sees the volume, deletes it, and a retry creates and records the request's volume.
+    // The client sees the volume and deletes it. A retry does not make it again.
     let one = format!("{VOLUMES}/v1");
+    let made = e.store.get(&key).await.unwrap().unwrap();
     assert_eq!(
         call(&e.app, "DELETE", &one, None, true).await.0,
         StatusCode::OK
     );
-    let (s, kept) = call(&e.app, "POST", &uri, Some(b), true).await;
-    assert_eq!(s, StatusCode::OK, "{kept}");
+    let (s, v) = call(&e.app, "POST", &uri, Some(b), true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    // As a retry of an earlier version did: it made the request's volume again and recorded it.
+    let mut kept: Value = serde_json::from_slice(&made.value).unwrap();
+    kept["metadata"]["create_time"] = json!("2026-01-01T00:00:00Z");
+    let absent = torngat_store::Precondition::Absent;
+    let again = e.store.put(key, kept.to_string().into_bytes(), absent);
+    again.await.unwrap();
+    let rec = ["volumerequests", "orgs", "acme", "projects", "web", rid];
+    edit(&e.store, &rec, "ops", |v| {
+        v["created"] = kept["metadata"]["create_time"].clone();
+    })
+    .await;
     release.send(()).unwrap();
 
     let (s, v) = attempt.await.unwrap();
