@@ -19,7 +19,8 @@ use torngat_api::Name;
 use torngat_members::leader::{Answer as Later, Read};
 use torngat_proto::seam::max_bytes;
 use torngat_store::{
-    Kv, LeadToken, Leadership, MAX_VALUE_LEN, Operation, Precondition, Store, Transaction,
+    Kv, LeadToken, Leadership, MAX_VALUE_LEN, Operation, Precondition, ReadSet, SetRead, Store,
+    Transaction,
 };
 
 use super::*;
@@ -28,6 +29,7 @@ use crate::client::{Client, Config, ConnectError, Fault};
 use crate::tests::open;
 use crate::{Fence, OpError, Run};
 
+mod read_set;
 mod serving;
 
 fn key(path: &str) -> Key {
@@ -36,6 +38,16 @@ fn key(path: &str) -> Key {
 
 fn prefix(path: &str) -> Prefix {
     Prefix::from(&key(path))
+}
+
+/// Writes `value` under each of `paths` in one entry.
+async fn put_together(store: &Store, paths: impl IntoIterator<Item = String>, value: &[u8]) {
+    let put = |path: String| Operation::Put {
+        key: key(&path),
+        value: value.to_vec(),
+    };
+    let all = paths.into_iter().map(put).collect();
+    store.transact(Transaction::new(vec![], all)).await.unwrap();
 }
 
 /// This process's user and group.
@@ -83,6 +95,13 @@ impl ReadIndexed for Source {
         Box::pin(async move {
             self.enter().await;
             Ok(self.store.read_prefixes(&prefixes).await?)
+        })
+    }
+
+    fn read_set(&self, set: ReadSet, _: tokio::time::Instant) -> Later<'_, SetRead> {
+        Box::pin(async move {
+            self.enter().await;
+            Ok(self.store.read_set(&set).await?)
         })
     }
 }
@@ -3518,8 +3537,9 @@ async fn the_scheduling_socket_has_no_operation_and_no_local_get() {
         .filter(|c| !SCHEDULING_CALLS.iter().any(|l| l.contains(c)))
         .collect();
     let operations = SERVING_CALLS[2].len();
-    // The serving-only calls of `Store`, and since protocol 6 the relay and the state too.
-    assert_eq!(theirs.len(), operations + 3 + 2, "{theirs:?}");
+    // The serving-only calls of `Store` (`ReadSet` among them since protocol 7), and since
+    // protocol 6 the relay and the state too.
+    assert_eq!(theirs.len(), operations + 4 + 2, "{theirs:?}");
     assert!(theirs.contains(&"/torngat.seam.v1.Store/LocalGet"));
     let one = channel(&s.path);
     for call in theirs {

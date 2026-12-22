@@ -6,6 +6,7 @@ use std::time::Duration;
 use openraft::async_runtime::WatchReceiver;
 use time::OffsetDateTime;
 use tonic::{Code, Request};
+use torngat_members::leader::ReadIndexed as _;
 use torngat_proto::peer::v1::ReadIndexRequest;
 use torngat_store::{Precondition, StoreError};
 
@@ -156,6 +157,17 @@ async fn members_of_two_versions_speak_the_active_number_both_ways() {
                 .revision,
             r
         );
+        // And a set, whole, behind one of its own (#556 R3-5b).
+        let name = key(&format!("to{target}"));
+        let set = torngat_store::ReadSet::new(vec![name.clone()], vec![(&name).into()]).unwrap();
+        let read =
+            ReadIndexClient::new(c.nodes[&follower].dialer.clone(), c.store(follower).clone())
+                .read_set(set, tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+        assert!(read.index >= r);
+        assert_eq!(read.keys[0].as_ref().unwrap().revision, r);
+        assert_eq!(read.prefixes, [vec![(name, read.keys[0].clone().unwrap())]]);
     }
     assert_eq!(
         get(&c.stats(1).refused_calls) + get(&c.stats(2).refused_calls),

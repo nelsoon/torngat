@@ -18,7 +18,8 @@ use torngat_members::leader::{Answer, Read, ReadIndexed};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_store::testnet::TestNet;
 use torngat_store::{
-    Condition, Event, Key, Operation, Precondition, Store, StoreError, Transaction, default_config,
+    Condition, Event, Key, Operation, Precondition, ReadSet, SetRead, Store, StoreError,
+    Transaction, default_config,
 };
 use uuid::Uuid;
 
@@ -959,9 +960,13 @@ impl ReadIndexed for Counted {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Err("a fake".into()) })
     }
+    fn read_set(&self, _: ReadSet, _: tokio::time::Instant) -> Answer<'_, SetRead> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err("a fake".into()) })
+    }
 }
 
-/// Every named operation of the handle, and its read behind the leader, with arguments no check
+/// Every named operation of the handle, and its two reads behind the leader, with arguments no check
 /// past the caller's list needs: each result's error as text (`Ok` as "ok").
 async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'static str, String)> {
     fn text<T>(r: Result<T, OpError>) -> String {
@@ -1017,7 +1022,10 @@ async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'static str, St
             Err(e) => e.to_string(),
         },
     };
+    let set = ReadSet::new(vec![], vec![prefix("compute/orgs")]).unwrap();
+    let set = seam.read_set(set, by).await.map_err(OpError::Store);
     vec![
+        ("read_set", text(set)),
         ("renews_certificates", text(seam.renews_certificates())),
         (
             "issues_member_certificates",
@@ -1106,9 +1114,9 @@ async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'static str, St
     ]
 }
 
-/// The calls of the operations' traits among [`every_operation`]'s, and its read behind the
+/// The calls of the operations' traits among [`every_operation`]'s, and its two reads behind the
 /// leader: what reaches a trait object when the handle lets every call through.
-const REACHING_A_TRAIT: usize = 11;
+const REACHING_A_TRAIT: usize = 12;
 
 /// Senior review M1 (fails first): a scheduling handle given every operation's trait object is
 /// refused each named operation and its read behind the leader, by the same list of calls its
@@ -1124,6 +1132,7 @@ async fn a_scheduling_handle_is_refused_every_operation() {
         seam.with_operations(given.clone())
             .with_platform_key_operations(given.clone())
             .with_backup_operations(given.clone())
+            .with_read_index(given.clone())
     };
     let scheduling = give(Seam::scheduling(store.clone()));
     let counts = store.op_counts();

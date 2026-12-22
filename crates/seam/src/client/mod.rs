@@ -84,8 +84,8 @@ use torngat_proto::seam::{
     SEAM_RUN_HEADER, SEAM_STORE_HEADER, max_bytes, run_header, store_header, v1,
 };
 use torngat_store::{
-    ClusterUid, GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, Rows,
-    StoreError, Transaction, Unconfirmed, Versioned,
+    ClusterUid, GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, ReadSet,
+    Rows, SetRead, StoreError, Transaction, Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
@@ -889,6 +889,35 @@ impl Client {
         self.rows(answer).await
     }
 
+    /// `ReadSet`, by `deadline`: what the server found, whole; an answer to another set is a lost
+    /// one.
+    pub async fn read_set(
+        &self,
+        set: ReadSet,
+        deadline: tokio::time::Instant,
+    ) -> Result<SetRead, StoreError> {
+        let _place = self.call_place().await?;
+        let within = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let answer = self
+            .rpc()
+            .read_set(v1::ReadSetRequest {
+                keys: set.keys().iter().cloned().map(Wire::to_wire).collect(),
+                prefixes: set.prefixes().iter().cloned().map(Wire::to_wire).collect(),
+                within_ms: u64::try_from(within.as_millis()).unwrap_or(u64::MAX),
+            })
+            .await
+            .map_err(|s| self.lost(&s))?
+            .into_inner();
+        use v1::read_set_answer::Answer;
+        match answer.answer {
+            Some(Answer::Read(r)) => {
+                crate::wire::set_read_from_wire(r, &set).map_err(|_| StoreError::Unavailable)
+            }
+            Some(Answer::Failed(f)) => Err(failure(f)),
+            None => Err(StoreError::Unavailable),
+        }
+    }
+
     /// `LeadToken` (the scheduling caller's): the lead the replica holds now, its two parts.
     pub async fn lead_token(&self) -> Result<LeadToken, StoreError> {
         let _place = self.call_place().await?;
@@ -1175,5 +1204,9 @@ impl ReadIndexed for Client {
         deadline: tokio::time::Instant,
     ) -> Answer<'_, Read> {
         Box::pin(async move { Ok(self.read_behind_leader(prefixes, deadline).await?) })
+    }
+
+    fn read_set(&self, set: ReadSet, deadline: tokio::time::Instant) -> Answer<'_, SetRead> {
+        Box::pin(async move { Ok(self.read_set(set, deadline).await?) })
     }
 }
