@@ -1366,12 +1366,127 @@ mod tests {
         panic!("not every instance got an address in 10 rounds");
     }
 
+    /// The private network `lan` (10.9.0.0/26) of the project. Returns its uid.
+    async fn lan(store: &Store) -> Uuid {
+        let uid = Uuid::now_v7();
+        let lan = json!({"metadata": {"name": "lan", "scope": project(), "uid": uid, "generation": 1},
+                         "spec": {"private": {"cidr": "10.9.0.0/26"}}, "status": {}});
+        put(store, keys::network(&project(), &n("lan")).unwrap(), &lan).await;
+        uid
+    }
+
+    /// As `no_address_is_given_twice_by_two_passes_at_once`, on a private network, whose addresses
+    /// are in its status: twenty owners, each asking twice at once, get one address of their own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_private_address_is_given_twice() {
+        let (_dir, store) = store().await;
+        let range = Arc::new(Range {
+            key: keys::network(&project(), &n("lan")).unwrap(),
+            uid: lan(&store).await,
+            first: ip("10.9.0.2"),
+            last: ip("10.9.0.62"),
+        });
+        let mut asks = tokio::task::JoinSet::new();
+        for i in 0..40u128 {
+            let owner = Uuid::from_u128(1 + i / 2);
+            let (store, range) = (store.clone(), range.clone());
+            asks.spawn(async move {
+                loop {
+                    match allocate_private(&store, &range, owner).await {
+                        Err(PlaceError::Conflict) => {}
+                        r => return (owner, r.unwrap().unwrap()),
+                    }
+                }
+            });
+        }
+        let mut given: BTreeMap<Uuid, Ipv4Addr> = BTreeMap::new();
+        for (owner, ip) in asks.join_all().await {
+            assert_eq!(*given.entry(owner).or_insert(ip), ip, "two for one owner");
+        }
+        let addresses: BTreeSet<_> = given.values().collect();
+        assert_eq!((given.len(), addresses.len()), (20, 20), "{given:?}");
+        store.shutdown().await.unwrap();
+    }
+
+    /// An instance gets addresses on its own project's networks only (another project's network of
+    /// that name is one it does not have), and on a provider network only while the operator has it
+    /// open to projects (`tenants`), whatever the API let through before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_gets_addresses_only_on_networks_its_project_may_use() {
+        let (_dir, store) = store().await;
+        let other = Scope::Project {
+            org: n("acme"),
+            project: n("other"),
+        };
+        let lan = json!({"metadata": {"name": "lan", "scope": other, "uid": Uuid::now_v7(), "generation": 1},
+                         "spec": {"private": {"cidr": "10.9.0.0/26"}}, "status": {}});
+        put(&store, keys::network(&other, &n("lan")).unwrap(), &lan).await;
+        public(&store, Uuid::now_v7(), 11).await;
+        let open = async |tenants: bool| {
+            let v = store.get(&public_key()).await.unwrap().unwrap();
+            let mut p: Value = serde_json::from_slice(&v.value).unwrap();
+            p["spec"]["tenants"] = json!(tenants);
+            put(&store, public_key(), &p).await;
+        };
+        open(false).await;
+        for (name, network) in [("a", "lan"), ("b", "wan")] {
+            let key = keys::instance(&project(), &n(name)).unwrap();
+            let i = instance(name, None, &[network]);
+            store.put(key, i, Precondition::None).await.unwrap();
+        }
+        let ctl = controller(&store);
+        interfaces_once(ctl.sched()).await.unwrap();
+        for (name, told) in [
+            ("a", "there is no network lan"),
+            ("b", "network wan cannot be used now"),
+        ] {
+            let i = instance_of(&store, name).await;
+            assert_eq!(i.status.message.as_deref(), Some(told));
+            assert_eq!(address(&i), None);
+        }
+        assert_eq!(record(&store).await, None, "no address given on public");
+        // The control: opened to projects.
+        open(true).await;
+        interfaces_once(ctl.sched()).await.unwrap();
+        let b = instance_of(&store, "b").await;
+        assert_eq!(address(&b), Some(ip("203.0.113.10")));
+        store.shutdown().await.unwrap();
+    }
+
+    /// What holds addresses is read before what owns them, each once: an instance made, and given
+    /// its address, after the networks were read is in the list of instances or its address in
+    /// none of the networks read, so its address is not taken for that of an instance gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn networks_are_read_before_instances() {
+        let (_dir, store) = store().await;
+        let kv = LoseAnswer {
+            store: store.clone(),
+            lose: Arc::default(),
+            listed: Arc::default(),
+        };
+        read(&kv).await.unwrap();
+        let listed = kv.listed.lock().unwrap().clone();
+        assert_eq!(
+            listed,
+            [
+                keys::all_networks().unwrap(),
+                keys::provider_networks().unwrap(),
+                keys::all_provider_allocations().unwrap(),
+                keys::all_instances().unwrap(),
+                keys::nodes().unwrap(),
+            ]
+        );
+        store.shutdown().await.unwrap();
+    }
+
     /// The store, with the answer of its next transaction lost: the transaction lands, its
     /// caller is told `Unavailable`.
     #[derive(Clone)]
     struct LoseAnswer {
         store: Store,
         lose: Arc<AtomicBool>,
+        /// The prefixes listed, in order.
+        listed: Arc<std::sync::Mutex<Vec<Prefix>>>,
     }
 
     impl Leadership for LoseAnswer {
@@ -1393,6 +1508,7 @@ mod tests {
             start_after: Option<&Key>,
             limit: usize,
         ) -> Result<Rows, StoreError> {
+            self.listed.lock().unwrap().push(prefix.clone());
             self.store.list(prefix, start_after, limit).await
         }
         async fn read_prefixes(
@@ -1439,6 +1555,7 @@ mod tests {
         let kv = LoseAnswer {
             store: store.clone(),
             lose: Arc::new(AtomicBool::new(true)),
+            listed: Arc::default(),
         };
         let owner = Uuid::now_v7();
         let lost = allocate_provider(&kv, &pool, owner).await.unwrap_err();

@@ -4827,6 +4827,13 @@ async fn networks() {
             StatusCode::BAD_REQUEST
         );
     }
+    // Another project sees none of them.
+    let others = "/v1/orgs/acme/projects/other/networks";
+    let (_, v) = call(&e.app, "GET", others, None, true).await;
+    assert_eq!(v["items"], json!([]));
+    let lan = format!("{others}/lan");
+    let (s, _) = call(&e.app, "GET", &lan, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
     // Not while in use: by a project's network, or an instance.
     let (_, v) = call(&e.app, "DELETE", one, None, true).await;
     assert_eq!(
