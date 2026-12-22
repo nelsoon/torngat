@@ -306,7 +306,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
             }
             let items = v["members"].as_array().cloned().unwrap_or_default();
             print(&output::render(&output::MEMBERS, &items));
-            for note in output::member_notes(&v) {
+            for note in output::member_notes(&v, time::OffsetDateTime::now_utc()) {
                 eprintln!("{note}");
             }
             Ok(())

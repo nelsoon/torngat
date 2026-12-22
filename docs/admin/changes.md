@@ -61,6 +61,13 @@ node; without them no update can be made.
   is refused with `409 ABORTED`; before, it could be made on the new one if that had the same `spec` and labels.
 - The operations of creates and deletes say the uid of their project (`project_uid`).
 
+## `torngat member list` waits before it advises on keys not reported
+
+- While a node becomes a controller, `torngat member list` advised to take the role `controller` away and give it
+  again while the promotion was still going. It now says that the promotion is under way and that nothing has to be
+  done, and gives that advice only once 3 minutes have passed since the keys were sent. The time is compared with the
+  clock of the machine where `torngat` runs. Only `torngat` changes.
+
 ## Operations are kept with their project (breaking)
 
 - An operation now says its own name (`name`), when it began and ended (`create_time`, `end_time`), and the
