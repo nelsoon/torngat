@@ -95,13 +95,13 @@ impl Running {
         self.0.try_wait().unwrap().is_none()
     }
 
-    /// Its exit, within `within`.
     /// Asks it to stop, as systemd does.
     fn term(&self) {
         let pid = rustix::process::Pid::from_raw(i32::try_from(self.0.id()).unwrap()).unwrap();
         rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
     }
 
+    /// Its exit, within `within`.
     fn exit_within(&mut self, within: Duration) -> std::process::ExitStatus {
         let end = Instant::now() + within;
         loop {
