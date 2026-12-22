@@ -1,6 +1,7 @@
 //! `torngat`: a command-line client for the Torngat API.
 
 mod admin;
+mod backup;
 mod common;
 mod compute;
 mod http;
@@ -17,6 +18,7 @@ use std::process::ExitCode;
 
 use std::fmt::Write as _;
 
+use ::http::header::CONTENT_TYPE;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use torngat_api::admin::{AdminKeyEntry, AdminKeyList};
@@ -25,6 +27,7 @@ use admin::{
     ADMIN_KEYS, AdminKeyCmd, admin_keys, admin_keys_rows, new_admin_key, remove_key_path,
     replace_admin_key, trust,
 };
+use backup::BackupCmd;
 use common::{
     Crud, HOST_NETWORK, IMAGE, INSTANCE, NETWORK, NODE, NODE_REGISTRATION, PLATFORM_IMAGE, POOL,
     PROVIDER_NETWORK, VOLUME, VOLUME_TYPE, answer, ca_file, config_file, create, crud, key_file,
@@ -155,6 +158,9 @@ enum Command {
     /// keys the cluster takes
     #[command(subcommand)]
     AdminKey(AdminKeyCmd),
+    /// The cluster's encrypted backup
+    #[command(subcommand)]
+    Backup(BackupCmd),
     /// Fetch the cluster CA certificate from the API at --api (the first address that presents
     /// it) and keep it (in ~/.config/torngat/ca.pem, or --out) only if its fingerprint is the one
     /// given: the `CA:` line that `torngatd init` printed. Nothing else from that connection is
@@ -175,7 +181,7 @@ enum Command {
     },
     /// The version of this client and of the server
     Version,
-    /// A raw API call: prints the answer
+    /// A raw API call: prints the answer, if it is text (`torngat backup save` saves a backup)
     Api {
         /// GET, HEAD, POST, PATCH, PUT or DELETE (any other is refused, unsent)
         method: String,
@@ -510,6 +516,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
             answer(&c.request("DELETE", &path, None).await?);
             Ok(())
         }
+        Command::Backup(BackupCmd::Save { file }) => backup::save(c, file).await,
         Command::Version
         | Command::Trust { .. }
         | Command::AdminKey(
@@ -520,7 +527,15 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
                 return Err("the path must start with /".into());
             }
             let body = body.map(|mut b| std::mem::take(&mut *b));
-            let out = c.request(method, path, body).await?;
+            let answer = c.fetch(method, path, body, http::TIMEOUT).await?;
+            // Made safe for a terminal, anything but text would be damaged without a word.
+            if !answer.is_empty() && !output::is_text_type(answer.header(CONTENT_TYPE)) {
+                return Err(output::NOT_TEXT.into());
+            }
+            let out = answer.bytes().await?;
+            if !output::is_text(&out) {
+                return Err(output::NOT_TEXT.into());
+            }
             // JSON stays JSON (hidden characters escaped); anything else is shown safely.
             match serde_json::from_slice::<Value>(&out) {
                 Ok(v) => print_json(&v),

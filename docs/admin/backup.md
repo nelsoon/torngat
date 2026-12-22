@@ -27,23 +27,34 @@ the old code back.
 ## Back up
 
 From your own machine, with your administrator's key file and your copy of the CA ([Connect](cli.md#connect)), while
-the controller runs. Use `umask 077`. Keep the file away from the cluster; make one every day and after important
+the controller runs. Any controller works. Keep the file away from the cluster; make one every day and after important
 changes:
 
 ```sh
-curl -fsS --cert ~/.config/torngat/admin.pem \
-  --cacert ~/.config/torngat/ca.pem --resolve api.torngat:8443:<controller address> \
-  -o torngat-backup https://api.torngat:8443/v1/platform/backup
+torngat backup save torngat-backup
 ```
 
-The API is served with TLS only, for the name `api.torngat`: `--resolve` sends that name to the controller's
-address, `--cacert` checks it against the cluster's CA, and `--cert` proves your key.
+It saves the backup, encrypted, in a new file only you can read, and prints the file's SHA-256. It never replaces an
+existing file: give each backup its own name. The file has its name only once it is whole and checked: on any failure,
+or a Ctrl-C, there is no file. Only a command that is killed, or a power loss, can leave a `.torngat-backup-...` file
+beside it: it is not a backup, delete it.
 
-With several controllers, send the request to the controller that leads. A controller that does not lead answers with
-a redirect to the leader's IP address, and the API's certificate names only `api.torngat`, so a client such as `curl`
-that follows the redirect refuses the connection with a TLS name error. `torngat member list` shows which controller
-leads (`leader` in the `RAFT` column); give that controller's IP address (not its peer port) to `--resolve`, and ask again after a change of
-leader. The `torngat` command line does not have this limit: it checks the name itself, so any controller works.
+Keep the SHA-256 with the file (`torngat backup save torngat-backup > torngat-backup.sha256`), and check a copy with
+it later:
+
+```sh
+echo "$(cat torngat-backup.sha256)  torngat-backup" | sha256sum -c      # torngat-backup: OK
+```
+
+- **What the SHA-256 proves:** the file is, byte for byte, the one the cluster sent. The cluster sends it with the
+  backup, and the command compares it with what it received and with what it reads back from the disk; it refuses a
+  difference, and a cluster that sends none (an earlier release).
+- **What it does not prove:** that the backup opens with the recovery code you hold, or that a restore works. Only a
+  restore proves that. It does not prove who made the file either: whoever can change both the file and the SHA-256
+  you kept can make them agree.
+
+If it says that another backup is being made, try again when that one is done; that the cluster cannot make one now
+(no controller leads), try again in a moment; that there is no recovery code, [make one](#recovery-code).
 
 A backup opens only whole and unchanged. Test restoring from time to time, on a machine with no network.
 

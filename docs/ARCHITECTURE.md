@@ -908,7 +908,9 @@ instance's link cleared (one transaction).
   versioned, `crates/torngatd/src/replaced.rs`), never deleted but by `torngatd member reset
   --replaced`; once confirmed, and before that move, it names the other controllers the old store
   holds (opened offline, `torngat_store::applied_rows`), which keep the old cluster's keys until
-  reset. Backups record their cluster uid (contents version 2; version 1 still opens), and
+  reset. The API sends a backup with its SHA-256 (`Repr-Digest`, RFC 9530), which `torngat backup
+  save` (`crates/cli/src/backup.rs`) checks before the file takes its name.
+  Backups record their cluster uid (contents version 2; version 1 still opens), and
   nodes' renewal tokens are dropped at restore. It makes no standby member: the role stays only
   on the nodes the operator names (`--keep-standby`), every other node loses it, and the running
   leader's reconciler makes a kept one a member again under a new id with the grant's checks,

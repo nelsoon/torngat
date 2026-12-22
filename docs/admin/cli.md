@@ -561,6 +561,15 @@ torngat --project acme/web network delete lan
 
 See [networks](networks.md) for what each kind means.
 
+## Backup
+
+```sh
+torngat backup save torngat-backup
+```
+
+Saves the cluster's encrypted backup in a new file only you can read, checks it, and prints its SHA-256 (alone on
+standard output). See [Back up](backup.md#back-up).
+
 ## Version
 
 ```sh
@@ -588,7 +597,7 @@ torngat api POST '/v1/platform/joinTokens' --data token.json
 
 The method is `GET`, `HEAD`, `POST`, `PATCH`, `PUT` or `DELETE`, in any case; any other is refused, not sent and not
 repeated. `--data` is a file, or `-` for standard input. A JSON answer is printed as JSON (pretty, hidden characters
-escaped); any other answer as text, hidden characters shown as `^X` or `\u{...}`.
+escaped); any other text as text, hidden characters shown as `^X` or `\u{...}`.
 
 A `PATCH` replaces the whole spec, so read the object first and send back all of its spec with the change, and its etag:
 
@@ -597,6 +606,9 @@ torngat pool get n1-data        # note metadata.etag (quotes included, e.g. "\"A
 echo '{"etag": "\"AREREREREREREREREREREREAAAAAAAAABw\"", "spec": {"node": "n1", "driver": "lvm", "source": "data", "unschedulable": true}}' \
   | torngat api PATCH /v1/platform/storagePools/n1-data --data -
 ```
+
+An answer that is not text (by its content type, or its bytes) is refused: nothing is printed, and the command fails.
+Use [`torngat backup save`](#backup) for a backup and `torngat instance console` for console output.
 
 ## After a timeout
 
