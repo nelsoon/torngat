@@ -213,7 +213,8 @@ pub(crate) fn key(path: &Path) -> Res<Zeroizing<String>> {
     match std::fs::read_to_string(path) {
         Ok(pem) => {
             let pem = Zeroizing::new(pem);
-            torngat_pki::ca::parse_node_key(&pem)?;
+            torngat_pki::ca::parse_node_key(&pem)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(pem)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
