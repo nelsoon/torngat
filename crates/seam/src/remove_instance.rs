@@ -17,18 +17,19 @@ use crate::allocations::as_read;
 /// is as read here (or still absent). The mark it had before (`delete_with_it`) follows `keep`
 /// only once a disks pass has run, so it decides nothing here.
 ///
-/// `first` is what the caller does before the instance is gone (its operation done, its create
-/// cancelled). It runs after the volume's read, so not at all when that volume does not decode,
-/// and before the write, which is not made if it fails.
+/// `with` gives what the caller writes in the same transaction (its operation done, its create
+/// cancelled) and on which conditions. It runs after the volume's read, so not at all when that
+/// volume does not decode; nothing is written if it fails.
 ///
 /// Fails as a conditional delete of the instance: `PreconditionFailed` when the instance (`None`:
-/// it is gone) or the volume changed meanwhile; nothing was written, read again. A volume that
-/// does not decode is an error, and the instance stays: whose it is cannot be told.
+/// it is gone), the volume or what a condition of `with` names changed meanwhile; nothing was
+/// written, read again. A volume that does not decode is an error, and the instance stays: whose
+/// it is cannot be told.
 pub async fn remove_instance<E: From<StoreError>>(
     kv: &impl Kv,
     inst: &Instance,
     revision: u64,
-    first: impl Future<Output = Result<(), E>>,
+    with: impl Future<Output = Result<(Vec<Condition>, Vec<Operation>), E>>,
 ) -> Result<u64, E> {
     let (scope, name) = (&inst.metadata.scope, &inst.metadata.name);
     let ikey = key("compute", scope, "instances", name)?;
@@ -57,10 +58,12 @@ pub async fn remove_instance<E: From<StoreError>>(
             }
         }
     }
-    first.await?;
+    let (and_if, and_write) = with.await?;
+    conditions.extend(and_if);
+    operations.extend(and_write);
     let written = kv.transact(Transaction::new(conditions, operations)).await;
     written.map_err(|e| match e {
-        // The instance's condition is the first; where it held, only the volume changed.
+        // The instance's condition is the first; where it held, something else changed.
         StoreError::ConditionFailed { failed } => E::from(StoreError::PreconditionFailed {
             current: failed
                 .iter()
@@ -149,7 +152,7 @@ mod tests {
         let mut kept = 0;
         let patch = async {
             kept = put(&store, INSTANCE, &instance(true)).await;
-            Ok(())
+            Ok(Default::default())
         };
         let r = remove_instance(&store, &inst(false), rev, patch).await;
         assert_eq!(failed(r), Some(kept));
@@ -164,7 +167,7 @@ mod tests {
             }
             let report = async {
                 put(&store, VOLUME, &volume(7)).await;
-                Ok(())
+                Ok(Default::default())
             };
             let r = remove_instance(&store, &inst(true), kept, report).await;
             assert_eq!(failed(r), Some(kept), "made: {made}");
@@ -172,13 +175,25 @@ mod tests {
             assert_eq!(read(&store, VOLUME).await, Some(volume(7)));
         }
 
-        // What the caller does first fails: nothing is written.
+        // What the caller writes with it is on a condition that fails: nothing is written either.
+        let other = async {
+            let at = key("ops/other");
+            let exists = Condition::Exists { key: at.clone() };
+            let value = b"{}".to_vec();
+            Ok((vec![exists], vec![Operation::Put { key: at, value }]))
+        };
+        let r = remove_instance(&store, &inst(true), kept, other).await;
+        assert_eq!(failed(r), Some(kept));
+        assert!(read(&store, INSTANCE).await.is_some());
+        assert!(read(&store, "ops/other").await.is_none());
+
+        // What the caller writes with it cannot be told: nothing is written.
         let fails = async { Err(StoreError::Closed) };
         let r = remove_instance(&store, &inst(true), kept, fails).await;
         assert!(matches!(r, Err(StoreError::Closed)), "{r:?}");
         assert!(read(&store, INSTANCE).await.is_some());
 
-        let nothing = async { Ok::<_, StoreError>(()) };
+        let nothing = async { Ok::<_, StoreError>(Default::default()) };
         remove_instance(&store, &inst(true), kept, nothing)
             .await
             .unwrap();
@@ -192,7 +207,7 @@ mod tests {
         let gone = async {
             let at = key(INSTANCE);
             store.delete(at, Precondition::None).await.unwrap();
-            Ok(())
+            Ok(Default::default())
         };
         let r = remove_instance(&store, &inst(true), rev, gone).await;
         assert_eq!(failed(r), None);

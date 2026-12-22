@@ -93,7 +93,8 @@ macro_rules! shown {
     };
 }
 
-// An operation is its own view: it has no field that is the operator's.
+// Each type here has a pinned list in `samples`, except the empty answer, which has no field. An
+// operation is its own view: it has no field that is the operator's.
 shown!(
     InstanceView,
     VolumeView,

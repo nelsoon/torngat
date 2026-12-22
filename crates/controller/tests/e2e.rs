@@ -957,7 +957,7 @@ async fn a_new_instance_costs_four_store_writes() {
     .await;
     assert_eq!(s, StatusCode::OK, "{op}");
     let id = uuid::Uuid::parse_str(op["id"].as_str().unwrap()).unwrap();
-    let okey = torngat_controller::keys::operation(id).unwrap();
+    let okey = torngat_controller::keys::operation(&scope, id).unwrap();
     eventually(
         &e.api,
         &format!("{BASE}/vm-1"),

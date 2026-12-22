@@ -140,12 +140,16 @@ pub const NETWORK_HIDDEN: &[&str] = &["status.message"];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
 pub const OPERATION_SHOWN: &[&str] = &[
+    "create_time",
     "done",
+    "end_time",
     "error.code",
     "error.message",
     "id",
     "message",
+    "name",
     "project_uid",
+    "request_id",
     "target",
 ];
 
