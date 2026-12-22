@@ -440,6 +440,7 @@ mod tests {
             "/again" => redirect("/file"),
             "/loop" => redirect("/loop"),
             "/http" => redirect("http://localhost/file"),
+            "/unspecified" => redirect("https://0.0.0.0/"),
             "/gzip" => b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc"
                 .to_vec(),
             "/chunked" => {
@@ -496,6 +497,11 @@ mod tests {
         assert!(matches!(
             f.length(&url("/http")).await,
             Err(FetchError::Redirect)
+        ));
+        // Where a redirect leads is checked as the first address is.
+        assert!(matches!(
+            f.length(&url("/unspecified")).await,
+            Err(FetchError::NotAllowed(_))
         ));
         assert!(matches!(
             f.length(&url("/gzip")).await,

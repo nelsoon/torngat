@@ -281,7 +281,7 @@ pub struct Store {
     /// [`Store::pause_next_get`]: the key whose next `get` waits, and its two channels.
     #[cfg(feature = "test-util")]
     get_pause: PauseSlot,
-    /// [`Store::pause_after_next_put`]: the key whose next `put` waits once written.
+    /// [`Store::pause_after_next_put`]: the key whose next write waits once written.
     #[cfg(feature = "test-util")]
     put_pause: PauseSlot,
 }
@@ -528,9 +528,9 @@ impl Store {
         Pause::arm(&self.get_pause, key)
     }
 
-    /// Makes the next [`Store::put`] of `key` on this store or its clones wait once it has
-    /// written, before it answers: the channels are those of [`Store::pause_next_get`]. Dropping
-    /// the put's future meanwhile leaves the write made and its answer lost: for tests of a
+    /// Makes the next [`Store::put`] of `key`, or [`Store::transact`] that puts or deletes it, on
+    /// this store or its clones wait once it has written, before it answers: the channels are those
+    /// of [`Store::pause_next_get`]. Dropping the write's future meanwhile leaves the write made and its answer lost: for tests of a
     /// caller that goes away while its write waits for its answer.
     #[cfg(feature = "test-util")]
     pub fn pause_after_next_put(
@@ -1042,7 +1042,16 @@ impl Store {
     /// that call it.
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
         txn.check()?;
-        self.write(Command::Transaction(txn)).await
+        #[cfg(feature = "test-util")]
+        let held: Vec<Key> = txn.operations.iter().map(|o| o.key().clone()).collect();
+        let written = self.write(Command::Transaction(txn)).await;
+        #[cfg(feature = "test-util")]
+        if written.is_ok() {
+            for key in &held {
+                Pause::hold(&self.put_pause, key).await;
+            }
+        }
+        written
     }
 
     /// The leader's side of a read made anywhere: confirms that this replica leads (ReadIndex: a
