@@ -31,7 +31,6 @@ tower = { version = "0.5", features = ["util"] }
 rcgen = "0.14"
 rustix = { version = "1.1", features = ["fs", "net", "process", "std", "thread"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-rustls-native-certs = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
@@ -47,6 +46,7 @@ zeroize = "1.9"
 torngat-api = { path = "../../api" }
 torngat-attest = { path = "../attest", optional = true }
 torngat-boottrust = { path = "../boottrust", optional = true }
+torngat-fetch = { path = "../fetch" }
 torngat-hostupdate = { path = "../hostupdate" }
 torngat-pki = { path = "../pki" }
 torngat-proto = { path = "../proto" }
@@ -54,6 +54,7 @@ dhcproto = "0.15.0"
 tokio-tun = "1"
 
 [dev-dependencies]
+torngat-fetch = { path = "../fetch", features = ["test-util"] }
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }
 # A fake control service in the unit tests (`Server::add_service`).

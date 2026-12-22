@@ -176,6 +176,7 @@ const NOT_WRITABLE: &[&str] = &[
     "keys/platform",
     "keys/recovery",
     "keys/projects/orgs/o",
+    "keys/projects/0b8d3c2a-5b8f-4e0e-9f2a-6c1d2e3f4a5b",
     "keys/volumes/0b8d3c2a-5b8f-4e0e-9f2a-6c1d2e3f4a5b",
     "platform/nodeidentities/n1",
     "platform/bootchecks/n1",
@@ -196,6 +197,7 @@ const NOT_WRITABLE: &[&str] = &[
 const NOT_READABLE: &[&str] = &[
     "keys/platform",
     "keys/recovery",
+    "keys/projects/0b8d3c2a-5b8f-4e0e-9f2a-6c1d2e3f4a5b",
     "keys/volumes/0b8d3c2a-5b8f-4e0e-9f2a-6c1d2e3f4a5b",
     "platform/raft/recovery",
     "platform/settings/tpmroots",

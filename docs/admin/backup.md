@@ -185,13 +185,18 @@ The cluster is then as it was at the backup:
   backup that has them. Until a node connects, its instances made since then keep running, and their network
   addresses, free in the restored controller, can be given to new instances. Instances deleted since then start again.
   Use the latest backup.
-- Volumes made since then are unknown, and their keys are gone: their data is lost.
+- Volumes made since then are unknown, and their keys are gone: their data is lost. So is that of a volume which was made
+  before the backup and first used after it: it is still listed, but with an error, as its disk does not open.
+  If an instance that uses such a volume still runs after the restore, copy its data off before the instance stops: the
+  disk is open until then, and never again.
 - A node that joined since then must join again: on it, stop `torngatd`, remove `node.json` and `identity` from
   `/var/lib/torngat`, and use a new token. One that was removed since then is accepted again. A node that was
   [registered in advance](nodes.md#register-a-node-in-advance) and joined since then comes back as a registration, so
   its next join needs a token made for its name (or delete the registration first); the node you restore on is the
   exception: its registration is not restored.
 - The keys of volumes deleted since then come back. Delete old backups that you no longer need.
+- From a backup made by a version whose project keys went by name, the [disks of
+  projects](changes.md#the-disks-of-projects-are-lost-at-this-update-breaking) cannot be opened.
 - Join tokens do not come back: make new ones. Nodes' renewal tokens do not come back either: a node whose
   certificate has expired joins again.
 - Settings are those of then, such as whether nodes need a TPM, and which TPM makers' certificates are trusted.

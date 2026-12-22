@@ -57,6 +57,7 @@ mod fence;
 pub mod heard;
 mod on_node;
 pub mod operations;
+pub mod project_key;
 pub mod relay;
 mod remove_instance;
 pub mod server;
@@ -102,6 +103,17 @@ pub fn operation_key(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
     segs.extend(scope.segments());
     segs.push(&id);
     Key::new("ops", segs)
+}
+
+/// Where the state key ([`torngat_api::tenancy::StateKey`]) of the organization or project `of` is
+/// stored: which object has the name now. The API writes it; the API and the controller both take
+/// the key from here. The platform has none: nothing is at the key this gives for it.
+pub fn tenancy_state_key(of: &Scope) -> Result<Key, KeyError> {
+    let segs = match of {
+        Scope::Organization { org } => vec!["organizations", org.as_str()],
+        of => of.segments(),
+    };
+    Key::new("tenancy", ["state"].into_iter().chain(segs))
 }
 
 /// Who calls the controller program through a seam.

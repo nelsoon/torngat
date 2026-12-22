@@ -409,6 +409,7 @@ async fn keyed(store: &Store, names: &[&str]) -> (crate::Controller, Vec<Uuid>) 
         }),
     )
     .await;
+    torngat_apiserver::testing::write_project(store, "acme", "web").await;
     let pool = pool(store, false).await;
     let mut uids = Vec::new();
     for name in names {

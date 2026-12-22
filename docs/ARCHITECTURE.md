@@ -880,10 +880,13 @@ instance's link cleared (one transaction).
 - Organization → folder → project hierarchy with inherited role bindings, deny policies and
   resource tags. Policy decisions use Cedar; organization constraints use CEL.
 - Sign-in with an organization's OpenID Connect provider (#557, being built): `crates/oidc` checks a
-  provider's key set and its ID tokens, with no I/O and the time as an argument. A token goes through
+  provider's key set and its ID tokens, with no I/O and the time as an argument, and fetches and holds
+  the key sets (`ProviderKeys`): in memory, in the background, each program for itself. A token goes through
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
+- `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
+  checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
@@ -1804,17 +1807,29 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   key and not the release rule. The operation checks on its own reads, in the order the endpoint
   did (the volume on the caller's pool by its id, the node in service, the volume in use and
   attached or being imported or filled, a formatted volume without a key record, a tombstone),
-  makes the project's key record and the volume's with `Absent` (a tombstone written meanwhile
-  wins), confirms its leadership, unwraps the key, logs it given or refused, and answers the key
-  (erased when dropped, never shown) or the refusal, with the number of writes it proposed (0 to
-  2, a lost race and a refused call included). Every code and message a node gets is the one it
-  got before. Limit (S2-N7): the controller program takes the serving program's word for the
-  caller, and every fact it checks is in a record the serving program writes; a taken-over
-  serving program can obtain the key of any volume whose key record is not a tombstone, one call
-  at a time, each logged, by rewriting first the volume's record (its phase, deletion, attachment
-  and pool) and its pool's `node` and `node_uid`, and can have a key made for a volume whose
-  key record is missing by clearing `formatted` and `format_started` in the volume's record; it
-  cannot write a key record or a tombstone. The operation has no limit of its own on calls.
+  finds the project's key by the project's uid (below), makes its record and the volume's with
+  `Absent` (a tombstone written meanwhile wins), confirms its leadership, unwraps the key, logs
+  it given or refused, and answers the key (erased when dropped, never shown) or the refusal, with
+  the number of writes it proposed (0 to 2, a lost race and a refused call included). Every code
+  and message a node gets is the one it got before (but for a project's key since #555, below).
+  Limit (S2-N7): the controller program takes the serving program's word for the caller, and every
+  fact it checks is in a record the serving program writes; a taken-over serving program can obtain
+  the key of any volume whose key record is not a tombstone, one call at a time, each logged, by
+  rewriting first the volume's record (its phase, deletion, attachment and pool) and its pool's
+  `node` and `node_uid`, and can have a key made for a volume whose key record is missing by
+  clearing `formatted` and `format_started` in the volume's record; it cannot write a key record or
+  a tombstone. The operation has no limit of its own on calls.
+  *Project keys go by uid* (#555): the record is at `keys/projects/<project uid>`
+  (`ProjectKeyRecord`, `crates/seam/src/project_key.rs`, format version 1: live, with the scope it
+  was made for, or a tombstone), and the uid is part of what the wrapped key is bound to.
+  `Volume.Key` reads the uid in the project's state key (`tenancy/state/...`, which the serving
+  program writes), uses a key only for the scope in its record and for a volume whose key record
+  names it, and makes a record, the project's or the volume's, only while the project is active, in
+  one transaction on the state key as read. A key that is there is given in a project being deleted
+  too. A write that lost its race is tried again after new reads, two writes a call at most. The key
+  of the platform's own volumes stays at `keys/projects/platform`, by name. Nothing reads a record
+  made under a project's name before; nothing destroys a project's key yet (the end of a project,
+  next).
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a). The contract is built (S2-8a), and the
   serving program serves it (S2-8b) to the scheduling program (S2-8c), whose passes read nothing
