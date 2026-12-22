@@ -14,7 +14,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use torngat_apiserver::admin_keys::{AdminKey, AdminKeys};
 use torngat_apiserver::auth::{MAX_CHECKS_IN_FLIGHT, MAX_REFUSALS};
-use torngat_apiserver::{HEAD_TIMEOUT, Listener, MAX_HEAD, serve_tls, serve_tls_until, testing};
+use torngat_apiserver::{
+    HEAD_TIMEOUT, Listener, MAX_HEAD, STOP_FIRST_REQUEST, serve_tls, serve_tls_until, testing,
+};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_pki::{Ca, ServerRole};
 
@@ -119,6 +121,33 @@ async fn a_stop_answers_the_requests_under_way_within_its_grace() {
         assert!(whole || told.elapsed() >= grace);
         s.store.shutdown().await.unwrap();
     }
+}
+
+/// A stop gives a connection that had no request yet, its handshake done, a short time for its
+/// first one: sent then, it is answered; a connection that stays silent is closed at the end of
+/// that time and holds the stop no longer (here, far less than the grace).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_waits_a_short_time_for_a_connection_s_first_request() {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let grace = Duration::from_secs(60);
+    let (s, ended) = server_until(Listener::Network, Some((stopped, grace))).await;
+    let mut asks = s.connect(admin()).await;
+    let mut silent = s.connect(admin()).await;
+    // Taken by the server.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let told = Instant::now();
+    stop.send(()).unwrap();
+    // Told: the port is closed.
+    while TcpStream::connect(s.addr).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    asks.write_all(GET).await.unwrap();
+    assert_eq!(status_line(&mut asks).await.unwrap(), "HTTP/1.1 200 OK");
+    let r = tokio::time::timeout(Duration::from_secs(20), ended).await;
+    assert!(r.unwrap().unwrap().is_ok());
+    assert!(told.elapsed() >= STOP_FIRST_REQUEST);
+    assert_eq!(status_line(&mut silent).await, None);
+    s.store.shutdown().await.unwrap();
 }
 
 impl Server {

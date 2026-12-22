@@ -12,6 +12,10 @@
 //! - [`incoming_diverted`]: the same, each connection first offered, before any TLS, to a
 //!   [`Divert`] that may take it (the join endpoint passes connections on to the leader,
 //!   [`crate::join_pass`]).
+//! - At a stop ([`Stop`]) the connections the kernel had queued are taken (bounded), the port closes,
+//!   and the handshakes in progress may end for [`crate::STOP_HANDSHAKES`]: a TLS 1.3 client ends its own
+//!   first and sends its request at once, so a connection dropped there loses a request its client
+//!   sent.
 //! - [`listen`]: binds a listener with a pending-connection queue of a given length.
 //!
 //! Every accepted connection has `TCP_NODELAY`: the endpoints answer small requests, which Nagle's
@@ -28,6 +32,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::server::TlsStream;
 use torngat_pki::Validity;
 use torngat_pki::tls::provider;
+
+use crate::Stop;
 
 /// Bounds on the TLS handshakes in progress on one endpoint.
 #[derive(Debug, Clone, Copy)]
@@ -186,22 +192,32 @@ pub const API_HANDSHAKES: Handshakes = Handshakes {
     timeout: Duration::from_secs(10),
 };
 
+/// How long a stopping endpoint takes connections the kernel had queued, at most ([`queued`]).
+const STOP_ACCEPT: Duration = Duration::from_millis(100);
+
 /// The API's TLS connections on `listener` ([`torngat_pki::admin::api_server_config`]: HTTP/1.1,
 /// no early data), presenting `cert`: a client certificate is asked for and not required, and one
 /// given is checked by [`torngat_pki::admin::AdminVerifier`] (the client proves its key; no issuer
 /// is trusted: the API checks the key against the administrator keys at each request). The same
 /// TLS settings as the controller's other endpoints otherwise, and [`API_HANDSHAKES`] for this
 /// listener alone, so that a flood of handshakes on one of the API's listeners (the network one)
-/// cannot hold back the other (the loopback one).
+/// cannot hold back the other (the loopback one). Until `stop`, as [`incoming_diverted`].
 pub fn api_incoming(
     listener: TcpListener,
     cert: Arc<CertSlot>,
+    stop: Stop,
 ) -> Result<
     impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static,
     TlsError,
 > {
     let config = torngat_pki::admin::api_server_config(cert)?;
-    Ok(incoming(listener, config, API_HANDSHAKES))
+    Ok(incoming_diverted(
+        listener,
+        config,
+        API_HANDSHAKES,
+        None,
+        stop,
+    ))
 }
 
 /// A connection handed back to be served here after all ([`Divert::divert`]), or `None` once
@@ -217,23 +233,29 @@ pub trait Divert: Send + Sync + 'static {
     fn divert(&self, tcp: TcpStream, peer: std::net::SocketAddr) -> Result<Diverted, TcpStream>;
 }
 
-/// The TLS connections made on `listener`, for `Server::serve_with_incoming`.
+/// The TLS connections made on `listener`, for `Server::serve_with_incoming`, until they are
+/// dropped.
 pub fn incoming(
     listener: TcpListener,
     config: rustls::ServerConfig,
     limits: Handshakes,
 ) -> impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static
 {
-    incoming_diverted(listener, config, limits, None)
+    incoming_diverted(listener, config, limits, None, Stop::never())
 }
 
 /// [`incoming`], each connection first offered to `divert` (when given), before any TLS and
-/// before it counts as a handshake.
+/// before it counts as a handshake. At `stop` it takes the connections the kernel had queued
+/// ([`queued`]), closes the port, and ends once the handshakes in progress ended. Its server waits
+/// for that end [`crate::STOP_HANDSHAKES`] at most ([`Stop::handshakes_over`]), then drops it, which closes
+/// what is left. `divert` takes no connection after the stop: one it would take is closed, before
+/// any TLS; one it took goes on as before, and the end does not wait for it.
 pub fn incoming_diverted(
     listener: TcpListener,
     config: rustls::ServerConfig,
     limits: Handshakes,
     divert: Option<Arc<dyn Divert>>,
+    stop: Stop,
 ) -> impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static
 {
     use tokio_stream::StreamExt;
@@ -245,11 +267,13 @@ pub fn incoming_diverted(
         tx,
     };
     tokio::spawn(async move {
+        let mut stopping = std::pin::pin!(stop.clone().requested());
         loop {
             let accepted = tokio::select! {
                 a = listener.accept() => a,
                 // tonic has gone: stop accepting.
                 () = here.tx.closed() => return,
+                () = &mut stopping => break,
             };
             let (tcp, peer) = match accepted {
                 Ok(c) => c,
@@ -260,27 +284,33 @@ pub fn incoming_diverted(
                     continue;
                 }
             };
-            // Small requests and answers: not held back by Nagle's algorithm.
-            if let Err(e) = tcp.set_nodelay(true) {
-                tracing::debug!(%peer, error = %e, "cannot set TCP_NODELAY");
-            }
-            let offered = match &divert {
-                Some(d) => d.divert(tcp, peer),
-                None => Err(tcp),
-            };
-            let tcp = match offered {
-                Err(tcp) => tcp,
-                Ok(taken) => {
-                    let here = here.clone();
+            match offer(divert.as_deref(), tcp, peer) {
+                Err(tcp) => here.handshake(tcp, peer),
+                Ok(mut taken) => {
+                    let (here, stop) = (here.clone(), stop.clone());
                     tokio::spawn(async move {
-                        if let Some(tcp) = taken.await {
-                            here.handshake(tcp, peer);
+                        tokio::select! {
+                            tcp = &mut taken => {
+                                if let Some(tcp) = tcp {
+                                    here.handshake(tcp, peer);
+                                }
+                                return;
+                            }
+                            () = stop.requested() => {}
                         }
+                        // It goes on; the endpoint's end does not wait for it (no `here` held).
+                        drop(here);
+                        taken.await;
                     });
-                    continue;
                 }
-            };
-            here.handshake(tcp, peer);
+            }
+        }
+        // The port is closed once `queued` returns.
+        let until = std::time::Instant::now() + STOP_ACCEPT;
+        for (tcp, peer) in queued(listener, limits.max, until) {
+            if let Err(tcp) = offer(divert.as_deref(), tcp, peer) {
+                here.handshake(tcp, peer);
+            }
         }
     });
     tokio_stream::wrappers::ReceiverStream::new(rx).map(|(s, permit)| {
@@ -288,6 +318,53 @@ pub fn incoming_diverted(
         drop(permit);
         Ok(s)
     })
+}
+
+/// Offers a new connection to `divert`, if there is one: `Err(tcp)` to serve it here.
+fn offer(
+    divert: Option<&dyn Divert>,
+    tcp: TcpStream,
+    peer: std::net::SocketAddr,
+) -> Result<Diverted, TcpStream> {
+    // Small requests and answers: not held back by Nagle's algorithm.
+    if let Err(e) = tcp.set_nodelay(true) {
+        tracing::debug!(%peer, error = %e, "cannot set TCP_NODELAY");
+    }
+    match divert {
+        Some(d) => d.divert(tcp, peer),
+        None => Err(tcp),
+    }
+}
+
+/// The connections the kernel completed on `listener` and nobody accepted yet, at most `max` of them
+/// and none after `until`, so that a flood cannot keep the port open; `listener` is closed
+/// when it returns. The kernel resets what it still held: those clients had no TLS, so they sent no
+/// request. The system call is made directly: tokio's `accept` can wait with a connection queued
+/// (its reactor has not told it yet).
+fn queued(
+    listener: TcpListener,
+    max: usize,
+    until: std::time::Instant,
+) -> Vec<(TcpStream, std::net::SocketAddr)> {
+    use std::io::ErrorKind::{ConnectionAborted, Interrupted};
+    let mut taken = Vec::new();
+    let Ok(listener) = listener.into_std() else {
+        return taken;
+    };
+    while taken.len() < max && std::time::Instant::now() < until {
+        match listener.accept() {
+            Ok((tcp, peer)) => {
+                let tcp = tcp
+                    .set_nonblocking(true)
+                    .and_then(|()| TcpStream::from_std(tcp));
+                taken.extend(tcp.map(|tcp| (tcp, peer)));
+            }
+            Err(e) if matches!(e.kind(), ConnectionAborted | Interrupted) => {}
+            // None left (`WouldBlock`), or none can be taken.
+            Err(_) => break,
+        }
+    }
+    taken
 }
 
 /// What serves a connection here: its TLS handshake, bounded, then the stream to tonic.
@@ -308,7 +385,11 @@ impl Here {
         };
         let (acceptor, tx, timeout) = (self.acceptor.clone(), self.tx.clone(), self.timeout);
         tokio::spawn(async move {
-            let tls = tokio::time::timeout(timeout, acceptor.accept(tcp)).await;
+            let tls = tokio::select! {
+                tls = tokio::time::timeout(timeout, acceptor.accept(tcp)) => tls,
+                // Its server has gone: closed now, not at its timeout.
+                () = tx.closed() => return,
+            };
             match tls {
                 // The permit goes with the connection, until tonic takes it.
                 Ok(Ok(s)) => {
@@ -480,6 +561,14 @@ mod tests {
         addr: std::net::SocketAddr,
         ca_pem: &[u8],
     ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        handshake_on(TcpStream::connect(addr).await?, ca_pem).await
+    }
+
+    /// The same on the connection `tcp`.
+    async fn handshake_on(
+        tcp: TcpStream,
+        ca_pem: &[u8],
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         use rustls::pki_types::ServerName;
         let mut roots = rustls::RootCertStore::empty();
         for c in CertificateDer::pem_slice_iter(ca_pem) {
@@ -490,7 +579,6 @@ mod tests {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let tcp = TcpStream::connect(addr).await?;
         tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(
                 ServerName::try_from(torngat_pki::CONTROLLER_NAME).unwrap(),
@@ -559,6 +647,155 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    /// A stopping endpoint takes what the kernel had queued up to a number and an instant, and the
+    /// port is closed then, whatever is left: a flood cannot keep it open.
+    #[tokio::test]
+    async fn a_stop_takes_a_bounded_number_of_queued_connections_and_closes_the_port() {
+        let later = std::time::Instant::now() + Duration::from_secs(60);
+        for (max, until, taken) in [
+            (8, later, 5),
+            (3, later, 3),
+            (8, std::time::Instant::now(), 0),
+        ] {
+            let l = listen("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+            let addr = l.local_addr().unwrap();
+            let mut clients = Vec::new();
+            for _ in 0..5 {
+                clients.push(std::net::TcpStream::connect(addr).unwrap());
+            }
+            let got = queued(l, max, until);
+            assert_eq!(got.len(), taken, "at most {max}");
+            let refused = std::net::TcpStream::connect(addr).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+            // In the order they came.
+            for ((_, peer), client) in got.iter().zip(&clients) {
+                assert_eq!(*peer, client.local_addr().unwrap());
+            }
+        }
+    }
+
+    type Conns = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = std::io::Result<TlsStream<TcpStream>>> + Send>,
+    >;
+
+    /// An endpoint on loopback with room for `max` handshakes, offering its connections to
+    /// `divert`: its address, its connections, and its stop.
+    fn stoppable(
+        slot: Arc<CertSlot>,
+        max: usize,
+        divert: Option<Arc<dyn Divert>>,
+    ) -> (
+        std::net::SocketAddr,
+        Conns,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let limits = Handshakes {
+            max,
+            timeout: Duration::from_secs(10),
+        };
+        let l = listen("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, stop) = Stop::new();
+        let config = server_config(slot, None).unwrap();
+        let conns = incoming_diverted(l, config, limits, divert, stop);
+        (addr, Box::pin(conns), tx)
+    }
+
+    /// A connection to `addr` made without letting this thread run anything else: still queued in
+    /// the kernel when it returns.
+    fn connect_queued(addr: std::net::SocketAddr) -> TcpStream {
+        let tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        TcpStream::from_std(tcp).unwrap()
+    }
+
+    /// At a stop, a handshake in progress and one of a connection still queued end and are given to
+    /// the server, then the connections end; the bound on handshakes holds meanwhile: one over it
+    /// is closed at once.
+    #[tokio::test]
+    async fn a_stop_lets_the_handshakes_in_progress_end_within_their_bound() {
+        use tokio_stream::StreamExt;
+        let within = Duration::from_secs(10);
+        let (ca, slot) = ca_and_slot();
+        let (addr, mut conns, stop) = stoppable(slot, 2, None);
+        let accepted = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (queued, mut over) = (connect_queued(addr), connect_queued(addr));
+        stop.send(true).unwrap();
+        assert!(closed(&mut over, within).await, "over the bound");
+        let mut open = Vec::new();
+        for tcp in [accepted, queued] {
+            open.push(handshake_on(tcp, ca.cert_pem().as_bytes()).await.unwrap());
+            let served = tokio::time::timeout(within, conns.next()).await.unwrap();
+            assert!(served.unwrap().is_ok());
+        }
+        let end = tokio::time::timeout(within, conns.next()).await.unwrap();
+        assert!(end.is_none(), "no handshake is left");
+    }
+
+    /// Once the server has gone, a silent client's connection is closed at once, not at the
+    /// handshakes' timeout.
+    #[tokio::test]
+    async fn a_silent_client_is_closed_when_the_server_goes() {
+        let (addr, conns, stop) = stoppable(slot(), 2, None);
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(true).unwrap();
+        assert!(
+            !closed(&mut silent, Duration::from_millis(200)).await,
+            "it still may end its handshake"
+        );
+        drop(conns);
+        assert!(closed(&mut silent, Duration::from_secs(5)).await);
+    }
+
+    /// Takes every connection; its tasks never end, and tell that they run.
+    struct TakesAll(tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>);
+
+    impl Divert for TakesAll {
+        fn divert(
+            &self,
+            tcp: TcpStream,
+            peer: std::net::SocketAddr,
+        ) -> Result<Diverted, TcpStream> {
+            let runs = self.0.clone();
+            Ok(Box::pin(async move {
+                let _ = runs.send(peer);
+                let _held = tcp;
+                std::future::pending().await
+            }))
+        }
+    }
+
+    /// A connection diverted before the stop goes on and does not hold the endpoint's end; one
+    /// still queued at the stop is closed, not diverted. (The accept loop finds the queued
+    /// connection and the stop together, and may take it first: rounds until the stop won.)
+    #[tokio::test]
+    async fn a_stop_waits_for_no_diverted_connection_and_diverts_none() {
+        use tokio_stream::StreamExt;
+        let mut rounds = 0;
+        loop {
+            let (tx, mut runs) = tokio::sync::mpsc::unbounded_channel();
+            let (addr, mut conns, stop) = stoppable(slot(), 2, Some(Arc::new(TakesAll(tx))));
+            let mut before = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(runs.recv().await, Some(before.local_addr().unwrap()));
+            let mut queued = connect_queued(addr);
+            stop.send(true).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(5), conns.next()).await;
+            assert!(ended.unwrap().is_none(), "held by the diverted connection");
+            assert!(
+                !closed(&mut before, Duration::from_millis(100)).await,
+                "it goes on"
+            );
+            if runs.try_recv().is_err() {
+                assert!(closed(&mut queued, Duration::from_secs(5)).await);
+                return;
+            }
+            rounds += 1;
+            assert!(rounds < 50, "diverted after the stop");
+        }
     }
 
     #[tokio::test]

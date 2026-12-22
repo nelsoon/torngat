@@ -595,6 +595,41 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
     assert!(!serving.stderr().contains("the stop took too long"));
 }
 
+/// A connection the serving program accepted, its handshake not begun, when it is told to stop: the
+/// handshake goes on and its request is answered, on both of the API's listeners (it was dropped
+/// before, with the request its client had sent). Then the program ends with 0.
+#[test]
+fn the_serving_program_serves_a_handshake_under_way_at_its_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_api(&mut serving);
+    agent.kill();
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let begun = [&n.api, &n.api_tls].map(|api| TcpStream::connect(api).unwrap());
+    // Accepted.
+    std::thread::sleep(Duration::from_millis(300));
+    let pid = rustix::process::Pid::from_raw(i32::try_from(serving.0.id()).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    while TcpStream::connect(&n.api).is_ok() || TcpStream::connect(&n.api_tls).is_ok() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for tcp in begun {
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut tls = common::tls_over(tcp, &ca, Some(&KEY.0));
+        let mut got = Vec::new();
+        let _ = tls.write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n\r\n");
+        let _ = tls.read_to_end(&mut got);
+        let got = String::from_utf8_lossy(&got).into_owned();
+        assert!(got.starts_with("HTTP/1.1 200 OK"), "{got:?}");
+    }
+    let status = serving.exit_within(Duration::from_secs(10));
+    assert!(status.success(), "{}", serving.stderr());
+}
+
 /// Q521 a (#144 S2-6e): a controller whose serving program is away does not report that it runs
 /// the controller's services, and reports it once the serving program serves.
 #[test]

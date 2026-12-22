@@ -302,7 +302,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 - A controller stops (SIGINT or SIGTERM) in this order: its serving program (#144 S2-6e; systemd
   stops it first, as its unit is ordered after the controller program's), whose API listeners and
   control and join endpoints stop together (`Stop`: listening sockets closed at once, requests and
-  calls in progress given `STOP_GRACE`, 1 s), within 5 s and its unit's 8 s; then the controller program: the seam's
+  calls in progress given `STOP_GRACE`, 1 s; connections accepted or queued before the socket closed
+  are served in it too, their handshake given `STOP_HANDSHAKES`, 500 ms, and an API connection's first
+  request `STOP_FIRST_REQUEST`, 250 ms: `tls::incoming_diverted`), within 5 s and its unit's 8 s; then the controller program: the seam's
   two servers (their calls and running writes given `CALL_WITHIN`, 30 s; a connection with no
   running call is cut after 1 s), then the peer listener and the store, within `STOP_LIMIT`
   (100 s; the agent's stop, which waits for both programs, has the same one) or until a second

@@ -1132,15 +1132,22 @@ pub enum ServeError {
     Transport(#[from] tonic::transport::Error),
 }
 
-/// When a server stops ([`serve`], [`join_service::serve_join`]): at once it stops accepting (its
-/// listening socket is closed, so new connections are refused by the kernel), then it ends once its
-/// connections have closed, or [`STOP_GRACE`] after the stop at the latest. Calls still running
-/// then (a node's sync stream) go on with the process, and end with the store.
+/// When a server stops ([`serve`], [`join_service::serve_join`], the API's listeners): at once it
+/// takes the connections already queued, a bounded number, and closes its listening socket, so new
+/// connections are refused by the kernel; the TLS handshakes in progress have [`STOP_HANDSHAKES`] to
+/// end and are served ([`tls::incoming_diverted`]); then its connections are told to end once their
+/// calls in progress are answered. It ends once they have closed, or [`STOP_GRACE`] after the stop
+/// at the latest. Calls still running then (a node's sync stream) go on with the process, and end
+/// with the store.
 #[derive(Debug, Clone)]
 pub struct Stop(tokio::sync::watch::Receiver<bool>);
 
 /// How long a stopping server lets its calls in progress finish.
 pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a stopping server waits for the TLS handshakes in progress, within [`STOP_GRACE`]: the
+/// rest is left to answer the requests that come with them.
+pub const STOP_HANDSHAKES: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Stop {
     /// A stop, and what requests it (`send(true)`). Dropping the sender never requests it.
@@ -1161,14 +1168,26 @@ impl Stop {
         }
     }
 
+    /// Whether the stop is requested.
+    pub fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Returns [`STOP_HANDSHAKES`] after the stop is requested: when a server drops its connections
+    /// ([`tls::incoming_diverted`]), unless they ended before, with no handshake left.
+    pub async fn handshakes_over(self) {
+        self.requested().await;
+        tokio::time::sleep(STOP_HANDSHAKES).await;
+    }
+
     /// Runs `server` (which stops accepting on this stop) until it ends, or [`STOP_GRACE`] after
-    /// the stop.
-    async fn bound(
+    /// the stop (`Ok`).
+    pub async fn bound<E>(
         self,
-        server: impl std::future::Future<Output = Result<(), tonic::transport::Error>>,
-    ) -> Result<(), ServeError> {
+        server: impl std::future::Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
         tokio::select! {
-            r = server => Ok(r?),
+            r = server => r,
             () = async {
                 self.requested().await;
                 tokio::time::sleep(STOP_GRACE).await;
@@ -1213,7 +1232,7 @@ pub async fn serve(
 ) -> Result<(), ServeError> {
     let ctl = ctl.into();
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
-    let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
+    let incoming = tls::incoming_diverted(listener, config, CONTROL_HANDSHAKES, None, stop.clone());
     let leader = ctl.leader.clone();
     let service = ControlService::new(ctl);
     let index = service.index().clone();
@@ -1225,8 +1244,8 @@ pub async fn serve(
             leader,
             index,
         })
-        .serve_with_incoming_shutdown(incoming, stop.clone().requested());
-    stop.bound(server).await
+        .serve_with_incoming_shutdown(incoming, stop.clone().handshakes_over());
+    Ok(stop.bound(server).await?)
 }
 
 /// The control endpoint's gate ([`leader::admit`]), in front of the service: it sees which call
@@ -1333,12 +1352,12 @@ pub async fn serve_pointing(
     stop: Stop,
 ) -> Result<(), ServeError> {
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
-    let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
+    let incoming = tls::incoming_diverted(listener, config, CONTROL_HANDSHAKES, None, stop.clone());
     let server = tonic::transport::Server::builder()
         .max_concurrent_streams(32)
         .add_service(Pointing(Arc::new(leader)))
-        .serve_with_incoming_shutdown(incoming, stop.clone().requested());
-    stop.bound(server).await
+        .serve_with_incoming_shutdown(incoming, stop.clone().handshakes_over());
+    Ok(stop.bound(server).await?)
 }
 
 #[cfg(test)]
