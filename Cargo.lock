@@ -3372,6 +3372,7 @@ dependencies = [
  "torngat-api",
  "torngat-apiserver",
  "torngat-hostupdate",
+ "torngat-iam",
  "torngat-members",
  "torngat-pki",
  "torngat-seam",
@@ -3505,6 +3506,15 @@ dependencies = [
  "thiserror 2.0.21",
  "torngat-api",
  "uuid",
+]
+
+[[package]]
+name = "torngat-iam"
+version = "2026.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "torngat-api",
+ "torngat-pki",
 ]
 
 [[package]]

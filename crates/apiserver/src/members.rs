@@ -508,11 +508,13 @@ fn refusal(e: torngat_members::admit::Refusal) -> ApiError {
 }
 
 /// What an update of a node wrote, so that it can be undone ([`follow_roles`]): the spec it
-/// replaced, and the generation it wrote.
+/// replaced, and the generation it wrote; and the name of the administrator key it was made with,
+/// for the log.
 #[derive(Debug, Clone)]
 pub(crate) struct Undo {
     pub before: NodeSpec,
     pub generation: u64,
+    pub by: Name,
 }
 
 /// Writes `node` (read at `rev`) with `spec`, by compare-and-swap: `false` if it changed since it
@@ -649,11 +651,11 @@ pub(crate) async fn follow_roles(
                 // the rest of this update stays, and both are said. (The refusals of a change of
                 // `compute` are the only `FailedPrecondition` of a write of the spec: a force
                 // waiting or started, a removal record that cannot be read.)
-                Err(ApiError::FailedPrecondition(refused)) if whole.is_some() => {
+                Err(ApiError::FailedPrecondition(refused)) if let Some(u) = whole => {
                     if !write_spec(st, n.clone(), rev, address_only).await? {
                         continue;
                     }
-                    tracing::info!(%node, member = id,
+                    tracing::info!(%node, member = id, by_name = %u.by,
                         "node update partly undone: its peer address was not applied, and compute cannot be given back");
                     return Err(ApiError::FailedPrecondition(format!(
                         "{why}; spec.peer_address of node {node} was set back to it, and the rest \
@@ -662,8 +664,9 @@ pub(crate) async fn follow_roles(
                 }
                 Err(e) => return Err(e),
             }
-            if whole.is_some() {
-                tracing::info!(%node, member = id, "node update undone: its peer address was not applied");
+            if let Some(u) = whole {
+                tracing::info!(%node, member = id, by_name = %u.by,
+                    "node update undone: its peer address was not applied");
                 return Err(ApiError::FailedPrecondition(format!(
                     "{why}; nothing of this update of node {node} was saved (its spec is as it \
                      was before): send it again without the address, or with {kept}"
@@ -713,7 +716,7 @@ pub(crate) async fn follow_roles(
                         };
                         match write_spec(st, n.clone(), rev, u.before.clone()).await {
                             Ok(true) => {
-                                tracing::info!(%node, member = id,
+                                tracing::info!(%node, member = id, by_name = %u.by,
                                     "node update undone: the node cannot be made a controller now");
                                 return Err(ApiError::FailedPrecondition(format!(
                                     "{why}; nothing of this update of node {node} was saved (its \
@@ -1208,6 +1211,7 @@ mod tests {
         let undo = Undo {
             before: old.spec.clone(),
             generation: 4,
+            by: Name::new("test").unwrap(),
         };
         let e = follow_roles(&st, &n1, Some(&undo)).await.unwrap_err();
         assert!(
@@ -1313,6 +1317,7 @@ mod tests {
                 ..Default::default()
             },
             generation: 4,
+            by: Name::new("test").unwrap(),
         };
         let gave = undo(&[Role::Compute]);
         let e = follow_roles(&st, &n1, Some(&gave)).await.unwrap_err();
@@ -1500,6 +1505,7 @@ mod tests {
         let undo = Undo {
             before: old.spec.clone(),
             generation: 4,
+            by: Name::new("test").unwrap(),
         };
         let e = follow_roles(&st, &n1, Some(&undo)).await.unwrap_err();
         assert!(
@@ -1746,6 +1752,7 @@ mod tests {
         let undo = Undo {
             before: old.spec.clone(),
             generation: new.metadata.generation,
+            by: Name::new("test").unwrap(),
         };
         // The boot setting loses its signers while the operation reads it.
         let (reached, release) = store.pause_next_get(boot_key.clone());
@@ -2143,6 +2150,7 @@ mod tests {
         let undo = Undo {
             before: old.spec.clone(),
             generation: new.metadata.generation,
+            by: Name::new("test").unwrap(),
         };
         boot_setting(&store, signers).await;
         over.seam.client().unwrap().lose_answers(lost);

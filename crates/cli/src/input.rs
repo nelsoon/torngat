@@ -595,6 +595,7 @@ mod tests {
         "sha512",
         "url",
         "description",
+        "display-name",
         "source",
         "uplink",
     ];

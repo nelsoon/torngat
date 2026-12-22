@@ -34,6 +34,7 @@ tungstenite = { version = "0.29", default-features = false }
 uuid.workspace = true
 torngat-api = { path = "../../api" }
 torngat-hostupdate = { path = "../hostupdate" }
+torngat-iam = { path = "../iam" }
 torngat-members = { path = "../members" }
 torngat-pki = { path = "../pki" }
 torngat-seam = { path = "../seam" }

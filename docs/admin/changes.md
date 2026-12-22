@@ -36,6 +36,29 @@ node; without them no update can be made.
 - `torngat backup save` needs controllers of this release: an earlier one sends no SHA-256 with the backup, and the
   command refuses it.
 
+## Organizations and projects can be made
+
+- `torngat org` and `torngat project` create, list, show and change organizations and projects
+  ([Organizations and projects](organizations.md)). A program can send the create of an organization again safely, with a
+  request id.
+- **Make the organization and the project of every `ORG/PROJECT` you already use**, with the same names: what is in them
+  stays as it is. This version still creates instances, volumes, images and networks in a project that nobody made; a
+  later one refuses it.
+- **An `ORG` named `default`, `platform`, `system` or `torngat` cannot be made**: these names are reserved. If you use one,
+  move to another name before that later version: see [After an
+  update](organizations.md#after-an-update).
+- Nothing can be deleted yet, and there are no folders yet.
+
+## The log names the administrator key that changed a node
+
+- These log lines of the API say which administrator key made the change, `by_name=`, the key's name in
+  `torngat admin-key list`: a node's target host version, its roles (`roles changed`, with the roles before and after)
+  or its placement changed; its role `compute` taken away or given back; a role removal forced, withdrawn or
+  forgotten; and a node update that the server undid, whole or in part (`node update undone`, `node update partly
+  undone`). Read them with `journalctl -u torngat-controller-serve` on the controller that led at the time.
+- When the server undoes an update that changed `compute`, its line for `compute` put back has no `by_name=`; the
+  `node update undone` line after it has.
+
 ## The scheduling runs in a program of its own (breaking)
 
 - A controller has a third program: the scheduling program, `torngatd schedule`, unit
