@@ -4,7 +4,7 @@
 //! So: public addresses only (Q635 c), port 443 only, each address checked before the connection
 //! goes to it (`torngat_fetch`), no redirect followed, and every step bounded in bytes and time.
 //! A request carries nothing of ours. An error says one of two things, and nothing of an address,
-//! a status or an answer.
+//! a status or an answer; the program's log gets the step that failed besides ([`Failed`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +35,28 @@ pub enum FetchError {
     NotADocument,
 }
 
+/// A failed fetch: what the organization may be told, and `why`, which is for the program's log
+/// alone. A text fixed in the source, so that nothing of an answer can be in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Failed {
+    pub(crate) error: FetchError,
+    pub(crate) why: &'static str,
+}
+
+pub(crate) const fn unreachable(why: &'static str) -> Failed {
+    Failed {
+        error: FetchError::Unreachable,
+        why,
+    }
+}
+
+const fn not_a_document(why: &'static str) -> Failed {
+    Failed {
+        error: FetchError::NotADocument,
+        why,
+    }
+}
+
 /// What is fetched, as the provider's record said before the fetch began.
 #[derive(Debug)]
 pub(crate) struct Target {
@@ -55,7 +77,7 @@ pub(crate) struct Fetched {
 pub(crate) struct Fetcher {
     /// `None`: the system trusts nobody, so only a provider with a `ca` can be fetched.
     system: Option<Arc<rustls::ClientConfig>>,
-    reach: Reach,
+    pub(crate) reach: Reach,
     names: Names,
     /// For each name lookup, each connection and the head of each answer.
     pub(crate) step: Duration,
@@ -81,10 +103,10 @@ impl Fetcher {
         target: &Target,
         jwks_uri: Option<String>,
         place: &Arc<P>,
-    ) -> Result<Fetched, FetchError> {
+    ) -> Result<Fetched, Failed> {
         timeout(self.total, self.fetch_within(target, jwks_uri, place))
             .await
-            .map_err(|_| FetchError::Unreachable)?
+            .map_err(|_| unreachable("the time for both documents is over"))?
     }
 
     async fn fetch_within<P: Send + Sync + 'static>(
@@ -92,12 +114,12 @@ impl Fetcher {
         target: &Target,
         jwks_uri: Option<String>,
         place: &Arc<P>,
-    ) -> Result<Fetched, FetchError> {
+    ) -> Result<Fetched, Failed> {
         let tls = match &target.ca {
             Some(ca) => trusting(ca),
             None => self.system.clone(),
         }
-        .ok_or(FetchError::Unreachable)?;
+        .ok_or(unreachable("no usable certificate authority"))?;
         let dial = Dial {
             tls: &tls,
             reach: self.reach,
@@ -108,14 +130,17 @@ impl Fetcher {
         let jwks_uri = match jwks_uri {
             Some(known) => known,
             None => {
-                let document = discovery(&target.issuer).ok_or(FetchError::Unreachable)?;
+                let document =
+                    discovery(&target.issuer).ok_or(unreachable("the issuer's address"))?;
                 let document = get(&dial, &document, MAX_DOCUMENT_BYTES, place.clone()).await?;
-                keys_address(&document, &target.issuer).ok_or(FetchError::NotADocument)?
+                keys_address(&document, &target.issuer)
+                    .ok_or(not_a_document("not the issuer's discovery document"))?
             }
         };
-        let address = address(&jwks_uri).ok_or(FetchError::NotADocument)?;
+        let address = address(&jwks_uri).ok_or(not_a_document("the key set's address"))?;
         let keys = get(&dial, &address, MAX_KEY_SET_BYTES, place.clone()).await?;
-        let keys = KeySet::parse(target.source, &keys).map_err(|_| FetchError::NotADocument)?;
+        let keys = KeySet::parse(target.source, &keys)
+            .map_err(|_| not_a_document("the key set is refused"))?;
         Ok(Fetched { jwks_uri, keys })
     }
 }
@@ -159,24 +184,25 @@ async fn get(
     uri: &Uri,
     max: usize,
     place: impl Send + 'static,
-) -> Result<Vec<u8>, FetchError> {
+) -> Result<Vec<u8>, Failed> {
     let answer = dial.get(uri, place).await;
-    let answer = answer.map_err(|_| FetchError::Unreachable)?;
+    let answer = answer.map_err(|e| unreachable(e.kind()))?;
     let mut encodings = answer.headers().get_all(header::CONTENT_ENCODING).iter();
-    if answer.status() != StatusCode::OK
-        || encodings.any(|e| !e.as_bytes().eq_ignore_ascii_case(b"identity"))
-    {
-        return Err(FetchError::NotADocument);
+    if answer.status() != StatusCode::OK {
+        return Err(not_a_document("a status other than 200"));
+    }
+    if encodings.any(|e| !e.as_bytes().eq_ignore_ascii_case(b"identity")) {
+        return Err(not_a_document("an encoded document"));
     }
     let mut body = answer.into_body();
     let mut document = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| FetchError::Unreachable)?;
+        let frame = frame.map_err(|_| unreachable("the document was cut"))?;
         let Ok(data) = frame.into_data() else {
             continue;
         };
         if data.len() > max - document.len() {
-            return Err(FetchError::NotADocument);
+            return Err(not_a_document("a document too long"));
         }
         document.extend_from_slice(&data);
     }

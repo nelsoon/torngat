@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use serde_json::json;
@@ -27,7 +29,45 @@ fn provider(uid: u128, generation: u64) -> Provider {
 
 /// How many places are taken.
 fn fetching(keys: &ProviderKeys) -> usize {
-    lock(&keys.0.places).len()
+    lock(&keys.0.places).taken.len()
+}
+
+/// Waits for `done`, with a paused clock too.
+async fn until(done: impl Fn() -> bool) {
+    while !done() {
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Name lookups that do not end while the gate is shut, then lead to `address` or nowhere.
+#[derive(Clone, Default)]
+struct Gate {
+    shut: Arc<AtomicBool>,
+    begun: Arc<AtomicUsize>,
+}
+
+impl Gate {
+    fn names(&self, address: Option<SocketAddr>) -> Names {
+        let gate = self.clone();
+        Names::Fake(Arc::new(move |_, _| {
+            gate.begun.fetch_add(1, Ordering::SeqCst);
+            while gate.shut.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            address
+                .map(|address| vec![address])
+                .ok_or(std::io::ErrorKind::NotFound.into())
+        }))
+    }
+
+    fn shut(&self, shut: bool) {
+        self.shut.store(shut, Ordering::SeqCst);
+    }
+
+    fn begun(&self) -> usize {
+        self.begun.load(Ordering::SeqCst)
+    }
 }
 
 /// A provider, the keys held of it, and a clock that the test moves.
@@ -120,6 +160,12 @@ async fn the_first_token_waits_for_nothing_and_the_next_one_is_verified() {
     assert_eq!(bench.fetches(), 1);
 }
 
+#[test]
+fn an_organization_s_providers_are_reached_at_public_addresses_only() {
+    let keys = ProviderKeys::new();
+    assert_eq!(keys.0.fetcher.reach, Reach::Public);
+}
+
 /// By the constructor the program uses, with names that lead to a provider that would answer.
 #[tokio::test]
 async fn an_organization_s_provider_is_never_fetched_outside_its_reach() {
@@ -138,12 +184,12 @@ async fn an_organization_s_provider_is_never_fetched_outside_its_reach() {
 }
 
 #[tokio::test]
-async fn keys_are_fetched_again_every_hour_and_the_document_every_day() {
+async fn keys_are_fetched_again_after_half_an_hour_and_the_document_every_day() {
     let mut bench = Bench::new().await;
     let provider = provider(1, 1);
     bench.after(&provider).await.unwrap();
     assert_eq!(bench.double.requests().len(), 2);
-    bench.pass(53);
+    bench.pass(29);
     bench.after(&provider).await.unwrap();
     assert_eq!(bench.double.requests().len(), 0);
     let (mut sets, mut documents) = (0, 0);
@@ -160,15 +206,16 @@ async fn keys_are_fetched_again_every_hour_and_the_document_every_day() {
         }
     }
     assert_eq!((sets, documents), (22, 0));
-    bench.pass(61);
+    bench.pass(70);
     bench.after(&provider).await.unwrap();
     assert_eq!(bench.double.requests().len(), 2);
 }
 
 #[test]
-fn a_refresh_comes_within_the_last_tenth_of_the_hour() {
+fn a_refresh_is_due_from_30_to_36_minutes() {
     let ages: HashSet<_> = (0..200).map(|_| refresh_age()).collect();
-    assert!(ages.iter().all(|age| (MINUTE * 54..=HOUR).contains(age)));
+    let due = MINUTE * 30..MINUTE * 36;
+    assert!(ages.iter().all(|age| due.contains(age)));
     assert!(ages.len() > 50);
 }
 
@@ -317,6 +364,306 @@ async fn keys_that_moved_are_found_after_a_failed_fetch() {
     assert_eq!(bench.after(&provider).await.unwrap().len(), 1);
     bench.pass(1);
     assert!(bench.after(&provider).await.unwrap().is_empty());
+}
+
+/// Keys in use never run out while the provider answers, however the requests fall.
+#[tokio::test]
+async fn a_provider_in_use_always_has_keys() {
+    let mut bench = Bench::new().await;
+    for (uid, first, every) in (4..24).map(|n| (n.into(), 0, n)).chain([(1, 3, 10)]) {
+        let provider = provider(uid, 1);
+        bench.after(&provider).await.unwrap();
+        bench.pass(first);
+        for _ in 0..200 / every {
+            assert!(bench.held(&provider).is_some(), "every {every} minutes");
+            bench.keys.settled().await;
+            bench.pass(every);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_that_runs_over_the_hour_keeps_the_keys_until_it_ends() {
+    let (gate, mut bench) = (Gate::default(), Bench::new().await);
+    bench.keys = ProviderKeys::for_tests(gate.names(Some(bench.double.address())));
+    let provider = provider(1, 1);
+    bench.after(&provider).await.unwrap();
+    bench.pass(59);
+    gate.shut(true);
+    assert!(bench.held(&provider).is_some());
+    bench.pass(2);
+    assert!(bench.held(&provider).is_some());
+    bench.double.rotate("k2");
+    gate.shut(false);
+    bench.keys.settled().await;
+    assert!(bench.held(&provider).unwrap().get("k2").is_some());
+    // One begun after the hour keeps nothing.
+    bench.pass(61);
+    gate.shut(true);
+    assert!(bench.held(&provider).is_none());
+    bench.now += Duration::from_secs(5);
+    assert!(bench.held(&provider).is_none());
+    gate.shut(false);
+    bench.keys.settled().await;
+    assert!(bench.held(&provider).is_some());
+}
+
+#[tokio::test]
+async fn a_failure_an_hour_ago_does_not_keep_old_keys() {
+    let mut bench = Bench::new().await;
+    let provider = provider(1, 1);
+    bench.after(&provider).await.unwrap();
+    bench.down(true);
+    bench.pass(40);
+    assert!(bench.after(&provider).await.is_some());
+    bench.down(false);
+    bench.pass(60);
+    assert!(bench.held(&provider).is_some());
+    bench.keys.settled().await;
+    // Again, and then nobody asks for more than an hour.
+    bench.down(true);
+    bench.pass(40);
+    assert!(bench.after(&provider).await.is_some());
+    bench.pass(61);
+    assert!(bench.held(&provider).is_none());
+}
+
+/// Another provider of the organization is being fetched: that says nothing about this one's keys.
+#[tokio::test]
+async fn an_organization_s_own_place_is_no_reason_to_keep_old_keys() {
+    let (gate, mut bench) = (Gate::default(), Bench::new().await);
+    bench.keys = ProviderKeys::for_tests(gate.names(Some(bench.double.address())));
+    let (one, other) = (provider(1, 1), provider(2, 1));
+    bench.after(&one).await.unwrap();
+    bench.pass(50);
+    gate.shut(true);
+    assert!(bench.held(&other).is_none());
+    assert!(bench.held(&one).is_some());
+    bench.pass(11);
+    assert!(bench.held(&one).is_none());
+    assert!(bench.held(&one).is_none());
+    gate.shut(false);
+    bench.keys.settled().await;
+    // The next use tries again, with no wait.
+    assert!(bench.after(&one).await.is_some());
+}
+
+/// All places are others': their doing must not end this organization's sign-ins.
+#[tokio::test]
+async fn keys_are_kept_for_a_day_while_others_have_all_places() {
+    let (gate, mut bench) = (Gate::default(), Bench::new().await);
+    bench.keys = ProviderKeys::for_tests(gate.names(Some(bench.double.address())));
+    let provider = provider(1, 1);
+    bench.after(&provider).await.unwrap();
+    gate.shut(true);
+    for other in 100..108 {
+        let theirs = self::provider(other, 1);
+        let record = Record {
+            organization: Uuid::from_u128(other),
+            ..bench.record(&theirs)
+        };
+        assert!(bench.keys.keys(record, bench.now).is_none());
+    }
+    assert_eq!(fetching(&bench.keys), 8);
+    bench.pass(61);
+    assert!(bench.held(&provider).is_some());
+    bench.pass(24 * 60 - 62);
+    assert!(bench.held(&provider).is_some());
+    bench.pass(1);
+    assert!(bench.held(&provider).is_none());
+    gate.shut(false);
+    until(|| fetching(&bench.keys) == 0).await;
+}
+
+/// The program's own clock is paused here, and moved by hand; the providers' ages stay at zero.
+#[tokio::test(start_paused = true)]
+async fn an_organization_that_holds_its_place_too_long_waits_for_the_next() {
+    let gate = Gate::default();
+    let keys = ProviderKeys::for_tests(gate.names(None));
+    let now = Instant::now();
+    let ask = |uid: u128, generation: u64, organization: u128| {
+        let provider = provider(uid, generation);
+        let record = Record {
+            provider: &provider,
+            organization: Uuid::from_u128(organization),
+            ca: None,
+        };
+        let before = lock(&keys.0.held).fetches;
+        assert!(keys.keys(record, now).is_none());
+        lock(&keys.0.held).fetches > before
+    };
+    let seconds = |n| tokio::time::advance(Duration::from_secs(n));
+    // `ask` was given a place: its lookup takes so long.
+    let hold = async |n: u64| {
+        let begun = gate.begun();
+        gate.shut(true);
+        until(|| gate.begun() > begun).await;
+        seconds(n).await;
+        gate.shut(false);
+        until(|| fetching(&keys) == 0).await;
+    };
+    gate.shut(true);
+    assert!(ask(1, 1, 1));
+    hold(40).await;
+    // Neither another provider nor a new generation gets it a place; another organization has its own.
+    let refused = || !ask(2, 1, 1) && !ask(1, 2, 1);
+    assert!(refused());
+    gate.shut(true);
+    assert!(ask(3, 1, 2));
+    hold(9).await;
+    seconds(280 - 9 - 1).await;
+    assert!(refused());
+    seconds(1).await;
+    gate.shut(true);
+    assert!(ask(2, 1, 1));
+    // Not 7 times as long: 15 minutes at most.
+    hold(1_000).await;
+    seconds(15 * 60 - 1).await;
+    assert!(refused());
+    assert_eq!(lock(&keys.0.places).refused.len(), 1);
+    // A place held for no longer than a fetch may take costs nothing.
+    gate.shut(true);
+    assert!(ask(3, 2, 2));
+    hold(9).await;
+    gate.shut(true);
+    assert!(ask(3, 3, 2));
+    // What is over goes when another is refused.
+    hold(11).await;
+    let places = lock(&keys.0.places);
+    assert!(places.refused.keys().eq([&Uuid::from_u128(2)]));
+}
+
+/// A fetch that panics is a failed one: its provider is tried again, and its place is free.
+#[tokio::test]
+async fn a_fetch_that_breaks_is_a_failed_fetch() {
+    let mut bench = Bench::new().await;
+    let provider = provider(1, 1);
+    let place = bench.keys.0.place(ORGANIZATION).unwrap();
+    let running = Running {
+        number: 1,
+        began: bench.now,
+    };
+    {
+        let mut held = lock(&bench.keys.0.held);
+        held.entry(&provider, bench.now).unwrap().running = Some(running);
+    }
+    let broken = async move {
+        let _place = place;
+        std::iter::empty().next().unwrap()
+    };
+    let inner = bench.keys.0.clone();
+    inner.follow(provider.key_source, running, bench.now, broken);
+    bench.keys.settled().await;
+    assert_eq!(fetching(&bench.keys), 0);
+    assert!(bench.after(&provider).await.is_none());
+    assert_eq!(bench.fetches(), 0);
+    bench.pass(1);
+    assert!(bench.after(&provider).await.is_some());
+}
+
+/// The provider moved its key set, and still answers at the old address with the old keys.
+#[tokio::test]
+async fn an_unknown_key_is_looked_for_where_the_document_says_now() {
+    let mut bench = Bench::new().await;
+    let provider = provider(1, 1);
+    bench.after(&provider).await.unwrap();
+    let moved = json!({"issuer": ISSUER, "jwks_uri": "https://keys.test/moved"});
+    let (moved, none) = (Answer::ok(moved.to_string()), Answer::ok(r#"{"keys": []}"#));
+    bench.double.answer(DISCOVERY, Some(moved));
+    bench.double.answer("/moved", Some(none));
+    // The document is an hour old, the keys are not.
+    bench.pass(40);
+    bench.after(&provider).await.unwrap();
+    bench.pass(19);
+    bench.unknown(&provider).await;
+    assert_eq!(bench.held(&provider).unwrap().len(), 1);
+    bench.pass(1);
+    bench.unknown(&provider).await;
+    assert!(bench.held(&provider).unwrap().is_empty());
+}
+
+/// What the program logs.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        lock(&self.0).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The log says which step failed; neither it nor the error's text has anything of an answer.
+#[tokio::test]
+async fn a_failed_fetch_is_logged_by_its_step_and_with_nothing_of_the_answer() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _logged = tracing::subscriber::set_default(subscriber);
+    let mut bench = Bench::new().await;
+    let provider = provider(1, 1);
+    let raw = |text: &str| Some(Answer::Raw(text.as_bytes().to_vec()));
+    for (answer, why) in [
+        (
+            raw("HTTP/1.1 418 Canary\r\nCanary: canary\r\n\r\n"),
+            "a status other than 200",
+        ),
+        (raw("canary canary canary\r\n\r\n"), "not an HTTP answer"),
+        (
+            raw("HTTP/1.1 200 OK\r\nContent-Encoding: canary\r\n\r\n"),
+            "an encoded document",
+        ),
+        (
+            Some(Answer::ok(r#"{"issuer": "canary"}"#)),
+            "not the issuer's discovery document",
+        ),
+    ] {
+        bench.double.answer(DISCOVERY, answer);
+        bench.pass(15);
+        assert!(bench.after(&provider).await.is_none());
+        let line = String::from_utf8(std::mem::take(&mut *lock(&log.0))).unwrap();
+        let ours: Vec<_> = line
+            .lines()
+            .filter(|l| l.contains("no keys fetched"))
+            .collect();
+        assert_eq!(ours.len(), 1, "{line}");
+        assert!(ours[0].contains(why), "{line}");
+        assert!(ours[0].contains(&provider.key_source.provider.to_string()));
+        assert!(!line.to_lowercase().contains("canary"), "{line}");
+    }
+    // A certificate for other names: the TLS library's own text would list them.
+    let here = bench.double.address();
+    bench.keys = ProviderKeys::for_tests(Names::Fake(Arc::new(move |_, _| Ok(vec![here]))));
+    let elsewhere = Provider {
+        issuer: "https://other.test".into(),
+        ..provider
+    };
+    assert!(bench.after(&elsewhere).await.is_none());
+    let line = String::from_utf8(std::mem::take(&mut *lock(&log.0))).unwrap();
+    assert!(line.contains("TLS failed"), "{line}");
+    assert!(!line.contains("idp.test"), "{line}");
+}
+
+/// Not only when room is needed.
+#[tokio::test]
+async fn providers_unused_for_a_day_are_dropped() {
+    let mut bench = Bench::new().await;
+    bench.after(&provider(1, 1)).await.unwrap();
+    bench.pass(1);
+    bench.after(&provider(2, 1)).await.unwrap();
+    bench.pass(24 * 60 - 1);
+    bench.after(&provider(3, 1)).await.unwrap();
+    let held = lock(&bench.keys.0.held);
+    let uids: HashSet<_> = held.providers.keys().map(Uuid::as_u128).collect();
+    assert_eq!(uids, HashSet::from([2, 3]));
 }
 
 /// Eight name lookups that do not end: their fetches have given up, their places are still taken.

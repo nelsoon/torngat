@@ -18,7 +18,8 @@ fn target(double: &Double) -> Target {
 }
 
 async fn fetch(fetcher: &Fetcher, target: &Target) -> Result<Fetched, FetchError> {
-    fetcher.fetch(target, None, &Arc::new(())).await
+    let given = fetcher.fetch(target, None, &Arc::new(())).await;
+    given.map_err(|failed| failed.error)
 }
 
 fn raw(head: &str, body: &str) -> Answer {

@@ -3,16 +3,22 @@
 //! In memory, each program for itself. Nothing here waits for a fetch: a request takes the keys
 //! held now, or is told that there are none yet, and a fetch runs in the background.
 //!
-//! - **First use** fetches. Then every hour at most while the provider is used, and once more for a
-//!   token that names a key not held, at most once a minute.
-//! - **A failed fetch** keeps the keys of the same generation, for a day after the last good one,
-//!   and is tried again after a minute, doubling to 15. A token's unknown key asks nothing until then.
+//! - **First use** fetches. Then the first use after half an hour, and once more for a token that
+//!   names a key not held, at most once a minute.
+//! - **An hour** after the last good fetch the keys are used only while a fetch begun before then
+//!   still runs, or when one failed (or found all places taken) within the last hour; a day after
+//!   it, never. So a provider that nobody used for hours is asked before its old keys are trusted.
+//! - **A failed fetch** is tried again after a minute, doubling to 15. A token's unknown key asks
+//!   nothing until then.
 //! - **Another generation** of the record's keys, or `disabled`, throws the held keys away at once.
 //!   What a fetch brings belongs to the generation its record had when it began.
-//! - **Places:** at most 8 fetches at once, 1 per organization.
+//! - **Places:** at most 8 fetches at once, 1 per organization. An organization that held its place
+//!   for longer than a fetch may take gets none for 7 times as long, 15 minutes at most.
 //!
 //! Stated limits: a change of the record's `ca` alone fetches nothing; an administrator who raises
-//! the generation again and again causes a fetch each time, one at a time.
+//! the generation again and again causes a fetch each time, one at a time. A provider dropped to
+//! make room for another loses its wait after a failure, and what a fetch running for it brings.
+//! Ages are counted with [`Instant`], which may not count the time a machine is suspended.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,15 +27,21 @@ use std::time::{Duration, Instant};
 use torngat_fetch::{Names, Reach};
 use uuid::Uuid;
 
-use crate::fetch::{FetchError, Fetched, Fetcher, Target};
+use crate::fetch::{Failed, Fetched, Fetcher, Target, unreachable};
 use crate::keys::KeySet;
 use crate::provider::{KeySource, Provider};
 
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
 const DAY: Duration = Duration::from_secs(24 * 3600);
+/// Youngest age at which held keys are fetched again.
+const REFRESH: Duration = Duration::from_secs(30 * 60);
 /// Longest wait after a failed fetch.
 const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
+/// An organization is refused a place for this many times as long as it held one for too long.
+const REFUSED_TIMES: u32 = 7;
+/// Longest time that an organization is refused a place.
+const LONGEST_REFUSED: Duration = Duration::from_secs(15 * 60);
 /// Most providers held; past it, the one unused for longest is dropped.
 const MAX_PROVIDERS: usize = 1024;
 /// Most fetches at once.
@@ -52,9 +64,27 @@ pub struct ProviderKeys(Arc<Inner>);
 #[derive(Debug)]
 struct Inner {
     fetcher: Fetcher,
-    /// The organizations with a fetch, or with a name lookup that has not ended.
-    places: Arc<Mutex<HashSet<Uuid>>>,
+    places: Arc<Mutex<Places>>,
     held: Mutex<Held>,
+}
+
+/// By organization, so that neither more providers nor a new generation give it more.
+#[derive(Debug, Default)]
+struct Places {
+    /// With a fetch, or with a name lookup that has not ended.
+    taken: HashSet<Uuid>,
+    /// Given no place before then. Those whose time is over go when another comes: at most as many
+    /// stay as 8 places held for over 10 s each can refuse within 15 minutes.
+    refused: HashMap<Uuid, tokio::time::Instant>,
+}
+
+/// Why a fetch gets no place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoPlace {
+    /// The organization's own doing: it has one, or held one for too long.
+    Own,
+    /// Others have them all.
+    Full,
 }
 
 #[derive(Debug, Default)]
@@ -72,15 +102,21 @@ struct Entry {
     /// Where the discovery document said the keys are, and when it was asked.
     jwks_uri: Option<(String, Instant)>,
     /// The fetch running for it.
-    running: Option<u64>,
+    running: Option<Running>,
     /// When a key not held last caused a fetch.
     asked: Option<Instant>,
     /// Failed fetches since the last good one.
     failures: u32,
-    /// The last fetch that brought no keys, or found no place.
+    /// The last fetch that brought no keys, or found all places taken.
     missed: Option<Instant>,
     /// No fetch before it.
     wait_until: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Running {
+    number: u64,
+    began: Instant,
 }
 
 #[derive(Debug)]
@@ -95,13 +131,24 @@ struct Good {
 /// An organization's fetch place, free again when the fetch and its name lookups have ended.
 #[derive(Debug)]
 struct Place {
-    places: Arc<Mutex<HashSet<Uuid>>>,
+    places: Arc<Mutex<Places>>,
     organization: Uuid,
+    since: tokio::time::Instant,
+    /// How long a fetch may take.
+    fair: Duration,
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        lock(&self.places).remove(&self.organization);
+        let now = tokio::time::Instant::now();
+        let held = now - self.since;
+        let mut places = lock(&self.places);
+        places.taken.remove(&self.organization);
+        if held > self.fair {
+            places.refused.retain(|_, until| *until > now);
+            let refused = LONGEST_REFUSED.min(held.saturating_mul(REFUSED_TIMES));
+            places.refused.insert(self.organization, now + refused);
+        }
     }
 }
 
@@ -142,7 +189,7 @@ impl ProviderKeys {
         let mut held = lock(&self.0.held);
         let entry = held.entry(record.provider, now)?;
         if entry.good.as_ref().is_none_or(|good| good.due(now)) {
-            self.begin(&mut held, record, now);
+            self.begin(&mut held, record, now, DAY);
         }
         held.providers
             .get(&record.provider.key_source.provider)?
@@ -150,7 +197,7 @@ impl ProviderKeys {
     }
 
     /// A token of this provider names a key that is not among [`ProviderKeys::keys`]: the provider
-    /// may sign with a new one.
+    /// may sign with a new one, and list it at a new address.
     pub fn unknown_key(&self, record: Record<'_>, now: Instant) {
         let mut held = lock(&self.0.held);
         let Some(entry) = held.entry(record.provider, now) else {
@@ -159,7 +206,7 @@ impl ProviderKeys {
         if entry.asked.is_some_and(|at| since(at, now) < MINUTE) {
             return;
         }
-        if self.begin(&mut held, record, now)
+        if self.begin(&mut held, record, now, HOUR)
             && let Some(entry) = held.entry(record.provider, now)
         {
             entry.asked = Some(now);
@@ -167,7 +214,14 @@ impl ProviderKeys {
     }
 
     /// Begins a fetch in the background, unless one runs, a failure is recent or no place is free.
-    fn begin(&self, held: &mut Held, record: Record<'_>, now: Instant) -> bool {
+    /// The discovery document is asked again when it is `document_age` old.
+    fn begin(
+        &self,
+        held: &mut Held,
+        record: Record<'_>,
+        now: Instant,
+        document_age: Duration,
+    ) -> bool {
         let source = record.provider.key_source;
         let Some(entry) = held.providers.get_mut(&source.provider) else {
             return false;
@@ -175,46 +229,78 @@ impl ProviderKeys {
         if entry.running.is_some() || entry.wait_until.is_some_and(|until| now < until) {
             return false;
         }
-        let Some(place) = self.0.place(record.organization) else {
-            entry.missed = Some(now);
-            return false;
+        let place = match self.0.place(record.organization) {
+            Ok(place) => place,
+            // Nobody asked the provider: this is no reason to trust its old keys for longer.
+            Err(NoPlace::Own) => return false,
+            // Refusing here would let others end this organization's sign-ins.
+            Err(NoPlace::Full) => {
+                entry.missed = Some(now);
+                return false;
+            }
         };
         held.fetches += 1;
-        let number = held.fetches;
-        entry.running = Some(number);
+        let running = Running {
+            number: held.fetches,
+            began: now,
+        };
+        entry.running = Some(running);
         let jwks_uri = entry.jwks_uri.clone();
-        let jwks_uri = jwks_uri.filter(|(_, asked)| since(*asked, now) < DAY);
+        let jwks_uri = jwks_uri.filter(|(_, asked)| since(*asked, now) < document_age);
         let target = Target {
             source,
             issuer: record.provider.issuer.clone(),
             ca: record.ca.map(str::to_owned),
         };
+        held.forget_unused(now);
+        let asked = jwks_uri.as_ref().map_or(now, |(_, asked)| *asked);
+        let known = jwks_uri.map(|(uri, _)| uri);
         let inner = self.0.clone();
-        tokio::spawn(async move {
-            let asked = jwks_uri.as_ref().map_or(now, |(_, asked)| *asked);
-            let known = jwks_uri.map(|(uri, _)| uri);
-            let result = inner.fetcher.fetch(&target, known, &place).await;
-            drop(place);
-            if let Some(entry) = lock(&inner.held).providers.get_mut(&source.provider)
-                && entry.running == Some(number)
-            {
-                entry.end(result, now, asked);
-            }
-        });
+        let fetch = async move { inner.fetcher.fetch(&target, known, &place).await };
+        self.0.clone().follow(source, running, asked, fetch);
         true
     }
 }
 
 impl Inner {
-    fn place(&self, organization: Uuid) -> Option<Arc<Place>> {
+    fn place(&self, organization: Uuid) -> Result<Arc<Place>, NoPlace> {
+        let now = tokio::time::Instant::now();
         let mut places = lock(&self.places);
-        if places.len() >= MAX_FETCHES || !places.insert(organization) {
-            return None;
+        let refused = places.refused.get(&organization);
+        if places.taken.contains(&organization) || refused.is_some_and(|until| now < *until) {
+            return Err(NoPlace::Own);
         }
-        Some(Arc::new(Place {
+        if places.taken.len() >= MAX_FETCHES {
+            return Err(NoPlace::Full);
+        }
+        places.taken.insert(organization);
+        Ok(Arc::new(Place {
             places: self.places.clone(),
             organization,
+            since: now,
+            fair: self.fetcher.total,
         }))
+    }
+
+    /// Runs `fetch` in the background and gives its end to the provider's entry, if that still waits
+    /// for it.
+    fn follow(
+        self: Arc<Self>,
+        source: KeySource,
+        running: Running,
+        asked: Instant,
+        fetch: impl Future<Output = Result<Fetched, Failed>> + Send + 'static,
+    ) {
+        tokio::spawn(async move {
+            // A task of its own: one that panics is a failed fetch, not one that runs for ever.
+            let result = tokio::spawn(fetch).await;
+            let result = result.unwrap_or(Err(unreachable("the fetch itself broke")));
+            if let Some(entry) = lock(&self.held).providers.get_mut(&source.provider)
+                && entry.running == Some(running)
+            {
+                entry.end(result, running.began, asked);
+            }
+        });
     }
 }
 
@@ -244,11 +330,15 @@ impl Held {
         Some(entry)
     }
 
+    fn forget_unused(&mut self, now: Instant) {
+        self.providers.retain(|_, e| since(e.used, now) < DAY);
+    }
+
     fn make_room(&mut self, now: Instant) {
         if self.providers.len() < MAX_PROVIDERS {
             return;
         }
-        self.providers.retain(|_, e| since(e.used, now) < DAY);
+        self.forget_unused(now);
         if self.providers.len() >= MAX_PROVIDERS {
             let oldest = self.providers.iter().min_by_key(|(_, e)| e.used);
             if let Some(oldest) = oldest.map(|(uid, _)| *uid) {
@@ -273,18 +363,20 @@ impl Entry {
         }
     }
 
-    /// The keys, unless they are a day old. Past an hour only when a fetch that should have replaced
-    /// them failed within the last hour: a provider nobody used for hours is asked before its old
-    /// keys are trusted.
+    /// The keys, by the rule of the module's head: for an hour, or up to a day while the fetches that
+    /// should replace them do not end or bring nothing.
     fn usable(&self, now: Instant) -> Option<Arc<KeySet>> {
         let good = self.good.as_ref()?;
         let age = since(good.at, now);
-        let failing = self.missed.is_some_and(|at| since(at, now) <= HOUR);
-        (age <= HOUR || (failing && age < DAY)).then(|| good.keys.clone())
+        let missed = self.missed.is_some_and(|at| since(at, now) <= HOUR);
+        let replacing = self
+            .running
+            .is_some_and(|fetch| since(good.at, fetch.began) < HOUR);
+        (age <= HOUR || (age < DAY && (missed || replacing))).then(|| good.keys.clone())
     }
 
     /// The end of the fetch that began at `began`; its discovery document was asked at `asked`.
-    fn end(&mut self, result: Result<Fetched, FetchError>, began: Instant, asked: Instant) {
+    fn end(&mut self, result: Result<Fetched, Failed>, began: Instant, asked: Instant) {
         self.running = None;
         match result {
             Ok(fetched) => {
@@ -298,8 +390,9 @@ impl Entry {
                 self.missed = None;
                 self.wait_until = None;
             }
-            Err(error) => {
-                tracing::info!(provider = %self.source.provider, %error, "no keys fetched");
+            Err(Failed { error, why }) => {
+                let provider = self.source.provider;
+                tracing::info!(%provider, %error, why, "no keys fetched");
                 // The keys may have moved.
                 self.jwks_uri = None;
                 self.wait_until = Some(began + wait(self.failures));
@@ -321,10 +414,10 @@ fn wait(failures: u32) -> Duration {
     LONGEST_WAIT.min(MINUTE * (1 << failures.min(4)))
 }
 
-/// From 54 to 60 minutes, so that programs started together do not all ask together.
+/// From 30 to 36 minutes, so that programs started together do not all ask together.
 fn refresh_age() -> Duration {
     let (random, _) = Uuid::new_v4().as_u64_pair();
-    HOUR - Duration::from_secs(random % 360)
+    REFRESH + Duration::from_secs(random % 360)
 }
 
 fn since(then: Instant, now: Instant) -> Duration {

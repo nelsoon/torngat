@@ -162,6 +162,23 @@ pub enum DialError {
     Config(String),
 }
 
+impl DialError {
+    /// What failed, in a word for a log: nothing of a host, an address or an answer. The texts of
+    /// [`DialError::Tls`] and [`DialError::Http`] can hold what the other side sent.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Url => "not a valid https URL",
+            Self::NotAllowed(_) => "no address, or one that may not be reached",
+            Self::Connect(_) => "no connection",
+            Self::Tls(..) => "TLS failed",
+            Self::Http(_) => "not an HTTP answer",
+            Self::Timeout => "timed out",
+            Self::NoRoots => "no trusted certificate authorities",
+            Self::Config(_) => "TLS cannot be set up",
+        }
+    }
+}
+
 /// The system's certificate authorities (with the operator's own, if added there).
 pub fn system_roots() -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
