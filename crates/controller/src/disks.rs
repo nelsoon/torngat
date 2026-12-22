@@ -2,7 +2,9 @@
 //!
 //! - A boot disk is the volume `<instance>-boot`, made by the controller and owned by the instance
 //!   (`status.owner`). Only its owner uses it. When the instance is gone it is deleted, or with
-//!   `boot_disk.keep` it becomes a volume like any other.
+//!   `boot_disk.keep` it becomes a volume like any other. The write that removes the instance
+//!   settles which, from its record (`torngat_seam::remove_instance`): until then
+//!   `owner.delete_with_it` only shows what `keep` said at the last pass.
 //! - A volume is attached (`status.attached_to`) to the one instance that lists it, once that
 //!   instance has a node: placed on that node first if it was not placed yet. Local volumes bind
 //!   instances to their node, so the scheduler takes them into account ([`Needs`]).
@@ -522,7 +524,9 @@ async fn boot_disk(s: &Sched, w: &World, inst: &Instance) -> Result<usize, Strin
             }
             let uid = v.metadata.uid;
             modify(&s.seam, &key, |v: &mut Volume| {
-                if v.metadata.uid != uid {
+                // Without its owner since `w` was read: kept by the write that removed the
+                // instance (#602), and not to be taken back.
+                if v.metadata.uid != uid || v.status.owner.is_none() {
                     return false;
                 }
                 v.status.owner = Some(owner);
@@ -994,5 +998,63 @@ mod tests {
                 .unwrap_err()
                 .contains("different nodes")
         );
+    }
+
+    /// #602: a pass that read the instance before `keep` was set and the instance removed, and
+    /// writes the boot volume only after, does not mark the kept volume to go with it again: no
+    /// later pass deletes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_behind_the_removal_does_not_take_a_kept_boot_disk_back() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let scope: Scope = serde_json::from_value(project()).unwrap();
+        let mut inst: Instance = obj(
+            "app",
+            project(),
+            json!({"vcpus": 1, "memory_mib": 64,
+                   "boot_disk": {"volume_type": "fast", "size_gib": 2}}),
+            json!({}),
+        );
+        // Marked as `keep` said earlier: the pass is about to change it.
+        let boot: Volume = obj(
+            "app-boot",
+            project(),
+            json!({"volume_type": "fast", "size_gib": 1}),
+            json!({"owner": {"instance": inst.metadata.uid, "delete_with_it": false}}),
+        );
+        let ikey = keys::instance(&scope, &n("app")).unwrap();
+        let vkey = keys::volume(&scope, &n("app-boot")).unwrap();
+        let put =
+            |key: &torngat_store::Key, v: Vec<u8>| store.put(key.clone(), v, Precondition::None);
+        put(&vkey, serde_json::to_vec(&boot).unwrap())
+            .await
+            .unwrap();
+        put(&ikey, serde_json::to_vec(&inst).unwrap())
+            .await
+            .unwrap();
+        let behind = World::read(&ctl.sched().seam).await.unwrap().unwrap();
+
+        inst.spec.boot_disk.as_mut().unwrap().keep = true;
+        let rev = put(&ikey, serde_json::to_vec(&inst).unwrap())
+            .await
+            .unwrap();
+        torngat_seam::remove_instance(&store, &inst, rev)
+            .await
+            .unwrap();
+
+        boot_disk(ctl.sched(), &behind, &behind.instances[0])
+            .await
+            .unwrap();
+        disks_once(ctl.sched()).await.unwrap();
+        let left = store.get(&vkey).await.unwrap().unwrap();
+        let left: Volume = serde_json::from_slice(&left.value).unwrap();
+        assert_eq!(
+            (left.metadata.uid, left.status.owner),
+            (boot.metadata.uid, None)
+        );
+        store.shutdown().await.unwrap();
     }
 }

@@ -508,8 +508,10 @@ pub struct DeleteQuery {
 /// Deletes an instance in two steps. One that has a node is marked (`metadata.delete_time`, a new
 /// generation that its node sees) and stays, holding its addresses and volumes, until its node
 /// reports it stopped at that generation; the controller then removes it
-/// (`torngat_controller::deletes`). One without a node runs nowhere and is removed at once. The
-/// answer is the delete's operation; a second delete answers the same one.
+/// (`torngat_controller::deletes`). One without a node runs nowhere and is removed at once. In
+/// both cases the write that removes it settles its boot disk by its `boot_disk.keep`
+/// ([`torngat_seam::remove_instance`]). The answer is the delete's operation; a second delete
+/// answers the same one.
 pub async fn delete_instance(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
@@ -521,7 +523,9 @@ pub async fn delete_instance(
     let key = instance_key(&scope, &n)?;
     let target = resource_path(&scope, "instances", &n);
     let sent = q.etag.map(Etag);
-    let mut attempts = if sent.is_some() { 1 } else { CAS_RETRIES };
+    // Also with an etag: it is checked at each attempt, and the write also fails when only the
+    // boot volume changed (its node's report), which the etag does not cover.
+    let mut attempts = CAS_RETRIES;
     loop {
         attempts -= 1;
         let cur = st
@@ -544,11 +548,8 @@ pub async fn delete_instance(
             cancel(&st, id, &target).await?;
         }
         let written = match inst.status.node.clone() {
-            None => {
-                st.seam
-                    .delete(key.clone(), Precondition::Revision(rev))
-                    .await
-            }
+            // With what becomes of its boot disk (#602).
+            None => torngat_seam::remove_instance(&st.seam, &inst, rev).await,
             Some(_) => {
                 inst.metadata.delete_time = Some(now());
                 inst.metadata.update_time = inst.metadata.delete_time;
@@ -570,7 +571,7 @@ pub async fn delete_instance(
             Err(StoreError::PreconditionFailed { current: None }) => {
                 return Err(ApiError::NotFound(target));
             }
-            // Changed meanwhile (placed, reported on): read again.
+            // It or its boot volume changed meanwhile (placed, reported on): read again.
             Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {
                 retry_wait(CAS_RETRIES - attempts).await;
                 continue;

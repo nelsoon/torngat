@@ -129,7 +129,7 @@ pub(crate) async fn open(dir: &std::path::Path) -> Store {
     store
 }
 
-fn key(path: &str) -> Key {
+pub(crate) fn key(path: &str) -> Key {
     Key::try_from(path.to_string()).unwrap()
 }
 

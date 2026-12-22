@@ -144,6 +144,9 @@ const SIDES: &[(&str, &[Side])] = &[
     // it makes is a call of the handle it is given (`the_server_holds_no_list_and_no_rule`).
     ("crates/seam/src/server/", &[Controller]),
     ("crates/seam/src/on_node.rs", &[Serving, Op("Node.Remove")]),
+    // The write that removes an instance's record (#602): the API's for one on no node, the
+    // delete pass's for the others.
+    ("crates/seam/src/remove_instance.rs", &[Serving, Scheduling]),
     // The operations of S2-3c (#144): the administrator keys' write; the six on member records.
     // (`Level.Hold`, `crates/seam/src/operations/level.rs`, names no key and calls no store
     // method itself: `torngat_members::level::set_hold` does, so the file decides no site.)
@@ -622,11 +625,6 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/storage.rs",
         "require",
         "a volume type's or a pool's key (`TYPES`, `POOLS`), from its callers",
-    ),
-    (
-        "crates/controller/src/deletes.rs",
-        "finish_one",
-        "an instance's key, from the pass's listing",
     ),
     (
         "crates/controller/src/node_index.rs",

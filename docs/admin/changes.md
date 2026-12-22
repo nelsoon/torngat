@@ -135,6 +135,16 @@ node; without them no update can be made.
 - `torngat boot remove-signer` still takes `--sha256 <hex>`, the value `torngat boot show` lists.
 - Update scripts that call `add-signer --sha256`.
 
+## A boot disk set to be kept is kept, also right before the delete
+
+- `boot_disk.keep` set to `true` on an instance that was deleted right after (or while no controller placed instances)
+  could be ignored: the boot disk was deleted, and its key destroyed. A delete now follows the last change of `keep`
+  that the API answered.
+- An instance whose boot volume's stored object cannot be read is not removed until that volume is restored from a
+  [backup](backup.md): the delete of one on no node answers `500 INTERNAL`, and one on a node stays `deleting` (the
+  controller's log says so).
+- Nothing to do on update.
+
 ## A request body the API cannot read is refused with a fixed message
 
 - A body that is not JSON, or not of the form the request takes, is refused with `400 INVALID_ARGUMENT` and the one
