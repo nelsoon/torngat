@@ -30,6 +30,7 @@ pub mod admin_keys;
 pub mod auth;
 mod backup;
 mod console;
+mod creates;
 mod crud;
 mod error;
 mod handlers;

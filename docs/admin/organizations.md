@@ -8,9 +8,6 @@ from a program such as a billing system.
 
 - **Nothing can be deleted**: neither an organization nor a project. Choose names with care.
 - **There are no folders** to group projects in. Every project is directly under its organization.
-- **The other creates do not check the project.** An instance, a volume, an image or a network can still be created in a
-  project that nobody made, as before. A later version refuses it: make the organization and the project of what you
-  already have now (see [After an update](#after-an-update)).
 - **There are no accounts for tenants.** Only an administrator's key can use the API, for these objects too.
 
 ## Names
@@ -88,12 +85,16 @@ read. A text you leave out becomes empty.
 
 ## After an update
 
-Instances, volumes, images and networks made before this version are in projects that are only names in an address. They
-keep working. For each `ORG/PROJECT` you use, make the organization, then the project, with the same names. This changes
-nothing in what is already there, and `torngat --project ORG/PROJECT instance list` lists it as before.
+Nothing is created in a project that nobody made: an instance, a volume, an image or a network there is refused with
+`404 NOT_FOUND`, naming the project.
+
+Instances, volumes, images and networks made before projects could be made are in projects that are only names in an
+address. They keep working, and can be read, changed and deleted. For each `ORG/PROJECT` you use, make the organization,
+then the project, with the same names. This changes nothing in what is already there, and `torngat --project ORG/PROJECT
+instance list` lists it as before.
 
 If the `ORG` you use is `default`, `platform`, `system` or `torngat`, it cannot be made: these names are reserved. What is
-under it keeps working, and can still be listed, stopped and deleted, but a later version creates nothing new there. Nothing
+under it keeps working, and can still be listed, stopped and deleted, but nothing new is created there. Nothing
 can be moved to another organization, so:
 
 1. Make an organization with another name, and its projects.

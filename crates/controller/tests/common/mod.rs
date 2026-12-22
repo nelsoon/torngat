@@ -86,6 +86,7 @@ async fn env_full(
     // As `torngatd init` writes them: the administrator key (for the API's tests), and the TPM
     // vendor roots.
     torngat_apiserver::testing::write_admin_key(&store).await;
+    torngat_apiserver::testing::write_project(&store, "acme", "web").await;
     torngat_controller::tpm_roots::write(&store, &tpm_anchors)
         .await
         .unwrap();

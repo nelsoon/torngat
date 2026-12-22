@@ -8,8 +8,6 @@ tests.
 
 - **A project cannot be deleted.** Choose its name with care.
 - **There are no folders** to group projects in. A project with a `parent` is refused.
-- **Creating an instance, a volume, an image or a network does not check that the project exists.** A later version refuses
-  it in a project that nobody made. So make the project first, and check its name: a mistyped one is not refused today.
 - **There are no user accounts yet**: every request is made with a key the platform lets in (see
   [the user guide](README.md)).
 
@@ -49,6 +47,8 @@ torngat project update acme/web --description "public site"
 
 - A create sent again after it was made answers `409 ALREADY_EXISTS`: read the project to see it. In an organization that
   does not exist, it answers `404 NOT_FOUND`.
+- Make the project before what is in it: creating an instance, a volume, an image or a network in a project that does not
+  exist answers `404 NOT_FOUND`, naming the project.
 - A `PATCH` replaces the whole `spec`: read the project, change its `spec`, and send it back with the `metadata.etag` you
   read. A text you leave out becomes empty. `409 ABORTED` means that it changed since: read it again.
 - `status.phase` is `active`. `status.ancestors`, in the answer when you read one project, lists the folders above it: always

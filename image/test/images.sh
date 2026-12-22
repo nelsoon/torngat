@@ -27,6 +27,7 @@ qemu_args+=(-drive "file=$work/data.raw,if=none,id=data,format=raw" -device "vir
 truncate -s 1G "$work/nvme.raw"
 qemu_args+=(-drive "file=$work/nvme.raw,if=none,id=nv,format=raw" -device "nvme,drive=nv,serial=tgnvme")
 boot_node
+make_project
 
 echo "== tpm"
 # torngatd starts programs: it never holds the TPM; its helper does, and starts nothing.

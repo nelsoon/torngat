@@ -22,17 +22,19 @@ then repeat only what is missing (a create repeated after it was made answers `4
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
 you sent a create or delete again may mean that the first one was done.
 
-To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept
-for its retries; ids are per project (a project's own create takes none). A create sent again with the same
-`request_id` makes nothing twice: it answers
-what the first one made (for an instance, its operation; for a volume, the volume, made now if the first one did not
-make it, or `404 NOT_FOUND` once it was deleted), or `409 ALREADY_EXISTS` if the name was taken by another create,
-not by yours: then your create made nothing. For an instance, `503 UNAVAILABLE` means the first one is not finished,
-or its outcome is not known: try again; if it still answers so and the instance does not exist, create it with a new
-`request_id`. The same `request_id` for another name (or, for a volume, another `spec` or labels) is refused with
-`400 INVALID_ARGUMENT`. A volume of that name that came back after you deleted the one your create made (a slow
-attempt of the same create; it has another `create_time`) is deleted by your next retry, which answers `404 NOT_FOUND`,
-unless it is attached to an instance or has `delete_protection`: then it stays, and you delete it like any volume.
+To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept for
+its retries; ids are per project (a project's own create takes none). A create sent again with the same `request_id`
+makes nothing twice: it answers what the first one made (for an instance, its operation; for a volume, the volume, or
+`404 NOT_FOUND` once it was deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
+name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
+is not known: try again with the same `request_id`. Once it was used, the same `request_id` for another name, `spec` or
+labels is refused with `400 INVALID_ARGUMENT`; a create that was refused did not use it. In a project that was deleted
+and made again with the same name, no `request_id` was used yet. A volume of that name that came back after you deleted
+the one your create made (a slow attempt of the same create; it has another `create_time`) is deleted by your next
+retry, which answers `404 NOT_FOUND`, unless it is attached to an instance or has `delete_protection`: then it stays,
+and you delete it like any volume. If a volume's create was cut short just after it made the volume (no answer, or
+`503`), and you delete that volume without sending the create again first, sending it again later makes the volume
+again, empty, and it may never become usable: delete it, and create it with a new `request_id`.
 
 Every read today is answered with the current state. Any request may carry `consistency=leader` in its query: it
 asks that the request be answered current, never from data a few seconds old, and it stays so if the platform later
@@ -54,9 +56,9 @@ the object again.
 
 ## Projects
 
-Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`. See
-[Projects](projects.md) to create, list and change projects. Today a create in a project that nobody made is not refused;
-a later version refuses it, so make the project first.
+Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`.
+Make the project first: a create in a project that does not exist answers `404 NOT_FOUND`. See
+[Projects](projects.md) to create, list and change projects.
 
 ## Instances
 
@@ -151,8 +153,10 @@ A session already open runs on until it closes, even if the key it was opened wi
 - It is a real terminal: text programs (`vim`, `htop`), text installers, GRUB's menu and the firmware's setup
   screen work. A serial line does not carry the window size: after resizing, run `resize` or
   `stty rows R cols C` in the guest.
-- Logging in needs a password: cloud images have none by default. Set one with `user_data`, e.g.
-  `#cloud-config` with `chpasswd` (it is part of the instance: anyone who can read it can read the password).
+- Logging in needs a password: cloud images have none by default. Set one from inside the guest, over SSH with your
+  `ssh_keys` (`sudo passwd debian`), or give its hash, never the password itself, in `user_data`: `#cloud-config` with
+  `chpasswd: {users: [{name: debian, password: "<hash>", type: hash}]}`, the hash made with `openssl passwd -6`. Whoever
+  can read the instance can read the hash and try passwords against it: take a long random one, used nowhere else.
 - `mode=interactive` (the default) may type: one session at a time per instance (`409 ABORTED` for a second).
   `mode=watch` only sees the output; up to 8 sessions per instance in all.
 - A session starts with what the guest writes from then on: for what it wrote before, read the console output.
@@ -223,7 +227,8 @@ A session already open runs on until it closes, even if the key it was opened wi
   64 KiB of text: cloud-config, a script, ...).
 - Both can be changed at any time, running or stopped, but cloud-init reads them once, at the instance's first boot:
   after that, changing them does not change the guest.
-- `user_data` is part of the instance: whoever can read the instance can read it. Do not put secrets in it.
+- `user_data` is part of the instance: whoever can read the instance can read it. Do not put secrets in it, nor a password
+  that is not hashed.
 - The guest gets them from its node's metadata service, at `http://169.254.169.254/openstack/`. It also gets its
   instance's `uid` as its id and its name as hostname. Each instance gets only its own; a request that came through
   a proxy (`X-Forwarded-For`) is refused.
@@ -248,6 +253,8 @@ POST /v1/orgs/acme/projects/web/volumes?volume_id=data
 - A `PATCH` replaces the whole `spec`: send `delete_protection` again, or it is turned off. Send the `etag` too.
 - It is placed on a node at its first use by an instance, and stays on that node.
 - A volume in an instance's `disks` cannot be deleted. Remove it from the instance (stopped) first.
+- After you deleted a volume, do not send its create again with its `request_id`: if that create was cut short, the volume
+  is made again, empty, and may never become usable: delete it, and create it with a new `request_id`.
 
 ## Images
 
