@@ -127,9 +127,14 @@ pub fn recovery() -> Result<Key, KeyError> {
 }
 
 /// The wrapped key of the platform's own volumes ([`crate::volume_keys::PlatformScopeKeyRecord`]).
-/// A project's is at [`torngat_seam::ProjectKeyRecord::key`], by the project's uid.
+/// A project's is at [`project_key`].
 pub fn platform_scope_key() -> Result<Key, KeyError> {
     Key::new("keys", ["projects", "platform"])
+}
+
+/// A project's wrapped key ([`crate::project_keys::ProjectKeyRecord`]), by the project's uid.
+pub fn project_key(uid: Uuid) -> Result<Key, KeyError> {
+    Key::new("keys", ["projects", &uid.hyphenated().to_string()])
 }
 
 /// A volume's wrapped key ([`crate::volume_keys::VolumeKeyRecord`]), by the volume's uid.

@@ -19,8 +19,9 @@ use torngat_api::Scope;
 use torngat_api::node::Node;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_controller::keys;
+use torngat_controller::project_keys::ProjectKeyRecord;
 use torngat_controller::volume_keys::VolumeKeyRecord;
-use torngat_seam::{OpError, ProjectKeyRecord, VolumeKeyAnswer};
+use torngat_seam::{OpError, VolumeKeyAnswer};
 use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -629,7 +630,7 @@ async fn mark_project(e: &Env, scope: &Scope, uid: Uuid) {
 
 /// The project `uid`'s key record.
 async fn project_record(e: &Env, uid: Uuid) -> Option<ProjectKeyRecord> {
-    let at = ProjectKeyRecord::key(uid).unwrap();
+    let at = keys::project_key(uid).unwrap();
     let v = get(&e.store, &at).await?;
     Some(ProjectKeyRecord::decode(uid, &v.value).unwrap())
 }
@@ -639,7 +640,7 @@ async fn end_project_key(e: &Env, uid: Uuid) {
     let at = time::OffsetDateTime::now_utc();
     let tombstone = ProjectKeyRecord::Destroyed { id: None, at };
     let value = tombstone.encode(uid).unwrap();
-    let at = ProjectKeyRecord::key(uid).unwrap();
+    let at = keys::project_key(uid).unwrap();
     e.store.put(at, value, Precondition::None).await.unwrap();
 }
 
@@ -660,7 +661,7 @@ async fn ask_while(
     uid: Uuid,
     meanwhile: impl Future<Output = ()>,
 ) -> VolumeKeyAnswer {
-    let at = ProjectKeyRecord::key(uid).unwrap();
+    let at = keys::project_key(uid).unwrap();
     let (reached, release) = e.store.pause_next_get(at);
     let call = asked(e, v);
     reached.await.unwrap();
@@ -692,7 +693,7 @@ async fn a_project_key_is_found_by_uid() {
     assert_eq!(rec.scope, web());
     assert_eq!(rec.id, key_record(&e, &v).await.project_key);
     let mut want = vec![
-        ProjectKeyRecord::key(uid).unwrap(),
+        keys::project_key(uid).unwrap(),
         keys::volume_key(v.metadata.uid).unwrap(),
     ];
     want.sort();
@@ -701,23 +702,25 @@ async fn a_project_key_is_found_by_uid() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Two first volumes of a project at once, the second asked while the first waits between its reads
-/// and its write: one project key, both volumes under it. The lost write is counted.
+/// Two first volumes of a project at once, whichever write comes first: one project key, both
+/// volumes under it. In a few projects one after the other, as the race may go either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_first_volumes_make_one_project_key() {
-    let (e, p, uid) = ready().await;
-    let a = volume(&e, &web(), "a", &p, true).await;
-    let b = volume(&e, &web(), "b", &p, true).await;
-    // Truly at once, whichever wins.
-    let (ra, rb) = (asked(&e, &a), asked(&e, &b));
-    given(ra.await.unwrap());
-    given(rb.await.unwrap());
-    let one = key_record(&e, &a).await.project_key;
-    assert_eq!(key_record(&e, &b).await.project_key, one);
-    let Some(ProjectKeyRecord::Live(rec)) = project_record(&e, uid).await else {
-        panic!("no live record");
-    };
-    assert_eq!(rec.id, one);
+    let (e, p, _) = ready().await;
+    for i in 0..8 {
+        let uid = Uuid::now_v7();
+        name_project(&e, &web(), uid).await;
+        let a = volume(&e, &web(), &format!("a{i}"), &p, true).await;
+        let b = volume(&e, &web(), &format!("b{i}"), &p, true).await;
+        let (ra, rb) = (asked(&e, &a), asked(&e, &b));
+        let writes = given(ra.await.unwrap()).0 + given(rb.await.unwrap()).0;
+        assert!((3..=4).contains(&writes), "three made, one lost at most");
+        let Some(ProjectKeyRecord::Live(rec)) = project_record(&e, uid).await else {
+            panic!("no live record");
+        };
+        assert_eq!(key_record(&e, &a).await.project_key, rec.id);
+        assert_eq!(key_record(&e, &b).await.project_key, rec.id);
+    }
     e.store.shutdown().await.unwrap();
 }
 
@@ -792,7 +795,7 @@ async fn a_delete_marked_between_the_read_and_the_write_gives_no_key() {
 async fn a_call_proposes_two_writes_at_most() {
     let (e, p, uid) = ready().await;
     let v = volume(&e, &web(), "a", &p, true).await;
-    let at = ProjectKeyRecord::key(uid).unwrap();
+    let at = keys::project_key(uid).unwrap();
     let (reached, release) = e.store.pause_next_get(at.clone());
     let call = asked(&e, &v);
     reached.await.unwrap();
@@ -827,7 +830,7 @@ async fn a_destroyed_project_key_is_never_made_again() {
     // key is made, before the volume's is written.
     let uid = Uuid::now_v7();
     name_project(&e, &web(), uid).await;
-    let at = ProjectKeyRecord::key(uid).unwrap();
+    let at = keys::project_key(uid).unwrap();
     let (reached, release) = e.store.pause_after_next_put(at);
     let call = asked(&e, &b);
     reached.await.unwrap();
@@ -848,7 +851,7 @@ async fn an_unreadable_project_key_record_is_never_replaced() {
     let a = volume(&e, &web(), "a", &p, true).await;
     given(ask(&e, "n1", &a).await);
     let b = volume(&e, &web(), "b", &p, true).await;
-    let at = ProjectKeyRecord::key(uid).unwrap();
+    let at = keys::project_key(uid).unwrap();
     let live = get(&e.store, &at).await.unwrap();
     let mut later: serde_json::Value = serde_json::from_slice(&live.value).unwrap();
     later["v"] = json!(2);
@@ -995,6 +998,26 @@ async fn a_project_key_is_not_used_under_another_path() {
     let another = refused("the project's key is another project's");
     assert_eq!(refusal(ask(&e, "n1", &v).await), another);
     assert_eq!(key_records(&e).await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Limit: a taken-over serving program that names a project's uid under another path, and has a
+/// key made there before the project's first one, takes the uid's one key record: the project gets
+/// no key from then on, as the record is another path's. No data is lost, as no disk of the project
+/// had a key, and no key of it is given out. The project has to be made again under another uid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serving_program_that_uses_a_project_s_uid_first_denies_it_its_keys() {
+    let (e, p, uid) = ready().await;
+    name_project(&e, &api(), uid).await;
+    given(ask(&e, "n1", &volume(&e, &api(), "b", &p, true).await).await);
+    let before = key_records(&e).await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let another = refused("the project's key is another project's");
+    assert_eq!(refusal(ask(&e, "n1", &v).await), another);
+    assert_eq!(key_records(&e).await, before);
+    // Made again, it has a key of its own.
+    name_project(&e, &web(), Uuid::now_v7()).await;
+    assert_eq!(given(ask(&e, "n1", &v).await).0, 2);
     e.store.shutdown().await.unwrap();
 }
 

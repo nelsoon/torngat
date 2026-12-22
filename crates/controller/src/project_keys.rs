@@ -1,15 +1,13 @@
-//! The record of a project's key (#555): `Volume.Key` makes it, in `torngat_controller`.
+//! The record of a project's key (#555), which `Volume.Key` makes ([`crate::volume_keys`]).
 
 use serde::{Deserialize, Deserializer, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Scope;
 use torngat_keys::Wrapped;
-use torngat_store::{Key, KeyError};
+use torngat_seam::OpError;
 use uuid::Uuid;
 
-use super::OpError;
-
-/// The record of a project's key, by the project's uid (`keys/projects/<uid>`), never by its name:
+/// The record of a project's key, by the project's uid ([`crate::keys::project_key`]), never by its name:
 /// a project made later under the same name is another project and has another key.
 ///
 /// At-rest format, version 1, JSON with no other field. Live:
@@ -90,12 +88,7 @@ fn present_time<'de, D: Deserializer<'de>>(d: D) -> Result<Option<OffsetDateTime
 
 impl ProjectKeyRecord {
     /// The format's version.
-    pub const VERSION: u32 = 1;
-
-    /// Where the record of the project `uid` is.
-    pub fn key(uid: Uuid) -> Result<Key, KeyError> {
-        Key::new("keys", ["projects", &uid.hyphenated().to_string()])
-    }
+    const VERSION: u32 = 1;
 
     /// The record stored for the project `uid`. One that cannot be read is an error, which says
     /// nothing of what is stored: taken for absent, its key would be made again; for destroyed, a
@@ -107,8 +100,9 @@ impl ProjectKeyRecord {
     }
 
     fn read(uid: Uuid, value: &[u8]) -> Option<Self> {
-        // serde would read an array too, as the fields in their order.
-        if !value.starts_with(b"{") {
+        // An object only: serde would read an array too, as the fields in their order. The brace is
+        // an escape, as one alone would unbalance the brace count of the source scans.
+        if !value.starts_with(b"\x7b") {
             return None;
         }
         let s: Stored = serde_json::from_slice(value).ok()?;
@@ -195,13 +189,13 @@ mod tests {
             r => unreachable!("{r:?}"),
         }
         let at = OffsetDateTime::from_unix_timestamp(1_797_242_400).unwrap();
-        let end = r#""destroyed":"2026-12-14T10:00:00Z"}"#;
+        let end = r#""destroyed":"2026-12-14T10:00:00Z""#;
         assert_eq!(
-            read(&format!(r#"{{"v":1,"project":"{UID}","id":"{ID}",{end}"#)),
+            read(&format!(r#"{{"v":1,"project":"{UID}","id":"{ID}",{end}}}"#)),
             ProjectKeyRecord::Destroyed { id: Some(id), at }
         );
         assert_eq!(
-            read(&format!(r#"{{"v":1,"project":"{UID}",{end}"#)),
+            read(&format!(r#"{{"v":1,"project":"{UID}",{end}}}"#)),
             ProjectKeyRecord::Destroyed { id: None, at }
         );
     }

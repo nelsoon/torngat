@@ -88,8 +88,8 @@ pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
     Certificate, Challenge, EndWait, FileKeyJoin, FirstCertificates, FromLeader, KeyFuture,
-    LiveProjectKey, OpError, OpFuture, Operations, PlatformKeyOperations, ProjectKeyRecord,
-    SealedBackup, Secret, ServerCertificates, TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
+    OpError, OpFuture, Operations, PlatformKeyOperations, SealedBackup, Secret, ServerCertificates,
+    TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
 };
 pub use remove_instance::remove_instance;
 pub use watch::Watch;

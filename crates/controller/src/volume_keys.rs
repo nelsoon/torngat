@@ -11,8 +11,7 @@ use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
 use torngat_seam::{
-    KeyFuture, LiveProjectKey, OpError, PlatformKeyOperations, ProjectKeyRecord, QuestionFuture,
-    SchedulingQuestions, VolumeKeyAnswer,
+    KeyFuture, OpError, PlatformKeyOperations, QuestionFuture, SchedulingQuestions, VolumeKeyAnswer,
 };
 use torngat_store::{
     Condition, Key, Operation, Precondition, Store, StoreError, Transaction, Versioned,
@@ -21,6 +20,7 @@ use uuid::Uuid;
 
 use crate::identity::Caller;
 use crate::keys;
+use crate::project_keys::{LiveProjectKey, ProjectKeyRecord};
 use crate::scheduler::{ScheduleError, list_all};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -395,7 +395,7 @@ async fn project_key(
         revision: v.revision,
     };
 
-    let at = ProjectKeyRecord::key(uid)?;
+    let at = keys::project_key(uid)?;
     let found = match store.get(&at).await? {
         None => None,
         Some(v) => match ProjectKeyRecord::decode(uid, &v.value)? {

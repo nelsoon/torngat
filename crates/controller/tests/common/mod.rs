@@ -222,7 +222,7 @@ pub async fn project_key(store: &Store, scope: &torngat_api::Scope) -> torngat_s
     let at = torngat_seam::tenancy_state_key(scope).unwrap();
     let state = store.get(&at).await.unwrap().unwrap();
     let state = StateKey::decode(TenancyKind::Project, &state.value).unwrap();
-    torngat_seam::ProjectKeyRecord::key(state.uid).unwrap()
+    keys::project_key(state.uid).unwrap()
 }
 
 pub fn n(s: &str) -> Name {

@@ -1769,19 +1769,19 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   did (the volume on the caller's pool by its id, the node in service, the volume in use and
   attached or being imported or filled, a formatted volume without a key record, a tombstone),
   finds the project's key by the project's uid (below), makes its record and the volume's with
-  `Absent` (a tombstone written meanwhile wins), confirms its leadership, unwraps the key, logs it given or refused, and answers the key
-  (erased when dropped, never shown) or the refusal, with the number of writes it proposed (0 to
-  2, a lost race and a refused call included). Every code and message a node gets is the one it
-  got before (but for a project's key since #555, below). Limit (S2-N7): the controller program takes the serving program's word for the
-  caller, and every fact it checks is in a record the serving program writes; a taken-over
+  `Absent` (a tombstone written meanwhile wins), confirms its leadership, unwraps the key, logs
+  it given or refused, and answers the key (erased when dropped, never shown) or the refusal, with
+  the number of writes it proposed (0 to 2, a lost race and a refused call included). Every code
+  and message a node gets is the one it got before (but for a project's key since #555, below).
+  Limit (S2-N7): the controller program takes the serving program's word for the caller, and every fact it checks is in a record the serving program writes; a taken-over
   serving program can obtain the key of any volume whose key record is not a tombstone, one call
   at a time, each logged, by rewriting first the volume's record (its phase, deletion, attachment
   and pool) and its pool's `node` and `node_uid`, and can have a key made for a volume whose
   key record is missing by clearing `formatted` and `format_started` in the volume's record; it
   cannot write a key record or a tombstone. The operation has no limit of its own on calls.
   *Project keys go by uid* (#555): the record is at `keys/projects/<project uid>`
-  (`torngat_seam::ProjectKeyRecord`, format version 1: live, with the scope it was made for, or a
-  tombstone), and the uid is part of what the wrapped key is bound to. `Volume.Key` reads the uid
+  (`ProjectKeyRecord`, `crates/controller/src/project_keys.rs`, format version 1: live, with the
+  scope it was made for, or a tombstone), and the uid is part of what the wrapped key is bound to. `Volume.Key` reads the uid
   in the project's state key (`tenancy/state/...`, which the serving program writes), uses a key
   only for the scope in its record and for a volume whose key record names it, and makes a record,
   the project's or the volume's, only while the project is active, in one transaction on the state
