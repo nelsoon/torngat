@@ -20,7 +20,7 @@ use torngat_controller::leader::{Leader, Records};
 use torngat_controller::{CertSlot, JoinService, Stop, keys};
 use torngat_pki::{Ca, JoinToken, TpmPolicy};
 use torngat_store::testnet::TestNet;
-use torngat_store::{Node, NodeId, Precondition, Store, default_config};
+use torngat_store::{Node, NodeId, Precondition, Store, StoreError, default_config};
 
 /// The address of member `id`: `127.0.0.1<id>`.
 pub fn ip(id: NodeId) -> IpAddr {
@@ -287,20 +287,30 @@ impl Joins {
         .await
     }
 
-    /// Hands leadership from `from` to `to`, and waits until every member names `to`.
+    /// Hands leadership from `from`, which leads, to `to`, and waits until every member names
+    /// `to` (within 30 s). A hand-over can fail by design: `to` ignores it while its log misses
+    /// the leader's last entry (a write just asked), and an election then picks any member. So it
+    /// is asked again, of whichever member leads by then (#139).
     pub async fn hand(&self, from: NodeId, to: NodeId) {
-        self.store(from)
-            .transfer_leader(to, Duration::from_secs(10))
-            .await
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while self.leader_id().await != to {
-            assert!(
-                Instant::now() < deadline,
-                "leadership did not move to m{to}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // Past the longest election timeout (1.2 s): a hand-over that failed was followed by its
+        // election.
+        const EACH: Duration = Duration::from_secs(2);
+        let moved = async {
+            let mut leader = from;
+            while leader != to {
+                match self.store(leader).transfer_leader(to, EACH).await {
+                    Ok(()) | Err(StoreError::Unavailable | StoreError::NotLeader { .. }) => {}
+                    Err(e) => panic!("{e}"),
+                }
+                leader = self.leader_id().await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), moved)
+                .await
+                .is_ok(),
+            "leadership did not move to m{to}"
+        );
     }
 
     /// Stops member `id`'s join endpoint (its port closed), and waits until it refuses.

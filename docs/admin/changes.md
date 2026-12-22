@@ -26,6 +26,19 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Organizations and projects can be made
+
+- `torngat org` and `torngat project` create, list, show and change organizations and projects
+  ([Organizations and projects](organizations.md)). A program can send the create of an organization again safely, with a
+  request id.
+- **Make the organization and the project of every `ORG/PROJECT` you already use**, with the same names: what is in them
+  stays as it is. This version still creates instances, volumes, images and networks in a project that nobody made; a
+  later one refuses it.
+- **An `ORG` named `default`, `platform`, `system` or `torngat` cannot be made**: these names are reserved. If you use one,
+  move to another name before that later version: see [After an
+  update](organizations.md#after-an-update).
+- Nothing can be deleted yet, and there are no folders yet.
+
 ## The log names the administrator key that changed a node
 
 - These log lines of the API say which administrator key made the change, `by_name=`, the key's name in
