@@ -134,6 +134,8 @@ async fn instances_are_units_of_their_own() {
             "/var/log",
             "/run/systemd/private",
             "/home",
+            // The names of the node's other units.
+            "/sys/fs/cgroup",
         ] {
             let seen = std::fs::read_dir(format!("{root}{hidden}"));
             assert!(seen.map_or(true, |d| d.count() == 0), "QEMU sees {hidden}");
@@ -676,8 +678,8 @@ async fn a_deleted_instance_s_state_is_removed_under_the_agent_s_bound() {
     let made = c
         .args(["--", "/bin/sh", "-c"])
         .arg(format!(
-            // The host's /etc is not seen, and the state is writable.
-            "test ! -e /etc/passwd && cd /var/lib/private/torngat-vm/{gone} && : >uefi-vars.fd && : >console.log && chmod 0606 console.log && mkdir sub && : >sub/deep"
+            // The host's /etc and control groups are not seen, and the state is writable.
+            "test ! -e /etc/passwd && ! ls /sys/fs/cgroup && cd /var/lib/private/torngat-vm/{gone} && : >uefi-vars.fd && : >console.log && chmod 0606 console.log && mkdir sub && : >sub/deep"
         ))
         .status()
         .unwrap();

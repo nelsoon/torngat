@@ -1418,7 +1418,7 @@ Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torn
   them, then what is still running is stopped. After the boot, `torngatd` starts the instances again.
 - `systemctl status torngat-vm-<uid>` and `journalctl -u torngat-vm-<uid>` show QEMU's state and messages. A QEMU
   that writes more than 100 messages in 30 seconds (some times more on a disk with much free space) has the rest
-  dropped; the journal says how many. The
+  dropped; the journal says how many when it writes again. The
   serial console is written to `/var/lib/torngat-vm/<uid>/console.log`, which stays after the instance stops: what
   the guest writes there is the tenant's. The directory is mode 0711 and the log 0606 (the UEFI variables 0600), so
   that `torngatd`, which runs without the capability to read other users' files, reaches the log; no other user gets

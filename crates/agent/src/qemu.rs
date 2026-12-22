@@ -169,9 +169,11 @@ fn unit_console_log(uid: Uuid) -> String {
 const MAX_FILE: u64 = 256 * MIB;
 
 /// How many messages journald takes from one QEMU in each [`LOG_INTERVAL`] (seconds); it drops
-/// the rest and says how many. QEMU writes a few lines, at its start and on errors: 100 leaves
-/// room for them, and is a hundredth of journald's default (10000 in 30 s). journald takes some
-/// times more where the disk has much free space (journald.conf(5)).
+/// the rest, and says how many once the unit writes again later. QEMU writes a few lines, at its
+/// start and on errors: 100 leaves room for them, and is a hundredth of journald's default (10000
+/// in 30 s). journald takes some times more where the disk has much free space
+/// (journald.conf(5)), and counts by groups of priorities, which the program can choose: up to
+/// 1,875 were seen from one unit.
 const LOG_BURST: u32 = 100;
 const LOG_INTERVAL: u32 = 30;
 
@@ -198,6 +200,10 @@ fn state_properties(uid: Uuid) -> Vec<String> {
         "TemporaryFileSystem=/var:ro /etc:ro /run:ro".into(),
         "BindReadOnlyPaths=-/etc/ld.so.cache".into(),
         "InaccessiblePaths=-/boot -/efi -/srv -/opt -/mnt -/media".into(),
+        // The names of the node's other units, which hold its other instances' uids. (systemd
+        // then drops what it would open there for a unit with a memory limit, its
+        // `memory.pressure`: nothing here uses it.)
+        "InaccessiblePaths=-/sys/fs/cgroup".into(),
         // Other instances' sockets (QEMU's own are root's too, handed to it open).
         format!("InaccessiblePaths=-{CONTROL_ROOT}"),
     ]);
@@ -2380,6 +2386,7 @@ mod tests {
                 "/opt",
                 "/mnt",
                 "/media",
+                "/sys/fs/cgroup",
                 CONTROL_ROOT,
             ] {
                 assert!(
