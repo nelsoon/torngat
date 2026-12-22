@@ -52,7 +52,7 @@ pub(crate) async fn save(c: &Client, file: &Path) -> Result<(), String> {
     let hash = saved.map_err(|e| format!("{e}. Nothing was saved in {file}"))?;
     println!("{}", torngat_pki::hex(&hash));
     eprintln!(
-        "Backup saved in {file} (only you can read it). The line above is its SHA-256: keep it, to \
+        "Backup saved in {file} (only you can read it). Its SHA-256 is on standard output: keep it, to \
          check a copy with sha256sum. It proves that the copy is what the cluster sent; only a test \
          restore proves that it opens with the recovery code."
     );
