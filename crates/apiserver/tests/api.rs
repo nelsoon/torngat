@@ -746,6 +746,336 @@ async fn create_get_update_delete() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The store key of the operation `id` of [`BASE`]'s project.
+fn op_key(id: &str) -> torngat_store::Key {
+    torngat_store::Key::new("ops", ["operations", "orgs", "acme", "projects", "web", id]).unwrap()
+}
+
+/// Every operation stored, wherever it is: its key and its record.
+async fn stored_ops(store: &Store) -> Vec<(torngat_store::Key, Value)> {
+    let all = torngat_store::Prefix::new("ops", ["operations"]).unwrap();
+    let rows = store.list(&all, None, 1000).await.unwrap();
+    let record = |v: &[u8]| serde_json::from_slice(v).unwrap();
+    rows.into_iter()
+        .map(|(k, v)| (k, record(&v.value)))
+        .collect()
+}
+
+/// Creates `vm-1` with a request id and, if `placed`, puts it on node `n1` as the scheduler does.
+/// The create's operation.
+async fn created(e: &Env, placed: bool) -> Value {
+    let rid = "6f1c2f3e-0a4b-4c5d-8e9f-0123456789af";
+    let uri = format!("{BASE}?instance_id=vm-1&request_id={rid}");
+    let (s, op) = call(&e.app, "POST", &uri, Some(json!({"spec": spec()})), true).await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    if placed {
+        edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+            v["status"]["node"] = json!("n1");
+            v["status"]["node_uid"] = json!(uid_of("n1"));
+        })
+        .await;
+    }
+    op
+}
+
+/// Checks that `now` is the create's operation `before` ended `CANCELLED` since, and that nothing
+/// else of it changed.
+fn only_cancelled(before: &Value, now: &Value) {
+    let mut want = before.clone();
+    want["done"] = json!(true);
+    want["error"] = json!({"code": "CANCELLED", "message": "the instance was deleted"});
+    want["end_time"] = now["end_time"].clone();
+    assert!(now["end_time"].is_string(), "{now}");
+    assert_eq!(*now, want);
+}
+
+/// A create's operation, stored under its project, says its name, its request id and when it
+/// began; the delete that cancels it keeps all of that and adds its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_keeps_its_fields_through_cancellation() {
+    for placed in [true, false] {
+        let e = env().await;
+        let create = created(&e, placed).await;
+        let id = create["id"].as_str().unwrap();
+        assert_eq!(
+            create["name"],
+            format!("orgs/acme/projects/web/operations/{id}")
+        );
+        assert_eq!(create["request_id"], "6f1c2f3e-0a4b-4c5d-8e9f-0123456789af");
+        assert!(create["create_time"].is_string(), "{create}");
+        assert!(create.get("end_time").is_none(), "{create}");
+        // Filled in once projects have one: kept too.
+        let uid = json!(uid_of("web"));
+        let segs = ["operations", "orgs", "acme", "projects", "web", id];
+        edit(&e.store, &segs, "ops", |v| v["project_uid"] = uid.clone()).await;
+        let mut before = create.clone();
+        before["project_uid"] = uid;
+
+        let (s, op) = call(&e.app, "DELETE", &format!("{BASE}/vm-1"), None, true).await;
+        assert_eq!(s, StatusCode::OK, "{op}");
+        assert_eq!(op["done"], !placed);
+        assert_eq!(op["end_time"].is_string(), !placed, "{op}");
+        assert!(op["create_time"].is_string(), "{op}");
+        let ops: std::collections::BTreeMap<_, _> =
+            stored_ops(&e.store).await.into_iter().collect();
+        assert_eq!(ops.len(), 2, "{ops:?}");
+        only_cancelled(&before, &ops[&op_key(id)]);
+        assert_eq!(ops[&op_key(op["id"].as_str().unwrap())], op);
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// A delete, its operation and the end of a create still pending are one write to the store,
+/// whether the instance is on a node (marked) or not (removed); in the second case what becomes of
+/// its boot disk is in it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_and_its_operation_are_one_write() {
+    for (placed, boot) in [(true, false), (false, false), (false, true)] {
+        let e = env().await;
+        let create = created(&e, placed).await;
+        if boot {
+            let disk = json!({"volume_type": "fast", "size_gib": 1, "keep": true});
+            edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+                v["spec"]["boot_disk"] = disk.clone();
+            })
+            .await;
+            let (_, vm) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;
+            let mut meta = vm["metadata"].clone();
+            meta["name"] = json!("vm-1-boot");
+            let owner = json!({"instance": vm["metadata"]["uid"], "delete_with_it": true});
+            let volume = json!({"metadata": meta, "status": {"owner": owner},
+                                "spec": {"volume_type": "fast", "size_gib": 1}});
+            let volume = serde_json::to_vec(&volume).unwrap();
+            let absent = torngat_store::Precondition::Absent;
+            e.store.put(vm_1_boot(), volume, absent).await.unwrap();
+        }
+        let writes = e.store.op_counts().1;
+        let (s, op) = call(&e.app, "DELETE", &format!("{BASE}/vm-1"), None, true).await;
+        assert_eq!(s, StatusCode::OK, "{op}");
+        assert_eq!(e.store.op_counts().1 - writes, 1, "placed: {placed}");
+        if boot {
+            let left = e.store.get(&vm_1_boot()).await.unwrap().unwrap();
+            let left: Value = serde_json::from_slice(&left.value).unwrap();
+            assert!(left["status"].get("owner").is_none(), "kept: {left}");
+        }
+        let ops = stored_ops(&e.store).await;
+        assert!(ops.iter().any(|(_, o)| *o == op), "{ops:?}");
+        let cancelled = |o: &Value| o["id"] == create["id"] && o["error"]["code"] == "CANCELLED";
+        assert!(ops.iter().any(|(_, o)| cancelled(o)), "{ops:?}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// A delete whose client goes away right after one of its writes, of the create's operation or of
+/// the instance, did all of it or nothing: the create is cancelled exactly when its instance is
+/// marked or gone, and the operation that a marked instance names is there. The delete sent again
+/// answers that operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_create_is_never_left_pending() {
+    let instance = torngat_store::Key::new("compute", instance_segs("vm-1")).unwrap();
+    for placed in [true, false] {
+        for at_instance in [true, false] {
+            let e = env().await;
+            let create = created(&e, placed).await;
+            let (create_key, _) = stored_ops(&e.store).await.remove(0);
+            let held = if at_instance { &instance } else { &create_key };
+            let (reached, _release) = e.store.pause_after_next_put(held.clone());
+            let one = format!("{BASE}/vm-1");
+            let app = e.app.clone();
+            let uri = one.clone();
+            let mut delete =
+                tokio::spawn(async move { call(&app, "DELETE", &uri, None, true).await });
+            // Written, and not answered: the client goes away.
+            tokio::select! {
+                r = reached => r.unwrap(),
+                r = &mut delete => panic!("answered before it was held: {r:?}"),
+            }
+            delete.abort();
+            assert!(delete.await.unwrap_err().is_cancelled());
+
+            let case = format!("placed: {placed}, at the instance's write: {at_instance}");
+            let ops = stored_ops(&e.store).await;
+            let of = |id: &Value| ops.iter().find(|(_, o)| o["id"] == *id).map(|(_, o)| o);
+            let cancelled = of(&create["id"]).unwrap()["error"]["code"] == "CANCELLED";
+            let (s, vm) = call(&e.app, "GET", &one, None, true).await;
+            let deleted = s == StatusCode::NOT_FOUND || vm["metadata"]["delete_time"].is_string();
+            assert_eq!(cancelled, deleted, "{case}: {ops:?}");
+            assert_eq!(ops.len(), 2, "{case}: {ops:?}");
+            if placed {
+                let link = &vm["status"]["pending_operation"];
+                let marked = of(link).unwrap_or_else(|| panic!("{case}: {link} is not there"));
+                let (s, again) = call(&e.app, "DELETE", &one, None, true).await;
+                assert_eq!((s, &again), (StatusCode::OK, marked), "{case}");
+            }
+            e.store.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// What the record of a pending create is never holds up its instance's delete: one that is
+/// missing or does not decode is made again, cancelled, with no project uid; one already done
+/// stays as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_goes_on_whatever_the_creates_record_is() {
+    for record in ["missing", "corrupt", "done"] {
+        let e = env().await;
+        let create = created(&e, true).await;
+        let key = op_key(create["id"].as_str().unwrap());
+        let none = torngat_store::Precondition::None;
+        let mut done = create.clone();
+        done["done"] = json!(true);
+        match record {
+            "missing" => e.store.delete(key.clone(), none).await,
+            "corrupt" => e.store.put(key.clone(), b"{\"id\": 7".to_vec(), none).await,
+            _ => {
+                let v = serde_json::to_vec(&done).unwrap();
+                e.store.put(key.clone(), v, none).await
+            }
+        }
+        .unwrap();
+        let (s, op) = call(&e.app, "DELETE", &format!("{BASE}/vm-1"), None, true).await;
+        assert_eq!(s, StatusCode::OK, "{record}: {op}");
+        let now: Value =
+            serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+        if record == "done" {
+            assert_eq!(now, done);
+        } else {
+            assert_eq!(now["error"]["code"], "CANCELLED", "{record}: {now}");
+            assert!(now.get("project_uid").is_none(), "{record}: {now}");
+        }
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// What another writes between a delete's reads and its write makes the write fail whole, and the
+/// delete looks again: at an instance that is gone (`404`), changed (deleted all the same, but not
+/// with an `etag`, which no longer names it: `409`), or whose create completed meanwhile (that
+/// operation stays as it ended).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_that_races_another_write_looks_again() {
+    let instance = torngat_store::Key::new("compute", instance_segs("vm-1")).unwrap();
+    for (race, etag, want) in [
+        ("gone", false, StatusCode::NOT_FOUND),
+        ("changed", false, StatusCode::OK),
+        ("changed", true, StatusCode::CONFLICT),
+        ("completed", false, StatusCode::OK),
+    ] {
+        for placed in [true, false] {
+            let case = format!("{race}, etag: {etag}, placed: {placed}");
+            let e = env().await;
+            let create = created(&e, placed).await;
+            let id = create["id"].as_str().unwrap();
+            let key = op_key(id);
+            let mut uri = format!("{BASE}/vm-1");
+            if etag {
+                let (_, vm) = call(&e.app, "GET", &uri, None, true).await;
+                let etag = vm["metadata"]["etag"].as_str().unwrap().replace('"', "%22");
+                uri = format!("{uri}?etag={etag}");
+            }
+            // Held once the instance is read, at the read of its create's operation.
+            let (reached, release) = e.store.pause_next_get(key.clone());
+            let app = e.app.clone();
+            let delete = tokio::spawn(async move { call(&app, "DELETE", &uri, None, true).await });
+            reached.await.unwrap();
+            let mut completed = create.clone();
+            completed["done"] = json!(true);
+            let segs = instance_segs("vm-1");
+            match race {
+                "gone" => {
+                    let none = torngat_store::Precondition::None;
+                    e.store.delete(instance.clone(), none).await.unwrap();
+                }
+                "changed" => {
+                    edit(&e.store, &segs, "compute", |v| {
+                        v["status"]["observed_generation"] = json!(1);
+                    })
+                    .await;
+                }
+                _ => {
+                    let op = ["operations", "orgs", "acme", "projects", "web", id];
+                    edit(&e.store, &op, "ops", |v| *v = completed.clone()).await;
+                    edit(&e.store, &segs, "compute", |v| {
+                        v["status"]["pending_operation"] = Value::Null;
+                    })
+                    .await;
+                }
+            }
+            release.send(()).unwrap();
+            let (s, v) = delete.await.unwrap();
+            assert_eq!(s, want, "{case}: {v}");
+            let ops = stored_ops(&e.store).await;
+            let of_create = &ops.iter().find(|(k, _)| *k == key).unwrap().1;
+            match (race, want) {
+                ("changed", StatusCode::OK) => only_cancelled(&create, of_create),
+                ("completed", _) => assert_eq!(*of_create, completed, "{case}"),
+                _ => assert_eq!(*of_create, create, "{case}"),
+            }
+            let deletes = usize::from(want == StatusCode::OK);
+            assert_eq!(ops.len(), 1 + deletes, "{case}: {ops:?}");
+            e.store.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// The address with an id alone finds an operation under any project, for the administrator's key
+/// alone: by its whole id, which must be a UUID, past the first page of them too, and not one
+/// stored under no project, as earlier versions did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_is_found_by_its_whole_id_for_the_administrator_alone() {
+    let e = env().await;
+    let create = created(&e, false).await;
+    let id = create["id"].as_str().unwrap();
+    let uri = format!("/v1/operations/{id}");
+    let (s, v) = call(&e.app, "GET", &uri, None, true).await;
+    assert_eq!((s, &v), (StatusCode::OK, &create));
+    for key in [ClientKey(None), other_key()] {
+        let (s, v) = call_as(&e.app, "GET", &uri, None, key).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+    }
+    let (s, _) = call(&e.app, "GET", "/v1/operations/web", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let put = |segs: &[&str], v: &Value| {
+        let key = torngat_store::Key::new("ops", segs.iter().copied()).unwrap();
+        let v = serde_json::to_vec(v).unwrap();
+        e.store.put(key, v, torngat_store::Precondition::Absent)
+    };
+    // An id that only ends a longer segment is not it.
+    let other = "0193a000-0000-7000-8000-00000000abcd";
+    let longer = format!("x{other}");
+    let dev = ["operations", "orgs", "acme", "projects", "dev"];
+    fn under<'a>(project: &[&'a str], id: &'a str) -> Vec<&'a str> {
+        [project, &[id]].concat()
+    }
+    put(&under(&dev, &longer), &json!({})).await.unwrap();
+    put(&["operations", other], &json!({})).await.unwrap();
+    let (s, _) = call(
+        &e.app,
+        "GET",
+        &format!("/v1/operations/{other}"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // A page and more of another project's, before it in key order.
+    let mut puts = tokio::task::JoinSet::new();
+    for _ in 0..1001 {
+        let id = uuid::Uuid::now_v7().to_string();
+        let key = torngat_store::Key::new("ops", under(&dev, &id)).unwrap();
+        let store = e.store.clone();
+        let absent = torngat_store::Precondition::Absent;
+        puts.spawn(async move { store.put(key, b"{}".to_vec(), absent).await });
+    }
+    while let Some(put) = puts.join_next().await {
+        put.unwrap().unwrap();
+    }
+    let (s, v) = call(&e.app, "GET", &uri, None, true).await;
+    assert_eq!((s, &v), (StatusCode::OK, &create));
+    e.store.shutdown().await.unwrap();
+}
+
 /// The store segments of instance `name` (keyspace `compute`).
 fn instance_segs(name: &str) -> [&str; 6] {
     ["orgs", "acme", "projects", "web", "instances", name]
@@ -823,8 +1153,7 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
 
     // Again: the same operation, nothing written.
     let rev = e.store.get(&key).await.unwrap().unwrap().revision;
-    let op_key =
-        torngat_store::Key::new("ops", ["operations", op["id"].as_str().unwrap()]).unwrap();
+    let op_key = op_key(op["id"].as_str().unwrap());
     let op_rev = e.store.get(&op_key).await.unwrap().unwrap().revision;
     let (_, writes) = e.store.op_counts();
     let (s, again) = call(&e.app, "DELETE", &one, None, true).await;
@@ -914,11 +1243,11 @@ async fn a_client_cannot_set_delete_time() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A delete cancels the create operation still in flight before the write that replaces its link
-/// in the instance: whatever becomes of that write (here it is refused), the create operation is
-/// not left pending, and a delete tried again marks the instance.
+/// A delete ends the create operation still in flight in the write that replaces its link in the
+/// instance: when that write is refused nothing changed, the create operation is still pending with
+/// its instance and still linked, and a delete tried again cancels it and marks the instance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_delete_cancels_the_pending_create_before_it_marks_the_instance() {
+async fn a_refused_delete_changes_nothing() {
     let e = env().await;
     let (_, create) = call(
         &e.app,
@@ -950,10 +1279,8 @@ async fn a_delete_cancels_the_pending_create_before_it_marks_the_instance() {
     assert!(vm["metadata"].get("delete_time").is_none(), "not marked");
     let create_uri = format!("/v1/operations/{}", create["id"].as_str().unwrap());
     let (_, c) = call(&e.app, "GET", &create_uri, None, true).await;
-    assert_eq!(
-        (&c["done"], &c["error"]["code"]),
-        (&json!(true), &json!("CANCELLED"))
-    );
+    assert_eq!(c, create, "still pending");
+    assert_eq!(vm["status"]["pending_operation"], create["id"]);
 
     edit(&e.store, &segs, "compute", |v| {
         v["metadata"]["labels"] = json!({});
@@ -963,7 +1290,7 @@ async fn a_delete_cancels_the_pending_create_before_it_marks_the_instance() {
     assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(false)), "{op}");
     assert_ne!(op["id"], create["id"]);
     let (_, c2) = call(&e.app, "GET", &create_uri, None, true).await;
-    assert_eq!(c2, c, "still cancelled");
+    only_cancelled(&create, &c2);
     e.store.shutdown().await.unwrap();
 }
 
@@ -1025,7 +1352,7 @@ async fn replay_of_a_claim_without_its_operation_answers_already_exists() {
     let (s, v) = call(&e.app, "POST", &uri, Some(json!({"spec": spec()})), true).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["error"]["status"], "ALREADY_EXISTS", "{v}");
-    let op_key = torngat_store::Key::new("ops", ["operations", op_id]).unwrap();
+    let op_key = op_key(op_id);
     assert!(
         e.store.get(&op_key).await.unwrap().is_none(),
         "no operation written for a create this request did not make"
@@ -1080,10 +1407,7 @@ async fn replay_answers_an_operation_written_between_its_reads() {
     // `create_instance`; two writes here, both done before the replay goes on, which is the same
     // to it). The replay only checks that the instance's key exists.
     let op = json!({"id": op_id, "target": target, "done": false});
-    for (key, value) in [
-        (Key::new("ops", ["operations", op_id]).unwrap(), op),
-        (inst_key, json!({"first": "attempt"})),
-    ] {
+    for (key, value) in [(op_key(op_id), op), (inst_key, json!({"first": "attempt"}))] {
         e.store
             .put(
                 key,
@@ -4503,6 +4827,13 @@ async fn networks() {
             StatusCode::BAD_REQUEST
         );
     }
+    // Another project sees none of them.
+    let others = "/v1/orgs/acme/projects/other/networks";
+    let (_, v) = call(&e.app, "GET", others, None, true).await;
+    assert_eq!(v["items"], json!([]));
+    let lan = format!("{others}/lan");
+    let (s, _) = call(&e.app, "GET", &lan, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
     // Not while in use: by a project's network, or an instance.
     let (_, v) = call(&e.app, "DELETE", one, None, true).await;
     assert_eq!(

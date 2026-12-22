@@ -671,6 +671,33 @@ async fn a_newer_stream_replaces_the_older() {
     fx.store.shutdown().await.unwrap();
 }
 
+/// The older stream is woken when the newer one opens, to end then and not at its next message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_stream_wakes_the_older_to_end() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    assert!(fx.index.sync().await);
+    let (tx, _rx) = mpsc::channel(SEND_QUEUE);
+    let kinds = [Kind::Instance as i32];
+    let open = || {
+        let first = (&[][..], &kinds[..]);
+        fx.index
+            .open_stream(&caller("n1"), &cert, first, &[], tx.downgrade())
+            .unwrap()
+    };
+    let order = std::sync::atomic::Ordering::SeqCst;
+    let old = open();
+    let new = open();
+    assert!(old.cancelled.load(order) && !new.cancelled.load(order));
+    let woken = tokio::time::timeout(Duration::from_secs(5), old.notify.notified()).await;
+    woken.expect("the older stream is woken");
+    match fx.index.take(&n("n1"), old.stream) {
+        crate::node_index::Take::End(s) => assert_eq!(s.code(), tonic::Code::Aborted),
+        t => panic!("{t:?}"),
+    }
+    fx.store.shutdown().await.unwrap();
+}
+
 // ---------- kinds and faults ----------
 
 /// Only the kinds a node declares are planned, sent, removed and digested; a node that declares

@@ -296,3 +296,22 @@ pub(crate) async fn write_zeros(
     }
     f.sync_all().await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pools that are directories are used only when asked for (`--fake-storage`): without it no
+    /// kind of pool has that driver.
+    #[test]
+    fn pools_are_directories_only_when_asked_for() {
+        let fake = super::super::files::FileDriver::new("/nonexistent", 1, false);
+        for (asked, fake) in [(false, None), (true, Some(fake))] {
+            let drivers = Builtin::new(fake);
+            for kind in [StorageDriver::Lvm, StorageDriver::Zfs] {
+                let files = matches!(drivers.get(kind), AnyDriver::Files(_));
+                assert_eq!(files, asked, "{kind:?}");
+            }
+        }
+    }
+}

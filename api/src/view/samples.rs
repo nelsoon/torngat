@@ -1,0 +1,435 @@
+//! For tests, here and in the crates that serve or read the views: the stored object of each
+//! tenant kind with every field set, and the pinned lists of what its view shows and hides.
+//!
+//! The objects are written out field by field, each with a value that is not left out of the
+//! JSON: a field added to a stored type does not compile here until it is given one, and is then
+//! in neither list until somebody decides. Of each kind there is one object, and a list that also
+//! has every variant of every enum its view shows (`every!`). What only the operator may read holds one of
+//! [`MARKERS`] where its type can.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+
+use serde_json::Value;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::compute::{
+    BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
+    PowerState, Runtime,
+};
+use crate::image::{Checksum, Image, ImageFormat, ImagePhase, ImageSource, ImageSpec, ImageStatus};
+use crate::meta::Cell;
+use crate::network::{Cidr, InterfaceRef, InterfaceStatus, Network, NetworkSpec, NetworkStatus};
+use crate::storage::{Fill, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
+use crate::{Name, ObjectMeta, Scope};
+
+const MARKER_UID: &str = "0193b2a4-dead-7000-8000-00000000dead";
+const MARKER_BYTES: u64 = 7_340_917_340_917;
+
+/// Texts found in the stored objects below, in fields a view hides, and in no view of them.
+pub const MARKERS: [&str; 7] = [
+    "marker-cell",
+    "marker-node",
+    "marker-pool",
+    "marker-message",
+    MARKER_UID,
+    // `MARKER_BYTES`, as the JSON has it.
+    "7340917340917",
+    // The runtime.
+    "cloud_hypervisor",
+];
+
+// The pinned lists: per kind, the [`paths`] its view shows, and those of the stored object it
+// hides. Together they are every path of the stored object. The metadata's, the same for every
+// kind, are in `META_SHOWN` and `META_HIDDEN`.
+
+pub const META_SHOWN: &[&str] = &[
+    "metadata.create_time",
+    "metadata.delete_time",
+    "metadata.etag",
+    "metadata.generation",
+    "metadata.labels.*",
+    "metadata.name",
+    "metadata.scope.kind",
+    "metadata.scope.org",
+    "metadata.scope.project",
+    "metadata.uid",
+    "metadata.update_time",
+];
+
+pub const META_HIDDEN: &[&str] = &["metadata.cell"];
+
+pub const INSTANCE_SHOWN: &[&str] = &[
+    "spec.boot_disk.image.name",
+    "spec.boot_disk.image.platform",
+    "spec.boot_disk.keep",
+    "spec.boot_disk.size_gib",
+    "spec.boot_disk.volume_type",
+    "spec.capabilities[]",
+    "spec.claims[]",
+    "spec.disks[].volume",
+    "spec.interfaces[].network",
+    "spec.memory_mib",
+    "spec.power_state",
+    "spec.ssh_keys[]",
+    "spec.user_data",
+    "spec.vcpus",
+    "status.interfaces[].ip",
+    "status.interfaces[].mac",
+    "status.interfaces[].network",
+    "status.interfaces[].network_uid",
+    "status.message",
+    "status.observed_generation",
+    "status.pending_operation",
+    "status.phase",
+];
+
+pub const INSTANCE_HIDDEN: &[&str] = &["status.node", "status.node_uid", "status.runtime"];
+
+pub const VOLUME_SHOWN: &[&str] = &[
+    "spec.delete_protection",
+    "spec.size_gib",
+    "spec.volume_type",
+    "status.attached_to",
+    "status.fill.image",
+    "status.filled",
+    "status.message",
+    "status.owner.delete_with_it",
+    "status.owner.image",
+    "status.owner.instance",
+    "status.phase",
+    "status.size_bytes",
+];
+
+pub const VOLUME_HIDDEN: &[&str] = &[
+    "status.fill.size_bytes",
+    "status.fill.volume",
+    "status.format_started",
+    "status.formatted",
+    "status.granted_bytes",
+    "status.open",
+    "status.pool.name",
+    "status.pool.uid",
+];
+
+pub const IMAGE_SHOWN: &[&str] = &[
+    "spec.description",
+    "spec.source.checksum.sha256",
+    "spec.source.checksum.sha512",
+    "spec.source.url",
+    "spec.volume_type",
+    "status.download_bytes",
+    "status.format",
+    "status.message",
+    "status.phase",
+    "status.progress_time",
+    "status.size_bytes",
+    "status.uploaded",
+];
+
+pub const IMAGE_HIDDEN: &[&str] = &["status.node", "status.node_uid"];
+
+pub const NETWORK_SHOWN: &[&str] = &[
+    "spec.private.cidr",
+    "spec.provider.network",
+    "status.allocations.*",
+];
+
+pub const NETWORK_HIDDEN: &[&str] = &["status.message"];
+
+/// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
+pub const OPERATION_SHOWN: &[&str] = &[
+    "create_time",
+    "done",
+    "end_time",
+    "error.code",
+    "error.message",
+    "id",
+    "message",
+    "name",
+    "project_uid",
+    "request_id",
+    "target",
+];
+
+/// The path of every value in `v`: names joined by dots, `[]` for the entries of an array, `*`
+/// for a key that is data (a label's, an address), not a field.
+pub fn paths(v: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::from([]);
+    walk(v, "", &mut out);
+    out
+}
+
+fn walk(v: &Value, at: &str, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(o) if !o.is_empty() => {
+            let keys_are_data = ["metadata.labels", "status.allocations"]
+                .iter()
+                .any(|p| at.ends_with(p));
+            let dot = if at.is_empty() { "" } else { "." };
+            for (k, v) in o {
+                let k = if keys_are_data { "*" } else { k };
+                walk(v, &format!("{at}{dot}{k}"), out);
+            }
+        }
+        Value::Array(a) if !a.is_empty() => {
+            for v in a {
+                walk(v, &format!("{at}[]"), out);
+            }
+        }
+        _ => {
+            out.insert(at.to_owned());
+        }
+    }
+}
+
+/// Every variant of an enum, by name, or as `pattern => value` where a variant has fields. A
+/// variant that is not listed does not compile: the list is also an exhaustive `match`.
+macro_rules! every {
+    ($t:ident: $($v:ident),+) => {
+        every!($t: $($t::$v => $t::$v),+)
+    };
+    ($t:ident: $($p:pat => $v:expr),+) => {{
+        let _ = |v: $t| match v { $($p => ()),+ };
+        [$($v),+]
+    }};
+}
+
+/// Every form of a scope. A tenant's objects are in a project; a view would show any.
+pub fn scopes() -> [Scope; 3] {
+    every!(Scope:
+        Scope::Platform => Scope::Platform,
+        Scope::Organization { org: _ } => Scope::Organization { org: name("acme") },
+        Scope::Project { org: _, project: _ } => project()
+    )
+}
+
+fn project() -> Scope {
+    Scope::Project {
+        org: name("acme"),
+        project: name("web"),
+    }
+}
+
+/// Adds to `all` a copy of its first object for each of `values`, changed by `set`.
+fn vary<O: Clone, V, const N: usize>(all: &mut Vec<O>, values: [V; N], set: impl Fn(&mut O, V)) {
+    for v in values {
+        let mut o = all[0].clone();
+        set(&mut o, v);
+        all.push(o);
+    }
+}
+
+fn name(s: &str) -> Name {
+    Name::new(s).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+fn marker_uid() -> Uuid {
+    MARKER_UID.parse().unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+fn time(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_000_000_000 + seconds)
+}
+
+fn meta(n: &str, uid: u128) -> ObjectMeta {
+    ObjectMeta {
+        name: name(n),
+        scope: project(),
+        uid: Uuid::from_u128(uid),
+        cell: Some(Cell(name("marker-cell"))),
+        labels: BTreeMap::from([("env".to_owned(), "prod".to_owned())]),
+        generation: 3,
+        // Read, as a client does: only the server makes one.
+        etag: serde_json::from_str(r#""opaque""#).ok(),
+        create_time: Some(time(0)),
+        update_time: Some(time(1)),
+        delete_time: Some(time(2)),
+    }
+}
+
+/// An instance, `vm`.
+pub fn instance() -> Instance {
+    Instance {
+        metadata: meta("vm", 1),
+        spec: InstanceSpec {
+            vcpus: 2,
+            memory_mib: 2048,
+            capabilities: BTreeSet::from([Capability::LiveMigratable]),
+            power_state: PowerState::Running,
+            claims: vec![name("claim")],
+            boot_disk: Some(BootDisk {
+                volume_type: name("fast"),
+                size_gib: 10,
+                keep: true,
+                image: Some(ImageRef {
+                    name: name("debian"),
+                    platform: true,
+                }),
+            }),
+            disks: vec![DiskRef {
+                volume: name("data"),
+            }],
+            interfaces: vec![InterfaceRef {
+                network: name("net"),
+            }],
+            ssh_keys: vec!["ssh-ed25519 AAAA".to_owned()],
+            user_data: Some("#cloud-config".to_owned()),
+        },
+        status: InstanceStatus {
+            phase: InstancePhase::Running,
+            node: Some(name("marker-node")),
+            node_uid: Some(marker_uid()),
+            runtime: Some(Runtime::CloudHypervisor),
+            observed_generation: 3,
+            message: Some("waiting".to_owned()),
+            interfaces: vec![InterfaceStatus {
+                network: name("net"),
+                network_uid: Uuid::from_u128(4),
+                mac: "02:00:00:00:00:01".to_owned(),
+                ip: Some(Ipv4Addr::new(192, 0, 2, 5)),
+            }],
+            pending_operation: Some(Uuid::from_u128(5)),
+        },
+    }
+}
+
+/// [`instance`], and one with each variant.
+pub fn instances() -> Vec<Instance> {
+    let mut all = vec![instance()];
+    let capabilities = every!(Capability:
+        LiveMigratable, GraphicalConsole, LegacyGuest, Gpu, Vgpu, Sriov, Confidential, Realtime);
+    vary(&mut all, capabilities, |i, c| {
+        i.spec.capabilities = BTreeSet::from([c]);
+    });
+    vary(&mut all, every!(PowerState: Running, Stopped), |i, p| {
+        i.spec.power_state = p;
+    });
+    let phases = every!(InstancePhase:
+        Pending, Scheduled, Starting, Running, Stopping, Stopped, Failed, Deleting);
+    vary(&mut all, phases, |i, p| i.status.phase = p);
+    all
+}
+
+/// The volume of [`instance`]'s boot disk, `vm-boot`.
+pub fn volume() -> Volume {
+    Volume {
+        metadata: meta("vm-boot", 2),
+        spec: VolumeSpec {
+            volume_type: name("fast"),
+            size_gib: 10,
+            delete_protection: true,
+        },
+        status: VolumeStatus {
+            phase: VolumePhase::Ready,
+            pool: Some(PoolRef {
+                name: name("marker-pool"),
+                uid: marker_uid(),
+            }),
+            granted_bytes: MARKER_BYTES,
+            size_bytes: 10 << 30,
+            formatted: true,
+            format_started: true,
+            attached_to: Some(Uuid::from_u128(1)),
+            open: true,
+            owner: Some(VolumeOwner::Instance {
+                instance: Uuid::from_u128(1),
+                delete_with_it: true,
+            }),
+            fill: Some(Fill {
+                image: Uuid::from_u128(3),
+                volume: marker_uid(),
+                size_bytes: MARKER_BYTES,
+            }),
+            filled: true,
+            message: Some("waiting".to_owned()),
+        },
+    }
+}
+
+/// [`volume`], and one with each variant.
+pub fn volumes() -> Vec<Volume> {
+    let mut all = vec![volume()];
+    let phases = every!(VolumePhase: Pending, Placing, Placed, Ready, Deleting, Failed);
+    vary(&mut all, phases, |v, p| v.status.phase = p);
+    let owners = every!(VolumeOwner:
+        VolumeOwner::Instance { instance: _, delete_with_it: _ } => VolumeOwner::Instance {
+            instance: Uuid::from_u128(1),
+            delete_with_it: true,
+        },
+        VolumeOwner::Image { image: _ } => VolumeOwner::Image { image: Uuid::from_u128(3) }
+    );
+    vary(&mut all, owners, |v, o| v.status.owner = Some(o));
+    all
+}
+
+/// An image, `debian`.
+pub fn image() -> Image {
+    Image {
+        metadata: meta("debian", 3),
+        spec: ImageSpec {
+            source: ImageSource {
+                url: Some("https://images.example/debian.qcow2".to_owned()),
+                checksum: Checksum::Sha256("0".repeat(64)),
+            },
+            volume_type: name("fast"),
+            description: "Debian".to_owned(),
+        },
+        status: ImageStatus {
+            phase: ImagePhase::Importing,
+            node: Some(name("marker-node")),
+            node_uid: Some(marker_uid()),
+            download_bytes: Some(1 << 20),
+            format: Some(ImageFormat::Qcow2),
+            size_bytes: 2 << 30,
+            message: Some("downloading".to_owned()),
+            uploaded: true,
+            progress_time: Some(time(3)),
+        },
+    }
+}
+
+/// [`image`], and one with each variant.
+pub fn images() -> Vec<Image> {
+    let mut all = vec![image()];
+    let checksums = every!(Checksum:
+        Checksum::Sha256(_) => Checksum::Sha256("0".repeat(64)),
+        Checksum::Sha512(_) => Checksum::Sha512("0".repeat(128))
+    );
+    vary(&mut all, checksums, |i, c| i.spec.source.checksum = c);
+    let phases = every!(ImagePhase: Pending, Importing, Ready, Failed, Deleting);
+    vary(&mut all, phases, |i, p| i.status.phase = p);
+    vary(&mut all, every!(ImageFormat: Raw, Qcow2), |i, f| {
+        i.status.format = Some(f);
+    });
+    all
+}
+
+/// A private network, `net`.
+pub fn network() -> Network {
+    Network {
+        metadata: meta("net", 4),
+        spec: NetworkSpec::Private {
+            cidr: Cidr {
+                addr: Ipv4Addr::new(192, 0, 2, 0),
+                prefix: 24,
+            },
+        },
+        status: NetworkStatus {
+            allocations: BTreeMap::from([(Ipv4Addr::new(192, 0, 2, 5), Uuid::from_u128(1))]),
+            message: Some("marker-message".to_owned()),
+        },
+    }
+}
+
+/// [`network`], and one with each variant.
+pub fn networks() -> Vec<Network> {
+    let mut all = vec![network()];
+    let specs = every!(NetworkSpec:
+        NetworkSpec::Private { cidr: _ } => network().spec,
+        NetworkSpec::Provider { network: _ } => NetworkSpec::Provider { network: name("public") }
+    );
+    vary(&mut all, specs, |n, s| n.spec = s);
+    all
+}
