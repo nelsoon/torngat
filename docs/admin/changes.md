@@ -78,6 +78,9 @@ node; without them no update can be made.
 - Logs of the API and the endpoints: `journalctl -u torngat-controller-serve`.
 - Restarting the serving program does not change which controller leads. While it does not run on the controller that
   leads, the API and the endpoints do not answer; another controller does not take over by itself yet.
+- A request sent just before the serving program stops is normally answered, also when its connection was only being
+  opened. What can still be cut, and what to do then:
+  [the programs of a node](nodes.md#the-programs-of-a-node).
 
 ## The controller program opens its local sockets for the serving program (breaking)
 
