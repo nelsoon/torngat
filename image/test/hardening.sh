@@ -162,6 +162,17 @@ scenario_unit() {
     ls /var/lib/torngat-controller >/dev/null 2>&1 || fail "torngat-serving lists the controller program's directory"
   ! guest "ls -l /proc/$serve/fd" | grep -q '/var/lib/torngat-controller/' ||
     fail "the serving program has a file of the controller program's directory open"
+  # S8-N2 (#144 S2-8b): the liveness stream's directory, made by the serving unit's root step, and
+  # its socket, on a controller only.
+  [ "$(guest stat -c '%U:%G %a' /run/torngat-controller/heard)" = "torngat-serving:torngat-scheduling 2750" ] ||
+    fail "/run/torngat-controller/heard is not torngat-serving:torngat-scheduling 2750"
+  if [ "$services" = 1 ]; then
+    [ "$(guest stat -c '%F %U:%G %a' /run/torngat-controller/heard/heard.sock)" = "socket torngat-serving:torngat-scheduling 660" ] ||
+      fail "the liveness socket is not a socket of torngat-serving:torngat-scheduling 0660"
+  else
+    ! guest test -e /run/torngat-controller/heard/heard.sock ||
+      fail "a liveness socket on a member without the controller's services"
+  fi
   # Q67 a, Q71 a: its system call filter, a deny list with the debugging calls, bpf, fanotify and
   # the new mount calls, applied; a refused call answers EPERM (systemd shows it as a name or as
   # its number, 1); native calls only.
@@ -490,15 +501,18 @@ scenario_profile() {
 # N9: each tool under the agent's rules stacked with its own profile; what each may and may not reach.
 scenario_stacks() {
   has_probe || return 0
-  local t out got
+  local t out got dev
   # nft: rules from a file it may read are parsed (a syntax error); the agent's state is refused.
   probe_refuses "refuse the agent's state to nft" "Permission denied" \
     'nft -c -f /etc/protocols 2>&1 | grep -q "syntax error"' 'nft -c -f /var/lib/torngat/node.json'
-  # ip: the same pair; a block device; ip netns exec (no exec rule, no sysfs mount).
+  # ip: the same pair; a block device (the node's first disk, looked for here: in the probe's sh a
+  # failed `: <file` ends the shell, so no `||` after it runs); ip netns exec (no exec rule, no sysfs
+  # mount).
   probe_refuses "refuse the agent's state to ip" "Permission denied" \
     '! { ip -b /usr/share/iproute2/rt_protos 2>&1 | grep -q "Permission denied"; }' 'ip -b /var/lib/torngat/node.json'
-  probe_refuses "refuse a block device to ip" "Permission denied" ': </dev/vda || : </dev/sda' \
-    'ip -b /dev/vda 2>&1 || ip -b /dev/sda'
+  dev=$(guest 'for d in /dev/vda /dev/sda /dev/nvme0n1; do [ -b $d ] && { echo $d; break; }; done; true')
+  [ -n "$dev" ] || fail "no disk to refuse to ip (/dev/vda, /dev/sda, /dev/nvme0n1)"
+  probe_refuses "refuse the block device $dev to ip" "Permission denied" ": <$dev" "ip -b $dev"
   out=$(as_probe 'ip netns add l0-stacks && ip netns exec l0-stacks /usr/bin/true; r=$?; ip netns del l0-stacks; exit $r' 2>&1) &&
     fail "ip netns exec runs a program under the ip profile"
   [[ ${out,,} == *"permission denied"* ]] || fail "ip netns exec failed, but not for the expected reason: $out"

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use hyper_util::rt::TokioIo;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::Endpoint;
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 use torngat_api::node::{SchedulerRunState, SchedulerStatus};
 use torngat_proto::heard::{HEARD_PROTOCOL_HEADER, HEARD_RELEASE_HEADER, v1};
@@ -33,9 +33,16 @@ fn me() -> (u32, u32) {
 }
 
 /// A table of the serving program, as `torngat_controller::Liveness` keeps it: each node with
-/// when it was last heard and the count of that heartbeat.
-#[derive(Debug, Default)]
-struct Heartbeats(Mutex<(Counted, u64)>);
+/// when it was last heard and the count of that heartbeat; and since when it has listened, as the
+/// test says ([`Heartbeats::listens`]), from its making on otherwise.
+#[derive(Debug)]
+struct Heartbeats(Mutex<(Counted, u64)>, Mutex<Option<Instant>>);
+
+impl Default for Heartbeats {
+    fn default() -> Self {
+        Self(Mutex::default(), Mutex::new(Some(Instant::now())))
+    }
+}
 
 /// Each node's last time and the count of its heartbeat.
 type Counted = HashMap<Uuid, (Instant, u64)>;
@@ -47,6 +54,11 @@ impl Heartbeats {
         let count = t.1;
         t.0.insert(node, (at, count));
     }
+
+    /// It has listened since `since` without a break; `None`: it may miss heartbeats now.
+    fn listens(&self, since: Option<Instant>) {
+        *self.1.lock().unwrap() = since;
+    }
 }
 
 impl Table for Heartbeats {
@@ -55,16 +67,25 @@ impl Table for Heartbeats {
         let after = t.0.iter().filter(|(_, (_, c))| *c > mark);
         (after.map(|(id, (at, _))| (*id, *at)).collect(), t.1)
     }
+
+    fn since(&self) -> Option<Instant> {
+        *self.1.lock().unwrap()
+    }
 }
 
-/// A table that answers `n` nodes, heard now, at every batch: a large stream.
+/// A table that answers `n` nodes, heard now, at every batch: a large stream. It has listened
+/// since the time given.
 #[derive(Debug)]
-struct Many(usize);
+struct Many(usize, Instant);
 
 impl Table for Many {
     fn heard_after(&self, _: u64) -> (Vec<(Uuid, Instant)>, u64) {
         let now = Instant::now();
         ((0..self.0).map(|_| (Uuid::new_v4(), now)).collect(), 0)
+    }
+
+    fn since(&self) -> Option<Instant> {
+        Some(self.1)
     }
 }
 
@@ -96,16 +117,24 @@ fn listen(config: Config, timing: Timing) -> Listener {
     )
 }
 
-/// A raw client's call on the socket at `config.path`: the protocol number and the release named
-/// as given, the flow-control window as given, the states sent from the receiver's other end.
+/// A raw client's call on the socket at `config.path`, on a connection of its own: the protocol
+/// number and the release named as given, the flow-control window as given, the states sent from
+/// the receiver's other end. A socket takes two connections at once, and one the client closed
+/// holds its place until the server sees it closed: a test makes more than two calls on one
+/// connection it keeps ([`connection`], [`raw_on`]).
 async fn raw(
     config: &Config,
     protocol: &str,
     release: &str,
     window: u32,
 ) -> (Result<Streaming<v1::Hears>, Status>, mpsc::Sender<v1::Says>) {
+    raw_on(connection(config, window).await, protocol, release).await
+}
+
+/// A raw client's connection to the socket at `config.path`, the flow-control window as given.
+async fn connection(config: &Config, window: u32) -> Channel {
     let path = config.path.clone();
-    let channel = Endpoint::from_static("http://heard.invalid")
+    Endpoint::from_static("http://heard.invalid")
         .initial_stream_window_size(window)
         .initial_connection_window_size(window)
         .connect_with_connector(tower::service_fn(move |_: tonic::codegen::http::Uri| {
@@ -115,7 +144,15 @@ async fn raw(
             }
         }))
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// A raw client's call on `channel` ([`raw`]).
+async fn raw_on(
+    channel: Channel,
+    protocol: &str,
+    release: &str,
+) -> (Result<Streaming<v1::Hears>, Status>, mpsc::Sender<v1::Says>) {
     let (tx, rx) = mpsc::channel(64);
     let mut request = Request::new(ReceiverStream::new(rx));
     request
@@ -311,7 +348,7 @@ async fn a_reader_that_does_not_read_is_cut() {
         ..HEARD_TIMING
     };
     let mut server = HeardOverSocket::new(
-        Arc::new(Many(1000)),
+        Arc::new(Many(1000, Instant::now())),
         SchedulerStatusHandle::default(),
         timing,
     );
@@ -634,6 +671,86 @@ async fn the_opening_is_later_after_every_gap() {
     until("heard again", || l.last_heard(node) == Some(again)).await;
 }
 
+/// #144 S2-8b (S6-N3, S8-N3; fails first without the server's look at the table's `since`: the
+/// client opened, and kept its opening through the gap): while the serving program may miss
+/// heartbeats no call opens, and one that is open ends, so that the client cannot tell; once it
+/// listens again, the opening is later than the gap. A gap that begins and ends between two
+/// batches is seen too, by the table's later time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_missed_heartbeats_opens_the_stream_again() {
+    let (server, table, _) = served(HEARD_TIMING);
+    let node = Uuid::new_v4();
+    let at = Instant::now();
+    table.touch(node, at);
+    table.listens(None);
+    let l = listen(server.config(), HEARD_TIMING);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(l.since(), None, "opened while heartbeats may be missed");
+    let mut last = Instant::now();
+    table.listens(Some(last));
+    until("opened", || l.since().is_some()).await;
+    assert!(l.since().unwrap() > last);
+    assert_eq!(l.last_heard(node), Some(at));
+
+    // A gap while the call is open.
+    table.listens(None);
+    until("the gap", || l.since().is_none()).await;
+    assert_eq!(l.last_heard(node), None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(l.since(), None, "opened again in the gap");
+    last = Instant::now();
+    table.listens(Some(last));
+    until("opened again", || l.since().is_some()).await;
+    assert!(l.since().unwrap() > last);
+
+    // One between two batches.
+    last = Instant::now();
+    table.listens(Some(last));
+    until("opened once more", || l.since().is_some_and(|s| s > last)).await;
+    until("heard", || l.last_heard(node) == Some(at)).await;
+}
+
+/// #144 S2-8b (fails first without the look before `opened`): a gap while the table is sent at
+/// the opening ends the call before it opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_during_the_opening_opens_nothing() {
+    /// Has a gap at each whole reading: it has listened since then only.
+    #[derive(Debug)]
+    struct Breaks(Mutex<Instant>);
+    impl Table for Breaks {
+        fn heard_after(&self, _: u64) -> (Vec<(Uuid, Instant)>, u64) {
+            *self.0.lock().unwrap() = Instant::now();
+            (Vec::new(), 0)
+        }
+        fn since(&self) -> Option<Instant> {
+            Some(*self.0.lock().unwrap())
+        }
+    }
+    let mut server = HeardOverSocket::new(
+        Arc::new(Breaks(Mutex::new(Instant::now()))),
+        SchedulerStatusHandle::default(),
+        HEARD_TIMING,
+    );
+    server.start();
+    let (call, _up) = raw(&server.config(), "1", RELEASE, 64 << 10).await;
+    let mut down = call.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match down.message().await {
+                Ok(Some(m)) => {
+                    let opened = matches!(m.message, Some(v1::hears::Message::Opened(_)));
+                    assert!(!opened, "opened over the gap");
+                }
+                Ok(None) => panic!("ended without a status"),
+                Err(s) => return s,
+            }
+        }
+    })
+    .await
+    .expect("the call ended");
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+}
+
 /// S7 (fails first without the serving side's checks: each was shown): the scheduler's state is
 /// shown as it comes; a reason of 200 characters, one in upper case, a time a day ahead, are
 /// dropped and what is shown does not change; the end of the call shows nothing.
@@ -751,8 +868,10 @@ fn a_state_is_checked_as_input_from_another_program() {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_liveness_protocol_is_a_fault() {
     let (server, _, _) = served(HEARD_TIMING);
+    // On one connection: a new one per call could find the socket's two places still held.
+    let channel = connection(&server.config(), 64 << 10).await;
     for (protocol, release) in [("2", RELEASE), ("1", "1999.1.0"), ("", RELEASE), ("1", "")] {
-        let (call, _up) = raw(&server.config(), protocol, release, 64 << 10).await;
+        let (call, _up) = raw_on(channel.clone(), protocol, release).await;
         let status = call.expect_err("refused");
         assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
         assert!(status.message().contains("protocol 1"), "{status:?}");

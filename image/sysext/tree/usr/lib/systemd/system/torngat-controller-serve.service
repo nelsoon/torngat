@@ -21,6 +21,12 @@ Group=torngat-serving
 # endpoints (tls/), and image uploads (uploads/).
 StateDirectory=torngat-controller-serve
 StateDirectoryMode=0700
+# The liveness stream's socket directory (#144 S2-8b): made by a root step (+: as root, outside the
+# sandbox below), for the scheduling program's group, in /run/torngat-controller, a directory of
+# root's (the controller program's unit makes it first: After= above), so that only root can put a
+# link there. The program binds heard.sock (0660) in it itself, on a controller only, and checks
+# the directory (its own user, the client's group, 2750, not a link) before it does.
+ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-scheduling /run/torngat-controller/heard
 ExecStart=/usr/bin/torngatd serve
 Restart=on-failure
 RestartSec=2s
@@ -41,10 +47,14 @@ AmbientCapabilities=
 PrivateDevices=yes
 PrivateTmp=yes
 ProtectSystem=strict
-# /run read-only, all of it. ProtectSystem=strict alone does not keep it so: ProtectProc=,
+# /run read-only but for that directory. ProtectSystem=strict alone does not keep it so: ProtectProc=,
 # ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again
 # (systemd 257). Connecting to the controller program's sockets needs no writable mount.
 ReadOnlyPaths=/run
+# "-": systemd sets up this namespace for the root step above too, before it made the directory;
+# without it the first start of each boot fails at that step (status 226). The program's own
+# start gets the namespace again, with it there and writable.
+ReadWritePaths=-/run/torngat-controller/heard
 ProtectHome=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes
