@@ -6,7 +6,6 @@ tests.
 
 ## What does not work yet
 
-- **A project cannot be deleted.** Choose its name with care.
 - **There are no folders** to group projects in. A project with a `parent` is refused.
 - **There are no user accounts yet**: every request is made with a key the platform lets in (see
   [the user guide](README.md)).
@@ -18,8 +17,8 @@ tests.
   characters.
 - The **display name** is a text for people, at most 128 bytes. It can change, may be empty, and two projects can have the
   same one. So can the description, at most 256 bytes.
-- The **`uid`** (`metadata.uid`) is given by the platform. No other project ever has it: keep it if a program of yours must
-  know that a project is still the same one.
+- The **`uid`** (`metadata.uid`) is given by the platform. No other project ever has it, also not one made later with the
+  name of a deleted one: keep it if a program of yours must know that a project is still the same one.
 
 ## Use projects
 
@@ -28,6 +27,7 @@ tests.
 | Create | `POST /v1/orgs/{org}/projects?project_id={name}` |
 | List, read | `GET /v1/orgs/{org}/projects`, `GET /v1/orgs/{org}/projects/{name}` |
 | Change | `PATCH /v1/orgs/{org}/projects/{name}` with `etag` and `spec` |
+| Delete | `DELETE /v1/orgs/{org}/projects/{name}?uid={uid}` |
 | Read, change your organization | `GET /v1/orgs/{org}`, `PATCH /v1/orgs/{org}` with `etag` and `spec` |
 
 To create one:
@@ -43,6 +43,7 @@ torngat project create acme/web --display-name "Website"
 torngat project list --org acme
 torngat project show acme/web
 torngat project update acme/web --description "public site"
+torngat project delete acme/web
 ```
 
 - A create sent again after it was made answers `409 ALREADY_EXISTS`: read the project to see it. In an organization that
@@ -51,7 +52,23 @@ torngat project update acme/web --description "public site"
   exist answers `404 NOT_FOUND`, naming the project.
 - A `PATCH` replaces the whole `spec`: read the project, change its `spec`, and send it back with the `metadata.etag` you
   read. A text you leave out becomes empty. `409 ABORTED` means that it changed since: read it again.
-- `status.phase` is `active`. `status.ancestors`, in the answer when you read one project, lists the folders above it: always
+- `status.phase` is `active`, or `deleting` while the project is being deleted. `status.ancestors`, in the answer when you read one project, lists the folders above it: always
   empty for now.
 - A list has 100 projects a page, or `page_size` (at most 1000). While the answer has a `next_page_token`, ask again with
   `page_token` set to it.
+
+## Delete a project
+
+Delete what is in it first: instances, then volumes, images and networks. A delete never deletes them for you, nor their
+data: while one is there it is refused with `400 FAILED_PRECONDITION`, which lists what is left (`instances, volumes`), and
+the project stays as it was. An instance or a volume that is still being deleted counts too: wait until it is gone.
+
+- Send the project's `uid`. `torngat project delete` reads it for you, and prints it; in a script, give `--uid UID`. If
+  another project has the name by then, the answer is `409 ABORTED` and nothing is deleted.
+- If no answer comes, or `503`, send the same delete again. `404 NOT_FOUND` then means that it was done. Until then the project
+  may stay `deleting`: nothing can be created in it, and what is in it can still be deleted.
+- There is no undo. The project's operations can no longer be read, and what the platform kept of the creates sent with a
+  `request_id` is removed.
+- The name is free again. A project made with it is a new, empty one, with another `uid`, in which no `request_id` was used
+  yet: do not send a create of the old project again. The create may answer `503` with `Retry-After` while the old
+  project is cleaned up: send it again.
