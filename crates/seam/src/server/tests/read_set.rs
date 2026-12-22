@@ -145,8 +145,10 @@ async fn a_set_over_a_bound_is_refused_across_the_socket() {
         }
     }
     let entered = s.entered();
+    // One connection for both calls: with the handle's, as many as the socket takes.
+    let mut r = raw(&s.path);
     for (keys, prefixes) in [(MAX_SET_KEYS + 1, 0), (0, MAX_SET_PREFIXES + 1)] {
-        let status = raw(&s.path)
+        let status = r
             .read_set(v1::ReadSetRequest {
                 keys: vec!["compute/a".into(); keys],
                 prefixes: vec!["compute".into(); prefixes],
