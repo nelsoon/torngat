@@ -696,7 +696,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   that generation or a later one, the controller's pass (`crates/controller/src/deletes.rs`)
   completes the operation and removes the object; then, as for any instance that is gone, the
   interface pass releases its addresses, the disks pass its volumes once the node closed them
-  (its boot disk deleted if it was to be), and the node gets its `Remove`. Until then its
+  (its boot disk deleted, unless the write that removed the object found `boot_disk.keep` set in
+  it: that write settles it, whatever the passes did), and the node gets its `Remove`. Until then its
   address is given to no other instance, its volumes stay attached to it, and the scheduler
   never places it and counts it on its node. A node that does not answer keeps the instance
   deleting, with all of that held; nothing forces it yet. An instance with no node runs nowhere
@@ -1074,7 +1075,10 @@ instance's link cleared (one transaction).
   uid, sender and receiver Raft ids); bodies are openraft's types in MessagePack. A member
   supports its own protocol number and the previous one, answers in the request's, and sends in
   the cluster's active number, which follows the cluster level (below). Before TLS the listener takes only
-  members' addresses and a bounded number of handshakes; every call is then authorized from this
+  members' addresses, and at most 4 handshakes at once from each current member's (every other
+  address it takes, a former member's, a named or an introduced leader's, shares 4 more, 2 at most
+  from one), each on a blocking
+  thread, so that a slow key does not hold the workers that serve Raft; every call is then authorized from this
   replica's own state, before its body is read: the certificate presented (also on a resumed
   session) is valid on the replica's clock, names a member that is not removed, carries its
   recorded key, and that member is in Raft's membership with the role the call needs (a standby

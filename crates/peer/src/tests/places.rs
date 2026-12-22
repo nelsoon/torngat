@@ -31,7 +31,7 @@ fn handshakes(c: &Cluster, id: NodeId) -> u64 {
 
 /// [`solo`] on a voter's listener (`Wired::controller_listener`'s authority): it also takes the
 /// address of a removed record (Q10-2 a′).
-async fn voter_solo(limits: Limits) -> Cluster {
+pub(super) async fn voter_solo(limits: Limits) -> Cluster {
     let mut c = Cluster::new();
     c.limits = limits;
     c.formers = true;
@@ -493,6 +493,39 @@ async fn nothing_is_closed_while_the_records_cannot_be_read() {
         [Keeps::Unknown]
     );
     store.shutdown().await.unwrap();
+}
+
+/// While Raft cannot be read (it has stopped here), no connection is judged but by its certificate
+/// alone: a member's, a removed member's and one that no record names keep their places, an
+/// expired one is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_expired_certificate_is_closed_while_raft_cannot_be_read() {
+    let mut c = solo(Limits::DEFAULT).await;
+    c.change(3, |m| m.removed = true);
+    let store = c.store(1).clone();
+    let authority = c.authority(&store);
+    let now = OffsetDateTime::now_utc();
+    let stranger = Cred::new(&c.ca, "m9", now);
+    let expired = Cred::new(&c.ca, "m2", now - time::Duration::days(400));
+    let certs = [&c.creds[&2], &c.creds[&3], &stranger, &expired].map(|k| chain(&c.ca, &k.issued));
+    let certs: Vec<&[_]> = certs.iter().map(Vec::as_slice).collect();
+    let before = authority.keeps(&certs).await;
+    assert_eq!(before[0], Keeps::Yes);
+    assert!(matches!(before[1], Keeps::ToHearRemoval(_)), "{before:?}");
+    assert!(
+        matches!(before[2], Keeps::No(Refusal::NotMember, _)),
+        "{before:?}"
+    );
+    store.shutdown().await.unwrap();
+    let judged = authority.keeps(&certs).await;
+    assert_eq!(
+        judged[..3],
+        [Keeps::Unknown, Keeps::Unknown, Keeps::Unknown]
+    );
+    assert!(
+        matches!(judged[3], Keeps::No(Refusal::Expired, _)),
+        "{judged:?}"
+    );
 }
 
 /// Records of which one could not be read (`LeftOut::unreadable`): none is held.
