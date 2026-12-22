@@ -484,7 +484,7 @@ torngat project update acme/web --description "public site"
 
 - A project is written `ORG/PROJECT`. These commands do not use `--project`.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
-  organization the first one made.
+  organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
 - There is no `delete` yet.
 

@@ -12,7 +12,7 @@
 //!
 //! Nothing here deletes yet (R3-2d), and there are no folders (R3-2e): a `parent` is refused.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -28,7 +28,9 @@ use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
 use uuid::Uuid;
 
-use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, invalid, new_object, retry_wait};
+use crate::crud::{
+    CAS_RETRIES, Input, Kind, Params, Update, invalid, new_object, retry_wait, strict,
+};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
     project_scope, query, store_key,
@@ -472,20 +474,30 @@ pub struct CreateOrganizationQuery {
     request_id: Option<Uuid>,
 }
 
-/// What the request id of an organization's create was used for, written with the organization.
+/// What the request id of an organization's create was used for: what was asked, and the uid it
+/// got. Written with the organization, and never after: the organization may change since.
 ///
-/// At-rest format, version 1, JSON with no other field: `{"v":1,"org":"<name>","uid":"<uuid>"}`.
-/// A value of another version or shape is refused.
+/// At-rest format, version 1, JSON with no other field: `{"v":1,"org":"<name>","uid":"<uuid>",
+/// "spec":{"display_name":"..","description":".."},"labels":{..}}`. A value of another version or
+/// shape is refused.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateRequest {
     v: u32,
     org: Name,
     uid: Uuid,
+    #[serde(deserialize_with = "strict")]
+    spec: OrganizationSpec,
+    labels: BTreeMap<String, String>,
 }
 
 impl CreateRequest {
     const VERSION: u32 = 1;
+
+    /// Whether both ask for the same.
+    fn asks_as(&self, other: &Self) -> bool {
+        (&self.org, &self.spec, &self.labels) == (&other.org, &other.spec, &other.labels)
+    }
 
     fn decode(value: &[u8]) -> Result<Self, &'static str> {
         // serde would read an array too, as the fields in their order.
@@ -498,19 +510,19 @@ impl CreateRequest {
     }
 }
 
-/// The answer to a create of the organization `of` whose request id is recorded at `key`: the
-/// organization the first one made, as it is now. `None`: the id was not used.
+/// The answer to `asked`, a create of the organization `of` whose request id is recorded at `key`:
+/// the organization the first one made, as it is now. `None`: the id was not used.
 async fn repeated(
     st: &AppState,
     key: &Key,
     of: &Scope,
-    n: &Name,
+    asked: &CreateRequest,
 ) -> Result<Option<Json<Organization>>, ApiError> {
     let Some(v) = st.seam.get(key).await? else {
         return Ok(None);
     };
     let made = CreateRequest::decode(&v.value).map_err(|e| unreadable(key.as_str(), e))?;
-    if made.org != *n {
+    if !made.asks_as(asked) {
         return Err(invalid(
             "request_id was already used for a different request",
         ));
@@ -556,18 +568,21 @@ async fn create_organization_as(
     let request = request_id
         .map(|id| {
             let id = id.hyphenated().to_string();
-            store_key("tenancy", &["requests", "organizations", &id])
+            let asked = CreateRequest {
+                v: CreateRequest::VERSION,
+                org: n,
+                uid,
+                spec: obj.spec.clone(),
+                labels: obj.metadata.labels.clone(),
+            };
+            store_key("tenancy", &["requests", "organizations", &id]).map(|key| (key, asked))
         })
         .transpose()?;
-    if let Some(key) = &request {
+    if let Some((key, asked)) = &request {
         conditions.push(Condition::Absent { key: key.clone() });
         writes.push(Operation::Put {
             key: key.clone(),
-            value: serde_json::to_vec(&CreateRequest {
-                v: CreateRequest::VERSION,
-                org: n.clone(),
-                uid,
-            })?,
+            value: serde_json::to_vec(asked)?,
         });
     }
     let done = st.seam.transact(Transaction::new(conditions, writes)).await;
@@ -575,8 +590,8 @@ async fn create_organization_as(
     match done {
         Ok(revision) => Ok(created(st, obj, revision)),
         Err(StoreError::ConditionFailed { .. }) => {
-            if let Some(key) = &request
-                && let Some(made) = repeated(st, key, &of, &n).await?
+            if let Some((key, asked)) = &request
+                && let Some(made) = repeated(st, key, &of, asked).await?
             {
                 return Ok(made);
             }
@@ -735,11 +750,20 @@ mod tests {
     /// this release reads the same in every later one, or is refused.
     #[test]
     fn the_organization_request_record_known_answer() {
-        let bytes = r#"{"v":1,"org":"acme","uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b"}"#;
+        let bytes = concat!(
+            r#"{"v":1,"org":"acme","uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","#,
+            r#""spec":{"display_name":"Acme Inc.","description":"since 1949"},"#,
+            r#""labels":{"tier":"gold"}}"#
+        );
         let record = CreateRequest {
             v: 1,
             org: Name::new("acme").unwrap(),
             uid: UID.parse().unwrap(),
+            spec: OrganizationSpec {
+                display_name: "Acme Inc.".into(),
+                description: "since 1949".into(),
+            },
+            labels: BTreeMap::from([("tier".into(), "gold".into())]),
         };
         assert_eq!(serde_json::to_string(&record).unwrap(), bytes);
         assert_eq!(CreateRequest::decode(bytes.as_bytes()), Ok(record));
@@ -747,22 +771,34 @@ mod tests {
 
     #[test]
     fn a_request_record_of_another_version_is_refused() {
-        let nil = Uuid::nil();
+        let good = format!(r#"{{"v":1,"org":"acme","uid":"{UID}","spec":{{}},"labels":{{}}}}"#);
+        assert!(CreateRequest::decode(good.as_bytes()).is_ok());
+        let nil = Uuid::nil().to_string();
         let mut accepted = Vec::new();
-        for bad in [
-            format!(r#"{{"v":2,"org":"acme","uid":"{UID}"}}"#),
-            format!(r#"{{"org":"acme","uid":"{UID}"}}"#),
-            format!(r#"{{"v":1,"uid":"{UID}"}}"#),
-            r#"{"v":1,"org":"acme"}"#.to_owned(),
-            format!(r#"{{"v":1,"org":"../x","uid":"{UID}"}}"#),
-            format!(r#"{{"v":1,"org":"acme","uid":"{UID}","more":1}}"#),
-            format!(r#"{{"v":1,"org":"acme","uid":"{nil}"}}"#),
-            format!(r#"[1,"acme","{UID}"]"#),
-            String::new(),
+        for (part, bad) in [
+            (r#""v":1"#, r#""v":2"#),
+            (r#""v":1,"#, ""),
+            (r#""org":"acme","#, ""),
+            ("acme", "../x"),
+            (UID, nil.as_str()),
+            (r#""uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","#, ""),
+            (r#","spec":{}"#, ""),
+            (r#""spec":{}"#, r#""spec":null"#),
+            (r#""spec":{}"#, r#""spec":{"more":1}"#),
+            (r#","labels":{}"#, ""),
+            (r#""labels":{}"#, r#""labels":null"#),
+            (r#""labels":{}"#, r#""labels":{},"more":1"#),
+            (good.as_str(), ""),
         ] {
+            let bad = good.replace(part, bad);
+            assert_ne!(bad, good, "{part}");
             if CreateRequest::decode(bad.as_bytes()).is_ok() {
                 accepted.push(bad);
             }
+        }
+        let list = format!(r#"[1,"acme","{UID}",{{}},{{}}]"#);
+        if CreateRequest::decode(list.as_bytes()).is_ok() {
+            accepted.push(list);
         }
         assert_eq!(accepted, Vec::<String>::new());
     }

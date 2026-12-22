@@ -490,7 +490,8 @@ fn a_backup_carries_the_tenancy_keyspace() {
     let a = dir.path().join("a");
     let first = code(&ok(torngatd(&INIT_N1, &a, "")));
     let r = run(&a);
-    r.post(&new, r#"{"spec": {"display_name": "Acme"}}"#);
+    let asked = r#"{"spec": {"display_name": "Acme"}}"#;
+    r.post(&new, asked);
     r.post("/v1/orgs/acme/projects?project_id=web", r#"{"spec": {}}"#);
     let before = [ORG, WEB].map(|p| parsed(&r.get(p)));
     let file = dir.path().join("backup");
@@ -502,7 +503,7 @@ fn a_backup_carries_the_tenancy_keyspace() {
     ok(torngatd_with(&restore_args(&file), &b, &confirmed));
     let r = run(&b);
     assert_eq!([ORG, WEB].map(|p| parsed(&r.get(p))), before);
-    let create = |path: &str| r.send(Some(&r.key), "POST", path, r#"{"spec": {}}"#);
+    let create = |path: &str| r.send(Some(&r.key), "POST", path, asked);
     assert_eq!(create(TAKEN).0, 409);
     let (status, again) = create(&new);
     assert_eq!(status, 200);

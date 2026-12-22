@@ -178,9 +178,9 @@ async fn an_organization_and_a_project_are_made_read_listed_and_changed() {
 async fn a_create_writes_the_record_and_the_state_key_in_one_write() {
     let e = Env::new().await;
     let id = uuid::Uuid::now_v7();
-    let org = e
-        .post(&format!("{ORGS}?organization_id=acme&request_id={id}"))
-        .await;
+    let asked = json!({"labels": {"a": "b"}, "spec": {"display_name": "Acme"}});
+    let new_org = format!("{ORGS}?organization_id=acme&request_id={id}");
+    let org = e.ok("POST", &new_org, Some(asked)).await;
     let web = e.post(&format!("{PROJECTS}?project_id=web")).await;
     let rows = e.stored().await;
     let find = |key: &str| {
@@ -195,7 +195,10 @@ async fn a_create_writes_the_record_and_the_state_key_in_one_write() {
     let request = find(&format!("tenancy/requests/organizations/{id}"));
     assert_eq!(org_state.2, active(&org));
     assert_eq!(web_state.2, active(&web));
-    let want = format!(r#"{{"v":1,"org":"acme","uid":"{}"}}"#, uid(&org));
+    let want = format!(
+        r#"{{"v":1,"org":"acme","uid":"{}","spec":{{"display_name":"Acme","description":""}},"labels":{{"a":"b"}}}}"#,
+        uid(&org)
+    );
     assert_eq!(request.2, want);
     let org_record = find("tenancy/organizations/acme");
     let web_record = find("tenancy/orgs/acme/projects/web");
@@ -224,18 +227,38 @@ async fn an_organization_s_create_is_repeated_safely() {
     let e = Env::new().await;
     let url = |org: &str, id: uuid::Uuid| format!("{ORGS}?organization_id={org}&request_id={id}");
     let id = uuid::Uuid::now_v7();
-    // At once, as a program that did not wait for its first answer.
-    let many = (0..8).map(|_| async { e.post(&url("acme", id)).await["metadata"]["uid"].clone() });
+    // At once, as a program that did not wait for its first answer. A field left out is the same
+    // request as its default.
+    let empty = || json!({"spec": {}});
+    let whole = || json!({"labels": {}, "spec": {"display_name": "", "description": ""}});
+    let create = async |body| e.ok("POST", &url("acme", id), Some(body)).await;
+    let many = (0..8).map(|i| {
+        let body = if i % 2 == 0 { empty() } else { whole() };
+        async { create(body).await["metadata"]["uid"].clone() }
+    });
     let uids = futures_util::future::join_all(many).await;
     assert!(uids.iter().all(|u| *u == uids[0]), "{uids:?}");
     let changed = json!({"spec": {"display_name": "Acme"}});
     let changed = e.ok("PATCH", ACME, Some(changed)).await;
-    assert_eq!(e.post(&url("acme", id)).await, changed);
-
-    let empty = || json!({"spec": {}});
-    let (s, status, message) = e.refused("POST", &url("other", id), empty()).await;
-    assert_eq!((s, status.as_str()), (400, "INVALID_ARGUMENT"), "{message}");
-    assert!(message.contains("request_id"), "{message}");
+    // Compared with what was asked, not with the organization as it is now.
+    assert_eq!(create(empty()).await, changed);
+    let before = e.stored().await;
+    let mut taken = Vec::new();
+    for (org, body) in [
+        ("other", empty()),
+        ("acme", json!({"spec": {"display_name": "Acme"}})),
+        ("acme", json!({"spec": {"description": "x"}})),
+        ("acme", json!({"labels": {"a": "b"}, "spec": {}})),
+    ] {
+        let (s, v) = e.call("POST", &url(org, id), Some(body.clone())).await;
+        let refusal = json!({"code": 400, "status": "INVALID_ARGUMENT",
+            "message": "request_id was already used for a different request"});
+        if s != 400 || v["error"] != refusal {
+            taken.push(format!("{org} {body}: {s} {v}"));
+        }
+    }
+    assert_eq!(taken, Vec::<String>::new());
+    assert_eq!(e.stored().await, before);
     let second = uuid::Uuid::now_v7();
     for url in [format!("{ORGS}?organization_id=acme"), url("acme", second)] {
         let (s, status, message) = e.refused("POST", &url, empty()).await;
@@ -458,7 +481,9 @@ async fn an_unreadable_state_is_never_a_free_name() {
     let id = uuid::Uuid::now_v7();
     let new_org = format!("{ORGS}?organization_id=acme&request_id={id}");
     let new_web = format!("{PROJECTS}?project_id=web");
-    let org = e.post(&new_org).await;
+    // What `unavailable` sends, so that its create is this one sent again.
+    let asked = json!({"spec": {"display_name": "x"}});
+    let org = e.ok("POST", &new_org, Some(asked)).await;
     e.post(&new_web).await;
     let unavailable = async |calls: &[(&str, &str)]| {
         let before = e.stored().await;
@@ -525,8 +550,12 @@ async fn an_unreadable_state_is_never_a_free_name() {
     ])
     .await;
     let record = ["requests", "organizations", &id.to_string()];
-    e.put(&record, r#"{"v":2}"#).await;
     let unused = format!("{ORGS}?organization_id=unused&request_id={id}");
-    unavailable(&[("POST", &unused)]).await;
+    // Of another version, and one without what was asked.
+    let short = format!(r#"{{"v":1,"org":"unused","uid":"{other}"}}"#);
+    for damaged in [r#"{"v":2}"#.to_owned(), short] {
+        e.put(&record, damaged).await;
+        unavailable(&[("POST", &unused)]).await;
+    }
     e.store.shutdown().await.unwrap();
 }

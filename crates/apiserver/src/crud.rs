@@ -65,8 +65,8 @@ pub(crate) fn invalid(e: impl std::fmt::Display) -> ApiError {
     ApiError::InvalidArgument(e.to_string())
 }
 
-/// Refuses fields that this version does not know, in requests only: stored objects may have been
-/// written by a newer one. Top level only;
+/// Refuses fields that this version does not know, in requests and in a record of one that has a
+/// version of its own: stored objects may have been written by a newer one. Top level only;
 /// types must serialize every field they know, and have no aliases.
 fn known_only<S: DeserializeOwned + Serialize>(v: serde_json::Value) -> Result<S, String> {
     let s = S::deserialize(&v).map_err(|e| e.to_string())?;
@@ -78,7 +78,9 @@ fn known_only<S: DeserializeOwned + Serialize>(v: serde_json::Value) -> Result<S
     }
 }
 
-fn strict<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>(d: D) -> Result<S, D::Error> {
+pub(crate) fn strict<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>(
+    d: D,
+) -> Result<S, D::Error> {
     known_only(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
 }
 

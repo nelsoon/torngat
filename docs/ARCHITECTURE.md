@@ -46,7 +46,7 @@ keyspace `tenancy`:
 |---|---|
 | `organizations/<org>`, `orgs/<org>/projects/<project>` | the object, its status left empty |
 | `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
-| `requests/organizations/<request id>` | the name and uid an organization's create with this id made |
+| `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; nothing removes it yet |
 
 A create writes them in one transaction, on the condition that none is there; a change writes the object only.
 So a state key's revision names one object in one state, and a write in an organization or project, or on one, is

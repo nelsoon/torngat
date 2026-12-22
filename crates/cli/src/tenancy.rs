@@ -75,8 +75,8 @@ pub(crate) enum OrgCmd {
         name: Name,
         #[command(flatten)]
         texts: Texts,
-        /// A UUID of your own for this create: sent again with the same one, it makes nothing
-        /// twice and answers the organization the first one made
+        /// A UUID of your own for this create: the same command sent again with it makes nothing
+        /// twice and answers the organization the first one made. With other content it is refused
         #[arg(long, value_parser = parse_request_id)]
         request_id: Option<String>,
     },

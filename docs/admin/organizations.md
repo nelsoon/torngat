@@ -62,12 +62,13 @@ organization: it answers the one the first request made, as it is now.
 |---|---|
 | `200` | the organization exists, made by this request or by an earlier one with the same request id |
 | `409 ALREADY_EXISTS` | another create took the name: yours made nothing. Choose another name; the request id can be used again |
-| `400 INVALID_ARGUMENT`, "request_id was already used for a different request" | the same request id was sent before with another name: a fault in the program |
+| `400 INVALID_ARGUMENT`, "request_id was already used for a different request" | the same request id was sent before with another name, display name, description or labels: a fault in the program. Nothing was made or changed |
 | `404 NOT_FOUND` | the organization this request id made was deleted since |
 | `503 UNAVAILABLE` | not known: send the same request again |
 
-- A request id counts for the name only. If you send it again with another display name, the first one stays: change it
-  with an update.
+- Send the same content each time: the request id stands for the whole request (name, display name, description, labels).
+  A field left out is the same as an empty one. It is compared with the first request, not with the organization as it is
+  now, so a change made since does not matter. To change a text, use an update.
 - Store the organization's **name and `uid`** (`metadata.uid`). To check later that it is still the same organization, read
   `GET /v1/platform/organizations/acme` and compare the `uid`.
 - To compare all of them, read `GET /v1/platform/organizations`. A page has 100 organizations, or `page_size` (at most
@@ -96,7 +97,8 @@ under it keeps working, and can still be listed, stopped and deleted, but a late
 can be moved to another organization, so:
 
 1. Make an organization with another name, and its projects.
-2. Create the networks, images, volumes and instances again there, and copy the data from inside the instances.
+2. Create the networks, images, volumes and instances again there, and copy the data from inside the instances. The new
+   instances get other addresses: change what points to the old ones (DNS, firewalls, clients).
 3. Delete the old ones.
 
 ## After a restore

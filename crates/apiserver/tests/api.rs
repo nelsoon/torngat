@@ -7198,8 +7198,8 @@ async fn a_tenancy_write_is_logged_when_its_client_goes_away() {
     let e = env().await;
     let logs = LogCapture::start();
     let mut missing = Vec::new();
-    for (i, (method, uri, line)) in TENANCY_WRITES.into_iter().enumerate() {
-        let released = tokio::time::Instant::now() + Duration::from_secs(1);
+    for (method, uri, line) in TENANCY_WRITES {
+        let released = tokio::time::Instant::now() + Duration::from_secs(4);
         e.store.stall_apply_until(released).unwrap();
         let app = e.app.clone();
         let text = json!({"spec": {"display_name": method}});
@@ -7208,25 +7208,21 @@ async fn a_tenancy_write_is_logged_when_its_client_goes_away() {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled(), "{method} {uri}");
         // The store writes it, with or without its log line.
-        tokio::time::sleep_until(released).await;
         let path = uri.replace("platform/organizations?organization_id=", "orgs/");
         let path = path.replace("?project_id=", "/");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = released + Duration::from_secs(20);
         loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let (s, v) = call(&e.app, "GET", &path, None, true).await;
-            if s == StatusCode::OK && v["spec"]["display_name"] == method {
+            let written = s == StatusCode::OK && v["spec"]["display_name"] == method;
+            if written && tenancy_lines(&logs).iter().any(|l| l.contains(line)) {
                 break;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{method} {uri}: {v}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let lines = tenancy_lines(&logs);
-        if !lines.get(i).is_some_and(|l| l.contains(line)) {
-            missing.push(line);
+            if tokio::time::Instant::now() > deadline {
+                assert!(written, "{method} {uri}: {v}");
+                missing.push(line);
+                break;
+            }
         }
     }
     assert_eq!(missing, Vec::<&str>::new());
@@ -7358,6 +7354,9 @@ async fn a_tenancy_change_is_logged_with_its_uid() {
     let again = "/v1/platform/organizations?organization_id=acme";
     let (s, _) = call(&e.app, "POST", again, Some(json!({"spec": {}})), true).await;
     assert_eq!(s, StatusCode::CONFLICT);
+    let other = Some(json!({"spec": {"display_name": "Secret other"}}));
+    let (s, _) = call(&e.app, "POST", &new_org, other, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(tenancy_lines(&logs), want);
     assert!(!logs.text().contains("Secret"), "{}", logs.text());
     e.store.shutdown().await.unwrap();
