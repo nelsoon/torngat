@@ -1,0 +1,16 @@
+# pnpm's settings for web/ (web/README.md).
+
+# No package may run an install script. The list is empty on purpose: a dependency that asks for
+# one fails the install, and an entry here is a reviewed line.
+allowBuilds: {}
+strictDepBuilds: true
+
+# A version younger than one day (in minutes) is refused, in the lock file too.
+minimumReleaseAge: 1440
+minimumReleaseAgeStrict: true
+
+# Only registry packages below the direct dependencies (no git or tarball URLs).
+blockExoticSubdeps: true
+
+saveExact: true
+engineStrict: true

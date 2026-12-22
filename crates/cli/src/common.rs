@@ -33,15 +33,16 @@ pub(crate) fn parse_name(s: &str) -> Result<Name, NameError> {
     Name::new(s)
 }
 
+/// The two names of `ORG/PROJECT`.
+pub(crate) fn org_and_project(s: &str) -> Option<(Name, Name)> {
+    let (org, project) = s.split_once('/')?;
+    Some((Name::new(org).ok()?, Name::new(project).ok()?))
+}
+
 /// `ORG/PROJECT` as the path of the project.
 fn project_path(project: Option<&str>) -> Result<String, String> {
     let p = project.ok_or("this command needs --project ORG/PROJECT (or TORNGAT_PROJECT)")?;
-    let bad = || "--project must be ORG/PROJECT, with valid names".to_string();
-    let (o, p) = p.split_once('/').ok_or_else(bad)?;
-    let (o, p) = (
-        Name::new(o).map_err(|_| bad())?,
-        Name::new(p).map_err(|_| bad())?,
-    );
+    let (o, p) = org_and_project(p).ok_or("--project must be ORG/PROJECT, with valid names")?;
     Ok(format!("/v1/orgs/{o}/projects/{p}"))
 }
 
@@ -193,16 +194,27 @@ async fn list_all(c: &Client, path: &str) -> Result<Vec<Value>, String> {
     }
 }
 
+/// Prints every object of the collection `path`.
+pub(crate) async fn show_list(
+    c: &Client,
+    cli: &Cli,
+    path: &str,
+    columns: &Columns,
+) -> Result<(), String> {
+    let items = list_all(c, path).await?;
+    if cli.output == Some(Format::Json) {
+        print_json(&Value::Array(items));
+    } else {
+        print(&output::render(columns, &items));
+    }
+    Ok(())
+}
+
 pub(crate) async fn crud(c: &Client, kind: &Kind, cli: &Cli, cmd: &Crud) -> Result<(), String> {
     let project = cli.project.as_deref();
     match cmd {
         Crud::List => {
-            let items = list_all(c, &kind.collection_path(project)?).await?;
-            if cli.output == Some(Format::Json) {
-                print_json(&Value::Array(items));
-            } else {
-                print(&output::render(kind.columns, &items));
-            }
+            show_list(c, cli, &kind.collection_path(project)?, kind.columns).await?;
         }
         Crud::Get(a) => {
             let path = kind.item_path(project, &a.name)?;

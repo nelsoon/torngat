@@ -693,6 +693,21 @@ pub const NODE_REGISTRATIONS: Columns = Columns {
     },
 };
 
+pub const ORGS: Columns = Columns {
+    headers: &["NAME", "UID", "PHASE", "DISPLAY NAME"],
+    row: |v| {
+        vec![
+            field(v, "/metadata/name"),
+            field(v, "/metadata/uid"),
+            field(v, "/status/phase"),
+            field(v, "/spec/display_name"),
+        ]
+    },
+};
+
+/// As the organizations': of one organization, so without its name.
+pub const ORG_PROJECTS: Columns = ORGS;
+
 pub const POOLS: Columns = Columns {
     headers: &["NAME", "NODE", "DRIVER", "HEALTH", "CAPACITY GIB"],
     row: |v| {
