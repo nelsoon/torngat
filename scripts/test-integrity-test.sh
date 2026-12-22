@@ -13,7 +13,11 @@
 # inline module, a #[path], a test crate's module), and one moved; a Cargo.toml alone that removes
 # a feature or adds `test`, `harness` or `autotests = false`; an optional dependency that a `dep:`
 # hides; `unexpected_cfgs`; text that only looks like a feature (comments, literals,
-# `target_feature`); and an awk or a git that fails.
+# `target_feature`); and an awk or a git that fails. The same for the tests of web/ (*.test.*,
+# *.spec.*): a test or a case removed, renamed, moved or commented out, fewer expect(), the forms
+# of skip, only, todo, fixme and fails, text that only looks like one, a deleted file, a file that
+# cannot be read, and what runs them: the runners' settings, the scripts of web/package.json and
+# scripts/web-check.sh.
 # Usage: scripts/test-integrity-test.sh [SCRIPT] (SCRIPT defaults to scripts/test-integrity.sh;
 # pass the previous copy to see the cases it misses.)
 set -euo pipefail
@@ -128,6 +132,53 @@ printf '#[test]\nfn in_deep() {}\n' >crates/m/src/outer/deep.rs
 printf '#[test]\nfn in_pq() {}\n' >crates/m/src/p/q.rs
 printf 'mod common;\n#[test]\nfn in_it() {}\n' >crates/m/tests/it.rs
 printf '#[test]\nfn in_common() {}\n' >crates/m/tests/common/mod.rs
+# web/: tests by title, tables of cases, and what only looks like a comment, a string or a skip.
+mkdir -p web/test web/e2e web/src
+cat >web/test/a.test.ts <<'TS'
+import { expect, test } from 'vitest'
+const re = /\/\*[\s\S]*?\*\//g // it's a "comment"
+const cases: [string, string][] = [
+  ['row one', 'test.skip("x")'],
+  [
+    'row two',
+    `/* a template
+     over lines */ it.only("y")`,
+  ],
+]
+test.each(cases)('%s is refused', (_name, code) => {
+  expect(code.replace(re, '')).toBe(code)
+})
+test.each(['item one', 'item two'])('%s passes', (x) => {
+  expect(x).toBeTruthy()
+})
+test(
+  'a title on its own line',
+  () => {
+    expect.soft(1).toBe(1)
+  },
+)
+for (const scheme of ['light', 'dark'] as const) {
+  test(`scheme ${scheme}`, () => {})
+}
+TS
+printf "test('in the browser', () => {})\n" >web/e2e/b.spec.ts
+cat >web/vite.config.ts <<'TS'
+export default defineConfig({
+  plugins: [react()],
+  build: { assetsInlineLimit: 0 },
+  test: {
+    include: [
+      'a, }',
+      'b',
+    ],
+    environment: 'happy-dom',
+  },
+})
+TS
+printf "export default { testDir: 'e2e', forbidOnly: true }\n" >web/playwright.config.ts
+printf '{\n  "scripts": {\n    "lint": "eslint .",\n    "test": "vitest run",\n    "test:browser": "playwright test"\n  }\n}\n' >web/package.json
+printf '#!/bin/sh\n# checks\nset -e\npnpm run lint\npnpm run test\n' >scripts/web-check.sh
+printf "export const a = { only: 1 }\n" >web/src/a.ts
 git add -A && git commit -qm base
 
 pass=0 fail=0 n=0
@@ -331,6 +382,97 @@ sub 's/fn keeps_one()/fn renamed_one()/'
 PATH="$bin:$PATH" FAKE_AWK_FAIL=fnre check 1 "an awk that fails (not an empty list)" 'could not list the test names'
 echo '// a comment' >>crates/x/src/other.rs
 check 0 "a change with no test touched" 'test-integrity: ok'
+# web/
+w() { sed -i "$1" web/test/a.test.ts; }
+gone='removes or renames tests or cases in web/: '
+w "s/a title on its own line/another title/"
+check 1 "web: a renamed test" "${gone}a title on its own line;"
+w "s/%s passes/%s is fine/"
+check 1 "web: a renamed test after .each()" "${gone}%s passes;"
+w "/row one/d"
+check 1 "web: a case removed from a table" "${gone}row one;"
+w "s/'row two'/'row 2'/"
+check 1 "web: a case on several lines renamed" "${gone}row two;"
+w "s/, 'item two'//"
+check 1 "web: a case removed from the list of .each()" "${gone}item two;"
+w "s/, 'dark'//"
+check 1 "web: a case removed from the list of a for" "${gone}dark;"
+w 's|^for |/*\n&|' && echo '*/' >>web/test/a.test.ts
+check 1 "web: a test in a block comment" "${gone}.*scheme"
+w 's|^  test(`|  // test(`|'
+check 1 "web: a test behind //" "${gone}scheme"
+rm web/e2e/b.spec.ts
+check 1 "web: a deleted spec file" 'deletes test files of web/: web/e2e/b.spec.ts'
+git mv web/e2e/b.spec.ts web/e2e/b.ts
+check 1 "web: a spec file renamed to no test file" "${gone}in the browser;"
+git mv web/e2e/b.spec.ts web/e2e/c.spec.ts
+check 0 "web: a spec file renamed to another" 'test-integrity: ok'
+w "/toBeTruthy/d"
+check 1 "web: an expect() removed" 'net 1 fewer expect\(\) in web/'
+marked='skips, focuses or expects to fail in web/: '
+for form in 'test.skip(' 'it.only(' 'describe.skip(' 'test.todo(' 'test.fixme(' 'test.fails(' 'test.fail(' \
+  'test.skipIf(true)(' 'test.concurrent.skip(' 'test["skip"]('; do
+  echo "$form'new', () => {})" >>web/test/a.test.ts
+  check 1 "web: a new $form" "$marked"
+done
+echo "test('new', { skip: true }, () => {})" >>web/test/a.test.ts
+check 1 "web: a skip option" "${marked}skip"
+echo "test('new', (context) => { context.skip() })" >>web/test/a.test.ts
+check 1 "web: a skip from inside a test" "${marked}skip"
+w "s/^test($/test.skip(/"
+check 1 "web: an existing test skipped" "${marked}skip"
+echo "test('test.skip( is a title', () => {}) // it.only(" >>web/test/a.test.ts
+check 0 "web: a new test, and a skip in a title and in a comment" 'test-integrity: ok'
+echo "export const b = { skip: 1, only: 2 }" >>web/src/a.ts
+check 0 "web: the words in a file that is no test" 'test-integrity: ok'
+echo '/* open' >>web/test/a.test.ts
+check 1 "web: a file that ends inside a comment" 'could not list the tests of web/'
+echo 'const s = `open' >>web/test/a.test.ts
+check 1 "web: a file that ends inside a template string" 'could not list the tests of web/'
+# What runs the tests of web/.
+conf() { sed -i "$1" web/vite.config.ts; }
+settings='changes the test settings of web/ in: '
+conf "/^      'b',/d"
+check 1 "web: an item gone from a list over several lines in vite.config" "${settings}web/vite.config.ts"
+for key in "testNamePattern: 'x'" "dir: 'x'" "root: 'x'" "projects: []" "exclude: ['x']"; do
+  conf "s/^    environment/    $key,\n&/"
+  check 1 "web: test.$key in vite.config" "${settings}web/vite.config.ts"
+done
+conf "s/^  plugins/  root: 'x',\n&/"
+check 1 "web: another root in vite.config" "${settings}web/vite.config.ts"
+conf "s/assetsInlineLimit: 0/assetsInlineLimit: 1/;s/^  test: {/  test: { \/\/ a comment/"
+check 0 "web: a build setting and a comment in vite.config" 'test-integrity: ok'
+sed -i "s/forbidOnly: true/forbidOnly: true, testNamePattern: 'x'/" web/playwright.config.ts
+check 1 "web: a setting added to playwright.config" "${settings}web/playwright.config.ts"
+echo "export default { test: {} }" >web/vitest.config.ts
+check 1 "web: a new vitest.config, which wins over vite.config" "${settings}web/vitest.config.ts"
+rm web/playwright.config.ts
+check 1 "web: playwright.config removed" "${settings}web/playwright.config.ts"
+runs='changes or removes what runs the checks of web/: '
+sed -i 's/"vitest run"/"vitest run --passWithNoTests"/' web/package.json
+check 1 "web: the script test changed" "${runs}script test: vitest run;"
+sed -i 's/"playwright test"/"true"/' web/package.json
+check 1 "web: the script test:browser changed" "${runs}script test:browser: playwright test;"
+sed -i '/"lint"/d;s/"test":/"unit":/' web/package.json
+check 1 "web: the script test removed" "${runs}script test: vitest run;"
+sed -i 's/"lint": .*/"lint": "eslint src",\n    "test:more": "x",/' web/package.json
+check 0 "web: a test script added, another script changed" 'test-integrity: ok'
+sed -i '/run test/d' scripts/web-check.sh
+check 1 "web: a check removed from web-check.sh" "${runs}check pnpm run test;"
+sed -i 's/pnpm run test/& || true/' scripts/web-check.sh
+check 1 "web: a check of web-check.sh whose failure is hidden" "${runs}check pnpm run test;"
+sed -i 's/^pnpm run lint/# &/' scripts/web-check.sh
+check 1 "web: a check of web-check.sh commented out" "${runs}check pnpm run lint;"
+rm scripts/web-check.sh
+check 1 "web: web-check.sh removed" "${runs}check pnpm run lint;check pnpm run test;"
+sed -i 's/# checks/# all checks/;$ a pnpm audit' scripts/web-check.sh
+check 0 "web: a check added to web-check.sh" 'test-integrity: ok'
+echo '{' >web/package.json
+check 1 "web: a package.json that cannot be read" 'could not list what runs the tests of web/'
+echo '// touched' >>web/test/a.test.ts
+PATH="$bin:$PATH" FAKE_AWK_FAIL=titles check 1 "web: an awk that fails" 'could not list the tests of web/'
+echo '// touched' >>web/test/a.test.ts
+PATH="$bin:$PATH" FAKE_GIT_FAIL='ls-tree -r -z --name-only HEAD -- web' check 1 "web: a git that fails" 'could not list the tests of web/'
 
 echo "test-integrity-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
