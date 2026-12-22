@@ -1279,9 +1279,11 @@ store: with two or more voters there is no way to set the administrator's key on
 code short of a [restore](backup.md#restore). Administrator keys are added and removed through the API on any cluster
 ([Administrator keys](cli.md#administrator-keys)).
 
-Expect two to three minutes from giving the role until the node is a `voter`. During that time `torngat member list`
-may say that the node "has not reported that it holds" the keys and to take the role away and give it again. Do not do
-that yet: wait three minutes, and follow it only if the node is still a `learner`.
+Expect two to three minutes from giving the role until the node is a `voter`. While the node has the keys sent to it
+and has not reported that it holds them, `torngat member list` says that the promotion is under way: there is nothing
+to do. Once 3 minutes have passed since the keys were sent, it says to look at the node's log and, if they never
+arrived there, to take the role away and give it again (see [Controller members](troubleshooting.md#controller-members)).
+The 3 minutes are counted with the clock of the machine where `torngat` runs: keep it set by NTP.
 
 The keys are given once per membership. A node asks at most once a minute, and after a refusal it waits a minute,
 then longer, before it asks again. `torngat member list` says, under the table, what each controller member waits

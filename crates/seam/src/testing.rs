@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use torngat_members::leader::{Answer, Read, ReadIndexed, Records};
-use torngat_store::{ClusterUid, Prefix, Store};
+use torngat_store::{ClusterUid, Prefix, ReadSet, SetRead, Store};
 
 use crate::client::{Client, Config};
 use crate::relay::RelayOverSeam;
@@ -29,6 +29,10 @@ impl ReadIndexed for LeaderReads {
 
     fn read_prefixes(&self, prefixes: Vec<Prefix>, _: tokio::time::Instant) -> Answer<'_, Read> {
         Box::pin(async move { Ok(self.0.read_prefixes(&prefixes).await?) })
+    }
+
+    fn read_set(&self, set: ReadSet, _: tokio::time::Instant) -> Answer<'_, SetRead> {
+        Box::pin(async move { Ok(self.0.read_set(&set).await?) })
     }
 }
 

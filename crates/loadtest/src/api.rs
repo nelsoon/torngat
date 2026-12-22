@@ -336,6 +336,27 @@ impl Api {
         }
     }
 
+    /// Makes the project `project` (`org/project`) and its organization, where there is none:
+    /// nothing is made in a project that does not exist.
+    pub async fn make_project(&self, project: &str) -> Result<(), ApiError> {
+        let (org, p) = split_project(project);
+        for path in [
+            format!("/v1/platform/organizations?organization_id={org}"),
+            format!("/v1/orgs/{org}/projects?project_id={p}"),
+        ] {
+            let body = br#"{"spec": {}}"#.to_vec();
+            match self
+                .call("make_project", Method::POST, &path, Some(body))
+                .await
+            {
+                // There already.
+                Err(e) if e.0 == 409 => {}
+                r => drop(r?),
+            }
+        }
+        Ok(())
+    }
+
     /// Every instance of `project` (`org/project`): its node and generation, read page by page
     /// (not one view: the checks allow for that).
     pub async fn instances(&self, project: &str) -> Result<ApiView, ApiError> {
@@ -380,9 +401,14 @@ impl Api {
     }
 }
 
+/// The organization and the name of a project given as `org/project`.
+fn split_project(project: &str) -> (&str, &str) {
+    project.split_once('/').unwrap_or((project, ""))
+}
+
 /// The API path of a project given as `org/project`.
 pub fn project_path(project: &str) -> String {
-    let (org, p) = project.split_once('/').unwrap_or((project, ""));
+    let (org, p) = split_project(project);
     format!("/v1/orgs/{org}/projects/{p}")
 }
 

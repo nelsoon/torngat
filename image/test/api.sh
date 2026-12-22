@@ -106,6 +106,12 @@ boot_node() {
   node_active() { [ "$(jq -r .status.phase <<<"$(call GET /v1/platform/nodes/n1)")" = active ]; }
   until_true "node active" 60 node_active
 }
+# The organization acme and its project web, in which the tests make their instances, volumes and
+# images: nothing is made in a project that does not exist.
+make_project() {
+  call POST "/v1/platform/organizations?organization_id=acme" '{"spec": {}}' >/dev/null
+  call POST "/v1/orgs/acme/projects?project_id=web" '{"spec": {}}' >/dev/null
+}
 # A pool n1-data of DRIVER (lvm or zfs) on the disk with serial `data`; waits until it is ready.
 make_pool() { # DRIVER
   echo "== pool ($1)"
