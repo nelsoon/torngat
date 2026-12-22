@@ -80,6 +80,26 @@ impl Group {
     }
 }
 
+/// Whether a request for `route`, served here, takes a place among those served at once
+/// ([`crate::places`]): every one but the version, which stays the health check of a controller
+/// whose places are all taken. A request that matched no route takes one.
+pub fn takes_a_place(route: Option<&Route>) -> bool {
+    match route.map(|r| r.group) {
+        Some(Group::Version) => false,
+        None
+        | Some(
+            Group::Writes
+            | Group::Reads
+            | Group::Operations
+            | Group::Console
+            | Group::Upload
+            | Group::Nodes
+            | Group::Security
+            | Group::Backup,
+        ) => true,
+    }
+}
+
 /// Who may call a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Credential {
@@ -1208,6 +1228,21 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    /// Every route served here takes a place among the requests served at once, a request that
+    /// matched none too; the version, the health check, is the only one that takes none.
+    #[test]
+    fn every_route_has_a_kind_of_place() {
+        let table = table();
+        let none: Vec<_> = table
+            .routes()
+            .iter()
+            .filter(|r| !takes_a_place(Some(r)))
+            .collect();
+        assert_eq!(none.len(), 1, "{none:?}");
+        assert_eq!((none[0].verb, none[0].path), (Verb::Get, "/v1/version"));
+        assert!(takes_a_place(None));
+    }
 
     /// Every route is added with its group, and so has a credential and a place where it is
     /// served: the router is built only by [`Routes::add`] (no other `.route(` in the crate's

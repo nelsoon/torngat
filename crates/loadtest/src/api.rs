@@ -44,6 +44,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most reads and writes of an object that changed in between (as the CLI's `RMW_TRIES`).
 const RMW_TRIES: u32 = 4;
 
+const MAX_HELD_BACK: Duration = Duration::from_secs(10);
+
+fn held_back_wait(after: Duration, _jitter: u64) -> Duration {
+    after
+}
+
 /// One HTTP/1.1 connection's sending side.
 type Sender = SendRequest<Full<Bytes>>;
 
@@ -596,5 +602,54 @@ mod tests {
             phase.counts
         );
         assert_eq!(phase.hists["api.get"].count, 1);
+    }
+
+    /// A call answered `429` with `Retry-After` (nothing was done) is sent again to the same
+    /// address, five times in all at most; each `429` and each time it was sent again is counted,
+    /// and a call served so is timed apart, so that `api.<what>` keeps the timings of calls that
+    /// were not held back. A `429` without `Retry-After` is the answer.
+    #[tokio::test]
+    async fn a_429_is_waited_out_and_counted() {
+        let pki = Pki::new();
+        let (busy, asked) = api(&pki, ApiFake::HeldBack(4)).await;
+        let (other, others) = api(&pki, ApiFake::Serve).await;
+        let (held, stats) = client(&pki, &[busy, other]);
+        for _ in 0..2 {
+            let r = held.call("create", Method::GET, "/x", None).await;
+            assert_eq!(r.unwrap(), b"{}");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 6);
+        assert_eq!(others.load(Ordering::SeqCst), 0);
+        let phase = stats.rotate("next");
+        let count = |p: &crate::stats::Phase, what: &str| p.counts.get(what).copied();
+        assert_eq!(count(&phase, "api.create.429"), Some(4));
+        assert_eq!(count(&phase, "api.create.sent_again"), Some(4));
+        assert_eq!(count(&phase, "api.create.err.429"), None);
+        assert_eq!(phase.hists["api.create.held_back"].count, 1);
+        assert_eq!(phase.hists["api.create"].count, 1);
+
+        for (does, sent) in [(ApiFake::HeldBack(u64::MAX), 5), (ApiFake::Refused, 1)] {
+            let (busy, asked) = api(&pki, does).await;
+            let (held, stats) = client(&pki, &[busy]);
+            let r = held.call("create", Method::GET, "/x", None).await;
+            assert_eq!(r.unwrap_err().0, 429, "{does:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), sent, "{does:?}");
+            let phase = stats.rotate("next");
+            assert_eq!(count(&phase, "api.create.429"), Some(sent), "{does:?}");
+            let again = (sent > 1).then_some(sent - 1);
+            assert_eq!(count(&phase, "api.create.sent_again"), again, "{does:?}");
+            assert_eq!(count(&phase, "api.create.err.429"), Some(1), "{does:?}");
+            assert!(phase.hists.is_empty(), "{does:?}");
+        }
+    }
+
+    /// The wait is what the server says, plus up to as much again; a long one is cut.
+    #[test]
+    fn a_held_back_call_waits_as_told_and_up_to_as_much_again() {
+        let s = Duration::from_secs;
+        assert_eq!(held_back_wait(s(1), 0), s(1));
+        assert_eq!(held_back_wait(s(1), u64::MAX), s(2));
+        assert_eq!(held_back_wait(s(0), u64::MAX), s(0));
+        assert_eq!(held_back_wait(s(3600), 0), MAX_HELD_BACK);
     }
 }

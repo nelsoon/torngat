@@ -1927,6 +1927,7 @@ fn api_app(three: &Three, id: NodeId) -> axum::Router {
         leader: Leader::new(m.store.clone(), records()).with_ports(three.port, 8443),
         current: m.ctl.current.clone(),
         runs: torngat_apiserver::Runs::Services,
+        places: torngat_apiserver::places::Places::default(),
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
     };
     torngat_apiserver::router(state).layer(axum::Extension(torngat_apiserver::testing::admin()))

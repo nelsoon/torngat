@@ -1,0 +1,346 @@
+//! Places: how many requests this controller's API serves at once, in total and for one principal.
+//! Authentication bounds what a caller that is not known can make the server hold
+//! ([`crate::auth`]); this bounds what a caller that is known can.
+//!
+//! Every request served here takes one place, once its caller is authenticated and before it is
+//! authorized or its body is read ([`crate::auth::gate`]), or is refused at once: nothing waits.
+//! The version alone takes none ([`crate::routes::takes_a_place`]), nor does a request that is
+//! refused `401`, sent to the leader or told that there is none. A place is a value ([`Held`])
+//! that gives itself back when it is dropped, so every end of the request gives it back: an
+//! answer, an error, a panic, a client that went away. Work that goes on in a task of its own
+//! after its client left keeps the place until that task ends ([`carry`]).
+//!
+//! The places are in three parts: [`LOOPBACK_RESERVE`] only the loopback listener can take, the
+//! operator's way in; [`PLATFORM_RESERVE`] only callers that run the platform can take (today
+//! every caller is one, an administrator key); the rest, shared. A principal has at most
+//! [`MAX_PER_PRINCIPAL`] from the network; on the loopback listener it has no bound of its own.
+//!
+//! Each program counts for itself, in memory: both listeners share one [`Places`] through
+//! [`crate::AppState`], nothing is stored, a new leader starts at zero.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use torngat_api::Name;
+use torngat_iam::Principal;
+use torngat_pki::admin::AdminFingerprint;
+
+use crate::{ApiError, Listener};
+
+/// Requests served at once, both listeners together. Under the calls the handle on the store may
+/// have in flight on one connection, so that the API alone does not fill them. This figure and
+/// the ones below are a starting judgement, to be set by a load run.
+pub const MAX_REQUESTS: u32 = 320;
+/// Those of [`MAX_REQUESTS`] that only a request on the loopback listener can take.
+pub const LOOPBACK_RESERVE: u32 = 32;
+/// Those of [`MAX_REQUESTS`] that only a caller that runs the platform can take.
+pub const PLATFORM_RESERVE: u32 = 32;
+/// Requests of one principal served at once, from the network.
+pub const MAX_PER_PRINCIPAL: u32 = 128;
+/// How often what was held back is logged, at most ([`Places::log_every_minute`]).
+pub const LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// The bounds in effect: the constants above, or a test's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    /// In all, both reserves included.
+    pub total: u32,
+    pub loopback_reserve: u32,
+    pub platform_reserve: u32,
+    pub per_principal: u32,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self {
+            total: MAX_REQUESTS,
+            loopback_reserve: LOOPBACK_RESERVE,
+            platform_reserve: PLATFORM_RESERVE,
+            per_principal: MAX_PER_PRINCIPAL,
+        }
+    }
+}
+
+/// The part of the places one is taken from, and goes back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Loopback,
+    Shared,
+    Platform,
+}
+
+/// The places of one serving program, shared by its clones.
+#[derive(Debug, Clone)]
+pub struct Places(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    bounds: Bounds,
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    /// Free places of each part.
+    loopback: u32,
+    shared: u32,
+    platform: u32,
+    /// Requests from the network being served, per principal: none at zero, so never more entries
+    /// than places.
+    by_key: HashMap<AdminFingerprint, u32>,
+    minute: Minute,
+}
+
+impl State {
+    fn free(&mut self, part: Part) -> &mut u32 {
+        match part {
+            Part::Loopback => &mut self.loopback,
+            Part::Shared => &mut self.shared,
+            Part::Platform => &mut self.platform,
+        }
+    }
+
+    fn in_flight(&self, bounds: &Bounds) -> u32 {
+        bounds
+            .total
+            .saturating_sub(self.loopback + self.shared + self.platform)
+    }
+}
+
+/// What happened since the last [`Summary`].
+#[derive(Debug, Default)]
+struct Minute {
+    /// The most requests served at once, in all and of one principal from the network.
+    peak: u32,
+    peak_of_one: u32,
+    /// Requests refused, by reason.
+    busy: u64,
+    over_own: u64,
+    /// The refusals of each principal: at most as many principals as there are places, further
+    /// ones are in the counts above alone.
+    refused: HashMap<AdminFingerprint, (Name, u64)>,
+}
+
+impl Minute {
+    /// One more refusal of `principal`.
+    fn refuse(&mut self, bounds: &Bounds, principal: &Principal) {
+        let key = principal.fingerprint();
+        if let Some((_, n)) = self.refused.get_mut(&key) {
+            *n += 1;
+        } else if self.refused.len() < bounds.total as usize {
+            self.refused.insert(key, (principal.name().clone(), 1));
+        }
+    }
+}
+
+/// What [`Places::log_every_minute`] logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Summary {
+    peak: u32,
+    peak_of_one: u32,
+    busy: u64,
+    over_own: u64,
+    /// The three principals refused most, the most first: label, fingerprint, refusals.
+    most_refused: Vec<(Name, AdminFingerprint, u64)>,
+}
+
+/// Whether `principal` runs the platform, and so may take the places of [`PLATFORM_RESERVE`].
+fn runs_the_platform(principal: &Principal) -> bool {
+    match principal {
+        Principal::AdminKey { .. } => true,
+    }
+}
+
+impl Default for Places {
+    fn default() -> Self {
+        Self::with(Bounds::default())
+    }
+}
+
+impl Places {
+    /// Places with other bounds than the product's: for tests.
+    pub fn with(bounds: Bounds) -> Self {
+        let reserved = bounds.loopback_reserve + bounds.platform_reserve;
+        Self(Arc::new(Inner {
+            bounds,
+            state: Mutex::new(State {
+                loopback: bounds.loopback_reserve,
+                shared: bounds.total.saturating_sub(reserved),
+                platform: bounds.platform_reserve,
+                by_key: HashMap::new(),
+                minute: Minute::default(),
+            }),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place for a request of `principal`, authenticated, that came `from` this listener; or
+    /// `429`, and nothing taken.
+    pub(crate) fn take(&self, from: Listener, principal: &Principal) -> Result<Held, ApiError> {
+        self.take_as(from, principal, runs_the_platform(principal))
+    }
+
+    /// [`Places::take`], for a caller that runs the platform or not. In one step under the lock:
+    /// the principal's own bound first (from the network only), then the first part with a free
+    /// place, the shared one before the reserve of the platform's callers.
+    fn take_as(
+        &self,
+        from: Listener,
+        principal: &Principal,
+        platform: bool,
+    ) -> Result<Held, ApiError> {
+        let key = principal.fingerprint();
+        let bounds = &self.0.bounds;
+        let mut st = self.lock();
+        let counted = (from == Listener::Network).then_some(key);
+        let own = counted.map_or(0, |k| st.by_key.get(&k).copied().unwrap_or(0));
+        if own >= bounds.per_principal {
+            st.minute.over_own += 1;
+            st.minute.refuse(bounds, principal);
+            return Err(ApiError::PrincipalInFlight);
+        }
+        let mut parts = [
+            (Part::Loopback, from == Listener::Loopback),
+            (Part::Shared, true),
+            (Part::Platform, platform),
+        ]
+        .into_iter();
+        let Some((part, _)) = parts.find(|(part, may)| *may && *st.free(*part) > 0) else {
+            st.minute.busy += 1;
+            st.minute.refuse(bounds, principal);
+            return Err(ApiError::ApiBusy);
+        };
+        *st.free(part) -= 1;
+        if let Some(k) = counted {
+            st.by_key.insert(k, own + 1);
+            st.minute.peak_of_one = st.minute.peak_of_one.max(own + 1);
+        }
+        st.minute.peak = st.minute.peak.max(st.in_flight(bounds));
+        drop(st);
+        Ok(Held {
+            places: self.clone(),
+            part,
+            counted,
+        })
+    }
+
+    /// The places taken: by requests being served, and by tasks that outlived theirs.
+    pub fn in_flight(&self) -> u32 {
+        self.lock().in_flight(&self.0.bounds)
+    }
+
+    /// What happened since the last call, if it is worth a line: a request was refused, or a peak
+    /// passed half its bound. The next peaks start from what is in flight now.
+    fn take_summary(&self) -> Option<Summary> {
+        let bounds = &self.0.bounds;
+        let last = {
+            let mut st = self.lock();
+            let from_now = Minute {
+                peak: st.in_flight(bounds),
+                peak_of_one: st.by_key.values().copied().max().unwrap_or(0),
+                ..Minute::default()
+            };
+            std::mem::replace(&mut st.minute, from_now)
+        };
+        let worth = last.busy + last.over_own > 0
+            || last.peak > bounds.total / 2
+            || last.peak_of_one > bounds.per_principal / 2;
+        worth.then(|| {
+            let mut most_refused: Vec<_> = last
+                .refused
+                .into_iter()
+                .map(|(key, (name, n))| (name, key, n))
+                .collect();
+            most_refused.sort_by_key(|(_, key, n)| (std::cmp::Reverse(*n), *key));
+            most_refused.truncate(3);
+            Summary {
+                peak: last.peak,
+                peak_of_one: last.peak_of_one,
+                busy: last.busy,
+                over_own: last.over_own,
+                most_refused,
+            }
+        })
+    }
+
+    /// Logs, for as long as it is polled, one line for each [`LOG_EVERY`] in which something was
+    /// refused or a peak passed half its bound: never one per request.
+    pub async fn log_every_minute(&self) {
+        let mut tick = tokio::time::interval(LOG_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if let Some(s) = self.take_summary() {
+                let most_refused: Vec<String> = s
+                    .most_refused
+                    .iter()
+                    .map(|(name, key, n)| format!("{name} ({key}): {n}"))
+                    .collect();
+                tracing::info!(
+                    peak = s.peak,
+                    of = self.0.bounds.total,
+                    peak_of_one_key = s.peak_of_one,
+                    of_one_key = self.0.bounds.per_principal,
+                    refused_busy = s.busy,
+                    refused_one_key = s.over_own,
+                    most_refused = most_refused.join(", "),
+                    "API requests at once"
+                );
+            }
+        }
+    }
+}
+
+/// A place taken ([`Places::take`]), given back when it is dropped.
+#[derive(Debug)]
+#[must_use]
+pub struct Held {
+    places: Places,
+    part: Part,
+    /// The principal it is counted for, if it came from the network.
+    counted: Option<AdminFingerprint>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut st = self.places.lock();
+        *st.free(self.part) += 1;
+        if let Some(key) = self.counted
+            && let Some(n) = st.by_key.get_mut(&key)
+        {
+            *n -= 1;
+            if *n == 0 {
+                st.by_key.remove(&key);
+            }
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The place of the request this task serves.
+    static HELD: Arc<Held>;
+}
+
+/// Runs `work`, a request's, holding its place `held` until it ends or is dropped; [`carry`] finds
+/// it there.
+pub(crate) async fn holding<T>(held: Option<Arc<Held>>, work: impl Future<Output = T>) -> T {
+    match held {
+        Some(held) => HELD.scope(held, work).await,
+        None => work.await,
+    }
+}
+
+/// `work` of the request this task serves, to be given to a task of its own: it holds the
+/// request's place too, until it ends, also once the request's client has gone. The place is the
+/// one of the task that calls this, not of the one that runs what it returns.
+pub(crate) fn carry<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+    holding(HELD.try_with(Arc::clone).ok(), work)
+}
+
+#[cfg(test)]
+mod tests;

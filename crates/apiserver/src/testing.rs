@@ -198,7 +198,32 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
         current: torngat_members::leader::Current::new(store.clone()),
         runs: crate::Runs::Services,
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
+        places: crate::places::Places::default(),
     }
+}
+
+/// Every place of `places` that the holder of the administrator key `key` can take now, by requests
+/// that came `from` this listener; given back when they are dropped.
+pub fn hold_places(
+    places: &crate::places::Places,
+    from: crate::Listener,
+    key: AdminFingerprint,
+) -> Vec<crate::places::Held> {
+    let who = torngat_iam::Principal::AdminKey {
+        name: torngat_api::Name::new("holder").unwrap(),
+        fingerprint: key,
+    };
+    std::iter::from_fn(|| places.take(from, &who).ok()).collect()
+}
+
+/// Every place of `places` that requests from the network can take now, by administrator keys that
+/// are none of the store's.
+pub fn hold_network_places(places: &crate::places::Places) -> Vec<crate::places::Held> {
+    let keys = (1..=u8::MAX).map(|i| AdminFingerprint([i; 32]));
+    keys.map(|key| hold_places(places, crate::Listener::Network, key))
+        .take_while(|held| !held.is_empty())
+        .flatten()
+        .collect()
 }
 
 /// [`state`], its handle the second form (#144 S2-5d): the seam's client of a server, on a socket

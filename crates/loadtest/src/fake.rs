@@ -104,6 +104,10 @@ pub enum ApiFake {
     Hang,
     /// Reads each request and never answers it, the connection held open.
     Silent,
+    /// `429` to its first requests, that many, with `Retry-After: 0`; then as [`ApiFake::Serve`].
+    HeldBack(u64),
+    /// `429` without `Retry-After`: refused for a while, not held back for a moment.
+    Refused,
 }
 
 /// A fake API on a loopback address, HTTP/1.1 over TLS; the requests it read.
@@ -134,8 +138,14 @@ pub async fn api(pki: &Pki, does: ApiFake) -> (SocketAddr, Arc<AtomicU64>) {
                     seen.extend_from_slice(&buf[..n]);
                     while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
                         seen.drain(..end + 4);
-                        hits.fetch_add(1, Ordering::SeqCst);
+                        let earlier = hits.fetch_add(1, Ordering::SeqCst);
                         let answer = match does {
+                            ApiFake::HeldBack(first) if earlier < first => {
+                                "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-length: 0\r\n\r\n"
+                            }
+                            ApiFake::Refused => {
+                                "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n"
+                            }
                             ApiFake::Redirect => {
                                 "HTTP/1.1 307 Temporary Redirect\r\nlocation: https://192.0.2.1:8443/\r\ncontent-length: 0\r\n\r\n"
                             }

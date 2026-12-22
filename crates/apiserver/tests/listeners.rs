@@ -39,6 +39,7 @@ struct Server {
     addr: SocketAddr,
     ca: Ca,
     store: torngat_store::Store,
+    places: torngat_apiserver::places::Places,
     _dir: tempfile::TempDir,
 }
 
@@ -59,6 +60,7 @@ async fn server_until(
     let dir = tempfile::TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
     let state = testing::state(&store, dir.path());
+    let places = state.places.clone();
     let ca = Ca::generate().unwrap();
     let api = ca.issue_server(ServerRole::Api).unwrap();
     let config = testing::server_config(&api.chain_pem, &api.key_pem.unwrap());
@@ -81,6 +83,7 @@ async fn server_until(
         addr,
         ca,
         store,
+        places,
         _dir: dir,
     };
     (server, ended)
@@ -415,6 +418,39 @@ async fn the_loopback_listener_has_no_in_flight_cap() {
         );
     }
     s.store.shutdown().await.unwrap();
+}
+
+/// On the wire, with every place the network can take taken: a write is answered `429`, with the
+/// reason, once its head was sent, before its body; the connection then takes the body and the
+/// next requests, the version served among them. The loopback listener's requests come with what
+/// says so: they are served, from the places kept for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_held_back_is_answered_before_its_body_and_keeps_its_connection() {
+    for listener in [Listener::Network, Listener::Loopback] {
+        let s = server(listener).await;
+        let _held = testing::hold_network_places(&s.places);
+        let mut c = s.connect(admin()).await;
+        if listener == Listener::Loopback {
+            c.write_all(&keep()).await.unwrap();
+            assert_eq!(read_answer(&mut c).await, "HTTP/1.1 200 OK");
+            s.store.shutdown().await.unwrap();
+            continue;
+        }
+        let (_, writes) = s.store.op_counts();
+        for _ in 0..2 {
+            let head = b"POST /v1/platform/joinTokens HTTP/1.1\r\nHost: api\r\n\
+                Content-Type: application/json\r\nContent-Length: 20\r\n\r\n";
+            c.write_all(head).await.unwrap();
+            assert_eq!(read_answer(&mut c).await, "HTTP/1.1 429 Too Many Requests");
+            c.write_all(b"{\"ttl_seconds\": 3600}").await.unwrap();
+        }
+        assert_eq!(s.store.op_counts().1, writes, "nothing written");
+        c.write_all(b"GET /v1/version HTTP/1.1\r\nHost: api\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_answer(&mut c).await, "HTTP/1.1 200 OK");
+        s.store.shutdown().await.unwrap();
+    }
 }
 
 /// A request that keeps its connection (no `Connection: close`).
