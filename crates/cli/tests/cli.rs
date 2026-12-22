@@ -215,6 +215,7 @@ async fn cli_against_the_api() {
     assert!(o.stderr.contains("storage pools"), "{}", o.stderr);
 
     // Volumes.
+    testing::write_project(&e.store, "acme", "web").await;
     let p = ["--project", "acme/web"];
     let run = |rest: &[&'static str]| {
         let mut v: Vec<&str> = p.to_vec();
@@ -804,6 +805,7 @@ async fn images_and_networks_against_the_api() {
         v
     }
     let hex = "ab".repeat(32);
+    testing::write_project(&e.store, "acme", "web").await;
 
     // Images are kept in a volume type.
     e.ok(&[

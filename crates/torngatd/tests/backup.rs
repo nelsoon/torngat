@@ -275,6 +275,11 @@ fn backup_and_restore() {
         r#"{"spec": {"pools": ["data"]}}"#,
     );
     r.post(
+        "/v1/platform/organizations?organization_id=acme",
+        r#"{"spec": {}}"#,
+    );
+    r.post("/v1/orgs/acme/projects?project_id=web", r#"{"spec": {}}"#);
+    r.post(
         &format!("{VOLUMES}?volume_id=v1"),
         r#"{"spec": {"volume_type": "fast", "size_gib": 1}}"#,
     );

@@ -78,6 +78,39 @@ pub async fn write_admin_key(store: &Store) {
     .await;
 }
 
+/// Makes the project `project` in the organization `org`, and `org` too where there is none, by the
+/// API's own creates: nothing is made in a project that does not exist. One that is there stays as
+/// it is; any other refusal fails the test.
+pub async fn write_project(store: &Store, org: &str, project: &str) {
+    use torngat_api::{Name, Scope};
+
+    use crate::ApiError;
+    use crate::crud::Input;
+    use crate::tenancy::{create_organization_as, create_project_in, resolve};
+
+    fn input<S: Default>() -> Input<S> {
+        Input {
+            labels: BTreeMap::new(),
+            spec: S::default(),
+        }
+    }
+    // These creates keep no upload: the directory is not used.
+    let (st, by) = (state(store, Path::new("")), principal());
+    let (org, project) = (Name::new(org).unwrap(), Name::new(project).unwrap());
+    let made = create_organization_as(&st, &by, org.clone(), input(), None).await;
+    assert!(
+        matches!(made, Ok(_) | Err(ApiError::AlreadyExists(_))),
+        "{made:?}"
+    );
+    let in_org = Scope::Organization { org: org.clone() };
+    let within = resolve(&st, &in_org).await.unwrap();
+    let made = create_project_in(&st, &by, within, (org, project), input()).await;
+    assert!(
+        matches!(made, Ok(_) | Err(ApiError::AlreadyExists(_))),
+        "{made:?}"
+    );
+}
+
 /// Writes `keys` as the administrator keys, whatever was there.
 pub async fn write_keys(store: &Store, keys: &AdminKeys) {
     store
