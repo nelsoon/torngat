@@ -302,14 +302,15 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 - A controller stops (SIGINT or SIGTERM) in this order: its scheduling program, which ends at once,
   within its unit's 10 s (#144 S2-8c); its serving program (S2-6e), whose API listeners and
   control and join endpoints stop together (`Stop`: listening sockets closed at once, requests and
-  calls in progress given `STOP_GRACE`, 1 s), within 5 s and its unit's 8 s
+  calls in progress given `STOP_GRACE`, 1 s; connections accepted or queued before the socket closed
+  are served in it too, their handshake given `STOP_HANDSHAKES`, 500 ms, and an API connection's first
+  request `STOP_FIRST_REQUEST`, 250 ms: `tls::incoming_diverted`), within 5 s and its unit's 8 s
   (systemd stops both first and in this order, by their units' `After=`); then the controller
-  program: the seam's
-  two servers (their calls and running writes given `CALL_WITHIN`, 30 s; a connection with no
-  running call is cut after 1 s), then the peer listener and the store, within `STOP_LIMIT`
-  (112 s; the agent's stop, which waits for the three programs, has the same one) or until a second
-  signal. The bounded parts are the scheduling unit's 10 s, the serving unit's 8 s, that second, that
-  grace and the store's two waits (30 s each), 109 s (109.3 s measured)
+  program: the seam's two servers (their calls and running writes given `CALL_WITHIN`, 30 s; a
+  connection with no running call is cut after 1 s), then the peer listener and the store, within
+  `STOP_LIMIT` (112 s; the agent's stop, which waits for the three programs, has the same one) or
+  until a second signal. The bounded parts are the scheduling unit's 10 s, the serving unit's 8 s, that
+  second, that grace and the store's two waits (30 s each), 109 s (109.3 s measured)
   (`the_stop_fits_in_the_units_stop_timeout`); the peer listener's graceful close and Raft's stop
   have no bound of their own. Then the program exits without dropping its runtime (`exit_now`), so
   the agent's tasks and the tools they run are left to systemd as before. A call that meets the
