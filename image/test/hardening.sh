@@ -97,7 +97,8 @@ as_user() {
 # S6-N1, S8-N1 (#144 S2-6e, S2-8c, S2-8d): the three programs, on every kind of member: each runs as
 # its own user, with no capability, no new privileges, its system call filter, an IPC namespace of
 # its own and no shared memory of the host's; it writes in its own places only, and neither opens
-# nor lists what the others keep. The scheduling program has no network.
+# nor lists what the others keep. The scheduling program has no network. After scenario_unit set
+# $services (whether the controller's services run here).
 check_programs() {
   local ctl=$ctl_dir srv=/var/lib/torngat-controller-serve run=/run/torngat-controller
   local users="torngat-controller torngat-serving torngat-scheduling"
@@ -143,15 +144,19 @@ EOF
   while read -r owner d f <&3; do
     [ "$(guest stat -c '%U:%G %a' "$d")" = "$owner:$owner 700" ] || fail "$d is not $owner:$owner 0700"
     as_user "$owner" "ls $d" >/dev/null || fail "$owner cannot list $d (the control)"
-    if guest test -e "$f"; then
-      as_user "$owner" ": <$f" || fail "$owner cannot open $f (the control)"
+    # Only a member without the controller's services may lack the CA's key.
+    if [ "$f" = "$ca_key" ] && [ "$services" = 0 ] && ! guest test -e "$f"; then
+      note "no $f: a member without the controller's services (7443 does not listen)"
+      f=
     else
-      note "no $f: a member that does not hold it"
+      [ "$(guest stat -c '%F %U:%G %a' "$f")" = "regular file $owner:$owner 600" ] ||
+        fail "$f is not a file of $owner:$owner 0600"
+      as_user "$owner" ": <$f" || fail "$owner cannot open $f (the control)"
     fi
     for user in $users; do
       [ "$user" != "$owner" ] || continue
       ! as_user "$user" "ls $d" >/dev/null 2>&1 || fail "$user lists $d"
-      ! as_user "$user" ": <$f" 2>/dev/null || fail "$user opens $f"
+      [ -z "$f" ] || ! as_user "$user" ": <$f" 2>/dev/null || fail "$user opens $f"
     done
   done 3<<EOF
 torngat-controller $ctl $ca_key
@@ -170,7 +175,7 @@ EOF
 
 # N7: the agent's unit as shipped, and its process.
 scenario_unit() {
-  local got pid serve
+  local got pid
   got=$(guest systemctl show -P CapabilityBoundingSet torngatd.service)
   [ "$(tr ' ' '\n' <<<"${got^^}" | sort | xargs)" = "$(tr ' ' '\n' <<<"$agent_caps" | sort | xargs)" ] ||
     fail "torngatd's bounding set is $got"
