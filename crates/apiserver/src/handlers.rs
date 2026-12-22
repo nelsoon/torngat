@@ -13,11 +13,11 @@ use torngat_api::meta::Cell;
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
+use torngat_iam::Principal;
 use torngat_seam::OpError;
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
-use crate::auth::ClientKey;
 use crate::crud::{CAS_RETRIES, Kind, Update, retry_wait};
 use crate::revision::{check_etag, etag};
 use crate::{ApiError, AppState};
@@ -684,7 +684,7 @@ const NODES: Kind = Kind {
 pub async fn update_node(
     State(st): State<AppState>,
     Path(node): Path<String>,
-    Extension(by): Extension<ClientKey>,
+    Extension(by): Extension<Principal>,
     b: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
@@ -787,7 +787,8 @@ pub async fn update_node(
         let had = old.spec.roles.contains(&Role::Compute);
         let joining = old.status.phase == NodePhase::Joining;
         if had != new.roles.contains(&Role::Compute) && !(had && joining) {
-            let change = compute_change(&st, &old.metadata.name, had).await?;
+            let mut change = compute_change(&st, &old.metadata.name, had).await?;
+            change.by = Some(by.name().clone());
             if let Ok(mut c) = compute.lock() {
                 *c = Some(change);
             }
@@ -828,13 +829,14 @@ pub async fn update_node(
     let change = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some((old, new)) = change {
         let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
-        tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
+        tracing::info!(node = %n, old = %text(old), new = %text(new),
+            by_name = %by.name(), "host target changed");
     }
     if let Some((node_placement, compute)) =
         placed.into_inner().unwrap_or_else(PoisonError::into_inner)
     {
         tracing::info!(node = %n, placement = node_placement.name(),
-            compute = compute.map(Placement::name), by = %crate::admin_keys::caller(&by),
+            compute = compute.map(Placement::name), by = %by.fingerprint(),
             "placement changed");
     }
     // The member record follows the roles written (and any written since).
@@ -919,6 +921,9 @@ pub(crate) struct ComputeChange {
     /// The removal opened (taken away) or cancelled (given back), for the log.
     number: Option<u64>,
     away: bool,
+    /// The administrator key whose request it is, for the log. `None`: the server undoes an update
+    /// it could not follow (`members::follow_roles`), whose own line named it.
+    by: Option<Name>,
 }
 
 /// Decides what the change of `compute` on node `n` writes with its record, from its removal
@@ -994,6 +999,7 @@ pub(crate) async fn compute_change(
         value,
         number: next.map(|r| r.number),
         away: had,
+        by: None,
     })
 }
 
@@ -1087,10 +1093,11 @@ pub(crate) async fn role_write(
 /// Logs a change of `compute` written with its removal record.
 fn log_compute_change(change: &ComputeChange) {
     let node = &change.node;
+    let by_name = change.by.as_ref().map(tracing::field::display);
     match (change.away, change.number) {
-        (true, Some(number)) => tracing::info!(%node, number,
+        (true, Some(number)) => tracing::info!(%node, number, by_name,
             "compute taken away: its removal opened in the same write"),
-        (false, Some(number)) => tracing::info!(%node, number,
+        (false, Some(number)) => tracing::info!(%node, number, by_name,
             "compute given back: its removal cancelled in the same write"),
         _ => {}
     }

@@ -48,6 +48,17 @@ pub enum ApiError {
     /// answer): nothing was done, `503` with `Retry-After` as [`ApiError::NoLeader`] (#144 8d).
     #[error("the caller's key cannot be checked now: retry")]
     KeyUnchecked,
+    /// The caller, authenticated, does not have the permission its request needs. Names the
+    /// permission and what it was asked on, both from the request itself.
+    #[error("{permission} is not granted on {resource}")]
+    PermissionDenied {
+        permission: torngat_iam::Permission,
+        resource: String,
+    },
+    /// Whether the caller has the permission could not be decided (logged): nothing was done,
+    /// `503` with `Retry-After`. Never an allow.
+    #[error("the permission this request needs cannot be checked now: retry")]
+    PermissionUnchecked,
     /// Details are logged, never returned to the client.
     #[error("internal error")]
     Internal(String),
@@ -61,6 +72,7 @@ impl ApiError {
             ApiError::TooManyRefusals | ApiError::TooManyInFlight => {
                 (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
             }
+            ApiError::PermissionDenied { .. } => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             ApiError::AlreadyExists(_) => (StatusCode::CONFLICT, "ALREADY_EXISTS"),
             ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
@@ -68,7 +80,8 @@ impl ApiError {
             ApiError::Unavailable
             | ApiError::NoLeader
             | ApiError::NotCaughtUp
-            | ApiError::KeyUnchecked => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
+            | ApiError::KeyUnchecked
+            | ApiError::PermissionUnchecked => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         }
     }
@@ -172,6 +185,7 @@ impl IntoResponse for ApiError {
             ApiError::NoLeader
                 | ApiError::NotCaughtUp
                 | ApiError::KeyUnchecked
+                | ApiError::PermissionUnchecked
                 | ApiError::TooManyInFlight
         ) {
             resp.headers_mut().insert(

@@ -45,29 +45,29 @@ use torngat_api::node::{
     FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, ForgetMember, MemberKind, MemberState,
     MembershipReport, Node, RemovalHolder, Role, RoleRemoval, RoleRemovalList, WithdrawForce,
 };
+use torngat_iam::Principal;
 use torngat_members::cleared::How;
 use torngat_members::removal::Removal;
 use torngat_members::{MemberError, Members, removal};
 use torngat_seam::{EndWait, OpError};
 
-use crate::auth::ClientKey;
 use crate::handlers::{body, name, node_key, query};
 use crate::members::{logged, member_err, nodes};
 use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:forceRemoveRole`.
-const FORCE: &str = ":forceRemoveRole";
+pub(crate) const FORCE: &str = ":forceRemoveRole";
 /// The custom method on a member: `{node}:forget`.
-const FORGET: &str = ":forget";
+pub(crate) const FORGET: &str = ":forget";
 /// The custom method on a node: `{node}:withdrawForce`.
-const WITHDRAW: &str = ":withdrawForce";
+pub(crate) const WITHDRAW: &str = ":withdrawForce";
 
 /// `POST /v1/platform/nodes/{node}`: `{node}:forceRemoveRole` ([`force_remove_role`]), else the
 /// renewal token's method (`crate::renewal_tokens::post_node`, unchanged).
 pub(crate) async fn post_node(
     State(st): State<AppState>,
     Path(path): Path<String>,
-    Extension(by): Extension<ClientKey>,
+    Extension(by): Extension<Principal>,
     req: Request,
 ) -> Response {
     if let Some(node) = path.strip_suffix(WITHDRAW) {
@@ -93,7 +93,7 @@ pub(crate) async fn post_node(
 pub(crate) async fn post_member(
     State(st): State<AppState>,
     Path(path): Path<String>,
-    Extension(by): Extension<ClientKey>,
+    Extension(by): Extension<Principal>,
     req: Request,
 ) -> Response {
     match path.strip_suffix(FORGET) {
@@ -114,7 +114,7 @@ pub(crate) async fn post_member(
 async fn force_remove_role(
     st: &AppState,
     node: &str,
-    by: ClientKey,
+    by: Principal,
     b: Result<Json<ForceRemoveRole>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let n = name("node", node)?;
@@ -196,7 +196,7 @@ async fn force_compute(
     n: &Name,
     number: u64,
     wait_seconds: u64,
-    by: ClientKey,
+    by: Principal,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     // A node that holds `compute` again has nothing to force: its removal is ended `cancelled`
     // by the leader's round (the API gives the role back and cancels in one write; this is a
@@ -222,7 +222,7 @@ async fn force_compute(
     let wait = i64::try_from(wait_seconds)
         .map(Duration::seconds)
         .map_err(|_| ApiError::InvalidArgument("`wait_seconds` is out of range".into()))?;
-    let admin = by.0;
+    let admin = Some(by.fingerprint());
     let (r, applied) = compute_step(st, n, |l| {
         (l.number == number && !l.is_over() && l.force_started.is_none())
             .then(|| l.with_force(now, admin, wait))
@@ -233,9 +233,9 @@ async fn force_compute(
         Some(r) if applied && r.number == number && r.forced == Some(now) => r,
         other => return Err(not_applied(n, number, other.as_ref(), "changed")),
     };
-    let fingerprint = admin.map_or_else(|| "none".to_owned(), |f| f.to_string());
     let at = r.force_at.map(|t| t.to_string()).unwrap_or_default();
-    tracing::info!(node = %n, number, by = %fingerprint, wait_seconds, force_at = %at,
+    tracing::info!(node = %n, number, by = %by.fingerprint(), by_name = %by.name(), wait_seconds,
+        force_at = %at,
         "a force of the removal of compute was asked: it starts once due, unless withdrawn");
     shown(st, n, &r, now).await
 }
@@ -250,7 +250,7 @@ async fn force_compute(
 async fn withdraw_force(
     st: &AppState,
     node: &str,
-    by: ClientKey,
+    by: Principal,
     b: Result<Json<WithdrawForce>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let n = name("node", node)?;
@@ -268,8 +268,7 @@ async fn withdraw_force(
         Some(r) if applied && r.number == number && r.forced.is_none() => r,
         other => return Err(not_applied(&n, number, other.as_ref(), "withdrawn")),
     };
-    let fingerprint = by.0.map_or_else(|| "none".to_owned(), |f| f.to_string());
-    tracing::info!(node = %n, number, by = %fingerprint,
+    tracing::info!(node = %n, number, by = %by.fingerprint(), by_name = %by.name(),
         "the force of a removal of compute was withdrawn: a normal removal again");
     shown(st, &n, &r, OffsetDateTime::now_utc()).await
 }
@@ -396,7 +395,7 @@ fn unreadable(key: &torngat_store::Key) -> RoleRemoval {
 async fn forget(
     st: &AppState,
     node: &str,
-    by: ClientKey,
+    by: Principal,
     b: Result<Json<ForgetMember>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let n = name("node", node)?;
@@ -424,13 +423,13 @@ async fn end(
     id: torngat_store::NodeId,
     how: How,
     kind: Option<MemberKind>,
-    by: ClientKey,
+    by: Principal,
     drop_report_time: bool,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let ending = EndWait {
         how,
         kind,
-        by: by.0,
+        by: Some(by.fingerprint()),
         drop_report_time,
     };
     let (record, mark) = st
@@ -441,8 +440,8 @@ async fn end(
             OpError::Member(e) => ended_err(n, e),
             e => e.into(),
         })?;
-    let by = by.0.map_or_else(|| "none".to_owned(), |f| f.to_string());
-    tracing::info!(node = %n, member = id, how = how.token(), %by, drop_report_time,
+    tracing::info!(node = %n, member = id, how = how.token(), by = %by.fingerprint(),
+        by_name = %by.name(), drop_report_time,
         "the wait for a removed member was ended by an administrator: nothing was erased on its node");
     removal::ended(id, &record, &mark, None)
         .map(Json)

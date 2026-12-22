@@ -26,6 +26,13 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The log names the administrator key that changed a node
+
+- The API's log lines for a change of a node's target host version, for its role `compute` taken away or given back,
+  and for a role removal forced, withdrawn or forgotten say which administrator key made the change: `by_name=`, the
+  key's name in `torngat admin-key list`. Read them with `journalctl -u torngat-controller-serve` on the controller
+  that led at the time.
+
 ## The API and the endpoints run in a program of their own (breaking)
 
 - A controller has a second program: the serving program, `torngatd serve`, unit `torngat-controller-serve.service`, as

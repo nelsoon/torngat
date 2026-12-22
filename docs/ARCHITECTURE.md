@@ -597,18 +597,35 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `torngat_pki::admin::api_server_config` (HTTP/1.1, no early data) and ask for a client
   certificate without requiring one (`AdminVerifier`: one certificate, a P-256 key, its possession
   proved by the handshake; no issuer, name or date is checked). `serve_tls` puts the fingerprint
-  of the connection's certificate on each request (`ClientKey`), and `require_admin` refuses a key
+  of the connection's certificate on each request (`ClientKey`), and the API's gate refuses a key
   not in a list read at most 1 s ago (`admin_keys::KeyCache`, a coalesced `Cached`: a flood of
   unknown keys costs one read per second) and confirms a listed key with a linearizable read: a
   removed key is refused from its next request; an added one is taken at once on the controller
   that wrote it, within 1 s elsewhere. `Authorization` is not read. A store without readable keys
   is refused by `torngatd run`.
+- Every request passes the API's gate (`auth::gate`, `crates/apiserver/src/auth.rs`) in three steps,
+  before its handler and before its body is read (#554):
+  1. *Limits and placement* (`admit`): whether the caller's address is held back, and where the
+     request is served; the caller's key is not looked at.
+  2. *Authentication* (`authenticate`): the key the connection proved gives a
+     `torngat_iam::Principal`, today only `AdminKey` (its name in the store and its
+     fingerprint). Handlers read the principal; the raw key is taken off the request.
+  3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
+     table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
+     in the path, or any authenticated caller (`GET /v1/version`). The evaluator
+     (`torngat_iam::Evaluator`) decides; only an allow goes on, a denial is `403`, an evaluation
+     that fails `503`. Then the request is served here or sent to the leader.
+
+  `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
+  wildcard) and the evaluator, and does no I/O. Its one evaluator, `AllowEvery`, allows the
+  administrator's key everything; roles come behind the same trait. A custom method that shares a
+  path (`POST {node}:<method>`) has a permission of its own.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
   and members, security settings and tokens, backup, version), and the group says where it is
   served. In this version every route but `GET /v1/version` is served by the leader. On a
-  controller that does not lead, `require_admin` first makes sure its copy follows the leader
+  controller that does not lead, the gate first makes sure its copy follows the leader
   closely (`Current::catch_up`: a read index of the leader asked less than 3 s ago and applied,
   or one asked now, each request answered within 3 s); a member that cannot catch up (cut off
   from the leader, no leader known) answers every request `503` with `Retry-After: 1`, the version

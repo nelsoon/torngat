@@ -7164,6 +7164,62 @@ async fn adding_and_removing_an_admin_key_logs_the_callers_fingerprint_and_never
     e.store.shutdown().await.unwrap();
 }
 
+/// #174, first half: the log lines of a change of a node's target host version, of its role
+/// `compute`, and of the end of a role removal's wait name the administrator key that made it
+/// (`by_name`, its label in the store). The host target's line, which named no key before, gets the
+/// name alone, not the fingerprint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_target_and_role_changes_log_the_administrator_key_s_name() {
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    add_node(&e.store, "n1").await;
+    member_candidate(&e.store, "n2", "file", "active", Some("10.0.0.5")).await;
+    let gone = removed_standby(&e, "n2").await;
+    let node = "/v1/platform/nodes/n1";
+    let set = async |spec: Value| {
+        let (_, cur) = call(&e.app, "GET", node, None, true).await;
+        let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+        call(&e.app, "PATCH", node, Some(body), true).await
+    };
+    let post = async |uri: &str, body: Value| call(&e.app, "POST", uri, Some(body), true).await;
+    const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
+    const WITHDRAW: &str = "/v1/platform/nodes/n1:withdrawForce";
+    let removal = json!({"role": "compute", "number": 1});
+    let logs = LogCapture::start();
+    for (s, v) in [
+        set(json!({"roles": ["compute"], "host_version": "2026.2.0"})).await,
+        set(json!({"roles": [], "host_version": "2026.2.0"})).await,
+        post(FORCE, removal.clone()).await,
+        post(WITHDRAW, removal).await,
+        set(json!({"roles": ["compute"], "host_version": "2026.2.0"})).await,
+        post("/v1/platform/members/n2:forget", json!({"member": gone})).await,
+    ] {
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let text = logs.text();
+    let mut unnamed = Vec::new();
+    for what in [
+        "host target changed",
+        "compute taken away",
+        "a force of the removal of compute was asked",
+        "the force of a removal of compute was withdrawn",
+        "compute given back",
+        "the wait for a removed member was ended",
+    ] {
+        let lines: Vec<_> = text.lines().filter(|l| l.contains(what)).collect();
+        assert_eq!(lines.len(), 1, "{what}: {text}");
+        if !lines[0].contains("by_name=test") {
+            unnamed.push(lines[0]);
+        }
+        if what == "host target changed" {
+            assert!(!lines[0].contains("sha256"), "{}", lines[0]);
+        }
+    }
+    assert!(unnamed.is_empty(), "no name: {unnamed:#?}");
+    e.store.shutdown().await.unwrap();
+}
+
 // ---------- provider networks' allocation records (#144 S2-4n) ----------
 
 /// Makes the provider network `name` (a pool of its own `/24`) and returns it.

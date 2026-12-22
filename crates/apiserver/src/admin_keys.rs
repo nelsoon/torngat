@@ -11,7 +11,7 @@
 //! and the other is answered `409`. The list never goes below one key, and a request never
 //! removes the key it was made with.
 //!
-//! Each request checks its caller's key ([`crate::auth::require_admin`]) against [`KeyCache`]: a
+//! Each request checks its caller's key ([`crate::auth::gate`]) against [`KeyCache`]: a
 //! key not in a list read at most [`CACHE_MAX_AGE`] ago is refused from it (an unknown key, however
 //! many requests carry it, costs the store at most one read per [`CACHE_MAX_AGE`]); a key in it is
 //! confirmed by a linearizable read, so a key removed is refused from the commit of its removal.
@@ -28,11 +28,11 @@ use axum::{Extension, Json};
 use tokio::time::Instant;
 use torngat_api::Name;
 use torngat_api::admin::{AdminKeyEntry, AdminKeyList, RemoveAdminKey};
+use torngat_iam::Principal;
 use torngat_pki::admin::AdminFingerprint;
 use torngat_seam::Seam;
 use torngat_store::{Cached, KeyError, Kv, Versioned};
 
-use crate::auth::ClientKey;
 use crate::handlers::{body, query};
 use crate::{ApiError, AppState};
 
@@ -59,11 +59,19 @@ fn missing() -> ApiError {
 
 /// Refuses a change of the keys unless `keys` (the list read for its compare-and-swap) still holds
 /// the key the request was made with: one removed after the request was let in changes nothing.
-fn still_held(keys: &AdminKeys, by: &ClientKey) -> Result<(), ApiError> {
-    match by.0 {
-        Some(fp) if keys.holds(&fp) => Ok(()),
-        _ => Err(ApiError::Unauthenticated),
+/// The key itself, never its name: another key may have taken that since.
+fn still_held(keys: &AdminKeys, by: &Principal) -> Result<(), ApiError> {
+    if keys.holds(&by.fingerprint()) {
+        Ok(())
+    } else {
+        Err(ApiError::Unauthenticated)
     }
+}
+
+/// The name `keys` hold `fingerprint` under.
+fn name_in(keys: &AdminKeys, fingerprint: &AdminFingerprint) -> Option<Name> {
+    let key = keys.keys().iter().find(|k| k.fingerprint == *fingerprint);
+    key.map(|k| k.name.clone())
 }
 
 /// How old, at most, the list is that a key is refused from without a read of its own. The CLI's
@@ -101,14 +109,14 @@ impl KeyCache {
         })
     }
 
-    /// Whether `fingerprint` is one of the keys: `false` from the list read at most
+    /// The name `fingerprint` is kept under: `None`, no key of the list, from the list read at most
     /// [`CACHE_MAX_AGE`] ago if it is not there, else from a linearizable read. `503` when the
     /// store cannot answer, `500` when the keys are missing or unreadable.
-    pub(crate) async fn holds(
+    pub(crate) async fn name_of(
         &self,
         kv: &impl Kv,
         fingerprint: &AdminFingerprint,
-    ) -> Result<bool, ApiError> {
+    ) -> Result<Option<Name>, ApiError> {
         let cached = self
             .current
             .get(kv, |v| v.and_then(AdminKeys::decode))
@@ -117,15 +125,15 @@ impl KeyCache {
             return Err(missing());
         };
         if !keys.holds(fingerprint) {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(read(kv).await?.0.holds(fingerprint))
+        Ok(name_in(&read(kv).await?.0, fingerprint))
     }
 
     /// Whether `fingerprint` is one of the keys as this replica has applied them, without asking
     /// the leader (`Store::local_get`): for a controller that does not lead, and only to send the
     /// administrator to the leader, answer that no leader is known, or answer its own version
-    /// ([`crate::auth::require_admin`]), never anything the keys guard. As [`KeyCache::holds`]
+    /// ([`crate::auth::gate`]), never anything the keys guard. As [`KeyCache::name_of`]
     /// but from this copy: `false` from the copy read at most [`CACHE_MAX_AGE`] ago if the key is
     /// not there (an unknown key, however many requests carry it, costs at most one blocking read
     /// per [`CACHE_MAX_AGE`]), else from a read of the copy now. The copy may be behind: a key
@@ -160,6 +168,22 @@ impl KeyCache {
         };
         keys.map(|k| k.holds(fingerprint))
             .ok_or(ApiError::NotCaughtUp)
+    }
+
+    /// The name `fingerprint` is kept under in this replica's copy, if [`KeyCache::held_here`]
+    /// finds it there, from the copy that call read or was answered from. (`None` too in the
+    /// moment when another request has read the copy again since and the key is gone from it.)
+    pub(crate) async fn name_here(
+        &self,
+        seam: &Seam,
+        fingerprint: &AdminFingerprint,
+    ) -> Result<Option<Name>, ApiError> {
+        if !self.held_here(seam, fingerprint).await? {
+            return Ok(None);
+        }
+        let slot = self.local.lock().await;
+        let keys = slot.as_ref().and_then(|(_, keys)| keys.as_ref());
+        Ok(keys.and_then(|k| name_in(k, fingerprint)))
     }
 
     /// Drops the list kept, after a change of the keys committed here: a key added is taken by
@@ -203,12 +227,6 @@ async fn replace(st: &AppState, keys: &AdminKeys, revision: u64) -> Result<(), A
     Ok(written?)
 }
 
-/// The fingerprint of the key the request was made with, for the log ([`crate::auth`] let it in:
-/// it has one).
-pub(crate) fn caller(k: &ClientKey) -> String {
-    k.0.map_or_else(|| "none".to_owned(), |fp| fp.to_string())
-}
-
 pub async fn get_keys(State(st): State<AppState>) -> Result<Json<AdminKeyList>, ApiError> {
     Ok(list(&read(&st.seam).await?.0))
 }
@@ -216,7 +234,7 @@ pub async fn get_keys(State(st): State<AppState>) -> Result<Json<AdminKeyList>, 
 /// Adds a key: refused for a name or a key already kept, and past [`MAX_ADMIN_KEYS`].
 pub async fn add_key(
     State(st): State<AppState>,
-    Extension(by): Extension<ClientKey>,
+    Extension(by): Extension<Principal>,
     b: Result<Json<AdminKeyEntry>, JsonRejection>,
 ) -> Result<Json<AdminKeyList>, ApiError> {
     let req = body(b)?;
@@ -243,7 +261,7 @@ pub async fn add_key(
     tracing::info!(
         name = %req.name,
         %fingerprint,
-        by = %caller(&by),
+        by = %by.fingerprint(),
         "administrator key added"
     );
     Ok(list(&keys))
@@ -254,7 +272,7 @@ pub async fn add_key(
 /// name has that fingerprint (`409`).
 pub async fn remove_key(
     State(st): State<AppState>,
-    Extension(by): Extension<ClientKey>,
+    Extension(by): Extension<Principal>,
     Path(name): Path<String>,
     q: Result<Query<RemoveAdminKey>, QueryRejection>,
 ) -> Result<Json<AdminKeyList>, ApiError> {
@@ -279,7 +297,7 @@ pub async fn remove_key(
             "the key named {n} is not {e}: it changed since it was read"
         )));
     }
-    if by.0 == Some(removed) {
+    if by.fingerprint() == removed {
         return Err(ApiError::FailedPrecondition(format!(
             "{n} is the key this request was made with: remove it with another key"
         )));
@@ -292,7 +310,7 @@ pub async fn remove_key(
     tracing::info!(
         name = %n,
         fingerprint = %removed,
-        by = %caller(&by),
+        by = %by.fingerprint(),
         "administrator key removed"
     );
     Ok(list(&keys))
@@ -424,12 +442,15 @@ mod tests {
         let store = crate::testing::open_store(dir.path()).await;
         let st = crate::testing::state(&store, dir.path());
         let (keys, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
-        let gone = ClientKey(Some(AdminFingerprint([9; 32])));
+        let gone = Principal::AdminKey {
+            name: name("test"),
+            fingerprint: AdminFingerprint([9; 32]),
+        };
         let entry = AdminKeyEntry {
             name: name("k2"),
             fingerprint: AdminFingerprint([2; 32]).to_string(),
         };
-        let r = add_key(State(st.clone()), Extension(gone), Ok(Json(entry))).await;
+        let r = add_key(State(st.clone()), Extension(gone.clone()), Ok(Json(entry))).await;
         assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
         let r = remove_key(
             State(st.clone()),
@@ -448,11 +469,46 @@ mod tests {
         };
         let r = add_key(
             State(st),
-            Extension(crate::testing::admin()),
+            Extension(crate::testing::principal()),
             Ok(Json(entry)),
         )
         .await;
         assert!(r.is_ok(), "{r:?}");
+        store
+            .shutdown()
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// A key is its fingerprint, never its name: when the caller's key was removed after its request
+    /// was let in, and another added under the same name, the caller's change is refused `401` and
+    /// changes nothing, an add and a removal alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_replaced_under_its_name_in_flight_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let by = crate::testing::principal();
+        let replaced = AdminKeys::new(vec![key("test", 9), key("spare", 3)])
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(by.name(), &replaced.keys()[0].name);
+        crate::testing::write_keys(&store, &replaced).await;
+        let entry = AdminKeyEntry {
+            name: name("k2"),
+            fingerprint: AdminFingerprint([2; 32]).to_string(),
+        };
+        let r = add_key(State(st.clone()), Extension(by.clone()), Ok(Json(entry))).await;
+        assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
+        let r = remove_key(
+            State(st),
+            Extension(by),
+            Path("spare".into()),
+            Ok(Query(RemoveAdminKey::default())),
+        )
+        .await;
+        assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
+        let (now, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(now, replaced, "nothing changed");
         store
             .shutdown()
             .await
