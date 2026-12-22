@@ -123,7 +123,7 @@ impl Sockets {
 
 /// Makes the process not dumpable, then refuses root, as the controller program does
 /// ([`crate::program::refuse_root`]).
-pub(crate) fn refuse_root() -> Res<()> {
+fn refuse_root() -> Res<()> {
     crate::program::not_dumpable("serving")?;
     crate::program::never_root(rustix::process::geteuid(), "serving", SERVING_USER)
 }

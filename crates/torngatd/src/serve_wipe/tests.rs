@@ -203,6 +203,16 @@ fn the_serving_wipe_s_unit_is_the_serving_user_s_and_waits_for_the_controller_s_
 
     let text = include_str!("../serve_wipe.rs");
     let start = "pub(crate) fn wipe(data: &Path) -> Res<()> \u{7b}";
-    let body = text.split_once(start).unwrap().1.trim_start();
-    assert!(body.starts_with("crate::serve::refuse_root()?;"));
+    let body = text.split_once(start).unwrap().1.lines().map(str::trim);
+    let first: Vec<&str> = body
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .take(2)
+        .collect();
+    assert_eq!(
+        first,
+        [
+            "crate::program::not_dumpable(\"serving\")?;",
+            "crate::program::never_root(rustix::process::geteuid(), \"serving\", SERVING_USER)?;",
+        ]
+    );
 }

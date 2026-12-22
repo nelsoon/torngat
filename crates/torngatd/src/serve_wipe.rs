@@ -16,12 +16,15 @@
 use std::path::{Path, PathBuf};
 
 use crate::Res;
+use crate::seam_sockets::SERVING_USER;
 use crate::serve::{BUSY, TLS_DIR, UPLOADS_DIR};
 
 /// `torngatd serve-wipe` on the serving program's directory `data`. Refused as busy
 /// ([`crate::EXIT_BUSY`]) while a serving program holds it.
 pub(crate) fn wipe(data: &Path) -> Res<()> {
-    crate::serve::refuse_root()?;
+    // As the serving program does, first of all.
+    crate::program::not_dumpable("serving")?;
+    crate::program::never_root(rustix::process::geteuid(), "serving", SERVING_USER)?;
     crate::private_dir(data)?;
     let _held = crate::hold(data, BUSY)?;
     empty(data, || std::fs::File::open(data)?.sync_all())
