@@ -21,7 +21,8 @@ use crate::Caller;
 /// Connections of the one admitted user at once, on one socket; one more is closed at once.
 pub const CONNECTIONS: usize = 2;
 
-/// Calls in flight on one connection, the streams below aside: a write or an operation holds
+/// Calls in flight on one connection, the streams below aside (`ReadSet` among them, whose answer
+/// is at most `torngat_store::MAX_SET_BYTES` and holds its place until it is sent): a write or an operation holds
 /// its place until it ends, also after its caller went away.
 pub const CALLS_IN_FLIGHT: usize = 1024;
 
