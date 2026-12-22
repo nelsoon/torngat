@@ -876,6 +876,137 @@ fn a_leave_cut_before_the_program_is_told_is_finished_at_the_next_start() {
     }
 }
 
+/// A node that was a controller and served, its programs stopped: its serving program's directory
+/// holds the two server keys that program made and an upload.
+fn served_then_stopped(dir: &Path) -> Node {
+    let n = Node::new(init(dir));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut program = n.program();
+    n.wait_api(&mut program);
+    program.kill();
+    agent.kill();
+    let upload = common::serving(&n.a).join("uploads/an-image");
+    std::fs::create_dir_all(&upload).unwrap();
+    std::fs::write(upload.join("part"), "bytes").unwrap();
+    assert_eq!(server_keys(&n), 2, "not made by the serving program");
+    n
+}
+
+/// How many of the serving program's two server keys are there.
+fn server_keys(n: &Node) -> usize {
+    ["tls/api.key", "tls/controller.key"]
+        .iter()
+        .filter(|f| common::serving(&n.a).join(f).exists())
+        .count()
+}
+
+/// The serving program's directory of `n`, held as a serving program holds it.
+fn hold_serving(n: &Node) -> std::fs::File {
+    let held = std::fs::File::open(common::serving(&n.a)).unwrap();
+    held.try_lock().unwrap();
+    held
+}
+
+/// S6-N5 (#144 S2-6f): the end of a membership removes the API's key, the control and join
+/// endpoints' and the uploads too, and is `cleared` only then. A leave cut after its mark, at the
+/// agent's next starts: without the program's evidence neither directory is touched; with it, but
+/// the serving program's directory held, the controller's is emptied and the membership is
+/// `clearing` (`busy`), never `cleared`; cut there, the next start finishes it, though only the
+/// serving program's directory is left.
+#[test]
+fn the_start_wipes_the_serving_directory_s_leftovers_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = served_then_stopped(dir.path());
+    let path = n.a.join("node.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let section = cfg.as_object_mut().unwrap().remove("member").unwrap();
+    cfg["cleared_member"] = serde_json::json!({
+        "version": 1,
+        "cluster": section["cluster"],
+        "id": section["id"],
+    });
+    std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    n.set_role("agent");
+    let not_cleared = |agent: &Running| {
+        let said = plain(&agent.stderr());
+        assert!(!said.contains("membership is cleared"), "{said}");
+    };
+
+    let mut agent = n.agent();
+    until_said(&mut agent, "reason=no_evidence");
+    not_cleared(&agent);
+    agent.kill();
+    assert_eq!(server_keys(&n), 2, "wiped without evidence");
+
+    let mut copy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copy_of(&n)).unwrap()).unwrap();
+    copy["ended"] = "left".into();
+    std::fs::write(copy_of(&n), serde_json::to_vec(&copy).unwrap()).unwrap();
+    let held = hold_serving(&n);
+    let mut agent = n.agent();
+    until_said(&mut agent, "reason=busy");
+    not_cleared(&agent);
+    agent.kill();
+    for gone in ["store", "member", "keys/platform.key"] {
+        assert!(!common::ctl(&n.a).join(gone).exists(), "{gone}");
+    }
+    assert_eq!(server_keys(&n), 2);
+    drop(held);
+
+    std::fs::remove_dir_all(common::ctl(&n.a)).unwrap();
+    let mut agent = n.agent();
+    until_said(&mut agent, "membership is cleared");
+    let left = std::fs::read_dir(common::serving(&n.a)).unwrap().count();
+    assert_eq!(left, 0, "left in the serving program's directory");
+}
+
+/// S6-N5 (#144 S2-6f): `member reset` empties the serving program's directory too, last, and says
+/// so. When it cannot (here, the directory held), the command fails, and run again it finishes.
+#[test]
+fn member_reset_empties_the_serving_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = served_then_stopped(dir.path());
+    let reset = |args: &[&str]| {
+        use std::io::Write;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args(["member", "reset", "--controller-child"])
+            .args(args)
+            .arg("--data")
+            .arg(&n.a)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+        let out = c.wait_with_output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let held = hold_serving(&n);
+    let (done, said) = reset(&["--controller", &n.control]);
+    assert!(!done && said.contains("is not emptied"), "{said}");
+    assert!(!common::ctl(&n.a).join("store").exists());
+    assert_eq!(server_keys(&n), 2);
+    drop(held);
+    // A plain node now: neither asked nor given an address.
+    let (done, said) = reset(&[]);
+    assert!(done, "{said}");
+    let serving = common::serving(&n.a);
+    for part in ["tls", "uploads"] {
+        let removed = format!("Removed {}.", serving.join(part).display());
+        assert!(said.contains(&removed), "{said}");
+    }
+    assert_eq!(std::fs::read_dir(&serving).unwrap().count(), 0);
+    let (done, said) = reset(&[]);
+    assert!(!done && said.contains("nothing to reset"), "{said}");
+}
+
 /// `text` without its terminal colour sequences (`ESC [ ... m`, which the log puts around field
 /// names and values).
 fn plain(text: &str) -> String {

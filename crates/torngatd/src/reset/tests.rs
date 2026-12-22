@@ -148,6 +148,22 @@ fn a_reset_clears_leftovers_and_refuses_when_there_is_nothing() {
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
 }
 
+/// #144 S2-6f: image uploads an earlier release left in the controller program's directory, alone
+/// there, are something to reset, and the reset removes them and says so.
+#[test]
+fn a_reset_clears_the_uploads_of_an_earlier_release() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let uploads = member::old_uploads(d);
+    member::write_section(d, &node(None, Role::Agent), None).unwrap();
+    std::fs::create_dir_all(uploads.join("0b")).unwrap();
+    let r = reset(d, None, unasked).unwrap();
+    assert_eq!((r.section, r.wiped), (None, vec![uploads.clone()]));
+    assert!(!uploads.exists());
+    let e = reset(d, None, unasked).unwrap_err().to_string();
+    assert!(e.contains("nothing to reset"), "{e}");
+}
+
 /// A node whose role is the controller's (its store is the cluster's) is reset only once the
 /// operator confirmed, and the first controller (no controller address in its `node.json`) only
 /// with `--controller`: without it, or without the confirmation, nothing is changed.

@@ -71,12 +71,12 @@ const READ_AGAIN: Duration = Duration::from_secs(1);
 const ROUND: Duration = Duration::from_millis(500);
 
 /// The API's key and chain, and the control and join endpoints', in its directory.
-const TLS_DIR: &str = "tls";
+pub(crate) const TLS_DIR: &str = "tls";
 /// Image uploads, until their node has them.
-const UPLOADS_DIR: &str = "uploads";
+pub(crate) const UPLOADS_DIR: &str = "uploads";
 
 /// What a second serving program on the same directory is told.
-const BUSY: &str = "a serving program is running on this state directory (stop it first: \
+pub(crate) const BUSY: &str = "a serving program is running on this state directory (stop it first: \
                     `systemctl stop torngat-controller-serve`)";
 
 /// `torngatd serve`'s arguments.
