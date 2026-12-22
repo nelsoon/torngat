@@ -232,6 +232,8 @@ pub struct RoleBindingMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotApplied {
+    /// What is stored is not a role binding that this server writes.
+    Unreadable,
     /// It was made on an earlier object of the node's name.
     AnotherIncarnation,
     /// The server knows no role of this name.
@@ -256,6 +258,9 @@ pub struct RoleBindingStatus {
 
 /// One role, given to one user or group on one node. Not an [`crate::Object`]: it has no name, no
 /// labels, and can sit on a folder.
+///
+/// A role binding only ever gives: none denies anything or narrows another. So one that cannot be
+/// read gives nothing and is passed over. What denies is never a field of this type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleBinding {

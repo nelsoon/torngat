@@ -1,15 +1,17 @@
 //! Decisions, case by case.
 
-use torngat_api::iam::{MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied};
+use torngat_api::iam::{MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, RoleBinding};
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     By, Catalogue, Facts, Give, Outcome, Owner, Permission, Principal, Provider, Scope, Undecided,
-    User, Who, decide, may_give, standing,
+    User, Who, damaged, decide, may_give, standing,
 };
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::roles::{TENANT_ROLES, net_ops};
-use crate::world::{World, active, folder, name, org, principal, project, role, scope, uid};
+use crate::world::{
+    DAMAGES, World, active, folder, name, org, principal, project, role, scope, uid,
+};
 
 const READ: Permission = Permission::ComputeInstancesGet;
 const WRITE: Permission = Permission::ComputeInstancesCreate;
@@ -327,9 +329,9 @@ fn a_grant_that_gives_nothing_says_why() {
     let facts = w.facts(&web);
     let on = facts.chain.last().unwrap();
     let catalogue = Catalogue::predefined();
-    let of = |change: fn(&mut torngat_api::iam::RoleBinding), providers: &[Provider]| {
+    let of = |change: fn(&mut RoleBinding), providers: &[Provider]| {
         let mut b = on.bindings[0].clone();
-        change(&mut b);
+        change(b.binding.as_mut().unwrap());
         standing(&catalogue, on, providers, &b)
     };
     let disabled = [Provider {
@@ -337,23 +339,20 @@ fn a_grant_that_gives_nothing_says_why() {
         disabled: true,
     }];
     let known = facts.providers.as_slice();
-    assert_eq!(of(|_| {}, known), Ok(None));
-    assert_eq!(of(|_| {}, &[]), Ok(Some(NotApplied::ProviderGone)));
-    assert_eq!(
-        of(|_| {}, &disabled),
-        Ok(Some(NotApplied::ProviderDisabled))
-    );
+    assert_eq!(of(|_| {}, known), None);
+    assert_eq!(of(|_| {}, &[]), Some(NotApplied::ProviderGone));
+    assert_eq!(of(|_| {}, &disabled), Some(NotApplied::ProviderDisabled));
     assert_eq!(
         of(|b| b.metadata.node_uid = Some(uid(9)), known),
-        Ok(Some(NotApplied::AnotherIncarnation))
+        Some(NotApplied::AnotherIncarnation)
     );
     assert_eq!(
         of(|b| b.spec.role = role("robot"), known),
-        Ok(Some(NotApplied::UnknownRole))
+        Some(NotApplied::UnknownRole)
     );
     assert_eq!(
         of(|b| b.spec.role = role("platform.viewer"), known),
-        Ok(Some(NotApplied::MisplacedRole))
+        Some(NotApplied::MisplacedRole)
     );
 }
 
@@ -398,71 +397,62 @@ fn the_grant_that_allowed_is_named_for_the_log() {
     assert_eq!(w.ask(&ann(), WRITE, &web), by);
 }
 
-/// I12: a grant this server would not have written, or whose role it does not know, stops every
-/// decision its node is in, also for whom another grant allows and for whom it does not name.
+/// I12: a grant that does not decode, or that says what this server does not write or know, gives
+/// nothing and is told to the log, for whatever is wrong with it. Everyone's other grants go on.
 #[test]
-fn an_unreadable_grant_refuses() {
-    let (acme, web) = (org("acme"), project("acme", "web"));
-    type Change = fn(&mut torngat_api::iam::RoleBinding);
-    let changes: [(Change, Undecided); 9] = [
+fn a_damaged_grant_gives_nothing_and_stops_no_other() {
+    let catalogue = Catalogue::predefined();
+    let (acme, web, platform) = (org("acme"), project("acme", "web"), Node::Platform {});
+    let on_platform = Permission::PlatformNodesGet;
+    let operator = user(Owner::Platform, OPERATORS);
+    for (on, asked, who, provider, r, p) in [
+        (&acme, &web, ann(), CORP, "admin", READ),
+        (&web, &web, ann(), CORP, "admin", READ),
         (
-            |b| b.spec.role = role("robot"),
-            Undecided::UnknownRole(uid(200)),
+            &platform,
+            &platform,
+            operator,
+            OPERATORS,
+            "platform.admin",
+            on_platform,
         ),
-        (|b| b.metadata.uid = uid(0), Undecided::BadBinding(uid(0))),
-        (
-            |b| b.metadata.node_uid = None,
-            Undecided::BadBinding(uid(200)),
-        ),
-        (
-            |b| b.metadata.node_uid = Some(uid(0)),
-            Undecided::BadBinding(uid(200)),
-        ),
-        (
-            |b| b.metadata.node = project("acme", "db"),
-            Undecided::BadBinding(uid(200)),
-        ),
-        (
-            |b| b.metadata.node = Node::Platform {},
-            Undecided::BadBinding(uid(200)),
-        ),
-        (
-            |b| b.spec.principal.provider_uid = None,
-            Undecided::BadBinding(uid(200)),
-        ),
-        (
-            |b| b.spec.principal.provider_uid = Some(uid(0)),
-            Undecided::BadBinding(uid(200)),
-        ),
-        (
-            |b| b.spec.principal.id.clear(),
-            Undecided::BadBinding(uid(200)),
-        ),
-    ];
-    for (change, want) in changes {
-        for at in [&acme, &web] {
+    ] {
+        let who = |id: &str| {
+            let mut who = who.clone();
+            if let Who::User(user) = &mut who {
+                user.id = id.to_owned();
+            }
+            who
+        };
+        for (n, (damage, why)) in DAMAGES.into_iter().enumerate() {
             let mut w = world();
-            w.grant(100, &acme, "admin", principal(CORP, "ann"));
-            w.grant(200, at, "viewer", principal(CORP, "bob"));
-            assert!(w.allows(&ann(), READ, &web));
-            let mut facts = w.facts(&web);
-            let node = facts.chain.iter_mut().find(|n| n.node == *at).unwrap();
-            change(node.bindings.last_mut().unwrap());
-            let got = decide(&Catalogue::predefined(), &facts, &ann(), READ, scope(&web));
-            assert_eq!(got, Err(want.clone()), "on {at}");
+            w.grant(200, on, r, principal(provider, "ann"));
+            w.grant(300, on, r, principal(provider, "bob"));
+            let ask = |w: &World, id: &str, is_damaged: bool| {
+                let mut facts = w.facts(asked);
+                let node = facts.chain.iter_mut().find(|n| n.node == *on).unwrap();
+                let grant = node
+                    .bindings
+                    .iter_mut()
+                    .find(|b| b.id == uid(200).to_string());
+                if is_damaged {
+                    damage(grant.unwrap());
+                }
+                let told: Vec<_> = damaged(&catalogue, &facts)
+                    .map(|(node, id, why)| (node.clone(), id.to_owned(), why))
+                    .collect();
+                let want = is_damaged.then(|| (on.clone(), uid(200).to_string(), why));
+                assert_eq!(told, Vec::from_iter(want), "damage {n} on {on}");
+                let got = decide(&catalogue, &facts, &who(id), p, scope(asked)).unwrap();
+                matches!(got, Outcome::Allow { .. })
+            };
+            assert!(ask(&w, "ann", false), "damage {n} on {on}");
+            assert!(!ask(&w, "ann", true), "damage {n} on {on}");
+            assert!(ask(&w, "bob", true), "damage {n} on {on}");
+            w.grant(400, on, r, principal(provider, "ann"));
+            assert!(ask(&w, "ann", true), "damage {n} on {on}");
         }
     }
-    // The platform has no uid: a grant there that names one is not one this server writes.
-    let mut w = world();
-    let to = || principal(OPERATORS, "ann");
-    w.grant(100, &Node::Platform {}, "platform.admin", to());
-    w.grant(200, &Node::Platform {}, "platform.viewer", to());
-    w.bindings[1].metadata.node_uid = Some(uid(1));
-    let operator = user(Owner::Platform, OPERATORS);
-    assert_eq!(
-        w.ask(&operator, Permission::PlatformNodesGet, &Node::Platform {}),
-        Err(Undecided::BadBinding(uid(200)))
-    );
 }
 
 /// I12: the bound itself is served, one more is not.
@@ -478,8 +468,13 @@ fn a_read_over_its_bound_refuses() {
     w.grant(5000, &web, "viewer", principal(CORP, "bob"));
     assert_eq!(
         w.ask(&ann(), READ, &web),
-        Err(Undecided::TooManyBindings(web))
+        Err(Undecided::TooManyBindings(web.clone()))
     );
+    // A damaged one is passed over, and counts all the same.
+    let mut facts = w.facts(&web);
+    facts.chain.last_mut().unwrap().bindings[0].binding = None;
+    let got = decide(&Catalogue::predefined(), &facts, &ann(), READ, scope(&web));
+    assert_eq!(got, Err(Undecided::TooManyBindings(web)));
 }
 
 /// I12: nodes that are not the whole chain of the one asked about decide nothing, whoever holds a

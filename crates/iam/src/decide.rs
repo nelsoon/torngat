@@ -5,8 +5,10 @@
 //! administrator's key, role bindings; whatever none of them allows is refused. The first two
 //! steps are empty in this version.
 //!
-//! A fact that is missing where it must be, contradicts another or is not known is an error
-//! ([`Undecided`]), never an allow and never left out: what was left out could be what refuses.
+//! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
+//! never an allow and never left out: what was left out could be what refuses. One kind alone is
+//! left out, a role binding that is damaged or names a role that is not known: a binding only
+//! ever gives, so without it nobody gets more, and the other bindings go on.
 
 use torngat_api::Name;
 use torngat_api::iam::{
@@ -72,8 +74,17 @@ pub struct NodeFacts {
     pub parent: Option<Name>,
     /// Which object has the name now. `None`: there is none; always so for the platform.
     pub state: Option<StateKey>,
-    /// Every role binding stored under the node's name.
-    pub bindings: Vec<RoleBinding>,
+    /// Every role binding stored under the node's name, one that does not decode too.
+    pub bindings: Vec<StoredBinding>,
+}
+
+/// A role binding as it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBinding {
+    /// The id in its key, for the log: there also when the rest cannot be read.
+    pub id: String,
+    /// `None`: it does not decode.
+    pub binding: Option<RoleBinding>,
 }
 
 /// An identity provider.
@@ -112,17 +123,13 @@ pub enum By {
     },
 }
 
-/// Why nothing was decided. For the log: it names a role binding by its id, and no principal.
+/// Why nothing was decided. For the log.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Undecided {
     #[error("the nodes read are not the chain of the node asked about")]
     BrokenChain,
     #[error("more than {MAX_ROLE_BINDINGS_PER_NODE} role bindings were read on {0}")]
     TooManyBindings(Node),
-    #[error("the role binding {0} is not one this server writes")]
-    BadBinding(Uuid),
-    #[error("the role binding {0} names a role this server does not know")]
-    UnknownRole(Uuid),
 }
 
 /// Whether `who` has `permission` on `scope`. `facts` are not looked at for an administrator's key.
@@ -178,15 +185,17 @@ pub fn may_give(
     Ok(Give::Yes)
 }
 
-/// Why `binding`, stored on `on`, gives nothing now; `None` when it gives its role. `providers`
-/// are those of the node's organization, or the platform's.
+/// Why `stored`, read on `on`, gives nothing now; `None` when it gives its role. `providers` are
+/// those of the node's organization, or the platform's.
 pub fn standing(
     catalogue: &Catalogue,
     on: &NodeFacts,
     providers: &[Provider],
-    binding: &RoleBinding,
-) -> Result<Option<NotApplied>, Undecided> {
-    let RoleBinding { metadata, spec, .. } = binding;
+    stored: &StoredBinding,
+) -> Option<NotApplied> {
+    let Some(RoleBinding { metadata, spec, .. }) = &stored.binding else {
+        return Some(NotApplied::Unreadable);
+    };
     let provider_uid = spec.principal.provider_uid.unwrap_or_default();
     if metadata.uid.is_nil()
         || metadata.node != on.node
@@ -195,24 +204,44 @@ pub fn standing(
         || provider_uid.is_nil()
         || spec.principal.id.is_empty()
     {
-        return Err(Undecided::BadBinding(metadata.uid));
+        return Some(NotApplied::Unreadable);
     }
     // No binding is made on a node that is not there: one stored there is an earlier object's.
     if metadata.node_uid != on.uid() {
-        return Ok(Some(NotApplied::AnotherIncarnation));
+        return Some(NotApplied::AnotherIncarnation);
     }
     let Some(role) = catalogue.role(&spec.role) else {
-        return Ok(Some(NotApplied::UnknownRole));
+        return Some(NotApplied::UnknownRole);
     };
     if !role.is_for(on.node.kind()) {
-        return Ok(Some(NotApplied::MisplacedRole));
+        return Some(NotApplied::MisplacedRole);
     }
     // Read twice and disabled once is disabled.
     let read = providers.iter().filter(|p| p.uid == provider_uid);
-    Ok(match read.map(|p| p.disabled).max() {
+    match read.map(|p| p.disabled).max() {
         None => Some(NotApplied::ProviderGone),
         Some(true) => Some(NotApplied::ProviderDisabled),
         Some(false) => None,
+    }
+}
+
+/// The role bindings a decision passes over because of what is stored, each with its node, the id
+/// in its key and the reason. No decision tells of them, so the server's log must.
+pub fn damaged<'a>(
+    catalogue: &Catalogue,
+    facts: &'a Facts,
+) -> impl Iterator<Item = (&'a Node, &'a str, NotApplied)> {
+    let read = facts
+        .chain
+        .iter()
+        .flat_map(|on| on.bindings.iter().map(move |b| (on, b)));
+    read.filter_map(|(on, b)| {
+        let why = standing(catalogue, on, &facts.providers, b)?;
+        matches!(why, NotApplied::Unreadable | NotApplied::UnknownRole).then_some((
+            &on.node,
+            b.id.as_str(),
+            why,
+        ))
     })
 }
 
@@ -259,7 +288,8 @@ struct Question<'a> {
     scope: Scope<'a>,
 }
 
-/// Whether a rule refuses.
+/// Whether a rule refuses. One that cannot be read is an error, and never passed over as a role
+/// binding is: without it, someone could get more (#560).
 type Refuses = fn(&Question<'_>) -> Result<bool, Undecided>;
 
 /// What comes before anything that allows, in this order.
@@ -311,21 +341,15 @@ impl Question<'_> {
         if !at_home {
             return Ok(self.deny());
         }
-        // Every binding is looked at, also once one allows: a later one may not be readable.
-        let mut by = None;
-        for on in &self.facts.chain {
-            if on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE {
-                return Err(Undecided::TooManyBindings(on.node.clone()));
-            }
-            let mut here: Option<&RoleBinding> = None;
-            for b in &on.bindings {
-                let lower = here.is_none_or(|h| b.metadata.uid < h.metadata.uid);
-                if self.gives(on, b, user)? && lower {
-                    here = Some(b);
-                }
-            }
-            by = by.or(here);
+        let chain = &self.facts.chain;
+        let over = |on: &&NodeFacts| on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE;
+        if let Some(on) = chain.iter().find(over) {
+            return Err(Undecided::TooManyBindings(on.node.clone()));
         }
+        let by = chain.iter().find_map(|on| {
+            let here = on.bindings.iter().filter_map(|b| self.gives(on, b, user));
+            here.min_by_key(|b| b.metadata.uid)
+        });
         Ok(match by {
             None => self.deny(),
             Some(b) => Outcome::Allow {
@@ -338,22 +362,27 @@ impl Question<'_> {
         })
     }
 
-    /// Whether `b`, stored on `on`, gives `user` the permission.
-    fn gives(&self, on: &NodeFacts, b: &RoleBinding, user: &User) -> Result<bool, Undecided> {
-        match standing(self.catalogue, on, &self.facts.providers, b)? {
-            None => {}
-            Some(NotApplied::UnknownRole) => return Err(Undecided::UnknownRole(b.metadata.uid)),
-            Some(_) => return Ok(false),
+    /// The role binding `stored`, read on `on`, if it gives `user` the permission.
+    fn gives<'b>(
+        &self,
+        on: &NodeFacts,
+        stored: &'b StoredBinding,
+        user: &User,
+    ) -> Option<&'b RoleBinding> {
+        if standing(self.catalogue, on, &self.facts.providers, stored).is_some() {
+            return None;
         }
+        let b = stored.binding.as_ref()?;
         let to = &b.spec.principal;
-        let role = self.catalogue.role(&b.spec.role);
+        let role = self.catalogue.role(&b.spec.role)?;
         // The groups last: a user can be in many.
-        Ok(to.provider_uid == Some(user.provider_uid)
-            && role.is_some_and(|r| r.permissions.contains(&self.permission))
+        let gives = to.provider_uid == Some(user.provider_uid)
+            && role.permissions.contains(&self.permission)
             && match to.kind {
                 PrincipalKind::User => to.id == user.id,
                 PrincipalKind::Group => user.groups.contains(&to.id),
-            })
+            };
+        gives.then_some(b)
     }
 
     /// The first node of the chain, once the chain is known to be the scope's: from the
@@ -416,7 +445,7 @@ mod tests {
         ceiling: &'static [Refuses],
         permission: Permission,
     ) -> Result<bool, Undecided> {
-        let (binding, provider_uid) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (id, provider_uid) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let ann = Who::User(User {
             owner: Owner::Platform,
             provider_uid,
@@ -425,7 +454,7 @@ mod tests {
         });
         let grant = RoleBinding {
             metadata: RoleBindingMeta {
-                uid: binding,
+                uid: id,
                 node: Node::Platform {},
                 node_uid: None,
                 create_time: time::OffsetDateTime::UNIX_EPOCH,
@@ -448,7 +477,10 @@ mod tests {
                 node: Node::Platform {},
                 parent: None,
                 state: None,
-                bindings: vec![grant],
+                bindings: vec![StoredBinding {
+                    id: id.to_string(),
+                    binding: Some(grant),
+                }],
             }],
             providers: vec![Provider {
                 uid: provider_uid,

@@ -6,7 +6,7 @@ use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{By, Catalogue, Facts, Outcome, Owner, Permission, Provider, User, Who, decide};
 
 use crate::roles::net_ops;
-use crate::world::{World, folder, name, org, principal, project, scope, uid};
+use crate::world::{DAMAGES, World, folder, name, org, principal, project, scope, stored, uid};
 
 /// splitmix64: a failure is found again by its seed.
 struct Rng(u64);
@@ -416,7 +416,7 @@ fn adding_a_grant_never_removes_an_allow() {
             ROLES[r.below(ROLES.len())],
             to,
         );
-        on.bindings.append(&mut one.bindings);
+        on.bindings.extend(one.bindings.iter().map(stored));
         let after = decide(&catalogue, &facts, who, p, scope(&node)).unwrap();
         assert!(matches!(after, Outcome::Allow { .. }), "{plan:?}");
         allowed += 1;
@@ -438,4 +438,40 @@ fn the_order_of_the_records_does_not_matter() {
         let after = decide(&catalogue, &facts, who, p, scope(&node));
         assert_eq!(before, after, "{plan:?}");
     });
+}
+
+/// I12: a damaged grant changes no decision: the answer is the one without it, so nobody gets more
+/// and nobody gets less. Often it would have allowed, had it not been damaged.
+#[test]
+fn a_damaged_grant_never_widens_a_decision() {
+    let catalogue = catalogue();
+    let mut lost = 0;
+    each_case(|r, plan, mut intact, who, p, spot| {
+        let node = plan.node(spot);
+        let ask = |facts| decide(&catalogue, facts, who, p, scope(&node)).unwrap();
+        let at = r.below(intact.chain.len());
+        let on = &mut intact.chain[at];
+        let mut one = World {
+            nodes: vec![(on.node.clone(), None, on.state)],
+            ..World::default()
+        };
+        let role = ["admin", "platform.admin"][usize::from(spot == Spot::Platform)];
+        let to = principal(300 + plan.provider as u128, &format!("p{}", plan.user));
+        one.grant(5000, &on.node, role, to);
+        on.bindings.extend(one.bindings.iter().map(stored));
+        let (mut damaged, mut without) = (intact.clone(), intact.clone());
+        for (d, w) in damaged.chain.iter_mut().zip(&mut without.chain) {
+            for i in (0..w.bindings.len()).rev() {
+                if w.bindings[i].id == uid(5000).to_string() || r.one_in(4) {
+                    w.bindings.remove(i);
+                    DAMAGES[r.below(DAMAGES.len())].0(&mut d.bindings[i]);
+                }
+            }
+        }
+        let answer = ask(&damaged);
+        assert_eq!(answer, ask(&without), "{p} on {node}: {plan:?}");
+        let refused = matches!(answer, Outcome::Deny { .. });
+        lost += usize::from(refused && matches!(ask(&intact), Outcome::Allow { .. }));
+    });
+    assert!(lost > 500, "{lost} would have been allowed");
 }

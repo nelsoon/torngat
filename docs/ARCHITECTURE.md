@@ -658,7 +658,9 @@ that does not agree with its object, answers `503`, never "free".
   and reaches everything below that node. `decide` is given the catalogue, the facts the gate read
   (the node, those above it up to the organization, their grants, the identity providers), who
   asks, the permission and the scope. It answers what allowed the request, for the log, or which
-  roles would have, for the caller; or that it cannot decide, which is never an allow. Its order is
+  roles would have, for the caller; or that it cannot decide, which is never an allow. A stored
+  binding that is damaged, or names a role not known, gives nothing and is passed over (`damaged`
+  names it for the log), as a binding only ever gives. The order is
   fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.

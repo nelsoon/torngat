@@ -18,8 +18,8 @@ use torngat_api::Name;
 use torngat_pki::admin::AdminFingerprint;
 
 pub use decide::{
-    By, Facts, Give, NodeFacts, Outcome, Owner, Provider, Undecided, User, Who, decide, may_give,
-    standing,
+    By, Facts, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, Undecided, User, Who,
+    damaged, decide, may_give, standing,
 };
 pub use permission::Permission;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};

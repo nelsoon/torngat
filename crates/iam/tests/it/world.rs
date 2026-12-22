@@ -3,11 +3,13 @@
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::iam::{
-    Node, Origin, Principal, PrincipalKind, RoleBinding, RoleBindingMeta, RoleBindingSpec, RoleName,
+    Node, NotApplied, Origin, Principal, PrincipalKind, RoleBinding, RoleBindingMeta,
+    RoleBindingSpec, RoleName,
 };
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Catalogue, Facts, NodeFacts, Outcome, Permission, Provider, Scope, Undecided, Who, decide,
+    Catalogue, Facts, NodeFacts, Outcome, Permission, Provider, Scope, StoredBinding, Undecided,
+    Who, decide,
 };
 use uuid::Uuid;
 
@@ -77,6 +79,62 @@ pub fn principal(provider: u128, who: &str) -> Principal {
     }
 }
 
+/// A binding as it is read back.
+pub fn stored(b: &RoleBinding) -> StoredBinding {
+    StoredBinding {
+        id: b.metadata.uid.to_string(),
+        binding: Some(b.clone()),
+    }
+}
+
+pub type Damage = fn(&mut StoredBinding);
+
+fn of(stored: &mut StoredBinding) -> &mut RoleBinding {
+    stored.binding.as_mut().unwrap()
+}
+
+/// What can be wrong with a stored binding, on any node, and what is said of it.
+pub const DAMAGES: [(Damage, NotApplied); 10] = [
+    (|s| s.binding = None, NotApplied::Unreadable),
+    (|s| of(s).spec.role = role("robot"), NotApplied::UnknownRole),
+    (|s| of(s).metadata.uid = uid(0), NotApplied::Unreadable),
+    // The platform has no uid, and every other node has one.
+    (
+        |s| {
+            let node_uid = &mut of(s).metadata.node_uid;
+            *node_uid = node_uid.is_none().then(|| uid(1));
+        },
+        NotApplied::Unreadable,
+    ),
+    (
+        |s| of(s).metadata.node_uid = Some(uid(0)),
+        NotApplied::Unreadable,
+    ),
+    (
+        |s| of(s).metadata.node = project("acme", "elsewhere"),
+        NotApplied::Unreadable,
+    ),
+    (
+        |s| {
+            let node = &mut of(s).metadata.node;
+            *node = match node {
+                Node::Platform {} => org("acme"),
+                _ => Node::Platform {},
+            };
+        },
+        NotApplied::Unreadable,
+    ),
+    (
+        |s| of(s).spec.principal.provider_uid = None,
+        NotApplied::Unreadable,
+    ),
+    (
+        |s| of(s).spec.principal.provider_uid = Some(uid(0)),
+        NotApplied::Unreadable,
+    ),
+    (|s| of(s).spec.principal.id.clear(), NotApplied::Unreadable),
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct World {
     /// The objects there are, each with the folder it is in and its state key.
@@ -113,7 +171,7 @@ impl World {
             node: node.clone(),
             parent: object.and_then(|n| n.1.clone()),
             state: object.and_then(|n| n.2),
-            bindings: self.bindings.iter().filter(here).cloned().collect(),
+            bindings: self.bindings.iter().filter(here).map(stored).collect(),
         }
     }
 
