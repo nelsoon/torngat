@@ -409,16 +409,7 @@ async fn pass_counted(
         }
         None => {
             s.views.set_state(SchedulerState::Placing, clock());
-            place(
-                s,
-                lead,
-                number,
-                nodes,
-                lane,
-                max_per_node,
-                &mut memory.counts,
-            )
-            .await
+            place(s, lead, number, nodes, lane, max_per_node, &mut memory).await
         }
     };
     let (completed, failed) = completing.end().await;
@@ -501,7 +492,10 @@ fn held(
     holds.then_some(hold.since)
 }
 
-/// The placements of a pass (spec #157 B, 4.3 from step 4), from the view `number` of `lead`.
+/// The placements of a pass (spec #157 B, 4.3 from step 4), from the view `number` of `lead`. With
+/// a hold set, it ends once the liveness source opened after the hold's start, or cannot tell
+/// (#144 S2-8c): the nodes not heard again yet would only look dead, and all that is left would go
+/// to the few that were. The next pass holds for them ([`held`]).
 async fn place(
     s: &Sched,
     lead: LeadToken,
@@ -509,8 +503,13 @@ async fn place(
     nodes: Option<Vec<(Node, u64)>>,
     lane: Lane<'_>,
     max_per_node: usize,
-    counts: &mut view::PassCounts,
+    memory: &mut Memory,
 ) -> Result<usize, ScheduleError> {
+    // The start the hold was decided over for, never one read here: an opening since then counts.
+    let from = s
+        .placement_hold
+        .and(memory.lead.as_ref().map(|l| l.hold.since));
+    let counts = &mut memory.counts;
     let handed;
     let world = match lane {
         Lane::Given(w) => w,
@@ -576,10 +575,15 @@ async fn place(
             _ => continue,
         };
         let mem = inst.spec.memory_mib;
-        let Some(pos) = burst.cands.best(mem, |p| {
+        let best = burst.cands.best(mem, |p| {
             // Liveness is asked now, for this decision, and not kept from before.
             s.live.is_live(nodes[p].0.metadata.uid) && volumes_ok(world, &needs, &nodes[p].0)
-        }) else {
+        });
+        // After liveness was asked, so that no answer of a table opened since is used.
+        if from.is_some_and(|f| s.live.since().is_none_or(|opened| opened > f)) {
+            break;
+        }
+        let Some(pos) = best else {
             continue;
         };
         let (node, node_rev) = (&nodes[pos].0, nodes[pos].1);
@@ -769,7 +773,9 @@ fn log_passes(c: &view::PassCounts, window: Duration) {
     );
 }
 
-/// Logs `line` of the hold after a new lead, of at most `limit`. Counts only, never a node.
+/// Logs `line` of the hold, of at most `limit`: after a new lead, or a new opening of the liveness
+/// source under a standing one (the stream's client logs each), so it names neither. Counts only,
+/// never a node.
 fn log_hold(line: HoldLine, limit: Duration) {
     let reason = view::WAITING_FOR_NODES;
     match line {
@@ -777,19 +783,18 @@ fn log_hold(line: HoldLine, limit: Duration) {
             reason,
             nodes,
             hold_s = limit.as_secs(),
-            "a new lead: the scheduler waits for the nodes that take instances to be heard before \
-             it places"
+            "the scheduler waits for the nodes that take instances to be heard before it places"
         ),
         HoldLine::Over { unheard: 0, waited } => tracing::info!(
             reason,
             waited_ms = waited.as_millis(),
-            "the scheduler places: every node that takes instances was heard in this lead"
+            "the scheduler places: every node that takes instances was heard"
         ),
         HoldLine::Over { unheard, waited } => tracing::info!(
             reason,
             unheard,
             waited_ms = waited.as_millis(),
-            "the scheduler places: its hold after a new lead ran out with nodes not heard"
+            "the scheduler places: its hold ran out with nodes not heard"
         ),
     }
 }

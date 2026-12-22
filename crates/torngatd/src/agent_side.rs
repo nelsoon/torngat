@@ -110,9 +110,9 @@ enum Wipes {
 #[cfg(test)]
 pub(crate) type Pending<'a> = std::pin::Pin<Box<dyn Future<Output = Res<()>> + Send + 'a>>;
 
-/// The controller program and its serving program as child processes (tests), as their units run
-/// them: the serving program is started after the controller program and stopped before it. Each
-/// is started again after a failure while it is wanted, stopped with SIGTERM, and ends when the
+/// The controller program, its serving program and its scheduling program as child processes
+/// (tests), as their units run them: started in that order and stopped in the reverse one. Each is
+/// started again after a failure while it is wanted, stopped with SIGTERM, and ends when the
 /// agent ends (its standard input, a pipe from the agent, closes: `--with-parent`).
 pub(crate) struct Child {
     exe: PathBuf,
@@ -120,9 +120,10 @@ pub(crate) struct Child {
     at: [std::ffi::OsString; 4],
     controller: Process,
     serving: Process,
+    scheduling: Process,
 }
 
-/// One of the two: its arguments and its process.
+/// One of the three: its arguments and its process.
 struct Process {
     exe: PathBuf,
     args: Vec<std::ffi::OsString>,
@@ -155,8 +156,9 @@ pub(crate) fn serving_dir(data: &Path) -> PathBuf {
 }
 
 impl Child {
-    /// Both programs of `exe`: the controller program on `data` and the agent's `socket`, the
-    /// serving program with `listeners`, of which the controller program is given `--control`.
+    /// The three programs of `exe`: the controller program on `data` and the agent's `socket`, the
+    /// serving program with `listeners`, of which the controller program is given `--control`, the
+    /// scheduling program with no more than where the others' sockets are.
     pub(crate) fn new(
         exe: PathBuf,
         data: PathBuf,
@@ -180,6 +182,7 @@ impl Child {
             controller.extend(listeners.iter().skip(i).take(2).cloned());
         }
         serving.extend(listeners);
+        let scheduling = common("schedule");
         let at = [
             "--data".into(),
             data.into(),
@@ -196,16 +199,19 @@ impl Child {
             at,
             controller: process(controller),
             serving: process(serving),
+            scheduling: process(scheduling),
             exe,
         }
     }
 
     async fn start(&self) -> Res<()> {
         self.controller.start().await?;
-        self.serving.start().await
+        self.serving.start().await?;
+        self.scheduling.start().await
     }
 
     async fn stop(&self) -> Res<()> {
+        self.scheduling.stop().await?;
         self.serving.stop().await?;
         self.controller.stop().await
     }
@@ -1299,6 +1305,7 @@ mod tests {
             at: ["--data".into(), "x".into(), "--socket".into(), "y".into()],
             controller: process(script),
             serving: process("exec sleep 60".into()),
+            scheduling: process("exec sleep 60".into()),
         };
         let supervisor = Supervisor::Child(child);
         supervisor.start().await.unwrap();
@@ -1326,7 +1333,7 @@ mod tests {
     /// #144 S2-6e: the child form gives each program its flags: the serving program the listeners,
     /// its own directory and the controller program's sockets; the controller program `--control`
     /// alone of them (where one that stood down points nodes to the leader), its directory and
-    /// the agent's socket.
+    /// the agent's socket. #144 S2-8c: the scheduling program, neither listener nor directory.
     #[test]
     fn the_child_form_gives_each_program_its_flags() {
         let listeners = ["--control", "127.0.0.1:7443", "--api", "127.0.0.1:8080"];
@@ -1364,6 +1371,15 @@ mod tests {
                 "127.0.0.1:7443",
                 "--api",
                 "127.0.0.1:8080",
+            ]
+        );
+        assert_eq!(
+            child.scheduling.args,
+            [
+                "schedule",
+                "--with-parent",
+                "--seam-dir",
+                "/x/a-controller.seam",
             ]
         );
     }

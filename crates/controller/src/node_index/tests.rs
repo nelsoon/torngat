@@ -2308,11 +2308,14 @@ async fn a_sync_holds_every_write_answered_before_it() {
         .await
         .unwrap();
     // Nothing is taken from the watch while the index confirms: what a sync must see is still
-    // in the store's buffer then.
+    // in the store's buffer then. The index's bounds are out of this test's reach: past them a
+    // sync is refused, by design; with the production ones a loaded machine applied a committed
+    // write later than CONFIRM_APPLY (#139).
     let index = NodeIndex::start_faulty(
         store.clone(),
         Arc::new(Faults {
             hold_pump: true.into(),
+            timing: Some(unreachable_bounds()),
             ..Default::default()
         }),
     );

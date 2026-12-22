@@ -567,6 +567,14 @@ impl Views {
         self.0.shown.set(None);
     }
 
+    /// None yet, telling its state in `shown`.
+    pub(crate) fn telling(shown: torngat_seam::SchedulerStatusHandle) -> Self {
+        Self(Arc::new(Shared {
+            shown,
+            ..Shared::default()
+        }))
+    }
+
     /// The handle the API reads the state from (`status.scheduler`).
     pub(crate) fn shown(&self) -> torngat_seam::SchedulerStatusHandle {
         self.0.shown.clone()
