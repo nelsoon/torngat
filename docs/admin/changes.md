@@ -46,10 +46,10 @@ image that belongs to a project. The platform's own images are not touched.
    back.
 
 What you see on a disk that was left: an instance that still runs goes on until its node must open the disk again (a
-stop, a restart of the node), so copy its data while it runs. Then it does not start, and the volume's message says `key refused: the key that wraps this disk's
-key is not there: the disk was made before project keys went by uid, or its project's key record is gone. This version
-cannot open it.` While nobody made the project, it says `key refused: the volume's project is not found`. Delete the
-instance and the volume.
+stop, a restart of the node), so copy its data while it runs. Then it does not start, and the volume's message says
+`key refused: the key that wraps this disk's key is not there: the disk was made before project keys went by uid, or its
+project's key record is gone. This version cannot open it.` While nobody made the project, it says `key refused: the
+volume's project is not found`. Delete the instance and the volume.
 
 Why: the key that protects a project's disks now belongs to the project itself (its `uid`) and no longer to its name, so
 a project made later under the same name never gets the key of an earlier one. Keys made under a name are not converted.
