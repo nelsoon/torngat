@@ -1065,7 +1065,8 @@ instance's link cleared (one transaction).
   supports its own protocol number and the previous one, answers in the request's, and sends in
   the cluster's active number, which follows the cluster level (below). Before TLS the listener takes only
   members' addresses, and at most 4 handshakes at once from each current member's (every other
-  address it takes, a former member's or an introduced leader's, shares 4 more), each on a blocking
+  address it takes, a former member's, a named or an introduced leader's, shares 4 more, 2 at most
+  from one), each on a blocking
   thread, so that a slow key does not hold the workers that serve Raft; every call is then authorized from this
   replica's own state, before its body is read: the certificate presented (also on a resumed
   session) is valid on the replica's clock, names a member that is not removed, carries its

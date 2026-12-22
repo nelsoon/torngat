@@ -8,18 +8,19 @@
 //! roster allows it: [`crate::Wired::controller_listener`]), and only while a handshake place is
 //! left for it (more connections are closed at once): each current member's address has
 //! [`Limits::handshakes_per_address`] of its own (members at one address share them), and every
-//! other address taken shares [`Limits::handshakes_shared`]: a former member's, a named leader's,
+//! other address taken shares [`Limits::handshakes_shared`], of which one address holds at most
+//! [`Limits::handshakes_shared_per_address`]: a former member's, a named leader's,
 //! and that of a leader introduced to this replica (#141, [`crate::leader`]; or, on a joining
 //! replica with no data, by the leader it was named, #404), while it is held. So nobody at another
-//! address keeps a member from reconnecting (Q476 b). A place is judged when the connection is
-//! taken and kept to the handshake's end: a member removed meanwhile holds its own for that long,
-//! beside what it takes of the shared ones.
+//! address keeps a member that this replica holds as current from reconnecting (Q476 b). A place is
+//! judged when the connection is taken and kept to the handshake's end: a member removed meanwhile
+//! holds its own for that long, beside what it takes of the shared ones.
 //!
-//! Each handshake ends within [`Limits::handshake_timeout`] of its connection, or once the server
-//! has gone, and runs on a blocking thread: the key signs inside it, without yielding, and a slow
-//! key (a TPM's) would hold the runtime's workers, which serve Raft (Q469 b). A signature cannot be
-//! cut: one that hangs holds its thread and its place until it returns, so there are never more
-//! threads than places. The accept loop waits for none of it, nor does the listener's stop.
+//! Each handshake times out [`Limits::handshake_timeout`] after its connection, or ends once the
+//! server has gone, and runs on a blocking thread: the key signs inside it, without yielding, and a
+//! slow key (a TPM's) would hold the runtime's workers, which serve Raft (Q469 b). A signature
+//! cannot be cut: one that hangs holds its thread and its place until it returns, so there are never
+//! more threads than places. The accept loop waits for none of it, nor does the listener's stop.
 //!
 //! A connection closed for its address is logged at debug, but at warn
 //! (once a minute for the listener) while the listener still takes a named leader: a joining member
@@ -351,16 +352,9 @@ fn incoming(
                 }
                 continue;
             };
-            let (places, max) = match source {
-                Source::Member => (
-                    Places::Address(peer.ip().to_canonical()),
-                    limits.handshakes_per_address,
-                ),
-                Source::Other => (Places::Shared, limits.handshakes_shared),
-            };
-            let Some(permit) = Handshaking::take(&handshaking, places, max) else {
+            let Some(permit) = Handshaking::take(&handshaking, source, peer.ip(), &limits) else {
                 Stats::count(&stats.shed);
-                tracing::debug!(%peer, ?places, "too many peer handshakes in progress: connection closed");
+                tracing::debug!(%peer, ?source, "too many peer handshakes in progress: connection closed");
                 continue;
             };
             let deadline = tokio::time::Instant::now() + limits.handshake_timeout;
@@ -433,13 +427,13 @@ async fn handshake<T: Send + 'static>(
             tokio::select! {
                 biased;
                 () = server.closed() => None,
-                tls = tokio::time::timeout_at(deadline, accept.as_mut()) => {
-                    if tls.is_err() {
-                        // Counted, then closed: `accept` holds the connection.
-                        Stats::count(&stats.handshakes_timed_out);
-                    }
-                    tls.ok()
+                // Before the handshake: one that gets its thread past its deadline signs nothing.
+                () = tokio::time::sleep_until(deadline) => {
+                    // Counted, then closed: `accept` holds the connection.
+                    Stats::count(&stats.handshakes_timed_out);
+                    None
                 }
+                tls = accept.as_mut() => Some(tls),
             }
         });
         tls.map(|tls| (tls, permit))
@@ -475,36 +469,52 @@ fn place(s: &TlsStream<TcpStream>, connections: &Connections) -> Option<crate::c
     connections.take(node, certs.to_vec())
 }
 
-/// Whose handshake places a connection takes.
+/// What handshakes in progress are counted by. An address is in its canonical form (as
+/// `members::same_ip` compares addresses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Places {
-    /// Those of a current member's address, in its canonical form (as `members::same_ip` compares
-    /// addresses).
-    Address(IpAddr),
-    /// Those shared by every other address taken.
+    /// A current member's address: places of its own.
+    Member(IpAddr),
+    /// Every other address taken, together.
     Shared,
+    /// One of these: its part of the shared places.
+    SharedBy(IpAddr),
 }
 
-/// A handshake in progress, counted in its places until dropped.
+/// A handshake in progress, counted in each of its `places` until dropped.
 #[derive(Debug)]
 struct Handshaking {
-    places: Places,
+    places: Vec<Places>,
     taken: Arc<Mutex<HashMap<Places, usize>>>,
 }
 
 impl Handshaking {
-    /// One of `places`, if fewer than `max` of them are taken.
+    /// A place for a handshake from `ip`, taken as `source`, if one is left for it.
     fn take(
         taken: &Arc<Mutex<HashMap<Places, usize>>>,
-        places: Places,
-        max: usize,
+        source: Source,
+        ip: IpAddr,
+        limits: &Limits,
     ) -> Option<Self> {
+        let ip = ip.to_canonical();
+        let bounds = match source {
+            Source::Member => vec![(Places::Member(ip), limits.handshakes_per_address)],
+            Source::Other => vec![
+                (Places::Shared, limits.handshakes_shared),
+                (Places::SharedBy(ip), limits.handshakes_shared_per_address),
+            ],
+        };
         let mut m = taken.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = m.entry(places).or_insert(0);
-        if *n >= max {
+        if bounds
+            .iter()
+            .any(|(p, max)| m.get(p).copied().unwrap_or(0) >= *max)
+        {
             return None;
         }
-        *n += 1;
+        let places: Vec<_> = bounds.into_iter().map(|(p, _)| p).collect();
+        for p in &places {
+            *m.entry(*p).or_insert(0) += 1;
+        }
         Some(Self {
             places,
             taken: taken.clone(),
@@ -515,10 +525,12 @@ impl Handshaking {
 impl Drop for Handshaking {
     fn drop(&mut self) {
         let mut m = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(n) = m.get_mut(&self.places) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                m.remove(&self.places);
+        for p in &self.places {
+            if let Some(n) = m.get_mut(p) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(p);
+                }
             }
         }
     }

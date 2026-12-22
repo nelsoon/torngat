@@ -247,6 +247,10 @@ pub const MIN_SNAPSHOT_RATE: u64 = 4 << 20;
 /// current member's, together: former members' (on a voter's listener), a named or an introduced
 /// leader's. More connections are closed at once (#205 205-C, owner's decision Q476 b).
 pub const MAX_HANDSHAKES_SHARED: usize = 4;
+/// Of [`MAX_HANDSHAKES_SHARED`], how many one address holds at most: a host at one former member's
+/// address leaves places to a named or introduced leader and to the other former members (#205
+/// 205-C, an addition to Q476 b).
+pub const MAX_HANDSHAKES_SHARED_PER_ADDRESS: usize = 2;
 /// How long one TLS handshake on the peer listener may take, from the TCP connection on.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request of a unary call (all but a snapshot transfer) may take to arrive whole,
@@ -360,6 +364,7 @@ pub struct Limits {
     pub streams_per_connection: u32,
     pub handshakes_per_address: usize,
     pub handshakes_shared: usize,
+    pub handshakes_shared_per_address: usize,
     /// How often the listener sweeps its connections (at least 10 ms: 0 is taken as that).
     pub connection_check: Duration,
     pub connection_age: Duration,
@@ -386,6 +391,7 @@ impl Limits {
         streams_per_connection: MAX_STREAMS_PER_CONNECTION,
         handshakes_per_address: MAX_HANDSHAKES_PER_ADDRESS,
         handshakes_shared: MAX_HANDSHAKES_SHARED,
+        handshakes_shared_per_address: MAX_HANDSHAKES_SHARED_PER_ADDRESS,
         connection_check: CONNECTION_CHECK_EVERY,
         connection_age: MAX_CONNECTION_AGE,
         connection_age_grace: CONNECTION_AGE_GRACE,

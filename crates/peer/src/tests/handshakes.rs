@@ -12,7 +12,9 @@ use super::cluster::form_three;
 use super::places::voter_solo;
 use super::sockets::{authorized, closed, connect_from, dial, get, peer_config, solo, until};
 use super::*;
-use crate::auth::Source;
+use crate::MAX_HANDSHAKES_SHARED;
+use crate::MAX_HANDSHAKES_SHARED_PER_ADDRESS;
+use crate::auth::{Refusal, Source};
 
 /// Longer than any test here takes: no handshake ends at its timeout.
 const NEVER: Limits = Limits {
@@ -37,14 +39,19 @@ fn handshake(
     })
 }
 
-/// A read index of member `id` to member 1 on new connections, until one is answered.
+/// A read index of member `id` to member 1 on new connections, until one is authorized.
 async fn gets_through(c: &Cluster, id: NodeId) {
+    hears(c, id, "not the leader").await;
+}
+
+/// A read index of member `id` to member 1 on new connections, until one is answered `want`.
+async fn hears(c: &Cluster, id: NodeId, want: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     let config = peer_config(c, id, 1);
     loop {
         let ch = dial(c, &config, 1, id as u8);
         match ask_read_index(ch, envelope(&c.uid, id, 1)).await {
-            Err(s) if s.message() == "not the leader" => return,
+            Err(s) if s.message() == want => return,
             r => assert!(Instant::now() < deadline, "{r:?}"),
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -150,8 +157,8 @@ async fn a_signature_that_hangs_keeps_its_place_until_it_returns() {
 }
 
 /// A handshake's timeout runs from its connection, not from when a thread is free for it: with the
-/// runtime's one blocking thread taken for longer than the timeout, the handshake ends as soon as
-/// it is its turn.
+/// runtime's one blocking thread taken for longer than the timeout, a handshake ends as soon as it
+/// is its turn, and the key signs nothing for one whose client has sent its part.
 #[test]
 fn a_handshake_s_timeout_runs_while_it_waits_for_a_thread() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -162,11 +169,13 @@ fn a_handshake_s_timeout_runs_while_it_waits_for_a_thread() {
         .unwrap();
     rt.block_on(async {
         let timeout = Duration::from_secs(4);
-        let c = solo(Limits {
-            handshake_timeout: timeout,
-            ..Limits::DEFAULT
-        })
-        .await;
+        let mut c = Cluster::new();
+        c.limits.handshake_timeout = timeout;
+        for id in 1..=3 {
+            c.add(id, Kind::Controller).await;
+        }
+        let (cert, signed) = c.creds[&1].counting_cert(&c.ca);
+        c.start_with_cert(1, None, cert).await;
         let (free, taken) = std::sync::mpsc::channel::<()>();
         let (on, started) = tokio::sync::oneshot::channel();
         let thread = tokio::task::spawn_blocking(move || {
@@ -175,12 +184,16 @@ fn a_handshake_s_timeout_runs_while_it_waits_for_a_thread() {
         });
         started.await.unwrap();
         let mut waits = connect_from(2, c.record(1).address).await;
+        let spoke = handshake(&c, 3, 1);
         tokio::time::sleep(timeout + Duration::from_millis(200)).await;
         assert_eq!(get(&c.stats(1).handshakes_timed_out), 0, "it had a thread");
         free.send(()).unwrap();
         let freed = Instant::now();
         assert!(closed(&mut waits, Duration::from_secs(10)).await);
         assert!(freed.elapsed() < timeout, "{:?}", freed.elapsed());
+        assert!(spoke.await.unwrap().is_err());
+        assert_eq!(get(&c.stats(1).handshakes_timed_out), 2);
+        assert_eq!(signed.load(Ordering::SeqCst), 0, "signed past its deadline");
         thread.await.unwrap();
     });
 }
@@ -210,24 +223,22 @@ async fn a_stop_waits_for_no_handshake_and_closes_the_silent_ones() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_other_address_keeps_a_member_from_connecting() {
     let mut c = voter_solo(NEVER).await;
-    for id in 4..=7 {
+    for id in 4..=8 {
         c.add(id, Kind::Controller).await;
     }
-    c.change(7, |m| m.removed = true);
+    for former in [7, 8] {
+        c.change(former, |m| m.removed = true);
+    }
     let mut held = Vec::new();
-    for source in 3..=7 {
-        held.extend(silent(&c, source, 4).await);
+    for (source, n) in [(3, 4), (4, 4), (5, 4), (6, 4), (7, 2), (8, 2)] {
+        held.extend(silent(&c, source, n).await);
         assert!(shed(&c, source).await, "{source}");
     }
     gets_through(&c, 2).await;
 }
 
-/// Q476 b: a former member's address and an introduced leader's share their places: once these are
-/// taken, both are closed to more. A current member's address takes none of them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn former_and_introduced_addresses_share_their_places() {
-    let c = voter_solo(NEVER).await;
-    c.change(2, |m| m.removed = true);
+/// Introduces a leader at `127.0.0.9`, which has no record here.
+fn introduce(c: &Cluster) {
     let introduced = Cred::new(&c.ca, "m9", OffsetDateTime::now_utc());
     c.introductions.hold(
         Member {
@@ -239,11 +250,55 @@ async fn former_and_introduced_addresses_share_their_places() {
         },
         Instant::now(),
     );
-    let mut held = silent(&c, 2, 3).await;
+}
+
+/// Q476 b: former members' addresses and an introduced leader's share their places: once these are
+/// taken, all are closed to more, also those that hold one alone. A current member's address takes
+/// none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn former_and_introduced_addresses_share_their_places() {
+    let mut c = voter_solo(NEVER).await;
+    c.add(4, Kind::Controller).await;
+    introduce(&c);
+    for former in [2, 3] {
+        c.change(former, |m| m.removed = true);
+    }
+    let mut held = silent(&c, 2, 2).await;
+    held.extend(silent(&c, 3, 1).await);
     held.extend(silent(&c, 9, 1).await);
     assert!(shed(&c, 9).await, "the introduced leader's");
-    assert!(shed(&c, 2).await, "the former member's");
-    held.extend(silent(&c, 3, 4).await);
+    assert!(shed(&c, 3).await, "a former member's");
+    held.extend(silent(&c, 4, 4).await);
+}
+
+/// One address holds at most [`MAX_HANDSHAKES_SHARED_PER_ADDRESS`] of the shared places: a host at
+/// a former member's leaves the others to an introduced leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_address_takes_only_its_part_of_the_shared_places() {
+    let c = voter_solo(NEVER).await;
+    introduce(&c);
+    c.change(2, |m| m.removed = true);
+    let mut held = silent(&c, 2, MAX_HANDSHAKES_SHARED_PER_ADDRESS).await;
+    assert!(shed(&c, 2).await);
+    held.extend(silent(&c, 9, MAX_HANDSHAKES_SHARED_PER_ADDRESS).await);
+}
+
+/// The shared places are given back when their handshakes end, failed or done: two former members
+/// hear their refusal, each on more new connections than it may hold places.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_place_is_given_back() {
+    let c = voter_solo(NEVER).await;
+    for former in [2, 3] {
+        c.change(former, |m| m.removed = true);
+    }
+    let held = [silent(&c, 2, 2).await, silent(&c, 3, 2).await];
+    assert!(shed(&c, 2).await && shed(&c, 3).await);
+    drop(held);
+    let removed = Refusal::Removed.to_string();
+    for _ in 0..=MAX_HANDSHAKES_SHARED {
+        hears(&c, 2, &removed).await;
+        hears(&c, 3, &removed).await;
+    }
 }
 
 /// A place is the one its connection took: a member removed during its handshakes keeps them open,
@@ -253,8 +308,11 @@ async fn former_and_introduced_addresses_share_their_places() {
 async fn an_address_that_changes_during_its_handshakes_keeps_their_places() {
     let c = voter_solo(NEVER).await;
     let mut as_member = silent(&c, 2, 4).await;
-    c.change(2, |m| m.removed = true);
-    let mut as_former = silent(&c, 2, 4).await;
+    for former in [2, 3] {
+        c.change(former, |m| m.removed = true);
+    }
+    let mut as_former = silent(&c, 2, 2).await;
+    as_former.extend(silent(&c, 3, 2).await);
     assert!(shed(&c, 2).await, "the shared places are taken");
     for s in as_member.iter_mut().chain(&mut as_former) {
         assert!(!closed(s, Duration::from_millis(50)).await, "cut");

@@ -75,7 +75,12 @@ fn the_bounds_are_pinned() {
     assert_eq!(SNAPSHOT_IDLE, Duration::from_secs(10));
     assert_eq!(MIN_SNAPSHOT_RATE, 4 << 20);
     assert_eq!(MAX_HANDSHAKES_SHARED, 4);
+    assert_eq!(MAX_HANDSHAKES_SHARED_PER_ADDRESS, 2);
     assert_eq!(Limits::DEFAULT.handshakes_shared, MAX_HANDSHAKES_SHARED);
+    assert_eq!(
+        Limits::DEFAULT.handshakes_shared_per_address,
+        MAX_HANDSHAKES_SHARED_PER_ADDRESS
+    );
     assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
     assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(10));
     assert_eq!(MAX_IN_FLIGHT_PER_MEMBER, 8);
