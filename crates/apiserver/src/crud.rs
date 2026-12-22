@@ -127,6 +127,25 @@ impl<S> Update<S> {
     }
 }
 
+/// What the check of a new spec answers of the object's status ([`Kind::update_writing`]).
+pub(crate) trait StatusAfter<So> {
+    fn set(self, status: &mut So);
+}
+
+/// It stays as it is.
+impl<So> StatusAfter<So> for () {
+    fn set(self, _: &mut So) {}
+}
+
+/// It becomes this.
+pub(crate) struct NewStatus<So>(pub(crate) So);
+
+impl<So> StatusAfter<So> for NewStatus<So> {
+    fn set(self, status: &mut So) {
+        *status = self.0;
+    }
+}
+
 /// Where a kind of object lives.
 pub(crate) struct Kind {
     pub(crate) keyspace: &'static str,
@@ -393,12 +412,13 @@ impl Kind {
     }
 
     /// [`Kind::update`] with its own read and write. `read` decodes the value found, on every
-    /// attempt, and may refuse it, before anything is answered from it. `write`, given the key, the
+    /// attempt, and may refuse it, before anything is answered from it. `check` may answer the
+    /// status that comes with the new spec ([`StatusAfter`]). `write`, given the key, the
     /// new value and the revision read, writes the value only if the key is still at that revision
     /// (a compare-and-swap, or a store transaction with that condition among others), and answers
     /// what the store answered, `PreconditionFailed` for "changed: read again" (tried again as the
     /// plain write is), or an error that is the request's answer.
-    pub(crate) async fn update_writing<S, So, F, W>(
+    pub(crate) async fn update_writing<S, So, A, F, W>(
         &self,
         st: &AppState,
         (scope, n): (&Scope, &Name),
@@ -410,7 +430,8 @@ impl Kind {
     where
         S: Serialize + DeserializeOwned + PartialEq + Clone,
         So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
-        F: Future<Output = Result<(), ApiError>>,
+        A: StatusAfter<So>,
+        F: Future<Output = Result<A, ApiError>>,
         W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
     {
         let key = self.key(scope, n)?;
@@ -440,7 +461,8 @@ impl Kind {
             if let Some(spec) = &upd.spec
                 && *spec != old.spec
             {
-                check(old.clone(), spec.clone()).await?;
+                let after = check(old.clone(), spec.clone()).await?;
+                after.set(&mut new.status);
                 new.spec = spec.clone();
                 new.metadata.generation += 1;
             }

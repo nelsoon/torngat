@@ -7896,6 +7896,58 @@ async fn a_tenancy_change_is_logged_with_its_uid() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Every write of an identity provider logs its path with its uid and the administrator key's name,
+/// and of a change whether it leaves the provider disabled; never a text of the request. A refused
+/// one logs no such line. On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_change_of_an_identity_provider_is_logged() {
+    let e = env().await;
+    let logs = LogCapture::start();
+    let corp = "/v1/orgs/acme/identityProviders/corp";
+    let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
+    let spec = |disabled: bool| {
+        json!({"spec": {"issuer": "https://secret.example", "audiences": ["Secret"],
+                        "disabled": disabled}})
+    };
+    let mut uid = String::new();
+    for (method, uri, body, want) in [
+        ("POST", new, Some(spec(false)), StatusCode::OK),
+        ("POST", new, Some(spec(false)), StatusCode::CONFLICT),
+        ("DELETE", corp, None, StatusCode::BAD_REQUEST),
+        (
+            "PATCH",
+            corp,
+            Some(json!({"labels": {"a": "secret"}})),
+            StatusCode::OK,
+        ),
+        ("PATCH", corp, Some(spec(true)), StatusCode::OK),
+        (
+            "PATCH",
+            corp,
+            Some(spec(false)),
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        ("DELETE", corp, None, StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let (s, v) = call(&e.app, method, uri, body, true).await;
+        assert_eq!(s, want, "{method} {uri}: {v}");
+        if let Some(made) = v["metadata"]["uid"].as_str() {
+            uid = made.to_owned();
+        }
+    }
+    let log = logs.text();
+    let at = |l: &str| l.find("identity provider").map(|at| l[at..].to_owned());
+    let lines: Vec<String> = log.lines().filter_map(at).collect();
+    let object = format!("object=orgs/acme/identityProviders/corp uid={uid} by_name=test");
+    let want = ["created", "changed", "changed, disabled"];
+    assert_eq!(
+        lines,
+        want.map(|w| format!("identity provider {w} {object}"))
+    );
+    assert!(!log.to_lowercase().contains("secret"), "{log}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// #174, first half: the log lines of a change of a node's target host version, of its role
 /// `compute`, and of the end of a role removal's wait name the administrator key that made it
 /// (`by_name`, its label in the store). The host target's line, which named no key before, gets the

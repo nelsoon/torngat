@@ -477,8 +477,8 @@ impl Routes {
 pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::{
-        admin_keys, backup, console, images, join_tokens, members, networks, registrations,
-        removals, settings, storage, tenancy,
+        admin_keys, backup, console, identity_providers, images, join_tokens, members, networks,
+        registrations, removals, settings, storage, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -516,6 +516,8 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     const NETWORK: &str = "/v1/orgs/{org}/projects/{project}/networks/{network}";
     const ORGANIZATIONS: &str = "/v1/platform/organizations";
     const ORGANIZATION: &str = "/v1/orgs/{org}";
+    const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
+    const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
@@ -1168,6 +1170,41 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        IDENTITY_PROVIDERS,
+        Reads,
+        organization(IamProvidersList),
+        identity_providers::list_identity_providers,
+    )
+    .add(
+        Post,
+        IDENTITY_PROVIDERS,
+        Writes,
+        organization(IamProvidersCreate),
+        identity_providers::create_identity_provider,
+    )
+    .add(
+        Get,
+        IDENTITY_PROVIDER,
+        Reads,
+        organization(IamProvidersGet),
+        identity_providers::get_identity_provider,
+    )
+    .add(
+        Patch,
+        IDENTITY_PROVIDER,
+        Writes,
+        organization(IamProvidersUpdate),
+        identity_providers::update_identity_provider,
+    )
+    .add(
+        Delete,
+        IDENTITY_PROVIDER,
+        Writes,
+        organization(IamProvidersDelete),
+        identity_providers::delete_identity_provider,
+    )
+    .add(
+        Get,
         PROJECTS,
         Reads,
         organization(TenancyProjectsList),
@@ -1389,8 +1426,12 @@ mod tests {
                 .collect();
             let want = if r.path.starts_with("/v1/platform/") {
                 Scope::Platform
-            } else if r.path == "/v1/orgs/{org}" || r.path == "/v1/orgs/{org}/projects" {
-                // The organization itself, and the collection of its projects.
+            } else if r.path == "/v1/orgs/{org}"
+                || r.path == "/v1/orgs/{org}/projects"
+                || r.path == "/v1/orgs/{org}/identityProviders"
+                || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
+            {
+                // The organization itself, the collection of its projects, its identity providers.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -1534,6 +1575,11 @@ POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
 GET /v1/orgs/{org} tenancy.organizations.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
+GET /v1/orgs/{org}/identityProviders iam.providers.list
+POST /v1/orgs/{org}/identityProviders iam.providers.create
+GET /v1/orgs/{org}/identityProviders/{provider} iam.providers.get
+PATCH /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
+DELETE /v1/orgs/{org}/identityProviders/{provider} iam.providers.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get

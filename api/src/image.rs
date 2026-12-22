@@ -68,28 +68,41 @@ pub struct ImageSource {
     pub checksum: Checksum,
 }
 
+/// The host of `url`, an https one, and the port if it names one: what follows the last colon that is
+/// not an IPv6 literal's own.
+fn host_and_port(url: &str) -> Option<(&str, Option<&str>)> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    Some(match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, Some(port)),
+        _ => (authority, None),
+    })
+}
+
 /// Whether `url` is an absolute https URL with a host, and nothing that would be a secret
 /// (credentials) or that a server never sees (a fragment). The node parses it again and checks
 /// where it leads.
 pub fn valid_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    let Some((host, port)) = host_and_port(url) else {
         return false;
     };
     if url.len() > MAX_URL_LEN || !url.bytes().all(|b| b.is_ascii_graphic()) || url.contains('#') {
         return false;
     }
-    let authority = rest.split(['/', '?']).next().unwrap_or_default();
-    let host = match authority.rsplit_once(':') {
-        // An IPv6 literal has colons of its own.
-        Some((h, port)) if !port.contains(']') => {
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-            h
-        }
-        _ => authority,
+    let number = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    !host.is_empty() && !host.contains(['@', '%']) && port.is_none_or(number)
+}
+
+/// Whether `url` can be the address of an identity provider's document: a [`valid_url`] whose host
+/// is alone or with port 443, so that no fetch is aimed at another service (the platform's own API
+/// among them).
+pub fn valid_provider_url(url: &str) -> bool {
+    let of_provider = |(host, port): (&str, Option<&str>)| {
+        // Of two ports, another parser could take the first.
+        let one = !host.contains(':') || (host.starts_with('[') && host.ends_with(']'));
+        one && matches!(port, None | Some("443"))
     };
-    !host.is_empty() && !authority.contains('@') && !host.contains('%')
+    valid_url(url) && host_and_port(url).is_some_and(of_provider)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

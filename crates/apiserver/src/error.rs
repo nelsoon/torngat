@@ -25,6 +25,11 @@ pub enum ApiError {
     /// kept. Nothing was judged or counted.
     #[error("too many requests from this address are being authenticated at once: retry")]
     TooManyInFlight,
+    /// A change that may be made so many times in a time, before that time is over (an identity
+    /// provider's keys thrown away, #557): `429` with `Retry-After`, the seconds left. Nothing was
+    /// done.
+    #[error("{why}: retry in {wait} s")]
+    TooSoon { why: String, wait: u64 },
     #[error("{0} not found")]
     NotFound(String),
     #[error("{0} already exists")]
@@ -73,7 +78,7 @@ impl ApiError {
         match self {
             ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
-            ApiError::TooManyRefusals | ApiError::TooManyInFlight => {
+            ApiError::TooManyRefusals | ApiError::TooManyInFlight | ApiError::TooSoon { .. } => {
                 (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
             }
             ApiError::PermissionDenied { .. } => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
@@ -200,6 +205,10 @@ impl IntoResponse for ApiError {
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from_static(RETRY_AFTER),
             );
+        }
+        if let ApiError::TooSoon { wait, .. } = self {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, wait.into());
         }
         resp
     }

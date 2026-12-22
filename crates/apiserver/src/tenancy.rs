@@ -38,7 +38,7 @@ use crate::handlers::{
 use crate::revision::etag;
 use crate::{ApiError, AppState};
 
-type Body<T> = Result<Json<T>, JsonRejection>;
+pub(crate) type Body<T> = Result<Json<T>, JsonRejection>;
 
 const ORGANIZATIONS: Kind = Kind {
     keyspace: "tenancy",
@@ -60,7 +60,7 @@ impl From<TenancyError> for ApiError {
 // ---------- the state key ----------
 
 /// The path of an organization or a project, for messages and the log.
-fn path(of: &Scope) -> String {
+pub(crate) fn path(of: &Scope) -> String {
     of.segments().join("/")
 }
 
@@ -90,7 +90,7 @@ fn state_key(of: &Scope) -> Result<Key, ApiError> {
 
 /// A value of this keyspace that cannot be read, or that does not agree with the one beside it:
 /// `503`, the reason in the log. Never taken for absent, which would make the name free.
-fn unreadable(of: &str, why: impl std::fmt::Display) -> ApiError {
+pub(crate) fn unreadable(of: &str, why: impl std::fmt::Display) -> ApiError {
     tracing::error!(object = of, error = %why, "a stored tenancy record cannot be used");
     ApiError::Unavailable
 }
@@ -191,6 +191,29 @@ pub(crate) async fn transact_within(
         }
     }
     Err(changed(&within.of))
+}
+
+/// Writes `value` over what `key` held at `revision`, as [`transact_within`] does; the answer is a
+/// plain compare-and-swap's, `PreconditionFailed` when the key changed.
+pub(crate) async fn put_within(
+    st: &AppState,
+    within: Resolved,
+    key: Key,
+    value: Vec<u8>,
+    revision: u64,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    let read = Condition::Revision {
+        key: key.clone(),
+        revision,
+    };
+    let put = Operation::Put { key, value };
+    let done = transact_within(st, within, vec![read], vec![put]).await?;
+    Ok(done.map_err(|e| match e {
+        StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
+            current: failed.first().and_then(|f| f.current),
+        },
+        e => e,
+    }))
 }
 
 // ---------- what both kinds share ----------
@@ -361,9 +384,21 @@ fn log_write(
     change: &'static str,
     done: &Result<u64, StoreError>,
 ) {
-    let (object, by_name) = (path(of), by.name());
+    log_change(by, "tenancy object", &path(of), uid, change, done);
+}
+
+/// [`log_write`] of any `kind` of object, `object` its path.
+pub(crate) fn log_change(
+    by: &Principal,
+    kind: &str,
+    object: &str,
+    uid: Uuid,
+    change: &str,
+    done: &Result<u64, StoreError>,
+) {
+    let by_name = by.name();
     match done {
-        Ok(_) => tracing::info!(%object, %uid, %by_name, "tenancy object {change}"),
+        Ok(_) => tracing::info!(%object, %uid, %by_name, "{kind} {change}"),
         Err(
             StoreError::ConditionFailed { .. }
             | StoreError::PreconditionFailed { .. }
@@ -374,7 +409,7 @@ fn log_write(
         ) => {}
         // Any other, `NotLeader` too: a leader that lost its place may have proposed the write.
         Err(_) => tracing::warn!(%object, %uid, %by_name,
-            "tenancy object not known to be {change}"),
+            "{kind} not known to be {change}"),
     }
 }
 
@@ -428,19 +463,9 @@ where
     let of = &within.of;
     let (kind, scope, n) = record_of(of)?;
     let write = async |key: Key, value: Vec<u8>, revision: u64| {
-        let read = Condition::Revision {
-            key: key.clone(),
-            revision,
-        };
-        let put = Operation::Put { key, value };
-        let done = transact_within(st, within.clone(), vec![read], vec![put]).await?;
+        let done = put_within(st, within.clone(), key, value, revision).await?;
         log_write(by, of, within.uid, "changed", &done);
-        Ok(done.map_err(|e| match e {
-            StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
-                current: failed.first().and_then(|f| f.current),
-            },
-            e => e,
-        }))
+        Ok(done)
     };
     let read = |v| {
         let old: Object<S, So> = decode_record(st, of, v)?;
@@ -471,7 +496,7 @@ where
 
 // ---------- organizations ----------
 
-fn organization(org: &str) -> Result<Scope, ApiError> {
+pub(crate) fn organization(org: &str) -> Result<Scope, ApiError> {
     Ok(Scope::Organization {
         org: name("organization", org)?,
     })

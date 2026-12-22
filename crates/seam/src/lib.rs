@@ -211,9 +211,14 @@ impl List {
 /// step from its own pin (`takes_a_removal_step`), and the node index puts the leader's pinned
 /// peer key (the SHA-256 of its public key, not a secret) in the instruction a joining member
 /// gets.
+///
+/// Of `iam`, organizations' identity providers and what is left of deleted ones (#557), here and in
+/// [`SERVING_WRITES`]: nothing of the platform's own (`iam/platform`).
 pub const SERVING_READS: List = List {
     allowed: &[
         "compute",
+        "iam/gone/orgs",
+        "iam/orgs",
         "images",
         "network",
         "ops",
@@ -247,6 +252,8 @@ pub const SERVING_READS: List = List {
 pub const SERVING_WRITES: List = List {
     allowed: &[
         "compute",
+        "iam/gone/orgs",
+        "iam/orgs",
         "images",
         "network",
         "ops",

@@ -14,7 +14,8 @@ use hyper::{StatusCode, Uri, header};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use tokio::time::timeout;
-use torngat_api::image::valid_url;
+use torngat_api::identity::valid_issuer;
+use torngat_api::image::valid_provider_url;
 use torngat_fetch::{Dial, Names, Reach, client_config, system_roots};
 
 use crate::json::Object;
@@ -136,18 +137,18 @@ fn trusting(ca: &str) -> Option<Arc<rustls::ClientConfig>> {
     client_config(roots).ok()
 }
 
-/// `url`, if a provider may be fetched there: `https`, no credentials, and the host alone or with
-/// port 443, so that no fetch is aimed at another service (the platform's own API among them).
+/// `url`, if a provider may be fetched there ([`valid_provider_url`]). Its port is looked at again
+/// as this parser reads it, whose reading is what is dialled.
 fn address(url: &str) -> Option<Uri> {
-    let uri: Uri = url.parse().ok().filter(|_| valid_url(url))?;
-    let (host, authority) = (uri.host()?, uri.authority()?.as_str());
-    let port = authority.strip_prefix(host)?;
-    matches!(port, "" | ":443").then_some(uri)
+    let uri: Uri = url.parse().ok().filter(|_| valid_provider_url(url))?;
+    matches!(uri.port_u16(), None | Some(443)).then_some(uri)
 }
 
 /// Where the discovery document of `issuer` is.
 fn discovery(issuer: &str) -> Option<Uri> {
-    address(issuer).filter(|uri| uri.query().is_none())?;
+    if !valid_issuer(issuer) {
+        return None;
+    }
     let issuer = issuer.strip_suffix('/').unwrap_or(issuer);
     address(&format!("{issuer}/.well-known/openid-configuration"))
 }

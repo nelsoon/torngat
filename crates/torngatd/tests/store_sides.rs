@@ -664,6 +664,8 @@ const KEYLESS: &[(&str, &str, &str)] = &[
 /// pins, never the whole prefix (no recovery record).
 const SERVING_READS: &[&str] = &[
     "compute",
+    "iam/gone/orgs",
+    "iam/orgs",
     "images",
     "network",
     "ops",
@@ -700,6 +702,8 @@ const SERVING_READS: &[&str] = &[
 /// `keys/` and no identity (`Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove`).
 const SERVING_WRITES: &[&str] = &[
     "compute",
+    "iam/gone/orgs",
+    "iam/orgs",
     "images",
     "network",
     "ops",
@@ -751,7 +755,7 @@ const SCHEDULING_WRITES: &[&str] = &[
 ];
 
 const KEYSPACES: &[&str] = &[
-    "compute", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
+    "compute", "iam", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
 ];
 
 /// What a store call does: whether it writes (takes a `Precondition` or a `Transaction`: a
