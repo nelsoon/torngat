@@ -62,6 +62,23 @@ impl std::fmt::Display for FileArg {
     }
 }
 
+/// Said by `torngat api` for an answer that is not text; it shows none of it.
+pub const NOT_TEXT: &str = "the answer is not text: not shown, and nothing was written. `torngat \
+     backup save <file>` saves a backup; `torngat instance console <name>` shows console output";
+
+/// Whether an answer of this `Content-Type` is text; one without it is judged by its bytes.
+pub fn is_text_type(content_type: Option<&str>) -> bool {
+    content_type.is_none_or(|t| {
+        let t = t.split(';').next().unwrap_or(t).trim().to_ascii_lowercase();
+        t.starts_with("text/") || t == "application/json" || t.ends_with("+json")
+    })
+}
+
+/// Whether `bytes` are text: UTF-8 without a NUL.
+pub fn is_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
 /// Text that is safe to show on a terminal: ASCII control characters become `^X` (`\n` and `\t`
 /// stay, `\r` is dropped), and other hidden characters (C1 controls, bidi overrides, zero-width,
 /// line separators, tags) become `\u{XXXX}`. What a guest or a server wrote must not be able to drive
