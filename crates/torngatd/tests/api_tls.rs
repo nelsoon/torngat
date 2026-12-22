@@ -232,6 +232,10 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     let tls = common::serving(&a).join("tls");
     // `init` makes none: they are the serving program's (#144 S2-6e).
     assert!(!tls.exists() && !pki.join("api.pem").exists());
+    // The certificate a leader issued this node before it ran the services goes at the first
+    // "serving" the controller program hears: what shows below that it heard none.
+    let issued = common::ctl(&a).join("member/controller.pem");
+    std::fs::write(&issued, "issued by a leader").unwrap();
 
     let (api, api_tls) = (free(), free());
     let r = Running(run(&a, &api, &api_tls));
@@ -273,13 +277,20 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         "plain HTTP answered on loopback"
     );
     assert!(tls.join("api.pem").exists() && tls.join("api.key").exists());
+    let end = Instant::now() + Duration::from_secs(20);
+    while issued.exists() {
+        assert!(Instant::now() < end, "never taken as serving");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     drop(r);
 
     // Half a pair: refused, naming both files, and nothing served. (#144 S2-6e: the serving
     // program refuses and ends with a failure, for its unit to start it again; the agent and the
     // controller program run on. The programs are run here as their units run them, beside an
-    // agent that leaves them to the test.)
+    // agent that leaves them to the test.) Its controller program never takes it as serving.
     std::fs::remove_file(tls.join("api.key")).unwrap();
+    std::fs::write(&issued, "issued by a leader").unwrap();
+    let log = dir.path().join("controller.log");
     let (api, api_tls, control) = (free(), free(), free());
     let seam = common::ctl(&a).with_extension("seam");
     let mut agent = Running(
@@ -307,7 +318,7 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
             .arg("--seam-dir")
             .arg(&seam)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
     );
@@ -356,6 +367,14 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         "{err}"
     );
     assert!(!tls.join("api.key").exists());
+    // The state's call ended with its program: what it said has come by now.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(issued.exists(), "taken as serving with half a pair");
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !log.is_empty() && !log.contains("the serving program serves"),
+        "{log}"
+    );
 }
 
 /// The two listeners are the right way round: `--api-tls` is the network listener, which limits

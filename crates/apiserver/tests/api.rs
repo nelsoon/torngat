@@ -2,8 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -7061,19 +7061,21 @@ async fn boot_checks_are_shown_to_administrators_only() {
     e.store.shutdown().await.unwrap();
 }
 
-/// What this thread logs, as text, while the guard lives (#248). The request runs inline in the
-/// test's own task, so a thread-local subscriber sees what the handler logs.
-struct LogCapture {
-    buf: Arc<Mutex<Vec<u8>>>,
-    _guard: tracing::subscriber::DefaultGuard,
+thread_local! {
+    /// What this thread logged since its [`LogCapture`] started; `None`: not capturing.
+    static CAPTURED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[derive(Clone)]
-struct LogBuf(Arc<Mutex<Vec<u8>>>);
+/// The log's writer: to this thread's capture, if it captures; else nowhere.
+struct ThisThread;
 
-impl std::io::Write for LogBuf {
+impl std::io::Write for ThisThread {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
+        CAPTURED.with_borrow_mut(|c| {
+            if let Some(c) = c {
+                c.extend_from_slice(b);
+            }
+        });
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -7081,22 +7083,39 @@ impl std::io::Write for LogBuf {
     }
 }
 
+/// What this thread logs, as text, while this lives (#248). The request runs inline in the test's
+/// own task, so this thread's capture holds what the handler logs.
+///
+/// Through one subscriber for the whole program, set at the first capture: with one of this thread
+/// alone, a callsite another test's thread reached first meanwhile was cached as of no interest,
+/// and the line was lost (#139). The interest of each callsite is computed again once it is set,
+/// for one reached while it was being set.
+struct LogCapture;
+
 impl LogCapture {
     fn start() -> Self {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let writer = LogBuf(buf.clone());
-        let guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
+        static SET: std::sync::Once = std::sync::Once::new();
+        SET.call_once(|| {
+            let all = tracing_subscriber::fmt()
                 .with_ansi(false)
                 .with_max_level(tracing::Level::INFO)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
-        Self { buf, _guard: guard }
+                .with_writer(|| ThisThread)
+                .finish();
+            tracing::subscriber::set_global_default(all).unwrap();
+            tracing::callsite::rebuild_interest_cache();
+        });
+        CAPTURED.set(Some(Vec::new()));
+        Self
     }
 
     fn text(&self) -> String {
-        String::from_utf8(self.buf.lock().unwrap().clone()).unwrap()
+        CAPTURED.with_borrow(|c| String::from_utf8(c.clone().unwrap()).unwrap())
+    }
+}
+
+impl Drop for LogCapture {
+    fn drop(&mut self) {
+        CAPTURED.set(None);
     }
 }
 

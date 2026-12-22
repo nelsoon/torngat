@@ -694,22 +694,35 @@ fn node_name(raw: &str) -> Res<Name> {
     Name::new(raw).map_err(|e| format!("invalid node name {raw:?}: {e}").into())
 }
 
-/// Holds `data`, the node's state directory, for as long as the file returned is open: an
+/// A directory held by [`hold`], let go when dropped. Unlocked, not only closed: a process started
+/// by another thread holds a copy of the descriptor, and the `flock` with it, until it executes its
+/// program, so a directory only closed could still be found busy just after (#139).
+#[derive(Debug)]
+struct Held(std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Nothing to do on an error: the close lets it go.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Holds `data`, the node's state directory, for as long as the [`Held`] returned lives: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
 /// with the process), the node halves of the offline commands ([`offline::node_half`]) take before
 /// they read or change anything, and `join`, `init` and `restore` before they make or write a key
 /// (#227, through [`hold_fresh`]); the controller program and the controller halves take the
 /// controller's directory the same way ([`hold_controller_dir`]). Refused with [`Busy`] while
 /// another process holds it, as [`hold`] and [`hold_fresh`] are.
-fn hold_state(data: &Path) -> Res<std::fs::File> {
+fn hold_state(data: &Path) -> Res<Held> {
     hold(data, STOP_FIRST)
 }
 
 /// [`hold_state`], refused with a [`Busy`] that says `busy`.
-fn hold(data: &Path, busy: &'static str) -> Res<std::fs::File> {
+fn hold(data: &Path, busy: &'static str) -> Res<Held> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
     match dir.try_lock() {
-        Ok(()) => Ok(dir),
+        Ok(()) => Ok(Held(dir)),
         Err(std::fs::TryLockError::WouldBlock) => Err(Box::new(Busy(data.to_path_buf(), busy))),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", data.display()).into()),
     }
@@ -718,7 +731,7 @@ fn hold(data: &Path, busy: &'static str) -> Res<std::fs::File> {
 /// [`hold`], then `fresh` (the command's check for a node already there) again under it: a
 /// `join`, `init` or `restore` may have set up the node between the command's first check and
 /// the lock (#227). The directory is let go when `fresh` refuses.
-fn hold_fresh(data: &Path, busy: &'static str, fresh: fn(&Path) -> Res<()>) -> Res<std::fs::File> {
+fn hold_fresh(data: &Path, busy: &'static str, fresh: fn(&Path) -> Res<()>) -> Res<Held> {
     let held = hold(data, busy)?;
     #[cfg(test)]
     if let Some(meanwhile) = tests::SET_UP_MEANWHILE.take() {
@@ -745,7 +758,7 @@ fn fresh_node_or_busy(data: &Path) -> Res<()> {
 }
 
 /// [`hold`] for the controller program's directory ([`controller_dir`]), which no join takes.
-fn hold_controller_dir(cdata: &Path) -> Res<std::fs::File> {
+fn hold_controller_dir(cdata: &Path) -> Res<Held> {
     hold(cdata, STOP_CONTROLLER)
 }
 
@@ -2403,6 +2416,7 @@ async fn run_void(
                 }),
             )
         };
+        certs::finish(&pki, ServerRole::Controller, &asker, now).await?;
         let cert =
             certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?;
         let tls = torngat_controller::TlsConfig {
@@ -3012,10 +3026,11 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 
 /// How long the controller program's stop (and the agent's, which shares it) may take before
 /// `torngatd` ends anyway. Its bounded parts: the seam's servers' `CALL_WITHIN` (30 s, #144
-/// S2-6d), then the store's two waits (for its files' holders to let go,
-/// `torngat_store::RELEASE_TIMEOUT`, then for their close, `CLOSE_TIMEOUT`: 60 s together), 90 s.
+/// S2-6d) and the second after which they cut a connection without a call, then the store's two
+/// waits (for its files' holders to let go, `torngat_store::RELEASE_TIMEOUT`, then for their
+/// close, `CLOSE_TIMEOUT`: 60 s together), 91 s.
 /// `systemctl stop torngat-controller`, which the agent's own stop may be waiting for, first waits
-/// for the serving program (its unit's `TimeoutStopSec=`, 8 s, #144 S2-6e): 98 s. The rest is the
+/// for the serving program (its unit's `TimeoutStopSec=`, 8 s, #144 S2-6e): 99 s. The rest is the
 /// room for what has no bound of its own: the peer listener's graceful close, Raft's stop (a disk
 /// frozen in one of its storage calls holds it) and running volume formats (seconds). So the store
 /// reports a slow close itself rather than being cut short by this limit (issue 397). Within the
@@ -3538,6 +3553,19 @@ mod tests {
     /// [`hold_fresh`].
     pub(crate) fn set_up_ran() -> bool {
         SET_UP_MEANWHILE.with_borrow(Option::is_none)
+    }
+
+    /// #139: a directory let go is free at once, also while another copy of its descriptor is open,
+    /// as a process just started by another thread has until it executes its program.
+    #[test]
+    fn a_directory_let_go_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = hold_state(dir.path()).unwrap();
+        let copy = held.0.try_clone().unwrap();
+        assert!(hold_state(dir.path()).is_err(), "held");
+        drop(held);
+        drop(hold_state(dir.path()).unwrap());
+        drop(copy);
     }
 
     /// [`hold_fresh`] on a half-set-up directory (`identity/` and no `node.json`), which a check
@@ -4469,6 +4497,8 @@ mod tests {
         assert!(torngat_controller::STOP_GRACE < serve::STOP_LIMIT);
         assert!(serve::STOP_LIMIT + torngat_controller::STOP_GRACE < serving);
         assert!(serving + parts < STOP_LIMIT, "{serving:?} and {parts:?}");
+        // What the texts say (the constant's, docs/ARCHITECTURE.md, docs/SECURITY-NOTES.md).
+        assert_eq!(serving + parts, Duration::from_secs(99));
         for unit in [
             include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service"),
             include_str!(
@@ -5324,6 +5354,8 @@ mod tests {
         let handle = at("let seam = Seam::connected(client.clone());");
         let joins = at("let joins = torngat_controller::JoinService::new(seam);");
         let served = at("torngat_controller::serve_join(joins,");
+        // The passes to the leader leave from this member's address as it is known at each one.
+        assert!(serving.contains(".from(move || ours.own_address(&asked)"));
         assert!(handle < joins && joins < served);
         assert_eq!(serve.matches("JoinService::new(").count(), 1);
         assert!(
@@ -5352,6 +5384,16 @@ mod tests {
         ];
         assert!(loads.iter().all(|l| asker < *l));
         assert_eq!(services.matches("load_or_issue(").count(), 2);
+        // S6-N3: it says that it serves only with both pairs loaded and its listeners open.
+        let says = at("client.report_serving(");
+        for opened in [
+            at("api_listeners((at.api, at.api_tls),"),
+            at("torngat_controller::tls::listen(at.control,"),
+            at("torngat_controller::tls::listen(at.join,"),
+        ] {
+            assert!(loads.iter().all(|l| *l < opened) && opened < says);
+        }
+        assert_eq!(code.matches("report_serving(").count(), 1);
         assert!(services.contains("asker,"), "the renewer asks the same way");
         assert_eq!(services.matches("Asker::").count(), 1);
         // The controller program asks none but the pointing endpoint's (`run_void`).
@@ -5398,7 +5440,7 @@ mod tests {
         let at = |s: &str| services.find(s).expect(s);
         let temporary = at("let uploads = uploads(data).await?;");
         let source = at("current.read_from(");
-        let listeners = at("api_listener(");
+        let listeners = at("api_listeners(");
         let runs = at("torngat_controller::uploads::run(swept, uploads, every).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
         assert!(services.contains("let every = torngat_controller::uploads::UPLOADS_EVERY;"));

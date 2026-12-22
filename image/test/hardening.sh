@@ -281,12 +281,15 @@ scenario_memory() {
 }
 
 # N8: which long-running processes hold a capability that reads another's memory or files.
-# Skipped: kernel threads (PPid 2), the test's own login (user.slice, limit 3), processes that end
-# while read. The list (lab-only default), each with its reason in SECURITY-NOTES N8.
+# Skipped: kernel threads (PPid 2), root logins (user.slice, limit 3), the shell this check runs in
+# (the image has no pam_systemd, so its SSH session stays in ssh.service; another login there is
+# reported), processes that end while read. The list (lab-only default), each with its reason in
+# SECURITY-NOTES N8. Real paths: /proc/PID/exe never names a link.
 allowed_exe=" /usr/lib/systemd/systemd /usr/lib/systemd/systemd-journald /usr/lib/systemd/systemd-udevd
   /usr/bin/udevadm /usr/lib/systemd/systemd-logind /usr/sbin/sshd /usr/lib/openssh/sshd-session
-  /usr/sbin/agetty /usr/sbin/ovs-vswitchd /usr/sbin/ovsdb-server /usr/sbin/dmeventd /usr/sbin/mdadm
-  /usr/sbin/zed "
+  /usr/sbin/agetty /usr/lib/openvswitch-switch/ovs-vswitchd /usr/sbin/ovsdb-server
+  /usr/sbin/dmeventd /usr/sbin/mdadm /usr/sbin/zed "
+allowed_exe=${allowed_exe//$'\n'/ } # the match below wants a space on both sides of each name
 # A process the system manager forked and has not yet made the program it starts: its exe is
 # systemd-executor for an instant. One still that a second later is not tolerated.
 executor=/usr/lib/systemd/systemd-executor
@@ -313,6 +316,7 @@ scenario_inventory() {
   # CAP_DAC_OVERRIDE 1, CAP_DAC_READ_SEARCH 2, CAP_SYS_MODULE 16, CAP_SYS_PTRACE 19.
   out=$(guest 'for s in /proc/[0-9]*/status; do
       p=${s%/status}; p=${p#/proc/}
+      [ "$p" != "$$" ] || continue
       st=$(cat "$s" 2>/dev/null) || continue
       [ "$(sed -n "s/^PPid:[[:space:]]*//p" <<<"$st")" != 2 ] && [ "$p" != 2 ] || continue
       grep -q "/user.slice/" "/proc/$p/cgroup" 2>/dev/null && continue

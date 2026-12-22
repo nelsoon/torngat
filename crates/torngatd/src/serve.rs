@@ -32,8 +32,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
-use torngat_apiserver::{AppState, Listener, Runs, serve_tls};
-use torngat_controller::{CertSlot, Heard, Liveness, Sched, Serving};
+use torngat_apiserver::{AppState, Listener, Runs, serve_tls_until};
+use torngat_controller::{CertSlot, Heard, Liveness, STOP_GRACE, Sched, Serving, Stop};
 use torngat_members::leader::{Current, Leader};
 use torngat_pki::ServerRole;
 use torngat_seam::client::{Client, Config, ConnectError, Ended, Fault};
@@ -45,8 +45,8 @@ use crate::seam_sockets::{SCHEDULE, SEAM_DIR, SERVE, SERVING_USER};
 use crate::standby_api::{At, Certs, Failure, Files, LISTEN_RETRY};
 use crate::{Addresses, Res, certs, standby_api};
 
-/// How long its stop may take before it ends anyway: the control and join endpoints give their
-/// calls in progress `STOP_GRACE` (1 s). Its unit's `TimeoutStopSec=` is past it and, with the
+/// How long its stop may take before it ends anyway: the API's listeners and the control and join
+/// endpoints give their requests in progress `STOP_GRACE` (1 s), at the same time. Its unit's `TimeoutStopSec=` is past it and, with the
 /// controller program's own stop, within the agent's (`the_stop_fits_in_the_units_stop_timeout`).
 pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(5);
 
@@ -224,9 +224,9 @@ impl Running {
         ended.unwrap_or_else(|e| format!("a task stopped: {e}"))
     }
 
-    /// Closes the listeners, the control and join endpoints with `STOP_GRACE` for their calls in
-    /// progress, and waits for them.
-    async fn stop(mut self) {
+    /// Closes the listeners at once, with `STOP_GRACE` for the requests and calls in progress, and
+    /// waits for them.
+    pub(crate) async fn stop(mut self) {
         let _ = self.stop.send(true);
         while self.listeners.join_next().await.is_some() {}
     }
@@ -268,7 +268,9 @@ async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client)
     let members = Members::default();
     if let Err(e) = members.read(&client, FIRST_READ).await {
         tracing::warn!(error = %e,
-            "cannot read the member records yet: joins are served here, passed on to no leader");
+            "cannot read the member records yet: until they are read, joins are served here, \
+             passed on to no leader (the listeners' addresses are not checked against this \
+             member's)");
     }
     let own = members.own_address(&client);
     if let Some(warning) = crate::api_tls_warning(at.api_tls, own) {
@@ -285,11 +287,14 @@ async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client)
         .with_uploads(uploads.clone());
     serving.current.read_from(Arc::new(client.clone()));
 
-    // Renewed first if due (or expired); a missing pair is made; half a pair or a bad file stops
-    // the start: the API has no plain HTTP to fall back to.
+    // Renewed first if due (or expired); a missing pair is made, and a key without its
+    // certificate gets one; a certificate without its key or a bad file stops the start: the API
+    // has no plain HTTP to fall back to.
     let now = time::OffsetDateTime::now_utc();
     let asker = certs::Asker::on_handle(seam.clone(), ca_der.clone());
-    certs::finish_api(&tls, &asker, now).await?;
+    for role in [ServerRole::Controller, ServerRole::Api] {
+        certs::finish(&tls, role, &asker, now).await?;
+    }
     let cert = certs::ServerCert::load_or_issue(&tls, ServerRole::Controller, &asker, now).await?;
     let slot = cert.slot()?;
     let api_cert = certs::ServerCert::load_or_issue(&tls, ServerRole::Api, &asker, now).await?;
@@ -318,23 +323,15 @@ async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client)
         backup: torngat_apiserver::Backup::through(seam.clone()),
         runs: Runs::Services,
     };
-    let local_api = api_listener(at.api, api_slot.clone(), state.clone(), Listener::Loopback)?;
-    let network_api = api_listener(at.api_tls, api_slot.clone(), state, Listener::Network)?;
+    let (stop, stopped) = Stop::new();
+    let api = api_listeners((at.api, at.api_tls), &api_slot, &state, &stopped)?;
     let control = torngat_controller::tls::listen(at.control, torngat_controller::CONTROL_BACKLOG)?;
     let join =
         torngat_controller::tls::listen(at.join, torngat_controller::join_service::JOIN_BACKLOG)?;
 
-    let (stop, stopped) = torngat_controller::Stop::new();
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
-    let mut api_stopped = stop.subscribe();
-    listeners.spawn(async move {
-        tokio::select! {
-            r = local_api => format!("API stopped: {r:?}"),
-            r = network_api => format!("API stopped: {r:?}"),
-            _ = api_stopped.wait_for(|s| *s) => "API stopped".into(),
-        }
-    });
+    listeners.spawn(async move { format!("API stopped: {:?}", api.await) });
     let endpoint = torngat_controller::serve(
         serving.clone(),
         control,
@@ -348,12 +345,12 @@ async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client)
     // While this controller does not lead, join connections are passed on to the leader's join
     // endpoint, from this controller's peer address. One from a member is served here, never
     // passed on again.
-    let known = members.clone();
+    let (known, ours, asked) = (members.clone(), members.clone(), client.clone());
     let pass = torngat_controller::join_pass::JoinPass::new(
         serving.leader.clone(),
         Arc::new(move |ip| known.is_member(ip)),
     )
-    .from(own.map(|a| a.ip()));
+    .from(move || ours.own_address(&asked).map(|a| a.ip()));
     let joins = torngat_controller::JoinService::new(seam);
     let endpoint = torngat_controller::serve_join(joins, join, slot.clone(), Some(pass), stopped);
     listeners.spawn(async move { format!("join endpoint stopped: {:?}", endpoint.await) });
@@ -477,13 +474,10 @@ fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> 
         network: at.api_tls,
         retry: LISTEN_RETRY,
     };
-    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let (stop, stopped) = Stop::new();
     let mut listeners = JoinSet::new();
     listeners.spawn(async move {
-        tokio::select! {
-            () = standby_api::serve(at, state, held) => {}
-            _ = stopped.wait_for(|s| *s) => {}
-        }
+        standby_api::serve(at, state, held, stopped).await;
         "API stopped".into()
     });
     let mut tasks = JoinSet::new();
@@ -531,14 +525,8 @@ impl Heard for HeardThrough {
     }
 
     fn since(&self) -> Option<Instant> {
-        listened_since(self.live.since(), self.client.connected_since())
+        torngat_controller::listening_since(self.live.since(), self.client.connected_since())
     }
-}
-
-/// Since when a node's heartbeat could be admitted: the table made (`opened`) and the connection
-/// to the controller program standing (`connected`), whichever is later.
-fn listened_since(opened: Option<Instant>, connected: Option<Instant>) -> Option<Instant> {
-    Some(opened?.max(connected?))
 }
 
 /// The members of the store as their records say, read behind the leader through the client and
@@ -628,21 +616,35 @@ impl Members {
     }
 }
 
-/// One of the API's two listeners, opened at `addr` now, presenting `slot`, and the router of
-/// `state` served on it as `which` once the future it gives runs (it ends when the listener does):
-/// each listener with handshakes and connections of its own, so that a flood on the network one
-/// does not hold back the loopback one.
-pub(crate) fn api_listener(
+/// The API's two listeners, opened now at `loopback` and `network`, presenting `slot`, and the
+/// router of `state` served on both once the future it gives runs: an error when one of them ends,
+/// `Ok` after `stop`, once the requests under way are answered or `STOP_GRACE` later.
+pub(crate) fn api_listeners(
+    (loopback, network): (SocketAddr, SocketAddr),
+    slot: &Arc<CertSlot>,
+    state: &AppState,
+    stop: &Stop,
+) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
+    let open = |addr, which| api_listener(addr, slot.clone(), state.clone(), which, stop.clone());
+    let local = open(loopback, Listener::Loopback)?;
+    let network = open(network, Listener::Network)?;
+    Ok(async move { tokio::try_join!(local, network).map(drop) })
+}
+
+/// One of the two: each with handshakes and connections of its own, so that a flood on the
+/// network one does not hold back the loopback one.
+fn api_listener(
     addr: SocketAddr,
     slot: Arc<CertSlot>,
     state: AppState,
     which: Listener,
+    stop: Stop,
 ) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
     let l = torngat_controller::tls::listen(addr, torngat_controller::tls::API_BACKLOG)
         .map_err(|e| format!("API on {addr}: {e}"))?;
     let conns = torngat_controller::tls::api_incoming(l, slot)?;
     Ok(async move {
-        serve_tls(conns, state, which)
+        serve_tls_until(conns, state, which, stop.requested(), STOP_GRACE)
             .await
             .map_err(|e| format!("API on {addr}: {e}"))
     })
@@ -738,10 +740,15 @@ mod tests {
     #[test]
     fn the_liveness_table_is_open_only_through_a_connection() {
         let (then, later) = (Instant::now(), Instant::now() + Duration::from_secs(90));
-        assert_eq!(listened_since(Some(then), Some(later)), Some(later));
-        assert_eq!(listened_since(Some(later), Some(then)), Some(later));
-        assert_eq!(listened_since(Some(then), None), None);
-        assert_eq!(listened_since(None, Some(then)), None);
+        use torngat_controller::listening_since;
+        assert_eq!(listening_since(Some(then), Some(later)), Some(later));
+        assert_eq!(listening_since(Some(later), Some(then)), Some(later));
+        assert_eq!(listening_since(Some(then), None), None);
+        assert_eq!(listening_since(None, Some(then)), None);
+        let code = include_str!("serve.rs");
+        let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let of = "listening_since(self.live.since(), self.client.connected_since())";
+        assert_eq!(code.matches(of).count(), 1);
     }
 
     /// The settings of a unit, comments left out.

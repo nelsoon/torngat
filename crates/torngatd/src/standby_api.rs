@@ -38,7 +38,6 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use torngat_apiserver::Listener;
 use torngat_controller::CertSlot;
 use zeroize::Zeroizing;
 
@@ -301,52 +300,38 @@ impl Certs {
     }
 }
 
-/// Serves `state` on the two listeners of `at` once `slot` holds a certificate, for ever: a
-/// listener that cannot open, or that ends, is logged and both are tried again after `at.retry`.
+/// Serves `state` on the two listeners of `at` once `slot` holds a certificate, until `stop` (the
+/// requests under way then have their time, [`crate::serve::api_listeners`]): a listener that
+/// cannot open, or that ends, is logged and both are tried again after `at.retry`.
 pub(crate) async fn serve(
     at: At,
     state: torngat_apiserver::AppState,
     mut slot: watch::Receiver<Option<Arc<CertSlot>>>,
+    stop: torngat_controller::Stop,
 ) {
-    let held = match slot.wait_for(Option::is_some).await {
-        Ok(held) => held.clone(),
-        Err(_) => return,
+    let held = tokio::select! {
+        held = slot.wait_for(Option::is_some) => held.ok().and_then(|h| h.clone()),
+        () = stop.clone().requested() => None,
     };
     let Some(slot) = held else {
         return;
     };
     loop {
-        let opened = crate::serve::api_listener(
-            at.loopback,
-            slot.clone(),
-            state.clone(),
-            Listener::Loopback,
-        )
-        .and_then(|local| {
-            let network = crate::serve::api_listener(
-                at.network,
-                slot.clone(),
-                state.clone(),
-                Listener::Network,
-            )?;
-            Ok((local, network))
-        });
-        match opened {
-            Ok((local, network)) => {
+        match crate::serve::api_listeners((at.loopback, at.network), &slot, &state, &stop) {
+            Ok(serving) => {
                 tracing::info!(api = %at.loopback, api_tls = %at.network,
                     "API up (a member that does not run the controller's services: it answers its \
                      version and sends the administrator to the leader)");
-                let ended = tokio::select! {
-                    r = local => r,
-                    r = network => r,
-                };
-                let why = ended.err().unwrap_or_default();
+                let Err(why) = serving.await else { return };
                 tracing::error!(error = %why, retry = ?at.retry, "the API's listeners stopped: tried again");
             }
             Err(e) => tracing::error!(error = %e, retry = ?at.retry,
                 "cannot open the API's listeners: tried again (the store runs on)"),
         }
-        tokio::time::sleep(at.retry).await;
+        tokio::select! {
+            () = tokio::time::sleep(at.retry) => {}
+            () = stop.clone().requested() => return,
+        }
     }
 }
 

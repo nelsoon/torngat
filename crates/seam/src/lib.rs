@@ -54,6 +54,7 @@ pub mod allocations;
 pub mod bounds;
 pub mod client;
 mod fence;
+pub mod heard;
 mod on_node;
 pub mod operations;
 pub mod relay;
@@ -154,6 +155,9 @@ fn under(path: &str, rule: &str) -> bool {
     path.strip_prefix(rule)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
+
+/// The call of [`Seam::renew_certificate`].
+const RENEWAL: &str = "NodeRenewCertificate";
 
 impl List {
     /// Whether the key `key` is on the list.
@@ -285,29 +289,43 @@ pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
 
 /// The scheduler's state as the leader's scheduling side last told it, read by the serving side
 /// for `status.scheduler` on its own node (#157 PR B2, owner's decision Q361 a). Memory only:
-/// never stored, no store call. In one process until the programs are split, when the seam must
-/// carry it from the scheduling program to the serving program (docs/ARCHITECTURE.md, "The
-/// controller's three programs"). Empty on a controller whose scheduler does not lead.
-#[derive(Debug, Clone, Default)]
+/// never stored, no store call. In one process until the programs are split; then the liveness
+/// stream carries it from the scheduling program to the serving program ([`heard`], #144 S2-8,
+/// owner's decision Q524 a): its client sends each change ([`SchedulerStatusHandle::changes`]),
+/// its server sets what passed its checks in a handle of its own. Empty on a controller whose
+/// scheduler does not lead. Clones share the state.
+#[derive(Debug, Clone)]
 pub struct SchedulerStatusHandle(
-    std::sync::Arc<std::sync::Mutex<Option<torngat_api::node::SchedulerStatus>>>,
+    std::sync::Arc<tokio::sync::watch::Sender<Option<torngat_api::node::SchedulerStatus>>>,
 );
+
+impl Default for SchedulerStatusHandle {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::watch::Sender::new(None)))
+    }
+}
 
 impl SchedulerStatusHandle {
     /// Tells the state now (`None`: this controller's scheduler does not lead).
     pub fn set(&self, status: Option<torngat_api::node::SchedulerStatus>) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+        self.0.send_if_modified(|s| {
+            let changed = *s != status;
+            *s = status;
+            changed
+        });
     }
 
     /// The state last told.
     pub fn get(&self) -> Option<torngat_api::node::SchedulerStatus> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.0.borrow().clone()
+    }
+
+    /// The state, and a wait for each change of it (#144 S2-8a): a receiver whose `changed`
+    /// completes when a [`SchedulerStatusHandle::set`] changed it since it was last seen.
+    pub fn changes(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<torngat_api::node::SchedulerStatus>> {
+        self.0.subscribe()
     }
 }
 
@@ -578,18 +596,27 @@ impl Seam {
     /// them.
     fn signing(&self, call: &str, missing: &str) -> Result<&dyn Operations, OpError> {
         self.may_operate(call)?;
-        let signing: Option<&dyn Operations> = match &self.form {
+        self.signer()
+            .ok_or_else(|| OpError::Unimplemented(missing.into()))
+    }
+
+    fn signer(&self) -> Option<&dyn Operations> {
+        match &self.form {
             Form::Here(h) => h.operations.as_deref(),
             Form::There(c) => c.signs().then_some(c as &dyn Operations),
-        };
-        signing.ok_or_else(|| OpError::Unimplemented(missing.into()))
+        }
+    }
+
+    /// What [`Seam::renews_certificates`] says, asked for a description: a caller whose list does
+    /// not hold the call is no refusal, so nothing is logged.
+    pub(crate) fn signs(&self) -> bool {
+        server::may_call(self.caller, server::OPERATIONS, RENEWAL) && self.signer().is_some()
     }
 
     /// Whether this handle has `Node.RenewCertificate`: `Ok`, or its refusal. For a caller that
     /// refuses before it counts an attempt.
     pub fn renews_certificates(&self) -> Result<(), OpError> {
-        self.signing("NodeRenewCertificate", operations::NO_RENEWAL)
-            .map(drop)
+        self.signing(RENEWAL, operations::NO_RENEWAL).map(drop)
     }
 
     /// Whether this handle has `Member.FirstCertificates`: `Ok`, or its refusal.
@@ -1097,7 +1124,7 @@ impl Seam {
         caller: Uuid,
         csr_der: Vec<u8>,
     ) -> Result<Certificate, OpError> {
-        self.signing("NodeRenewCertificate", operations::NO_RENEWAL)?
+        self.signing(RENEWAL, operations::NO_RENEWAL)?
             .renew_certificate(node, caller, csr_der)
             .await
     }

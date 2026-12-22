@@ -1577,8 +1577,9 @@ one year.
 - A node asks for a certificate at most once a minute; an attempt that is refused also counts.
 - If both `tls/controller.pem` and `tls/controller.key` are missing on a controller (its first start, or removed by
   hand), the serving program makes a new pair, signed by the cluster's CA, at start (log: `no controller certificate: made
-  one with the cluster CA`), as for the API's pair. One file without the other, or a damaged one, stops it and its log
-  names the file: remove the one that is there for a new pair to be made. A pair of another cluster (the node was set up
+  one with the cluster CA`), as for the API's pair. A key without its certificate (a start cut by a power cut) gets one
+  at the next start. A certificate without its key, or a damaged file, stops it and its log names the file: remove
+  the one that is there for a new pair to be made. A pair of another cluster (the node was set up
   again) is removed at start, with a warning, and made again.
 - If the controller's own renewal fails, the log says why (`cannot renew ...`) and it is tried again an hour later;
   the current certificate stays in use. At start, a controller certificate that cannot be renewed stops the

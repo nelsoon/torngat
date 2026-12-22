@@ -26,8 +26,9 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # A call's place held by its answer's body until the body is sent.
 http-body = "1"
 prost = "0.14"
-# The server's own user, which the socket's directory must belong to.
-rustix = { version = "1.1", features = ["process"] }
+# The server's own user, which the socket's directory must belong to; the monotonic clock the
+# liveness stream's stamps are of (#144 S2-8a).
+rustix = { version = "1.1", features = ["process", "time"] }
 tokio-stream = "0.1"
 tonic = { version = "0.14", default-features = false, features = ["transport", "server", "router", "channel", "codegen"] }
 tower = { version = "0.5", features = ["util"] }
@@ -46,6 +47,7 @@ torngat-store = { path = "../store" }
 
 [dev-dependencies]
 tempfile = "3.4"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 torngat-store = { path = "../store", features = ["test-util"] }
 # Its own tests run the handle's second form over a socket (`testing`).

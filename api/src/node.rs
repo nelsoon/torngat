@@ -3603,10 +3603,12 @@ mod tests {
 
     /// #157 PR B2: nothing decides from `status.scheduler`. Outside tests, only the code that
     /// defines it (`api/`), shows it in the `controller` role's health, carries it from the
-    /// scheduler to the API (the handle in `crates/seam`, the scheduler's view, the controller,
-    /// `torngatd`'s wiring), fills it in the API's answer and leaves it out of a node's report
-    /// (the agent's, and the controller's reading of one) names it. `torngatd/src/main.rs` also
-    /// holds a task of its own named `scheduler`. A source check over `api/src` and `crates/` (a signal, not a proof: a name built
+    /// scheduler to the API (the handle in `crates/seam`, the scheduler's view, the controller
+    /// and its scheduling side, `sched.rs`, `torngatd`'s wiring in the serving program,
+    /// `serve.rs`; since #144 S2-8a the liveness stream that carries it from the
+    /// scheduling program to the serving program, `crates/seam/src/heard/`, and its test server
+    /// in `crates/seam/src/testing.rs`), fills it in the API's answer and leaves it out of a node's report
+    /// (the agent's, and the controller's reading of one) names it. A source check over `api/src` and `crates/` (a signal, not a proof: a name built
     /// from parts would pass it); a new use fails here and needs a change to the
     /// **`status.scheduler`** entry of `docs/SECURITY-NOTES.md`.
     #[test]
@@ -3662,11 +3664,15 @@ mod tests {
             "crates/apiserver/src/lib.rs",
             "crates/apiserver/src/testing.rs",
             "crates/controller/src/lib.rs",
+            "crates/controller/src/sched.rs",
             "crates/controller/src/scheduler/view.rs",
             "crates/controller/src/service.rs",
+            "crates/seam/src/heard/client.rs",
+            "crates/seam/src/heard/mod.rs",
+            "crates/seam/src/heard/server.rs",
             "crates/seam/src/lib.rs",
-            "crates/torngatd/src/main.rs",
-            "crates/torngatd/src/standby_api.rs",
+            "crates/seam/src/testing.rs",
+            "crates/torngatd/src/serve.rs",
         ];
         assert_eq!(
             naming.iter().map(String::as_str).collect::<Vec<_>>(),

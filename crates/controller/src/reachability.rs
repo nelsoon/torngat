@@ -29,7 +29,7 @@ use torngat_api::node::{Node, NodePhase, Reachability, ReachabilityState};
 use torngat_store::{Precondition, StoreError};
 
 use crate::scheduler::{ScheduleError, list_all};
-use crate::{REACHABILITY_OFFLINE_AFTER, Sched, keys};
+use crate::{REACHABILITY_OFFLINE_AFTER, Sched, keys, listening_since};
 
 /// How often the leader's pass runs: a node heard again is `online` within this, a silent one
 /// `offline` within this after [`REACHABILITY_OFFLINE_AFTER`].
@@ -83,11 +83,20 @@ fn change(
 /// (see the module), this controller leading and its liveness source listening since `since`
 /// (`listening_since`, the later of the two). Returns how many it wrote. A record changed
 /// meanwhile (its write's condition fails) is left to the next pass.
+///
+/// The source may break or open again while the pass awaits the store (#144 S2-8a round 1): the
+/// pass counts from the later of `since` and the source's opening when it starts (none: it does
+/// not run), then reads each node's time first and the source's opening after it, and ends unless
+/// that opening is still at or before what it counts from. Openings only grow, so the time was
+/// read from the table the pass counts from, not from an empty one after a break.
 pub async fn reachability_once(
     s: &Sched,
     since: Instant,
     now: (Instant, OffsetDateTime),
 ) -> Result<usize, ScheduleError> {
+    let Some(since) = listening_since(Some(since), s.live.since()) else {
+        return Ok(0);
+    };
     let mut written = 0;
     for (key, v) in list_all(&s.seam, &keys::nodes()?).await? {
         let Ok(mut node) = serde_json::from_slice::<Node>(&v.value) else {
@@ -98,6 +107,10 @@ pub async fn reachability_once(
             continue;
         }
         let heard = s.live.last_heard(node.metadata.uid);
+        if !s.live.since().is_some_and(|opened| opened <= since) {
+            tracing::debug!("the liveness source broke or opened again: the pass ends");
+            return Ok(written);
+        }
         let stored = node.status.reachability.as_ref();
         let Some(to) = change(stored, heard, since, now) else {
             continue;

@@ -70,12 +70,15 @@ pub const AFTER_THE_LEADER: Duration = Duration::from_secs(1);
 /// Whether an IP address is a current member's peer address.
 pub type Members = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
+/// This controller's own peer address, while it is known.
+type Own = Arc<dyn Fn() -> Option<IpAddr> + Send + Sync>;
+
 /// Passes the join endpoint's connections on to the leader while this controller does not lead.
 #[derive(Clone)]
 pub struct JoinPass {
     leader: Leader,
     members: Members,
-    from: Option<IpAddr>,
+    from: Own,
     bounds: PassBounds,
     permits: Arc<tokio::sync::Semaphore>,
 }
@@ -83,7 +86,7 @@ pub struct JoinPass {
 impl std::fmt::Debug for JoinPass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JoinPass")
-            .field("from", &self.from)
+            .field("from", &(self.from)())
             .field("bounds", &self.bounds)
             .finish_non_exhaustive()
     }
@@ -125,16 +128,17 @@ impl JoinPass {
         Self {
             leader,
             members,
-            from: None,
+            from: Arc::new(|| None),
             bounds,
             permits: Arc::new(tokio::sync::Semaphore::new(bounds.max)),
         }
     }
 
-    /// Connects to the leader from `ip` (this controller's peer address), so that the leader
-    /// sees a member's address. A connection that cannot be made from it is served here.
-    pub fn from(mut self, ip: Option<IpAddr>) -> Self {
-        self.from = ip;
+    /// Connects to the leader from the address `own` gives (this controller's peer address, asked
+    /// at each connection, since it may be learnt late), so that the leader sees a member's
+    /// address. A connection that cannot be made from it is served here.
+    pub fn from(mut self, own: impl Fn() -> Option<IpAddr> + Send + Sync + 'static) -> Self {
+        self.from = Arc::new(own);
         self
     }
 
@@ -160,7 +164,7 @@ impl JoinPass {
         } else {
             tokio::net::TcpSocket::new_v6()?
         };
-        if let Some(ip) = self.from {
+        if let Some(ip) = (self.from)() {
             socket.bind(SocketAddr::new(ip, 0))?;
         }
         let tcp = tokio::time::timeout(self.bounds.connect, socket.connect(to))
@@ -339,6 +343,34 @@ mod tests {
         let a = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
         let (b, _) = l.accept().await.unwrap();
         (a, b)
+    }
+
+    /// #144 S2-6e, review round 1: this controller's own address is asked at each connection to the
+    /// leader, so one learnt after the endpoint opened is used from then on.
+    #[tokio::test]
+    async fn a_pass_leaves_from_the_own_address_known_at_its_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = torngat_store::Store::open(
+            dir.path(),
+            1,
+            torngat_store::default_config(),
+            torngat_store::testnet::TestNet::default().factory(1),
+        )
+        .await
+        .unwrap();
+        let own: Arc<std::sync::Mutex<Option<IpAddr>>> = Arc::default();
+        let known = own.clone();
+        let pass = JoinPass::new(Leader::unnamed(store.clone()), Arc::new(|_| false))
+            .from(move || *known.lock().unwrap());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = l.local_addr().unwrap();
+        let late: IpAddr = "127.0.0.9".parse().unwrap();
+        for (known, from) in [(None, to.ip()), (Some(late), late)] {
+            *own.lock().unwrap() = known;
+            let _up = pass.connect(to).await.unwrap();
+            assert_eq!(l.accept().await.unwrap().1.ip(), from);
+        }
+        store.shutdown().await.unwrap();
     }
 
     /// Once the leader has closed its side, a caller that sends nothing more holds no slot: the

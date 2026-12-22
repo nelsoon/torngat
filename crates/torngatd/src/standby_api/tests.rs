@@ -438,7 +438,7 @@ async fn a_listener_that_cannot_open_is_tried_again() {
     };
     drop(free);
     let (tx, rx) = watch::channel(None);
-    let serving = tokio::spawn(serve(at, state, rx));
+    let serving = tokio::spawn(serve(at, state, rx, torngat_controller::Stop::never()));
     let up = || std::net::TcpStream::connect(at.network).is_ok();
     // No certificate: nothing listens.
     tokio::time::sleep(Duration::from_millis(200)).await;
