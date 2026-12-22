@@ -97,7 +97,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A hand-over of leadership asked just after a write can fail by design: the member it goes to
   ignores it while its log misses the leader's last entry, and an election then picks any member. A
   test that needs a given member to lead asks again until it does, within a deadline (`Joins::hand`
-  in `crates/controller/tests/common/joins.rs`).
+  in `crates/controller/tests/common/joins.rs`), and one that needs the move to meet that write
+  counts only a move that ended while the write was still held.
 - A replica restarted from a committed vote names that vote's leader (`known_leader`) until the
   leader's lease and an election timeout have passed, then campaigns: a test that asserts it
   names none waits until it has campaigned, not a fixed time (`crates/store/tests/recover.rs`).

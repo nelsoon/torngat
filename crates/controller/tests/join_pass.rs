@@ -723,12 +723,10 @@ fn outcome(r: &Result<Enrolled, JoinError>) -> Outcome {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_member() {
     let j = Joins::form().await;
-    // Rounds whose write was proposed before the handover met it: answered not confirmed, or
-    // enrolled although leadership moved after the write was asked.
-    // The first handover of a round is asked while its write is in flight. One that failed is asked
-    // again (`Joins::hand`), and leadership may then move only after the stall, the write answered:
-    // such a round is counted too, so nothing here proves that a move met a write in flight. What
-    // is checked on every member holds either way.
+    // Rounds whose handover met a proposed write: the join still unanswered, the write still held
+    // on the old leader, once leadership had moved; then answered not confirmed, or enrolled. A
+    // round whose leadership moved later (a handover asked again, `Joins::hand`) is not counted,
+    // but checked as every other.
     let mut proposed = 0;
     for round in 0..6 {
         let node = format!("r{round}");
@@ -743,14 +741,14 @@ async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_mem
         if round == 0 {
             j.hand(leader, next).await;
         }
-        j.store(leader)
-            .stall_apply_until(Instant::now() + Duration::from_secs(3))
-            .unwrap();
+        let released = Instant::now() + Duration::from_secs(3);
+        j.store(leader).stall_apply_until(released).unwrap();
         let before = j.store(leader).op_counts().1;
         let call = tokio::spawn({
             let (addr, text, node) = (j.addr(leader), text.clone(), node.clone());
             async move { join_with(&addr, &text, &node, &fresh_key(), false).await }
         });
+        let mut met = false;
         if round > 0 {
             let deadline = Instant::now() + Duration::from_secs(10);
             while j.store(leader).op_counts().1 == before {
@@ -758,6 +756,7 @@ async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_mem
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             j.hand(leader, next).await;
+            met = !call.is_finished() && Instant::now() < released;
         }
         let answer = call.await.unwrap();
         let expected = outcome(&answer);
@@ -792,14 +791,14 @@ async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_mem
                 Outcome::Either => {}
             }
         }
-        if round > 0 && (expected == Outcome::Either || enrolled_here) {
+        if met && (expected == Outcome::Either || enrolled_here) {
             proposed += 1;
         }
     }
     assert!(
         proposed > 0,
-        "no round had its write proposed before the handover (every one was answered retry, \
-         nothing written): the handover never met a proposed write"
+        "no handover met a proposed write: in every round the join was answered, or its write let \
+         go, before leadership had moved, or nothing was written"
     );
     j.shutdown().await;
 }
