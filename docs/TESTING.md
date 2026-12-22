@@ -58,6 +58,10 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   (`a_cut_off_leader_is_not_confirmed`).
 - A bound shorter than the store's, given to a store handle to make a step time out, applies to
   that handle only: the test's own writes and reads go through a handle with the store's bounds.
+- A test that something stops at a point waits until that point is reached, with a deadline, and
+  only then watches for a fixed time that it goes no further
+  (`the_boot_image_s_install_halts_at_the_stop_asked` in `crates/agent/src/stage/system.rs`): one
+  that watched from the start read a file whose sync before the rename had not ended.
 - A window asserted "not before" a bound is measured from the instant the code measures it from
   (an index's last identity read, not the cut that came after it), and a floor of work done is
   reached by running until it is, with a deadline, not by counting what a fixed time allowed.
