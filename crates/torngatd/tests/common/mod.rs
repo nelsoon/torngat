@@ -60,6 +60,19 @@ pub fn tls_over(
     rustls::StreamOwned::new(conn, tcp)
 }
 
+/// The client's side of `tls`'s handshake but for its last flight, which stays unsent: the server's
+/// handshake is in progress until the next write.
+#[allow(dead_code)]
+pub fn all_but_the_last_flight(tls: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>) {
+    while tls.conn.is_handshaking() {
+        while tls.conn.wants_write() {
+            tls.conn.write_tls(&mut tls.sock).unwrap();
+        }
+        assert!(tls.conn.read_tls(&mut tls.sock).unwrap() > 0, "closed");
+        tls.conn.process_new_packets().unwrap();
+    }
+}
+
 /// [`exchange`] on a connection already made: an error instead of a panic when the connection or
 /// the TLS handshake fails (a server that is not ours, or not up yet).
 #[allow(dead_code)]

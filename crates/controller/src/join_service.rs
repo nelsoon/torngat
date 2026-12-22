@@ -333,7 +333,8 @@ pub async fn serve_join(
 ) -> Result<(), crate::ServeError> {
     let config = crate::tls::server_config(cert, None)?;
     let divert = pass.map(|p| Arc::new(p) as Arc<dyn crate::tls::Divert>);
-    let incoming = crate::tls::incoming_diverted(listener, config, JOIN_HANDSHAKES, divert);
+    let incoming =
+        crate::tls::incoming_diverted(listener, config, JOIN_HANDSHAKES, divert, stop.clone());
     // Unauthenticated endpoint: bound the work any caller can create.
     let server = tonic::transport::Server::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -348,8 +349,8 @@ pub async fn serve_join(
             torngat_proto::v1::join_server::JoinServer::new(svc)
                 .max_decoding_message_size(MAX_JOIN_REQUEST),
         )
-        .serve_with_incoming_shutdown(incoming, stop.clone().requested());
-    stop.bound(server).await
+        .serve_with_incoming_shutdown(incoming, stop.clone().handshakes_over());
+    Ok(stop.bound(server).await?)
 }
 
 #[cfg(test)]

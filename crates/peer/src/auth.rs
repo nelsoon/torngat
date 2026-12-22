@@ -229,6 +229,16 @@ pub(crate) enum Keeps {
     ToHearRemoval(Who),
 }
 
+/// Whose address a connection comes from ([`Authority::source`]): which handshake places it counts
+/// in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// That of a member that is not removed.
+    Member,
+    /// That of a former member, or of a named or introduced leader, and no current member's.
+    Other,
+}
+
 /// The member a call was authorized for, set by [`Gate`] before the handler runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
@@ -542,17 +552,18 @@ impl Authority {
                 .is_some_and(|i| is(&i))
     }
 
-    /// Whether a connection from `ip` may start a TLS handshake: the address of a member that is
-    /// not removed (or of the bootstrap leader, until this replica has applied its own addition;
-    /// or, on a voter's listener, of a removed record while the roster allows it:
-    /// [`Self::with_formers`]; or of the leader introduced to this replica while it is held, #141).
+    /// Whether a connection from `ip` may start a TLS handshake (`None`: it may not), and as whose:
+    /// the address of a member that is not removed, whoever else's it is ([`Source::Member`]); else
+    /// ([`Source::Other`]) of the bootstrap leader, until this replica has applied its own addition;
+    /// or, on a voter's listener, of a removed record while the roster allows it
+    /// ([`Self::with_formers`]); or of the leader introduced to this replica while it is held (#141).
     /// Decided at once from the copy, never waiting (the accept loop calls it): on a miss once
     /// this replica knows voters, a refresh is started in the background
     /// ([`Roster::refresh_soon`]), so that a member this replica has just learned of (its first
     /// data) is taken when its dialer tries again.
-    pub(crate) fn admits_source(&self, ip: std::net::IpAddr) -> bool {
+    pub(crate) fn source(&self, ip: std::net::IpAddr) -> Option<Source> {
         if self.roster.members().is_some_and(|m| m.admits(ip)) {
-            return true;
+            return Some(Source::Member);
         }
         if self.formers
             && self
@@ -560,7 +571,7 @@ impl Authority {
                 .with_formers()
                 .is_some_and(|m| m.admits_former(ip))
         {
-            return true;
+            return Some(Source::Other);
         }
         // The latch is read before the introduction: once this replica has applied its own
         // addition, a leader its named leader introduced is not taken (#404).
@@ -581,15 +592,20 @@ impl Authority {
                 )
             })
         {
-            return true;
+            return Some(Source::Other);
         }
-        let Some(view) = view else {
-            return false;
-        };
-        if view.knows_voters {
+        if view?.knows_voters {
             self.roster.clone().refresh_soon();
         }
-        bootstrap.is_some_and(|b| crate::members::same_ip(b, ip))
+        bootstrap
+            .is_some_and(|b| crate::members::same_ip(b, ip))
+            .then_some(Source::Other)
+    }
+
+    /// Whether [`Self::source`] takes `ip` (tests).
+    #[cfg(test)]
+    pub(crate) fn admits_source(&self, ip: std::net::IpAddr) -> bool {
+        self.source(ip).is_some()
     }
 
     /// [`Authority::admit_as`], reading the records again once when the caller has no record and

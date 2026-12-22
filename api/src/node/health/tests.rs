@@ -363,6 +363,7 @@ fn the_reason_codes_are_these() {
             "removal_unreadable",
             "cannot_catch_up",
             "store_unanswered",
+            "scheduler_not_running",
         ]
     );
     assert_eq!(
@@ -829,6 +830,19 @@ fn the_store_unanswered_known_answer() {
     n.status.member = Some(member(MemberState::Voter));
     n.status.scheduler = paused("store_unanswered");
     let text = r#"[{"role":"controller","health":{"state":"error","reason":"store_unanswered","since":"1970-01-01T00:06:40Z","message":"error: the scheduler places nothing: the store answers it nothing in time; see the admin guide, 'A paused scheduler'"}}]"#;
+    assert_eq!(serde_json::to_string(&roles_view(&n)).unwrap(), text);
+    let back: Vec<RoleStatus> = serde_json::from_str(text).unwrap();
+    assert_eq!(back, roles_view(&n));
+}
+
+/// #144 S2-8c (owner's decision Q525 a): the `controller` role's health on a leader without its
+/// scheduling program: a known answer, only ever added to.
+#[test]
+fn the_scheduler_not_running_known_answer() {
+    let mut n = node(&["controller"], Value::Null);
+    n.status.member = Some(member(MemberState::Voter));
+    n.status.scheduler = paused("scheduler_not_running");
+    let text = r#"[{"role":"controller","health":{"state":"error","reason":"scheduler_not_running","since":"1970-01-01T00:06:40Z","message":"error: nothing is placed: the controller's scheduling program is not running; see the admin guide, 'A paused scheduler'"}}]"#;
     assert_eq!(serde_json::to_string(&roles_view(&n)).unwrap(), text);
     let back: Vec<RoleStatus> = serde_json::from_str(text).unwrap();
     assert_eq!(back, roles_view(&n));

@@ -1,15 +1,22 @@
 //! The seam's two sockets of the controller program (#144 S2-6d; spec-144-s2-6 3.2, 3.3, S6-N2):
 //! where it binds them and for whom. On a node they are in `/run/torngat-controller`, a directory
 //! of root's, in two directories root steps of its unit make (`serve` and `schedule`, its own
-//! user's, of the group `torngat-serving`, mode 2750), and they admit the user `torngat-serving`
-//! only; it makes none of them. In the test form (`--seam-dir`) it makes the two directories
-//! itself, of its own user and group, and admits its own user. Nothing here holds a store or a
-//! key: the servers on these sockets are made by the keys' half (`start_keys_side`), or by the
-//! member that serves the first one only ([`ServingSocket`]).
+//! user's, mode 2750, each of the group of the one user its socket admits: `torngat-serving`,
+//! `torngat-scheduling`); it makes none of them. In the test form (`--seam-dir`) it makes the two
+//! directories itself, of its own user and group, and admits its own user. Nothing here holds a
+//! store or a key: the servers on these sockets are made by the keys' half (`start_keys_side`), or
+//! by the member that serves the first one only ([`ServingSocket`]).
+//!
+//! And the liveness stream's socket, which the serving program binds beside them ([`bind_heard`],
+//! #144 S2-8b), in a directory a root step of its own unit makes; and how the serving and the
+//! scheduling program reach their controller program ([`Reach`]).
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use torngat_seam::Caller;
+use torngat_seam::client::{Client, Config, ConnectError, Fault};
 use torngat_seam::server::{DIRECTORY_MODE, Server, Socket};
 
 use crate::Res;
@@ -22,88 +29,200 @@ pub(crate) const SEAM_DIR: &str = "/run/torngat-controller";
 pub(crate) const SERVE: &str = "serve";
 /// The scheduling caller's socket directory, beside [`SERVE`].
 pub(crate) const SCHEDULE: &str = "schedule";
-/// The user both sockets admit on a node, and the group of their directories: the serving
-/// program's (made by `sysusers.d`). The scheduling caller is the serving program's until the
-/// scheduling program is its own (S2-8), which gives its directory the group
-/// `torngat-scheduling`.
+/// The user the serving socket admits on a node, and the group of its directory: the serving
+/// program's (made by `sysusers.d`).
 pub(crate) const SERVING_USER: &str = "torngat-serving";
+/// The liveness stream's socket directory, beside [`SERVE`]: the serving program's own user's, of
+/// the group [`SCHEDULING_USER`], made by the root step of its unit (#144 S2-8b).
+pub(crate) const HEARD: &str = "heard";
+/// The user the scheduling socket and the liveness stream's admit on a node, and the group of
+/// their directories: the scheduling program's (made by `sysusers.d`, #144 S2-8c).
+pub(crate) const SCHEDULING_USER: &str = "torngat-scheduling";
+
+/// The uid and gid of `user` on a node, one the base image makes.
+pub(crate) fn node_user(user: &str) -> Res<(u32, u32)> {
+    let passwd = std::fs::read_to_string("/etc/passwd")?;
+    crate::agent_side::user_ids(&passwd, user).ok_or_else(|| {
+        format!("the user {user} is missing (the base image's sysusers.d makes it)").into()
+    })
+}
+
+/// The user a client's server must be: `user` on a node; in the test form (`test`), this
+/// process's own.
+pub(crate) fn server_uid(user: &str, test: bool) -> Res<u32> {
+    if test {
+        return Ok(rustix::process::geteuid().as_raw());
+    }
+    node_user(user).map(|(uid, _)| uid)
+}
+
+/// The least and the most time between two attempts to reach the controller program's socket.
+const WAIT: (Duration, Duration) = (Duration::from_millis(200), Duration::from_secs(1));
+
+/// How the serving and the scheduling program reach their controller program: the directory of its
+/// sockets, and the user that program must be.
+pub(crate) struct Reach {
+    dir: PathBuf,
+    server_uid: u32,
+}
+
+impl Reach {
+    /// On a node ([`SEAM_DIR`]) the controller program is the user `torngat-controller`; in the
+    /// child form (`test`, its `--seam-dir`), this program's own.
+    pub(crate) fn of(test: Option<PathBuf>) -> Res<Self> {
+        Ok(Self {
+            server_uid: server_uid(crate::agent_side::CONTROLLER_USER, test.is_some())?,
+            dir: test.unwrap_or_else(|| SEAM_DIR.into()),
+        })
+    }
+
+    /// The directory of the socket directories.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The client of the socket in directory `which`, for `caller`, waited for as long as the
+    /// controller program does not answer (it is not started, its own start waits, or it has no
+    /// such socket): said at first, then every `said_every`. An error is a fault.
+    pub(crate) async fn connect(
+        &self,
+        which: &str,
+        caller: Caller,
+        said_every: Duration,
+    ) -> Res<Client> {
+        let mut wait = WAIT.0;
+        let mut said: Option<Instant> = None;
+        loop {
+            let config = Config {
+                path: self.dir.join(which).join(torngat_seam::server::SOCKET_NAME),
+                server_uid: self.server_uid,
+                caller,
+            };
+            match Client::connect(config).await {
+                Ok(client) => return Ok(client),
+                Err(ConnectError::Fault(f)) => return Err(f.into()),
+                Err(ConnectError::Unavailable(why)) => {
+                    if said.is_none_or(|at| at.elapsed() >= said_every) {
+                        tracing::info!(reason = %why,
+                            "waiting for the controller program: nothing is done until it answers");
+                        said = Some(Instant::now());
+                    }
+                }
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(WAIT.1);
+        }
+    }
+}
+
+/// Once `client` met a fault: what it is.
+pub(crate) async fn fault(client: Client) -> String {
+    let mut faulted = client.faulted();
+    match faulted.wait_for(Option::is_some).await.as_deref() {
+        Ok(Some(f)) => f.to_string(),
+        _ => Fault::NoServer.to_string(),
+    }
+}
+
+/// Binds the liveness stream's socket ([`torngat_seam::heard`], #144 S2-8b): on a node in
+/// [`SEAM_DIR`]'s [`HEARD`], made by the root step of the serving program's unit, for
+/// [`SCHEDULING_USER`]; in the test form in the `HEARD` of `test` (the controller program's
+/// `--seam-dir`), made here, for this process's own user. The directory is checked and the socket
+/// made as the seam's are ([`Socket::bind_named`]).
+pub(crate) fn bind_heard(test: Option<&Path>) -> Res<Socket> {
+    let dir = test.unwrap_or(Path::new(SEAM_DIR)).join(HEARD);
+    let (uid, gid) = match test {
+        None => node_user(SCHEDULING_USER)?,
+        Some(_) => own_client_dir(&dir)?,
+    };
+    Socket::bind_named(&dir, torngat_seam::heard::SOCKET_NAME, gid, uid)
+        .map_err(|e| format!("{}: {e}", dir.display()).into())
+}
 
 /// Where the controller program binds its two sockets, and for whom.
 #[derive(Debug, Clone)]
 pub(crate) enum SeamAt {
-    /// A node: in [`SEAM_DIR`]'s two directories, made by root steps of its unit, for the user
-    /// [`SERVING_USER`], whose group they have.
+    /// A node: in [`SEAM_DIR`]'s two directories, made by root steps of its unit, for the users
+    /// [`SERVING_USER`] and [`SCHEDULING_USER`], whose groups they have.
     Node,
     /// The test form: in this directory's two, made by the program itself (mode 2750, its own
     /// group), for its own user.
     Test(PathBuf),
 }
 
+/// The uid and gid of the one user each of the two sockets admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Clients {
+    serving: (u32, u32),
+    scheduling: (u32, u32),
+}
+
+impl Clients {
+    /// On a node: `ids` of the serving program's user and of the scheduling program's.
+    fn on_a_node(ids: impl Fn(&str) -> Res<(u32, u32)>) -> Res<Self> {
+        Ok(Self {
+            serving: ids(SERVING_USER)?,
+            scheduling: ids(SCHEDULING_USER)?,
+        })
+    }
+}
+
 impl SeamAt {
-    /// The directory of the two socket directories, and the client's uid and gid. In the test
-    /// form both directories are made here, and the group they were made with is the client's:
-    /// the test's user is the client.
-    fn place(&self) -> Res<(PathBuf, (u32, u32))> {
+    /// The directory of the two socket directories, and their clients. In the test form both
+    /// directories are made here, and the group each was made with is its client's: the test's
+    /// user is the client of both.
+    fn place(&self) -> Res<(PathBuf, Clients)> {
         match self {
-            Self::Node => {
-                let passwd = std::fs::read_to_string("/etc/passwd")?;
-                let client =
-                    crate::agent_side::user_ids(&passwd, SERVING_USER).ok_or_else(|| {
-                        format!(
-                            "the user {SERVING_USER} is missing (the base image's sysusers.d \
-                             makes it): the seam's sockets are not bound"
-                        )
-                    })?;
-                Ok((SEAM_DIR.into(), client))
-            }
+            Self::Node => Ok((SEAM_DIR.into(), Clients::on_a_node(node_user)?)),
             Self::Test(dir) => {
                 crate::private_dir(dir)?;
-                for d in [SERVE, SCHEDULE] {
-                    client_dir(&dir.join(d))?;
-                }
-                let group = std::fs::symlink_metadata(dir.join(SERVE))?.gid();
-                Ok((dir.clone(), (rustix::process::geteuid().as_raw(), group)))
+                let clients = Clients {
+                    serving: own_client_dir(&dir.join(SERVE))?,
+                    scheduling: own_client_dir(&dir.join(SCHEDULE))?,
+                };
+                Ok((dir.clone(), clients))
             }
         }
     }
 
     /// Binds both sockets, the serving one first: each in its directory, once that is a
-    /// directory, not a link, of this user, of the client's group, mode 2750
+    /// directory, not a link, of this user, of its client's group, mode 2750
     /// ([`Socket::bind`]). A socket bound here and not served is removed when dropped.
     pub(crate) fn bind(&self) -> Res<Sockets> {
-        let (dir, client) = self.place()?;
-        bind_both(&dir, client)
+        let (dir, clients) = self.place()?;
+        bind_both(&dir, clients)
     }
 
     /// Binds the serving socket alone, as [`SeamAt::bind`] does: a member that does not run the
     /// controller's services, which has no work for the scheduling caller.
     fn bind_serving(&self) -> Res<Armed> {
-        let (dir, client) = self.place()?;
-        Armed::bind(&dir.join(SERVE), client)
+        let (dir, clients) = self.place()?;
+        Armed::bind(&dir.join(SERVE), clients.serving)
     }
 }
 
-/// Binds both sockets in `dir`'s two directories, the serving one first, for the client
-/// `(uid, gid)`: each directory must have the client's group ([`Socket::bind`]).
-fn bind_both(dir: &Path, client: (u32, u32)) -> Res<Sockets> {
-    let serving = Armed::bind(&dir.join(SERVE), client)?;
-    let scheduling = Armed::bind(&dir.join(SCHEDULE), client)?;
+/// Binds both sockets in `dir`'s two directories, the serving one first, each for its client:
+/// each directory must have its client's group ([`Socket::bind`]).
+fn bind_both(dir: &Path, clients: Clients) -> Res<Sockets> {
+    let serving = Armed::bind(&dir.join(SERVE), clients.serving)?;
+    let scheduling = Armed::bind(&dir.join(SCHEDULE), clients.scheduling)?;
     Ok(Sockets {
         serving,
         scheduling,
     })
 }
 
-/// The test form's socket directory `dir`: made if missing, given mode 2750. Its group is the
-/// one it was made with (this process's, or its parent's if that is set-group-id), which the test
-/// form takes as the client's.
-fn client_dir(dir: &Path) -> Res<()> {
+/// The test form's socket directory `dir`: made if missing, given mode 2750. Its client: this
+/// process's user, and the group the directory was made with (this process's, or its parent's if
+/// that is set-group-id).
+fn own_client_dir(dir: &Path) -> Res<(u32, u32)> {
     match std::fs::create_dir(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(DIRECTORY_MODE))?;
-    Ok(())
+    let group = std::fs::symlink_metadata(dir)?.gid();
+    Ok((rustix::process::geteuid().as_raw(), group))
 }
 
 /// The two sockets, bound and not served yet.
@@ -305,6 +424,95 @@ mod tests {
         drop(serving);
     }
 
+    /// The same user and group for both sockets.
+    fn both(uid: u32, gid: u32) -> Clients {
+        Clients {
+            serving: (uid, gid),
+            scheduling: (uid, gid),
+        }
+    }
+
+    /// S6-N2 (#144 S2-8c; fails first: the scheduling socket admitted the serving program's user):
+    /// on a node each of the two sockets is bound for its own program's user. The scheduling socket's directory must have the scheduling
+    /// user's group: one of the serving program's is refused; and a socket bound for another user
+    /// closes a connection of this one before a byte is read. The two real users: the lab
+    /// (`image/test/hardening.sh`).
+    #[tokio::test]
+    async fn the_controller_program_admits_the_scheduling_user_on_its_scheduling_socket() {
+        let ids = |user: &str| match user {
+            "torngat-serving" => Ok((991, 981)),
+            "torngat-scheduling" => Ok((992, 982)),
+            _ => Err("another user".into()),
+        };
+        let clients = Clients::on_a_node(ids).unwrap();
+        assert_eq!(clients.serving, (991, 981));
+        assert_eq!(clients.scheduling, (992, 982));
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("seam");
+        drop(SeamAt::Test(dir.clone()).bind().unwrap());
+        let group = std::fs::symlink_metadata(dir.join(SERVE)).unwrap().gid();
+        let uid = rustix::process::geteuid().as_raw();
+        // The scheduling directory of the serving program's group (here this process's): refused.
+        let clients = Clients {
+            serving: (uid, group),
+            scheduling: (uid, group.wrapping_add(1)),
+        };
+        let e = bind_both(&dir, clients).unwrap_err().to_string();
+        assert!(e.contains("client's group") && e.contains(SCHEDULE), "{e}");
+
+        // This user is the serving socket's client and not the scheduling one's.
+        let clients = Clients {
+            serving: (uid, group),
+            scheduling: (uid.wrapping_add(1), group),
+        };
+        let sockets = bind_both(&dir, clients).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let net = torngat_store::testnet::TestNet::default();
+        let config = torngat_store::default_config();
+        let store = torngat_store::Store::open(store_dir.path(), 1, config, net.factory(1))
+            .await
+            .unwrap();
+        let program = torngat_seam::server::Program::new(torngat_seam::Mode::Services);
+        let server = |seam: torngat_seam::Seam| {
+            Server::new(
+                seam,
+                std::sync::Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
+                std::sync::Arc::new(|_| None),
+                torngat_store::ClusterUid::from_bytes([7; 16]),
+                "the CA's certificate".into(),
+                program,
+            )
+            .unwrap()
+        };
+        let tasks = SeamServers {
+            serving: (
+                server(torngat_seam::Seam::serving(store.clone(), None)),
+                sockets.serving,
+            ),
+            scheduling: (
+                server(torngat_seam::Seam::scheduling(store.clone())),
+                sockets.scheduling,
+            ),
+        }
+        .serve();
+        let answered = |which: &'static str, caller| {
+            let config = Config {
+                path: socket_in(&dir, which),
+                server_uid: uid,
+                caller,
+            };
+            async move { Client::connect(config).await.map(drop) }
+        };
+        answered(SERVE, Caller::Serving).await.unwrap();
+        let e = answered(SCHEDULE, Caller::Scheduling).await.unwrap_err();
+        assert!(matches!(e, ConnectError::Unavailable(_)), "{e:?}");
+        // Nor are the scheduling caller's calls served on the serving program's socket.
+        assert!(answered(SERVE, Caller::Scheduling).await.is_err());
+        tasks.stop().await;
+        store.shutdown().await.unwrap();
+    }
+
     /// A directory of another group than the client's is refused, the sockets' files are not
     /// left, and nothing is bound in the other directory: the node form's check (the client's
     /// group from `/etc/passwd`, not the directory's own).
@@ -316,13 +524,13 @@ mod tests {
         drop(SeamAt::Test(dir.clone()).bind().unwrap());
         let group = std::fs::symlink_metadata(dir.join(SERVE)).unwrap().gid();
         let uid = rustix::process::geteuid().as_raw();
-        let e = bind_both(&dir, (uid, group.wrapping_add(1))).unwrap_err();
+        let e = bind_both(&dir, both(uid, group.wrapping_add(1))).unwrap_err();
         assert!(e.to_string().contains("client's group"), "{e}");
         for which in [SERVE, SCHEDULE] {
             assert!(!socket_in(&dir, which).exists(), "{which} left");
         }
         // The client's own group is admitted.
-        drop(bind_both(&dir, (uid, group)).unwrap());
+        drop(bind_both(&dir, both(uid, group)).unwrap());
     }
 
     /// The second socket's bind fails (its directory is a file): the first, bound, is removed.

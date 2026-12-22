@@ -11,7 +11,7 @@ It does **not** have the data on volumes, nor any administrator's key: only thei
   cluster.**
 - Lost, or on a cluster that has none: stop `torngatd` (instances keep running) and make another. Earlier backups still need the old one. It is refused while `torngatd` runs.
   Mask it first, so that nothing starts it while you work (an extension install restarts it), and unmask it before
-  you start it again; a reboot unmasks it too ([The two programs of a node](nodes.md#the-two-programs-of-a-node)):
+  you start it again; a reboot unmasks it too ([The programs of a node](nodes.md#the-programs-of-a-node)):
 
   ```sh
   systemctl mask --runtime torngatd

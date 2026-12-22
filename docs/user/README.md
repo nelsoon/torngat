@@ -110,7 +110,7 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
   `FAILED_PRECONDITION` ("being deleted").
 - A second delete of an instance that is `deleting` changes nothing and answers the same operation.
 - Its network address and its volumes stay yours, and cannot be given to another instance, until it is gone. Then they
-  are free. Its boot disk is deleted with it, unless it was made with `"keep": true`.
+  are free. Its boot disk is deleted with it, unless its `boot_disk` says `"keep": true` when you delete it.
 - An instance that was never placed on a node runs nowhere: it is removed at once and the operation is already done.
 - If the instance was still being created, the create operation ends `CANCELLED`.
 - If the instance does not go, ask your operator: its node may be down. It leaves when the node is back.
@@ -178,7 +178,8 @@ A session already open runs on until it closes, even if the key it was opened wi
 ```
 
 - `boot_disk` makes the volume `<instance>-boot`, which is deleted with the instance. With `"keep": true` it stays
-  and becomes a volume like any other (another instance can use it in `disks`). The instance's name must then be at most
+  and becomes a volume like any other (another instance can use it in `disks`). `keep` can be changed at any time before
+  the delete, which follows the last change that was answered. The instance's name must then be at most
   58 characters, and no other volume may have that name.
 - A disk's speed (IOPS, bytes per second) may be limited by its volume type, by the volume's size for some types: ask
   your operator what each type gives.

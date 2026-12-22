@@ -82,6 +82,9 @@ pub const MAX_HEAD: usize = 64 * 1024;
 /// Time a client has to send a request's line and headers, the first and each one after it on
 /// the same connection; a connection idle for longer is closed.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time a connection that had no request yet has for its first one once the server stops
+/// ([`serve_tls_until`]).
+pub const STOP_FIRST_REQUEST: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct AppState {
@@ -214,8 +217,10 @@ where
 
 /// [`serve_tls`] until `stop`: then `incoming` is dropped, which closes its listener, so new
 /// connections are refused at once, and a request under way has `grace` to be answered, its
-/// connection closed after it. `Ok` once every connection has ended, or `grace` after the stop. A
-/// WebSocket console is not waited for: it ends with the process.
+/// connection closed after it; a connection that had no request yet has [`STOP_FIRST_REQUEST`] for
+/// it. `Ok` once every connection has ended, or `grace` after the stop. When `incoming` ends by
+/// itself, its connections end the same way, then it is [`ServeError::Stopped`]. A WebSocket console
+/// is not waited for: it ends with the process.
 pub async fn serve_tls_until<S>(
     incoming: S,
     state: AppState,
@@ -243,10 +248,13 @@ where
     let conns = Connections::new(app, MAX_CONNECTIONS, limit);
     let mut incoming = Box::pin(incoming);
     let mut stop = std::pin::pin!(stop);
-    loop {
+    let ended = loop {
         let conn = tokio::select! {
-            () = &mut stop => break,
-            conn = incoming.next() => conn.ok_or(ServeError::Stopped)?,
+            () = &mut stop => break Ok(()),
+            conn = incoming.next() => match conn {
+                Some(conn) => conn,
+                None => break Err(ServeError::Stopped),
+            },
         };
         let Ok(tls) = conn else { continue };
         let Ok(peer) = tls.get_ref().0.peer_addr() else {
@@ -258,12 +266,12 @@ where
         }
         let key = client_key(tls.get_ref().1.peer_certificates());
         conns.serve(tls, peer, key);
-    }
+    };
     drop(incoming);
     conns.stopping.send_replace(true);
     // Each connection's task holds a receiver until it ends.
     let _ = tokio::time::timeout(grace, conns.stopping.closed()).await;
-    Ok(())
+    ended
 }
 
 /// The key of the certificate a client presented (and proved: the server's verifier checked that),
@@ -310,8 +318,12 @@ impl Connections {
             limit,
             source: auth::Source::of(peer.ip()),
         });
+        // Told at each request: one is enough for the stop below.
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let asks = asked.clone();
         let svc = self.router.clone().map_request(
             move |mut req: axum::extract::Request<hyper::body::Incoming>| {
+                asks.notify_one();
                 if let Some(l) = &limited {
                     req.extensions_mut().insert(l.clone());
                 }
@@ -345,11 +357,22 @@ impl Connections {
                     std::future::pending::<()>().await;
                 }
             };
+            // The connection first: a request that came by now is read before it is told to end.
             let ended = tokio::select! {
+                biased;
                 r = &mut conn => r,
                 () = stop => {
-                    conn.as_mut().graceful_shutdown();
-                    conn.await
+                    // hyper closes a connection it has read nothing from yet: its first request may
+                    // be on its way, sent as soon as the client's side of the handshake ended.
+                    let first = tokio::time::timeout(STOP_FIRST_REQUEST, asked.notified());
+                    tokio::select! {
+                        biased;
+                        r = &mut conn => r,
+                        _ = first => {
+                            conn.as_mut().graceful_shutdown();
+                            conn.await
+                        }
+                    }
                 }
             };
             if let Err(e) = ended {

@@ -19,9 +19,8 @@ use tokio::task::JoinSet;
 use torngat_api::Scope;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::operation::{Operation, OperationError};
-use torngat_store::{
-    Condition, Key, Kv, Operation as Write, Precondition, StoreError, Transaction,
-};
+use torngat_seam::allocations::as_read;
+use torngat_store::{Condition, Key, Kv, Operation as Write, StoreError, Transaction, Versioned};
 use uuid::Uuid;
 
 use crate::scheduler::ScheduleError;
@@ -68,7 +67,7 @@ fn target(inst: &Instance) -> String {
     )
 }
 
-/// Tries of [`finish`] and [`complete`] while other writers keep changing the operation; the next
+/// Tries of [`complete`] while other writers keep changing the operation; the next
 /// pass tries again.
 const TRIES: usize = 8;
 
@@ -87,38 +86,33 @@ fn ended(
         .ended(error, now)
 }
 
-/// Writes the operation `id` of `inst`'s delete as done (creating it if missing). Idempotent.
-/// Whether it is done now: `false` if other writers kept it from being written (the next pass
-/// tries again).
-pub(crate) async fn finish(kv: &impl Kv, inst: &Instance, id: Uuid) -> Result<bool, ScheduleError> {
+/// What ends the operation `id` of `inst`'s delete: its record done, on the condition that it is as
+/// read; nothing if it is done already. One that does not decode is made again, as one that is
+/// missing: it must not keep its instance from being removed.
+pub(crate) async fn finish(
+    kv: &impl Kv,
+    inst: &Instance,
+    id: Uuid,
+) -> Result<Option<(Condition, Write)>, ScheduleError> {
     let key = keys::operation(&inst.metadata.scope, id)?;
-    for _ in 0..TRIES {
-        let (pre, stored) = match kv.get(&key).await? {
-            Some(v) => (
-                Precondition::Revision(v.revision),
-                Some(serde_json::from_slice::<Operation>(&v.value)?),
-            ),
-            None => (Precondition::Absent, None),
-        };
-        if stored.as_ref().is_some_and(|op| op.done) {
-            return Ok(true);
-        }
-        let op = serde_json::to_vec(&ended(stored, inst, id, None))?;
-        match kv.put(key.clone(), op, pre).await {
-            Ok(_) => return Ok(true),
-            Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
-        }
+    let read = kv.get(&key).await?;
+    let stored = read.as_ref().and_then(decoded);
+    if stored.as_ref().is_some_and(|op| op.done) {
+        return Ok(None);
     }
-    Ok(false)
+    let value = serde_json::to_vec(&ended(stored, inst, id, None))?;
+    let as_read = as_read(&key, read.as_ref());
+    Ok(Some((as_read, Write::Put { key, value })))
 }
 
-/// Whether the operation `id` of `scope` is recorded as done.
+fn decoded(v: &Versioned) -> Option<Operation> {
+    serde_json::from_slice(&v.value).ok()
+}
+
+/// Whether the operation `id` of `scope` is recorded as done; one that does not decode is not.
 pub(crate) async fn is_done(kv: &impl Kv, scope: &Scope, id: Uuid) -> Result<bool, ScheduleError> {
-    Ok(match kv.get(&keys::operation(scope, id)?).await? {
-        Some(v) => serde_json::from_slice::<Operation>(&v.value)?.done,
-        None => false,
-    })
+    let read = kv.get(&keys::operation(scope, id)?).await?;
+    Ok(read.as_ref().and_then(decoded).is_some_and(|op| op.done))
 }
 
 /// The instances among `rows` (as read) whose operation is due, at their revision. Tests only:
@@ -218,20 +212,12 @@ async fn complete(
     cleared.metadata.etag = None;
     let cleared = serde_json::to_vec(&cleared)?;
     for _ in 0..TRIES {
-        let (read, stored) = match kv.get(&op_key).await? {
-            Some(v) => (
-                Condition::Revision {
-                    key: op_key.clone(),
-                    revision: v.revision,
-                },
-                Some(serde_json::from_slice::<Operation>(&v.value)?),
-            ),
-            None => (
-                Condition::Absent {
-                    key: op_key.clone(),
-                },
-                None,
-            ),
+        let read = kv.get(&op_key).await?;
+        // One that does not decode fails this completion alone and is left as it is; its instance
+        // can still be deleted ([`finish`]).
+        let stored: Option<Operation> = match &read {
+            Some(v) => Some(serde_json::from_slice(&v.value)?),
+            None => None,
         };
         let mut writes = vec![Write::Put {
             key: key.clone(),
@@ -247,7 +233,13 @@ async fn complete(
             key: key.clone(),
             revision: rev,
         };
-        match kv.transact(Transaction::new(vec![at, read], writes)).await {
+        match kv
+            .transact(Transaction::new(
+                vec![at, as_read(&op_key, read.as_ref())],
+                writes,
+            ))
+            .await
+        {
             Ok(_) => return Ok(true),
             // The instance changed: the next pass.
             Err(StoreError::ConditionFailed { failed })
@@ -269,6 +261,7 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::{Value, json};
+    use torngat_store::Precondition;
 
     use super::*;
     use crate::Controller;

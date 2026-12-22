@@ -509,8 +509,10 @@ pub struct DeleteQuery {
 /// Deletes an instance in two steps. One that has a node is marked (`metadata.delete_time`, a new
 /// generation that its node sees) and stays, holding its addresses and volumes, until its node
 /// reports it stopped at that generation; the controller then removes it
-/// (`torngat_controller::deletes`). One without a node runs nowhere and is removed at once. The
-/// answer is the delete's operation; a second delete answers the same one.
+/// (`torngat_controller::deletes`). One without a node runs nowhere and is removed at once. In
+/// both cases the write that removes it settles its boot disk by its `boot_disk.keep`
+/// ([`torngat_seam::remove_instance`]). The answer is the delete's operation; a second delete
+/// answers the same one.
 ///
 /// The instance's change, the delete's operation and the end of a create still in flight are one
 /// transaction, on the condition that the instance (and that create's operation) is as read: a
@@ -522,11 +524,27 @@ pub async fn delete_instance(
 ) -> Result<Json<Operation>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
-    let q = query(q)?;
-    let key = instance_key(&scope, &n)?;
-    let target = resource_path(&scope, "instances", &n);
-    let sent = q.etag.map(Etag);
-    let mut attempts = if sent.is_some() { 1 } else { CAS_RETRIES };
+    let sent = query(q)?.etag.map(Etag);
+    delete_then(&st, &scope, &n, sent, async || {})
+        .await
+        .map(Json)
+}
+
+/// [`delete_instance`] of the instance `n` in `scope`, with `between` run in each attempt after its
+/// reads and before the write (a test's seam for what changes there).
+async fn delete_then(
+    st: &AppState,
+    scope: &Scope,
+    n: &Name,
+    sent: Option<Etag>,
+    mut between: impl AsyncFnMut(),
+) -> Result<Operation, ApiError> {
+    let key = instance_key(scope, n)?;
+    let target = resource_path(scope, "instances", n);
+    // Also with an etag: it is checked at each attempt, and the write also fails when only the
+    // boot volume changed (its node's report), which the etag does not cover.
+    let mut attempts = CAS_RETRIES;
+    let mut asked = None;
     loop {
         attempts -= 1;
         let cur = st
@@ -537,71 +555,79 @@ pub async fn delete_instance(
         let rev = cur.revision;
         let etag = check_etag(st.cluster, sent.as_ref(), &cur);
         // One that does not decode may run somewhere: it is not removed blindly.
-        let mut inst: Instance = decode(&st, cur)?;
+        let mut inst: Instance = decode(st, cur)?;
+        // Deleted and made again under its name since the first read: not the one asked for.
+        if *asked.get_or_insert(inst.metadata.uid) != inst.metadata.uid {
+            return Err(ApiError::NotFound(target));
+        }
         // Already being deleted: whatever etag, nothing changes.
         if inst.metadata.delete_time.is_some() {
             let Some(id) = inst.status.pending_operation else {
                 return Err(ApiError::Internal("a delete without its operation".into()));
             };
-            return get_op(&st, &scope, id).await.map(Json);
+            return get_op(st, scope, id).await;
         }
         etag?;
         let now = now();
         // No project has a uid yet (#555). The id is new: nothing else writes its key.
-        let mut op = Operation::in_project(&scope, None, Uuid::now_v7(), target.clone(), now);
-        let mut conditions = vec![Condition::Revision {
-            key: key.clone(),
-            revision: rev,
-        }];
-        let mut writes = Vec::new();
-        if let Some(id) = inst.status.pending_operation
-            && let Some((as_read, put)) = cancelled(&st, &scope, id, &target, now).await?
-        {
-            conditions.push(as_read);
-            writes.push(put);
+        let mut op = Operation::in_project(scope, None, Uuid::now_v7(), target.clone(), now);
+        if inst.status.node.is_some() {
+            op.message = Some(WAITING.to_owned());
+        } else {
+            op = op.ended(None, now);
         }
-        writes.push(match inst.status.node {
-            None => {
-                op = op.ended(None, now);
-                Write::Delete { key: key.clone() }
-            }
+        // What is written with the instance: the end of a create still in flight, cancelled, and
+        // the delete's operation.
+        let pending = inst.status.pending_operation;
+        let with = async {
+            let cancelled = match pending {
+                Some(id) => cancelled(st, scope, id, &target, now).await?,
+                None => None,
+            };
+            let (conditions, mut writes): (Vec<_>, Vec<_>) = cancelled.into_iter().unzip();
+            writes.push(Write::Put {
+                key: op_key(scope, op.id)?,
+                value: serde_json::to_vec(&op)?,
+            });
+            between().await;
+            Ok::<_, ApiError>((conditions, writes))
+        };
+        let written = match inst.status.node {
+            // With what becomes of its boot disk (#602).
+            None => torngat_seam::remove_instance(&st.seam, &inst, rev, with).await,
             Some(_) => {
-                op.message = Some(WAITING.to_owned());
+                let (mut conditions, mut writes) = with.await?;
                 inst.metadata.delete_time = Some(now);
                 inst.metadata.update_time = inst.metadata.delete_time;
                 // The generation its node sees, and reports stopped at.
                 inst.metadata.generation += 1;
                 inst.metadata.etag = None;
                 inst.status.pending_operation = Some(op.id);
-                Write::Put {
+                conditions.push(Condition::Revision {
+                    key: key.clone(),
+                    revision: rev,
+                });
+                writes.push(Write::Put {
                     key: key.clone(),
                     value: serde_json::to_vec(&inst)?,
-                }
+                });
+                let written = st.seam.transact(Transaction::new(conditions, writes)).await;
+                written.map_err(|e| match e {
+                    StoreError::ConditionFailed { .. } => {
+                        ApiError::Aborted("the object changed; re-read it and retry".into())
+                    }
+                    e => e.into(),
+                })
             }
-        });
-        writes.push(Write::Put {
-            key: op_key(&scope, op.id)?,
-            value: serde_json::to_vec(&op)?,
-        });
-        match st.seam.transact(Transaction::new(conditions, writes)).await {
-            Ok(_) => return Ok(Json(op)),
-            Err(StoreError::ConditionFailed { failed })
-                if failed
-                    .iter()
-                    .any(|f| f.position == 0 && f.current.is_none()) =>
-            {
-                return Err(ApiError::NotFound(target));
-            }
-            // Changed meanwhile (placed, reported on, its create completed): read again.
-            Err(StoreError::ConditionFailed { .. }) if attempts > 0 => {
+        };
+        match written {
+            Ok(_) => return Ok(op),
+            // It, its boot volume or its create's operation changed meanwhile (placed, reported
+            // on, completed, gone): read again.
+            Err(ApiError::Aborted(_)) if attempts > 0 => {
                 retry_wait(CAS_RETRIES - attempts).await;
             }
-            Err(StoreError::ConditionFailed { .. }) => {
-                return Err(ApiError::Aborted(
-                    "the object changed; re-read it and retry".into(),
-                ));
-            }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -628,13 +654,7 @@ async fn cancelled(
     if stored.as_ref().is_some_and(|op| op.done) {
         return Ok(None);
     }
-    let as_read = match read {
-        Some(v) => Condition::Revision {
-            key: key.clone(),
-            revision: v.revision,
-        },
-        None => Condition::Absent { key: key.clone() },
-    };
+    let as_read = torngat_seam::allocations::as_read(&key, read.as_ref());
     let error = torngat_api::operation::OperationError {
         code: "CANCELLED".into(),
         message: "the instance was deleted".into(),
@@ -1652,6 +1672,79 @@ mod tests {
         let k = removal::removal_key(&n1(), Role::Compute).unwrap();
         assert!(st.seam.get(&k).await.unwrap().is_some());
         held.store.shutdown().await.unwrap();
+    }
+
+    /// #602: a delete with the etag of the instance as it is, whose boot volume is written (its
+    /// node's report) between the delete's read of it and its write, is tried again and done: the
+    /// etag does not cover the volume. An instance changed there, or deleted and made again under its
+    /// name, stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_with_an_etag_is_tried_again_when_only_its_boot_volume_changed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let scope = project_scope("acme", "web").unwrap();
+        let vm = Name::new("vm").unwrap();
+        let ikey = instance_key(&scope, &vm).unwrap();
+        let mut segs = scope.segments();
+        segs.extend(["volumes", "vm-boot"]);
+        let vkey = store_key("storage", &segs).unwrap();
+        let uid = Uuid::now_v7();
+        let object = |name: &str, uid: Uuid, spec: serde_json::Value, status: serde_json::Value| {
+            let meta = json!({"name": name, "scope": scope, "uid": uid, "generation": 1});
+            serde_json::to_vec(&json!({"metadata": meta, "spec": spec, "status": status})).unwrap()
+        };
+        let disk = json!({"volume_type": "fast", "size_gib": 1, "keep": true});
+        let spec = json!({"vcpus": 1, "memory_mib": 64, "boot_disk": disk});
+        let instance = |uid: Uuid| object("vm", uid, spec.clone(), json!({}));
+        let volume = |bytes: u64| {
+            let owner = json!({"instance": uid, "delete_with_it": true});
+            let spec = json!({"volume_type": "fast", "size_gib": 1});
+            object(
+                "vm-boot",
+                uid,
+                spec,
+                json!({"owner": owner, "size_bytes": bytes}),
+            )
+        };
+        let put =
+            async |k: &Key, v: Vec<u8>| store.put(k.clone(), v, Precondition::None).await.unwrap();
+        put(&vkey, volume(0)).await;
+
+        // Changed there: the instance, the instance made again under its name (no etag, which would
+        // refuse it), the volume.
+        for changed in ["instance", "made again", "volume"] {
+            let rev = put(&ikey, instance(uid)).await;
+            let sent = (changed != "made again").then(|| etag(st.cluster, rev));
+            let mut tries = 0;
+            let r = delete_then(&st, &scope, &vm, sent, async || {
+                tries += 1;
+                match changed {
+                    _ if tries > 1 => {}
+                    "instance" => _ = put(&ikey, instance(uid)).await,
+                    "made again" => _ = put(&ikey, instance(Uuid::now_v7())).await,
+                    _ => _ = put(&vkey, volume(7)).await,
+                }
+            })
+            .await;
+            if changed != "volume" {
+                match changed {
+                    "instance" => assert!(matches!(r, Err(ApiError::Aborted(_))), "{r:?}"),
+                    _ => assert!(matches!(r, Err(ApiError::NotFound(_))), "{r:?}"),
+                }
+                assert_eq!(tries, 1, "{changed}");
+                assert!(store.get(&ikey).await.unwrap().is_some(), "{changed}");
+                continue;
+            }
+            assert!(r.unwrap().done);
+            assert_eq!(tries, 2);
+            assert!(store.get(&ikey).await.unwrap().is_none());
+            let left = store.get(&vkey).await.unwrap().unwrap();
+            let left: serde_json::Value = serde_json::from_slice(&left.value).unwrap();
+            assert_eq!(left["status"].get("owner"), None, "{left}");
+            assert_eq!(left["status"]["size_bytes"], 7);
+        }
+        store.shutdown().await.unwrap();
     }
 
     /// Removal numbers that cannot grow refuse taking `compute` away with that reason (not "cannot
