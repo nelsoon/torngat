@@ -6,15 +6,23 @@
 //! nor in another one that has its name since. The record of a request id is written in the same
 //! transaction: an id is used exactly when what it asked for was made, and a refused create leaves
 //! nothing behind.
+//!
+//! A create that names a volume type, in a project or of the platform ([`make`]), is also on the
+//! condition that the type is as read and not being deleted (#623).
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use torngat_api::Scope;
+use torngat_api::image::ImageSpec;
+use torngat_api::network::{NetworkSpec, ProviderNetworkSpec};
+use torngat_api::storage::{VolumeSpec, VolumeTypeSpec};
+use torngat_api::{Name, Scope};
 use torngat_store::{Condition, Key, Operation as Write, StoreError};
 use uuid::Uuid;
 
+use crate::crud::{CAS_RETRIES, retry_wait};
 use crate::handlers::store_key;
+use crate::storage::type_as_read;
 use crate::tenancy::{Resolved, transact_within};
 use crate::{ApiError, AppState};
 
@@ -27,8 +35,39 @@ pub(crate) enum NotMade {
     IdUsed,
 }
 
+/// A spec that [`crate::crud::Kind`] makes objects of: it says the volume type it names, so that no
+/// create of one goes without its type's condition.
+pub(crate) trait NamesType {
+    fn volume_type(&self) -> Option<&Name>;
+}
+
+impl NamesType for VolumeSpec {
+    fn volume_type(&self) -> Option<&Name> {
+        Some(&self.volume_type)
+    }
+}
+
+impl NamesType for ImageSpec {
+    fn volume_type(&self) -> Option<&Name> {
+        Some(&self.volume_type)
+    }
+}
+
+/// Specs that name no volume type.
+macro_rules! names_no_type {
+    ($($spec:ty),*) => {$(
+        impl NamesType for $spec {
+            fn volume_type(&self) -> Option<&Name> {
+                None
+            }
+        }
+    )*};
+}
+names_no_type!(NetworkSpec, ProviderNetworkSpec, VolumeTypeSpec);
+
 /// The conditions and the writes of a create, without the project's condition: the object, where
-/// none has its name, its operation if it has one, and the claim of its request id if it has one.
+/// none has its name, its operation if it has one, the claim of its request id if it has one, and
+/// last the condition on the volume type it names, if it names one.
 ///
 /// What this makes stays at least two conditions and two writes under the store's limits, the
 /// project's condition counted: room for a bound on what a project holds, checked and counted in
@@ -37,6 +76,7 @@ fn parts(
     (key, value): (Key, Vec<u8>),
     operation: Option<Write>,
     claim: Option<(Condition, Write)>,
+    volume_type: Option<Condition>,
 ) -> (Vec<Condition>, Vec<Write>) {
     let mut conditions = vec![Condition::Absent { key: key.clone() }];
     let mut writes = vec![Write::Put { key, value }];
@@ -45,33 +85,73 @@ fn parts(
         conditions.push(as_read);
         writes.push(record);
     }
+    conditions.extend(volume_type);
     (conditions, writes)
 }
 
 /// Makes `object` (its key and value) in the project `within`, with its `operation` and the
-/// `claim` of its request id ([`RequestId::claim`]), in one transaction. The revision it was made
-/// at. Every create in a project goes through here.
+/// `claim` of its request id ([`RequestId::claim`]), in one transaction, on the volume type it
+/// names. The revision it was made at. Every create in a project goes through here.
 pub(crate) async fn create_in(
     st: &AppState,
     within: &Resolved,
     object: (Key, Vec<u8>),
     operation: Option<Write>,
     claim: Option<(Condition, Write)>,
+    volume_type: Option<&Name>,
 ) -> Result<Result<u64, NotMade>, ApiError> {
-    let (conditions, writes) = parts(object, operation, claim);
-    match transact_within(st, within.clone(), conditions, writes).await? {
-        Ok(revision) => Ok(Ok(revision)),
-        // The claim first: when another attempt of the same request made the object, both fail.
-        Err(StoreError::ConditionFailed { failed }) => {
-            let id_used = failed.iter().any(|f| f.position == 1);
-            Ok(Err(if id_used {
-                NotMade::IdUsed
-            } else {
-                NotMade::NameTaken
-            }))
+    let write = |conditions, writes| transact_within(st, within.clone(), conditions, writes);
+    make(st, object, operation, claim, volume_type, write).await
+}
+
+/// Makes `object`, as [`create_in`] does, by `write`, which writes all of it in one transaction and
+/// answers what the store answered. The volume type it names is read here and is a condition of the
+/// write: one that is not there, or is being deleted, refuses the create. When only the type's
+/// record changed since, it is read again, at most [`CAS_RETRIES`] times; a type made again under
+/// the name is then the one the object names, and nothing of the earlier one is kept.
+pub(crate) async fn make<F>(
+    st: &AppState,
+    object: (Key, Vec<u8>),
+    operation: Option<Write>,
+    claim: Option<(Condition, Write)>,
+    volume_type: Option<&Name>,
+    write: impl Fn(Vec<Condition>, Vec<Write>) -> F,
+) -> Result<Result<u64, NotMade>, ApiError>
+where
+    F: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
+{
+    let as_read = match volume_type {
+        Some(t) => Some(type_as_read(st, t).await?),
+        None => None,
+    };
+    let claimed = claim.is_some();
+    let (mut conditions, writes) = parts(object, operation, claim, as_read);
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+            if let (Some(t), Some(last)) = (volume_type, conditions.last_mut()) {
+                *last = type_as_read(st, t).await?;
+            }
         }
-        Err(e) => Err(e.into()),
+        match write(conditions.clone(), writes.clone()).await? {
+            Ok(revision) => return Ok(Ok(revision)),
+            Err(StoreError::ConditionFailed { failed }) => {
+                let at = |position| failed.iter().any(|f| f.position == position);
+                // The claim first: when another attempt of the same request made the object, both
+                // fail.
+                if claimed && at(1) {
+                    return Ok(Err(NotMade::IdUsed));
+                }
+                if at(0) {
+                    return Ok(Err(NotMade::NameTaken));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
+    Err(ApiError::Aborted(
+        "the volume type kept changing: retry".into(),
+    ))
 }
 
 /// The version of [`Record`]'s format.
@@ -184,7 +264,7 @@ impl RequestId {
 }
 
 #[cfg(all(test, feature = "test-util"))]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use serde_json::json;
     use torngat_api::Name;
@@ -196,7 +276,8 @@ mod tests {
     use crate::tenancy::race_tests::{Meanwhile, change_state};
     use crate::tenancy::resolve;
 
-    /// What `parts` makes of the largest create, with an operation and a request id, leaves two
+    /// What `parts` makes of the largest create, with an operation, a request id and a volume type (an
+    /// instance's; its condition is the third since #623), leaves two
     /// conditions and two writes of a transaction free, one condition more counted for its project
     /// (`transact_within` adds it): room for a quota.
     #[test]
@@ -207,8 +288,14 @@ mod tests {
             value: Vec::new(),
         };
         let claim = (Condition::Absent { key: key("c") }, put("c"));
-        let (conditions, writes) = parts((key("a"), Vec::new()), Some(put("b")), Some(claim));
-        assert_eq!((conditions.len(), writes.len()), (2, 3));
+        let as_read = Condition::Exists { key: key("d") };
+        let (conditions, writes) = parts(
+            (key("a"), Vec::new()),
+            Some(put("b")),
+            Some(claim),
+            Some(as_read),
+        );
+        assert_eq!((conditions.len(), writes.len()), (3, 3));
         assert!(conditions.len() + 1 + 2 <= MAX_CONDITIONS);
         assert!(writes.len() + 2 <= MAX_OPERATIONS);
     }
@@ -279,11 +366,11 @@ mod tests {
         }
     }
 
-    /// A store with the project `acme/web`.
-    struct Env {
-        st: AppState,
-        store: Store,
-        web: Scope,
+    /// A store with the project `acme/web` and the volume type `fast`.
+    pub(crate) struct Env {
+        pub(crate) st: AppState,
+        pub(crate) store: Store,
+        pub(crate) web: Scope,
         _dir: tempfile::TempDir,
     }
 
@@ -291,10 +378,16 @@ mod tests {
     const KINDS: [&str; 5] = ["instance", "volume", "volume by id", "image", "network"];
 
     impl Env {
-        async fn new() -> Self {
+        pub(crate) async fn new() -> Self {
             let dir = tempfile::TempDir::new().unwrap();
             let store = crate::testing::open_store(dir.path()).await;
             crate::testing::write_project(&store, "acme", "web").await;
+            let meta = json!({"name": "fast", "scope": Scope::Platform, "uid": Uuid::now_v7()});
+            let fast =
+                json!({"metadata": meta, "spec": {"pools": [], "description": ""}}).to_string();
+            let key = Key::new("platform", ["volumetypes", "fast"]).unwrap();
+            let put = store.put(key, fast.into_bytes(), Precondition::None);
+            put.await.unwrap();
             Self {
                 st: crate::testing::state(&store, dir.path()),
                 store,
@@ -304,7 +397,7 @@ mod tests {
         }
 
         /// Creates an object of `kind` in `within`, with a request id where it takes one.
-        async fn create(&self, kind: &str, within: Resolved) -> Result<(), ApiError> {
+        pub(crate) async fn create(&self, kind: &str, within: Resolved) -> Result<(), ApiError> {
             fn input<S>(spec: Value) -> crate::crud::Input<S>
             where
                 S: DeserializeOwned + Serialize,
@@ -317,7 +410,7 @@ mod tests {
             let sum = json!({"sha256": "0".repeat(64)});
             let made = match kind {
                 "instance" => {
-                    let spec = json!({"vcpus": 1, "memory_mib": 512});
+                    let spec = json!({"vcpus": 1, "memory_mib": 512, "boot_disk": volume});
                     let input = serde_json::from_value(json!({"spec": spec})).unwrap();
                     let made = crate::handlers::create(st.clone(), within, n, input, Some(id));
                     return made.await.map(drop);
@@ -330,7 +423,7 @@ mod tests {
                     return made.await.map(drop);
                 }
                 "volume" => crate::storage::VOLUMES
-                    .create_in::<torngat_api::storage::VolumeSpec, Value>(
+                    .create_in::<VolumeSpec, torngat_api::storage::VolumeStatus>(
                         st,
                         &within,
                         (n, id),
@@ -340,7 +433,7 @@ mod tests {
                     .await?
                     .map(drop),
                 "image" => crate::images::IMAGES
-                    .create_in::<torngat_api::image::ImageSpec, Value>(
+                    .create_in::<ImageSpec, torngat_api::image::ImageStatus>(
                         st,
                         &within,
                         (n, id),
@@ -365,7 +458,7 @@ mod tests {
         }
 
         /// The keys of every resource, operation and request record.
-        async fn stored(&self) -> Vec<String> {
+        pub(crate) async fn stored(&self) -> Vec<String> {
             let mut all = Vec::new();
             for keyspace in ["compute", "storage", "images", "network", "ops"] {
                 let whole = Prefix::new(keyspace, []).unwrap();
@@ -445,7 +538,7 @@ mod tests {
         let object = || (Key::new("compute", ["x"]).unwrap(), Vec::new());
         let make = async |r: &RequestId, made: &str| {
             let claim = Some(r.claim(&json!({"made": made})).unwrap());
-            create_in(&e.st, &within, object(), None, claim).await
+            create_in(&e.st, &within, object(), None, claim, None).await
         };
         for old in [
             json!({"target": "old"}),

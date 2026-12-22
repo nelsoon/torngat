@@ -559,7 +559,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/crud.rs",
-        "create",
+        "create_then",
         "the key of the `Kind` it is a method of, named by the constant it is called on",
     ),
     (

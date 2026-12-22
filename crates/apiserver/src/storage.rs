@@ -14,16 +14,17 @@ use torngat_api::storage::{
     StorageError, StoragePool, StoragePoolSpec, StoragePoolStatus, Volume, VolumePhase, VolumeSpec,
     VolumeType, VolumeTypeSpec,
 };
-use torngat_api::{Name, Object, Scope};
-use torngat_store::{Key, Precondition, Prefix, StoreError};
+use torngat_api::{Etag, Name, Object, Scope};
+use torngat_store::{Condition, Key, Precondition, Prefix, StoreError};
 use uuid::Uuid;
 
 use crate::creates::{NotMade, RequestId};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, project_scope, query,
-    resource_path,
+    DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, now, project_scope,
+    query, resource_path,
 };
+use crate::revision::check_etag;
 use crate::tenancy::{Resolved, resolve};
 use crate::{ApiError, AppState};
 
@@ -56,21 +57,32 @@ pub(crate) const VOLUMES: Kind = Kind {
     path: "volumes",
 };
 
-/// Refuses a volume type that does not exist.
-pub(crate) async fn require_type(st: &AppState, t: &Name) -> Result<(), ApiError> {
-    require(st, TYPES.key(&Scope::Platform, t)?, "volume type", t).await
+/// The condition of a create that names the volume type `t`: its record as it is now. Refuses one
+/// that does not exist, or is being deleted: what is created then would name a missing type.
+pub(crate) async fn type_as_read(st: &AppState, t: &Name) -> Result<Condition, ApiError> {
+    let key = TYPES.key(&Scope::Platform, t)?;
+    let missing = invalid(format!("there is no volume type {t}"));
+    // A delete that ended would have removed it or taken its mark off.
+    let deleting = ApiError::FailedPrecondition(format!(
+        "volume type {t} is being deleted: if that does not end, its operator sends the delete again"
+    ));
+    let revision = require(st, &key, [missing, deleting]).await?;
+    Ok(Condition::Revision { key, revision })
 }
 
-/// Refuses a reference to something that does not exist or is being deleted.
-async fn require(st: &AppState, key: Key, what: &str, n: &Name) -> Result<(), ApiError> {
-    let found: Option<Object<serde_json::Value, serde_json::Value>> =
-        match st.seam.get(&key).await? {
-            Some(v) => Some(decode(st, v)?),
-            None => None,
-        };
-    match found {
-        Some(o) if o.metadata.delete_time.is_none() => Ok(()),
-        _ => Err(invalid(format!("there is no {what} {n}"))),
+/// The revision of what `key` holds, for a reference to it. Refuses one that does not exist, or is
+/// being deleted, with the first or the second of `refusals`.
+async fn require(
+    st: &AppState,
+    key: &Key,
+    [missing, deleting]: [ApiError; 2],
+) -> Result<u64, ApiError> {
+    let v = st.seam.get(key).await?.ok_or(missing)?;
+    let revision = v.revision;
+    let o: Object<serde_json::Value, serde_json::Value> = decode(st, v)?;
+    match o.metadata.delete_time {
+        None => Ok(revision),
+        Some(_) => Err(deleting),
     }
 }
 
@@ -196,7 +208,8 @@ async fn check_type(
 ) -> Result<(), ApiError> {
     spec.validate()?;
     for p in spec.pools.difference(old) {
-        require(st, POOLS.key(&Scope::Platform, p)?, "storage pool", p).await?;
+        let none = || invalid(format!("there is no storage pool {p}"));
+        require(st, &POOLS.key(&Scope::Platform, p)?, [none(), none()]).await?;
     }
     Ok(())
 }
@@ -242,50 +255,129 @@ pub async fn update_type(
         .await
 }
 
+/// Deletes a volume type that nothing names (#623). The store has no condition on what other
+/// objects say, so the type is marked first (`metadata.delete_time`), then what names it is looked
+/// for, then it is deleted, or its mark taken off when something does. A create that names it is
+/// made on the condition that its record is as read, without the mark ([`type_as_read`]): one made
+/// before the mark is found, and one after it is refused.
+///
+/// A delete cut short leaves the mark. The next one goes on from it, whatever its etag: the type
+/// has changed only by the mark, which a delete with a good etag set.
 pub async fn delete_type(
     State(st): State<AppState>,
     Path(t): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let n = name("volume type", &t)?;
-    let cur = TYPES
-        .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
-        .await?;
-    // Looks at every instance, image and volume: rare, and for operators only. What is created
-    // meanwhile keeps the name of a missing type, and its volume is not placed (#623).
-    //
-    // Instances and images before the volumes: their volumes may not be made yet, and one made
-    // since, also one kept by an instance gone since, is then among the volumes. An instance being
-    // deleted gets no volume any more.
+    let sent = query(q)?.etag.map(Etag);
+    // In a task of its own: a client that goes away must not leave the mark.
+    in_own_task(async move { delete_type_then(&st, &n, sent, async |_| {}).await }).await
+}
+
+/// Where [`delete_type_then`] is, for its tests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Step {
+    /// About to mark the type, which nothing named.
+    Mark,
+    /// The type is marked, by this delete or another.
+    Marked,
+    /// Marked, and no instance or image names it; the volumes are read next.
+    Volumes,
+}
+
+/// [`delete_type`] of the type `n`, with `at` run at each [`Step`] (a test's seam for what changes
+/// there).
+pub(crate) async fn delete_type_then(
+    st: &AppState,
+    n: &Name,
+    sent: Option<Etag>,
+    mut at: impl AsyncFnMut(Step),
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let key = TYPES.key(&Scope::Platform, n)?;
+    let mut asked = None;
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let cur = TYPES.find(st, &Scope::Platform, n).await?;
+        let mut revision = cur.revision;
+        let etag = check_etag(st.cluster, sent.as_ref(), &cur);
+        let mut t: VolumeType = decode(st, cur)?;
+        // Deleted and made again under its name since the first read: not the one asked for.
+        if *asked.get_or_insert(t.metadata.uid) != t.metadata.uid {
+            return Err(ApiError::NotFound(TYPES.full_name(&Scope::Platform, n)));
+        }
+        t.metadata.etag = None;
+        if t.metadata.delete_time.is_none() {
+            etag?;
+            // Before the mark too: a type in use is refused without holding up any create.
+            refuse_named(st, n, async || {}).await?;
+            at(Step::Mark).await;
+            t.metadata.delete_time = Some(now());
+            let as_read = Precondition::Revision(revision);
+            let put = st.seam.put(key.clone(), serde_json::to_vec(&t)?, as_read);
+            match put.await {
+                Ok(marked) => revision = marked,
+                Err(StoreError::PreconditionFailed { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        at(Step::Marked).await;
+        // The delete and the end of the mark are both on the marked revision: of the deletes that
+        // go on from one mark, one decides, and the others look again.
+        let Err(refused) = refuse_named(st, n, async || at(Step::Volumes).await).await else {
+            match TYPES.delete(st, &Scope::Platform, n, revision).await {
+                Err(ApiError::Aborted(_)) => continue,
+                done => return done,
+            }
+        };
+        t.metadata.delete_time = None;
+        let marked = Precondition::Revision(revision);
+        let put = st.seam.put(key, serde_json::to_vec(&t)?, marked);
+        return match put.await {
+            Ok(_) | Err(StoreError::PreconditionFailed { .. }) => Err(refused),
+            Err(e) => Err(e.into()),
+        };
+    }
+    Err(ApiError::Aborted("the volume type changed; retry".into()))
+}
+
+/// Refuses the delete of the volume type `n` while something names it. Looks at every instance,
+/// image and volume: rare, and for operators only.
+///
+/// Instances and images before the volumes: their volumes may not be made yet, and one made since,
+/// also one kept by an instance gone since, is then among the volumes. An instance being deleted
+/// gets no volume any more. `volumes_next` is run before the volumes are read.
+async fn refuse_named(
+    st: &AppState,
+    n: &Name,
+    volumes_next: impl AsyncFnOnce(),
+) -> Result<(), ApiError> {
     let instances = Prefix::new("compute", ["orgs"]);
     let instances = instances.map_err(|e| ApiError::Internal(e.to_string()))?;
     let user = OnceLock::new();
     let boots = |i: &Instance| {
         let (m, boot) = (&i.metadata, i.spec.boot_disk.as_ref());
         m.delete_time.is_none()
-            && boot.is_some_and(|b| b.volume_type == n)
+            && boot.is_some_and(|b| b.volume_type == *n)
             && user
                 .set(resource_path(&m.scope, "instances", &m.name))
                 .is_ok()
     };
-    any(&st, &instances, boots).await?;
+    any(st, &instances, boots).await?;
+    let used = |by: &str| Err(ApiError::FailedPrecondition(format!("{n} is used by {by}")));
     if let Some(user) = user.into_inner() {
-        return Err(ApiError::FailedPrecondition(format!(
-            "{n} is used by the boot disk of {user}"
-        )));
+        return used(&format!("the boot disk of {user}"));
     }
     let images = crate::images::IMAGES.all()?;
-    if any(&st, &images, |i: &Image| i.spec.volume_type == n).await? {
-        return Err(ApiError::FailedPrecondition(format!(
-            "{n} is used by images"
-        )));
+    if any(st, &images, |i: &Image| i.spec.volume_type == *n).await? {
+        return used("images");
     }
-    if any(&st, &VOLUMES.all()?, |v: &Volume| v.spec.volume_type == n).await? {
-        return Err(ApiError::FailedPrecondition(format!(
-            "{n} is used by volumes"
-        )));
+    volumes_next().await;
+    if any(st, &VOLUMES.all()?, |v: &Volume| v.spec.volume_type == *n).await? {
+        return used("volumes");
     }
-    TYPES.delete(&st, &Scope::Platform, &n, cur.revision).await
+    Ok(())
 }
 
 // ---------- volumes ----------
@@ -368,8 +460,6 @@ pub async fn create_volume(
     let n = name("volume", &q.volume_id)?;
     let input = body(b)?;
     input.spec.validate()?;
-    let t = &input.spec.volume_type;
-    require(&st, TYPES.key(&Scope::Platform, t)?, "volume type", t).await?;
     let Some(rid) = q.request_id else {
         return VOLUMES.create(&st, scope, n, Uuid::now_v7(), input).await;
     };
@@ -573,3 +663,6 @@ pub async fn delete_volume(
     // A pool chosen after this read changes the revision, so the delete fails.
     VOLUMES.delete(&st, &scope, &n, rev).await
 }
+
+#[cfg(all(test, feature = "test-util"))]
+mod type_tests;

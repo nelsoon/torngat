@@ -31,6 +31,10 @@ node; without them no update can be made.
 - Deleting a volume type is refused with `400 FAILED_PRECONDITION` while an instance names it for its boot disk, also one
   whose volume is not made yet because its image is still being imported. The message names one such instance. Before, the
   type could be deleted then, and the instance stayed without a boot disk.
+- An instance, a volume or an image created while its volume type is being deleted is either found by the delete, which is
+  then refused, or refused itself. If creates answer `volume type ... is being deleted` and that does not end, the delete
+  was cut short: [send it again](storage.md#pools-and-volume-types).
+- Update all controllers before you delete a volume type: a controller of the earlier version does not look at this.
 
 ## Nothing is created in a project that does not exist (breaking)
 
