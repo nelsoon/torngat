@@ -140,6 +140,10 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   it, not only those of the member it hands leadership to
   (`a_stream_ended_by_a_leader_that_knew_no_successor_names_it_once_known`): on a loaded machine
   that member lost the lead to the third within the hand-over's wait, and the third told it.
+- A wait for a state to settle (unchanged for a time) does not count its absence: a node with no
+  stream for 2 s may only be between two, waiting before it connects again, so the time starts
+  again while there is none, within a deadline
+  (`a_controller_back_as_a_follower_sends_nodes_on` in `crates/controller/tests/follow_leader.rs`).
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
