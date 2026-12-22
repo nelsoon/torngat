@@ -492,6 +492,27 @@ async fn organizations_and_projects_against_the_api() {
         let o = e.run(&["project", "show", bad]).await;
         assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
     }
+
+    // Deleted from the inside out; a project by its uid, read when it is not given.
+    let o = e.run(&["org", "delete", "acme"]).await;
+    let why = "FAILED_PRECONDITION: orgs/acme is not empty, delete what is in it first: projects";
+    assert!(o.stderr.contains(why), "{}", o.stderr);
+    let uid = changed["metadata"]["uid"].as_str().unwrap();
+    let by_uid = |uid| ["project", "delete", "acme/web", "--uid", uid];
+    for (uid, code) in [(id, 1), ("x&etag=y", 2)] {
+        let o = e.run(&by_uid(uid)).await;
+        assert_eq!(o.code, code, "{uid}: {}", o.stderr);
+    }
+    let by_name = ["project", "delete", "acme/web"];
+    let o = e.ok(&by_name).await;
+    assert!(o.stderr.contains(uid), "{}", o.stderr);
+    for again in [&by_name[..], &by_uid(uid)] {
+        let o = e.run(again).await;
+        assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
+    }
+    e.ok(&["org", "delete", "acme"]).await;
+    let o = e.run(&["org", "create", "acme"]).await;
+    assert!(o.stderr.contains("cannot be used again"), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 
@@ -2960,6 +2981,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["org", "create", "acme", "--display-name=@"],
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
+        vec!["project", "delete", "acme/web", "--uid=@"],
         vec!["admin-key", "add", "x", "@"],
         vec!["admin-key", "remove", "x", "--fingerprint=@"],
         vec!["admin-key", "new", "--label=@"],

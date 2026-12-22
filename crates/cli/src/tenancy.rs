@@ -52,7 +52,7 @@ impl Texts {
 }
 
 /// A UUID as `uuidgen` writes it. Anything else is refused here: it would go in an address.
-fn parse_request_id(s: &str) -> Result<String, &'static str> {
+fn parse_uuid(s: &str) -> Result<String, &'static str> {
     let shape = s.bytes().enumerate().all(|(i, b)| match i {
         8 | 13 | 18 | 23 => b == b'-',
         _ => b.is_ascii_hexdigit(),
@@ -77,7 +77,7 @@ pub(crate) enum OrgCmd {
         texts: Texts,
         /// A UUID of your own for this create: the same command sent again with it makes nothing
         /// twice and answers the organization the first one made. With other content it is refused
-        #[arg(long, value_parser = parse_request_id)]
+        #[arg(long, value_parser = parse_uuid)]
         request_id: Option<String>,
     },
     /// Change the display name or the description
@@ -87,6 +87,9 @@ pub(crate) enum OrgCmd {
         #[command(flatten)]
         texts: Texts,
     },
+    /// Delete an organization in which there is no project any more. Its name is never given to
+    /// another one
+    Delete(NameArg),
 }
 
 /// `ORG/PROJECT`.
@@ -130,10 +133,26 @@ pub(crate) enum ProjectCmd {
         #[command(flatten)]
         texts: Texts,
     },
+    /// Delete a project in which there is nothing any more. Its name can be used again
+    Delete {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        /// The project's `metadata.uid`; without it, that of the project of this name now, which
+        /// is printed. A script that may send the delete again gives it: another project can
+        /// have the name by then
+        #[arg(long, value_parser = parse_uuid)]
+        uid: Option<String>,
+    },
 }
 
 async fn show(c: &Client, path: &str) -> Result<(), String> {
     print_json(&parse(&c.request("GET", path, None).await?)?);
+    Ok(())
+}
+
+async fn delete(c: &Client, path: &str) -> Result<(), String> {
+    answer(&c.request("DELETE", path, None).await?);
     Ok(())
 }
 
@@ -154,6 +173,7 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             Ok(())
         }
         OrgCmd::Update { name, texts } => texts.update(c, &format!("/v1/orgs/{name}")).await,
+        OrgCmd::Delete(a) => delete(c, &format!("{ORGS_PATH}/{}", a.name)).await,
     }
 }
 
@@ -172,5 +192,19 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
             Ok(())
         }
         ProjectCmd::Update { name, texts } => texts.update(c, &path(name)).await,
+        ProjectCmd::Delete { name, uid } => {
+            let path = path(name);
+            let uid = match uid {
+                Some(uid) => uid.clone(),
+                None => {
+                    let found = parse(&c.request("GET", &path, None).await?)?;
+                    let uid = found["metadata"]["uid"].as_str().unwrap_or_default();
+                    let uid = parse_uuid(uid).map_err(|e| format!("the project's uid is {e}"))?;
+                    eprintln!("deleting {}/{}, uid {uid}", name.org, name.project);
+                    uid
+                }
+            };
+            delete(c, &format!("{path}?uid={uid}")).await
+        }
     }
 }
