@@ -68,21 +68,28 @@ waiting_for() {
     # node.json has a member section, written by serde_json with two spaces of indent): active
     # (and, below, without restarting). Restarted 2 s after any failure without a limit, it is
     # almost never `failed` when sampled. On a node without a section: not failed (it does not run).
+    # With it, on every member, whether it runs the controller's services or not, its serving
+    # program (#144 S2-6), started again without a limit too.
     if grep -q '^  "member": {' /var/lib/torngat/node.json 2>/dev/null; then
-      systemctl -q is-active torngat-controller.service || { echo "torngat-controller to be active"; return; }
+      for u in torngat-controller torngat-controller-serve; do
+        systemctl -q is-active "$u.service" || { echo "$u to be active"; return; }
+      done
     else
       ! systemctl -q is-failed torngat-controller.service || { echo "torngat-controller not to be failed"; return; }
     fi
   fi
 }
 
-# The runs of the two simple services, which are active as soon as they started, even if they
-# fail right after: a restart of either gives another InvocationID (empty while not running).
-runs() { systemctl show -P InvocationID torngatd.service torngat-controller.service | tr '\n' ' '; }
+# The runs of the three simple services, which are active as soon as they started, even if they
+# fail right after: a restart of any gives another InvocationID (empty while not running).
+runs() {
+  systemctl show -P InvocationID torngatd.service torngat-controller.service torngat-controller-serve.service |
+    tr '\n' ' '
+}
 uptime_s() { cut -d. -f1 /proc/uptime; }
 pause() { sleep 5; }
 
-# Everything must hold for 30 seconds in a row, neither service restarting.
+# Everything must hold for 30 seconds in a row, no service restarting.
 healthy_for_30s() {
   local since= run= last= what now id
   while :; do

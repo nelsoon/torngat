@@ -5,7 +5,7 @@
 # which long-running processes hold the capabilities that would, the one path still open (N10, H8),
 # and the agent's AppArmor profiles (profile, stacks, rootdev: a dev image).
 #
-#   NODE=ADDRESS SSH_KEY=KEY image/test/hardening.sh [SCENARIO...]   (no argument: all but reboot)
+#   NODE=ADDRESS SSH_KEY=KEY image/test/hardening.sh [SCENARIO...]   (no argument: all but reboot, wipe)
 #   image/test/hardening.sh list
 #
 # Like host-update.sh it does not start a VM: it reaches a node that runs a built image (dev or
@@ -18,7 +18,8 @@
 #
 # Environment: NODE (required), SSH_PORT (default 22), SSH_KEY (required), BOOT_WAIT (seconds,
 # scenario reboot, default 900). Scenario reboot writes a file in the node's /etc/sysctl.d, reboots
-# the node and removes the file after: run it only against a test machine. ZFS_DISK (scenario
+# the node and removes the file after: run it only against a test machine. Scenario wipe stops the
+# controller's programs and starts them again: its API is away for some seconds. ZFS_DISK (scenario
 # stacks, optional): a disk of the node by its /dev/disk/by-id path, its first 16 MiB zero (both
 # refused otherwise), on which root makes a pool (the operator's part: the profile refuses the agent
 # a write to a whole disk) that is imported, given a volume and exported under the zfs tools' stack;
@@ -90,7 +91,7 @@ scenario_tpm() {
 
 # N7: the agent's unit as shipped, and its process.
 scenario_unit() {
-  local got pid
+  local got pid serve
   got=$(guest systemctl show -P CapabilityBoundingSet torngatd.service)
   [ "$(tr ' ' '\n' <<<"${got^^}" | sort | xargs)" = "$(tr ' ' '\n' <<<"$agent_caps" | sort | xargs)" ] ||
     fail "torngatd's bounding set is $got"
@@ -125,10 +126,10 @@ scenario_unit() {
   [ "$(guest stat -c '%U:%G %a' /run/torngat-meta)" = "root:torngat-meta 2750" ] ||
     fail "/run/torngat-meta is not root:torngat-meta 2750"
   # #144 S2-6d: the seam's directories, made by the controller unit's root steps, and its sockets,
-  # bound by the controller program once its keys' side started. Whether its services run is told
-  # by its control endpoint (port 7443, the unit's default), which listens while they do: then
-  # both sockets must be there; on a member without the services there is none. (A controller that
-  # stood down listens there too and binds none: not a node this scenario is for.)
+  # bound by the controller program once its keys' side started: both on a controller, whose
+  # serving program's control endpoint (port 7443, the unit's default) listens then; the serving
+  # one alone on a member without the services (#144 S2-6e). (A controller that stood down listens
+  # on 7443 too and binds none: not a node this scenario is for.)
   [ "$(guest stat -c '%U:%G %a' /run/torngat-controller)" = "root:root 755" ] ||
     fail "/run/torngat-controller is not root:root 0755"
   listens=$(guest "ss -Hltn 'sport = :7443'") || fail "cannot read the node's listening ports"
@@ -141,10 +142,26 @@ scenario_unit() {
         fail "the seam's $d socket is not torngat-controller:torngat-serving 0660"
     elif [ "$services" = 1 ]; then
       fail "no seam socket in /run/torngat-controller/$d though the controller's services run (7443 listens)"
+    elif [ "$d" = serve ]; then
+      fail "no seam socket in /run/torngat-controller/serve: a member without the services has one too"
     else
       note "no seam socket in /run/torngat-controller/$d: a member without the controller's services (7443 does not listen)"
     fi
   done
+  # S6-N1 (#144 S2-6e): the serving program runs as its own user with no capability, and that user
+  # reads nothing of the controller program's directory.
+  serve=$(guest systemctl show -P MainPID torngat-controller-serve.service)
+  [ "$serve" != 0 ] || fail "the serving program is not running"
+  [ "$(guest "awk '/^Uid:/ { print \$3 }' /proc/$serve/status")" = "$(guest id -u torngat-serving)" ] ||
+    fail "the serving program does not run as torngat-serving"
+  [ "$(guest "awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ && \$2 !~ /^0+\$/' /proc/$serve/status")" = "" ] ||
+    fail "the serving program has a capability"
+  [ "$(guest stat -c '%U:%G %a' /var/lib/torngat-controller-serve)" = "torngat-serving:torngat-serving 700" ] ||
+    fail "/var/lib/torngat-controller-serve is not torngat-serving:torngat-serving 0700"
+  ! guest setpriv --reuid torngat-serving --regid torngat-serving --clear-groups \
+    ls /var/lib/torngat-controller >/dev/null 2>&1 || fail "torngat-serving lists the controller program's directory"
+  ! guest "ls -l /proc/$serve/fd" | grep -q '/var/lib/torngat-controller/' ||
+    fail "the serving program has a file of the controller program's directory open"
   # Q67 a, Q71 a: its system call filter, a deny list with the debugging calls, bpf, fanotify and
   # the new mount calls, applied; a refused call answers EPERM (systemd shows it as a name or as
   # its number, 1); native calls only.
@@ -613,6 +630,48 @@ scenario_rootdev() {
   ok "L0 7 (f2): PCR 15 is not zero and the TPM does not give the root's key after boot"
 }
 
+# S6-N5 (#144 S2-6f): on a member the serving program's wipe, started by hand, fails and removes
+# nothing (its unit asserts that the controller program's member directory is gone); on a node that
+# holds no membership it empties the directory, as its own user.
+scenario_wipe() {
+  local dir=/var/lib/torngat-controller-serve unit=torngat-controller-serve-wipe.service before t=0
+  local member said rc=0
+  [ "$(guest systemctl show -P LoadState "$unit")" = loaded ] || fail "$unit is not installed"
+  member=$(guest "if test -e $ctl_dir/member; then echo yes; else echo no; fi") || fail "cannot look at $ctl_dir"
+  if [ "$member" = yes ]; then
+    before=$(guest "stat -c '%n %i' $dir/tls/*.key") || fail "no server key in $dir/tls"
+    # Refused or not, the start stops both programs (Conflicts=), and only the agent's start brings
+    # them back: asked for whatever fails below.
+    trap 'guest systemctl restart torngatd || true' EXIT
+    # Exit 1 is a start that failed; ssh's own failure is 255. Only the message says that the assertion
+    # refused it: systemd forgets an inactive unit at once, and `systemctl show` then says
+    # AssertResult=no with no time, whatever happened.
+    said=$(guest "LC_ALL=C systemctl start $unit 2>&1") || rc=$?
+    [ "$rc" = 1 ] || fail "$unit on a member: systemctl start exited $rc, not 1: $said"
+    case $said in
+      *"Assertion failed on job for $unit."*) ;;
+      *) fail "$unit was not refused by its assertion: $said" ;;
+    esac
+    case $(guest systemctl show -P ActiveState torngat-controller.service) in
+      inactive | failed) ;;
+      *) fail "torngat-controller still runs after $unit was started" ;;
+    esac
+    [ "$(guest "stat -c '%n %i' $dir/tls/*.key")" = "$before" ] || fail "$unit removed a member's server keys"
+    guest systemctl restart torngatd
+    trap - EXIT
+    until guest "systemctl -q is-active torngat-controller && systemctl -q is-active torngat-controller-serve"; do
+      sleep 2; t=$((t + 2)); ((t < 60)) || fail "the controller's programs did not start again"
+    done
+    ok "S6-N5: on a member the serving program's wipe is refused, its keys as they were"
+  else
+    guest "install -d -m 0700 -o torngat-serving -g torngat-serving $dir $dir/tls $dir/uploads &&
+      install -m 0600 -o torngat-serving -g torngat-serving /dev/null $dir/tls/lab"
+    guest systemctl start "$unit" || fail "$unit failed"
+    [ -z "$(guest ls -A "$dir")" ] || fail "$unit left something in $dir"
+    ok "S6-N5: with no membership the serving program's wipe empties its directory"
+  fi
+}
+
 # W3: a lower ptrace scope written for the next boot does not take (needs a reboot).
 scenario_reboot() {
   ! guest test -e "$lab_sysctl" || fail "$lab_sysctl exists on the node: not overwritten (remove it by hand first)"
@@ -632,7 +691,7 @@ scenario_reboot() {
 
 all="tpm unit syscalls kernel memory inventory path profile stacks rootdev"
 if [ "${1:-}" = list ]; then
-  echo "scenarios: $all reboot (reboot reboots the node; not in the default run)"
+  echo "scenarios: $all wipe reboot (wipe stops the controller's programs for some seconds, reboot reboots the node; neither in the default run)"
   exit 0
 fi
 : "${NODE:?set NODE to the address of the test node}"

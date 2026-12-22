@@ -10,7 +10,7 @@ use torngat_api::node::Role as NodeRole;
 use torngat_controller::keys;
 use torngat_controller::volume_keys::PlatformKeyRecord;
 use torngat_keys::{PlatformKey, Recovery, RecoveryCode};
-use torngat_pki::{Ca, KeyStorage, NodeIdentity, ServerRole, TpmPolicy};
+use torngat_pki::{Ca, KeyStorage, NodeIdentity, TpmPolicy};
 use torngat_store::{Key, Precondition, Store};
 use zeroize::Zeroizing;
 
@@ -517,8 +517,9 @@ fn ca_held(pki: &Path, ca: &Ca) -> Res<Option<Ca>> {
     Ok(Ca::from_pem(&cert, &key).ok())
 }
 
-/// Writes the cluster CA and the platform key on the node restored in place where they are not,
-/// and its controller's and API's certificates anew (those there are replaced). A CA or a platform
+/// Writes the cluster CA and the platform key on the node restored in place where they are not.
+/// Its server certificates are the serving program's, in its own directory, and stay: they chain
+/// to the same CA (#144 S2-6e). A CA or a platform
 /// key already there is the backup's ([`check_in_place`]) and is never replaced. Each CA file
 /// missing (both, or the one a cut between them left out) is written whole and durably (a temp
 /// file, a rename, the directory synced), so a rerun finds either file whole or not at all.
@@ -533,13 +534,6 @@ fn keys_in_place(data: &Path, ca: &Ca, platform_key: &PlatformKey) -> Res<()> {
         if !pki.join(f).exists() {
             crate::replace_private(&pki.join(f), content)?;
         }
-    }
-    for role in [ServerRole::Controller, ServerRole::Api] {
-        let (chain, key) = crate::certs::files(role);
-        for f in [chain, key] {
-            crate::remove_if_any(&pki.join(f))?;
-        }
-        crate::own_certs::issue(&pki, ca, role)?;
     }
     private_dir(&data.join("keys"))?;
     let path = platform_key_path(data);

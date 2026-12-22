@@ -1,6 +1,8 @@
 //! The controller's own server certificates, their serving half (#144 Q364 c): the control and
-//! join endpoints' (`pki/controller.pem`, for `pki/controller.key`) and the API's, which both of
-//! the API's listeners present (`pki/api.pem`, for `pki/api.key`) ([`ServerCert`]).
+//! join endpoints' (`controller.pem`, for `controller.key`) and the API's, which both of the
+//! API's listeners present (`api.pem`, for `api.key`) ([`ServerCert`]), in the `tls/` of the
+//! serving program's directory ([`crate::serve`], #144 S2-6e). A controller that stood down makes
+//! the first pair in its own directory, for its pointing endpoint (`crate::run_void`).
 //!
 //! This half makes and keeps their keys and names no CA: it asks the controller program for each
 //! certificate through `Server.Certificate`, with a CSR of the key ([`Asker`]), and checks the
@@ -45,12 +47,61 @@ fn validity(chain_pem: &[u8]) -> Res<Validity> {
     Ok(Validity::of(&leaf(chain_pem)?)?)
 }
 
-/// The files of a server certificate in `pki/`: the chain, then the key.
+/// The files of a server certificate in their directory: the chain, then the key.
 pub(crate) fn files(role: ServerRole) -> (&'static str, &'static str) {
     match role {
         ServerRole::Controller => ("controller.pem", "controller.key"),
         ServerRole::Api => ("api.pem", "api.key"),
     }
+}
+
+/// How an error names `file` in `dir`: with the directory's own name (`tls/api.key`).
+fn named(dir: &Path, file: &str) -> String {
+    let dir = dir.file_name().unwrap_or_default();
+    Path::new(dir).join(file).display().to_string()
+}
+
+/// Removes from `dir` each pair whose chain another CA than the cluster's (`cluster_der`) signed,
+/// with a warning: a pair of the cluster this node was in before it was set up again. A chain that
+/// is not there or cannot be read is left ([`ServerCert::load`] says so). The key goes first: a
+/// removal cut between the two is finished at the next start.
+pub(crate) fn drop_other_clusters(dir: &Path, cluster_der: &[u8]) -> Res<()> {
+    for role in [ServerRole::Controller, ServerRole::Api] {
+        let (chain, key) = files(role);
+        let Ok(held) = std::fs::read(dir.join(chain)) else {
+            continue;
+        };
+        if leaf(&held).map_or(true, |l| torngat_pki::issued_by(&l, cluster_der)) {
+            continue;
+        }
+        tracing::warn!(chain = %dir.join(chain).display(),
+            "the {} certificate is of another cluster's CA: removed with its key", label(role));
+        crate::remove_if_any(&dir.join(key))?;
+        crate::remove_if_any(&dir.join(chain))?;
+    }
+    Ok(())
+}
+
+/// Asks the chain missing for `role`'s key in `dir`, if there is one without it: a first start cut
+/// between the two writes of [`make`], or, for the API, a member that does not run the services,
+/// which writes its key before the leader answers ([`crate::standby_api`]), and was given them in
+/// between. Both there, or no key: nothing.
+pub(crate) async fn finish(
+    dir: &Path,
+    role: ServerRole,
+    asker: &Asker,
+    now: OffsetDateTime,
+) -> Res<()> {
+    let (chain, key) = files(role);
+    let (chain, key) = (dir.join(chain), dir.join(key));
+    if chain.try_exists()? || !key.try_exists()? {
+        return Ok(());
+    }
+    let key_pem = crate::promotion::key(&key)?;
+    let (chain_pem, _) = asker.certificate(role, &key_pem, now).await?;
+    replace_private(&chain, &chain_pem)?;
+    tracing::info!("{} certificate made for the key held", label(role));
+    Ok(())
 }
 
 /// `Server.Certificate` for a role and a CSR (DER), as this half asks it.
@@ -96,8 +147,7 @@ impl Asker {
         key_pem: &str,
         now: OffsetDateTime,
     ) -> Res<(Vec<u8>, Validity)> {
-        let csr =
-            crate::promotion::csr(key_pem).map_err(|e| format!("pki/{}: {e}", files(role).1))?;
+        let csr = crate::promotion::csr(key_pem).map_err(|e| format!("{}: {e}", files(role).1))?;
         let key = torngat_pki::ca::csr_spki_der(&csr)?;
         let chain = (self.ask)(role, csr).await?.chain_pem.into_bytes();
         let l = leaf(&chain)?;
@@ -142,15 +192,16 @@ fn for_role_alone(cert_der: &[u8], role: ServerRole) -> Res<bool> {
     })
 }
 
-/// Makes a pair for `role` in `pki`, as `init` does but for who makes the key: a new key, here and
-/// in memory only until the answer holds; then the chain is written, then the key (0600; never
-/// over an existing file).
-async fn make(pki: &Path, role: ServerRole, asker: &Asker, now: OffsetDateTime) -> Res<()> {
+/// Makes a pair for `role` in `dir`, as `init` does but for who makes the key: a new key, here and
+/// in memory only until the answer holds; then the key is written, then the chain (0600), each
+/// through a temporary file: a start cut anywhere leaves nothing, the key alone, which the next
+/// one asks a chain for ([`finish`]), or the pair, and never half a file.
+async fn make(dir: &Path, role: ServerRole, asker: &Asker, now: OffsetDateTime) -> Res<()> {
     let key_pem = Zeroizing::new(torngat_pki::ca::node_key()?.serialize_pem());
     let (chain_pem, _) = asker.certificate(role, &key_pem, now).await?;
     let (chain, key) = files(role);
-    crate::write_private(&pki.join(chain), &chain_pem)?;
-    crate::write_private(&pki.join(key), key_pem.as_bytes())
+    replace_private(&dir.join(key), key_pem.as_bytes())?;
+    replace_private(&dir.join(chain), &chain_pem)
 }
 
 /// One of the controller's server certificate chains (PEM) as its endpoints present it, and its key
@@ -162,17 +213,17 @@ pub(crate) struct ServerCert {
 }
 
 impl ServerCert {
-    /// Reads it from `pki` and renews it first if it is due. A renewal that fails leaves the
+    /// Reads it from `dir` and renews it first if it is due. A renewal that fails leaves the
     /// current certificate in use while it is valid (with a warning), and fails once it expired.
     /// A missing or unreadable file is an error that names it.
     pub async fn load(
-        pki: &Path,
+        dir: &Path,
         role: ServerRole,
         asker: &Asker,
         now: OffsetDateTime,
     ) -> Res<Self> {
         let read = |n: &str| {
-            std::fs::read(pki.join(n)).map_err(|e| format!("{}: {e}", pki.join(n).display()))
+            std::fs::read(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()))
         };
         let (chain, key) = files(role);
         let mut cert = Self {
@@ -180,13 +231,13 @@ impl ServerCert {
             chain_pem: read(chain)?,
             key_pem: Zeroizing::new(
                 String::from_utf8(read(key)?)
-                    .map_err(|_| format!("{}: not a PEM key", pki.join(key).display()))?,
+                    .map_err(|_| format!("{}: not a PEM key", dir.join(key).display()))?,
             ),
         };
         let current =
-            validity(&cert.chain_pem).map_err(|e| format!("{}: {e}", pki.join(chain).display()))?;
+            validity(&cert.chain_pem).map_err(|e| format!("{}: {e}", dir.join(chain).display()))?;
         if renew_due(&current, now) {
-            match cert.renewed(pki, asker, now).await {
+            match cert.renewed(dir, asker, now).await {
                 Ok(chain) => cert.chain_pem = chain,
                 Err(e) if current.contains(now) => {
                     tracing::warn!(error = %e, not_after = %current.not_after,
@@ -204,21 +255,21 @@ impl ServerCert {
     /// first start, or a pair an operator removed). One without the other is an error that names
     /// both.
     pub async fn load_or_issue(
-        pki: &Path,
+        dir: &Path,
         role: ServerRole,
         asker: &Asker,
         now: OffsetDateTime,
     ) -> Res<Self> {
         let (chain, key) = files(role);
         let there = |n: &str| {
-            pki.join(n)
+            dir.join(n)
                 .try_exists()
-                .map_err(|e| format!("{}: {e}", pki.join(n).display()))
+                .map_err(|e| format!("{}: {e}", dir.join(n).display()))
         };
         match (there(chain)?, there(key)?) {
             (true, true) => {}
             (false, false) => {
-                make(pki, role, asker, now).await?;
+                make(dir, role, asker, now).await?;
                 tracing::info!(
                     name = role.dns_name(),
                     "no {} certificate: made one with the cluster CA",
@@ -231,28 +282,29 @@ impl ServerCert {
                 } else {
                     (key, chain)
                 };
+                let (present, missing) = (named(dir, present), named(dir, missing));
                 return Err(format!(
-                    "pki/{present} is there without pki/{missing}: remove pki/{present} for a new pair to be made at start"
+                    "{present} is there without {missing}: remove {present} for a new pair to be made at start"
                 )
                 .into());
             }
         }
-        Self::load(pki, role, asker, now).await
+        Self::load(dir, role, asker, now).await
     }
 
     /// A slot presenting it. Refused if the key is not the certificate's.
     pub fn slot(&self) -> Res<Arc<CertSlot>> {
         let slot = CertSlot::from_pem(&self.chain_pem, self.key_pem.as_bytes()).map_err(|e| {
             let (chain, key) = files(self.role);
-            format!("pki/{chain}, pki/{key}: {e}")
+            format!("{chain}, {key}: {e}")
         })?;
         Ok(Arc::new(slot))
     }
 
-    /// A new certificate for the same key from `now`, written to `pki`.
-    async fn renewed(&self, pki: &Path, asker: &Asker, now: OffsetDateTime) -> Res<Vec<u8>> {
+    /// A new certificate for the same key from `now`, written to `dir`.
+    async fn renewed(&self, dir: &Path, asker: &Asker, now: OffsetDateTime) -> Res<Vec<u8>> {
         let (chain, v) = asker.certificate(self.role, &self.key_pem, now).await?;
-        replace_private(&pki.join(files(self.role).0), &chain)?;
+        replace_private(&dir.join(files(self.role).0), &chain)?;
         tracing::info!(not_after = %v.not_after, "{} certificate renewed", label(self.role));
         Ok(chain)
     }
@@ -261,7 +313,7 @@ impl ServerCert {
     /// `present` took it: a failure is tried again at the next check. Whether it renewed it.
     pub async fn renew(
         &mut self,
-        pki: &Path,
+        dir: &Path,
         asker: &Asker,
         now: OffsetDateTime,
         present: impl FnOnce(&[u8], &[u8]) -> Res<()>,
@@ -269,7 +321,7 @@ impl ServerCert {
         if !renew_due(&validity(&self.chain_pem)?, now) {
             return Ok(false);
         }
-        let chain = self.renewed(pki, asker, now).await?;
+        let chain = self.renewed(dir, asker, now).await?;
         present(&chain, self.key_pem.as_bytes())?;
         self.chain_pem = chain;
         Ok(true)
@@ -286,7 +338,8 @@ fn label(role: ServerRole) -> &'static str {
 
 /// Keeps the controller's two server certificates renewed.
 pub(crate) struct Renewer {
-    pub pki: PathBuf,
+    /// Where the pairs are.
+    pub dir: PathBuf,
     /// How the server certificates are asked for.
     pub asker: Asker,
     /// The control and join endpoints', and the slot they present it from.
@@ -299,9 +352,9 @@ pub(crate) struct Renewer {
 impl Renewer {
     /// Both at `now`; failures are logged, and tried again at the next check.
     pub async fn check(&mut self, now: OffsetDateTime) {
-        renew(&mut self.cert, &self.slot, &self.pki, &self.asker, now).await;
+        renew(&mut self.cert, &self.slot, &self.dir, &self.asker, now).await;
         let (cert, slot) = &mut self.api;
-        renew(cert, slot, &self.pki, &self.asker, now).await;
+        renew(cert, slot, &self.dir, &self.asker, now).await;
     }
 
     /// Checks every [`CHECK_EVERY`], forever.
@@ -317,12 +370,12 @@ impl Renewer {
 async fn renew(
     cert: &mut ServerCert,
     slot: &CertSlot,
-    pki: &Path,
+    dir: &Path,
     asker: &Asker,
     now: OffsetDateTime,
 ) {
     let present = |chain: &[u8], key: &[u8]| Ok(slot.replace(chain, key)?);
-    if let Err(e) = cert.renew(pki, asker, now, present).await {
+    if let Err(e) = cert.renew(dir, asker, now, present).await {
         tracing::warn!(error = %e, "cannot renew the {} certificate", label(cert.role));
     }
 }
@@ -489,7 +542,7 @@ mod tests {
             slot: cert.slot().unwrap(),
             cert,
             api: (api, api_slot),
-            pki,
+            dir: pki,
             asker: signing(&ca, None).0,
         };
         let own = OwnNode {
@@ -512,7 +565,7 @@ mod tests {
         now: OffsetDateTime,
         present: impl FnOnce(&[u8], &[u8]) -> Res<()>,
     ) -> Res<bool> {
-        r.cert.renew(&r.pki, &by(ca, now), now, present).await
+        r.cert.renew(&r.dir, &by(ca, now), now, present).await
     }
 
     #[tokio::test]
@@ -597,9 +650,9 @@ mod tests {
         let now = now();
         let (mut r, own) = renewer(dir.path(), ca.clone(), late(now), expired(now)).await;
         // The API's, as `run` loads it.
-        let api_spki = write_server(&r.pki, &ca, ServerRole::Api, late(now));
+        let api_spki = write_server(&r.dir, &ca, ServerRole::Api, late(now));
         let api = ServerCert::load(
-            &r.pki,
+            &r.dir,
             ServerRole::Api,
             &by(&ca, now - DAY * 2),
             now - DAY * 2,
@@ -622,7 +675,7 @@ mod tests {
         );
         assert!(api_slot.validity().contains(now + DAY * 2), "API renewed");
         // For its own key, under its own name, written where `run` reads it.
-        let api_leaf = leaf(&std::fs::read(r.pki.join("api.pem")).unwrap()).unwrap();
+        let api_leaf = leaf(&std::fs::read(r.dir.join("api.pem")).unwrap()).unwrap();
         assert_eq!(Validity::of(&api_leaf).unwrap(), api_slot.validity());
         assert_eq!(torngat_pki::spki_sha256(&api_leaf).unwrap(), api_spki);
         assert_eq!(
@@ -652,7 +705,7 @@ mod tests {
         let slot = made.slot().unwrap();
         assert!(slot.validity().contains(now));
         let leaf_der = leaf(&made.chain_pem).unwrap();
-        // What `init` writes (`own_certs::issue`): an `issue_server(Api)` certificate.
+        // What `init` wrote before #144 S2-6e: an `issue_server(Api)` certificate.
         let reference = ca.issue_server(ServerRole::Api).unwrap().cert_der;
         assert_eq!(
             torngat_pki::subject(&leaf_der).unwrap(),
@@ -782,6 +835,133 @@ mod tests {
         })
     }
 
+    /// N8 (#144 S2-6e): pairs of the cluster a node was in before it was set up again are removed
+    /// at the serving program's start, chain and key; a pair of this cluster, a chain that cannot
+    /// be read and a key without a chain stay. A removal cut after the key is finished.
+    #[test]
+    fn a_pair_of_another_cluster_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (ours, other) = (Ca::generate().unwrap(), Ca::generate().unwrap());
+        write_server(
+            d,
+            &ours,
+            ServerRole::Controller,
+            Validity::starting(now(), LEAF_LIFETIME),
+        );
+        write_server(
+            d,
+            &other,
+            ServerRole::Api,
+            Validity::starting(now(), LEAF_LIFETIME),
+        );
+        drop_other_clusters(d, ours.cert_der()).unwrap();
+        let there = |f: &str| d.join(f).exists();
+        assert!(!there("api.pem") && !there("api.key"), "of another cluster");
+        assert!(there("controller.pem") && there("controller.key"), "ours");
+
+        write_server(
+            d,
+            &other,
+            ServerRole::Api,
+            Validity::starting(now(), LEAF_LIFETIME),
+        );
+        std::fs::remove_file(d.join("api.key")).unwrap();
+        drop_other_clusters(d, ours.cert_der()).unwrap();
+        assert!(!there("api.pem"), "a removal cut short");
+
+        for f in ["api.key", "controller.pem"] {
+            std::fs::write(d.join(f), "not a certificate").unwrap();
+        }
+        drop_other_clusters(d, ours.cert_der()).unwrap();
+        assert!(
+            ["api.key", "controller.pem", "controller.key"]
+                .iter()
+                .all(|f| there(f))
+        );
+    }
+
+    /// #144 S2-6e: a first start cut between the two files of a pair, or a member without the
+    /// services that is given them between its API key's write and the leader's answer, holds a key
+    /// without a chain: the chain is asked for that key, once, and the pair then loads; a refusal
+    /// writes nothing. A chain without its key stays refused (`half_an_api_pair_is_refused`).
+    #[tokio::test]
+    async fn a_key_without_its_chain_is_finished_for_that_key() {
+        for role in [ServerRole::Controller, ServerRole::Api] {
+            finishes(role).await;
+        }
+    }
+
+    async fn finishes(role: ServerRole) {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (chain, key_file) = files(role);
+        let ca = Ca::generate().unwrap();
+        let (asker, asked) = signing(&ca, Some(now()));
+        finish(d, role, &asker, now()).await.unwrap();
+        assert!(asked.lock().unwrap().is_empty(), "asked with no key");
+        // Damaged or empty: refused, the file named and nothing of it shown, and left as it is.
+        for damaged in ["", "-----BEGIN damaged-text"] {
+            std::fs::write(d.join(key_file), damaged).unwrap();
+            let e = finish(d, role, &asker, now())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&d.join(key_file).display().to_string()), "{e}");
+            assert!(!e.contains("damaged-text"), "{e}");
+            assert_eq!(std::fs::read_to_string(d.join(key_file)).unwrap(), damaged);
+        }
+        assert!(asked.lock().unwrap().is_empty(), "asked for a damaged key");
+        let key = ca.issue_server(role).unwrap().key_pem.unwrap();
+        std::fs::write(d.join(key_file), &key).unwrap();
+        assert!(finish(d, role, &refusing(&ca), now()).await.is_err());
+        assert!(!d.join(chain).exists());
+        for _ in 0..2 {
+            finish(d, role, &asker, now()).await.unwrap();
+        }
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(d.join(key_file)).unwrap(), key.as_bytes());
+        ServerCert::load(d, role, &asker, now()).await.unwrap();
+        std::fs::remove_file(d.join(key_file)).unwrap();
+        finish(d, role, &asker, now()).await.unwrap();
+        assert!(!d.join(key_file).exists(), "a key made for a chain");
+    }
+
+    /// #144 S2-6e, review round 1: a first start cut at any point of a pair's making is finished by
+    /// the next one. A write that fails (a directory in its temporary file's place) stands for the
+    /// cut: of the key, nothing is there; of the chain, the key alone, and the next start asks a
+    /// chain for that key. Temporary files a cut left, half written, are replaced.
+    #[tokio::test]
+    async fn a_pair_cut_while_it_is_made_is_finished_at_the_next_start() {
+        let ca = Ca::generate().unwrap();
+        for role in [ServerRole::Controller, ServerRole::Api] {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            let (chain, key) = files(role);
+            let (asker, _) = signing(&ca, Some(now()));
+            let start = async || {
+                finish(d, role, &asker, now()).await?;
+                ServerCert::load_or_issue(d, role, &asker, now()).await
+            };
+            let tmp = |f: &str| d.join(format!("{f}.tmp"));
+            std::fs::create_dir(tmp(key)).unwrap();
+            assert!(start().await.is_err());
+            assert!(!d.join(key).exists() && !d.join(chain).exists());
+            std::fs::remove_dir(tmp(key)).unwrap();
+            std::fs::create_dir(tmp(chain)).unwrap();
+            assert!(start().await.is_err());
+            assert!(!d.join(chain).exists(), "a chain before its key");
+            let held = std::fs::read_to_string(d.join(key)).unwrap();
+            std::fs::remove_dir(tmp(chain)).unwrap();
+            for f in [key, chain] {
+                std::fs::write(tmp(f), "-----BEGIN").unwrap();
+            }
+            let made = start().await.unwrap();
+            assert_eq!(*made.key_pem, held, "another key");
+            made.slot().unwrap();
+        }
+    }
+
     /// `src` without its comments, line by line: a line that starts with `//`, and the end of a
     /// line from ` // `.
     fn uncommented(src: &str) -> String {
@@ -858,7 +1038,7 @@ mod tests {
         let (mut r, own) = renewer(dir.path(), ca.clone(), v, v).await;
         let (asker, asked) = signing(&ca, None);
         for role in [ServerRole::Controller, ServerRole::Api] {
-            ServerCert::load_or_issue(&r.pki, role, &asker, now)
+            ServerCert::load_or_issue(&r.dir, role, &asker, now)
                 .await
                 .unwrap();
         }

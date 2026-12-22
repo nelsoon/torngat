@@ -43,8 +43,10 @@
 //!   owner's decision Q519 a): every call but `Describe` names the run `Describe` gave, and the
 //!   server refuses another before the body. A connection made again to the same run goes on (a
 //!   stall); one to another run (a controller program started again, perhaps in another mode)
-//!   ends the program, so that nothing cached of the description outlives its run. **Another
-//!   release** is [`Fault::Version`], at [`Client::connect`] (Q288 a: matched exactly).
+//!   ends the program, so that nothing cached of the description outlives its run. So does
+//!   **nobody listening** on the socket ([`Fault::NoServer`], #144 S2-6e): no file, or a
+//!   connection refused, once `Describe` had answered. **Another release** is [`Fault::Version`],
+//!   at [`Client::connect`] (Q288 a: matched exactly).
 //! - **The two services asked the other way** (protocol 6, the serving caller's): the boot
 //!   proof's relay, served with the serving program's own links ([`Client::serve_relay`]), and
 //!   the serving program's state ([`Client::report_serving`]).
@@ -129,6 +131,10 @@ pub enum Fault {
     /// (`FAILED_PRECONDITION`, protocol 6), with its text.
     #[error("the seam's server is another run of the controller program: {0}")]
     OtherRun(String),
+    /// Nobody listens on the socket any more (no file, or a connection refused), once
+    /// `Describe` had answered on it: the controller program ended (#144 S2-6e, Q519 a).
+    #[error("nobody listens on the seam's socket any more: the controller program ended")]
+    NoServer,
 }
 
 /// Why [`Client::connect`] did not connect.
@@ -187,6 +193,8 @@ struct Seen {
     group: GroupView,
     progress: (u64, u64, u64),
     stopped: bool,
+    /// When the view's stream it came on gave its first view ([`Client::connected_since`]).
+    since: Option<std::time::Instant>,
 }
 
 impl Seen {
@@ -215,6 +223,7 @@ impl Seen {
             },
             progress: (m.progress_log, m.progress_applied, m.progress_snapshot),
             stopped: m.stopped,
+            since: None,
         })
     }
 }
@@ -351,6 +360,9 @@ impl Client {
     pub async fn connect(config: Config) -> Result<Self, ConnectError> {
         let fault = Arc::new(tokio::sync::watch::Sender::new(None));
         let checked = fault.clone();
+        // Set once `Describe` answered: from then on, nobody listening is a fault.
+        let described_once = Arc::new(AtomicBool::new(false));
+        let known = described_once.clone();
         let Config {
             path,
             server_uid,
@@ -359,8 +371,16 @@ impl Client {
         let connector = tower::service_fn(move |_: tonic::codegen::http::Uri| {
             let path = path.clone();
             let fault = checked.clone();
+            let known = known.clone();
             async move {
-                let stream = UnixStream::connect(&path).await?;
+                let stream = UnixStream::connect(&path).await.inspect_err(|e| {
+                    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+                    if known.load(Ordering::Acquire)
+                        && matches!(e.kind(), ConnectionRefused | NotFound)
+                    {
+                        fault.send_replace(Some(Fault::NoServer));
+                    }
+                })?;
                 if stream.peer_cred()?.uid() != server_uid {
                     fault.send_replace(Some(Fault::WrongServer));
                     return Err(std::io::Error::other(Fault::WrongServer));
@@ -406,6 +426,7 @@ impl Client {
             fault.send_replace(Some(f.clone()));
             return Err(ConnectError::Fault(f));
         }
+        described_once.store(true, Ordering::Release);
         let bounds = Bounds::of(caller);
         let unnamed = |_| ConnectError::Unavailable("a store or a run that cannot be named".into());
         let named = Named {
@@ -587,6 +608,13 @@ impl Client {
 
     fn seen<T>(&self, f: impl FnOnce(&Seen) -> T, without: T) -> T {
         self.0.view.borrow().as_ref().map_or(without, f)
+    }
+
+    /// Since when it has a view of the controller program without a break: the first view of its
+    /// view's stream now open. `None` without a connection; a later instant after each break. While
+    /// it has none the serving program can admit no heartbeat (#144 S2-6e).
+    pub fn connected_since(&self) -> Option<std::time::Instant> {
+        self.seen(|s| s.since, None)
     }
 
     /// Whether it votes; `false` without a connection.
@@ -967,6 +995,7 @@ async fn follow_view(
         match rpc.view(v1::ViewRequest {}).await {
             Ok(r) => {
                 let mut states = r.into_inner();
+                let mut since = None;
                 loop {
                     // The fault first: no view is taken once one is met.
                     let next = tokio::select! {
@@ -976,7 +1005,11 @@ async fn follow_view(
                     };
                     let Ok(Some(state)) = next else { break };
                     backoff = BACKOFF.0;
-                    let state = Seen::from_wire(state);
+                    let since = *since.get_or_insert_with(std::time::Instant::now);
+                    let state = Seen::from_wire(state).map(|s| Seen {
+                        since: Some(since),
+                        ..s
+                    });
                     if state.as_ref().is_some_and(|s| s.stopped) {
                         stopped.store(true, Ordering::Release);
                     }

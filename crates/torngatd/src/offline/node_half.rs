@@ -282,8 +282,9 @@ pub(crate) fn reset_prompt(what: &str, dials: &str, cfg: &NodeConfig) -> String 
     };
     format!(
         "This node is a controller: {what}. The reset deletes here its copy of the store, its \
-         member certificates, the cluster CA's key, the platform key and the admin token \
-         files, and makes it a plain node that dials {dials}. If this controller still is \
+         member certificates, the cluster CA's key, the platform key, the admin token files, \
+         its server keys and the image uploads it holds, and makes it a plain node that dials \
+         {dials}. If this controller still is \
          one of its cluster's, the cluster loses it, and if it is the cluster's only one, \
          the cluster is gone.{every} Type yes: "
     )
@@ -293,7 +294,8 @@ pub(crate) fn reset_prompt(what: &str, dials: &str, cfg: &NodeConfig) -> String 
 /// `controller` is `--controller`; `answer` reads the confirmation (asked on a node whose role is
 /// the controller's only). The controller half first says what its directory holds and holds it;
 /// this half then decides, asks, and writes `node.json` (an agent's role, no section, the mark),
-/// and only then lets the half wipe; it removes the admin token files last.
+/// and only then lets the half wipe; it then removes the admin token files, and has the serving
+/// program's directory emptied last ([`Launch::empty_serving`]).
 pub(crate) fn reset(
     data: &Path,
     controller: Option<&str>,
@@ -342,11 +344,15 @@ pub(crate) fn reset(
         },
     };
     let tokens = [ADMIN_TOKEN, ADMIN_TOKEN_NEXT].map(|f| data.join(f));
-    if cfg.member.is_none() && dials.is_none() && !found.dirs && !tokens.iter().any(|p| p.exists())
+    if cfg.member.is_none()
+        && dials.is_none()
+        && !found.dirs
+        && !tokens.iter().any(|p| p.exists())
+        && super::serving_left(data)?.is_empty()
     {
         return Err(
             "nothing to reset: node.json has no member section, and there is no store \
-             directory, member directory or admin token file"
+             directory, member directory, admin token file, server key or image upload"
                 .into(),
         );
     }
@@ -397,6 +403,9 @@ pub(crate) fn reset(
         }
     }
     std::fs::File::open(data)?.sync_all()?;
+    // Last, once the controller half wiped. A failure fails the reset; run again, it finds what is
+    // left there.
+    wiped.extend(launch.empty_serving(data)?);
     Ok(Reset {
         section,
         wiped,

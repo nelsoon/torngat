@@ -1,6 +1,6 @@
-//! The API's listeners, both TLS only, with the real program: a controller without an API
-//! certificate (set up before the API had TLS) gets one at start and serves it on both; half a
-//! pair stops it.
+//! The API's listeners, both TLS only, with the real programs: a controller without an API
+//! certificate (as `init` leaves it since #144 S2-6e) gets one at start and serves it on both;
+//! half a pair stops the serving program.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -229,9 +229,13 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     let dir = tempfile::tempdir().unwrap();
     let a = init(dir.path());
     let pki = common::ctl(&a).join("pki");
-    // As on a controller set up before the API had TLS.
-    std::fs::remove_file(pki.join("api.pem")).unwrap();
-    std::fs::remove_file(pki.join("api.key")).unwrap();
+    let tls = common::serving(&a).join("tls");
+    // `init` makes none: they are the serving program's (#144 S2-6e).
+    assert!(!tls.exists() && !pki.join("api.pem").exists());
+    // The certificate a leader issued this node before it ran the services goes at the first
+    // "serving" the controller program hears: what shows below that it heard none.
+    let issued = common::ctl(&a).join("member/controller.pem");
+    std::fs::write(&issued, "issued by a leader").unwrap();
 
     let (api, api_tls) = (free(), free());
     let r = Running(run(&a, &api, &api_tls));
@@ -272,15 +276,23 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         !got.starts_with(b"HTTP/"),
         "plain HTTP answered on loopback"
     );
-    assert!(pki.join("api.pem").exists() && pki.join("api.key").exists());
+    assert!(tls.join("api.pem").exists() && tls.join("api.key").exists());
+    let end = Instant::now() + Duration::from_secs(20);
+    while issued.exists() {
+        assert!(Instant::now() < end, "never taken as serving");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     drop(r);
 
-    // Half a pair: refused, naming both files, and nothing served. (#144 step 1, S1-6: the
-    // controller program refuses and ends with a failure, for its unit to start it again; the
-    // agent runs on. The program is run here as its unit runs it, beside an agent that leaves it
-    // to the test.)
-    std::fs::remove_file(pki.join("api.key")).unwrap();
+    // Half a pair: refused, naming both files, and nothing served. (#144 S2-6e: the serving
+    // program refuses and ends with a failure, for its unit to start it again; the agent and the
+    // controller program run on. The programs are run here as their units run them, beside an
+    // agent that leaves them to the test.) Its controller program never takes it as serving.
+    std::fs::remove_file(tls.join("api.key")).unwrap();
+    std::fs::write(&issued, "issued by a leader").unwrap();
+    let log = dir.path().join("controller.log");
     let (api, api_tls, control) = (free(), free(), free());
+    let seam = common::ctl(&a).with_extension("seam");
     let mut agent = Running(
         Command::new(env!("CARGO_BIN_EXE_torngatd"))
             .args([
@@ -296,15 +308,26 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
             .spawn()
             .unwrap(),
     );
+    let mut controller = Running(
+        Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args(["controller", "--control", &control, "--data"])
+            .arg(common::ctl(&a))
+            .arg("--socket")
+            .arg(a.with_extension("run").join("agent.sock"))
+            // The test form's seam sockets (#144 S2-6d).
+            .arg("--seam-dir")
+            .arg(&seam)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
     let program = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["controller", "--control", &control, "--join", &free()])
+        .args(["serve", "--control", &control, "--join", &free()])
         .args(["--api", &api, "--api-tls", &api_tls, "--data"])
-        .arg(common::ctl(&a))
-        .arg("--socket")
-        .arg(a.with_extension("run").join("agent.sock"))
-        // The test form's seam sockets (#144 S2-6d).
+        .arg(common::serving(&a))
         .arg("--seam-dir")
-        .arg(common::ctl(&a).with_extension("seam"))
+        .arg(&seam)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -336,16 +359,28 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         "the agent ended with the program"
     );
     assert!(
-        err.contains("pki/api.pem is there without pki/api.key"),
+        controller.0.try_wait().unwrap().is_none(),
+        "the controller program ended with the serving program"
+    );
+    assert!(
+        err.contains("tls/api.pem is there without tls/api.key"),
         "{err}"
     );
-    assert!(!pki.join("api.key").exists());
+    assert!(!tls.join("api.key").exists());
+    // The state's call ended with its program: what it said has come by now.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(issued.exists(), "taken as serving with half a pair");
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !log.is_empty() && !log.contains("the serving program serves"),
+        "{log}"
+    );
 }
 
 /// The two listeners are the right way round: `--api-tls` is the network listener, which limits
 /// refused requests per source (programs on the node are one source, 127.0.0.1, there), and
 /// `--api` the loopback one, which has no limit. Swapping the two `Listener` values in
-/// `torngatd run` fails this. The loopback listener is tried first: its refusals do not count
+/// `torngatd serve` fails this. The loopback listener is tried first: its refusals do not count
 /// towards the network listener's, which has its own limit and its own table.
 #[test]
 fn the_listeners_are_wired_the_right_way_round() {

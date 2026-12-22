@@ -148,6 +148,22 @@ fn a_reset_clears_leftovers_and_refuses_when_there_is_nothing() {
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
 }
 
+/// #144 S2-6f: image uploads an earlier release left in the controller program's directory, alone
+/// there, are something to reset, and the reset removes them and says so.
+#[test]
+fn a_reset_clears_the_uploads_of_an_earlier_release() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let uploads = member::old_uploads(d);
+    member::write_section(d, &node(None, Role::Agent), None).unwrap();
+    std::fs::create_dir_all(uploads.join("0b")).unwrap();
+    let r = reset(d, None, unasked).unwrap();
+    assert_eq!((r.section, r.wiped), (None, vec![uploads.clone()]));
+    assert!(!uploads.exists());
+    let e = reset(d, None, unasked).unwrap_err().to_string();
+    assert!(e.contains("nothing to reset"), "{e}");
+}
+
 /// A node whose role is the controller's (its store is the cluster's) is reset only once the
 /// operator confirmed, and the first controller (no controller address in its `node.json`) only
 /// with `--controller`: without it, or without the confirmation, nothing is changed.
@@ -1721,19 +1737,11 @@ async fn a_controller_member_removed_while_stopped_is_held_without_evidence_and_
     let (opened, ..) = crate::open_member(d, &section, &cfg.name).await.unwrap();
     // Its replica's leaders watched for the leave guard, as `run_controller` does.
     guard.follow(opened.wired.clone());
-    let unused = SocketAddr::from(([127, 0, 0, 1], 0));
-    let at = crate::Addresses {
-        api: unused,
-        api_tls: unused,
-        control: unused,
-        join: unused,
-    };
     let reports = crate::program::Reports::default();
     let started = crate::start_services(
         d,
         &cfg.name,
         (&agent, &reports),
-        at,
         &opened,
         &Default::default(),
         (
@@ -2023,15 +2031,21 @@ async fn api_get(
     Some((leaf, status, location))
 }
 
+/// Where the serving program of a member whose directory is `data` keeps its certificates here.
+fn serving_tls(data: &Path) -> PathBuf {
+    data.join("serve").join("tls")
+}
+
 /// The standby `s2` of `leader` (its record as the API makes it, joined as `torngatd` does) with
-/// its API on `at`, and `before` done on its data directory between its join and its start.
+/// its serving program, in this process ([`crate::serve::start`]) and its API on `at`; `before`
+/// done on its data directory between its join and its start.
 async fn standby_with_api(
     leader: &Leader,
     cluster: ClusterUid,
     data: &Path,
-    at: crate::standby_api::At,
+    at: crate::Addresses,
     before: impl FnOnce(&Path),
-) -> (member::Standby, member::tests::Node) {
+) -> (member::Standby, member::tests::Node, crate::serve::Running) {
     let standby_at = address(ip(2));
     let (key, spki) = member_key();
     let id = standby_record(leader.store(), &spki, standby_at).await;
@@ -2042,18 +2056,36 @@ async fn standby_with_api(
         .unwrap();
     before(data);
     let mut c = ctx(data, &leader.ca, &key);
-    Arc::get_mut(&mut c.standby).unwrap().api = Some((name("s2"), at));
+    let seam = data.join("seam");
+    Arc::get_mut(&mut c.standby).unwrap().seam = Some((
+        name("s2"),
+        crate::seam_sockets::SeamAt::Test(seam.clone()),
+        torngat_seam::server::Program::new(torngat_seam::Mode::NoServices),
+    ));
     let m = c.cfg.member.clone().unwrap();
     let standby = member::Standby::start(&c.standby, &m).await.unwrap();
-    (standby, c)
+    crate::private_dir(&data.join("serve")).unwrap();
+    let serving = crate::serve::start(crate::serve::Args {
+        data: data.join("serve"),
+        at,
+        with_parent: false,
+        seam_dir: Some(seam),
+    });
+    let serving = tokio::time::timeout(Duration::from_secs(30), serving)
+        .await
+        .expect("the serving program found no controller program")
+        .unwrap();
+    (standby, c, serving)
 }
 
-/// The API's two addresses for a standby, on two loopback addresses of their own.
-async fn api_at() -> crate::standby_api::At {
-    crate::standby_api::At {
-        loopback: address(ip(1)),
-        network: address(ip(3)),
-        retry: Duration::from_millis(100),
+/// The API's two addresses for a standby, on two loopback addresses of their own; the control and
+/// join endpoints' are not opened.
+async fn api_at() -> crate::Addresses {
+    crate::Addresses {
+        api: address(ip(1)),
+        api_tls: address(ip(3)),
+        control: address(ip(1)),
+        join: address(ip(1)),
     }
 }
 
@@ -2101,8 +2133,10 @@ async fn api_up(
 /// certificate for a key it made, and serves the API's router with it on both its listeners: a
 /// client that verifies `api.torngat` against the cluster CA gets the version there, an
 /// administrator's request is sent to the leader's API address (`307`), and no key is `401` with
-/// no `Location`. The certificate and its key are the member's (`member/api.*`); the report to the
-/// agent never says that it runs the services. Its stop takes the API down.
+/// no `Location`. The certificate and its key are its serving program's (`tls/api.*`, #144 S2-6e),
+/// which asks through its controller program; the report to the agent never says that it runs the
+/// services, and neither the control nor the join endpoint opens. Its stop takes the API down:
+/// its serving program ends once nobody listens on its socket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     let ca = Arc::new(Ca::generate().unwrap());
@@ -2114,13 +2148,13 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     let data = tempfile::tempdir().unwrap();
     let d = data.path();
     let at = api_at().await;
-    let (standby, c) = standby_with_api(&leader, cluster, d, at, |_| {}).await;
+    let (standby, c, mut serving) = standby_with_api(&leader, cluster, d, at, |_| {}).await;
 
-    let (leaf, status, _) = api_up(&admin, at.loopback, "/v1/version").await;
+    let (leaf, status, _) = api_up(&admin, at.api, "/v1/version").await;
     assert_eq!(status, 200);
-    let network = api_get(&admin, at.network, "/v1/version").await.unwrap();
+    let network = api_get(&admin, at.api_tls, "/v1/version").await.unwrap();
     assert_eq!((&network.0, network.1), (&leaf, 200));
-    let dir = d.join(member::MEMBER_DIR);
+    let dir = serving_tls(d);
     let kept = std::fs::read(dir.join(crate::standby_api::CHAIN)).unwrap();
     let kept = torngat_pki::pem_certs(&kept).unwrap();
     assert_eq!(
@@ -2136,7 +2170,7 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
         torngat_pki::ca::node_key_spki(&key).unwrap(),
         "for the member's own API key"
     );
-    let (_, status, location) = api_get(&admin, at.loopback, "/v1/nodes").await.unwrap();
+    let (_, status, location) = api_get(&admin, at.api, "/v1/nodes").await.unwrap();
     assert_eq!(status, 307);
     assert_eq!(
         location.as_deref(),
@@ -2144,18 +2178,35 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
         "the leader's API address"
     );
     let anyone = api_client(&ca, None);
-    let nodes = api_get(&anyone, at.loopback, "/v1/nodes").await.unwrap();
+    let nodes = api_get(&anyone, at.api, "/v1/nodes").await.unwrap();
     assert_eq!((nodes.1, nodes.2), (401, None));
     assert_eq!(
         c.standby.reports.now().services,
         None,
         "reported as running the services"
     );
+    for closed in [at.control, at.join] {
+        assert!(tokio::net::TcpStream::connect(closed).await.is_err());
+    }
     standby.stop().await.unwrap();
-    assert!(
-        api_get(&admin, at.network, "/v1/version").await.is_none(),
-        "the API outlived the member"
-    );
+    let why = tokio::time::timeout(Duration::from_secs(20), serving.ended())
+        .await
+        .expect("the serving program outlived its controller program");
+    assert_eq!(why, torngat_seam::client::Fault::NoServer.to_string());
+    // Then it stops, as `torngatd serve` does: its listeners stand until that stop and are closed
+    // by it, both (a process that ends would close them anyway: the stop itself is tested here).
+    for up in [at.api, at.api_tls] {
+        assert!(tokio::net::TcpStream::connect(up).await.is_ok(), "{up}");
+    }
+    tokio::time::timeout(crate::serve::STOP_LIMIT, serving.stop())
+        .await
+        .expect("the serving program's stop took too long");
+    for down in [at.api, at.api_tls] {
+        assert!(
+            tokio::net::TcpStream::connect(down).await.is_err(),
+            "the API outlived the member: {down}"
+        );
+    }
     leader.stop().await;
 }
 
@@ -2174,8 +2225,11 @@ async fn a_standby_presents_its_renewed_api_certificate() {
     let at = api_at().await;
     let old = OffsetDateTime::now_utc() - time::Duration::days(25);
     let issuer = ca.clone();
-    let (standby, _c) = standby_with_api(&leader, cluster, d, at, |d| {
-        let files = crate::standby_api::Files::of(d, issuer.cert_der());
+    let (standby, _c, _serving) = standby_with_api(&leader, cluster, d, at, |d| {
+        let files = crate::standby_api::Files {
+            dir: serving_tls(d),
+            ca_der: issuer.cert_der().to_vec(),
+        };
         let key = files.key().unwrap();
         let csr = crate::promotion::csr(&key).unwrap();
         let chain = issuer
@@ -2189,12 +2243,12 @@ async fn a_standby_presents_its_renewed_api_certificate() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut served = Vec::new();
     loop {
-        let (leaf, status, _) = api_up(&admin, at.loopback, "/v1/version").await;
+        let (leaf, status, _) = api_up(&admin, at.api, "/v1/version").await;
         assert_eq!(status, 200);
         let v = torngat_pki::Validity::of(&leaf).unwrap();
         served.push(v.not_after);
         if v.not_after > renewed {
-            let kept = d.join(member::MEMBER_DIR).join(crate::standby_api::CHAIN);
+            let kept = serving_tls(d).join(crate::standby_api::CHAIN);
             let kept = torngat_pki::pem_certs(&std::fs::read(kept).unwrap()).unwrap();
             assert_eq!(kept.first(), Some(&leaf), "presented, not written");
             break;

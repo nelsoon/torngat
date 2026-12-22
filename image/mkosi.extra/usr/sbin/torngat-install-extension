@@ -63,14 +63,15 @@ why_no_load="journalctl -u torngat-apparmor says why its profiles do not load."
 stuck() { # WHAT WHERE-THINGS-ARE COMMAND [HINT]
   state="The node may run without its platform extension."
   [ "$3" != "$load_cmd" ] || state="The extension is merged; the agent is restarted under the AppArmor profiles the kernel holds."
-  printf 'torngat-install-extension: %s failed: %s. %s %s\nTo finish by hand:\n  %s\n' \
+  printf 'torngat-install-extension: %s failed: %s. %s %s\nTo finish by hand:\n  %s\nIt restarts torngat-controller too, and torngat-controller-serve with it, if they run.\n' \
     "$1" "$2" "$state" "${4:-}" "$3" >&2
   exit 1
 }
 # torngatd is restarted on the way out (also after a refusal) once an extension was put in place,
 # whether it runs or not, so that it runs under the profiles just loaded (owner's decision Q221 a: a
 # start refused for want of its profile is tried again); then the controller program if it runs (the
-# agent first: it serves the program's socket).
+# agent first: it serves the program's socket), and with it its serving program, which systemd stops
+# and starts with it (its unit's PartOf=).
 # An agent masked for maintenance (owner's decision Q227 b: the procedures that stop it mask it first)
 # is not restarted, which would fail: the install is done all the same, and this says how it starts.
 restart_agent() {

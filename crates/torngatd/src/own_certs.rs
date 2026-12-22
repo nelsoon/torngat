@@ -1,8 +1,7 @@
 //! What the controller program signs for itself with the CA it holds, outside any operation of
-//! its handle (#144 Q364 c): the first pair of the server certificates at `init`, at a restore
-//! and at a restore in place ([`issue`]: the CA makes the key), and its own node's certificate
-//! ([`NodeCerts`], [`OwnNode`]). The serving half of the server certificates, which asks for
-//! them through `Server.Certificate`, is [`crate::certs`].
+//! its handle (#144 Q364 c): its own node's certificate ([`NodeCerts`], [`OwnNode`]). The server
+//! certificates are the serving program's, which makes their keys and asks for them through
+//! `Server.Certificate` ([`crate::certs`]).
 //!
 //! Its node's certificate (`identity/node.pem`): its agent renews it over its connection like any
 //! node's (`RenewCertificate`). Here too, for the key the node is enrolled with, when it is due or
@@ -15,28 +14,15 @@
 //! signed (`node_certificate`), which the agent takes under its own rule and reads from the file
 //! before asking itself ([`NodeCerts`]).
 
-use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use time::OffsetDateTime;
-use torngat_pki::{Ca, ServerRole, Validity, renew_due};
+use torngat_pki::{Ca, Validity, renew_due};
 
 use crate::Res;
-use crate::certs::{files, leaf};
-
-/// Makes a server certificate for `role` with a new key, and writes both into `pki` (0600; never
-/// over an existing file): by `init`, `restore` and a restore in place.
-pub(crate) fn issue(pki: &Path, ca: &Ca, role: ServerRole) -> Res<()> {
-    let issued = ca.issue_server(role)?;
-    let (chain, key) = files(role);
-    crate::write_private(&pki.join(chain), issued.chain_pem.as_bytes())?;
-    crate::write_private(
-        &pki.join(key),
-        issued.key_pem.as_deref().unwrap_or_default().as_bytes(),
-    )
-}
+use crate::certs::leaf;
 
 /// Where its node's certificate is held, and its key.
 pub(crate) enum NodeCerts {

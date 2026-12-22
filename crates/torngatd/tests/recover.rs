@@ -2077,8 +2077,19 @@ fn the_controller_program_serves_its_two_sockets_once_its_keys_side_started() {
             matches!(removed, Err(OpError::Store(StoreError::Unavailable))),
             "{removed:?}"
         );
+        // A socket takes two connections of its client's user at once, and the serving program
+        // holds one of each (#144 S2-6e): these go first, their end seen by the server a moment
+        // later.
+        drop((serving, scheduling));
         for (path, caller) in [(&serve, Caller::Scheduling), (&schedule, Caller::Serving)] {
-            let other = Client::connect(at(path, caller)).await;
+            let end = Instant::now() + Duration::from_secs(10);
+            let other = loop {
+                let other = Client::connect(at(path, caller)).await;
+                if !matches!(other, Err(ConnectError::Unavailable(_))) || Instant::now() > end {
+                    break other;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
             assert!(
                 matches!(other, Err(ConnectError::Fault(Fault::OtherCaller))),
                 "{} as {caller:?}: {other:?}",

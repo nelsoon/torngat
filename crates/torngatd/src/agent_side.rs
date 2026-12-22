@@ -24,6 +24,8 @@ use crate::{NodeConfig, Res, Role, member};
 pub(crate) const CONTROLLER_UNIT: &str = "torngat-controller.service";
 /// The unit that empties the controller's directory once a membership ended.
 pub(crate) const WIPE_UNIT: &str = "torngat-controller-wipe.service";
+/// The unit that empties the serving program's directory after it (#144 S2-6f).
+pub(crate) const SERVE_WIPE_UNIT: &str = "torngat-controller-serve-wipe.service";
 /// The controller program's user (and group).
 pub(crate) const CONTROLLER_USER: &str = "torngat-controller";
 
@@ -98,18 +100,32 @@ pub(crate) trait Program: Send + Sync {
     fn wipe(&self) -> Pending<'_>;
 }
 
+/// Whose directory a wipe empties.
+#[derive(Clone, Copy)]
+enum Wipes {
+    Controller,
+    Serving,
+}
+
 #[cfg(test)]
 pub(crate) type Pending<'a> = std::pin::Pin<Box<dyn Future<Output = Res<()>> + Send + 'a>>;
 
-/// The controller program as a child process (tests): started with its arguments, started again
-/// after a failure while it is wanted, stopped with SIGTERM. It ends when the agent ends (its
-/// standard input, a pipe from the agent, closes: `--with-parent`).
+/// The controller program and its serving program as child processes (tests), as their units run
+/// them: the serving program is started after the controller program and stopped before it. Each
+/// is started again after a failure while it is wanted, stopped with SIGTERM, and ends when the
+/// agent ends (its standard input, a pipe from the agent, closes: `--with-parent`).
 pub(crate) struct Child {
     exe: PathBuf,
-    /// `--data` and `--socket`.
+    /// The controller program's `--data` and `--socket`.
     at: [std::ffi::OsString; 4],
-    /// The program's own: `--with-parent` and its listener flags.
-    program: Vec<std::ffi::OsString>,
+    controller: Process,
+    serving: Process,
+}
+
+/// One of the two: its arguments and its process.
+struct Process {
+    exe: PathBuf,
+    args: Vec<std::ffi::OsString>,
     state: Arc<tokio::sync::Mutex<ChildState>>,
 }
 
@@ -130,44 +146,102 @@ pub(crate) fn seam_dir(data: &Path) -> PathBuf {
     data.with_extension("seam")
 }
 
+/// The serving program's directory in the child form, beside the controller program's `data`:
+/// its name with `-serve`, as on a node.
+pub(crate) fn serving_dir(data: &Path) -> PathBuf {
+    let mut name = data.file_name().unwrap_or_default().to_os_string();
+    name.push("-serve");
+    data.with_file_name(name)
+}
+
 impl Child {
+    /// Both programs of `exe`: the controller program on `data` and the agent's `socket`, the
+    /// serving program with `listeners`, of which the controller program is given `--control`.
     pub(crate) fn new(
         exe: PathBuf,
         data: PathBuf,
         socket: PathBuf,
         listeners: Vec<std::ffi::OsString>,
     ) -> Self {
-        // Its seam's sockets beside its directory, made by itself (#144 S2-6d): a node's root
-        // steps have no part in the child form.
-        let mut program = vec![
-            "controller".into(),
-            "--with-parent".into(),
-            "--seam-dir".into(),
-            seam_dir(&data).into(),
+        // The seam's sockets beside the controller program's directory, made by itself (#144
+        // S2-6d): a node's root steps have no part in the child form.
+        let common = |program: &str| -> Vec<std::ffi::OsString> {
+            vec![
+                program.into(),
+                "--with-parent".into(),
+                "--seam-dir".into(),
+                seam_dir(&data).into(),
+            ]
+        };
+        let mut serving = common("serve");
+        serving.extend(["--data".into(), serving_dir(&data).into()]);
+        let mut controller = common("controller");
+        if let Some(i) = listeners.iter().position(|f| f == "--control") {
+            controller.extend(listeners.iter().skip(i).take(2).cloned());
+        }
+        serving.extend(listeners);
+        let at = [
+            "--data".into(),
+            data.into(),
+            "--socket".into(),
+            socket.into(),
         ];
-        program.extend(listeners);
-        Self {
-            exe,
-            at: [
-                "--data".into(),
-                data.into(),
-                "--socket".into(),
-                socket.into(),
-            ],
-            program,
+        controller.extend(at.iter().cloned());
+        let process = |args| Process {
+            exe: exe.clone(),
+            args,
             state: Arc::default(),
+        };
+        Self {
+            at,
+            controller: process(controller),
+            serving: process(serving),
+            exe,
         }
     }
 
+    async fn start(&self) -> Res<()> {
+        self.controller.start().await?;
+        self.serving.start().await
+    }
+
+    async fn stop(&self) -> Res<()> {
+        self.serving.stop().await?;
+        self.controller.stop().await
+    }
+
+    /// `torngatd controller-wipe` or `torngatd serve-wipe`, waited for (it does not follow the
+    /// agent's end: short, and its standard input is closed at once).
+    async fn wipe(&self, whose: Wipes) -> Res<()> {
+        let (wipe, args) = match whose {
+            Wipes::Controller => ("controller-wipe", self.at.to_vec()),
+            Wipes::Serving => {
+                let data = serving_dir(Path::new(&self.at[1]));
+                ("serve-wipe", vec!["--data".into(), data.into()])
+            }
+        };
+        let status = tokio::process::Command::new(&self.exe)
+            .arg(wipe)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .await?;
+        if !status.success() {
+            return Err(Box::new(WipeFailed {
+                status: status.code(),
+                why: format!("torngatd {wipe} ended with {status}"),
+            }));
+        }
+        Ok(())
+    }
+}
+
+impl Process {
     fn spawn(exe: &Path, args: &[std::ffi::OsString]) -> std::io::Result<tokio::process::Child> {
         tokio::process::Command::new(exe)
             .args(args)
             .stdin(std::process::Stdio::piped())
             .spawn()
-    }
-
-    fn args(&self) -> Vec<std::ffi::OsString> {
-        self.program.iter().chain(&self.at).cloned().collect()
     }
 
     async fn start(&self) -> Res<()> {
@@ -178,7 +252,7 @@ impl Child {
             None => false,
         };
         if !running {
-            s.process = Some(Self::spawn(&self.exe, &self.args())?);
+            s.process = Some(Self::spawn(&self.exe, &self.args)?);
             // The new process has not ended: no exit status of its own yet.
             s.exit = None;
         }
@@ -186,7 +260,7 @@ impl Child {
             tokio::spawn(restart_on_failure(
                 self.state.clone(),
                 self.exe.clone(),
-                self.args(),
+                self.args.clone(),
             ));
         }
         Ok(())
@@ -210,24 +284,6 @@ impl Child {
         {
             p.start_kill()?;
             p.wait().await?;
-        }
-        Ok(())
-    }
-
-    /// `torngatd controller-wipe`, waited for (it does not follow the agent's end: short, and its
-    /// standard input is closed at once).
-    async fn wipe(&self) -> Res<()> {
-        let status = tokio::process::Command::new(&self.exe)
-            .arg("controller-wipe")
-            .args(&self.at)
-            .stdin(std::process::Stdio::null())
-            .status()
-            .await?;
-        if !status.success() {
-            return Err(Box::new(WipeFailed {
-                status: status.code(),
-                why: format!("the controller's wipe ended with {status}"),
-            }));
         }
         Ok(())
     }
@@ -291,16 +347,19 @@ async fn restart_on_failure(
         let Some(status) = failed else {
             continue;
         };
-        tracing::warn!(%status, "the controller program ended with a failure: started again");
+        let program = args.first().map(|a| a.display().to_string());
+        tracing::warn!(%status, ?program, "a controller's program ended with a failure: started again");
         tokio::time::sleep(CHILD_RESTART).await;
         let mut s = state.lock().await;
         if s.wanted && s.process.is_none() {
-            match Child::spawn(&exe, &args) {
+            match Process::spawn(&exe, &args) {
                 Ok(p) => {
                     s.process = Some(p);
                     s.exit = None;
                 }
-                Err(e) => tracing::error!(error = %e, "cannot start the controller program"),
+                Err(e) => {
+                    tracing::error!(error = %e, ?program, "cannot start a controller's program")
+                }
             }
         }
     }
@@ -405,7 +464,7 @@ impl Supervisor {
     async fn last_exit(&self) -> Option<i32> {
         match self {
             Self::Systemd => exec_main_status(CONTROLLER_UNIT).await,
-            Self::Child(c) => c.state.lock().await.exit,
+            Self::Child(c) => c.controller.state.lock().await.exit,
             Self::External(_) => None,
             #[cfg(test)]
             Self::Test(_) => None,
@@ -451,29 +510,45 @@ impl Supervisor {
         }
     }
 
-    /// Empties what an ended membership left in the controller's directory, as the controller user
-    /// (`torngatd controller-wipe`, which refuses without the program's own evidence that the
-    /// membership ended), and waits until it ended. A failure carries the wipe's exit status when
-    /// it is known ([`WipeFailed`]): the unit's once it failed, or the child's.
+    /// Empties what an ended membership left, and waits until it is done: the controller's
+    /// directory, as the controller user (`torngatd controller-wipe`, which refuses without the
+    /// program's own evidence that the membership ended), and only once that exited 0 the serving
+    /// program's, as its user (`torngatd serve-wipe`, #144 S2-6f). Done only when both exited 0; a
+    /// failure of either is the wipe's, tried again from the first.
     pub(crate) async fn wipe(&self) -> Res<()> {
+        self.wipe_one(Wipes::Controller).await?;
+        self.wipe_one(Wipes::Serving).await
+    }
+
+    /// One of the two. A failure carries the wipe's exit status when it is known
+    /// ([`WipeFailed`]): the unit's once it failed, or the child's.
+    async fn wipe_one(&self, whose: Wipes) -> Res<()> {
         match self {
             Self::Systemd => {
+                let unit = match whose {
+                    Wipes::Controller => WIPE_UNIT,
+                    Wipes::Serving => SERVE_WIPE_UNIT,
+                };
                 // The unit's status counts only for a run of this start (a failed unit keeps the
                 // status of its last run when a start does not run it).
-                let before = show(WIPE_UNIT).await;
-                match systemctl("start", WIPE_UNIT).await {
+                let before = show(unit).await;
+                match systemctl("start", unit).await {
                     Ok(()) => Ok(()),
                     Err(e) => Err(Box::new(WipeFailed {
-                        status: show(WIPE_UNIT)
+                        status: show(unit)
                             .await
                             .and_then(|after| status_of_this_start(before.as_deref(), &after)),
                         why: e.to_string(),
                     })),
                 }
             }
-            Self::Child(c) | Self::External(c) => c.wipe().await,
+            Self::Child(c) | Self::External(c) => c.wipe(whose).await,
             #[cfg(test)]
-            Self::Test(p) => p.wipe().await,
+            Self::Test(p) => match whose {
+                Wipes::Controller => p.wipe().await,
+                // Its own tests run the child form.
+                Wipes::Serving => Ok(()),
+            },
         }
     }
 
@@ -782,14 +857,14 @@ type Mark = (String, u64);
 /// The membership the node reports (`status.membership`), kept current by the agent: built from
 /// `node.json` as it is on disk and the wipes of this run ([`membership_report`]), and handed to
 /// the node's status when it changes, which sends it at once. `cleared` is reported only once a
-/// wipe begun under the mark `node.json` holds exited 0 in this run (or the node had no section
-/// and no controller's directory at the agent's start): a mark written after a wipe is not cleared
-/// by it.
+/// wipe (both, [`Supervisor::wipe`]) begun under the mark `node.json` holds exited 0 in this run
+/// (or the node had no section and neither directory at the agent's start): a mark written after a
+/// wipe is not cleared by it.
 pub(crate) struct Clearing {
     data: PathBuf,
     /// Whether the node runs the wipe (it has the controller's user).
     runs_wipe: bool,
-    /// The mark `node.json` held at the agent's start when it had no section and no controller's
+    /// The mark `node.json` held at the agent's start when it had no section and neither program's
     /// directory: no wipe is needed for it. Only that mark: a later end in this run writes a mark
     /// of its own (marks only grow in a cluster, and an end needs a section first, which a join
     /// writes after a wipe), so the same mark coming back after a join is not possible.
@@ -804,8 +879,8 @@ pub(crate) struct Clearing {
 }
 
 impl Clearing {
-    /// For `node.json` as the agent read it at its start (`cfg`), whether the controller's
-    /// directory was there then (`directory`), and whether the node runs the wipe.
+    /// For `node.json` as the agent read it at its start (`cfg`), whether the controller's or the
+    /// serving program's directory was there then (`directory`), and whether the node runs the wipe.
     pub(crate) fn new(data: &Path, cfg: &NodeConfig, directory: bool, runs_wipe: bool) -> Self {
         let no_directory = cfg
             .cleared_member
@@ -970,9 +1045,9 @@ pub(crate) fn ctx(data: &Path, cfg: &NodeConfig, local: &Arc<Local>) -> member::
 }
 
 /// The node's membership while the agent runs: the controller program started when `node.json`
-/// has a member section; when it has none and the controller's directory is there (`leftovers`: a
+/// has a member section; when it has none and either program's directory is there (`leftovers`: a
 /// node that never was a member has none, and gets none made), the program stopped (a leave cut
-/// before the agent stopped it) and the directory emptied of an ended membership's leftovers
+/// before the agent stopped it) and both emptied of an ended membership's leftovers
 /// (refused without the program's own evidence that it ended); each tried again every [`RETRY`]
 /// until done, and what the controller tells it (`told`) acted on as it changes
 /// ([`member::act`]). Ends with why the agent restarts after a change of membership (the program
@@ -1009,7 +1084,8 @@ pub(crate) async fn membership(
                 Ok(()) => at_start = None,
                 Err(e) => {
                     tracing::error!(error = %e,
-                        "cannot start the controller program or empty its directory: tried again");
+                        "cannot start the controller program, or empty its directory and the serving \
+                         program's: tried again");
                     act_at = Some(tokio::time::Instant::now() + RETRY);
                 }
             }
@@ -1071,7 +1147,9 @@ pub(crate) async fn membership(
             member::Outcome::Joins(m) => {
                 // What an earlier membership left goes first; the section last.
                 if let Err(e) = wipe(supervisor, clearing).await {
-                    tracing::error!(error = %e, "cannot empty the controller's directory: tried again");
+                    tracing::error!(error = %e,
+                        "cannot empty the controller program's directory and the serving \
+                         program's: tried again");
                     act_at = Some(tokio::time::Instant::now() + RETRY);
                     continue;
                 }
@@ -1100,13 +1178,14 @@ pub(crate) async fn membership(
     }
 }
 
-/// After a membership ended on disk: the program stopped, then its directory emptied ([`wipe`]).
+/// After a membership ended on disk: the programs stopped, then their directories emptied
+/// ([`wipe`]).
 async fn ended(supervisor: &Supervisor, clearing: &Clearing) -> Res<()> {
     supervisor.stop().await?;
     wipe(supervisor, clearing).await
 }
 
-/// The controller's directory emptied ([`Supervisor::wipe`]), the wipe recorded under the mark
+/// Both directories emptied ([`Supervisor::wipe`]), the wipe recorded under the mark
 /// `node.json` held when it began, and the membership reported.
 async fn wipe(supervisor: &Supervisor, clearing: &Clearing) -> Res<()> {
     let mark = clearing.mark();
@@ -1210,11 +1289,16 @@ mod tests {
             "if [ -e {0} ]; then exec sleep 60; else : > {0}; exit 78; fi",
             mark.display()
         );
+        let process = |script: String| Process {
+            exe: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+            state: Arc::default(),
+        };
         let child = Child {
             exe: PathBuf::from("/bin/sh"),
             at: ["--data".into(), "x".into(), "--socket".into(), "y".into()],
-            program: vec!["-c".into(), script.into()],
-            state: Arc::default(),
+            controller: process(script),
+            serving: process("exec sleep 60".into()),
         };
         let supervisor = Supervisor::Child(child);
         supervisor.start().await.unwrap();
@@ -1237,6 +1321,51 @@ mod tests {
             "the status kept after the start"
         );
         supervisor.stop().await.unwrap();
+    }
+
+    /// #144 S2-6e: the child form gives each program its flags: the serving program the listeners,
+    /// its own directory and the controller program's sockets; the controller program `--control`
+    /// alone of them (where one that stood down points nodes to the leader), its directory and
+    /// the agent's socket.
+    #[test]
+    fn the_child_form_gives_each_program_its_flags() {
+        let listeners = ["--control", "127.0.0.1:7443", "--api", "127.0.0.1:8080"];
+        let child = Child::new(
+            "torngatd".into(),
+            "/x/a-controller".into(),
+            "/x/agent.sock".into(),
+            listeners.map(Into::into).to_vec(),
+        );
+        assert_eq!(
+            child.controller.args,
+            [
+                "controller",
+                "--with-parent",
+                "--seam-dir",
+                "/x/a-controller.seam",
+                "--control",
+                "127.0.0.1:7443",
+                "--data",
+                "/x/a-controller",
+                "--socket",
+                "/x/agent.sock",
+            ]
+        );
+        assert_eq!(
+            child.serving.args,
+            [
+                "serve",
+                "--with-parent",
+                "--seam-dir",
+                "/x/a-controller.seam",
+                "--data",
+                "/x/a-controller-serve",
+                "--control",
+                "127.0.0.1:7443",
+                "--api",
+                "127.0.0.1:8080",
+            ]
+        );
     }
 
     /// H-o4 (#144 step 1, S1-7b): the refusal in the node's status is the controller program's
@@ -1957,6 +2086,76 @@ mod tests {
         assert_eq!(wipe_reason(&none), "unknown");
         let other: Box<dyn std::error::Error + Send + Sync> = "not started".into();
         assert_eq!(wipe_reason(&*other), "unknown");
+    }
+
+    /// The agent's form of its programs whose executable is a script in `dir`: each command is
+    /// noted in `dir/ran`, whole, and ends with the status `dir/<command>` holds (0 without).
+    fn scripted_wipes(dir: &Path) -> Supervisor {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("torngatd");
+        let d = dir.display();
+        let script =
+            format!("#!/bin/sh\necho \"$@\" >>{d}/ran\n[ ! -e {d}/$1 ] || exit $(cat {d}/$1)\n");
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (data, socket) = (dir.join("c"), dir.join("agent.sock"));
+        Supervisor::Child(Child::new(exe, data, socket, Vec::new()))
+    }
+
+    /// S6-N5 (#144 S2-6f): the serving program's directory is wiped only once the controller's
+    /// wipe exited 0 (that one refuses without the program's evidence), in the directory beside
+    /// the controller's; after a failure of either, the next attempt begins with the controller's
+    /// again.
+    #[tokio::test]
+    async fn the_serving_wipe_runs_only_after_the_controller_s_wipe_exited_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let supervisor = scripted_wipes(d);
+        let ran = || -> Vec<String> {
+            let text = std::fs::read_to_string(d.join("ran")).unwrap();
+            std::fs::remove_file(d.join("ran")).unwrap();
+            text.lines().map(ToOwned::to_owned).collect()
+        };
+        let at = d.display();
+        let controller_s = format!("controller-wipe --data {at}/c --socket {at}/agent.sock");
+        let serving_s = format!("serve-wipe --data {at}/c-serve");
+        for status in [1, i32::from(crate::EXIT_NO_EVIDENCE)] {
+            std::fs::write(d.join("controller-wipe"), status.to_string()).unwrap();
+            supervisor.wipe().await.unwrap_err();
+            assert_eq!(ran(), [controller_s.as_str()], "{status}");
+        }
+        std::fs::remove_file(d.join("controller-wipe")).unwrap();
+        std::fs::write(d.join("serve-wipe"), "1").unwrap();
+        supervisor.wipe().await.unwrap_err();
+        assert_eq!(ran(), [controller_s.as_str(), serving_s.as_str()]);
+        std::fs::remove_file(d.join("serve-wipe")).unwrap();
+        supervisor.wipe().await.unwrap();
+        assert_eq!(ran(), [controller_s, serving_s]);
+    }
+
+    /// S6-N5 (#144 S2-6f, N6 of its spec): the membership is `cleared` only once both wipes
+    /// exited 0; while the serving one fails it is `clearing`, with the reason its exit status
+    /// gives.
+    #[tokio::test]
+    async fn cleared_is_reported_only_after_both_wipes_exited_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let cfg = marked(None, Some(4));
+        write(d, &cfg);
+        let supervisor = scripted_wipes(d);
+        let clearing = Clearing::new(d, &cfg, true, true);
+        for (status, reason) in [(1, "unknown"), (crate::EXIT_BUSY, "busy")] {
+            std::fs::write(d.join("serve-wipe"), status.to_string()).unwrap();
+            wipe(&supervisor, &clearing).await.unwrap_err();
+            assert_eq!(clearing.reported(), report_of(4, Some(reason)));
+        }
+        std::fs::remove_file(d.join("serve-wipe")).unwrap();
+        std::fs::write(d.join("controller-wipe"), "77").unwrap();
+        wipe(&supervisor, &clearing).await.unwrap_err();
+        assert_eq!(clearing.reported(), report_of(4, Some("no_evidence")));
+        std::fs::remove_file(d.join("controller-wipe")).unwrap();
+        wipe(&supervisor, &clearing).await.unwrap();
+        assert_eq!(clearing.reported(), report_of(4, None));
     }
 
     /// RR-2 (#240): a membership that ends in the agent's run is reported with its mark: the

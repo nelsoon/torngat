@@ -196,22 +196,46 @@ pub async fn serve_tls<S>(
 where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
-    serve_app(incoming, router(state), listener).await
+    let never = (std::future::pending(), Duration::ZERO);
+    serve_app(incoming, router(state), listener, never).await
 }
 
-/// [`serve_tls`] of `app`: [`router`], or (tests) a layer around it.
+/// [`serve_tls`] until `stop`: then `incoming` is dropped, which closes its listener, so new
+/// connections are refused at once, and a request under way has `grace` to be answered, its
+/// connection closed after it. `Ok` once every connection has ended, or `grace` after the stop. A
+/// WebSocket console is not waited for: it ends with the process.
+pub async fn serve_tls_until<S>(
+    incoming: S,
+    state: AppState,
+    listener: Listener,
+    stop: impl Future<Output = ()>,
+    grace: Duration,
+) -> Result<(), ServeError>
+where
+    S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
+{
+    serve_app(incoming, router(state), listener, (stop, grace)).await
+}
+
+/// [`serve_tls_until`] of `app`: [`router`], or (tests) a layer around it.
 pub(crate) async fn serve_app<S>(
     incoming: S,
     app: Router,
     listener: Listener,
+    (stop, grace): (impl Future<Output = ()>, Duration),
 ) -> Result<(), ServeError>
 where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
     let limit = (listener == Listener::Network).then(auth::RefusalLimit::default);
     let conns = Connections::new(app, MAX_CONNECTIONS, limit);
-    let mut incoming = std::pin::pin!(incoming);
-    while let Some(conn) = incoming.next().await {
+    let mut incoming = Box::pin(incoming);
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        let conn = tokio::select! {
+            () = &mut stop => break,
+            conn = incoming.next() => conn.ok_or(ServeError::Stopped)?,
+        };
         let Ok(tls) = conn else { continue };
         let Ok(peer) = tls.get_ref().0.peer_addr() else {
             continue;
@@ -223,7 +247,11 @@ where
         let key = client_key(tls.get_ref().1.peer_certificates());
         conns.serve(tls, peer, key);
     }
-    Err(ServeError::Stopped)
+    drop(incoming);
+    conns.stopping.send_replace(true);
+    // Each connection's task holds a receiver until it ends.
+    let _ = tokio::time::timeout(grace, conns.stopping.closed()).await;
+    Ok(())
 }
 
 /// The key of the certificate a client presented (and proved: the server's verifier checked that),
@@ -242,6 +270,8 @@ struct Connections {
     router: Router,
     open: Arc<Semaphore>,
     limit: Option<auth::RefusalLimit>,
+    /// Whether they are to end once their request under way is answered.
+    stopping: tokio::sync::watch::Sender<bool>,
 }
 
 impl Connections {
@@ -250,6 +280,7 @@ impl Connections {
             router,
             open: Arc::new(Semaphore::new(max)),
             limit,
+            stopping: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -282,6 +313,7 @@ impl Connections {
             io,
             _permit: permit,
         };
+        let mut stopping = self.stopping.subscribe();
         tokio::spawn(async move {
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -293,7 +325,22 @@ impl Connections {
                 )
                 // WebSocket consoles.
                 .with_upgrades();
-            if let Err(e) = conn.await {
+            let mut conn = std::pin::pin!(conn);
+            // Held until the connection's end: a stop waits for its drop. (A sender dropped is no
+            // stop: the connection goes on.)
+            let stop = async {
+                if stopping.wait_for(|s| *s).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let ended = tokio::select! {
+                r = &mut conn => r,
+                () = stop => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+            if let Err(e) = ended {
                 tracing::debug!(%peer, error = %e, "API connection ended");
             }
         });

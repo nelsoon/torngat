@@ -546,9 +546,13 @@ pub(crate) struct StandbyCtx {
     pub reports: crate::program::Reports,
     /// How many times its store could not start (each is logged, then tried again).
     pub failed_starts: Arc<std::sync::atomic::AtomicUsize>,
-    /// Its API ([`crate::standby_api`], #144 8c): the node's name and where it listens. `None`:
-    /// it serves none (the agent's own tests of a member).
-    pub api: Option<(Name, crate::standby_api::At)>,
+    /// Its serving program's socket (#144 S2-6e): the node's name, where the socket is, and this
+    /// run of the controller program. `None`: it serves none (the agent's own tests of a member).
+    pub seam: Option<(
+        Name,
+        crate::seam_sockets::SeamAt,
+        torngat_seam::server::Program,
+    )>,
     /// When a member with no data asks the leader it was named which leader it follows (#404).
     pub ask: torngat_peer::leader::AskTiming,
 }
@@ -604,8 +608,8 @@ pub(crate) struct Standby {
     level: tokio::task::JoinHandle<()>,
     /// A controller member's: its certificate and the keys ([`crate::promotion`]).
     promotion: Option<tokio::task::JoinHandle<()>>,
-    /// Its API ([`crate::standby_api`]).
-    api: Option<crate::standby_api::StandbyApi>,
+    /// Its serving program's socket: the API is that program's ([`crate::serve`]).
+    seam: Option<crate::seam_sockets::ServingSocket>,
     /// Its asks of the leader it was named, while it has no data (#404).
     asks: Option<tokio::task::JoinHandle<()>>,
     /// Whether its listener takes the leader its section names (tests).
@@ -762,22 +766,15 @@ impl Standby {
             ))),
             _ => None,
         };
-        // Its API, served with a certificate the leader issues it (#144 8c): a failure to start it
-        // leaves the store running. Its start fails only when the administrator keys' store key
-        // (a constant, `admin_keys_key`) cannot be built, which no input changes, so it is not
-        // tried again: the member serves no API until its program starts again (logged).
-        let api = ctx.api.as_ref().and_then(|(node, at)| {
-            crate::standby_api::StandbyApi::start(
-                data,
-                node.clone(),
-                &ctx.ca_der,
-                *at,
-                wired.clone(),
+        // Its serving program's socket (mode no services), for the API it serves: a failure to
+        // bind it leaves the store running.
+        let seam = ctx.seam.clone().map(|(node, at, program)| {
+            let (w, ca_pem) = (wired.clone(), torngat_pki::cert_pem(&ctx.ca_der));
+            crate::seam_sockets::ServingSocket::keep(
+                at,
+                crate::standby_api::LISTEN_RETRY,
+                move || seam_server(&w, &node, ca_pem.clone(), program),
             )
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "this member's API cannot start: it serves none");
-            })
-            .ok()
         });
         Ok(Self {
             #[cfg(test)]
@@ -787,15 +784,15 @@ impl Standby {
             listener,
             level,
             promotion,
-            api,
+            seam,
             asks,
         })
     }
 
-    /// Stops its API, then its listener, then its store.
+    /// Stops its serving program's socket, then its listener, then its store.
     pub(crate) async fn stop(self) -> Res<()> {
-        if let Some(api) = self.api {
-            api.stop().await;
+        if let Some(seam) = self.seam {
+            seam.stop().await;
         }
         let _ = self.stop.send(true);
         self.level.abort();
@@ -811,6 +808,45 @@ impl Standby {
         let _ = self.listener.await;
         Ok(self.wired.store.shutdown().await?)
     }
+}
+
+/// The seam's server of a member that does not run the controller's services, on `wired`'s store
+/// (#144 S2-6e): the serving caller's handle with no operation that signs and none that uses a
+/// cluster key, whose `Server.Certificate` asks the leader for the API's certificate on this
+/// member's peer connection ([`torngat_seam::FromLeader`]).
+fn seam_server(
+    wired: &Arc<torngat_peer::Wired>,
+    node: &Name,
+    ca_pem: String,
+    program: torngat_seam::server::Program,
+) -> Res<torngat_seam::server::Server> {
+    let asking = wired.clone();
+    let from_leader = torngat_seam::FromLeader::new(Arc::new(move |csr| {
+        let w = asking.clone();
+        Box::pin(async move {
+            torngat_peer::api_cert::ask(&w.dialer, &w.store, csr, crate::standby_api::ASK_WAIT)
+                .await
+                .map_err(|e| {
+                    if e.unknown_call() {
+                        torngat_seam::OpError::Unimplemented(e.to_string())
+                    } else {
+                        torngat_seam::OpError::Unavailable(e.to_string())
+                    }
+                })
+        })
+    }));
+    let seam = torngat_seam::Seam::serving(wired.store.clone(), Some(node.clone()))
+        .with_server_certificates(Arc::new(from_leader));
+    let source =
+        torngat_peer::read::ReadIndexClient::new(wired.dialer.clone(), wired.store.clone());
+    Ok(torngat_seam::server::Server::new(
+        seam,
+        Arc::new(source),
+        crate::roster_records(wired),
+        wired.cluster(),
+        ca_pem,
+        program,
+    )?)
 }
 
 /// The first start of member `m` in the controller's directory `data`: its member key (made and
@@ -853,8 +889,15 @@ pub(crate) fn member_dirs(data: &Path) -> [PathBuf; 2] {
     [store_dir(data), data.join(MEMBER_DIR)]
 }
 
+/// Where a release before the serving program (#144 S2-6e) kept image uploads: in the controller
+/// program's directory `data`. Nothing reads them any more; [`wipe`] removes them.
+pub(crate) fn old_uploads(data: &Path) -> PathBuf {
+    data.join("uploads")
+}
+
 /// Removes everything of this node's membership (it is gone, or was never complete): the keys a
-/// leader needs if it was given them as a controller member, its store, then its member
+/// leader needs if it was given them as a controller member, its store, the image uploads an
+/// earlier release left ([`old_uploads`]), then its member
 /// directory, its member key with it (a key serves one member id, [`crate::member_key`]), and the
 /// controller program's own copy of its membership last ([`crate::kept`]: it holds the evidence
 /// that let the wipe begin, so a wipe cut short is finished by the next one). Its section must be
@@ -870,7 +913,7 @@ pub(crate) fn member_dirs(data: &Path) -> [PathBuf; 2] {
 /// membership ended ([`crate::program::wipe`]).
 ///
 /// What it removed is durable before it returns, in its order (RR-2, #240): `keys/` and the
-/// directory are synced once the keys and the store are gone, before the member directory (and
+/// directory are synced once the keys, the store and those uploads are gone, before the member directory (and
 /// the copy with it) goes, and the directory again after it, so that a node that reports the
 /// membership cleared once the wipe exited 0 does not find the keys back after a power cut.
 pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
@@ -887,7 +930,8 @@ pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
         tracing::warn!(path = %p.display(), "removed (no longer a member)");
     }
     let [store, member] = member_dirs(data);
-    remove_dir(&store, &mut removed)?;
+    remove_tree(&store, &mut removed)?;
+    remove_tree(&old_uploads(data), &mut removed)?;
     sync_dir(&data.join("keys"))?;
     sync_dir(data)?;
     // Inside the member directory, all but the program's copy: the copy goes with the directory,
@@ -909,7 +953,7 @@ pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
         };
         gone.map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    remove_dir(&member, &mut removed)?;
+    remove_tree(&member, &mut removed)?;
     sync_dir(data)?;
     Ok(removed)
 }
@@ -917,7 +961,8 @@ pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
 #[cfg(test)]
 thread_local! {
     /// The directories [`sync_dir`] synced on this thread, each with whether `keys/platform.key`,
-    /// the store and the member directory were still there then (tests of the wipe's order).
+    /// the store or [`old_uploads`], and the member directory were still there then (tests of the
+    /// wipe's order).
     pub(crate) static SYNCED: std::cell::RefCell<Vec<(PathBuf, [bool; 3])>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -941,7 +986,7 @@ fn sync_dir(dir: &Path) -> Res<()> {
         let [store, member] = member_dirs(data);
         let there = [
             data.join("keys").join("platform.key").exists(),
-            store.exists(),
+            store.exists() || old_uploads(data).exists(),
             member.exists(),
         ];
         s.borrow_mut().extend([(dir.to_path_buf(), there)]);
@@ -949,16 +994,24 @@ fn sync_dir(dir: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Removes the directory `dir` whole, if it is there (noted in `removed`).
-fn remove_dir(dir: &Path, removed: &mut Vec<PathBuf>) -> Res<()> {
-    match std::fs::remove_dir_all(dir) {
+/// Removes `p` whole, a directory or anything else, if it is there (noted in `removed`). A
+/// symbolic link is removed, never followed (`remove_dir_all` follows none, at any depth).
+pub(crate) fn remove_tree(p: &Path, removed: &mut Vec<PathBuf>) -> Res<()> {
+    let gone = p.symlink_metadata().and_then(|m| {
+        if m.is_dir() {
+            std::fs::remove_dir_all(p)
+        } else {
+            std::fs::remove_file(p)
+        }
+    });
+    match gone {
         Ok(()) => {
-            tracing::warn!(dir = %dir.display(), "removed (no longer a member)");
-            removed.extend([dir.to_path_buf()]);
+            tracing::warn!(path = %p.display(), "removed (no longer a member)");
+            removed.extend([p.to_path_buf()]);
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{}: {e}", dir.display()).into()),
+        Err(e) => Err(format!("{}: {e}", p.display()).into()),
     }
 }
 
@@ -1544,7 +1597,7 @@ pub(crate) mod tests {
                 promotion: None,
                 reports: crate::program::Reports::default(),
                 failed_starts: Arc::default(),
-                api: None,
+                seam: None,
                 ask: ASK_SOON,
             }),
             replica,
@@ -3322,6 +3375,7 @@ pub(crate) mod tests {
         let ca = Ca::generate().unwrap();
         member(d, 2, false);
         hold_keys(d, &ca);
+        std::fs::create_dir(old_uploads(d)).unwrap();
         SYNCED.with(|s| s.borrow_mut().clear());
         wipe(d).unwrap();
         let synced = SYNCED.with(|s| s.take());
@@ -3343,6 +3397,47 @@ pub(crate) mod tests {
             Some(&(d.to_path_buf(), [false, false, false])),
             "{synced:?}"
         );
+    }
+
+    /// S6-N5 (#144 S2-6f): the wipe also removes the image uploads a release before the serving
+    /// program left in the controller program's directory, whatever stands in their place, and
+    /// follows no link out of it. Uploads that cannot be removed fail it, with the member
+    /// directory (the evidence the next wipe is allowed on) still there; the next one finishes it.
+    #[test]
+    fn the_wipe_removes_the_uploads_of_an_earlier_release() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let kept = elsewhere.path().join("kept");
+        std::fs::write(&kept, "x").unwrap();
+        let d = data.path();
+        let uploads = d.join("uploads");
+        let filled = || {
+            member(d, 2, false);
+            std::fs::create_dir_all(uploads.join("0b")).unwrap();
+            std::fs::write(uploads.join("0b/part"), "x").unwrap();
+            symlink(elsewhere.path(), uploads.join("0b/link")).unwrap();
+        };
+        let mode = |m| {
+            let m = std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(uploads.join("0b"), m).unwrap();
+        };
+        filled();
+        mode(0o500);
+        let e = wipe(d).unwrap_err().to_string();
+        mode(0o700);
+        assert!(e.contains("uploads"), "{e}");
+        assert!(uploads.join("0b/part").exists() && d.join(MEMBER_DIR).exists());
+        assert!(wipe(d).unwrap().contains(&uploads));
+        assert!(!uploads.exists() && !d.join(MEMBER_DIR).exists());
+        // Left alone there, by a wipe of the earlier release.
+        std::fs::create_dir(&uploads).unwrap();
+        assert_eq!(wipe(d).unwrap(), std::slice::from_ref(&uploads));
+        // A link in its place.
+        symlink(elsewhere.path(), &uploads).unwrap();
+        assert_eq!(wipe(d).unwrap(), std::slice::from_ref(&uploads));
+        assert!(uploads.symlink_metadata().is_err());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"x");
     }
 
     /// RR-2 fix round 1: an end reads `node.json` again under the section's lock: what was written

@@ -34,7 +34,8 @@ the [controller program](#controller-program). See [The two programs of a node](
 
 **Controller program**: the program `torngatd controller` (the unit `torngat-controller.service`) that the agent
 starts, as a user of its own, on a node that holds a copy of the store (a controller or a standby controller). It
-holds the store and the cluster's keys and serves the API. It is a program; the [controller role](#controller-role) is
+holds the store and the cluster's keys; the serving program (`torngatd serve`, the unit
+`torngat-controller-serve.service`), which starts and stops with it, serves the API and the endpoints. It is a program; the [controller role](#controller-role) is
 what an administrator gives a node. See [The two programs of a node](nodes.md#the-two-programs-of-a-node).
 
 **Instance**: a virtual machine that the cluster runs. It is placed on a node with the compute role and runs there as
@@ -131,8 +132,8 @@ a node and `torngat member list` show it. Its states:
 See [Standby controllers](nodes.md#standby-controllers).
 
 **Membership held, cleared, clearing**: what a node reports of its own membership, in `status.membership`. `held`: it
-is a member. `cleared`: its membership ended and the controller program's directory was emptied. `clearing`: it ended
-and the directory is not emptied yet, with a reason. `{}`: it never held one. It is the node's word, not proof that the
+is a member. `cleared`: its membership ended and the directories of the controller program and the serving program were
+emptied. `clearing`: it ended and one of them is not emptied yet, with a reason. `{}`: it never held one. It is the node's word, not proof that the
 keys are gone. See [A node reports what it holds](changes.md#a-node-reports-what-it-holds-of-the-stores-membership).
 
 **Removal**: of a *member*, taking its role away (or `torngat member renew`) ends its membership: the record becomes
@@ -150,7 +151,7 @@ number. It is for use inside a running cluster. A certificate is also "renewed" 
 thing. See [Give a standby a fresh copy](nodes.md#give-a-standby-a-fresh-copy).
 
 **Reset** (`torngatd member reset`): run as root on a node with `torngatd` stopped, it deletes the node's copy of the
-store, its member certificate and member key, and its membership. It is for a copy that belongs to another cluster
+store, its member certificate and member key, its server keys and image uploads, and its membership. It is for a copy that belongs to another cluster
 (after a restore) or to a cluster that is gone; inside a running cluster use [renew](#renew). See [Clear a standby's
 copy](nodes.md#clear-a-standbys-copy).
 

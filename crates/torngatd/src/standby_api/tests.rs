@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::path::Path;
 use std::sync::Mutex;
 
+use torngat_api::Name;
 use torngat_pki::{Ca, MemberServer};
 
 use super::*;
@@ -26,6 +28,14 @@ fn leader(
     (ask, asked)
 }
 
+/// The certificate's files in the serving program's directory `data`, of the cluster CA `ca`.
+fn files_in(data: &Path, ca: &Ca) -> Files {
+    Files {
+        dir: data.join("tls"),
+        ca_der: ca.cert_der().to_vec(),
+    }
+}
+
 fn learns(yes: bool) -> Learns {
     Arc::new(move || yes)
 }
@@ -40,7 +50,7 @@ fn certs(
     let (slot, rx) = watch::channel(None);
     (
         Certs {
-            files: Files::of(data, ca.cert_der()),
+            files: files_in(data, ca),
             ask,
             learns: learns(learning),
             slot,
@@ -76,7 +86,7 @@ async fn the_api_key_is_made_once_and_before_its_request() {
     use std::os::unix::fs::PermissionsExt;
     let data = tempfile::tempdir().unwrap();
     let ca = Ca::generate().unwrap();
-    let dir = data.path().join(crate::member::MEMBER_DIR);
+    let dir = data.path().join("tls");
     let (ask, asked) = leader(&dir, |_| Err(none()));
     let (c, _) = certs(data.path(), &ca, ask, true);
     for _ in 0..2 {
@@ -110,7 +120,7 @@ async fn the_api_key_is_made_once_and_before_its_request() {
 async fn a_certificate_for_another_key_or_name_is_not_kept() {
     let data = tempfile::tempdir().unwrap();
     let ca = Ca::generate().unwrap();
-    let files = Files::of(data.path(), ca.cert_der());
+    let files = files_in(data.path(), &ca);
     let key = files.key().unwrap();
     let csr = crate::promotion::csr(&key).unwrap();
     let now = OffsetDateTime::now_utc();
@@ -178,7 +188,7 @@ async fn a_certificate_for_another_key_or_name_is_not_kept() {
 async fn a_kept_certificate_is_served_without_asking() {
     let data = tempfile::tempdir().unwrap();
     let ca = Ca::generate().unwrap();
-    let files = Files::of(data.path(), ca.cert_der());
+    let files = files_in(data.path(), &ca);
     let key = files.key().unwrap();
     let csr = crate::promotion::csr(&key).unwrap();
     let now = OffsetDateTime::now_utc();
@@ -231,7 +241,7 @@ async fn a_kept_certificate_is_served_without_asking() {
 async fn an_older_leader_means_no_api_said_once_a_minute() {
     let data = tempfile::tempdir().unwrap();
     let ca = Ca::generate().unwrap();
-    let dir = data.path().join(crate::member::MEMBER_DIR);
+    let dir = data.path().join("tls");
     let (ask, asked) = leader(&dir, |_| Err(Failure::OlderLeader));
     let (c, rx) = certs(data.path(), &ca, ask, true);
     let mut waits = Waits::default();
@@ -279,7 +289,7 @@ async fn an_older_leader_means_no_api_said_once_a_minute() {
     );
 
     // Held, due, the leader older: still presented.
-    let files = Files::of(data.path(), ca.cert_der());
+    let files = files_in(data.path(), &ca);
     let key = files.key().unwrap();
     let csr = crate::promotion::csr(&key).unwrap();
     let old = OffsetDateTime::now_utc() - time::Duration::days(25);
@@ -290,28 +300,47 @@ async fn an_older_leader_means_no_api_said_once_a_minute() {
     assert!(rx.borrow().is_some(), "the one held was dropped");
 }
 
-/// Case 20: the program's stop takes the API's listeners down first, then the peer listener, then
-/// the store (`Standby::stop`, in that order).
+/// Case 20: a member's API goes before its peer listener and its store. Since #144 S2-6e the API
+/// is its serving program's, whose unit systemd stops before the controller program's (it starts
+/// after it), and the controller program stops that program's socket, then the peer listener,
+/// then the store (`Standby::stop`, in that order).
 #[test]
 fn the_api_stops_before_the_store() {
+    let unit = include_str!(
+        "../../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-serve.service"
+    );
+    let has = |line: &str, unit_name: &str| {
+        unit.lines()
+            .filter_map(|l| l.strip_prefix(line))
+            .any(|l| l.split(' ').any(|u| u == unit_name))
+    };
+    assert!(has("After=", "torngat-controller.service"));
+    assert!(has("PartOf=", "torngat-controller.service"));
     let text = include_str!("../member.rs");
     let at = text
         .find("pub(crate) async fn stop(self) -> Res<()>")
         .unwrap();
     let body = &text[at..];
     let body = &body[..body.find("\n    }\n").unwrap()];
-    let api = body.find("api.stop().await").expect("the API is stopped");
+    let seam = body
+        .find("seam.stop().await")
+        .expect("the socket is stopped");
     let peer = body.find("self.stop.send(true)").unwrap();
     let store = body.find("shutdown()").unwrap();
-    assert!(api < peer && peer < store, "{body}");
+    assert!(seam < peer && peer < store, "{body}");
 }
 
-/// A member that leaves removes its API key and certificate with its member directory.
+/// A member that leaves removes its API key and certificate of a release before #144 S2-6e with
+/// its member directory. (Since then they are the serving program's, in a directory the
+/// controller program cannot open: the serving wipe removes them, S2-6f.)
 #[test]
 fn a_member_that_leaves_removes_its_api_key() {
     let data = tempfile::tempdir().unwrap();
     let ca = Ca::generate().unwrap();
-    let files = Files::of(data.path(), ca.cert_der());
+    let files = Files {
+        dir: data.path().join(crate::member::MEMBER_DIR),
+        ca_der: ca.cert_der().to_vec(),
+    };
     let key = files.key().unwrap();
     let csr = crate::promotion::csr(&key).unwrap();
     std::fs::write(
@@ -409,7 +438,7 @@ async fn a_listener_that_cannot_open_is_tried_again() {
     };
     drop(free);
     let (tx, rx) = watch::channel(None);
-    let serving = tokio::spawn(serve(at, state, rx));
+    let serving = tokio::spawn(serve(at, state, rx, torngat_controller::Stop::never()));
     let up = || std::net::TcpStream::connect(at.network).is_ok();
     // No certificate: nothing listens.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -433,41 +462,55 @@ async fn a_listener_that_cannot_open_is_tried_again() {
     store.shutdown().await.unwrap();
 }
 /// #144 8c, Q69 b: no request leaves while this member's own record does not learn (`adding`, as
-/// right after its join), and one goes out once it does. The record is read from the replica's
-/// roster: its own id, `learner` or `ready`, not removed; another member's record counts for
-/// nothing.
+/// right after its join), and one goes out once it does. The member records say so (read through
+/// the handle since #144 S2-6e: `crate::serve::Members`): its own id, `learner` or `ready`, not
+/// removed; another member's record counts for nothing, and records not read yet for no.
 #[tokio::test]
 async fn no_request_leaves_until_the_own_record_learns() {
-    let member = |id, learns, removed| torngat_peer::Member {
-        id,
-        node: Name::new("s2").unwrap(),
-        address: "127.0.0.2:7445".parse().unwrap(),
-        spki_sha256: String::new(),
-        kind: torngat_peer::Kind::Standby,
-        removed,
-        learns,
-        removing: false,
+    use torngat_api::node::MemberState::{Adding, Learner, Ready, Removed};
+    let roster = crate::serve::Members::default();
+    let own = |state| {
+        let record = |id, state| {
+            let r = torngat_members::Record {
+                node: Name::new("s2").unwrap(),
+                kind: torngat_api::node::MemberKind::NonVoting,
+                state,
+                address: None,
+                spki_sha256: "ab".repeat(32),
+                since: OffsetDateTime::now_utc(),
+                keys_sent: None,
+            };
+            let value = torngat_members::encode(&r).unwrap();
+            let row = torngat_store::Versioned { revision: 3, value };
+            (torngat_members::record_key(id).unwrap(), row)
+        };
+        roster.set(Some(torngat_members::Members::from_rows([
+            record(5, state),
+            record(6, Learner),
+        ])));
     };
-    let roster =
-        torngat_peer::StaticRoster::new(vec![member(5, false, false), member(6, true, false)]);
-    assert!(!own_record_learns(&*roster, 5), "adding");
-    assert!(own_record_learns(&*roster, 6), "learner or ready");
-    assert!(!own_record_learns(&*roster, 7), "no record");
-    roster.update(|m| m[0] = member(5, true, true));
-    assert!(!own_record_learns(&*roster, 5), "removed");
+    assert!(!roster.learns(5), "not read yet");
+    own(Adding);
+    assert!(!roster.learns(5), "adding");
+    assert!(roster.learns(6), "learner");
+    assert!(!roster.learns(7), "no record");
+    own(Removed);
+    assert!(!roster.learns(5), "removed");
+    own(Ready);
+    assert!(roster.learns(5), "ready");
 
     let data = tempfile::tempdir().unwrap();
     let ca = Ca::generate().unwrap();
-    let dir = data.path().join(crate::member::MEMBER_DIR);
+    let dir = data.path().join("tls");
     let issuer = Ca::from_pem(ca.cert_pem(), &ca.key_pem()).unwrap();
     let (ask, asked) = leader(&dir, move |csr| {
         Ok(signed(&issuer, csr, OffsetDateTime::now_utc()))
     });
-    roster.update(|m| m[0] = member(5, false, false));
+    own(Adding);
     let (c, rx) = certs(data.path(), &ca, ask, false);
-    let own = roster.clone();
+    let known = roster.clone();
     let c = Certs {
-        learns: Arc::new(move || own_record_learns(&*own, 5)),
+        learns: Arc::new(move || known.learns(5)),
         ..c
     };
     for _ in 0..3 {
@@ -475,7 +518,7 @@ async fn no_request_leaves_until_the_own_record_learns() {
     }
     assert!(asked.lock().unwrap().is_empty(), "asked while adding");
     assert!(rx.borrow().is_none());
-    roster.update(|m| m[0] = member(5, true, false));
+    own(Learner);
     assert_eq!(c.attempt().await.unwrap(), Step::Held);
     assert_eq!(asked.lock().unwrap().len(), 1);
     assert!(rx.borrow().is_some(), "not presented");

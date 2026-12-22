@@ -134,7 +134,7 @@ impl Joins {
             let leader = Leader::new(store.clone(), records()).with_join_port(port);
             let pass = (options.passes)(id).then(|| {
                 JoinPass::with_bounds(leader, Arc::new(is_member), options.bounds)
-                    .from(Some(ip(id)))
+                    .from(move || Some(ip(id)))
             });
             let svc = JoinService::new(
                 torngat_seam::Seam::serving(store.clone(), None).with_operations(Arc::new(
