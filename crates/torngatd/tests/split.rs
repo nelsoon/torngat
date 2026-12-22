@@ -645,6 +645,33 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
     assert!(!serving.stderr().contains("the stop took too long"));
 }
 
+/// Who can write a node's local state owns the node, so `init` leaves `node.json`, `identity/` and
+/// `pki/` to their owner: the directories closed to everyone else, no file in them another user can
+/// write, no private key one can read.
+#[test]
+fn init_leaves_the_node_s_state_to_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let a = init(dir.path());
+    let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    let mut files = vec![a.join("node.json")];
+    for d in [a.join("identity"), common::ctl(&a).join("pki")] {
+        assert_eq!(mode(&d), 0o700, "{}", d.display());
+        files.extend(std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().path()));
+    }
+    for (name, of) in [("node.key", "identity"), ("ca.key", "pki")] {
+        assert!(
+            files.iter().any(|f| f.ends_with(format!("{of}/{name}"))),
+            "{files:?}"
+        );
+    }
+    for f in files {
+        let key = f.extension().is_some_and(|e| e == "key");
+        let others = if key { 0o077 } else { 0o022 };
+        assert_eq!(mode(&f) & others, 0, "{}: {:o}", f.display(), mode(&f));
+    }
+}
+
 /// S8-N2 (#144 S2-8b, fails first: no such socket): the serving program of a controller serves the
 /// liveness stream on a socket of its own, `heard.sock` (0660) in its own directory (2750), there
 /// only once the control endpoint listens. A client, as the scheduling program's will be (here
