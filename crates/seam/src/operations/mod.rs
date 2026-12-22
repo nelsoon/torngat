@@ -48,6 +48,7 @@ mod level;
 mod member_certs;
 mod members;
 mod platform;
+mod project;
 mod remove;
 mod renewal;
 mod signing;
@@ -70,6 +71,7 @@ pub use members::{
 };
 pub(crate) use platform::NO_VOLUME_KEYS;
 pub use platform::{KeyFuture, PlatformKeyOperations, VolumeKeyAnswer};
+pub use project::{LiveProjectKey, ProjectKeyRecord};
 #[cfg(test)]
 pub(crate) use remove::remove_between;
 pub use remove::remove_node;

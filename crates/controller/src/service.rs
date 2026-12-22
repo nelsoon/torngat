@@ -2202,7 +2202,7 @@ mod tests {
             ("images.rs", "report_image"),
         ];
         // (file, function, why it does not spend).
-        const OTHER: [(&str, &str, &str); 17] = [
+        const OTHER: [(&str, &str, &str); 18] = [
             (
                 "service.rs",
                 "create_first_node",
@@ -2227,8 +2227,13 @@ mod tests {
             ),
             (
                 "volume_keys.rs",
-                "create_or_get",
-                "the helper: its callers count its writes",
+                "write_if",
+                "the helper: it counts its writes, for `get_volume_key` to charge (Q367 a)",
+            ),
+            (
+                "volume_keys.rs",
+                "platform_scope_key",
+                "`Volume.Key`: it answers its writes, `get_volume_key` charges them after (Q367 a)",
             ),
             (
                 "volume_keys.rs",
@@ -2266,6 +2271,7 @@ mod tests {
             ".delete(",
             "modify(",
             "create_or_get(",
+            "write_if(",
             ".txn(",
             ".transaction(",
             TRANSACT,

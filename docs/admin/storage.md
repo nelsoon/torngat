@@ -320,13 +320,15 @@ daemon's unit on a release image (its AppArmor profile allows no loop device); f
 
 Each volume is encrypted with its own key. Keys are made and kept by the controller, encrypted under a key
 for each project, itself encrypted under the **platform key**: `/var/lib/torngat-controller/keys/platform.key`.
+A project's key belongs to that project, known by its `uid`: a project made later under the same name has another one.
 
 - A node gets a volume's key only while it is enrolled, the volume is on it, and an instance uses it, or the volume is an
   image's that this node imports now, or that it copies into a boot disk. The controller logs `volume key given`. A node must ask again after a reboot.
 - A removed node gets no key ([remove a node](nodes.md#remove-a-node)). A node cannot be removed while it has pools or
   instances (a lost or stolen one: later); it is only given the keys of volumes on it that an instance uses.
-- A minute or so after a volume is gone, its key is destroyed. Copies may remain for a while in the store's own log and
-  snapshots, and in backups; reading them takes the platform key, or
-  for a backup the recovery code.
+- A minute or so after a volume is gone, its key is destroyed: the platform never gives it out again. It is not erased.
+  Its encrypted copy stays, with no time bound, in the store's own log, snapshots and old files on every controller, one
+  that is behind or was removed too, and in every backup made before; reading it takes the platform key, or
+  for a backup the recovery code. How long you keep backups is your rule to set.
 - **If the platform key is lost, every volume is lost.** `torngatd` then refuses to start rather than make another.
   [Back it up](backup.md).

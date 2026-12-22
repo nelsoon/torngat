@@ -126,11 +126,10 @@ pub fn recovery() -> Result<Key, KeyError> {
     Key::new("keys", ["recovery"])
 }
 
-/// A project's wrapped key ([`crate::volume_keys::ProjectKeyRecord`]).
-pub fn project_key(scope: &Scope) -> Result<Key, KeyError> {
-    let mut s = vec!["projects"];
-    s.extend(scope.segments());
-    Key::new("keys", s)
+/// The wrapped key of the platform's own volumes ([`crate::volume_keys::PlatformScopeKeyRecord`]).
+/// A project's is at [`torngat_seam::ProjectKeyRecord::key`], by the project's uid.
+pub fn platform_scope_key() -> Result<Key, KeyError> {
+    Key::new("keys", ["projects", "platform"])
 }
 
 /// A volume's wrapped key ([`crate::volume_keys::VolumeKeyRecord`]), by the volume's uid.

@@ -405,15 +405,17 @@ async fn states() {
     v.metadata.delete_time = None;
     save(&e, &scope(), &v).await;
 
-    // The project key is never replaced either.
+    // The project key is never replaced either: refused with its own text since #555, not as an
+    // internal error.
+    let project_key = common::project_key(&e.store, &scope()).await;
     e.store
-        .delete(keys::project_key(&scope()).unwrap(), Precondition::None)
+        .delete(project_key, Precondition::None)
         .await
         .unwrap();
-    assert_eq!(key(&mut n1, &v).await, Err(Code::Internal));
+    assert_eq!(key(&mut n1, &v).await, Err(Code::FailedPrecondition));
     let w = volume(&e, &scope(), "b", &p).await;
     assert!(key(&mut n1, &w).await.is_ok());
-    assert_eq!(key(&mut n1, &v).await, Err(Code::Internal));
+    assert_eq!(key(&mut n1, &v).await, Err(Code::FailedPrecondition));
     e.store.shutdown().await.unwrap();
 }
 
@@ -522,8 +524,9 @@ async fn keys_are_destroyed_with_their_volumes() {
 
     // The uid comes back: no key.
     save(&e, &scope(), &gone).await;
+    let project_key = common::project_key(&e.store, &scope()).await;
     e.store
-        .delete(keys::project_key(&scope()).unwrap(), Precondition::None)
+        .delete(project_key, Precondition::None)
         .await
         .unwrap();
     assert_eq!(key(&mut n1, &gone).await, Err(Code::FailedPrecondition));
@@ -547,14 +550,15 @@ async fn the_platform_key_is_never_replaced() {
     assert_eq!(load().await.unwrap().id(), id);
 
     // Other keys in the store, but no record: neither a new key nor the file is trusted.
-    put(&e.store, keys::project_key(&scope()).unwrap(), &json!({})).await;
+    let project_key = common::project_key(&e.store, &scope()).await;
+    put(&e.store, project_key.clone(), &json!({})).await;
     e.store
         .delete(keys::platform_key().unwrap(), Precondition::None)
         .await
         .unwrap();
     assert!(matches!(load().await, Err(PlatformKeyError::NoRecord)));
     e.store
-        .delete(keys::project_key(&scope()).unwrap(), Precondition::None)
+        .delete(project_key, Precondition::None)
         .await
         .unwrap();
     assert_eq!(load().await.unwrap().id(), id);

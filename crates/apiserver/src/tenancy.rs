@@ -84,10 +84,8 @@ fn state_segments<'a>(kind: &Kind, scope: &'a Scope) -> Vec<&'a str> {
 }
 
 fn state_key(of: &Scope) -> Result<Key, ApiError> {
-    let (kind, scope, n) = record_of(of)?;
-    let mut segs = state_segments(kind, &scope);
-    segs.push(n.as_str());
-    store_key("tenancy", &segs)
+    record_of(of)?;
+    torngat_seam::tenancy_state_key(of).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// A value of this keyspace that cannot be read, or that does not agree with the one beside it:

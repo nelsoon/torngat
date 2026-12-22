@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{Env, env_with, n, node_uid, set_phase};
+use common::{Env, env_with, n, node_uid, project_key, set_phase};
 use serde::Serialize;
 use serde_json::json;
 use torngat_api::Scope;
@@ -20,7 +20,7 @@ use torngat_api::node::Node;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_controller::keys;
 use torngat_controller::volume_keys::VolumeKeyRecord;
-use torngat_seam::{OpError, VolumeKeyAnswer};
+use torngat_seam::{OpError, ProjectKeyRecord, VolumeKeyAnswer};
 use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -308,6 +308,7 @@ async fn the_count_comes_with_the_key_and_with_a_refusal() {
     assert_eq!(given(ask(&e, "n1", &a).await), (0, key_a));
 
     // A new project's first volume, on a leader just deposed.
+    name_project(&e, &api(), Uuid::now_v7()).await;
     let c = volume(&e, &api(), "c", &p, true).await;
     e.store.refuse_confirmations(true);
     let answer = ask(&e, "n1", &c).await;
@@ -316,7 +317,7 @@ async fn the_count_comes_with_the_key_and_with_a_refusal() {
         Err(OpError::Store(StoreError::NotLeader { .. })) => {}
         r => panic!("{r:?}"),
     }
-    let project = get(&e.store, &keys::project_key(&api()).unwrap()).await;
+    let project = get(&e.store, &project_key(&e.store, &api()).await).await;
     let record = get(&e.store, &keys::volume_key(c.metadata.uid).unwrap()).await;
     assert!(project.is_some() && record.is_some(), "both records stay");
     e.store.refuse_confirmations(false);
@@ -381,7 +382,7 @@ async fn no_key_is_made_again_for_a_formatted_volume() {
                 .is_none()
         );
         assert!(
-            get(&e.store, &keys::project_key(&web()).unwrap())
+            get(&e.store, &project_key(&e.store, &web()).await)
                 .await
                 .is_none(),
             "no project key either"
@@ -403,7 +404,7 @@ async fn a_tombstone_written_between_the_read_and_the_write_gives_no_key() {
     given(ask(&e, "n1", &first).await);
     let v = volume(&e, &web(), "a", &p, true).await;
     let at = keys::volume_key(v.metadata.uid).unwrap();
-    let (reached, release) = e.store.pause_next_get(keys::project_key(&web()).unwrap());
+    let (reached, release) = e.store.pause_next_get(project_key(&e.store, &web()).await);
     let seam = e.ctl.seam.clone();
     let (scope, name, uid) = (
         v.metadata.scope.clone(),
@@ -544,9 +545,7 @@ async fn a_serving_program_that_clears_formatted_has_a_key_made() {
 
 /// The state key of project `scope`: which project has the name now.
 fn state_at(scope: &Scope) -> Key {
-    let mut segs = vec!["state"];
-    segs.extend(scope.segments());
-    Key::new("tenancy", segs).unwrap()
+    torngat_seam::tenancy_state_key(scope).unwrap()
 }
 
 /// Gives the name of `scope` to the project `uid`, as the API's records say it.
@@ -621,4 +620,438 @@ async fn a_serving_program_that_rewrites_a_state_key_opens_no_other_project_s_vo
     name_project(&e, &web(), of_web).await;
     assert_eq!(given(ask(&e, "n1", &v).await), (0, key));
     e.store.shutdown().await.unwrap();
+}
+/// Begins the delete of project `scope`, whose uid is `uid`.
+async fn mark_project(e: &Env, scope: &Scope, uid: Uuid) {
+    let state = json!({"v": 1, "uid": uid, "deleting": "2026-12-22T10:00:00Z"});
+    put(&e.store, state_at(scope), &state).await;
+}
+
+/// The project `uid`'s key record.
+async fn project_record(e: &Env, uid: Uuid) -> Option<ProjectKeyRecord> {
+    let at = ProjectKeyRecord::key(uid).unwrap();
+    let v = get(&e.store, &at).await?;
+    Some(ProjectKeyRecord::decode(uid, &v.value).unwrap())
+}
+
+/// Destroys the project `uid`'s key, as the project's end will: its tombstone.
+async fn end_project_key(e: &Env, uid: Uuid) {
+    let at = time::OffsetDateTime::now_utc();
+    let tombstone = ProjectKeyRecord::Destroyed { id: None, at };
+    let value = tombstone.encode(uid).unwrap();
+    let at = ProjectKeyRecord::key(uid).unwrap();
+    e.store.put(at, value, Precondition::None).await.unwrap();
+}
+
+/// `Volume.Key` for `v`, asked by a task of its own.
+fn asked(e: &Env, v: &Volume) -> tokio::task::JoinHandle<VolumeKeyAnswer> {
+    let (seam, m) = (e.ctl.seam.clone(), v.metadata.clone());
+    tokio::spawn(async move {
+        seam.volume_key(n("n1"), node_uid("n1"), m.scope, m.name, m.uid)
+            .await
+    })
+}
+
+/// `Volume.Key` for `v`, with `meanwhile` run between its read of the state key and its read of the
+/// key record of the project `uid`.
+async fn ask_while(
+    e: &Env,
+    v: &Volume,
+    uid: Uuid,
+    meanwhile: impl Future<Output = ()>,
+) -> VolumeKeyAnswer {
+    let at = ProjectKeyRecord::key(uid).unwrap();
+    let (reached, release) = e.store.pause_next_get(at);
+    let call = asked(e, v);
+    reached.await.unwrap();
+    meanwhile.await;
+    release.send(()).unwrap();
+    call.await.unwrap()
+}
+
+/// An environment with node `n1` active, its pool, and the project `web` under a uid of its own.
+async fn ready() -> (Env, StoragePool, Uuid) {
+    let e = env_with(Vec::new(), false, false).await;
+    set_phase(&e, "n1", "active").await;
+    let p = pool(&e, "n1-data", "n1", true).await;
+    let uid = Uuid::now_v7();
+    name_project(&e, &web(), uid).await;
+    (e, p, uid)
+}
+
+/// The project's key is under its uid, with the project it was made for, and the volume's key
+/// record names its id; nothing is under the project's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_key_is_found_by_uid() {
+    let (e, p, uid) = ready().await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    given(ask(&e, "n1", &v).await);
+    let Some(ProjectKeyRecord::Live(rec)) = project_record(&e, uid).await else {
+        panic!("no live record");
+    };
+    assert_eq!(rec.scope, web());
+    assert_eq!(rec.id, key_record(&e, &v).await.project_key);
+    let mut want = vec![
+        ProjectKeyRecord::key(uid).unwrap(),
+        keys::volume_key(v.metadata.uid).unwrap(),
+    ];
+    want.sort();
+    let found: Vec<Key> = key_records(&e).await.into_iter().map(|(k, _)| k).collect();
+    assert_eq!(found, want);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Two first volumes of a project at once, the second asked while the first waits between its reads
+/// and its write: one project key, both volumes under it. The lost write is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_first_volumes_make_one_project_key() {
+    let (e, p, uid) = ready().await;
+    let a = volume(&e, &web(), "a", &p, true).await;
+    let b = volume(&e, &web(), "b", &p, true).await;
+    // Truly at once, whichever wins.
+    let (ra, rb) = (asked(&e, &a), asked(&e, &b));
+    given(ra.await.unwrap());
+    given(rb.await.unwrap());
+    let one = key_record(&e, &a).await.project_key;
+    assert_eq!(key_record(&e, &b).await.project_key, one);
+    let Some(ProjectKeyRecord::Live(rec)) = project_record(&e, uid).await else {
+        panic!("no live record");
+    };
+    assert_eq!(rec.id, one);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A project being deleted gets no new key, neither its first nor another volume's; nothing is
+/// written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_key_is_made_in_a_project_being_deleted() {
+    let (e, p, uid) = ready().await;
+    let a = volume(&e, &web(), "a", &p, true).await;
+    let b = volume(&e, &web(), "b", &p, true).await;
+    let deleting = refused("the volume's project is being deleted");
+    mark_project(&e, &web(), uid).await;
+    assert_eq!(refusal(ask(&e, "n1", &a).await), deleting);
+    assert!(key_records(&e).await.is_empty());
+
+    name_project(&e, &web(), uid).await;
+    given(ask(&e, "n1", &a).await);
+    let before = key_records(&e).await;
+    mark_project(&e, &web(), uid).await;
+    assert_eq!(refusal(ask(&e, "n1", &b).await), deleting);
+    assert_eq!(key_records(&e).await, before);
+
+    // Nor one that nobody made, or whose state cannot be read.
+    for state in [None, Some(json!({"v": 2, "uid": uid}))] {
+        match state {
+            None => drop(e.store.delete(state_at(&web()), Precondition::None).await),
+            Some(s) => put(&e.store, state_at(&web()), &s).await,
+        }
+        let not_found = refused("the volume's project is not found");
+        assert_eq!(refusal(ask(&e, "n1", &b).await), not_found);
+        assert_eq!(key_records(&e).await, before);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A volume that has its key gets it in a project being deleted too: a delete cut short must not
+/// keep a restarted node from its disks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_existing_key_is_given_in_a_project_being_deleted() {
+    let (e, p, uid) = ready().await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let (_, key) = given(ask(&e, "n1", &v).await);
+    mark_project(&e, &web(), uid).await;
+    assert_eq!(given(ask(&e, "n1", &v).await), (0, key));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A delete marked after the operation read the project active: its write is on the state key as
+/// read, so no record is made, the project's or a volume's. The lost write is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_marked_between_the_read_and_the_write_gives_no_key() {
+    let (e, p, uid) = ready().await;
+    let a = volume(&e, &web(), "a", &p, true).await;
+    let b = volume(&e, &web(), "b", &p, true).await;
+    let deleting = (1, "refused", "the volume's project is being deleted".into());
+    let r = ask_while(&e, &a, uid, mark_project(&e, &web(), uid)).await;
+    assert_eq!(refusal(r), deleting);
+    assert!(key_records(&e).await.is_empty(), "no project key");
+
+    name_project(&e, &web(), uid).await;
+    given(ask(&e, "n1", &a).await);
+    let before = key_records(&e).await;
+    let r = ask_while(&e, &b, uid, mark_project(&e, &web(), uid)).await;
+    assert_eq!(refusal(r), deleting);
+    assert_eq!(key_records(&e).await, before, "no volume key");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Writes that lose their race are counted, and two are the most one call proposes: then it answers
+/// that the caller asks again, with nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_proposes_two_writes_at_most() {
+    let (e, p, uid) = ready().await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let at = ProjectKeyRecord::key(uid).unwrap();
+    let (reached, release) = e.store.pause_next_get(at.clone());
+    let call = asked(&e, &v);
+    reached.await.unwrap();
+    // The state key written again, twice: the same project, at another revision.
+    name_project(&e, &web(), uid).await;
+    let (again, release_again) = e.store.pause_next_get(at.clone());
+    release.send(()).unwrap();
+    again.await.unwrap();
+    name_project(&e, &web(), uid).await;
+    release_again.send(()).unwrap();
+    let conflict = (2, "conflict", "concurrent change, retry".into());
+    assert_eq!(refusal(call.await.unwrap()), conflict);
+    assert!(key_records(&e).await.is_empty());
+    assert_eq!(given(ask(&e, "n1", &v).await).0, 2);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A destroyed project key is never made again for its uid, and no volume gets a key under it,
+/// also when it is destroyed after the operation read the key live. The tombstone stays as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_destroyed_project_key_is_never_made_again() {
+    let (e, p, uid) = ready().await;
+    let a = volume(&e, &web(), "a", &p, true).await;
+    let b = volume(&e, &web(), "b", &p, true).await;
+    end_project_key(&e, uid).await;
+    let before = key_records(&e).await;
+    let destroyed = refused("the project's key is destroyed");
+    assert_eq!(refusal(ask(&e, "n1", &a).await), destroyed);
+    assert_eq!(key_records(&e).await, before);
+
+    // Another project's, destroyed while a volume's key is being made: held once the project's
+    // key is made, before the volume's is written.
+    let uid = Uuid::now_v7();
+    name_project(&e, &web(), uid).await;
+    let at = ProjectKeyRecord::key(uid).unwrap();
+    let (reached, release) = e.store.pause_after_next_put(at);
+    let call = asked(&e, &b);
+    reached.await.unwrap();
+    end_project_key(&e, uid).await;
+    let before = key_records(&e).await;
+    release.send(()).unwrap();
+    let r = refusal(call.await.unwrap());
+    assert_eq!(r, (2, "refused", "the project's key is destroyed".into()));
+    assert_eq!(key_records(&e).await, before, "no volume key");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A project key record that cannot be read is an internal error: neither absent (a key would be
+/// made again) nor destroyed. It stays as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_project_key_record_is_never_replaced() {
+    let (e, p, uid) = ready().await;
+    let a = volume(&e, &web(), "a", &p, true).await;
+    given(ask(&e, "n1", &a).await);
+    let b = volume(&e, &web(), "b", &p, true).await;
+    let at = ProjectKeyRecord::key(uid).unwrap();
+    let live = get(&e.store, &at).await.unwrap();
+    let mut later: serde_json::Value = serde_json::from_slice(&live.value).unwrap();
+    later["v"] = json!(2);
+    for bad in [json!({}), later] {
+        put(&e.store, at.clone(), &bad).await;
+        let before = key_records(&e).await;
+        for v in [&a, &b] {
+            let r = ask(&e, "n1", v).await;
+            assert!(matches!(r.key, Err(OpError::Internal(_))), "{r:?}");
+            assert_eq!(r.writes, 0);
+        }
+        assert_eq!(key_records(&e).await, before);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// What this program logged, by every test of it.
+static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+struct ToLog;
+
+impl std::io::Write for ToLog {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        LOG.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A disk made before project keys went by uid: its key record names a project key that is under
+/// the project's name, which nothing reads. It is refused with the one text, whatever its project
+/// is now (active, being deleted, with a key of its own), with an error line that names the disk;
+/// nothing is made for it, and nothing it had is touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_made_before_keys_went_by_uid_is_refused_with_its_text() {
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(|| ToLog)
+        .with_env_filter("torngat_controller=info")
+        .try_init();
+    let (e, p, uid) = ready().await;
+    let mut old = volume(&e, &web(), "old", &p, true).await;
+    old.status.formatted = true;
+    save(&e, &old).await;
+    // As the version before left them.
+    let id = Uuid::now_v7();
+    let by_name = Key::new("keys", ["projects", "orgs", "acme", "projects", "web"]).unwrap();
+    let wrapped = "ab".repeat(60);
+    let rec = json!({"id": id, "platform_key": "0".repeat(32), "wrapped": wrapped});
+    put(&e.store, by_name.clone(), &rec).await;
+    let rec = json!({"scope": web(), "name": "old", "project_key": id, "wrapped": wrapped});
+    let at = keys::volume_key(old.metadata.uid).unwrap();
+    put(&e.store, at, &rec).await;
+
+    let refused_as_it_is = async |state: &str| {
+        let before = key_records(&e).await;
+        let r = refusal(ask(&e, "n1", &old).await);
+        assert_eq!(r, refused(NO_PROJECT_KEY), "{state}");
+        assert_eq!(key_records(&e).await, before, "{state}");
+    };
+    refused_as_it_is("active").await;
+    assert!(project_record(&e, uid).await.is_none(), "none made for it");
+    mark_project(&e, &web(), uid).await;
+    refused_as_it_is("being deleted").await;
+    name_project(&e, &web(), uid).await;
+    given(ask(&e, "n1", &volume(&e, &web(), "new", &p, true).await).await);
+    refused_as_it_is("with a key by uid").await;
+
+    let log = String::from_utf8(LOG.lock().unwrap().clone()).unwrap();
+    let disk = old.metadata.uid.to_string();
+    let lines = log.lines().filter(|l| {
+        l.contains("ERROR")
+            && l.contains("the key that wraps a volume's key is not there")
+            && l.contains(&disk)
+            && l.contains(&uid.to_string())
+            && l.contains(&id.to_string())
+    });
+    assert_eq!(lines.count(), 3, "{log}");
+    assert!(!log.contains(&wrapped), "a wrapped key in the log");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A volume is a project's or the platform's: an organization gets no key record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_organization_scope_gets_no_key() {
+    let (e, p, _) = ready().await;
+    let org = Scope::Organization { org: n("acme") };
+    let v = volume(&e, &org, "a", &p, true).await;
+    let r = ask(&e, "n1", &v).await;
+    assert!(matches!(r.key, Err(OpError::Invalid(_))), "{r:?}");
+    assert_eq!(r.writes, 0);
+    assert!(key_records(&e).await.is_empty());
+    e.store.shutdown().await.unwrap();
+}
+
+/// The key of the platform's own volumes is as before #555: one record by name, in its old shape,
+/// needing no organization or project; and never replaced once a volume needs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_platform_scope_s_key_is_as_before() {
+    let (e, p, _) = ready().await;
+    let a = volume(&e, &Scope::Platform, "a", &p, true).await;
+    let b = volume(&e, &Scope::Platform, "b", &p, true).await;
+    let (writes, key) = given(ask(&e, "n1", &a).await);
+    assert_eq!(writes, 2);
+    assert_eq!(given(ask(&e, "n1", &b).await).0, 1);
+    assert_eq!(given(ask(&e, "n1", &a).await), (0, key));
+    let at = Key::new("keys", ["projects", "platform"]).unwrap();
+    let rec = get(&e.store, &at).await.unwrap();
+    let rec: serde_json::Value = serde_json::from_slice(&rec.value).unwrap();
+    let fields: Vec<&String> = rec.as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["id", "platform_key", "wrapped"]);
+    let id = key_record(&e, &a).await.project_key;
+    assert_eq!(rec["id"], json!(id));
+    assert_eq!(key_record(&e, &b).await.project_key, id);
+
+    // Gone, then another's: not made again for a volume that needs it, not used for it.
+    e.store
+        .delete(at.clone(), Precondition::None)
+        .await
+        .unwrap();
+    let not_given = async || {
+        let r = ask(&e, "n1", &a).await;
+        assert!(matches!(r.key, Err(OpError::Internal(_))), "{r:?}");
+        assert_eq!(r.writes, 0);
+    };
+    not_given().await;
+    assert!(get(&e.store, &at).await.is_none());
+    given(ask(&e, "n1", &volume(&e, &Scope::Platform, "c", &p, true).await).await);
+    not_given().await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// A state key forged elsewhere with a project's uid gets that project's key for no volume: the
+/// record names the project it was made for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_key_is_not_used_under_another_path() {
+    let (e, p, uid) = ready().await;
+    given(ask(&e, "n1", &volume(&e, &web(), "a", &p, true).await).await);
+    let before = key_records(&e).await;
+    name_project(&e, &api(), uid).await;
+    let v = volume(&e, &api(), "b", &p, true).await;
+    let another = refused("the project's key is another project's");
+    assert_eq!(refusal(ask(&e, "n1", &v).await), another);
+    assert_eq!(key_records(&e).await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Limit: a disk made while a taken-over serving program has the project's state name another uid
+/// is under that uid's key. Once the state is put right it is refused with the one text: nothing is
+/// made for it and nothing destroyed, and it opens again only under the wrong uid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_made_under_a_wrong_uid_is_refused_once_the_state_is_put_right() {
+    let (e, p, uid) = ready().await;
+    let wrong = Uuid::now_v7();
+    name_project(&e, &web(), wrong).await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let (_, key) = given(ask(&e, "n1", &v).await);
+    let before = key_records(&e).await;
+    name_project(&e, &web(), uid).await;
+    assert_eq!(refusal(ask(&e, "n1", &v).await), refused(NO_PROJECT_KEY));
+    assert_eq!(key_records(&e).await, before);
+    name_project(&e, &web(), wrong).await;
+    assert_eq!(given(ask(&e, "n1", &v).await), (0, key));
+    e.store.shutdown().await.unwrap();
+}
+
+/// What a project's wrapped key is bound to is made by one function, which takes the project's uid
+/// (`project_purpose`), and the platform's by another: the type takes any text, so a name in the
+/// uid's place would not be noticed. A source check of every crate but `crates/keys`; a variant
+/// reached under another name would pass it.
+#[test]
+fn only_one_function_builds_a_project_s_purpose() {
+    fn walk(dir: &std::path::Path, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let mut function = String::new();
+                for line in std::fs::read_to_string(&path).unwrap().lines() {
+                    if let Some((_, f)) = line.split_once("fn ") {
+                        function = f.split(['(', '<']).next().unwrap().to_owned();
+                    }
+                    if line.contains("Purpose::Project") {
+                        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+                        found.push((file, function.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(crates).unwrap() {
+        let entry = entry.unwrap();
+        let src = entry.path().join("src");
+        if entry.file_name() != "keys" && src.is_dir() {
+            walk(&src, &mut found);
+        }
+    }
+    found.sort();
+    let of = |f: &str| ("volume_keys.rs".to_owned(), f.to_owned());
+    assert_eq!(found, [of("platform_scope_key"), of("project_purpose")]);
 }

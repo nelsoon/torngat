@@ -88,8 +88,8 @@ pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
     Certificate, Challenge, EndWait, FileKeyJoin, FirstCertificates, FromLeader, KeyFuture,
-    OpError, OpFuture, Operations, PlatformKeyOperations, SealedBackup, Secret, ServerCertificates,
-    TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
+    LiveProjectKey, OpError, OpFuture, Operations, PlatformKeyOperations, ProjectKeyRecord,
+    SealedBackup, Secret, ServerCertificates, TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
 };
 pub use remove_instance::remove_instance;
 pub use watch::Watch;
@@ -102,6 +102,17 @@ pub fn operation_key(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
     segs.extend(scope.segments());
     segs.push(&id);
     Key::new("ops", segs)
+}
+
+/// Where the state key ([`torngat_api::tenancy::StateKey`]) of the organization or project `of` is
+/// stored: which object has the name now. The API writes it; the API and the controller both take
+/// the key from here. The platform has none: nothing is at the key this gives for it.
+pub fn tenancy_state_key(of: &Scope) -> Result<Key, KeyError> {
+    let segs = match of {
+        Scope::Organization { org } => vec!["organizations", org.as_str()],
+        of => of.segments(),
+    };
+    Key::new("tenancy", ["state"].into_iter().chain(segs))
 }
 
 /// Who calls the controller program through a seam.
