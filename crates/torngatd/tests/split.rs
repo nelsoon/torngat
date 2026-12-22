@@ -652,16 +652,20 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
 }
 
 /// Who can write a node's local state owns the node, so `init` leaves `node.json`, `identity/` and
-/// `pki/` to their owner: the directories closed to everyone else, no file in them another user can
-/// write, no private key one can read.
+/// `pki/` to their owner: these directories closed to everyone else, the two they are in not
+/// writable by another user, no file in them another user can write, no private key one can read.
 #[test]
 fn init_leaves_the_node_s_state_to_its_owner() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let a = init(dir.path());
     let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    let ctl = common::ctl(&a);
+    for d in [&a, &ctl] {
+        assert_eq!(mode(d) & 0o022, 0, "{}: {:o}", d.display(), mode(d));
+    }
     let mut files = vec![a.join("node.json")];
-    for d in [a.join("identity"), common::ctl(&a).join("pki")] {
+    for d in [a.join("identity"), ctl.join("pki")] {
         assert_eq!(mode(&d), 0o700, "{}", d.display());
         files.extend(std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().path()));
     }
