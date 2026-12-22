@@ -2,7 +2,7 @@
 //!
 //! The backup is written to a temporary file beside the target as it arrives, and takes the
 //! target's name only when its SHA-256 is the one the API sent with it (`Repr-Digest`, RFC 9530),
-//! both as received and as read back. Nothing of its content is in a message.
+//! both as received and as read back from the file. Nothing of its content is in a message.
 
 use crate::http::{self, Client};
 use crate::input::path_arg;
@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tempfile::NamedTempFile;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum BackupCmd {
@@ -32,8 +33,16 @@ const BACKUP: &str = "/v1/platform/backup";
 /// How long the API may take to make the backup: it answers only once the backup is whole.
 const MADE_WITHIN: Duration = Duration::from_secs(600);
 
-/// `backup save`. On any failure, and on Ctrl-C, the temporary file is removed.
+/// `backup save`. On any failure, and on Ctrl-C while the backup is made and arrives, the
+/// temporary file is removed; a Ctrl-C after that changes nothing: the save ends.
 pub(crate) async fn save(c: &Client, file: &Path) -> Result<(), String> {
+    if file.as_os_str() == "-" {
+        return Err(
+            "a backup is not written to standard output: give the name of a new file (./- for a \
+             file named -)"
+                .into(),
+        );
+    }
     // A path the user gave is never printed: named by where it was given.
     let file = FileArg::given(file.to_owned(), "backup save");
     let saved = tokio::select! {
@@ -53,11 +62,9 @@ pub(crate) async fn save(c: &Client, file: &Path) -> Result<(), String> {
 /// The backup in the new file `file`, and its SHA-256. Dropped before its end, it leaves nothing.
 async fn download(c: &Client, file: &FileArg) -> Result<[u8; 32], String> {
     let path = file.path();
-    let fail = |e: std::io::Error| format!("cannot write {file}: {e}");
-    let exists = || format!("{file} exists, and is not replaced: give a new name");
     // Before the backup is made; checked again, by the system, when the file takes its name.
     if path.symlink_metadata().is_ok() {
-        return Err(exists());
+        return Err(exists(file));
     }
     let dir = path
         .parent()
@@ -84,23 +91,11 @@ async fn download(c: &Client, file: &FileArg) -> Result<[u8; 32], String> {
         .map_err(|e| format!("the backup did not arrive whole: {e}"))?
     {
         received.update(&part);
-        tmp.as_file().write_all(&part).map_err(fail)?;
+        tmp.as_file()
+            .write_all(&part)
+            .map_err(|e| cannot_write(file, &e))?;
     }
-    if received.finalize()[..] != sent {
-        return Err("what arrived is not the backup the cluster sent (another SHA-256)".into());
-    }
-    if written_sha256(tmp.as_file()).map_err(fail)? != sent {
-        return Err(
-            "what was read back from the disk is not what was written (another SHA-256): check \
-             the disk"
-                .into(),
-        );
-    }
-    tmp.persist_noclobber(path)
-        .map_err(|e| match e.error.kind() {
-            std::io::ErrorKind::AlreadyExists => exists(),
-            _ => fail(e.error),
-        })?;
+    keep(tmp, received.finalize().into(), sent, file)?;
     if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
         eprintln!(
             "note: the folder of {file} could not be synced ({e}): the file may be gone after a \
@@ -108,6 +103,40 @@ async fn download(c: &Client, file: &FileArg) -> Result<[u8; 32], String> {
         );
     }
     Ok(sent)
+}
+
+/// Gives `tmp` the name `file`, never replacing one, only if both the hash of what was `received`
+/// and that of what `tmp` holds are the one `sent`; otherwise `tmp` is removed.
+fn keep(
+    tmp: NamedTempFile,
+    received: [u8; 32],
+    sent: [u8; 32],
+    file: &FileArg,
+) -> Result<(), String> {
+    if received != sent {
+        return Err("what arrived is not the backup the cluster sent (another SHA-256)".into());
+    }
+    if written_sha256(tmp.as_file()).map_err(|e| cannot_write(file, &e))? != sent {
+        return Err(
+            "what was read back from the file is not what was written (another SHA-256): check \
+             the disk"
+                .into(),
+        );
+    }
+    tmp.persist_noclobber(file.path())
+        .map(drop)
+        .map_err(|e| match e.error.kind() {
+            std::io::ErrorKind::AlreadyExists => exists(file),
+            _ => cannot_write(file, &e.error),
+        })
+}
+
+fn cannot_write(file: &FileArg, e: &std::io::Error) -> String {
+    format!("cannot write {file}: {e}")
+}
+
+fn exists(file: &FileArg) -> String {
+    format!("{file} exists, and is not replaced: give a new name")
 }
 
 /// Why the API gave no backup, and what to do.
@@ -132,12 +161,10 @@ fn sent_sha256(header: &str) -> Option<[u8; 32]> {
     hash.try_into().ok()
 }
 
-/// The SHA-256 of what is on the disk: synced, then read again, not from memory where the system
-/// lets go of its copy.
+/// The SHA-256 of what the file holds, read again once it is synced to the disk. The system may
+/// answer from its memory.
 fn written_sha256(mut file: &File) -> std::io::Result<[u8; 32]> {
     file.sync_all()?;
-    // Only advice: where it is not taken, the copy in memory is read.
-    let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
     file.rewind()?;
     let mut hash = Sha256::new();
     let mut part = vec![0; 1 << 16];
@@ -190,5 +217,37 @@ mod tests {
         (&f).seek(std::io::SeekFrom::Start(100_000)).unwrap();
         (&f).write_all(b"x").unwrap();
         assert_ne!(written_sha256(&f).unwrap()[..], Sha256::digest(&data)[..]);
+    }
+
+    /// Nothing takes the name, and the temporary file goes, unless the file holds what was sent
+    /// and what arrived was that too.
+    #[test]
+    fn only_a_file_that_holds_what_was_sent_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileArg::given(dir.path().join("b"), "backup save");
+        let hash = |b: &[u8]| -> [u8; 32] { Sha256::digest(b).into() };
+        let sent = hash(b"sent");
+        let held = |bytes: &[u8]| {
+            let tmp = NamedTempFile::new_in(dir.path()).unwrap();
+            tmp.as_file().write_all(bytes).unwrap();
+            tmp
+        };
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+        // The file holds other bytes than those that arrived.
+        let e = keep(held(b"senT"), sent, sent, &file).unwrap_err();
+        assert!(e.contains("read back from the file"), "{e}");
+        assert_eq!(files(), 0);
+        // Other bytes arrived, whatever the file holds.
+        for bytes in [&b"sent"[..], b"senT"] {
+            let e = keep(held(bytes), hash(b"senT"), sent, &file).unwrap_err();
+            assert!(e.contains("what arrived"), "{e}");
+            assert_eq!(files(), 0);
+        }
+        keep(held(b"sent"), sent, sent, &file).unwrap();
+        assert_eq!(std::fs::read(file.path()).unwrap(), b"sent");
+        // Taken now: not replaced.
+        let e = keep(held(b"sent"), sent, sent, &file).unwrap_err();
+        assert!(e.contains("exists"), "{e}");
+        assert_eq!(files(), 1);
     }
 }

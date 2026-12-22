@@ -3794,6 +3794,11 @@ async fn a_saved_backup_opens_with_its_recovery_code() {
         assert_eq!(o.stdout, "", "{arg}");
         assert!(o.stderr.contains("exists"), "{arg}: {}", o.stderr);
     }
+    // Not standard output, nor a file of that name.
+    let o = e.exec(&["backup", "save", "-"], "key", &leader).await;
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""));
+    assert!(o.stderr.contains("standard output"), "{}", o.stderr);
+    assert!(!e.dir.path().join("-").exists());
     let o = e
         .exec(&["backup", "save", "no-folder/b"], "key", &leader)
         .await;

@@ -563,12 +563,9 @@ See [networks](networks.md) for what each kind means.
 
 ## Backup
 
-```sh
-torngat backup save torngat-backup
-```
-
-Saves the cluster's encrypted backup in a new file only you can read, checks it, and prints its SHA-256 (alone on
-standard output). See [Back up](backup.md#back-up).
+`torngat backup save FILE` saves the cluster's encrypted backup in a new file only you can read, checks it, and prints
+its SHA-256 (alone on standard output). The command to use, which keeps the SHA-256 too, is in
+[Back up](backup.md#back-up).
 
 ## Version
 

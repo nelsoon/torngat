@@ -31,23 +31,27 @@ the controller runs. Any controller works. Keep the file away from the cluster; 
 changes:
 
 ```sh
-torngat backup save torngat-backup
+name=torngat-backup-$(date +%Y%m%dT%H%M%S)
+torngat backup save "$name" > "$name.sha256"
 ```
 
-It saves the backup, encrypted, in a new file only you can read, and prints the file's SHA-256. It never replaces an
-existing file: give each backup its own name. The file has its name only once it is whole and checked: on any failure,
-or a Ctrl-C, there is no file. Only a command that is killed, or a power loss, can leave a `.torngat-backup-...` file
-beside it: it is not a backup, delete it.
+It saves the backup, encrypted, in a new file only you can read, and its SHA-256 beside it. Give both a new name every
+time, as above, and never repeat one: the command refuses the name of an existing backup file and does not replace it,
+but the shell empties the file after `>` before the command runs, so the SHA-256 you kept there is lost.
 
-Keep the SHA-256 with the file (`torngat backup save torngat-backup > torngat-backup.sha256`), and check a copy with
-it later:
+The backup has its name only once it is whole and checked: when the command fails, or a Ctrl-C stops it while the
+backup is made or arrives, there is no backup file (delete the empty `.sha256`). A Ctrl-C at the very end can come too
+late: the backup is then complete and saved, and the command says so. A command that is killed, or a power loss, can
+leave a `.torngat-backup-...` file beside it: it is not a backup, delete it.
+
+Check a copy later, on any machine, with both files in the current folder and `name` set to the backup's:
 
 ```sh
-echo "$(cat torngat-backup.sha256)  torngat-backup" | sha256sum -c      # torngat-backup: OK
+echo "$(cat "$name.sha256")  $name" | sha256sum -c      # torngat-backup-...: OK
 ```
 
 - **What the SHA-256 proves:** the file is, byte for byte, the one the cluster sent. The cluster sends it with the
-  backup, and the command compares it with what it received and with what it reads back from the disk; it refuses a
+  backup, and the command compares it with what it received and with what it reads back from the file; it refuses a
   difference, and a cluster that sends none (an earlier release).
 - **What it does not prove:** that the backup opens with the recovery code you hold, or that a restore works. Only a
   restore proves that. It does not prove who made the file either: whoever can change both the file and the SHA-256
@@ -71,7 +75,7 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 3. Check the backup's date and cluster when asked, then go on:
 
    ```sh
-   torngatd restore --backup torngat-backup --admin-key torngatk1-sha256:...
+   torngatd restore --backup torngat-backup-... --admin-key torngatk1-sha256:...
    systemctl unmask --runtime torngatd
    systemctl start torngatd
    ```
@@ -221,7 +225,7 @@ The cluster is then as it was at the backup:
   being taken away stay so, and end by themselves.
 
   ```sh
-  torngatd restore --backup torngat-backup --keep-standby n2 --keep-standby n3
+  torngatd restore --backup torngat-backup-... --keep-standby n2 --keep-standby n3
   ```
 - Controllers of then (voting or not, see [More controllers](nodes.md#more-controllers)): none is kept but the
   restored node. Their copy of the store and the keys they hold are of the old cluster. Each membership ends

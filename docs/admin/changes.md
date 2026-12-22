@@ -26,6 +26,16 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Backups are saved with `torngat backup save` (breaking)
+
+- **A backup file made with `torngat api GET /v1/platform/backup > file` is damaged and does not restore**, although
+  the command ended without an error. Make a new backup now, with
+  [`torngat backup save`](backup.md#back-up), and delete the damaged file. A backup made with `curl` is not concerned.
+- `torngat api` refuses an answer that is not text: a backup, and console output. It prints nothing and fails. Use
+  `torngat backup save` and `torngat instance console`.
+- `torngat backup save` needs controllers of this release: an earlier one sends no SHA-256 with the backup, and the
+  command refuses it.
+
 ## The scheduling runs in a program of its own (breaking)
 
 - A controller has a third program: the scheduling program, `torngatd schedule`, unit

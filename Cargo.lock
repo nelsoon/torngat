@@ -3430,7 +3430,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rcgen",
- "rustix",
  "rustls",
  "serde_json",
  "sha2 0.11.3",
