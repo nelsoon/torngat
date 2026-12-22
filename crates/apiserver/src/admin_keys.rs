@@ -76,7 +76,7 @@ fn name_in(keys: &AdminKeys, fingerprint: &AdminFingerprint) -> Option<Name> {
 
 /// How old, at most, the list is that a key is refused from without a read of its own. The CLI's
 /// `admin-key replace` waits longer than this before it tries a refused new key again
-/// (`NEW_KEY_WAIT` in `crates/cli/src/main.rs`): change both together.
+/// (`NEW_KEY_WAIT` in `crates/cli/src/admin.rs`): change both together.
 pub const CACHE_MAX_AGE: Duration = Duration::from_secs(1);
 
 /// The administrator keys as last read, kept for at most [`CACHE_MAX_AGE`] and read again by one
