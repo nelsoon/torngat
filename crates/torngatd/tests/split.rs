@@ -560,6 +560,8 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
     let _controller = n.controller();
     let mut serving = n.serve();
     n.wait_api(&mut serving);
+    // Its connection to the control endpoint has a grace of its own, which would hide the API's.
+    agent.kill();
     let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
     let begun = |api: &str| {
         let tcp = TcpStream::connect(api).unwrap();
@@ -580,6 +582,7 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
         assert!(stopped.elapsed() < Duration::from_millis(800), "accepting");
         std::thread::sleep(Duration::from_millis(5));
     }
+    std::thread::sleep(Duration::from_millis(300));
     for tls in &mut requests {
         tls.write_all(b"\r\n").unwrap();
         let mut got = Vec::new();
