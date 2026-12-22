@@ -16,7 +16,7 @@ Times are from the nodes' journals or from a probe on another machine.
 |-------|---------------|--------|
 | 12.62 item 1, the programs start | first start after a boot, a restart, `kill -KILL` of the controller program | active each time, no failure of the mount namespace; after the kill both programs back in 2 s |
 | 12.62 items 2 and 3, the sockets' directories | owners, modes and mounts read; the controller program's user tried to create a file | `/run/torngat-controller` root:root 0755; `serve` and `schedule` torngat-controller:torngat-serving 2750, `seam.sock` 0660; `/run` read-only to the program, the two directories writable; nothing can be created in `/run/torngat-controller` itself |
-| 12.62 item 4, in part: the agent's socket, an offline command | the agent masked, then `set-admin-key`; a backup through the API | both worked; the programs reach the agent |
+| 12.62 item 4, in part: the agent's socket, an offline command | the agent masked, then `set-admin-key`; a backup through the API | both worked; the programs reach the agent. **Correction, 2026-12-22:** the backup did not work: the file was damaged and was never restored ([record](2026-12-22-r2-close.md)) |
 | 12.62 items 5 and 6, wipe and stop | the wipe, `member reset`, `hardening.sh unit`; `systemctl stop torngat-controller` three times | passed; stopped in 1.03 s, 0.03 s and 1.03 s |
 | 12.63 item 1, `hardening.sh inventory` | on the three nodes | no program outside the list |
 | 12.63 item 2, in part: the other scenarios | `tpm`, `unit`, `syscalls`, `kernel`, `memory`, `path`, `profile`, `rootdev` | passed; `unit` on a controller and on a standby. `stacks`: see below |
