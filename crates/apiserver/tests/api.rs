@@ -1355,8 +1355,8 @@ async fn replay_of_a_claim_without_its_operation_answers_already_exists() {
     let claim =
         torngat_store::Key::new("ops", ["requests", "orgs", "acme", "projects", "web", rid])
             .unwrap();
-    let rec = json!({"target": "orgs/acme/projects/web/instances/vm-r", "operation": op_id,
-        "project_uid": project_uid(&e).await});
+    let rec = json!({"v": 1, "target": "orgs/acme/projects/web/instances/vm-r", "operation": op_id,
+        "spec": spec(), "labels": {}, "project_uid": project_uid(&e).await});
     e.store
         .put(
             claim,
@@ -1402,7 +1402,8 @@ async fn replay_answers_an_operation_written_between_its_reads() {
     let op_id = "0193a000-0000-7000-8000-00000000abce";
     let target = "orgs/acme/projects/web/instances/vm-r";
     let claim = Key::new("ops", ["requests", "orgs", "acme", "projects", "web", rid]).unwrap();
-    let rec = json!({"target": target, "operation": op_id, "project_uid": project_uid(&e).await});
+    let rec = json!({"v": 1, "target": target, "operation": op_id, "spec": spec(), "labels": {},
+        "project_uid": project_uid(&e).await});
     e.store
         .put(
             claim,
@@ -1442,16 +1443,24 @@ async fn replay_answers_an_operation_written_between_its_reads() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A create whose client goes away once its request id is claimed (its request future dropped, as
-/// hyper does when the connection closes) still writes its instance and operation: a retry with
-/// the same request id gets that operation, not `503` for ever (#157, owner's decision Q352 a).
+/// A create whose client goes away (its request future dropped, as hyper does when the connection
+/// closes) still writes its instance and operation: a retry with the same request id gets that
+/// operation (#157, owner's decision Q352 a). The claim is in the create's write since #555, after
+/// which nothing is left to do, so the client goes away between two attempts of that write: the
+/// first found a claim of the id from before the update, which the second replaces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_finishes_when_its_client_goes_away_after_the_claim() {
     use torngat_store::Key;
     let e = env().await;
     let rid = "6f1c2f3e-0a4b-4c5d-8e9f-0123456789ae";
     let claim = Key::new("ops", ["requests", "orgs", "acme", "projects", "web", rid]).unwrap();
-    let (reached, release) = e.store.pause_after_next_put(claim.clone());
+    let target = "orgs/acme/projects/web/instances/vm-gone";
+    let old = json!({"target": target, "operation": uid_of("old")});
+    let old = serde_json::to_vec(&old).unwrap();
+    let absent = torngat_store::Precondition::Absent;
+    let old = e.store.put(claim.clone(), old, absent).await.unwrap();
+    // The create reads the claim once its first write is refused.
+    let (reached, release) = e.store.pause_next_get(claim.clone());
     let app = e.app.clone();
     let uri = format!("{BASE}?instance_id=vm-gone&request_id={rid}");
     let first = {
@@ -1461,15 +1470,21 @@ async fn create_finishes_when_its_client_goes_away_after_the_claim() {
         )
     };
     reached.await.unwrap();
-    // The client goes away: its request's future is dropped while the claim waits for its answer.
+    // The client goes away: its request's future is dropped while the create reads the claim.
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
     release.send(()).unwrap_or(());
-    let rec: Value =
-        serde_json::from_slice(&e.store.get(&claim).await.unwrap().unwrap().value).unwrap();
-
-    // The create goes on without its client; until it is done, a retry may answer `503`.
+    // The create goes on without its client, and no retry does it.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let rec: Value = loop {
+        let now = e.store.get(&claim).await.unwrap().unwrap();
+        if now.revision != old {
+            break serde_json::from_slice(&now.value).unwrap();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the create ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
     let (s, v) = loop {
         let (s, v) = call(&e.app, "POST", &uri, Some(json!({"spec": spec()})), true).await;
         if s != StatusCode::SERVICE_UNAVAILABLE || tokio::time::Instant::now() > deadline {

@@ -9,6 +9,7 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use torngat_api::Scope;
 use torngat_store::{Condition, Key, Operation as Write, StoreError};
 use uuid::Uuid;
@@ -29,8 +30,9 @@ pub(crate) enum NotMade {
 /// The conditions and the writes of a create, without the project's condition: the object, where
 /// none has its name, its operation if it has one, and the claim of its request id if it has one.
 ///
-/// A create stays at least two conditions and two writes under the store's limits, the project's
-/// condition counted: room for a bound on what a project holds, checked and counted in the create.
+/// What this makes stays at least two conditions and two writes under the store's limits, the
+/// project's condition counted: room for a bound on what a project holds, checked and counted in
+/// the create.
 fn parts(
     (key, value): (Key, Vec<u8>),
     operation: Option<Write>,
@@ -72,14 +74,42 @@ pub(crate) async fn create_in(
     }
 }
 
-/// The record of a request id: what its create made (`T`), and the uid of the project it was made
-/// in. One without a uid, of an earlier version, is of no project that is there now.
+/// The version of [`Record`]'s format.
+const RECORD_VERSION: u32 = 1;
+
+/// The record of a request id: what its create asked and made (`T`), and the uid of the project it
+/// was made in.
+///
+/// At-rest format, version 1: `{"v":1,<the fields of T>,"project_uid":"<uuid>"}`.
 #[derive(Debug, Serialize, Deserialize)]
 struct Record<T> {
+    v: u32,
     #[serde(flatten)]
     made: T,
-    #[serde(default)]
-    project_uid: Option<Uuid>,
+    project_uid: Uuid,
+}
+
+impl<T: DeserializeOwned> Record<T> {
+    /// `None`: a record from before the format had a version and a project's uid (#555), which is
+    /// of no project that is there now. One of another version or shape is an error, that repeats
+    /// nothing of it.
+    fn decode(value: &[u8]) -> Result<Option<Self>, ApiError> {
+        let unreadable = || {
+            let why = "a request record of another version, or that does not decode";
+            ApiError::Internal(why.into())
+        };
+        let value: Value = serde_json::from_slice(value).map_err(|_| unreadable())?;
+        match value.get("v") {
+            None if value["target"].is_string() => return Ok(None),
+            Some(v) if *v == RECORD_VERSION => {}
+            _ => return Err(unreadable()),
+        }
+        serde_json::from_value(value)
+            .ok()
+            .filter(|r: &Self| !r.project_uid.is_nil())
+            .map(Some)
+            .ok_or_else(unreadable)
+    }
 }
 
 /// The request id of a create in a project, and what the request read at its record's key.
@@ -118,8 +148,9 @@ impl RequestId {
     /// The value of the record that says `made`.
     pub(crate) fn record<T: Serialize>(&self, made: &T) -> Result<Vec<u8>, ApiError> {
         Ok(serde_json::to_vec(&Record {
+            v: RECORD_VERSION,
             made,
-            project_uid: Some(self.project_uid),
+            project_uid: self.project_uid,
         })?)
     }
 
@@ -147,25 +178,27 @@ impl RequestId {
         let read = st.seam.get(&self.record_key()?).await?;
         self.revision = read.as_ref().map(|v| v.revision);
         let Some(v) = read else { return Ok(None) };
-        let record: Record<T> = serde_json::from_slice(&v.value)?;
-        let ours = record.project_uid == Some(self.project_uid);
-        Ok(ours.then_some((record.made, v.revision)))
+        let ours = Record::decode(&v.value)?.filter(|r| r.project_uid == self.project_uid);
+        Ok(ours.map(|r| (r.made, v.revision)))
     }
 }
 
 #[cfg(all(test, feature = "test-util"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
-    use serde_json::{Value, json};
+    use serde_json::json;
     use torngat_api::Name;
     use torngat_store::{MAX_CONDITIONS, MAX_OPERATIONS, Precondition, Prefix, Store};
 
     use super::*;
+    use crate::handlers::RequestRecord;
+    use crate::storage::VolumeRequest;
     use crate::tenancy::race_tests::{Meanwhile, change_state};
     use crate::tenancy::resolve;
 
-    /// The largest create, with an operation and a request id, leaves two conditions and two
-    /// writes of a transaction free, its project's condition counted: room for a quota.
+    /// What `parts` makes of the largest create, with an operation and a request id, leaves two
+    /// conditions and two writes of a transaction free, one condition more counted for its project
+    /// (`transact_within` adds it): room for a quota.
     #[test]
     fn the_largest_create_leaves_room_for_a_quota() {
         let key = |n: &str| Key::new("ops", [n]).unwrap();
@@ -178,6 +211,65 @@ mod tests {
         assert_eq!((conditions.len(), writes.len()), (2, 3));
         assert!(conditions.len() + 1 + 2 <= MAX_CONDITIONS);
         assert!(writes.len() + 2 <= MAX_OPERATIONS);
+    }
+
+    /// The record `bytes`, checked to be written as it was read, byte for byte.
+    fn read_and_written<T: DeserializeOwned + Serialize>(bytes: &str) -> T {
+        let record = Record::<T>::decode(bytes.as_bytes()).unwrap().unwrap();
+        assert_eq!(serde_json::to_string(&record).unwrap(), bytes);
+        record.made
+    }
+
+    /// Version 1 of the record of an instance's and of a volume's request id, byte for byte. Added,
+    /// never edited: a record stored by this release reads the same in every later one, or is
+    /// refused.
+    #[test]
+    fn the_request_records_known_answer() {
+        let instance: RequestRecord = read_and_written(concat!(
+            r#"{"v":1,"target":"orgs/acme/projects/web/instances/vm-1","#,
+            r#""operation":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","#,
+            r#""spec":{"vcpus":2,"memory_mib":2048,"capabilities":[],"power_state":"running","#,
+            r#""claims":[]},"labels":{"env":"dev"},"#,
+            r#""user_data_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","#,
+            r#""project_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c"}"#
+        ));
+        let spec = json!({"vcpus": 2, "memory_mib": 2048, "user_data": "abc"});
+        let input = json!({"spec": spec, "labels": {"env": "dev"}});
+        let input = serde_json::from_value(input).unwrap();
+        let target = "orgs/acme/projects/web/instances/vm-1".to_owned();
+        assert!(instance.asks_as(&RequestRecord::new(target, Uuid::now_v7(), &input)));
+
+        read_and_written::<VolumeRequest>(concat!(
+            r#"{"v":1,"target":"orgs/acme/projects/web/volumes/data","#,
+            r#""spec":{"volume_type":"fast","size_gib":10,"delete_protection":false},"#,
+            r#""labels":{"env":"dev"},"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","#,
+            r#""created":"2026-12-22T10:00:00Z","#,
+            r#""project_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c"}"#
+        ));
+    }
+
+    /// A record of another version or shape is an error; one from before the versions is of no
+    /// project.
+    #[test]
+    fn a_create_s_request_record_of_another_version_is_refused() {
+        let good = json!({"v": 1, "target": "t", "project_uid": Uuid::now_v7()});
+        let decode = |v: &Value| Record::<Value>::decode(v.to_string().as_bytes());
+        assert!(decode(&good).unwrap().is_some());
+        assert!(decode(&json!({"target": "t"})).unwrap().is_none());
+        for (field, bad) in [
+            ("v", json!(2)),
+            ("v", json!("1")),
+            ("v", Value::Null),
+            ("project_uid", Value::Null),
+            ("project_uid", json!(Uuid::nil())),
+        ] {
+            let mut record = good.clone();
+            record[field] = bad;
+            assert!(decode(&record).is_err(), "{record}");
+        }
+        for bad in [json!({}), json!([1]), json!({"target": 7}), json!({"v": 1})] {
+            assert!(decode(&bad).is_err(), "{bad}");
+        }
     }
 
     /// A store with the project `acme/web`.
@@ -349,8 +441,8 @@ mod tests {
             create_in(&e.st, &within, object(), None, claim).await
         };
         for old in [
-            json!({"made": "old"}),
-            json!({"made": "old", "project_uid": Uuid::now_v7()}),
+            json!({"target": "old"}),
+            json!({"v": 1, "made": "old", "project_uid": Uuid::now_v7()}),
         ] {
             let (key, any) = (request.record_key().unwrap(), Precondition::None);
             let old = old.to_string().into_bytes();
