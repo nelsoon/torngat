@@ -1273,8 +1273,11 @@ if command -v apparmor_parser >/dev/null && [ -f "$shipped/torngat-agent" ]; the
   rm -rf "$pd"; cp -a "$shipped" "$pd"; rm "$pd/rules/zfs"
   profiles_check fail 'profile, a rule file missing: refused' "$pd"
   # Q222 a: profiles without one of the denials of the password hashes (with their backups), the
-  # old passwords or the SSH host keys are refused, and so is the narrower rule of before.
-  for want in 'deny /etc/{shadow,gshadow}* rwklmx,' 'deny /etc/nshadow rwklmx,' \
+  # old passwords or the SSH host keys are refused, and so is the narrower rule of before. So are
+  # profiles without the denial of the directory of either of the controller's programs (#144).
+  for want in 'deny /var/lib/torngat-controller{,/**} rwklmx,' \
+    'deny /var/lib/torngat-controller-serve{,/**} rwklmx,' \
+    'deny /etc/{shadow,gshadow}* rwklmx,' 'deny /etc/nshadow rwklmx,' \
     'deny /etc/security/opasswd* rwklmx,' 'deny /etc/ssh/ssh_host_* rwklmx,'; do
     ok "profile, rules/base has: $want" grep -qxF -- "$want" "$shipped/rules/base"
     rm -rf "$pd"; cp -a "$shipped" "$pd"; grep -vxF -- "$want" "$shipped/rules/base" >"$pd/rules/base"

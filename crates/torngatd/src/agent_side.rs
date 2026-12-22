@@ -1084,7 +1084,8 @@ pub(crate) async fn membership(
                 Ok(()) => at_start = None,
                 Err(e) => {
                     tracing::error!(error = %e,
-                        "cannot start the controller program or empty its directory: tried again");
+                        "cannot start the controller program, or empty its directory and the serving \
+                         program's: tried again");
                     act_at = Some(tokio::time::Instant::now() + RETRY);
                 }
             }
@@ -1146,7 +1147,9 @@ pub(crate) async fn membership(
             member::Outcome::Joins(m) => {
                 // What an earlier membership left goes first; the section last.
                 if let Err(e) = wipe(supervisor, clearing).await {
-                    tracing::error!(error = %e, "cannot empty the controller's directory: tried again");
+                    tracing::error!(error = %e,
+                        "cannot empty the controller program's directory and the serving \
+                         program's: tried again");
                     act_at = Some(tokio::time::Instant::now() + RETRY);
                     continue;
                 }

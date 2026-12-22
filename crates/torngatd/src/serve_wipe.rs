@@ -43,22 +43,10 @@ pub(crate) fn left(data: &Path) -> Vec<PathBuf> {
 }
 
 /// Removes [`parts`], with `sync` (of `data`) after each, so that a wipe that exited 0 does not
-/// give a key back after a power cut. A symbolic link is removed, never followed (`remove_dir_all`
-/// follows none, at any depth).
+/// give a key back after a power cut. No link is followed ([`crate::member::remove_tree`]).
 fn empty(data: &Path, mut sync: impl FnMut() -> std::io::Result<()>) -> Res<()> {
     for p in parts(data) {
-        let removed = p.symlink_metadata().and_then(|m| {
-            if m.is_dir() {
-                std::fs::remove_dir_all(&p)
-            } else {
-                std::fs::remove_file(&p)
-            }
-        });
-        match removed {
-            Ok(()) => tracing::warn!(path = %p.display(), "removed (no longer a member)"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", p.display()).into()),
-        }
+        crate::member::remove_tree(&p, &mut Vec::new())?;
         sync().map_err(|e| format!("{}: {e}", data.display()))?;
     }
     Ok(())

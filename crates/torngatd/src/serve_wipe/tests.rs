@@ -141,6 +141,30 @@ fn words<'a>(unit: &'a str, key: &str) -> std::collections::BTreeSet<&'a str> {
     values.flat_map(str::split_whitespace).collect()
 }
 
+/// S6-N5: the two units the agent starts by name are files of the platform extension, and each runs
+/// the wipe it stands for: a wrong name would be a wipe that never runs, or the other one twice.
+#[test]
+fn each_wipe_unit_the_agent_starts_runs_its_own_wipe() {
+    use crate::Cmd;
+    use clap::Parser;
+    let units = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../image/sysext/tree/usr/lib/systemd/system");
+    let runs = |name: &str| {
+        let unit = std::fs::read_to_string(units.join(name)).expect(name);
+        let exec = values(&unit, "ExecStart").join("\n");
+        let args = exec.strip_prefix("/usr/bin/").expect(name);
+        crate::Cli::try_parse_from(args.split(' ')).expect(name).cmd
+    };
+    assert!(matches!(
+        runs(crate::agent_side::WIPE_UNIT),
+        Cmd::ControllerWipe { .. }
+    ));
+    assert!(matches!(
+        runs(crate::agent_side::SERVE_WIPE_UNIT),
+        Cmd::ServeWipe { .. }
+    ));
+}
+
 /// S6-N5 (#144 S2-6f), on the files: the serving wipe's unit runs it as the serving program's user
 /// with the controller's wipe's sandbox, line by line, but for what each hides: this one hides all
 /// the serving program's unit does, the controller program's directory among them. Both keep

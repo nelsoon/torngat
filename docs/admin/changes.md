@@ -32,18 +32,23 @@ node; without them no update can be made.
   the user `torngat-serving`. It serves the API, the control and the join endpoints; the controller program
   (`torngat-controller.service`) keeps the store and the cluster's keys and serves none of them. It starts, stops and
   restarts with the controller program: do not enable or start it yourself.
+- **A member of the store (a controller or a standby controller) cannot be updated to this release in place, in either
+  order: install it again from this release's host image.** The unit of the serving program is in the platform
+  extension and its user in the host image. With the new image and the previous extension, the boot check waits for
+  the serving program, which is not there, and after 15 minutes the node reboots into its previous image. With the new
+  extension and the previous image, the controller program does not start (below).
 - `--api`, `--api-tls` and `--join` are options of `torngatd serve` now, and the controller program refuses them: **a
-  drop-in of `torngat-controller.service` that gives one keeps the controller program from starting.** Before the
-  update, move it to a drop-in of `torngat-controller-serve.service` ([the API](install.md#the-api)). `--control` is an
+  drop-in of `torngat-controller.service` that gives one keeps the controller program from starting.** Give them in
+  a drop-in of `torngat-controller-serve.service` instead ([the API](install.md#the-api)). `--control` is an
   option of both: give the same one to both.
 - Its files are in `/var/lib/torngat-controller-serve`: `tls/` (the certificates of the API and the endpoints, with their
   keys) and `uploads/`. At its first start it makes both certificates anew, for new keys, signed by the same cluster CA:
   clients and nodes notice nothing. `torngatd init` and `torngatd restore` make none any more: a restore in place
   keeps the ones of the machine ([how to replace them](backup.md)).
-- On a node updated in place, the old files stay where they were and nothing reads them: `pki/api.pem`, `pki/api.key`,
-  `pki/controller.pem`, `pki/controller.key` and `uploads/` in `/var/lib/torngat-controller`. Remove them by hand if you
-  want, **but no other file of `pki/`, which holds the cluster's CA key**; leave `pki/controller.*` on a
-  controller whose vote a recovery took away. An image upload that was not imported before the update must be sent again.
+- Image uploads were kept in `uploads/` in `/var/lib/torngat-controller`, which nothing reads any more: an upload that
+  was not imported before the update must be sent again. A node whose membership ended under an earlier release may
+  still hold that directory. There is nothing to remove by hand: the agent has it emptied at its first start with this
+  release, and so does the end of any membership and `torngatd member reset`.
 - When a node's membership ends, and at `torngatd member reset`, `/var/lib/torngat-controller-serve` is emptied after
   `/var/lib/torngat-controller`: the two keys go, and so do **image uploads that were not imported yet** (send them again
   to another controller). The node reports the membership `cleared` only once both are empty

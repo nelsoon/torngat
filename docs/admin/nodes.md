@@ -644,8 +644,11 @@ only by asking the controller program on the same machine.
   user: first `/var/lib/torngat-controller` by `torngat-controller-wipe.service`, then, only if that succeeded,
   `/var/lib/torngat-controller-serve` by `torngat-controller-serve-wipe.service` (the keys and certificates of the API
   and the endpoints, and every image upload not yet imported). A wipe cut short or failed is tried again every minute,
-  and at the agent's next start. Do not start either unit yourself: on a controller it stops both programs, and nothing
-  is removed. The controller program keeps its own copy of the
+  and at the agent's next start. Do not start either unit yourself: on a controller or a standby controller it stops
+  both programs and is then refused, and nothing starts them again by itself. To bring them back, run `systemctl
+  restart torngatd`: at its start the agent starts the controller program, and with it the serving program. (During a
+  `torngatd restore` in place that was cut short, `torngat-controller-serve-wipe.service` is not refused: it deletes
+  the server keys, which are made again, and the image uploads.) The controller program keeps its own copy of the
   membership in `/var/lib/torngat-controller/member/membership.json`; the directories are emptied only once that copy
   records why the membership ended (the store removed it, the leading controller refused it as removed, or a
   recovered controller was answered). A membership that ended otherwise (no controller reachable: after
@@ -980,7 +983,8 @@ systemctl start torngatd
 ```
 
 It prints what it removed (`/var/lib/torngat-controller/store`, `/var/lib/torngat-controller/member` with the member key,
-`tls` and `uploads` in `/var/lib/torngat-controller-serve`, and the membership). If it is cut short or fails, run it
+`/var/lib/torngat-controller/uploads` if an earlier release left one, `tls` and `uploads` in
+`/var/lib/torngat-controller-serve`, and the membership). If it is cut short or fails, run it
 again: it finishes what is left. Nothing else is touched: the node's identity and key, its instances, volumes and pools stay as they are. On any node, it also deletes
 the admin token files that an earlier version wrote, if there are any (`admin-token`, `admin-token.new`): on a node
 that is not the controller they would be a live credential of a cluster that still takes that token. It is refused

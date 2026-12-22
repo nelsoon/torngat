@@ -635,9 +635,22 @@ scenario_rootdev() {
 # holds no membership it empties the directory, as its own user.
 scenario_wipe() {
   local dir=/var/lib/torngat-controller-serve unit=torngat-controller-serve-wipe.service before t=0
-  if guest test -e "$ctl_dir/member"; then
+  local asserted member rc=0
+  # (systemctl show says AssertResult=no of a unit that is not installed or never started.)
+  [ "$(guest systemctl show -P LoadState "$unit")" = loaded ] || fail "$unit is not installed"
+  member=$(guest "if test -e $ctl_dir/member; then echo yes; else echo no; fi") || fail "cannot look at $ctl_dir"
+  if [ "$member" = yes ]; then
     before=$(guest "stat -c '%n %i' $dir/tls/*.key") || fail "no server key in $dir/tls"
-    ! guest systemctl start "$unit" 2>/dev/null || fail "$unit ran on a member"
+    asserted=$(guest systemctl show -P AssertTimestampMonotonic "$unit") || fail "cannot ask for $unit"
+    # Exit 1 is the refused start; ssh's own failure is 255.
+    guest systemctl start "$unit" 2>/dev/null || rc=$?
+    [ "$rc" = 1 ] || fail "$unit on a member: systemctl start exited $rc, not 1"
+    [ "$(guest systemctl show -P AssertResult "$unit")" = no ] || fail "$unit was refused for another reason than its assertion"
+    [ "$(guest systemctl show -P AssertTimestampMonotonic "$unit")" != "$asserted" ] || fail "$unit's assertion was not checked"
+    case $(guest systemctl show -P ActiveState torngat-controller.service) in
+      inactive | failed) ;;
+      *) fail "torngat-controller still runs after $unit was started" ;;
+    esac
     [ "$(guest "stat -c '%n %i' $dir/tls/*.key")" = "$before" ] || fail "$unit removed a member's server keys"
     # It stopped both programs (Conflicts=): the agent starts them again.
     guest systemctl restart torngatd

@@ -4,7 +4,8 @@
 //!
 //! It removes the member section of `node.json` and wipes the store directory and the member
 //! directory (`store/`, `member/`, the member key included), and the keys a leader needs if the
-//! node holds them (`pki/`, `keys/platform.key`), as a node does when it is told to leave
+//! node holds them (`pki/`, `keys/platform.key`), and the image uploads an earlier release left
+//! there ([`member::old_uploads`]), as a node does when it is told to leave
 //! ([`member::write_section`], then [`member::wipe`]), without the controller program's evidence that
 //! the membership ended: the operator's word is the evidence. Then the serving program's directory
 //! is emptied (its server keys and image uploads, `crate::serve_wipe`, #144 S2-6f). Nothing
@@ -108,7 +109,8 @@ pub(crate) fn controller_half(cdata: &Path, found: impl FnOnce(Found) -> Res<()>
         )
     })?;
     found(Found {
-        dirs: member::member_dirs(cdata).iter().any(|p| p.exists()),
+        dirs: member::member_dirs(cdata).iter().any(|p| p.exists())
+            || crate::may_exist(&member::old_uploads(cdata)),
         void_control: void.as_ref().and_then(|v| v.control).map(|c| c.to_string()),
         replaced: Vec::new(),
     })?;

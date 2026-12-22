@@ -1362,7 +1362,8 @@ The end of a membership empties the serving program's directory too (S2-6f): onc
 serving program if it runs, refuses while the controller program's `member/` is there, and removes
 `tls/` and `uploads/`; the membership is `cleared` only once both exited 0, and either directory
 found without a member section at the agent's start has both run again. `torngatd member reset`
-starts the same unit once its controller half wiped. The test
+starts the same unit once its controller half wiped. The controller's wipe also removes the
+`uploads/` a release before the serving program left in the controller program's directory. The test
 `crates/torngatd/tests/store_sides.rs` (below) maps the code onto this description. The rest is built
 in the pull requests of #144 step 2, each of which updates this section. Decided by the owner on #144: Q284
 to Q292, Q289 e (the names), Q309 to Q313, Q320 to Q325, Q330 to Q332, Q363, Q368, Q398 (where
