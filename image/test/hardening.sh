@@ -490,15 +490,18 @@ scenario_profile() {
 # N9: each tool under the agent's rules stacked with its own profile; what each may and may not reach.
 scenario_stacks() {
   has_probe || return 0
-  local t out got
+  local t out got dev
   # nft: rules from a file it may read are parsed (a syntax error); the agent's state is refused.
   probe_refuses "refuse the agent's state to nft" "Permission denied" \
     'nft -c -f /etc/protocols 2>&1 | grep -q "syntax error"' 'nft -c -f /var/lib/torngat/node.json'
-  # ip: the same pair; a block device; ip netns exec (no exec rule, no sysfs mount).
+  # ip: the same pair; a block device (the node's first disk, looked for here: in the probe's sh a
+  # failed `: <file` ends the shell, so no `||` after it runs); ip netns exec (no exec rule, no sysfs
+  # mount).
   probe_refuses "refuse the agent's state to ip" "Permission denied" \
     '! { ip -b /usr/share/iproute2/rt_protos 2>&1 | grep -q "Permission denied"; }' 'ip -b /var/lib/torngat/node.json'
-  probe_refuses "refuse a block device to ip" "Permission denied" ': </dev/vda || : </dev/sda' \
-    'ip -b /dev/vda 2>&1 || ip -b /dev/sda'
+  dev=$(guest 'for d in /dev/vda /dev/sda /dev/nvme0n1; do [ -b $d ] && { echo $d; break; }; done; true')
+  [ -n "$dev" ] || fail "no disk to refuse to ip (/dev/vda, /dev/sda, /dev/nvme0n1)"
+  probe_refuses "refuse the block device $dev to ip" "Permission denied" ": <$dev" "ip -b $dev"
   out=$(as_probe 'ip netns add l0-stacks && ip netns exec l0-stacks /usr/bin/true; r=$?; ip netns del l0-stacks; exit $r' 2>&1) &&
     fail "ip netns exec runs a program under the ip profile"
   [[ ${out,,} == *"permission denied"* ]] || fail "ip netns exec failed, but not for the expected reason: $out"
