@@ -280,8 +280,8 @@ async fn run(half: &mut Half<'_>, data: &Path, shared: bool) -> Res<FromHalf> {
 }
 
 /// `init`'s half, in the controller's directory `data`, which must hold nothing of a controller:
-/// the cluster CA, its server certificates and the node's certificate (for the key the node half
-/// made), the store as its first member's, its member key and pin, the platform key, a recovery
+/// the cluster CA and the node's certificate (for the key the node half made; the server
+/// certificates are the serving program's, made at its first start), the store as its first member's, its member key and pin, the platform key, a recovery
 /// code, and every setting of the cluster. The code made, and what the node half writes.
 async fn init_half(data: &Path, init: &Init, half: &mut Half<'_>) -> Res<(RecoveryCode, SetUp)> {
     crate::fresh_controller(data)?;

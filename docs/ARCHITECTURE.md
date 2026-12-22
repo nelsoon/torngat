@@ -565,7 +565,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `Store::confirm_leader` has confirmed, just before, that
   this controller leads (a quorum acknowledged it after the call); a round also stops before its
   next pass once the replica no longer takes itself for the leader. Since #144 S2-4b
-  `run_scheduler` runs three loops, each with its own confirmation: the scheduling round
+  there are three loops, each with its own confirmation (since S2-6e the serving program runs the
+  first two, `Sched::run`, and the controller program its own, `run_own_loop`): the scheduling round
   (`sched::tick`: deletes, the removal of compute, disks, storage, interfaces, images,
   reachability), the scheduler's placement loop (`scheduler::run`), both through the scheduling
   caller's handle, and the controller's own loop (`housekeeping::run`: the membership
@@ -1658,7 +1659,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   TLS (Q290 a), so the tokens pass through it before the operation checks them; a taken-over
   serving program can use a token it sees for a key of its own, and the attempt limit and the
   endpoint's bounds are its own: the operations have none.
-- **The server certificates' operation** (Q364 c; built, in one process): `Server.Certificate`,
+- **The server certificates' operation** (Q364 c; built, asked by the serving program over the seam): `Server.Certificate`,
   on the same trait and the same `Signing`, for a voter's own two server certificates
   (`controller.torngat`, the control and join endpoints'; `api.torngat`, the API's listeners').
   It takes a role (one of two, by type) and a CSR of the caller's key, and answers a chain and
@@ -1666,14 +1667,13 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `Ca::sign_server_csr`, from its own clock, the certificate the CA made from the key itself
   before (same profile, held to the same bytes by a known answer). The serving half,
   `crates/torngatd/src/certs.rs`, names no CA: it makes and keeps the keys, asks on the
-  controller's handle (`ctl.seam`) when a pair is missing at start or a certificate is due (two
+  serving program's handle when a pair is missing at start or a certificate is due (two
   thirds of its life, or expired; at start and hourly), checks the answer's leaf (the key asked
   for, the cluster CA, exactly one subject-alternative-name entry that is a DNS name equal to the
   role's, valid now), then writes and presents it as before. A controller that stood down
   (`run_void`) has no store and so no handle: it calls the same function with the CA it loads.
   What the controller program still signs outside the handle is in
-  `crates/torngatd/src/own_certs.rs`: `init`'s and a restore's first pair (the CA makes the key)
-  and its own node's certificate. No leader guard, by design: every voter serves both roles, a
+  `crates/torngatd/src/own_certs.rs`: its own node's certificate. No leader guard, by design: every voter serves both roles, a
   controller promoted makes its first pair while still a learner, and a leader just deposed
   must still renew. Limit (S2-N7): the operation checks the CSR and nothing else and has no
   bound, so a taken-over serving program can have either name signed for a key of its own, as
