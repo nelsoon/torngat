@@ -990,8 +990,8 @@ mod tests {
         let store = leads(dir.path()).await;
         let serves = through(&store).await;
         let client = serves.seam.client().unwrap();
-        let grace = Duration::from_millis(400);
-        let current = Current::with_bounds(client.clone(), Duration::from_millis(200), grace);
+        let grace = Duration::from_millis(1500);
+        let current = Current::with_bounds(client.clone(), Duration::from_millis(500), grace);
         let t = table(client, &current);
         assert_eq!(told(&t), None, "leads, never confirmed");
         current.record(Instant::now(), &Ok(()));

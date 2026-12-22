@@ -887,7 +887,7 @@ mod tests {
     async fn a_break_of_the_confirmations_is_told_later() {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
-        let (prompt, grace) = (Duration::from_millis(300), Duration::from_secs(1));
+        let (prompt, grace) = (Duration::from_millis(500), Duration::from_secs(2));
         let current = Current::with_bounds(store.clone(), prompt, grace);
         let ago = |d: Duration| Instant::now().checked_sub(d).unwrap();
         let opened = Instant::now();

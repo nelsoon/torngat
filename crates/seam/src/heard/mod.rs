@@ -59,8 +59,8 @@ pub trait Table: Send + Sync + std::fmt::Debug {
     /// Since when the table has listened without a break that its source can see; `None` while it
     /// sees one. After a break, a later time than before it, also when nobody asked meanwhile. The
     /// server sends a table only while this says one time: at `None`, or another, it ends the
-    /// call. What breaks the serving program's sees, and after how long:
-    /// `docs/SECURITY-NOTES.md`, S8-N3.
+    /// call. Which breaks the serving program's table sees, and how late, is in
+    /// `docs/SECURITY-NOTES.md` (S8-N3).
     fn since(&self) -> Option<Instant>;
 }
 
