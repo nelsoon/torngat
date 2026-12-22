@@ -2,7 +2,8 @@
 # Tests for the merge gates: scripts/test-integrity.sh on made-up diffs, the run blocks of
 # .github/workflows/test-integrity.yml (approvals-reset, test-integrity, risk-gate) and the risk
 # label check of claude-review.yml, run as they are in a scratch git repository with a stub `gh`
-# (labels and label events from the test, no network), and static checks of the permissions and Claude tool rules in the workflows.
+# (labels and label events from the test, no network), and static checks of the permissions and
+# Claude tool rules in the workflows.
 # Needs python3 with PyYAML (python3-yaml) and git. Usage: scripts/test-gate-workflows.sh [-v]
 set -euo pipefail
 export LC_ALL=C
