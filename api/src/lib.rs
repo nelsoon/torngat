@@ -28,6 +28,7 @@ mod release_name;
 pub mod scheduling;
 pub mod settings;
 pub mod storage;
+pub mod tenancy;
 pub mod version;
 
 pub use meta::{Etag, Object, ObjectMeta};

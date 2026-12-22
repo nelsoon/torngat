@@ -1,0 +1,17 @@
+[package]
+name = "torngat-iam"
+description = "Torngat's identity and access rules: who calls (the principal), the catalogue of permissions, and the evaluator that decides. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+torngat-api = { path = "../../api" }
+torngat-pki = { path = "../pki" }
+
+[lints]
+workspace = true

@@ -32,6 +32,14 @@ pub fn admin() -> ClientKey {
     ClientKey(Some(admin_key().1))
 }
 
+/// Who the holder of [`admin_key`] is to a handler: for tests that call one directly.
+pub fn principal() -> torngat_iam::Principal {
+    torngat_iam::Principal::AdminKey {
+        name: torngat_api::Name::new("test").unwrap(),
+        fingerprint: admin_key().1,
+    }
+}
+
 /// A store of one node, in `dir`, with itself as leader, holding [`admin_key`] as the one
 /// administrator key (named `test`), as `torngatd init` writes it.
 pub async fn open_store(dir: &Path) -> Store {
