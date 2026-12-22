@@ -638,7 +638,9 @@ is started, stopped and restarted with the other two; its log is `journalctl -u 
 - The scheduling program, too, stops and restarts with the controller program. Restarted alone (`systemctl restart
   torngat-controller-schedule`), it costs a few seconds in which nothing new is placed and no delete finishes; the API
   answers on, and no other controller takes the lead. While it does not run on the controller that leads,
-  `status.scheduler` of that node shows `scheduler_not_running` ([A paused scheduler](#a-paused-scheduler)).
+  `status.scheduler` of that node shows `scheduler_not_running` ([A paused scheduler](#a-paused-scheduler)). If it was
+  stopped by hand, that same restart brings it back: the one case in which you start it yourself, and only while the
+  controller program runs.
 - Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
   while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
   restart it.

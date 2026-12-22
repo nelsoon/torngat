@@ -36,6 +36,13 @@ node; without them no update can be made.
 - When it does not run on the controller that leads, nothing is placed, `torngat node get` of that controller's node
   shows `status.scheduler` `paused` with the new reason `scheduler_not_running`, and its `controller` role is in
   `error` ([A paused scheduler](nodes.md#a-paused-scheduler)). The lead does not move for it.
+- A host update's trial boot is marked good on a controller or a standby controller only when the scheduling program,
+  too, has run for 30 seconds without restarting. On a node that has the serving program already, install this
+  release's platform extension before its host image, one controller at a time: with the new image and an extension
+  without the scheduling program, the boot check waits for it, and after 15 minutes the node reboots into its previous
+  image.
+- The controller and the serving programs no longer see the shared memory and the message queues of the machine
+  (`/dev/shm`, `/dev/mqueue`), nor does the scheduling program. Nothing to do.
 
 ## The API and the endpoints run in a program of their own (breaking)
 
@@ -80,8 +87,9 @@ node; without them no update can be made.
   for `torngat-scheduling` only) once it can serve. They are for the serving and the scheduling programs (above).
 - The serving program's unit makes a third directory there, `heard`, and on a controller the serving program listens
   on a local socket in it (`heard.sock`, mode 0660, for the user `torngat-scheduling` only).
-- A platform extension of this release needs this release's base image: on an older one the controller program's unit
-  fails at its start, for want of the `torngat-serving` group, and is tried again every 2 seconds, so the node's
+- A platform extension of this release needs a base image that has the users `torngat-serving` and
+  `torngat-scheduling` (`getent passwd torngat-serving torngat-scheduling` on the node shows both). On an image from
+  before them the controller program's unit fails at its start, for want of their groups, and is tried again every 2 seconds, so the node's
   controller program does not run. Install the node again from this release's host image: that erases it, so
   [back up first](backup.md#before-you-install-a-controller-again).
 - The controller program's stop may take up to 112 seconds before it ends anyway (90 before): it gives the calls on its
@@ -1433,7 +1441,13 @@ copy files into `/var/lib/extensions` yourself: a file that does not pass the ch
 platform after its next start.
 
 Updating the operating system does not change the platform: the node keeps the platform it ran. To update both,
-install the platform extension of the same release as well.
+install the platform extension of the new release first, then its operating system (below), unless the notes of the
+release say otherwise: the new system's check at its first start may wait for a program that only the new extension has.
+Update one controller at a time, and wait until it is back (`torngat node list` shows it connected, and `confirmed
+<version>` after the operating system's update) before the next. Installing an extension is not a trial: the previous
+one is not put back if a program of the new one fails once it is started. On a controller, check afterwards that
+`systemctl is-active torngat-controller torngat-controller-serve torngat-controller-schedule` prints `active` three
+times, and still does a minute later.
 
 Which platform version a node runs: `PLATFORM` in `torngat node list` (`status.host.platform_version` in
 `torngat node get NAME`; `-` while none runs), or on the node `torngatd --version`.

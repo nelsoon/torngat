@@ -158,7 +158,7 @@ mod tests {
     /// private `/tmp` and `/var/tmp`, no root step, and no access to the other two programs'
     /// directories, the agent's socket nor the serving program's socket directory. Nothing enables
     /// it. Its sandbox is the serving program's, line by line, but for those three network lines,
-    /// the IPC namespace, the directory the serving program writes in, and what each hides.
+    /// the directory the serving program writes in, and what each hides.
     #[test]
     fn the_scheduling_unit_has_no_network_no_state_and_no_capability() {
         let unit = include_str!(
@@ -231,7 +231,6 @@ mod tests {
                 "ReadWritePaths",
                 "InaccessiblePaths",
                 "PrivateNetwork",
-                "PrivateIPC",
                 "IPAddressDeny",
                 "RestrictAddressFamilies",
             ];

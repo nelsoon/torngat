@@ -1417,6 +1417,8 @@ mod tests {
             ("LimitCORE", "0"),
             ("ProtectSystem", "strict"),
             ("ReadOnlyPaths", "/run"),
+            // No shared memory or message queue of the host's (#144 S2-8d).
+            ("PrivateIPC", "yes"),
             // Its one command, and its one root step, the liveness stream's directory (#144 S2-8b;
             // `the_liveness_directory_is_made_by_root`), the one place it may write in `/run`.
             ("ExecStart", "/usr/bin/torngatd serve"),
@@ -1440,7 +1442,12 @@ mod tests {
         };
         let (its, controller_s) = (hidden(unit), hidden(controller));
         assert!(controller_s.is_subset(&its), "{controller_s:?}");
-        for p in ["-/var/lib/torngat-controller", "-/run/torngat"] {
+        for p in [
+            "-/var/lib/torngat-controller",
+            "-/run/torngat",
+            "-/dev/shm",
+            "-/dev/mqueue",
+        ] {
             assert!(its.contains(p), "{p}");
         }
         // From `UMask=` on, the sandbox.

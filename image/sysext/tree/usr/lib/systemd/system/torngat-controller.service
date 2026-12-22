@@ -44,6 +44,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 PrivateDevices=yes
 PrivateTmp=yes
+# No shared memory nor message queue of the host's (#144 S2-8d): see
+# torngat-controller-schedule.service.
+PrivateIPC=yes
 ProtectSystem=strict
 # /run read-only but for the seam's two socket directories. ProtectSystem=strict alone does not
 # keep it so: ProtectProc=, ProtectKernelTunables= or ProtectControlGroups= below each mount /run
@@ -71,4 +74,4 @@ SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # The node's own state (its key and identity), the instances' and the boot partition: none of it
 # is the controller's. It asks the agent over /run/torngat/agent.sock instead.
-InaccessiblePaths=-/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot
+InaccessiblePaths=-/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
