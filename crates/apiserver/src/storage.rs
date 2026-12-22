@@ -16,11 +16,12 @@ use torngat_api::{Name, Object, Scope};
 use torngat_store::{Key, Precondition, StoreError};
 use uuid::Uuid;
 
+use crate::creates::{NotMade, RequestId};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, project_scope, query,
-    store_key,
 };
+use crate::tenancy::{Resolved, resolve};
 use crate::{ApiError, AppState};
 
 type Body<T> = Result<Json<T>, JsonRejection>;
@@ -300,7 +301,7 @@ pub struct CreateVolumeQuery {
     request_id: Option<Uuid>,
 }
 
-/// What a request id was used for. Kept even if the create is refused: a retry tries again.
+/// What a request id was used for: the volume that was made with it, in the same write.
 #[derive(Debug, Serialize, Deserialize)]
 struct VolumeRequest {
     target: String,
@@ -312,35 +313,11 @@ struct VolumeRequest {
     created: Option<OffsetDateTime>,
 }
 
-/// Claims a request id (AIP-155), or returns the record of an earlier attempt. The first attempt
-/// fixes the uid, so every attempt creates or finds the same volume. Also returns the revision.
-async fn claim(
-    st: &AppState,
-    key: &Key,
-    rec: VolumeRequest,
-) -> Result<(VolumeRequest, u64), ApiError> {
-    match st
-        .seam
-        .put(key.clone(), serde_json::to_vec(&rec)?, Precondition::Absent)
-        .await
-    {
-        Ok(rev) => Ok((rec, rev)),
-        Err(StoreError::PreconditionFailed { .. }) => {
-            let (old, rev) = request_record(st, key).await?;
-            if old.target != rec.target || old.spec != rec.spec || old.labels != rec.labels {
-                return Err(invalid(
-                    "request_id was already used for a different request",
-                ));
-            }
-            Ok((old, rev))
-        }
-        Err(e) => Err(e.into()),
+impl VolumeRequest {
+    /// Whether both ask for the same.
+    fn asks_as(&self, other: &Self) -> bool {
+        (&self.target, &self.spec, &self.labels) == (&other.target, &other.spec, &other.labels)
     }
-}
-
-async fn request_record(st: &AppState, key: &Key) -> Result<(VolumeRequest, u64), ApiError> {
-    let v = st.seam.get(key).await?.ok_or(ApiError::Unavailable)?;
-    Ok((serde_json::from_slice(&v.value)?, v.revision))
 }
 
 /// The volume of this name, if it has this uid.
@@ -373,51 +350,70 @@ pub async fn create_volume(
     let Some(rid) = q.request_id else {
         return VOLUMES.create(&st, scope, n, Uuid::now_v7(), input).await;
     };
-
-    // Namespaced by scope, so tenants cannot observe each other's request ids.
-    let rid = rid.hyphenated().to_string();
-    let mut segs = vec!["volumerequests"];
-    segs.extend(scope.segments());
-    segs.push(&rid);
-    let key = store_key("ops", &segs)?;
-    // From the claim on in a task of its own (#157, owner's decision Q352 a): a client that goes
-    // away must not stop an attempt between its create and its undo.
-    in_own_task(create_requested(st, scope, n, input, key))
+    let within = resolve(&st, &scope).await?;
+    let request = RequestId::new("volumerequests", &within, rid)?;
+    // In a task of its own (#157, owner's decision Q352 a): a client that goes away must not stop
+    // an attempt between its create and its undo.
+    in_own_task(create_requested(st, within, n, input, request))
         .await
         .map(Json)
 }
 
-/// The rest of [`create_volume`] for a request with a request id, whose record is at `key`.
-async fn create_requested(
+/// The rest of [`create_volume`] for a request with a request id, in its project as resolved.
+pub(crate) async fn create_requested(
     st: AppState,
-    scope: Scope,
+    within: Resolved,
     n: Name,
     input: Input<VolumeSpec>,
-    key: Key,
+    mut request: RequestId,
 ) -> Result<Volume, ApiError> {
-    let target = VOLUMES.full_name(&scope, &n);
-    let rec = VolumeRequest {
+    let scope = &within.of;
+    let target = VOLUMES.full_name(scope, &n);
+    let new = || VolumeRequest {
         target: target.clone(),
         spec: input.spec.clone(),
         labels: input.labels.clone(),
         uid: Uuid::now_v7(),
         created: None,
     };
-    let (mut rec, rev) = claim(&st, &key, rec).await?;
-    let volume = match find_by_uid(&st, &scope, &n, rec.uid).await? {
-        Some(v) => v,
-        None if rec.created.is_some() => return Err(ApiError::NotFound(target)),
-        None => match VOLUMES
-            .create(&st, scope.clone(), n.clone(), rec.uid, input)
-            .await
-        {
-            Ok(Json(v)) => v,
-            // Perhaps by another attempt.
-            Err(ApiError::AlreadyExists(e)) => find_by_uid(&st, &scope, &n, rec.uid)
-                .await?
-                .ok_or(ApiError::AlreadyExists(e))?,
-            Err(e) => return Err(e),
-        },
+    let mut rec = new();
+    let mut tries = 0;
+    // The volume, and the revision of its request's record.
+    let (volume, revision) = loop {
+        tries += 1;
+        if tries > CAS_RETRIES {
+            return Err(ApiError::Aborted("the request id changed; retry".into()));
+        }
+        let object = (n.clone(), rec.uid);
+        let input = Input {
+            labels: rec.labels.clone(),
+            spec: rec.spec.clone(),
+        };
+        // The volume and the record of its request in one write (#555).
+        let claim = Some(request.claim(&rec)?);
+        let made = VOLUMES.create_in(&st, &within, object, input, claim);
+        match made.await? {
+            Ok(made) => break made,
+            Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
+            Err(NotMade::IdUsed) => {}
+        }
+        let Some((earlier, revision)) = request.earlier::<VolumeRequest>(&st).await? else {
+            rec = new();
+            continue;
+        };
+        if !earlier.asks_as(&rec) {
+            return Err(invalid(
+                "request_id was already used for a different request",
+            ));
+        }
+        // The first attempt fixed the uid, so every attempt creates or finds the same volume.
+        rec = earlier;
+        if let Some(v) = find_by_uid(&st, scope, &n, rec.uid).await? {
+            break (v, revision);
+        }
+        if rec.created.is_some() {
+            return Err(ApiError::NotFound(target));
+        }
     };
     if rec.created.is_none() {
         // Before the client knows that the volume exists, and can delete it: later attempts must not
@@ -426,14 +422,17 @@ async fn create_requested(
         match st
             .seam
             .put(
-                key.clone(),
-                serde_json::to_vec(&rec)?,
-                Precondition::Revision(rev),
+                request.key.clone(),
+                request.record(&rec)?,
+                Precondition::Revision(revision),
             )
             .await
         {
             Ok(_) => return Ok(volume),
-            Err(StoreError::PreconditionFailed { .. }) => rec = request_record(&st, &key).await?.0,
+            Err(StoreError::PreconditionFailed { .. }) => {
+                let now = request.earlier(&st).await?;
+                rec = now.ok_or(ApiError::Unavailable)?.0;
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -447,7 +446,7 @@ async fn create_requested(
     // The recorded volume was deleted and an attempt brought its uid back: undo. Any attempt does,
     // not only the one that brought it back, so a retry removes what a failed undo left (#157,
     // owner's decision Q355 b).
-    undo(&st, &scope, &n, rec.uid, created)
+    undo(&st, scope, &n, rec.uid, created)
         .await?
         .ok_or(ApiError::NotFound(target))
 }

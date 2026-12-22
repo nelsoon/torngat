@@ -25,12 +25,12 @@ you sent a create or delete again may mean that the first one was done.
 To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept
 for its retries; ids are per project (a project's own create takes none). A create sent again with the same
 `request_id` makes nothing twice: it answers
-what the first one made (for an instance, its operation; for a volume, the volume, made now if the first one did not
-make it, or `404 NOT_FOUND` once it was deleted), or `409 ALREADY_EXISTS` if the name was taken by another create,
-not by yours: then your create made nothing. For an instance, `503 UNAVAILABLE` means the first one is not finished,
-or its outcome is not known: try again; if it still answers so and the instance does not exist, create it with a new
-`request_id`. The same `request_id` for another name (or, for a volume, another `spec` or labels) is refused with
-`400 INVALID_ARGUMENT`. A volume of that name that came back after you deleted the one your create made (a slow
+what the first one made (for an instance, its operation; for a volume, the volume, or `404 NOT_FOUND` once it was
+deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the name was taken by another
+create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome is not known: try again
+with the same `request_id`. Once it was used, the same `request_id` for another name (or, for a volume, another `spec`
+or labels) is refused with `400 INVALID_ARGUMENT`; a create that was refused did not use it. In a project that was
+deleted and made again with the same name, no `request_id` was used yet. A volume of that name that came back after you deleted the one your create made (a slow
 attempt of the same create; it has another `create_time`) is deleted by your next retry, which answers `404 NOT_FOUND`,
 unless it is attached to an instance or has `delete_protection`: then it stays, and you delete it like any volume.
 
@@ -54,7 +54,8 @@ the object again.
 
 ## Projects
 
-Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`. See
+Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`.
+Make the project first: a create in a project that does not exist answers `404 NOT_FOUND`. See
 [Projects](projects.md) to create, list and change projects. Today a create in a project that nobody made is not refused;
 a later version refuses it, so make the project first.
 

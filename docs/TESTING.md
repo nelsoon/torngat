@@ -332,7 +332,7 @@ one `--api` that does not lead, every call fails with the redirect.
    never from a voter (`platform/settings/nodestreams`).
 3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --key-file admin.pem --project
    load/p1 create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the
-   API, 32 at once; `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and
+   API, 32 at once, and the project `load/p1` and its organization first if there is none; `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and
    2 in turn).
 
 Signals to `run` mark what happens: `SIGUSR2` ends a phase (the next one is named by the content

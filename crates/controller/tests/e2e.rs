@@ -116,6 +116,7 @@ async fn env() -> Env {
     let links = ctl.links.clone();
     tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
     torngat_apiserver::testing::write_admin_key(&store).await;
+    torngat_apiserver::testing::write_project(&store, "acme", "web").await;
     let api = torngat_apiserver::router(AppState {
         seam: torngat_seam::Seam::serving(store.clone(), None),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
@@ -572,6 +573,28 @@ async fn operations_complete_without_a_node_or_after_delete() {
     )
     .await;
     assert_eq!(op["error"]["code"], "CANCELLED");
+    e.store.shutdown().await.unwrap();
+}
+
+/// The operation of a create names its project by the project's uid, and still does once the
+/// scheduler has completed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completed_operation_keeps_its_project_s_uid() {
+    let e = env().await; // no agent: created stopped, it completes without one
+    let (_, web) = call(&e.api, "GET", "/v1/orgs/acme/projects/web", None).await;
+    let uid = &web["metadata"]["uid"];
+    let (s, op) = call(
+        &e.api,
+        "POST",
+        &format!("{BASE}?instance_id=vm-off"),
+        Some(json!({"spec": {"vcpus": 1, "memory_mib": 256, "power_state": "stopped"}})),
+    )
+    .await;
+    assert_eq!((s, &op["project_uid"]), (StatusCode::OK, uid), "{op}");
+    assert!(uid.is_string(), "{web}");
+    let uri = format!("/v1/operations/{}", op["id"].as_str().unwrap());
+    let op = eventually(&e.api, &uri, "completed", |v| v["done"] == true).await;
+    assert_eq!(&op["project_uid"], uid, "{op}");
     e.store.shutdown().await.unwrap();
 }
 

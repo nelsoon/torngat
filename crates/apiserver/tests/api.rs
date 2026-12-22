@@ -25,7 +25,17 @@ struct Env {
     _dir: TempDir,
 }
 
+/// With the projects `web` (of [`BASE`]) and `other` of the organization `acme`: nothing is made in
+/// a project that does not exist.
 async fn env() -> Env {
+    let e = env_without_projects().await;
+    for project in ["web", "other"] {
+        testing::write_project(&e.store, "acme", project).await;
+    }
+    e
+}
+
+async fn env_without_projects() -> Env {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
     let app = router(testing::state(&store, dir.path()));
@@ -746,6 +756,13 @@ async fn create_get_update_delete() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The uid of [`BASE`]'s project.
+async fn project_uid(e: &Env) -> Value {
+    let (s, v) = call(&e.app, "GET", "/v1/orgs/acme/projects/web", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["metadata"]["uid"].clone()
+}
+
 /// The store key of the operation `id` of [`BASE`]'s project.
 fn op_key(id: &str) -> torngat_store::Key {
     torngat_store::Key::new("ops", ["operations", "orgs", "acme", "projects", "web", id]).unwrap()
@@ -1338,7 +1355,8 @@ async fn replay_of_a_claim_without_its_operation_answers_already_exists() {
     let claim =
         torngat_store::Key::new("ops", ["requests", "orgs", "acme", "projects", "web", rid])
             .unwrap();
-    let rec = json!({"target": "orgs/acme/projects/web/instances/vm-r", "operation": op_id});
+    let rec = json!({"target": "orgs/acme/projects/web/instances/vm-r", "operation": op_id,
+        "project_uid": project_uid(&e).await});
     e.store
         .put(
             claim,
@@ -1384,7 +1402,7 @@ async fn replay_answers_an_operation_written_between_its_reads() {
     let op_id = "0193a000-0000-7000-8000-00000000abce";
     let target = "orgs/acme/projects/web/instances/vm-r";
     let claim = Key::new("ops", ["requests", "orgs", "acme", "projects", "web", rid]).unwrap();
-    let rec = json!({"target": target, "operation": op_id});
+    let rec = json!({"target": target, "operation": op_id, "project_uid": project_uid(&e).await});
     e.store
         .put(
             claim,
@@ -7673,7 +7691,7 @@ const TENANCY_WRITES: [(&str, &str, &str); 4] = [
 /// the same. On one thread, so that the capture sees the task the write runs in.
 #[tokio::test]
 async fn a_tenancy_write_is_logged_when_its_client_goes_away() {
-    let e = env().await;
+    let e = env_without_projects().await;
     let logs = LogCapture::start();
     let mut missing = Vec::new();
     for (method, uri, line) in TENANCY_WRITES {
@@ -7712,7 +7730,7 @@ async fn a_tenancy_write_is_logged_when_its_client_goes_away() {
 /// which made nothing and logs nothing.
 #[tokio::test]
 async fn a_tenancy_write_of_unknown_outcome_is_logged() {
-    let e = env().await;
+    let e = env_without_projects().await;
     // The same store, which waits less for a write.
     let store = e.store.clone();
     let store = store.with_timeouts(Duration::from_secs(10), Duration::from_millis(500));
@@ -7769,7 +7787,7 @@ async fn a_tenancy_write_of_unknown_outcome_is_logged() {
 /// cannot, also to a list, and the log names it; a list goes on after it by its name.
 #[tokio::test]
 async fn a_damaged_tenancy_record_is_unavailable_and_named() {
-    let e = env().await;
+    let e = env_without_projects().await;
     for (_, uri, _) in [TENANCY_WRITES[0], TENANCY_WRITES[2]] {
         let (s, v) = call(&e.app, "POST", uri, Some(json!({"spec": {}})), true).await;
         assert_eq!(s, StatusCode::OK, "{v}");
@@ -7817,7 +7835,7 @@ async fn a_damaged_tenancy_record_is_unavailable_and_named() {
 /// On one thread, so that the capture sees the task the write runs in.
 #[tokio::test]
 async fn a_tenancy_change_is_logged_with_its_uid() {
-    let e = env().await;
+    let e = env_without_projects().await;
     let id = uuid::Uuid::now_v7();
     let new_org = format!("/v1/platform/organizations?organization_id=acme&request_id={id}");
     let logs = LogCapture::start();

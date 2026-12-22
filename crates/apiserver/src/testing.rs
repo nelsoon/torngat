@@ -78,6 +78,45 @@ pub async fn write_admin_key(store: &Store) {
     .await;
 }
 
+/// Makes the project `project` in the organization `org`, and `org` too where there is none, as the
+/// API does: nothing is made in a project that does not exist. One that is there stays as it is.
+pub async fn write_project(store: &Store, org: &str, project: &str) {
+    use torngat_api::tenancy::{OrganizationSpec, OrganizationStatus, ProjectSpec, ProjectStatus};
+    use torngat_api::{Name, Scope};
+    use torngat_store::{StoreError, Transaction};
+    use uuid::Uuid;
+
+    use crate::crud::{Input, new_object};
+    use crate::tenancy::write_of_new;
+
+    fn input<S>(spec: S) -> Input<S> {
+        let labels = BTreeMap::new();
+        Input { labels, spec }
+    }
+    let (org, project) = (Name::new(org).unwrap(), Name::new(project).unwrap());
+    let in_org = Scope::Organization { org: org.clone() };
+    let in_project = Scope::Project {
+        org: org.clone(),
+        project: project.clone(),
+    };
+    let object = (Scope::Platform, org, Uuid::now_v7());
+    let spec = input(OrganizationSpec::default());
+    let new_org = new_object(object, spec, OrganizationStatus::default()).unwrap();
+    let object = (in_org.clone(), project, Uuid::now_v7());
+    let spec = input(ProjectSpec::default());
+    let new_project = new_object(object, spec, ProjectStatus::default()).unwrap();
+    for (conditions, writes) in [
+        write_of_new(&in_org, &new_org).unwrap(),
+        write_of_new(&in_project, &new_project).unwrap(),
+    ] {
+        let made = store.transact(Transaction::new(conditions, writes)).await;
+        assert!(
+            matches!(made, Ok(_) | Err(StoreError::ConditionFailed { .. })),
+            "{made:?}"
+        );
+    }
+}
+
 /// Writes `keys` as the administrator keys, whatever was there.
 pub async fn write_keys(store: &Store, keys: &AdminKeys) {
     store

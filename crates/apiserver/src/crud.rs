@@ -16,10 +16,12 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
+use crate::creates::{NotMade, create_in};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
 use crate::revision::{check_etag, etag};
+use crate::tenancy::{Resolved, resolve};
 use crate::{ApiError, AppState};
 
 pub(crate) const CAS_RETRIES: usize = 10;
@@ -214,6 +216,8 @@ impl Kind {
         list(st, query(q)?, &self.prefix(scope)?, |n| self.key(scope, n)).await
     }
 
+    /// Makes an object of the platform, or of a project ([`Kind::create_in`]) that exists and is
+    /// not being deleted.
     pub(crate) async fn create<S, So>(
         &self,
         st: &AppState,
@@ -226,8 +230,15 @@ impl Kind {
         S: Serialize,
         So: Serialize + Default,
     {
-        let key = self.key(&scope, &n)?;
         let full_name = self.full_name(&scope, &n);
+        if scope != Scope::Platform {
+            let within = resolve(st, &scope).await?;
+            let made = self.create_in(st, &within, (n, uid), input, None).await?;
+            return made
+                .map(|(obj, _)| Json(obj))
+                .map_err(|_| ApiError::AlreadyExists(full_name));
+        }
+        let key = self.key(&scope, &n)?;
         let mut obj = new_object((scope, n, uid), input, So::default())?;
         let rev = st
             .seam
@@ -239,6 +250,30 @@ impl Kind {
             })?;
         obj.metadata.etag = Some(etag(st.cluster, rev));
         Ok(Json(obj))
+    }
+
+    /// Makes the object `n` in the project `within`, with the `claim` of its request id if it has
+    /// one ([`create_in`]). The object, and the revision it was made at.
+    pub(crate) async fn create_in<S, So>(
+        &self,
+        st: &AppState,
+        within: &Resolved,
+        (n, uid): (Name, Uuid),
+        input: Input<S>,
+        claim: Option<(Condition, Operation)>,
+    ) -> Result<Result<(Object<S, So>, u64), NotMade>, ApiError>
+    where
+        S: Serialize,
+        So: Serialize + Default,
+    {
+        let key = self.key(&within.of, &n)?;
+        let mut obj = new_object((within.of.clone(), n, uid), input, So::default())?;
+        let object = (key, serde_json::to_vec(&obj)?);
+        let made = create_in(st, within, object, None, claim).await?;
+        Ok(made.map(|revision| {
+            obj.metadata.etag = Some(etag(st.cluster, revision));
+            (obj, revision)
+        }))
     }
 
     /// [`Kind::create`] for an object made on the node `node` (a storage pool, a host network;

@@ -17,6 +17,7 @@ NAME=pools
 truncate -s 3G "$work/data.raw"
 qemu_args+=(-drive "file=$work/data.raw,if=none,id=data,format=raw" -device "virtio-blk-pci,drive=data,serial=data")
 boot_node
+make_project
 
 echo "== pool"
 guest vgcreate --yes data /dev/disk/by-id/virtio-data >/dev/null

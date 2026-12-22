@@ -9,10 +9,9 @@ use axum::extract::{Extension, Path, Query, State};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus};
-use torngat_api::meta::Cell;
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
 use torngat_api::operation::Operation;
-use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
+use torngat_api::{Etag, Name, Object, Scope};
 use torngat_iam::Principal;
 use torngat_seam::OpError;
 use torngat_store::{
@@ -20,8 +19,10 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
-use crate::crud::{CAS_RETRIES, Kind, Update, retry_wait};
+use crate::creates::{NotMade, RequestId, create_in};
+use crate::crud::{CAS_RETRIES, Input, Kind, Update, new_object, retry_wait};
 use crate::revision::{check_etag, etag};
+use crate::tenancy::{Resolved, resolve, uid_now};
 use crate::{ApiError, AppState};
 
 pub(crate) const DEFAULT_PAGE: usize = 100;
@@ -154,113 +155,67 @@ pub async fn create_instance(
     if let Some(b) = &input.spec.boot_disk {
         crate::storage::require_type(&st, &b.volume_type).await?;
     }
-    // From the claim on in a task of its own (#157, owner's decision Q352 a): a client that goes
-    // away must not stop a create between the claim of its request id and the write of its
-    // instance and operation (a retry could only be told `503` then).
-    in_own_task(create(st, scope, n, input, q.request_id))
+    let within = resolve(&st, &scope).await?;
+    // In a task of its own (#157, owner's decision Q352 a): the create runs to its end when its
+    // client goes away.
+    in_own_task(create(st, within, n, input, q.request_id))
         .await
         .map(Json)
 }
 
-/// The rest of [`create_instance`], once its request is checked.
-async fn create(
+/// The rest of [`create_instance`], once its request is checked, in its project as resolved.
+pub(crate) async fn create(
     st: AppState,
-    scope: Scope,
+    within: Resolved,
     n: Name,
     input: InstanceInput,
     request_id: Option<Uuid>,
 ) -> Result<Operation, ApiError> {
-    let target = resource_path(&scope, "instances", &n);
-
-    // No project has a uid yet (#555).
-    let mut op = Operation::in_project(&scope, None, Uuid::now_v7(), target.clone(), now());
+    let scope = &within.of;
+    let target = resource_path(scope, "instances", &n);
+    let id = Uuid::now_v7();
+    let mut op = Operation::in_project(scope, Some(within.uid), id, target.clone(), now());
     op.request_id = request_id;
-
-    // Idempotency (AIP-155): claim the request_id *before* creating anything, so concurrent or
-    // crashed-and-retried duplicates always converge on the same operation.
-    let mut claimed: Option<Key> = None;
-    if let Some(rid) = request_id {
-        // Namespaced by scope, so tenants cannot observe each other's request ids.
-        let rid = rid.hyphenated().to_string();
-        let mut segs = vec!["requests"];
-        segs.extend(scope.segments());
-        segs.push(&rid);
-        let k = store_key("ops", &segs)?;
-        let rec = RequestRecord {
-            target: target.clone(),
-            operation: op.id,
-        };
-        match st
-            .seam
-            .put(k.clone(), serde_json::to_vec(&rec)?, Precondition::Absent)
-            .await
-        {
-            Ok(_) => claimed = Some(k),
-            Err(StoreError::PreconditionFailed { .. }) => {
-                return replay(&st, &scope, &k, &target).await;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-
-    let metadata = ObjectMeta {
-        name: n.clone(),
-        scope: scope.clone(),
-        uid: Uuid::now_v7(),
-        cell: Some(Cell::default_cell()),
-        labels: input.labels,
-        generation: 1,
-        etag: None,
-        create_time: Some(now()),
-        update_time: Some(now()),
-        delete_time: None,
+    let status = InstanceStatus {
+        pending_operation: Some(id),
+        ..InstanceStatus::default()
     };
-    let created = async {
-        metadata
-            .validate()
-            .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
-        let obj: Instance = Object {
-            metadata,
-            spec: input.spec,
-            status: InstanceStatus {
-                pending_operation: Some(op.id),
-                ..InstanceStatus::default()
-            },
-        };
-        // The instance and its operation in one write (#157, owner's decision Q297 a+): on the
-        // condition that no instance has the name. The operation's id is new: nothing writes
-        // it before this (a replay only reads it; a delete cancels it once the instance exists).
-        let key = instance_key(&scope, &n)?;
-        let txn = Transaction::new(
-            vec![Condition::Absent { key: key.clone() }],
-            vec![
-                Write::Put {
-                    key,
-                    value: serde_json::to_vec(&obj)?,
-                },
-                Write::Put {
-                    key: op_key(&scope, op.id)?,
-                    value: serde_json::to_vec(&op)?,
-                },
-            ],
-        );
-        st.seam.transact(txn).await.map_err(|e| match e {
-            StoreError::ConditionFailed { .. } => ApiError::AlreadyExists(target.clone()),
-            e => e.into(),
-        })
-    }
-    .await;
-    if let Err(e) = created {
-        // Only a definite rejection releases the claim; on an unknown outcome (store error) the
-        // claim stays so a retry replays instead of creating twice.
-        if let (Some(k), ApiError::AlreadyExists(_) | ApiError::InvalidArgument(_)) = (&claimed, &e)
-            && let Err(release) = st.seam.delete(k.clone(), Precondition::None).await
-        {
-            tracing::warn!(error = %release, "could not release request_id claim");
+    let key = instance_key(scope, &n)?;
+    let input = Input {
+        labels: input.labels,
+        spec: input.spec,
+    };
+    let obj: Instance = new_object((scope.clone(), n, Uuid::now_v7()), input, status)?;
+    // The instance, its operation and the record of the request id in one write (#157, owner's
+    // decision Q297 a+; #555): concurrent and repeated creates with one id (AIP-155) all answer
+    // the operation of the one that made the instance.
+    let object = (key, serde_json::to_vec(&obj)?);
+    let operation = Write::Put {
+        key: op_key(scope, id)?,
+        value: serde_json::to_vec(&op)?,
+    };
+    let mut request = request_id
+        .map(|id| RequestId::new("requests", &within, id))
+        .transpose()?;
+    let record = RequestRecord {
+        target: target.clone(),
+        operation: id,
+    };
+    for _ in 0..CAS_RETRIES {
+        let claim = request.as_ref().map(|r| r.claim(&record)).transpose()?;
+        let (object, operation) = (object.clone(), Some(operation.clone()));
+        match create_in(&st, &within, object, operation, claim).await? {
+            Ok(_) => return Ok(op),
+            Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
+            Err(NotMade::IdUsed) => {}
         }
-        return Err(e);
+        if let Some(r) = &mut request
+            && let Some((earlier, _)) = r.earlier(&st).await?
+        {
+            return replay(&st, scope, earlier, &target).await;
+        }
     }
-    Ok(op)
+    Err(ApiError::Aborted("the request id changed; retry".into()))
 }
 
 /// The key of the operation `id` of `scope`.
@@ -268,7 +223,8 @@ fn op_key(scope: &Scope, id: Uuid) -> Result<Key, ApiError> {
     torngat_seam::operation_key(scope, id).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// Answers a create whose request_id was already claimed.
+/// Answers a create whose request id was used by an earlier one in the same project, `rec` its
+/// record.
 ///
 /// Its reads must stay linearizable (`Store::get`): with a stale read, the operation's second read
 /// could miss an operation written with an instance already seen, and answer a false
@@ -276,11 +232,9 @@ fn op_key(scope: &Scope, id: Uuid) -> Result<Key, ApiError> {
 async fn replay(
     st: &AppState,
     scope: &Scope,
-    k: &Key,
+    rec: RequestRecord,
     target: &str,
 ) -> Result<Operation, ApiError> {
-    let v = st.seam.get(k).await?.ok_or(ApiError::Unavailable)?; // released concurrently: let the client retry
-    let rec: RequestRecord = serde_json::from_slice(&v.value)?;
     if rec.target != target {
         return Err(ApiError::InvalidArgument(
             "request_id was already used for a different request".into(),
@@ -289,13 +243,10 @@ async fn replay(
     match get_op(st, scope, rec.operation).await {
         Ok(op) => Ok(op),
         Err(ApiError::NotFound(_)) => {
-            // The first attempt claimed the id but has not (or never will) write its operation.
-            // No resource: it is still in flight or failed with an unknown outcome, ask the
-            // client to retry. The instance and its operation are written in one transaction
-            // (#157), so an instance whose operation is still missing after it was seen is not
-            // this request's (another create of the same name, or one from before #157): its
-            // name is taken. The operation is read again: the first attempt may have written
-            // both after it was read and before the instance was.
+            // Not expected: the record, the operation and the instance are written together (#157,
+            // #555). The id is never taken for unused then, which could make the instance twice.
+            // No instance: the client is asked to retry. One whose operation is still missing
+            // after it was seen is not this request's: its name is taken.
             if !target_exists(st, target).await? {
                 return Err(ApiError::Unavailable);
             }
@@ -569,8 +520,12 @@ async fn delete_then(
         }
         etag?;
         let now = now();
-        // No project has a uid yet (#555). The id is new: nothing else writes its key.
-        let mut op = Operation::in_project(scope, None, Uuid::now_v7(), target.clone(), now);
+        // Read after the instance, which is written on its revision: a project is deleted only once
+        // it is empty, so this is the uid of the project the instance is in. That project may be
+        // being deleted, or there may be none (an instance from before projects were objects).
+        let project = uid_now(st, scope).await?;
+        // The id is new: nothing else writes its key.
+        let mut op = Operation::in_project(scope, project, Uuid::now_v7(), target.clone(), now);
         if inst.status.node.is_some() {
             op.message = Some(WAITING.to_owned());
         } else {

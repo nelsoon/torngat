@@ -1,0 +1,359 @@
+//! What the creates in a project share (#555): the one transaction that makes a resource in a
+//! project, and the request ids (AIP-155) of the creates that take one.
+//!
+//! [`create_in`] writes everything a create makes on the condition that the project is still the
+//! one the request saw and is not being deleted, so nothing is made in a project that is not there,
+//! nor in another one that has its name since. The record of a request id is written in the same
+//! transaction: an id is used exactly when what it asked for was made, and a refused create leaves
+//! nothing behind.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use torngat_store::{Condition, Key, Operation as Write, StoreError};
+use uuid::Uuid;
+
+use crate::handlers::store_key;
+use crate::tenancy::{Resolved, transact_within};
+use crate::{ApiError, AppState};
+
+/// Why [`create_in`] made nothing.
+#[derive(Debug, PartialEq)]
+pub(crate) enum NotMade {
+    /// An object of the kind has the name.
+    NameTaken,
+    /// The record of the request id is not as the request read it: [`RequestId::earlier`].
+    IdUsed,
+}
+
+/// The conditions and the writes of a create, without the project's condition: the object, where
+/// none has its name, its operation if it has one, and the claim of its request id if it has one.
+///
+/// A create stays at least two conditions and two writes under the store's limits, the project's
+/// condition counted: room for a bound on what a project holds, checked and counted in the create.
+fn parts(
+    (key, value): (Key, Vec<u8>),
+    operation: Option<Write>,
+    claim: Option<(Condition, Write)>,
+) -> (Vec<Condition>, Vec<Write>) {
+    let mut conditions = vec![Condition::Absent { key: key.clone() }];
+    let mut writes = vec![Write::Put { key, value }];
+    writes.extend(operation);
+    if let Some((as_read, record)) = claim {
+        conditions.push(as_read);
+        writes.push(record);
+    }
+    (conditions, writes)
+}
+
+/// Makes `object` (its key and value) in the project `within`, with its `operation` and the
+/// `claim` of its request id ([`RequestId::claim`]), in one transaction. The revision it was made
+/// at. Every create in a project goes through here.
+pub(crate) async fn create_in(
+    st: &AppState,
+    within: &Resolved,
+    object: (Key, Vec<u8>),
+    operation: Option<Write>,
+    claim: Option<(Condition, Write)>,
+) -> Result<Result<u64, NotMade>, ApiError> {
+    let (conditions, writes) = parts(object, operation, claim);
+    match transact_within(st, within.clone(), conditions, writes).await? {
+        Ok(revision) => Ok(Ok(revision)),
+        // The claim first: when another attempt of the same request made the object, both fail.
+        Err(StoreError::ConditionFailed { failed }) => {
+            let id_used = failed.iter().any(|f| f.position == 1);
+            Ok(Err(if id_used {
+                NotMade::IdUsed
+            } else {
+                NotMade::NameTaken
+            }))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The record of a request id: what its create made (`T`), and the uid of the project it was made
+/// in. One without a uid, of an earlier version, is of no project that is there now.
+#[derive(Debug, Serialize, Deserialize)]
+struct Record<T> {
+    #[serde(flatten)]
+    made: T,
+    #[serde(default)]
+    project_uid: Option<Uuid>,
+}
+
+/// The request id of a create in a project, and what the request read at its record's key.
+#[derive(Debug)]
+pub(crate) struct RequestId {
+    pub(crate) key: Key,
+    project_uid: Uuid,
+    /// The revision of the record there; `None`: none, or not read yet.
+    revision: Option<u64>,
+}
+
+impl RequestId {
+    /// The id `id` of a create in `within`, its record under `ops/<segment>`: by project, so that
+    /// tenants cannot observe each other's request ids.
+    pub(crate) fn new(segment: &str, within: &Resolved, id: Uuid) -> Result<Self, ApiError> {
+        let id = id.hyphenated().to_string();
+        let mut segs = vec![segment];
+        segs.extend(within.of.segments());
+        segs.push(&id);
+        Ok(Self {
+            key: store_key("ops", &segs)?,
+            project_uid: within.uid,
+            revision: None,
+        })
+    }
+
+    /// The value of the record that says `made`.
+    pub(crate) fn record<T: Serialize>(&self, made: &T) -> Result<Vec<u8>, ApiError> {
+        Ok(serde_json::to_vec(&Record {
+            made,
+            project_uid: Some(self.project_uid),
+        })?)
+    }
+
+    /// The claim of the id for [`create_in`]: the record that says `made`, on the condition that
+    /// what is at its key is as read.
+    pub(crate) fn claim<T: Serialize>(&self, made: &T) -> Result<(Condition, Write), ApiError> {
+        let (key, value) = (self.key.clone(), self.record(made)?);
+        let as_read = match self.revision {
+            Some(revision) => Condition::Revision {
+                key: key.clone(),
+                revision,
+            },
+            None => Condition::Absent { key: key.clone() },
+        };
+        Ok((as_read, Write::Put { key, value }))
+    }
+
+    /// What an earlier create in this project made with the id, and its record's revision. `None`:
+    /// nothing; the record of an earlier project of the name, if there is one, is replaced by the
+    /// next [`RequestId::claim`].
+    pub(crate) async fn earlier<T: DeserializeOwned>(
+        &mut self,
+        st: &AppState,
+    ) -> Result<Option<(T, u64)>, ApiError> {
+        let read = st.seam.get(&self.key).await?;
+        self.revision = read.as_ref().map(|v| v.revision);
+        let Some(v) = read else { return Ok(None) };
+        let record: Record<T> = serde_json::from_slice(&v.value)?;
+        let ours = record.project_uid == Some(self.project_uid);
+        Ok(ours.then_some((record.made, v.revision)))
+    }
+}
+#[cfg(all(test, feature = "test-util"))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use serde_json::{Value, json};
+    use torngat_api::{Name, Scope};
+    use torngat_store::{MAX_CONDITIONS, MAX_OPERATIONS, Precondition, Prefix, Store};
+
+    use super::*;
+    use crate::tenancy::race_tests::{Meanwhile, change_state};
+    use crate::tenancy::resolve;
+
+    /// The largest create, with an operation and a request id, leaves two conditions and two
+    /// writes of a transaction free, its project's condition counted: room for a quota.
+    #[test]
+    fn the_largest_create_leaves_room_for_a_quota() {
+        let key = |n: &str| Key::new("ops", [n]).unwrap();
+        let put = |n| Write::Put {
+            key: key(n),
+            value: Vec::new(),
+        };
+        let claim = (Condition::Absent { key: key("c") }, put("c"));
+        let (conditions, writes) = parts((key("a"), Vec::new()), Some(put("b")), Some(claim));
+        assert_eq!((conditions.len(), writes.len()), (2, 3));
+        assert!(conditions.len() + 1 + 2 <= MAX_CONDITIONS);
+        assert!(writes.len() + 2 <= MAX_OPERATIONS);
+    }
+
+    /// A store with the project `acme/web`.
+    struct Env {
+        st: AppState,
+        store: Store,
+        web: Scope,
+        _dir: tempfile::TempDir,
+    }
+
+    /// The creates in a project, each by the code its handler runs once it has the project.
+    const KINDS: [&str; 5] = ["instance", "volume", "volume by id", "image", "network"];
+
+    impl Env {
+        async fn new() -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let store = crate::testing::open_store(dir.path()).await;
+            crate::testing::write_project(&store, "acme", "web").await;
+            Self {
+                st: crate::testing::state(&store, dir.path()),
+                store,
+                web: crate::handlers::project_scope("acme", "web").unwrap(),
+                _dir: dir,
+            }
+        }
+
+        /// Creates an object of `kind` in `within`, with a request id where it takes one.
+        async fn create(&self, kind: &str, within: Resolved) -> Result<(), ApiError> {
+            fn input<S>(spec: Value) -> crate::crud::Input<S>
+            where
+                S: DeserializeOwned + Serialize,
+            {
+                serde_json::from_value(json!({"spec": spec})).unwrap()
+            }
+            let st = &self.st;
+            let (n, id) = (Name::new("new").unwrap(), Uuid::now_v7());
+            let volume = json!({"volume_type": "fast", "size_gib": 1});
+            let sum = json!({"sha256": "0".repeat(64)});
+            let made = match kind {
+                "instance" => {
+                    let spec = json!({"vcpus": 1, "memory_mib": 512});
+                    let input = serde_json::from_value(json!({"spec": spec})).unwrap();
+                    let made = crate::handlers::create(st.clone(), within, n, input, Some(id));
+                    return made.await.map(drop);
+                }
+                "volume by id" => {
+                    let request = RequestId::new("volumerequests", &within, id).unwrap();
+                    let input = input(volume);
+                    let st = st.clone();
+                    let made = crate::storage::create_requested(st, within, n, input, request);
+                    return made.await.map(drop);
+                }
+                "volume" => crate::storage::VOLUMES
+                    .create_in::<torngat_api::storage::VolumeSpec, Value>(
+                        st,
+                        &within,
+                        (n, id),
+                        input(volume),
+                        None,
+                    )
+                    .await?
+                    .map(drop),
+                "image" => crate::images::IMAGES
+                    .create_in::<torngat_api::image::ImageSpec, Value>(
+                        st,
+                        &within,
+                        (n, id),
+                        input(json!({"source": {"checksum": sum}, "volume_type": "fast"})),
+                        None,
+                    )
+                    .await?
+                    .map(drop),
+                "network" => crate::networks::NETWORKS
+                    .create_in::<torngat_api::network::NetworkSpec, Value>(
+                        st,
+                        &within,
+                        (n, id),
+                        input(json!({"private": {"cidr": "10.0.0.0/24"}})),
+                        None,
+                    )
+                    .await?
+                    .map(drop),
+                other => panic!("{other}"),
+            };
+            made.map_err(|e| panic!("{kind}: {e:?}"))
+        }
+
+        /// The keys of every resource, operation and request record.
+        async fn stored(&self) -> Vec<String> {
+            let mut all = Vec::new();
+            for keyspace in ["compute", "storage", "images", "network", "ops"] {
+                let whole = Prefix::new(keyspace, []).unwrap();
+                let rows = self.store.list(&whole, None, 100).await.unwrap();
+                all.extend(rows.into_iter().map(|(k, _)| k.as_str().to_owned()));
+            }
+            all
+        }
+
+        /// Every create, sent with a project whose state changed (`change`) after the request read
+        /// it: its answer, and what is stored then.
+        async fn after(change: Meanwhile) -> Vec<(&'static str, String, Vec<String>)> {
+            let mut answers = Vec::new();
+            for kind in KINDS {
+                let e = Self::new().await;
+                let within = resolve(&e.st, &e.web).await.unwrap();
+                change_state(&e.st, &e.web, within.uid, change).await;
+                let answer = match e.create(kind, within).await {
+                    Ok(()) => "made".to_owned(),
+                    Err(refused) => format!("{refused:?}"),
+                };
+                answers.push((kind, answer, e.stored().await));
+                e.store.shutdown().await.unwrap();
+            }
+            answers
+        }
+    }
+
+    /// A create whose project's delete began, or ended, after the request read the project is
+    /// refused, and leaves nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_racing_a_delete_never_lands_in_a_deleted_project() {
+        for (change, want) in [
+            (
+                Meanwhile::DeleteBegan,
+                r#"FailedPrecondition("orgs/acme/projects/web is being deleted")"#,
+            ),
+            (Meanwhile::Deleted, r#"NotFound("orgs/acme/projects/web")"#),
+            (Meanwhile::Unreadable, "Unavailable"),
+        ] {
+            let want = KINDS.map(|kind| (kind, want.to_owned(), vec![]));
+            assert_eq!(Env::after(change).await, want, "{change:?}");
+        }
+    }
+
+    /// A create of a project that was deleted, and whose name another project got, after the
+    /// request read it, is not made in the new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_sent_to_the_old_project_does_not_land_in_the_new_one() {
+        let want = r#"Aborted("orgs/acme/projects/web changed: read it again")"#;
+        let want = KINDS.map(|kind| (kind, want.to_owned(), vec![]));
+        assert_eq!(Env::after(Meanwhile::MadeAgain).await, want);
+    }
+
+    /// A create that lost to a delete of its project which was then refused is made: the project
+    /// is the same one, active again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_that_lost_to_a_refused_delete_is_retried() {
+        for (kind, answer, stored) in Env::after(Meanwhile::PutBack).await {
+            let keys = match kind {
+                "instance" => 3,
+                "volume by id" => 2,
+                _ => 1,
+            };
+            assert_eq!((answer.as_str(), stored.len()), ("made", keys), "{kind}");
+        }
+    }
+
+    /// A record of an earlier project is replaced only as the request read it: one that another
+    /// create claimed since is that one's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_record_is_replaced_only_as_it_was_read() {
+        let e = Env::new().await;
+        let within = resolve(&e.st, &e.web).await.unwrap();
+        let id = Uuid::now_v7();
+        let mut request = RequestId::new("requests", &within, id).unwrap();
+        let object = || (Key::new("compute", ["x"]).unwrap(), Vec::new());
+        let make = async |r: &RequestId, made: &str| {
+            let claim = Some(r.claim(&json!({"made": made})).unwrap());
+            create_in(&e.st, &within, object(), None, claim).await
+        };
+        for old in [
+            json!({"made": "old"}),
+            json!({"made": "old", "project_uid": Uuid::now_v7()}),
+        ] {
+            let (key, any) = (request.key.clone(), Precondition::None);
+            let old = old.to_string().into_bytes();
+            e.store.put(key, old, any).await.unwrap();
+            assert_eq!(make(&request, "new").await.unwrap(), Err(NotMade::IdUsed));
+            assert_eq!(request.earlier::<Value>(&e.st).await.unwrap(), None);
+        }
+        // Another create of this project replaces it first.
+        let mut other = RequestId::new("requests", &within, id).unwrap();
+        other.earlier::<Value>(&e.st).await.unwrap();
+        make(&other, "other").await.unwrap().unwrap();
+        assert_eq!(make(&request, "new").await.unwrap(), Err(NotMade::IdUsed));
+        let (made, _) = request.earlier::<Value>(&e.st).await.unwrap().unwrap();
+        assert_eq!(made, json!({"made": "other"}));
+        e.store.shutdown().await.unwrap();
+    }
+}

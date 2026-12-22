@@ -40,8 +40,7 @@ compare-and-swap loses to a status the platform wrote, it reads the object again
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
-read and changed; no delete, no folder, and the creates of other objects do not check their project yet). In the
-keyspace `tenancy`:
+read and changed; no delete and no folder yet). In the keyspace `tenancy`:
 
 | Key | Holds |
 |---|---|
@@ -54,6 +53,17 @@ So a state key's revision names one object in one state, and a write in an organ
 conditioned on the revision the request read (`tenancy::resolve`, `transact_within`): it lands in that object while it is not
 being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
+
+**What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
+network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the condition
+that none has its name; its operation, if it has one; the record of its request id, if it has one; and the condition of
+`transact_within` on the project. So nothing is made in a project that does not exist, is being deleted, or is another one
+with the same name than the request saw. The record of a request id (`ops/requests/<project's path>/<id>` for instances,
+`ops/volumerequests/...` for volumes) holds the project's uid and counts for that project only: one of an earlier project
+of the name, or without a uid, is replaced by the create that uses the id. An id is used only by a create that made
+something. A create stays at least two conditions and two writes under the store's limits, room for quotas. An operation
+holds its project's uid: a create's from the project it was made in; a delete's read after the instance, whose revision
+then proves it. The scheduler makes volumes in a project on the condition of their owner's record, not of the project.
 
 ## Components
 
