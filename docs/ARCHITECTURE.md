@@ -1357,8 +1357,14 @@ On a node the sockets are `/run/torngat-controller/serve/seam.sock` and
 program's unit make (below), for the user `torngat-serving`; in the test form (`--seam-dir`, which
 the agent's child form passes) in directories the program makes itself, for its own user. The seam
 stops before the peer listener and the store (`the_seam_stops_before_the_peer_listener_and_the_store`).
-Until S2-6f
-the end of a membership and `member reset` leave the serving program's directory as it is. The test
+The end of a membership empties the serving program's directory too (S2-6f): once
+`torngat-controller-wipe.service` exited 0, the agent starts `torngat-controller-serve-wipe.service`
+(`torngatd serve-wipe`, `crates/torngatd/src/serve_wipe.rs`, as `torngat-serving`), which stops the
+serving program if it runs, refuses while the controller program's `member/` is there, and removes
+`tls/` and `uploads/`; the membership is `cleared` only once both exited 0, and either directory
+found without a member section at the agent's start has both run again. `torngatd member reset`
+starts the same unit once its controller half wiped. The controller's wipe also removes the
+`uploads/` a release before the serving program left in the controller program's directory. The test
 `crates/torngatd/tests/store_sides.rs` (below) maps the code onto this description. The rest is built
 in the pull requests of #144 step 2, each of which updates this section. Decided by the owner on #144: Q284
 to Q292, Q289 e (the names), Q309 to Q313, Q320 to Q325, Q330 to Q332, Q363, Q368, Q398 (where

@@ -30,6 +30,10 @@ PrivateDevices=yes
 PrivateTmp=yes
 PrivateNetwork=yes
 ProtectSystem=strict
+# /run read-only: ProtectSystem=strict alone does not keep it so, as ProtectProc=,
+# ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again (systemd
+# 257). Connecting to the agent's socket needs no writable mount.
+ReadOnlyPaths=/run
 ProtectHome=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes

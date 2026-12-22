@@ -208,6 +208,71 @@ impl Launch {
         running.send(&ToHalf::Start(Box::new(start)))?;
         Ok(running)
     }
+
+    /// Empties the serving program's directory of the node whose state directory is `data`, once
+    /// the controller half emptied the controller's (`member reset`, #144 S2-6f): on a node by the
+    /// unit the agent starts too, which stops that program first and runs as its user. What was
+    /// there and is gone: nothing is run when [`serving_left`] finds nothing.
+    pub(crate) fn empty_serving(&self, data: &Path) -> Res<Vec<PathBuf>> {
+        let left = serving_left(data)?;
+        if left.is_empty() {
+            return Ok(left);
+        }
+        let mut c = match self {
+            Self::Systemd => {
+                let mut c = std::process::Command::new("/usr/bin/systemctl");
+                c.args(["start", crate::agent_side::SERVE_WIPE_UNIT]);
+                c
+            }
+            Self::Child { exe, data } => {
+                let mut c = std::process::Command::new(exe);
+                c.args(["serve-wipe", "--data"])
+                    .arg(crate::agent_side::serving_dir(data));
+                c
+            }
+            #[cfg(test)]
+            Self::Thread(_) => {
+                let cdata = crate::controller_dir(data)?;
+                crate::serve_wipe::wipe(&crate::agent_side::serving_dir(&cdata))?;
+                return Ok(left);
+            }
+        };
+        let status = c.stdin(std::process::Stdio::null()).status()?;
+        if !status.success() {
+            return Err(not_emptied(&status.to_string(), &serving_left(data)?).into());
+        }
+        Ok(left)
+    }
+}
+
+/// What a membership left in the serving program's directory of the node whose state directory is
+/// `data` ([`crate::serve_wipe::left`]): looked at by name, nothing opened.
+pub(crate) fn serving_left(data: &Path) -> Res<Vec<PathBuf>> {
+    let cdata = crate::controller_dir(data)?;
+    Ok(crate::serve_wipe::left(&crate::agent_side::serving_dir(
+        &cdata,
+    )))
+}
+
+/// What a reset says when the serving program's wipe failed (`status`) with `left` there still. With
+/// nothing left the reset run again would find nothing to do: the wipe failed after its removals
+/// (its sync, say), and the agent's start has both wipes run again.
+fn not_emptied(status: &str, left: &[PathBuf]) -> String {
+    let unit = crate::agent_side::SERVE_WIPE_UNIT;
+    if left.is_empty() {
+        return format!(
+            "the wipe of the serving program's directory failed ({status}), but nothing is left \
+             there and the rest of the reset is done. `journalctl -u {unit}` says why it failed; \
+             start the agent, which has the wipe run again: `systemctl unmask --runtime \
+             torngatd`, then `systemctl start torngatd`"
+        );
+    }
+    let left: Vec<_> = left.iter().map(|p| p.display().to_string()).collect();
+    format!(
+        "the serving program's directory is not emptied ({status}): it still holds {}. Look at \
+         `journalctl -u {unit}`, then run `torngatd member reset` again",
+        left.join(" and ")
+    )
 }
 
 /// The uid of the controller's user in `passwd`; refused on a base image without it.
@@ -696,6 +761,22 @@ mod tests {
             controller_uid("torngat-controller:x:997:996::/:/usr/sbin/nologin\n").unwrap(),
             997
         );
+    }
+
+    /// #144 S2-6f: a serving wipe that failed with something left names it and has the reset run
+    /// again; one that failed with nothing left does neither (that reset would find nothing to
+    /// do), and has the agent started.
+    #[test]
+    fn a_failed_serving_wipe_says_what_to_do_next() {
+        let again = "run `torngatd member reset` again";
+        let start = "`systemctl start torngatd`";
+        let left = not_emptied("exit status: 1", &["/s/tls".into(), "/s/uploads".into()]);
+        assert!(left.contains("/s/tls and /s/uploads"), "{left}");
+        assert!(left.contains(again) && !left.contains(start), "{left}");
+        let empty = not_emptied("exit status: 1", &[]);
+        assert!(empty.contains("nothing is left there"), "{empty}");
+        assert!(empty.contains(start) && !empty.contains(again), "{empty}");
+        assert!(!empty.contains("still holds"), "{empty}");
     }
 
     /// R-o2: while any process of the controller's user runs (its real, effective, saved or file
