@@ -26,6 +26,18 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Operations are kept with their project (breaking)
+
+- An operation now says its own name (`name`), when it began and ended (`create_time`, `end_time`), and the
+  `request_id` of the create that made it, if it had one. Its address, `/v1/operations/{id}`, is the same.
+- No migration: an operation recorded before the update can no longer be read (`404`). Its record stays in the store,
+  unused. An instance that was being created or deleted during the update still finishes. Until then, a second
+  delete of an instance already `deleting` answers `404` for its operation; the first delete goes on.
+- Update all controllers together: a controller of the earlier version does not find the new operations, nor this one
+  the earlier ones.
+- Deleting an instance records its operation, and cancels a create still in progress, in the same write as the delete
+  itself. A delete that is refused changes nothing: the create goes on.
+
 ## The log names the administrator key that changed a node
 
 - These log lines of the API say which administrator key made the change, `by_name=`, the key's name in

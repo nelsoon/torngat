@@ -21,7 +21,7 @@ use super::super::{
     read_nodes, schedule_once, store_outcome, tally,
 };
 use super::*;
-use crate::node_index::tests::{caller, ikey, instance, n, node_uid, store};
+use crate::node_index::tests::{caller, ikey, instance, n, node_uid, okey, store};
 use crate::{Controller, keys};
 
 /// `ctl`'s store with the store's own bounds, for the test's own writes and reads: a test gives
@@ -2094,7 +2094,7 @@ fn due(name: &str, op: Uuid) -> Vec<u8> {
 /// Whether instance `name`'s operation `op` is done and its link cleared.
 async fn completed(ctl: &Controller, name: &str, op: Uuid) -> bool {
     let link = get(ctl, name).await.status.pending_operation;
-    let record = plain(ctl).get(&keys::operation(op).unwrap()).await.unwrap();
+    let record = plain(ctl).get(&okey(op)).await.unwrap();
     let done = record.is_some_and(|v| {
         serde_json::from_slice::<torngat_api::operation::Operation>(&v.value)
             .unwrap()
@@ -2243,7 +2243,7 @@ async fn a_corrupt_operation_record_does_not_stop_the_other_completions() {
     for (name, op) in &ops {
         put_instance(&ctl, name, due(name, *op)).await;
     }
-    let corrupt = keys::operation(ops[0].1).unwrap();
+    let corrupt = okey(ops[0].1);
     ctl.store
         .put(corrupt.clone(), b"{\"id\": 7".to_vec(), Precondition::None)
         .await

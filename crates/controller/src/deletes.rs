@@ -20,7 +20,6 @@
 //! finishes what the last one did not.
 
 use torngat_api::compute::{Instance, InstancePhase};
-use torngat_api::operation::Operation;
 use torngat_seam::Seam;
 use torngat_store::{Precondition, StoreError};
 
@@ -109,24 +108,16 @@ async fn finish_one(
     let op = inst.status.pending_operation;
     let decided = confirmed(inst, nodes)
         || match op {
-            Some(id) => ops::is_done(seam, id).await?,
+            Some(id) => ops::is_done(seam, &inst.metadata.scope, id).await?,
             None => false,
         };
     if !decided {
         return Ok(false);
     }
-    if let Some(id) = op {
-        let op = Operation {
-            id,
-            target: ops::target(inst),
-            done: true,
-            error: None,
-            message: None,
-            project_uid: None,
-        };
-        if !ops::finish(seam, op).await? {
-            return Ok(false);
-        }
+    if let Some(id) = op
+        && !ops::finish(seam, inst, id).await?
+    {
+        return Ok(false);
     }
     match seam.delete(key, Precondition::Revision(revision)).await {
         Ok(_) => Ok(true),
@@ -144,13 +135,15 @@ mod tests {
 
     use serde_json::{Value, json};
     use tempfile::TempDir;
+    use time::OffsetDateTime;
+    use torngat_api::operation::Operation;
     use torngat_store::testnet::TestNet;
     use torngat_store::{Store, default_config};
     use uuid::Uuid;
 
     use super::*;
     use crate::Controller;
-    use crate::node_index::tests::{ikey, instance, store};
+    use crate::node_index::tests::{ikey, instance, okey, projects, store};
 
     fn ctl(store: &Store) -> Controller {
         Controller::new(
@@ -188,7 +181,7 @@ mod tests {
     }
 
     async fn op_done(store: &Store, op: Uuid) -> bool {
-        match store.get(&keys::operation(op).unwrap()).await.unwrap() {
+        match store.get(&okey(op)).await.unwrap() {
             Some(v) => serde_json::from_slice::<Operation>(&v.value).unwrap().done,
             None => false,
         }
@@ -400,11 +393,7 @@ mod tests {
         let ctl = ctl(&store);
         let (bad, good) = (Uuid::now_v7(), Uuid::now_v7());
         store
-            .put(
-                keys::operation(bad).unwrap(),
-                b"not an operation".to_vec(),
-                Precondition::None,
-            )
+            .put(okey(bad), b"not an operation".to_vec(), Precondition::None)
             .await
             .unwrap();
         // `a` is read before `b`.
@@ -444,18 +433,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let pending = |done: bool| Operation {
-            id: op,
-            target: "orgs/acme/projects/web/instances/a".into(),
-            done,
-            error: None,
-            message: None,
-            project_uid: None,
-        };
+        let target = "orgs/acme/projects/web/instances/a".into();
+        let now = OffsetDateTime::now_utc();
+        let pending = Operation::in_project(&projects()[0], None, op, target, now);
         store
             .put(
-                keys::operation(op).unwrap(),
-                serde_json::to_vec(&pending(false)).unwrap(),
+                okey(op),
+                serde_json::to_vec(&pending).unwrap(),
                 Precondition::None,
             )
             .await
@@ -467,8 +451,8 @@ mod tests {
         );
         store
             .put(
-                keys::operation(op).unwrap(),
-                serde_json::to_vec(&pending(true)).unwrap(),
+                okey(op),
+                serde_json::to_vec(&pending.ended(None, now)).unwrap(),
                 Precondition::None,
             )
             .await

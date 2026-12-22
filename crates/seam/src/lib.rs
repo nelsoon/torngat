@@ -77,7 +77,7 @@ use torngat_members::cleared::Mark;
 use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_store::{
-    GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, Rows, Store,
+    GroupView, Key, KeyError, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, Rows, Store,
     StoreError, Transaction, TypeConfig, Unconfirmed, Versioned,
 };
 use uuid::Uuid;
@@ -91,6 +91,16 @@ pub use operations::{
     TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
 };
 pub use watch::Watch;
+
+/// Where the operation `id` ([`torngat_api::Operation`]) is stored: under its owner `scope`, a
+/// project or the platform. The API and the controller both take the key from here.
+pub fn operation_key(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
+    let id = id.hyphenated().to_string();
+    let mut segs = vec!["operations"];
+    segs.extend(scope.segments());
+    segs.push(&id);
+    Key::new("ops", segs)
+}
 
 /// Who calls the controller program through a seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

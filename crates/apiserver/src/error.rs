@@ -109,7 +109,9 @@ impl From<StoreError> for ApiError {
             StoreError::NotLeader { .. } | StoreError::Closed | StoreError::Unavailable => {
                 ApiError::Unavailable
             }
-            StoreError::ValueTooLarge => ApiError::InvalidArgument("object too large".into()),
+            StoreError::ValueTooLarge | StoreError::TransactionTooLarge => {
+                ApiError::InvalidArgument("object too large".into())
+            }
             StoreError::PreconditionFailed { .. } => {
                 ApiError::Aborted("the object changed; re-read it and retry".into())
             }

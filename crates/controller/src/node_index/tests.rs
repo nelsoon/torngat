@@ -143,7 +143,7 @@ pub(crate) fn n(s: &str) -> Name {
 /// Nodes the histories name; `n4` has no record, `n5` nothing at all.
 const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 
-fn projects() -> Vec<Scope> {
+pub(crate) fn projects() -> Vec<Scope> {
     vec![
         Scope::Project {
             org: n("acme"),
@@ -935,6 +935,11 @@ pub(crate) fn ikey(name: &str) -> Key {
     keys::instance(&projects()[0], &n(name)).unwrap()
 }
 
+/// The key of the operation `id` of [`instance`]'s project.
+pub(crate) fn okey(id: Uuid) -> Key {
+    keys::operation(&projects()[0], id).unwrap()
+}
+
 /// Whether the watch was woken (the index applies and wakes before it answers a sync).
 async fn woken(w: &mut NodeWatch) -> bool {
     let r = tokio::time::timeout(Duration::from_millis(1), w.changed()).await;
@@ -984,9 +989,7 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
     put(nkey, serde_json::to_vec(&net).unwrap()).await.unwrap();
     expect(&mut w, [false, true, false], "a network of n2's instance").await;
     // Nothing that reaches a node.
-    put(keys::operation(Uuid::now_v7()).unwrap(), b"{}".to_vec())
-        .await
-        .unwrap();
+    put(okey(Uuid::now_v7()), b"{}".to_vec()).await.unwrap();
     expect(&mut w, [false, false, false], "an operation").await;
     store.delete(ikey("a"), Precondition::None).await.unwrap();
     expect(&mut w, [false, true, false], "deleted from n2").await;
