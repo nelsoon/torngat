@@ -2,9 +2,10 @@
 //! ([`ClientKey`]) must be one of the administrator keys the store keeps ([`crate::admin_keys`]):
 //! refused from a list at most a second old, taken only after a read of the store.
 //!
-//! Every request is authenticated before it is served; then it is served here or, on a controller
-//! that does not lead, the administrator is sent to the leader ([`require_admin`],
-//! [`crate::routes`]). On a listener that limits refusals (the network
+//! Every request passes [`gate`], in three steps: limits and placement, authentication, which gives
+//! the caller as a [`Principal`], and authorization, by the permission its route names. Then it is
+//! served here or, on a controller that does not lead, the administrator is sent to the leader
+//! ([`crate::routes`]). On a listener that limits refusals (the network
 //! one: [`crate::Listener::Network`]), a caller whose address had [`MAX_REFUSALS`] requests refused
 //! within [`REFUSAL_WINDOW`] is answered `429` without its credentials being looked at, until the
 //! window has passed, and an address has at most [`MAX_CHECKS_IN_FLIGHT`] requests whose key is
@@ -17,15 +18,17 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::extract::{MatchedPath, Request, State};
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::RequestExt;
+use axum::extract::{MatchedPath, Path, Request, State};
+use axum::http::{Extensions, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use torngat_iam::{Decision, Principal};
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
-use crate::routes::{self, Place};
-use crate::{ApiError, Gate};
+use crate::routes::{self, Access, Place};
+use crate::{ApiError, AppState, Gate};
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -282,14 +285,16 @@ pub(crate) struct Limited {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientKey(pub Option<AdminFingerprint>);
 
-/// Authenticates every request, then serves it here or sends it to the leader.
+/// The API's gate, which every request passes before its handler and before its body is read:
+/// limits and placement ([`admit`]), authentication ([`authenticate`]), authorization
+/// ([`authorize`]); then the request is served here or sent to the leader. In detail:
 ///
 /// 1. On a listener that limits refusals, a caller whose count is full is answered `429` first;
 ///    the others are admitted to their key check just before it, within their address's checks
 ///    in flight ([`RefusalLimit::admit`]), and a refusal is counted as their check ends (#157).
 /// 2. Where its route is served ([`routes::place`]) decides how the caller's key is checked
 ///    ([`key_check`]): on the controller that leads, and for anything served off the leader but
-///    the version, against [`crate::admin_keys::KeyCache::holds`] (a key removed is refused from
+///    the version, against [`crate::admin_keys::KeyCache::name_of`] (a key removed is refused from
 ///    the commit of its removal); on any other controller, when the request is only sent on, told
 ///    that the leader's address is not known or that there is none (a leader known whose address
 ///    this replica does not hold, or a member without the services that takes itself for the
@@ -306,33 +311,86 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    a request that matched no route; [`routes::wants_on`],
 ///    [`torngat_members::leader::Follow::under`]; Q121): it looks at no key and counts no
 ///    refusal. A caller refused here gets `401` and learns nothing more: no address, no
-///    controller named.
-/// 3. Then it is served here or, for the administrator on a controller that does not lead, sent
+///    controller named. The caller let through is a [`Principal`], which the handlers read; the
+///    raw [`ClientKey`] is taken off the request.
+/// 3. What the route asks of its caller ([`crate::routes::Access`]) is decided by the gate's
+///    [`torngat_iam::Evaluator`], from the principal, the permission and the scope in the path,
+///    also on a controller that then sends the request on. In this version it allows every
+///    principal ([`torngat_iam::AllowEvery`]).
+/// 4. Then it is served here or, for the administrator on a controller that does not lead, sent
 ///    `307` to the same path and query on the leader's API, before the body is read (the client
 ///    proves its key there again; nothing is done here, nothing is written for the leader), or
 ///    answered `503` with `Retry-After` when no leader is known; in both cases the body is read
 ///    and dropped after the answer, within bounds ([`drain`]), so that a client still sending a
 ///    large one gets the answer.
-pub async fn require_admin(
+pub async fn gate(
     State(gate): State<Gate>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
     let state = &gate.state;
+    let admitted = admit(&gate, req.method(), req.extensions()).await?;
+    let place = admitted.place;
+    // The raw key goes no further than this: a handler reads the principal.
+    // No header is read: a bearer token is not a credential.
+    let presented = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
+    let principal = authenticate(state, presented, admitted.check, admitted.in_check).await?;
+    let unreadable = authorize(&gate, admitted.route, &principal, &mut req).await?;
+    if let Err(e) = read_params(req.uri(), state.cluster) {
+        drain(req.into_body());
+        return Err(e);
+    }
+    match place {
+        Place::Here => {
+            if let Some(answer) = unreadable {
+                return Ok(answer);
+            }
+            req.extensions_mut().insert(principal);
+            Ok(next.run(req).await)
+        }
+        Place::Redirect(leader) => {
+            let answer = redirect(leader, req.uri());
+            drain(req.into_body());
+            answer
+        }
+        Place::NoLeader => {
+            drain(req.into_body());
+            Err(ApiError::NoLeader)
+        }
+    }
+}
+
+/// What the gate's first step ([`admit`]) found of a request.
+struct Admitted<'g> {
+    /// Its route: `None` for an unknown path or method.
+    route: Option<&'g routes::Route>,
+    /// Where it is served.
+    place: Place,
+    /// How its caller's key is checked.
+    check: KeyCheck,
+    /// Its place among its address's key checks, on a listener that limits refusals.
+    in_check: Option<Check>,
+}
+
+/// The gate's first step ([`gate`]): the limits of the caller's address, where the request is
+/// served, and a copy of the keys that will do. The caller's key is not looked at.
+async fn admit<'g>(
+    gate: &'g Gate,
+    method: &Method,
+    extensions: &Extensions,
+) -> Result<Admitted<'g>, ApiError> {
+    let state = &gate.state;
     // Only on a listener that limits refusals: checked first; the request admitted to its check
     // once the copy has caught up (below), before the caller's key is looked at.
-    let limited = req.extensions().get::<Limited>();
+    let limited = extensions.get::<Limited>();
     if limited.is_some_and(|l| l.limit.full(l.source, Instant::now())) {
         return Err(ApiError::TooManyRefusals);
     }
     let leading = state.leader.leading();
-    let route = req
-        .extensions()
+    let route = extensions
         .get::<MatchedPath>()
-        .and_then(|p| gate.table.find(req.method(), p.as_str()));
+        .and_then(|p| gate.table.find(method, p.as_str()));
     let place = routes::place_on(state.runs, route, &leading);
-    // No header is read: a bearer token is not a credential.
-    let presented = req.extensions().get::<ClientKey>().and_then(|k| k.0);
     let check = key_check_on(state.runs, route, place, &leading);
     // Only a copy that follows the leader closely answers (Q102 a): one behind catches up first,
     // or answers every request `503`, a caller without a certificate included. It looked at no
@@ -352,47 +410,83 @@ pub async fn require_admin(
     let in_check = limited
         .map(|l| l.limit.admit(l.source, Instant::now()))
         .transpose()?;
+    Ok(Admitted {
+        route,
+        place,
+        check,
+        in_check,
+    })
+}
+
+/// The gate's second step ([`gate`]): who calls, from the key the connection proved
+/// (`presented`), checked as `check` says. A refusal is counted as the check (`in_check`) ends.
+async fn authenticate(
+    state: &AppState,
+    presented: Option<AdminFingerprint>,
+    check: KeyCheck,
+    in_check: Option<Check>,
+) -> Result<Principal, ApiError> {
     // A key not in the list read at most a second ago is refused from it; one in it is confirmed
     // by a read now (of the store, or of this replica's copy). A key that cannot be checked now
     // (the store, or the copy, does not answer; or the copy holds no keys yet) is no failed
     // authentication (#442, Q370 a, Q380 b): its check ends and nothing is counted, so an
     // administrator retrying against a controller that cannot read is not held back. Any other
     // failure counts, as a refusal does. A request cancelled meanwhile counts nothing (#157).
-    let checked = match presented {
-        None => Ok(false),
-        Some(fp) => match check {
-            KeyCheck::Current => state.admin_keys.holds(&state.seam, &fp).await,
-            KeyCheck::ThisCopy => state.admin_keys.held_here(&state.seam, &fp).await,
+    let refusal = match presented {
+        None => ApiError::Unauthenticated,
+        Some(fingerprint) => {
+            let named = match check {
+                KeyCheck::Current => state.admin_keys.name_of(&state.seam, &fingerprint).await,
+                KeyCheck::ThisCopy => state.admin_keys.held_here(&state.seam, &fingerprint).await,
+            };
+            match named.map_err(unchecked) {
+                Ok(Some(name)) => return Ok(Principal::AdminKey { name, fingerprint }),
+                Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => return Err(e),
+                Ok(None) => ApiError::Unauthenticated,
+                Err(e) => e,
+            }
         }
-        .map_err(unchecked),
     };
-    let refusal = match checked {
-        Ok(true) => None,
-        Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => return Err(e),
-        Ok(false) => Some(ApiError::Unauthenticated),
-        Err(e) => Some(e),
+    if let Some(c) = in_check {
+        c.refused(Instant::now());
+    }
+    Err(refusal)
+}
+
+/// The gate's third step ([`gate`]): whether `principal` may make this request, by what its route
+/// asks ([`Access`]) and the gate's evaluator. Only `Ok(Decision::Allow)` lets it go on: a denial
+/// is `403`, an evaluation that failed `503`. A request that matched no route needs nothing: no
+/// handler is there, and it is answered `404` or `405`.
+///
+/// `Some` for a path parameter that does not decode, so whose scope cannot be told: nothing was
+/// decided, and this answer (the one every handler's own reading of it gives) stands in for the
+/// handler's.
+async fn authorize(
+    gate: &Gate,
+    route: Option<&routes::Route>,
+    principal: &Principal,
+    req: &mut Request,
+) -> Result<Option<Response>, ApiError> {
+    let needs = match route.map(|r| r.access) {
+        None | Some(Access::AnyCaller) => return Ok(None),
+        Some(Access::Needs(needs)) => needs,
     };
-    if let Some(e) = refusal {
-        if let Some(c) = in_check {
-            c.refused(Instant::now());
-        }
-        return Err(e);
-    }
-    drop(in_check);
-    if let Err(e) = read_params(req.uri(), state.cluster) {
-        drain(req.into_body());
-        return Err(e);
-    }
-    match place {
-        Place::Here => Ok(next.run(req).await),
-        Place::Redirect(leader) => {
-            let answer = redirect(leader, req.uri());
-            drain(req.into_body());
-            answer
-        }
-        Place::NoLeader => {
-            drain(req.into_body());
-            Err(ApiError::NoLeader)
+    let params = match req.extract_parts::<Path<Vec<(String, String)>>>().await {
+        Ok(Path(params)) => params,
+        Err(e) => return Ok(Some(e.into_response())),
+    };
+    let (permission, scope) = needs
+        .of(&params)
+        .ok_or_else(|| ApiError::Internal(format!("{}: no scope in its path", needs.permission)))?;
+    match gate.evaluator.decide(principal, permission, scope) {
+        Ok(Decision::Allow) => Ok(None),
+        Ok(Decision::Deny) => Err(ApiError::PermissionDenied {
+            permission,
+            resource: scope.to_string(),
+        }),
+        Err(e) => {
+            tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
+            Err(ApiError::PermissionUnchecked)
         }
     }
 }
@@ -501,7 +595,7 @@ fn drain(body: axum::body::Body) {
 /// How a caller's key is checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyCheck {
-    /// Against the store now ([`crate::admin_keys::KeyCache::holds`]).
+    /// Against the store now ([`crate::admin_keys::KeyCache::name_of`]).
     Current,
     /// Against this replica's applied copy ([`crate::admin_keys::KeyCache::held_here`]).
     ThisCopy,
@@ -516,7 +610,7 @@ enum KeyCheck {
 /// (this server's own, which the keys guard nothing of). Anything else served off the leader
 /// (reads from a controller's own copy, 8d) needs the current check. With no leader known, the
 /// gate makes no copy check on a route that does not accept a slightly-old read
-/// ([`require_admin`], Q121); R3, which serves such a route off the leader, must make its check a
+/// ([`gate`], Q121); R3, which serves such a route off the leader, must make its check a
 /// copy check for that allowance to apply.
 fn key_check(route: Option<&routes::Route>, place: Place, leading: &Leading) -> KeyCheck {
     if *leading == Leading::Me {
@@ -583,6 +677,7 @@ mod tests {
             verb: Verb::Get,
             path: "/v1/x",
             group,
+            access: Access::AnyCaller,
         };
         let groups = [
             Group::Writes,
@@ -1527,5 +1622,368 @@ mod tests {
         let check = admit(t1 + SWEEP_EVERY);
         assert_eq!(check.bucket, Bucket::Own(x));
         assert_eq!(len(&l), 1);
+    }
+
+    /// The gate's third step, and what handlers get of the second.
+    #[cfg(feature = "test-util")]
+    mod authorization {
+        #![allow(clippy::unwrap_used)]
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::body::{Body, Bytes, to_bytes};
+        use axum::routing::on;
+        use serde_json::Value;
+        use torngat_iam::{AllowEvery, EvaluationError, Evaluator, Permission, Scope};
+        use tower::ServiceExt as _;
+
+        use super::*;
+
+        /// Refuses everything, or cannot decide.
+        #[derive(Debug, Clone, Copy)]
+        enum Refuses {
+            Denies,
+            Fails,
+        }
+
+        impl Evaluator for Refuses {
+            fn decide(
+                &self,
+                _: &Principal,
+                _: Permission,
+                _: Scope<'_>,
+            ) -> Result<Decision, EvaluationError> {
+                match self {
+                    Self::Denies => Ok(Decision::Deny),
+                    Self::Fails => Err(EvaluationError("a detail for the log".into())),
+                }
+            }
+        }
+
+        /// Allows everything, and keeps what it was asked.
+        #[derive(Debug, Default)]
+        struct Records(Mutex<Vec<String>>);
+
+        impl Evaluator for Records {
+            fn decide(
+                &self,
+                principal: &Principal,
+                permission: Permission,
+                scope: Scope<'_>,
+            ) -> Result<Decision, EvaluationError> {
+                let asked = format!("{} {permission} {scope}", principal.name());
+                self.0.lock().unwrap().push(asked);
+                Ok(Decision::Allow)
+            }
+        }
+
+        struct Env {
+            state: AppState,
+            store: torngat_store::Store,
+            _dir: tempfile::TempDir,
+        }
+
+        async fn env() -> Env {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::testing::open_store(dir.path()).await;
+            Env {
+                state: crate::testing::state(&store, dir.path()),
+                store,
+                _dir: dir,
+            }
+        }
+
+        impl Env {
+            fn app(&self, evaluator: impl Evaluator + 'static) -> axum::Router {
+                crate::router_with(self.state.clone(), Arc::new(evaluator))
+            }
+        }
+
+        fn request(method: Method, uri: &str, body: Body) -> Request {
+            let r = Request::builder().method(method).uri(uri);
+            r.header(header::CONTENT_TYPE, "application/json")
+                .extension(crate::testing::admin())
+                .body(body)
+                .unwrap()
+        }
+
+        /// The answer to `req`: its status and headers, and its body.
+        async fn send(app: &axum::Router, req: Request) -> (Response<()>, Bytes) {
+            let (parts, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+            let body = to_bytes(body, usize::MAX).await.unwrap();
+            (Response::from_parts(parts, ()), body)
+        }
+
+        /// `answer` is a refusal of `evaluator`: `403`, or `503` to try again, with no word of why
+        /// it could not decide.
+        fn assert_refused(evaluator: Refuses, answer: &(Response<()>, Bytes), what: &str) {
+            let (head, body) = answer;
+            let error = serde_json::from_slice::<Value>(body).unwrap_or_default();
+            let (status, text) = match evaluator {
+                Refuses::Denies => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
+                Refuses::Fails => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
+            };
+            assert_eq!(head.status(), status, "{what}: {error}");
+            assert_eq!(error["error"]["status"], text, "{what}");
+            let retry = head.headers().get(header::RETRY_AFTER);
+            assert_eq!(retry.is_some(), matches!(evaluator, Refuses::Fails));
+            assert!(head.headers().get(header::LOCATION).is_none(), "{what}");
+            assert!(!error.to_string().contains("a detail for the log"));
+        }
+
+        /// N1: a caller without the permission, or whose permission cannot be evaluated, is
+        /// answered before the handler runs and before a byte of the body is read; the control:
+        /// the same request allowed reads it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_caller_s_body_is_not_read() {
+            let e = env().await;
+            let uri = "/v1/platform/volumeTypes?volume_type_id=t1";
+            let read = Arc::new(AtomicBool::new(false));
+            let body = || {
+                let read = read.clone();
+                Body::from_stream(futures_util::stream::once(async move {
+                    read.store(true, Ordering::SeqCst);
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"{}"))
+                }))
+            };
+            let (_, writes) = e.store.op_counts();
+            for evaluator in [Refuses::Denies, Refuses::Fails] {
+                let answer = send(&e.app(evaluator), request(Method::POST, uri, body())).await;
+                assert_refused(evaluator, &answer, uri);
+                assert!(
+                    !read.load(Ordering::SeqCst),
+                    "{evaluator:?}: the body was read"
+                );
+            }
+            assert_eq!(e.store.op_counts().1, writes, "nothing written");
+            let answer = send(&e.app(AllowEvery), request(Method::POST, uri, body())).await;
+            assert!(read.load(Ordering::SeqCst), "{answer:?}");
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// Every route that names a permission is refused when the evaluator denies it, and when
+        /// it cannot decide: never served. The version, which names none, is answered.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_evaluator_error_refuses() {
+            let e = env().await;
+            for evaluator in [Refuses::Denies, Refuses::Fails] {
+                let app = e.app(evaluator);
+                for r in routes::table().routes() {
+                    let uri = r.path.replace(['{', '}'], "");
+                    let answer = send(&app, request(r.verb.method(), &uri, Body::empty())).await;
+                    if r.access == Access::AnyCaller {
+                        assert_eq!(answer.0.status(), StatusCode::OK, "{r:?}");
+                    } else {
+                        assert_refused(evaluator, &answer, &format!("{r:?}"));
+                    }
+                }
+            }
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// A denial names the permission and the scope, from the route and the path; a caller who
+        /// is not authenticated is refused as before, and learns neither.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_denial_names_the_permission_and_the_scope() {
+            let e = env().await;
+            let app = e.app(Refuses::Denies);
+            let uri = "/v1/orgs/acme/projects/web/instances";
+            let (_, body) = send(&app, request(Method::GET, uri, Body::empty())).await;
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body["error"]["message"],
+                "compute.instances.list is not granted on orgs/acme/projects/web"
+            );
+            let mut req = request(Method::GET, uri, Body::empty());
+            req.extensions_mut().insert(ClientKey(None));
+            let (head, body) = send(&app, req).await;
+            assert_eq!(head.status(), StatusCode::UNAUTHORIZED);
+            assert!(!String::from_utf8_lossy(&body).contains("compute"));
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// A member that does not serve the request authorizes it too, with the name its own copy
+        /// gives the key: a caller refused is told so, and nothing of the leader.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_member_that_does_not_serve_refuses_too() {
+            struct Answers;
+            impl torngat_members::leader::ReadIndexed for Answers {
+                fn apply_read_index(
+                    &self,
+                    _: tokio::time::Instant,
+                ) -> std::pin::Pin<
+                    Box<
+                        dyn Future<Output = Result<u64, torngat_members::leader::ReadIndexError>>
+                            + Send
+                            + '_,
+                    >,
+                > {
+                    Box::pin(async { Ok(1) })
+                }
+            }
+            let mut e = env().await;
+            e.state.runs = crate::Runs::NoServices;
+            assert!(e.state.current.read_from(Arc::new(Answers)));
+            let get = || request(Method::GET, "/v1/platform/nodes", Body::empty());
+            let answer = send(&e.app(Refuses::Denies), get()).await;
+            assert_refused(Refuses::Denies, &answer, "off the leader");
+            let records = Arc::new(Records::default());
+            let app = crate::router_with(e.state.clone(), records.clone());
+            let (head, _) = send(&app, get()).await;
+            assert_eq!(head.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let asked = records.0.lock().unwrap().clone();
+            assert_eq!(asked, ["test platform.nodes.list platform"]);
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// What the evaluator is asked: the principal by its key's name in the store, the
+        /// permission of the method asked for (a custom method by its suffix, decoded as the
+        /// handler gets it), the scope as the path has it. Nothing for the version, or for a
+        /// request that matched no route.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_evaluator_is_asked_what_the_request_needs() {
+            const VOLUMES: &str = "/v1/orgs/a/projects/b/volumes";
+            let e = env().await;
+            let records = Arc::new(Records::default());
+            let app = crate::router_with(e.state.clone(), records.clone());
+            let node = |method: &str| format!("/v1/platform/nodes/n{method}");
+            let member = |method: &str| format!("/v1/platform/members/n{method}");
+            for (method, uri, asked) in [
+                (
+                    Method::GET,
+                    format!("{VOLUMES}/v"),
+                    "storage.volumes.get orgs/a/projects/b",
+                ),
+                (
+                    Method::HEAD,
+                    VOLUMES.into(),
+                    "storage.volumes.list orgs/a/projects/b",
+                ),
+                (
+                    Method::GET,
+                    "/v1/orgs/A%20x/projects/b/volumes".into(),
+                    "storage.volumes.list orgs/A x/projects/b",
+                ),
+                (
+                    Method::GET,
+                    "/v1/operations/7".into(),
+                    "ops.operations.get operations/7",
+                ),
+                (
+                    Method::POST,
+                    node(":renewalToken"),
+                    "platform.nodes.createRenewalToken platform",
+                ),
+                (
+                    Method::POST,
+                    node(":forceRemoveRole"),
+                    "platform.nodes.forceRemoveRole platform",
+                ),
+                (
+                    Method::POST,
+                    node("%3AforceRemoveRol%65"),
+                    "platform.nodes.forceRemoveRole platform",
+                ),
+                (
+                    Method::POST,
+                    node(":withdrawForce"),
+                    "platform.nodes.withdrawForce platform",
+                ),
+                (
+                    Method::POST,
+                    member(":renew"),
+                    "platform.members.renew platform",
+                ),
+                (
+                    Method::POST,
+                    member(":forget"),
+                    "platform.members.forget platform",
+                ),
+                (Method::GET, "/v1/version".into(), ""),
+                (Method::GET, "/v1/nothing".into(), ""),
+                (Method::PUT, "/v1/platform/nodes".into(), ""),
+            ] {
+                send(&app, request(method, &uri, Body::empty())).await;
+                let got = std::mem::take(&mut *records.0.lock().unwrap());
+                let want = if asked.is_empty() {
+                    vec![]
+                } else {
+                    vec![format!("test {asked}")]
+                };
+                assert_eq!(got, want, "{uri}");
+            }
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// A path parameter that does not decode has no scope: the request is answered `400` as
+        /// its handler's own reading of the path answers it, and is never served without a
+        /// decision.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_path_that_does_not_decode_is_answered_as_its_handler_did() {
+            let e = env().await;
+            let handler = on(
+                axum::routing::MethodFilter::GET,
+                |Path(_): Path<String>| async { "served" },
+            );
+            let bare = axum::Router::new().route("/v1/platform/nodes/{node}", handler);
+            let get = || request(Method::GET, "/v1/platform/nodes/%FF", Body::empty());
+            let (want, text) = send(&bare, get()).await;
+            assert_eq!(want.status(), StatusCode::BAD_REQUEST);
+            for app in [e.app(AllowEvery), e.app(Refuses::Denies)] {
+                let (got, body) = send(&app, get()).await;
+                assert_eq!(got.status(), want.status());
+                assert_eq!(got.headers(), want.headers());
+                assert_eq!(body, text);
+            }
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// A handler gets the principal, and not the raw key: the gate takes that off the request.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_handler_gets_the_principal_and_not_the_raw_key() {
+            let e = env().await;
+            let state = Gate {
+                state: e.state.clone(),
+                table: Arc::new(routes::table()),
+                evaluator: Arc::new(AllowEvery),
+            };
+            let app = axum::Router::new()
+                .fallback(|req: Request| async move {
+                    let raw = req.extensions().get::<ClientKey>().is_some();
+                    let principal = req.extensions().get::<Principal>().cloned();
+                    assert_eq!(principal, Some(crate::testing::principal()));
+                    format!("raw: {raw}")
+                })
+                .layer(axum::middleware::from_fn_with_state(state, gate));
+            let (_, body) = send(&app, request(Method::GET, "/x", Body::empty())).await;
+            assert_eq!(body, "raw: false");
+            e.store.shutdown().await.unwrap();
+        }
+    }
+
+    /// No handler reads the raw key of the connection, so none decides by it, past the principal:
+    /// `ClientKey` is named only here, where the gate checks it, in `lib.rs`, where the connection
+    /// puts it on its requests, and in the test helpers. Tests are left out.
+    #[test]
+    fn no_handler_reads_the_raw_key() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut naming = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap_or_else(|_| unreachable!()) {
+                let path = entry.unwrap_or_else(|_| unreachable!()).path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap_or_else(|_| unreachable!());
+                let code = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
+                if code.contains("ClientKey") || code.contains("peer_certificates") {
+                    let name = path.strip_prefix(&src).unwrap_or(&path);
+                    naming.push(name.to_string_lossy().into_owned());
+                }
+            }
+        }
+        naming.sort();
+        assert_eq!(naming, ["auth.rs", "lib.rs", "testing.rs"]);
     }
 }

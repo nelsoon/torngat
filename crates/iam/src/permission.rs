@@ -1,0 +1,260 @@
+//! The catalogue of permissions, `service.resource.verb`, no wildcard.
+//!
+//! The service is the API's area (`platform` for what is under `/v1/platform/`), the resource is
+//! named as in the path, and the verb is the standard method (`list`, `get`, `create`, `update`,
+//! `delete`) or the custom method's name. What reads data rather than a resource's description (an
+//! instance's console and console output, a backup) has a verb of its own, never `get`, so that a
+//! role made of every `get` and `list` does not hold it.
+
+macro_rules! catalogue {
+    ($($variant:ident = $name:literal,)*) => {
+        /// One permission.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Permission {
+            $(#[doc = concat!("`", $name, "`")] $variant,)*
+        }
+
+        impl Permission {
+            /// Every permission there is.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            /// Its name, `service.resource.verb`.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+catalogue! {
+    ComputeInstancesList = "compute.instances.list",
+    ComputeInstancesCreate = "compute.instances.create",
+    ComputeInstancesGet = "compute.instances.get",
+    ComputeInstancesUpdate = "compute.instances.update",
+    ComputeInstancesDelete = "compute.instances.delete",
+    ComputeInstancesOpenConsole = "compute.instances.openConsole",
+    ComputeInstancesReadConsoleOutput = "compute.instances.readConsoleOutput",
+    ComputeImagesList = "compute.images.list",
+    ComputeImagesCreate = "compute.images.create",
+    ComputeImagesGet = "compute.images.get",
+    ComputeImagesUpdate = "compute.images.update",
+    ComputeImagesDelete = "compute.images.delete",
+    ComputeImagesUpload = "compute.images.upload",
+    StorageVolumesList = "storage.volumes.list",
+    StorageVolumesCreate = "storage.volumes.create",
+    StorageVolumesGet = "storage.volumes.get",
+    StorageVolumesUpdate = "storage.volumes.update",
+    StorageVolumesDelete = "storage.volumes.delete",
+    NetworkNetworksList = "network.networks.list",
+    NetworkNetworksCreate = "network.networks.create",
+    NetworkNetworksGet = "network.networks.get",
+    NetworkNetworksUpdate = "network.networks.update",
+    NetworkNetworksDelete = "network.networks.delete",
+    OpsOperationsGet = "ops.operations.get",
+    TenancyOrganizationsGet = "tenancy.organizations.get",
+    TenancyOrganizationsUpdate = "tenancy.organizations.update",
+    TenancyProjectsList = "tenancy.projects.list",
+    TenancyProjectsCreate = "tenancy.projects.create",
+    TenancyProjectsGet = "tenancy.projects.get",
+    TenancyProjectsUpdate = "tenancy.projects.update",
+    PlatformOrganizationsList = "platform.organizations.list",
+    PlatformOrganizationsCreate = "platform.organizations.create",
+    PlatformOrganizationsGet = "platform.organizations.get",
+    PlatformNodesList = "platform.nodes.list",
+    PlatformNodesGet = "platform.nodes.get",
+    PlatformNodesUpdate = "platform.nodes.update",
+    PlatformNodesDelete = "platform.nodes.delete",
+    PlatformNodesCreateRenewalToken = "platform.nodes.createRenewalToken",
+    PlatformNodesForceRemoveRole = "platform.nodes.forceRemoveRole",
+    PlatformNodesWithdrawForce = "platform.nodes.withdrawForce",
+    PlatformMembersList = "platform.members.list",
+    PlatformMembersRenew = "platform.members.renew",
+    PlatformMembersForget = "platform.members.forget",
+    PlatformRoleRemovalsList = "platform.roleRemovals.list",
+    PlatformJoinTokensList = "platform.joinTokens.list",
+    PlatformJoinTokensCreate = "platform.joinTokens.create",
+    PlatformJoinTokensGet = "platform.joinTokens.get",
+    PlatformJoinTokensDelete = "platform.joinTokens.delete",
+    PlatformNodeRegistrationsList = "platform.nodeRegistrations.list",
+    PlatformNodeRegistrationsCreate = "platform.nodeRegistrations.create",
+    PlatformNodeRegistrationsGet = "platform.nodeRegistrations.get",
+    PlatformNodeRegistrationsDelete = "platform.nodeRegistrations.delete",
+    PlatformAdminKeysList = "platform.adminKeys.list",
+    PlatformAdminKeysCreate = "platform.adminKeys.create",
+    PlatformAdminKeysDelete = "platform.adminKeys.delete",
+    PlatformBackupDownload = "platform.backup.download",
+    PlatformTpmSettingsGet = "platform.tpmSettings.get",
+    PlatformTpmSettingsUpdate = "platform.tpmSettings.update",
+    PlatformLevelSettingsGet = "platform.levelSettings.get",
+    PlatformLevelSettingsUpdate = "platform.levelSettings.update",
+    PlatformBootSettingsGet = "platform.bootSettings.get",
+    PlatformBootSettingsUpdate = "platform.bootSettings.update",
+    PlatformNodeStreamsSettingsGet = "platform.nodeStreamsSettings.get",
+    PlatformNodeStreamsSettingsUpdate = "platform.nodeStreamsSettings.update",
+    PlatformNewNodesSettingsGet = "platform.newNodesSettings.get",
+    PlatformNewNodesSettingsUpdate = "platform.newNodesSettings.update",
+    PlatformNodeWritesSettingsGet = "platform.nodeWritesSettings.get",
+    PlatformNodeWritesSettingsUpdate = "platform.nodeWritesSettings.update",
+    PlatformImageSettingsGet = "platform.imageSettings.get",
+    PlatformImageSettingsUpdate = "platform.imageSettings.update",
+    PlatformStoragePoolsList = "platform.storagePools.list",
+    PlatformStoragePoolsCreate = "platform.storagePools.create",
+    PlatformStoragePoolsGet = "platform.storagePools.get",
+    PlatformStoragePoolsUpdate = "platform.storagePools.update",
+    PlatformStoragePoolsDelete = "platform.storagePools.delete",
+    PlatformVolumeTypesList = "platform.volumeTypes.list",
+    PlatformVolumeTypesCreate = "platform.volumeTypes.create",
+    PlatformVolumeTypesGet = "platform.volumeTypes.get",
+    PlatformVolumeTypesUpdate = "platform.volumeTypes.update",
+    PlatformVolumeTypesDelete = "platform.volumeTypes.delete",
+    PlatformHostNetworksList = "platform.hostNetworks.list",
+    PlatformHostNetworksCreate = "platform.hostNetworks.create",
+    PlatformHostNetworksGet = "platform.hostNetworks.get",
+    PlatformHostNetworksUpdate = "platform.hostNetworks.update",
+    PlatformHostNetworksDelete = "platform.hostNetworks.delete",
+    PlatformProviderNetworksList = "platform.providerNetworks.list",
+    PlatformProviderNetworksCreate = "platform.providerNetworks.create",
+    PlatformProviderNetworksGet = "platform.providerNetworks.get",
+    PlatformProviderNetworksUpdate = "platform.providerNetworks.update",
+    PlatformProviderNetworksDelete = "platform.providerNetworks.delete",
+    PlatformImagesList = "platform.images.list",
+    PlatformImagesCreate = "platform.images.create",
+    PlatformImagesGet = "platform.images.get",
+    PlatformImagesUpdate = "platform.images.update",
+    PlatformImagesDelete = "platform.images.delete",
+    PlatformImagesUpload = "platform.images.upload",
+}
+
+impl std::fmt::Display for Permission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The names, all of them. They become a contract, only ever added to, once the API serves
+    /// them.
+    #[test]
+    fn the_permission_catalogue_known_answer() {
+        let known = [
+            "compute.instances.list",
+            "compute.instances.create",
+            "compute.instances.get",
+            "compute.instances.update",
+            "compute.instances.delete",
+            "compute.instances.openConsole",
+            "compute.instances.readConsoleOutput",
+            "compute.images.list",
+            "compute.images.create",
+            "compute.images.get",
+            "compute.images.update",
+            "compute.images.delete",
+            "compute.images.upload",
+            "storage.volumes.list",
+            "storage.volumes.create",
+            "storage.volumes.get",
+            "storage.volumes.update",
+            "storage.volumes.delete",
+            "network.networks.list",
+            "network.networks.create",
+            "network.networks.get",
+            "network.networks.update",
+            "network.networks.delete",
+            "ops.operations.get",
+            "tenancy.organizations.get",
+            "tenancy.organizations.update",
+            "tenancy.projects.list",
+            "tenancy.projects.create",
+            "tenancy.projects.get",
+            "tenancy.projects.update",
+            "platform.organizations.list",
+            "platform.organizations.create",
+            "platform.organizations.get",
+            "platform.nodes.list",
+            "platform.nodes.get",
+            "platform.nodes.update",
+            "platform.nodes.delete",
+            "platform.nodes.createRenewalToken",
+            "platform.nodes.forceRemoveRole",
+            "platform.nodes.withdrawForce",
+            "platform.members.list",
+            "platform.members.renew",
+            "platform.members.forget",
+            "platform.roleRemovals.list",
+            "platform.joinTokens.list",
+            "platform.joinTokens.create",
+            "platform.joinTokens.get",
+            "platform.joinTokens.delete",
+            "platform.nodeRegistrations.list",
+            "platform.nodeRegistrations.create",
+            "platform.nodeRegistrations.get",
+            "platform.nodeRegistrations.delete",
+            "platform.adminKeys.list",
+            "platform.adminKeys.create",
+            "platform.adminKeys.delete",
+            "platform.backup.download",
+            "platform.tpmSettings.get",
+            "platform.tpmSettings.update",
+            "platform.levelSettings.get",
+            "platform.levelSettings.update",
+            "platform.bootSettings.get",
+            "platform.bootSettings.update",
+            "platform.nodeStreamsSettings.get",
+            "platform.nodeStreamsSettings.update",
+            "platform.newNodesSettings.get",
+            "platform.newNodesSettings.update",
+            "platform.nodeWritesSettings.get",
+            "platform.nodeWritesSettings.update",
+            "platform.imageSettings.get",
+            "platform.imageSettings.update",
+            "platform.storagePools.list",
+            "platform.storagePools.create",
+            "platform.storagePools.get",
+            "platform.storagePools.update",
+            "platform.storagePools.delete",
+            "platform.volumeTypes.list",
+            "platform.volumeTypes.create",
+            "platform.volumeTypes.get",
+            "platform.volumeTypes.update",
+            "platform.volumeTypes.delete",
+            "platform.hostNetworks.list",
+            "platform.hostNetworks.create",
+            "platform.hostNetworks.get",
+            "platform.hostNetworks.update",
+            "platform.hostNetworks.delete",
+            "platform.providerNetworks.list",
+            "platform.providerNetworks.create",
+            "platform.providerNetworks.get",
+            "platform.providerNetworks.update",
+            "platform.providerNetworks.delete",
+            "platform.images.list",
+            "platform.images.create",
+            "platform.images.get",
+            "platform.images.update",
+            "platform.images.delete",
+            "platform.images.upload",
+        ];
+        let names: Vec<_> = Permission::ALL.iter().map(|p| p.name()).collect();
+        assert_eq!(names, known);
+    }
+
+    /// Three parts, each a camelCase word, and no name twice.
+    #[test]
+    fn every_permission_is_service_resource_verb() {
+        let mut seen = std::collections::BTreeSet::new();
+        for p in Permission::ALL {
+            let parts: Vec<_> = p.name().split('.').collect();
+            assert_eq!(parts.len(), 3, "{p}");
+            for part in parts {
+                assert!(part.starts_with(|c: char| c.is_ascii_lowercase()), "{p}");
+                assert!(part.chars().all(|c| c.is_ascii_alphabetic()), "{p}");
+            }
+            assert!(seen.insert(p.name()), "{p} twice");
+        }
+    }
+}

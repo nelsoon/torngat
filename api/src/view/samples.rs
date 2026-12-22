@@ -145,6 +145,7 @@ pub const OPERATION_SHOWN: &[&str] = &[
     "error.message",
     "id",
     "message",
+    "project_uid",
     "target",
 ];
 
