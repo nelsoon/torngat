@@ -7407,12 +7407,28 @@ async fn a_tenancy_write_of_unknown_outcome_is_logged() {
         let (s, v) = call(&app, method, &uri, text(), true).await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}: {v}");
         tokio::time::sleep_until(released).await;
-        // The write was made all the same.
-        let read = match i {
-            0 => call(&e.app, "POST", &uri, text(), true).await,
-            2 => call(&e.app, "GET", "/v1/orgs/acme/projects/web", None, true).await,
-            _ => call(&e.app, "GET", &uri, None, true).await,
+        // The write is made all the same: later than `released` when the disk is slow.
+        let path = if i < 2 {
+            "/v1/orgs/acme"
+        } else {
+            "/v1/orgs/acme/projects/web"
         };
+        let until = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut read = call(&e.app, "GET", path, None, true).await;
+        while read.1["spec"]["display_name"] != format!("Secret {i}") {
+            let now = tokio::time::Instant::now();
+            assert!(
+                now < until,
+                "{method} {uri} not made: {} {}",
+                read.0,
+                read.1
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            read = call(&e.app, "GET", path, None, true).await;
+        }
+        if i == 0 {
+            read = call(&e.app, "POST", &uri, text(), true).await;
+        }
         assert_eq!(read.0, StatusCode::OK, "{}", read.1);
         assert_eq!(read.1["spec"]["display_name"], format!("Secret {i}"));
         let uid = read.1["metadata"]["uid"].as_str().unwrap();
