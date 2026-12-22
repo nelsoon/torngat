@@ -1270,6 +1270,14 @@ mod tests {
         .unwrap()
     }
 
+    /// A volume that is formatted and ready, with `status` besides.
+    fn ready_volume(name: &str, mut status: serde_json::Value) -> Volume {
+        status["phase"] = "ready".into();
+        status["formatted"] = true.into();
+        let spec = serde_json::json!({"volume_type": "fast", "size_gib": 1});
+        object(name, spec, status)
+    }
+
     /// Storage on no driver, with `open` open as of its last pass.
     fn storage(open: &[&Volume]) -> Storage<NoDriver, FakeCrypt> {
         let mut s = Storage::new(NoDriver, FakeCrypt::default(), Uuid::now_v7());
@@ -1681,22 +1689,19 @@ mod tests {
         };
         let on: Uuid = pool.uid.parse().unwrap();
         let mine: Mine = [(on, (pool, StorageDriver::Lvm))].into();
-        let volume = |name: &str, status: serde_json::Value| -> Volume {
-            let mut s = serde_json::json!({"phase": "ready", "pool": {"name": "p1", "uid": on}});
-            s.as_object_mut()
-                .unwrap()
-                .extend(status.as_object().unwrap().clone());
-            object(
-                name,
-                serde_json::json!({"volume_type": "fast", "size_gib": 1}),
-                s,
-            )
+        let on_pool = |name: &str, status: serde_json::Value| -> Volume {
+            let mut v = ready_volume(name, status);
+            v.status.pool = Some(torngat_api::storage::PoolRef {
+                name: Name::new("p1").unwrap(),
+                uid: on,
+            });
+            v
         };
-        let source = volume(
+        let source = on_pool(
             "debian-image",
             serde_json::json!({"owner": {"image": image}}),
         );
-        let used = volume(
+        let used = on_pool(
             "disk",
             serde_json::json!({"attached_to": inst,
                 "fill": {"image": image, "volume": source.metadata.uid, "size_bytes": 1}}),
@@ -1755,22 +1760,11 @@ mod tests {
                 "boot_disk": {"volume_type": "fast", "size_gib": 1}}),
             serde_json::json!({}),
         );
-        let ready = |name: &str, more: serde_json::Value| -> Volume {
-            let mut s = serde_json::json!({"phase": "ready", "formatted": true});
-            s.as_object_mut()
-                .unwrap()
-                .extend(more.as_object().unwrap().clone());
-            object(
-                name,
-                serde_json::json!({"volume_type": "fast", "size_gib": 1}),
-                s,
-            )
-        };
-        let source = ready(
+        let source = ready_volume(
             "debian-image",
             serde_json::json!({"owner": {"image": image}}),
         );
-        let boot = ready(
+        let boot = ready_volume(
             "web-boot",
             serde_json::json!({"attached_to": inst.metadata.uid,
                 "fill": {"image": image, "volume": source.metadata.uid, "size_bytes": 1024}}),

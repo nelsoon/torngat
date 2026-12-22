@@ -128,22 +128,15 @@ async fn the_agent_never_logs_or_stores_a_volume_s_key() {
 
     // Grown while open: its key is asked for again.
     let vkey = keys::volume(&scope, &n("web-boot")).unwrap();
-    loop {
+    let uid: Uuid = loop {
         let v = e.store.get(&vkey).await.unwrap().unwrap();
         let mut o: Value = serde_json::from_slice(&v.value).unwrap();
         o["spec"]["size_gib"] = json!(2);
-        let (value, at) = (
-            serde_json::to_vec(&o).unwrap(),
-            Precondition::Revision(v.revision),
-        );
+        let value = serde_json::to_vec(&o).unwrap();
+        let at = Precondition::Revision(v.revision);
         if e.store.put(vkey.clone(), value, at).await.is_ok() {
-            break;
+            break o["metadata"]["uid"].as_str().unwrap().parse().unwrap();
         }
-    }
-    let uid = {
-        let v = e.store.get(&vkey).await.unwrap().unwrap();
-        let v: torngat_api::storage::Volume = serde_json::from_slice(&v.value).unwrap();
-        v.metadata.uid
     };
     until("its key asked for to grow it", || {
         e.ctl.volume_key_asks(uid) >= 3
