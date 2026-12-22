@@ -90,7 +90,7 @@ scenario_tpm() {
 
 # N7: the agent's unit as shipped, and its process.
 scenario_unit() {
-  local got pid
+  local got pid serve
   got=$(guest systemctl show -P CapabilityBoundingSet torngatd.service)
   [ "$(tr ' ' '\n' <<<"${got^^}" | sort | xargs)" = "$(tr ' ' '\n' <<<"$agent_caps" | sort | xargs)" ] ||
     fail "torngatd's bounding set is $got"
@@ -125,10 +125,10 @@ scenario_unit() {
   [ "$(guest stat -c '%U:%G %a' /run/torngat-meta)" = "root:torngat-meta 2750" ] ||
     fail "/run/torngat-meta is not root:torngat-meta 2750"
   # #144 S2-6d: the seam's directories, made by the controller unit's root steps, and its sockets,
-  # bound by the controller program once its keys' side started. Whether its services run is told
-  # by its control endpoint (port 7443, the unit's default), which listens while they do: then
-  # both sockets must be there; on a member without the services there is none. (A controller that
-  # stood down listens there too and binds none: not a node this scenario is for.)
+  # bound by the controller program once its keys' side started: both on a controller, whose
+  # serving program's control endpoint (port 7443, the unit's default) listens then; the serving
+  # one alone on a member without the services (#144 S2-6e). (A controller that stood down listens
+  # on 7443 too and binds none: not a node this scenario is for.)
   [ "$(guest stat -c '%U:%G %a' /run/torngat-controller)" = "root:root 755" ] ||
     fail "/run/torngat-controller is not root:root 0755"
   listens=$(guest "ss -Hltn 'sport = :7443'") || fail "cannot read the node's listening ports"
@@ -141,10 +141,26 @@ scenario_unit() {
         fail "the seam's $d socket is not torngat-controller:torngat-serving 0660"
     elif [ "$services" = 1 ]; then
       fail "no seam socket in /run/torngat-controller/$d though the controller's services run (7443 listens)"
+    elif [ "$d" = serve ]; then
+      fail "no seam socket in /run/torngat-controller/serve: a member without the services has one too"
     else
       note "no seam socket in /run/torngat-controller/$d: a member without the controller's services (7443 does not listen)"
     fi
   done
+  # S6-N1 (#144 S2-6e): the serving program runs as its own user with no capability, and that user
+  # reads nothing of the controller program's directory.
+  serve=$(guest systemctl show -P MainPID torngat-controller-serve.service)
+  [ "$serve" != 0 ] || fail "the serving program is not running"
+  [ "$(guest "awk '/^Uid:/ { print \$3 }' /proc/$serve/status")" = "$(guest id -u torngat-serving)" ] ||
+    fail "the serving program does not run as torngat-serving"
+  [ "$(guest "awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ && \$2 !~ /^0+\$/' /proc/$serve/status")" = "" ] ||
+    fail "the serving program has a capability"
+  [ "$(guest stat -c '%U:%G %a' /var/lib/torngat-controller-serve)" = "torngat-serving:torngat-serving 700" ] ||
+    fail "/var/lib/torngat-controller-serve is not torngat-serving:torngat-serving 0700"
+  ! guest setpriv --reuid torngat-serving --regid torngat-serving --clear-groups \
+    ls /var/lib/torngat-controller >/dev/null 2>&1 || fail "torngat-serving lists the controller program's directory"
+  ! guest "ls -l /proc/$serve/fd" | grep -q '/var/lib/torngat-controller/' ||
+    fail "the serving program has a file of the controller program's directory open"
   # Q67 a, Q71 a: its system call filter, a deny list with the debugging calls, bpf, fanotify and
   # the new mount calls, applied; a refused call answers EPERM (systemd shows it as a name or as
   # its number, 1); native calls only.

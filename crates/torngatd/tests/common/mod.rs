@@ -31,15 +31,13 @@ pub fn exchange(addr: &str, ca_pem: &[u8], key: Option<&str>, request: &[u8]) ->
     over(tcp, ca_pem, key, request).unwrap_or_else(|e| panic!("{addr}: {e}"))
 }
 
-/// [`exchange`] on a connection already made: an error instead of a panic when the connection or
-/// the TLS handshake fails (a server that is not ours, or not up yet).
+/// The client's side of TLS on `tcp`, verifying the server as the CLI does ([`exchange`]).
 #[allow(dead_code)]
-pub fn over(
+pub fn tls_over(
     tcp: TcpStream,
     ca_pem: &[u8],
     key: Option<&str>,
-    request: &[u8],
-) -> std::io::Result<Vec<u8>> {
+) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
     let mut roots = rustls::RootCertStore::empty();
     for der in torngat_pki::pem_certs(ca_pem).unwrap() {
         roots.add(der.into()).unwrap();
@@ -59,8 +57,20 @@ pub fn over(
     };
     let name = torngat_pki::API_NAME.try_into().unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    rustls::StreamOwned::new(conn, tcp)
+}
+
+/// [`exchange`] on a connection already made: an error instead of a panic when the connection or
+/// the TLS handshake fails (a server that is not ours, or not up yet).
+#[allow(dead_code)]
+pub fn over(
+    tcp: TcpStream,
+    ca_pem: &[u8],
+    key: Option<&str>,
+    request: &[u8],
+) -> std::io::Result<Vec<u8>> {
     let addr = tcp.peer_addr()?;
-    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let mut tls = tls_over(tcp, ca_pem, key);
     tls.write_all(request)?;
     let mut got = Vec::new();
     match tls.read_to_end(&mut got) {
@@ -110,6 +120,15 @@ fn is_complete(got: &[u8]) -> bool {
 pub fn ctl(data: &Path) -> PathBuf {
     let name = data.file_name().unwrap().to_string_lossy();
     data.with_file_name(format!("{name}-controller"))
+}
+
+/// The serving program's directory of the node whose state directory is `data`, in the child form
+/// (#144 S2-6e): beside the controller program's ([`ctl`]), `<its name>-serve`.
+#[allow(dead_code)]
+pub fn serving(data: &Path) -> PathBuf {
+    let ctl = ctl(data);
+    let name = ctl.file_name().unwrap().to_string_lossy();
+    ctl.with_file_name(format!("{name}-serve"))
 }
 
 /// `args` of a `torngatd` command, with `--controller-child` for those that run in two halves

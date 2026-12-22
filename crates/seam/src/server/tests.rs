@@ -1463,6 +1463,48 @@ async fn a_server_that_stops_cuts_what_its_grace_did_not_end() {
     assert!(!s.path.exists(), "the socket's file is still there");
 }
 
+/// #144 S2-6e (fails first: they held the stop for the whole of `CALL_WITHIN`, 30 s): a client
+/// that keeps its connections open and does nothing on them, not even HTTP/2's own first bytes,
+/// does not hold a server that stops, while a write in flight on another keeps its connection
+/// until it ended and is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_with_no_call_does_not_hold_the_stop() {
+    let mut s = serve(With::default()).await;
+    let c = s.client().await;
+    let _silent = UnixStream::connect(&s.path).await.unwrap();
+    eventually(async || {
+        s.conns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.strong_count() > 0)
+            .count()
+            == 2
+    })
+    .await;
+    let held = Duration::from_secs(4);
+    s.store
+        .stall_apply_until(tokio::time::Instant::now() + held)
+        .unwrap();
+    let put = tokio::spawn(async move {
+        c.put(key("compute/kept"), b"v".to_vec(), Precondition::None)
+            .await
+    });
+    eventually(async || free_calls(&s).contains(&(CALLS_IN_FLIGHT - 1))).await;
+    let stopped_at = tokio::time::Instant::now();
+    let _ = s.stop.take().map(|s| s.send(()));
+    tokio::time::timeout(Duration::from_secs(12), &mut s.task)
+        .await
+        .expect("a silent connection held the stop")
+        .unwrap()
+        .unwrap();
+    assert!(
+        stopped_at.elapsed() >= Duration::from_secs(2),
+        "the write was not waited for"
+    );
+    assert!(put.await.unwrap().is_ok(), "the write's answer was cut");
+}
+
 /// A server that stops removes its socket's file only if it is still the one it bound: a new
 /// socket that took the path meanwhile (another server's) stays.
 #[tokio::test(flavor = "multi_thread")]

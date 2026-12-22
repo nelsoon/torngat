@@ -198,7 +198,8 @@ where
             Item = std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
         >,
 {
-    crate::serve_app(incoming, app, listener).await
+    let never = (std::future::pending(), std::time::Duration::ZERO);
+    crate::serve_app(incoming, app, listener, never).await
 }
 
 /// The loopback address of controller `id` in [`Three`]: `127.0.0.<id>`.

@@ -80,15 +80,53 @@ impl Serves {
         }
     }
 
+    /// The link to the socket's directory that the clients dial through: it leads to the
+    /// server's directory, or while none runs to [`Stalled`]'s, changed at once, so that a client
+    /// never finds nobody listening, which is a fault (`Fault::NoServer`).
+    fn link(&self) -> std::path::PathBuf {
+        self.dir.with_extension("link")
+    }
+
+    /// Makes the link lead to `dir`.
+    fn lead_to(&self, dir: &std::path::Path) {
+        let new = self.dir.with_extension("new");
+        std::os::unix::fs::symlink(dir, &new).unwrap();
+        std::fs::rename(&new, self.link()).unwrap();
+    }
+
     /// A client of the socket, of `here`'s caller, as the test's own user.
     async fn connect(&self) -> Client {
         Client::connect(Config {
-            path: self.dir.join(crate::server::SOCKET_NAME),
+            path: self.link().join(crate::server::SOCKET_NAME),
             server_uid: rustix::process::geteuid().as_raw(),
             caller: self.here.caller(),
         })
         .await
         .unwrap()
+    }
+}
+
+/// A socket that takes each connection and closes it: a controller program that is there and
+/// answers nothing, while the test has stopped its server ([`OverSocket::stop_server`]).
+struct Stalled(tokio::task::JoinHandle<()>);
+
+impl Stalled {
+    fn listen(dir: &std::path::Path) -> Self {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(crate::server::SOCKET_NAME);
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        Self(tokio::spawn(async move {
+            loop {
+                drop(listener.accept().await);
+            }
+        }))
+    }
+}
+
+impl Drop for Stalled {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -99,6 +137,7 @@ pub struct OverSocket {
     pub seam: Seam,
     serves: Serves,
     server: Option<Running>,
+    stalled: Option<Stalled>,
     _root: tempfile::TempDir,
 }
 
@@ -136,18 +175,30 @@ pub async fn over_socket(
         program: Program::new(Mode::Services),
     };
     let server = serves.start();
+    serves.lead_to(&serves.dir);
     let client = serves.connect().await;
     OverSocket {
         seam: Seam::connected(client),
         serves,
         server: Some(server),
+        stalled: None,
         _root: root,
     }
 }
 
 impl OverSocket {
-    /// Stops the server and waits until it ended: the client's connection is lost.
+    /// Stops the server and waits until it ended: the client's connection is lost. The controller
+    /// program is still there, as one that stalls: a connection made meanwhile is closed.
     pub async fn stop_server(&mut self) {
+        let dir = self.serves.dir.with_extension("stalled");
+        self.stalled = Some(Stalled::listen(&dir));
+        self.serves.lead_to(&dir);
+        self.end_server().await;
+    }
+
+    /// Stops the server and waits until it ended, as when its controller program ended: nobody
+    /// listens on the socket any more (`Fault::NoServer`).
+    pub async fn end_server(&mut self) {
         if let Some(r) = self.server.take() {
             let _ = r.stop.send(());
             let _ = tokio::time::timeout(Duration::from_secs(40), r.task).await;
@@ -158,7 +209,7 @@ impl OverSocket {
     /// client connects again when a call needs it, its view's stream after its back-off.
     pub fn start_server(&mut self) {
         if self.server.is_none() {
-            self.server = Some(self.serves.start());
+            self.started();
         }
     }
 
@@ -168,8 +219,19 @@ impl OverSocket {
     pub fn start_another_run(&mut self) {
         if self.server.is_none() {
             self.serves.program = Program::new(self.serves.program.mode);
-            self.server = Some(self.serves.start());
+            self.started();
         }
+    }
+
+    fn started(&mut self) {
+        self.server = Some(self.serves.start());
+        self.serves.lead_to(&self.serves.dir);
+        self.stalled = None;
+    }
+
+    /// The socket's path in the server's own directory, for a test to put another in its place.
+    pub fn socket(&self) -> std::path::PathBuf {
+        self.serves.dir.join(crate::server::SOCKET_NAME)
     }
 
     /// The boot proof's relay of the server running (the controller program's side); a relay

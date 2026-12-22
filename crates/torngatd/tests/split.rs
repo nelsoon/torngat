@@ -1,16 +1,19 @@
-//! The two programs of a member node as processes, the controller program not the agent's child
-//! (`torngatd run --controller-external`: the test starts and stops it, as systemd does), #144
-//! step 1, S1-6: what the death or restart of one does to the other (spec section 8, C1, C2, R-a),
+//! The three programs of a member node as processes, the controller program and its serving
+//! program not the agent's children (`torngatd run --controller-external`: the test starts and
+//! stops them, as systemd does), #144 step 1, S1-6, and S2-6e: what the death or restart of one
+//! does to the others (spec section 8, C1, C2, R-a; the serving program's E1, E4, E9, E11, N3),
 //! and a switch to the controller's role whose restart of the program was cut short (P2).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static KEY: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(common::admin_key);
@@ -109,7 +112,98 @@ impl Running {
     }
 }
 
-/// Where the two programs of node `a` listen.
+/// The serving program as its unit runs it (`Restart=on-failure`, here after half a second):
+/// started again each time it ends, until dropped.
+struct Serving {
+    now: Arc<Mutex<Running>>,
+    /// What the processes before the present one said.
+    before: Arc<Mutex<String>>,
+    stop: Arc<AtomicBool>,
+    unit: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Serving {
+    fn new(start: impl Fn() -> Running + Send + 'static) -> Self {
+        let now = Arc::new(Mutex::new(start()));
+        let before = Arc::<Mutex<String>>::default();
+        let stop = Arc::<AtomicBool>::default();
+        let unit = {
+            let (now, before, stop) = (now.clone(), before.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if now.lock().unwrap().running() {
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    let mut now = now.lock().unwrap();
+                    before.lock().unwrap().push_str(&now.stderr());
+                    *now = start();
+                }
+            })
+        };
+        Self {
+            now,
+            before,
+            stop,
+            unit: Some(unit),
+        }
+    }
+
+    /// The present process.
+    fn pid(&self) -> u32 {
+        self.now.lock().unwrap().0.id()
+    }
+
+    /// The present process killed (`SIGKILL`): its unit starts another.
+    fn kill(&self) {
+        self.now.lock().unwrap().0.kill().unwrap();
+    }
+
+    /// What its processes said, the first to the present one.
+    fn stderr(&self) -> String {
+        self.before.lock().unwrap().clone() + &self.now.lock().unwrap().stderr()
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.stop.store(true, SeqCst);
+        if let Some(unit) = self.unit.take() {
+            let _ = unit.join();
+        }
+    }
+}
+
+/// The controller program with its serving program: systemd starts the second after the first and
+/// stops it before.
+struct Program {
+    serving: Serving,
+    controller: Running,
+}
+
+impl std::ops::Deref for Program {
+    type Target = Running;
+    fn deref(&self) -> &Running {
+        &self.controller
+    }
+}
+
+impl std::ops::DerefMut for Program {
+    fn deref_mut(&mut self) -> &mut Running {
+        &mut self.controller
+    }
+}
+
+impl Program {
+    /// The controller program killed at once (`SIGKILL`), and its serving program stopped.
+    fn kill(self) {
+        self.controller.kill();
+    }
+}
+
+/// Where the programs of node `a` listen.
+#[derive(Clone)]
 struct Node {
     a: PathBuf,
     control: String,
@@ -147,25 +241,54 @@ impl Node {
         )
     }
 
-    /// The controller program, as its unit starts it.
-    fn program(&self) -> Running {
+    /// The controller program with its serving program, as its unit starts them.
+    fn program(&self) -> Program {
+        let controller = self.controller();
+        Program {
+            serving: self.serving(),
+            controller,
+        }
+    }
+
+    /// Where the test form's seam sockets are (#144 S2-6d), as the agent's child form places them.
+    fn seam(&self) -> PathBuf {
+        common::ctl(&self.a).with_extension("seam")
+    }
+
+    /// The controller program alone.
+    fn controller(&self) -> Running {
         Running::new(
             Command::new(env!("CARGO_BIN_EXE_torngatd"))
-                .args([
-                    "controller",
-                    "--control",
-                    &self.control,
-                    "--join",
-                    &self.join,
-                ])
-                .args(["--api", &self.api, "--api-tls", &self.api_tls])
+                .args(["controller", "--control", &self.control])
                 .arg("--data")
                 .arg(common::ctl(&self.a))
                 .arg("--socket")
                 .arg(self.socket())
-                // The test form's seam sockets (#144 S2-6d), as the agent's child form places them.
                 .arg("--seam-dir")
-                .arg(common::ctl(&self.a).with_extension("seam"))
+                .arg(self.seam())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    /// The serving program, as its unit runs it.
+    fn serving(&self) -> Serving {
+        let n = self.clone();
+        Serving::new(move || n.serve())
+    }
+
+    /// One process of the serving program.
+    fn serve(&self) -> Running {
+        Running::new(
+            Command::new(env!("CARGO_BIN_EXE_torngatd"))
+                .args(["serve", "--control", &self.control, "--join", &self.join])
+                .args(["--api", &self.api, "--api-tls", &self.api_tls])
+                .arg("--data")
+                .arg(common::serving(&self.a))
+                .arg("--seam-dir")
+                .arg(self.seam())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -185,6 +308,35 @@ impl Node {
 
     fn api_up(&self) -> bool {
         TcpStream::connect(&self.api_tls).is_ok()
+    }
+
+    /// Whether one of the serving program's four listeners accepts.
+    fn serves(&self) -> bool {
+        [&self.api, &self.api_tls, &self.control, &self.join]
+            .iter()
+            .any(|a| TcpStream::connect(a).is_ok())
+    }
+
+    /// The node `n1` as the API gives it.
+    fn record(&self) -> serde_json::Value {
+        let ca = std::fs::read(self.a.join("identity/ca.pem")).unwrap();
+        let request = "GET /v1/platform/nodes/n1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let got = common::exchange(&self.api, &ca, Some(&KEY.0), request.as_bytes());
+        let body = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        serde_json::from_slice(&got[body..]).unwrap_or_default()
+    }
+
+    /// Waits up to a minute until the node's record says `what`.
+    fn until(&self, what: &str, says: impl Fn(&serde_json::Value) -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let record = self.record();
+            if says(&record) {
+                return;
+            }
+            assert!(Instant::now() < end, "never {what}: {record}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// Waits for the API's network listener: the controller's services run.
@@ -258,6 +410,218 @@ fn a_controller_program_stopped_removes_its_two_seam_sockets() {
     assert!(agent.running(), "{}", agent.stderr());
 }
 
+/// E11, S6-N3 (#144 S2-6e): the serving program started with no controller program waits: no port,
+/// and no file in its directory (its lock is on the directory itself); so it does while the socket
+/// is there and answers nothing yet. Once its controller program runs, it serves.
+#[test]
+fn a_serving_program_without_its_controller_program_opens_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut serving = n.serve();
+    let files = || -> Vec<String> {
+        std::fs::read_dir(common::serving(&n.a))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let waits = |serving: &mut Running, why: &str| {
+        let end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < end {
+            assert!(!n.serves(), "{why}: a listener");
+            assert!(serving.running(), "{why}: {}", serving.stderr());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(files(), [""; 0], "{why}");
+        let said = serving.stderr();
+        assert!(
+            said.contains("waiting for the controller program"),
+            "{said}"
+        );
+    };
+    waits(&mut serving, "no socket");
+    // A socket whose server does not answer.
+    let stalled = n.seam().join("serve");
+    std::fs::create_dir_all(&stalled).unwrap();
+    let silent = std::os::unix::net::UnixListener::bind(stalled.join("seam.sock")).unwrap();
+    waits(&mut serving, "a silent socket");
+    drop(silent);
+    std::fs::remove_dir_all(n.seam()).unwrap();
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    n.wait_api(&mut serving);
+    assert!(common::serving(&n.a).join("tls/api.key").exists());
+}
+
+/// The term of the store of `n`, once `program` is stopped as systemd stops both units.
+fn term_after(n: &Node, program: Program) -> u64 {
+    let Program {
+        serving,
+        mut controller,
+    } = program;
+    drop(serving);
+    let pid = i32::try_from(controller.0.id()).unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let status = controller.exit_within(Duration::from_secs(60));
+    assert!(status.success(), "{status}: {}", controller.stderr());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = common::ctl(&n.a).join("store");
+    let read = rt
+        .block_on(torngat_store::recover::summary(&store))
+        .unwrap();
+    read.vote.unwrap().term
+}
+
+/// E1, E9 (#144 S2-6e): the serving program killed on the leader, several times, costs no
+/// election: the controller program runs on, the term is what a run without a kill gives, and
+/// its next process serves again, the node in step. S6-N1: that one starts with the cluster's
+/// keys, the CA's directory and the member key unreadable to it (as on a node, where its user
+/// cannot open them): it needs none of them.
+#[test]
+fn the_serving_program_killed_changes_no_term() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let served = || {
+        let mut program = n.program();
+        n.wait_api(&mut program);
+        n.until("active", |r| r["status"]["phase"] == "active");
+        program
+    };
+    // What a run without a kill adds to the term.
+    let first = term_after(&n, served());
+    let second = term_after(&n, served());
+
+    let mut program = served();
+    let hidden = ["keys", "pki", "member"].map(|d| common::ctl(&n.a).join(d));
+    let hide = |mode| {
+        for d in &hidden {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    hide(0o000);
+    for _ in 0..3 {
+        let pid = program.serving.pid();
+        program.serving.kill();
+        let end = Instant::now() + Duration::from_secs(30);
+        while program.serving.pid() == pid || !n.api_up() {
+            assert!(Instant::now() < end, "{}", program.serving.stderr());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(program.running(), "{}", program.stderr());
+    }
+    hide(0o700);
+    n.until("active", |r| r["status"]["phase"] == "active");
+    assert_eq!(
+        term_after(&n, program) - second,
+        second - first,
+        "an election"
+    );
+}
+
+/// E4, S6-N3 (Q519 a, #144 S2-6e): the controller program killed: its serving program ends with a
+/// failure, its ports closed, and its next process waits for the next run; it serves that run.
+#[test]
+fn the_serving_program_ends_when_its_controller_program_is_another_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_api(&mut serving);
+    controller.kill();
+    let status = serving.exit_within(Duration::from_secs(30));
+    assert!(!status.success(), "a clean exit is not started again");
+    assert!(!n.serves(), "a listener left");
+    let mut serving = n.serve();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!n.serves() && serving.running(), "{}", serving.stderr());
+    let _controller = n.controller();
+    n.wait_api(&mut serving);
+    assert!(serving.running());
+}
+
+/// #144 S2-6e, review round 1: the serving program told to stop refuses new connections at once,
+/// answers the API's requests under way, then ends with 0; one that never comes to its end holds
+/// the stop no longer than the servers' grace.
+#[test]
+fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_api(&mut serving);
+    // Its connection to the control endpoint has a grace of its own, which would hide the API's.
+    agent.kill();
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let begun = |api: &str| {
+        let tcp = TcpStream::connect(api).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut tls = common::tls_over(tcp, &ca, Some(&KEY.0));
+        tls.write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n")
+            .unwrap();
+        tls
+    };
+    let mut requests = [begun(&n.api), begun(&n.api_tls)];
+    let _never_ends = begun(&n.api_tls);
+    // Read by the server.
+    std::thread::sleep(Duration::from_millis(500));
+    let stopped = Instant::now();
+    let pid = rustix::process::Pid::from_raw(i32::try_from(serving.0.id()).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    while TcpStream::connect(&n.api).is_ok() || TcpStream::connect(&n.api_tls).is_ok() {
+        assert!(stopped.elapsed() < Duration::from_millis(800), "accepting");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    for tls in &mut requests {
+        tls.write_all(b"\r\n").unwrap();
+        let mut got = Vec::new();
+        let _ = tls.read_to_end(&mut got);
+        let got = String::from_utf8_lossy(&got).into_owned();
+        assert!(got.starts_with("HTTP/1.1 200 OK"), "{got:?}");
+    }
+    let status = serving.exit_within(Duration::from_secs(10));
+    assert!(status.success(), "{}", serving.stderr());
+    assert!(!serving.stderr().contains("the stop took too long"));
+}
+
+/// Q521 a (#144 S2-6e): a controller whose serving program is away does not report that it runs
+/// the controller's services, and reports it once the serving program serves.
+#[test]
+fn a_controller_whose_serving_program_is_away_does_not_report_its_services() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut controller = n.controller();
+    let said = |c: &Running, what: &str| plain(&c.stderr()).matches(what).count();
+    let (serves, no_more) = ("the serving program serves", "does not serve any more");
+    std::thread::sleep(A_REPORT);
+    assert!(controller.running(), "{}", controller.stderr());
+    assert_eq!(said(&controller, serves), 0, "{}", controller.stderr());
+    let mut serving = n.serve();
+    n.wait_api(&mut serving);
+    n.until("reported", |r| r["status"]["runs_controller"] == true);
+    assert_eq!(said(&controller, serves), 1, "{}", controller.stderr());
+    serving.kill();
+    let end = Instant::now() + Duration::from_secs(10);
+    while said(&controller, no_more) == 0 {
+        assert!(Instant::now() < end, "{}", controller.stderr());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(controller.running(), "{}", controller.stderr());
+}
+
 /// C1: the controller program killed leaves the agent running and its socket served; the program
 /// started again (as its unit does) asks it and serves again.
 #[test]
@@ -306,8 +670,14 @@ fn a_switch_cut_before_the_restart_is_finished_at_the_next_start() {
     );
     let said = program.stderr();
     assert!(said.contains("another membership"), "{said}");
-    let mut again = n.program();
-    n.wait_api(&mut again);
+    // N3 (#144 S2-6e): the serving program, which served nothing for the member without the
+    // services, goes on to the new run and serves it as a controller's.
+    assert!(!n.serves(), "a listener of the run before");
+    program.controller = n.controller();
+    n.wait_api(&mut program);
+    n.until("active", |r| r["status"]["phase"] == "active");
+    let served = plain(&program.serving.stderr());
+    assert!(served.contains("mode=Services"), "{served}");
 }
 
 /// The program's copy of its membership (#144 step 1, S1-6b).

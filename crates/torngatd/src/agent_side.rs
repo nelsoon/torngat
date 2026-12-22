@@ -101,15 +101,22 @@ pub(crate) trait Program: Send + Sync {
 #[cfg(test)]
 pub(crate) type Pending<'a> = std::pin::Pin<Box<dyn Future<Output = Res<()>> + Send + 'a>>;
 
-/// The controller program as a child process (tests): started with its arguments, started again
-/// after a failure while it is wanted, stopped with SIGTERM. It ends when the agent ends (its
-/// standard input, a pipe from the agent, closes: `--with-parent`).
+/// The controller program and its serving program as child processes (tests), as their units run
+/// them: the serving program is started after the controller program and stopped before it. Each
+/// is started again after a failure while it is wanted, stopped with SIGTERM, and ends when the
+/// agent ends (its standard input, a pipe from the agent, closes: `--with-parent`).
 pub(crate) struct Child {
     exe: PathBuf,
-    /// `--data` and `--socket`.
+    /// The controller program's `--data` and `--socket`.
     at: [std::ffi::OsString; 4],
-    /// The program's own: `--with-parent` and its listener flags.
-    program: Vec<std::ffi::OsString>,
+    controller: Process,
+    serving: Process,
+}
+
+/// One of the two: its arguments and its process.
+struct Process {
+    exe: PathBuf,
+    args: Vec<std::ffi::OsString>,
     state: Arc<tokio::sync::Mutex<ChildState>>,
 }
 
@@ -130,44 +137,95 @@ pub(crate) fn seam_dir(data: &Path) -> PathBuf {
     data.with_extension("seam")
 }
 
+/// The serving program's directory in the child form, beside the controller program's `data`:
+/// its name with `-serve`, as on a node.
+pub(crate) fn serving_dir(data: &Path) -> PathBuf {
+    let mut name = data.file_name().unwrap_or_default().to_os_string();
+    name.push("-serve");
+    data.with_file_name(name)
+}
+
 impl Child {
+    /// Both programs of `exe`: the controller program on `data` and the agent's `socket`, the
+    /// serving program with `listeners`, of which the controller program is given `--control`.
     pub(crate) fn new(
         exe: PathBuf,
         data: PathBuf,
         socket: PathBuf,
         listeners: Vec<std::ffi::OsString>,
     ) -> Self {
-        // Its seam's sockets beside its directory, made by itself (#144 S2-6d): a node's root
-        // steps have no part in the child form.
-        let mut program = vec![
-            "controller".into(),
-            "--with-parent".into(),
-            "--seam-dir".into(),
-            seam_dir(&data).into(),
+        // The seam's sockets beside the controller program's directory, made by itself (#144
+        // S2-6d): a node's root steps have no part in the child form.
+        let common = |program: &str| -> Vec<std::ffi::OsString> {
+            vec![
+                program.into(),
+                "--with-parent".into(),
+                "--seam-dir".into(),
+                seam_dir(&data).into(),
+            ]
+        };
+        let mut serving = common("serve");
+        serving.extend(["--data".into(), serving_dir(&data).into()]);
+        let mut controller = common("controller");
+        if let Some(i) = listeners.iter().position(|f| f == "--control") {
+            controller.extend(listeners.iter().skip(i).take(2).cloned());
+        }
+        serving.extend(listeners);
+        let at = [
+            "--data".into(),
+            data.into(),
+            "--socket".into(),
+            socket.into(),
         ];
-        program.extend(listeners);
-        Self {
-            exe,
-            at: [
-                "--data".into(),
-                data.into(),
-                "--socket".into(),
-                socket.into(),
-            ],
-            program,
+        controller.extend(at.iter().cloned());
+        let process = |args| Process {
+            exe: exe.clone(),
+            args,
             state: Arc::default(),
+        };
+        Self {
+            at,
+            controller: process(controller),
+            serving: process(serving),
+            exe,
         }
     }
 
+    async fn start(&self) -> Res<()> {
+        self.controller.start().await?;
+        self.serving.start().await
+    }
+
+    async fn stop(&self) -> Res<()> {
+        self.serving.stop().await?;
+        self.controller.stop().await
+    }
+
+    /// `torngatd controller-wipe`, waited for (it does not follow the agent's end: short, and its
+    /// standard input is closed at once).
+    async fn wipe(&self) -> Res<()> {
+        let status = tokio::process::Command::new(&self.exe)
+            .arg("controller-wipe")
+            .args(&self.at)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .await?;
+        if !status.success() {
+            return Err(Box::new(WipeFailed {
+                status: status.code(),
+                why: format!("the controller's wipe ended with {status}"),
+            }));
+        }
+        Ok(())
+    }
+}
+
+impl Process {
     fn spawn(exe: &Path, args: &[std::ffi::OsString]) -> std::io::Result<tokio::process::Child> {
         tokio::process::Command::new(exe)
             .args(args)
             .stdin(std::process::Stdio::piped())
             .spawn()
-    }
-
-    fn args(&self) -> Vec<std::ffi::OsString> {
-        self.program.iter().chain(&self.at).cloned().collect()
     }
 
     async fn start(&self) -> Res<()> {
@@ -178,7 +236,7 @@ impl Child {
             None => false,
         };
         if !running {
-            s.process = Some(Self::spawn(&self.exe, &self.args())?);
+            s.process = Some(Self::spawn(&self.exe, &self.args)?);
             // The new process has not ended: no exit status of its own yet.
             s.exit = None;
         }
@@ -186,7 +244,7 @@ impl Child {
             tokio::spawn(restart_on_failure(
                 self.state.clone(),
                 self.exe.clone(),
-                self.args(),
+                self.args.clone(),
             ));
         }
         Ok(())
@@ -210,24 +268,6 @@ impl Child {
         {
             p.start_kill()?;
             p.wait().await?;
-        }
-        Ok(())
-    }
-
-    /// `torngatd controller-wipe`, waited for (it does not follow the agent's end: short, and its
-    /// standard input is closed at once).
-    async fn wipe(&self) -> Res<()> {
-        let status = tokio::process::Command::new(&self.exe)
-            .arg("controller-wipe")
-            .args(&self.at)
-            .stdin(std::process::Stdio::null())
-            .status()
-            .await?;
-        if !status.success() {
-            return Err(Box::new(WipeFailed {
-                status: status.code(),
-                why: format!("the controller's wipe ended with {status}"),
-            }));
         }
         Ok(())
     }
@@ -291,16 +331,19 @@ async fn restart_on_failure(
         let Some(status) = failed else {
             continue;
         };
-        tracing::warn!(%status, "the controller program ended with a failure: started again");
+        let program = args.first().map(|a| a.display().to_string());
+        tracing::warn!(%status, ?program, "a controller's program ended with a failure: started again");
         tokio::time::sleep(CHILD_RESTART).await;
         let mut s = state.lock().await;
         if s.wanted && s.process.is_none() {
-            match Child::spawn(&exe, &args) {
+            match Process::spawn(&exe, &args) {
                 Ok(p) => {
                     s.process = Some(p);
                     s.exit = None;
                 }
-                Err(e) => tracing::error!(error = %e, "cannot start the controller program"),
+                Err(e) => {
+                    tracing::error!(error = %e, ?program, "cannot start a controller's program")
+                }
             }
         }
     }
@@ -405,7 +448,7 @@ impl Supervisor {
     async fn last_exit(&self) -> Option<i32> {
         match self {
             Self::Systemd => exec_main_status(CONTROLLER_UNIT).await,
-            Self::Child(c) => c.state.lock().await.exit,
+            Self::Child(c) => c.controller.state.lock().await.exit,
             Self::External(_) => None,
             #[cfg(test)]
             Self::Test(_) => None,
@@ -1210,11 +1253,16 @@ mod tests {
             "if [ -e {0} ]; then exec sleep 60; else : > {0}; exit 78; fi",
             mark.display()
         );
+        let process = |script: String| Process {
+            exe: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+            state: Arc::default(),
+        };
         let child = Child {
             exe: PathBuf::from("/bin/sh"),
             at: ["--data".into(), "x".into(), "--socket".into(), "y".into()],
-            program: vec!["-c".into(), script.into()],
-            state: Arc::default(),
+            controller: process(script),
+            serving: process("exec sleep 60".into()),
         };
         let supervisor = Supervisor::Child(child);
         supervisor.start().await.unwrap();
@@ -1237,6 +1285,51 @@ mod tests {
             "the status kept after the start"
         );
         supervisor.stop().await.unwrap();
+    }
+
+    /// #144 S2-6e: the child form gives each program its flags: the serving program the listeners,
+    /// its own directory and the controller program's sockets; the controller program `--control`
+    /// alone of them (where one that stood down points nodes to the leader), its directory and
+    /// the agent's socket.
+    #[test]
+    fn the_child_form_gives_each_program_its_flags() {
+        let listeners = ["--control", "127.0.0.1:7443", "--api", "127.0.0.1:8080"];
+        let child = Child::new(
+            "torngatd".into(),
+            "/x/a-controller".into(),
+            "/x/agent.sock".into(),
+            listeners.map(Into::into).to_vec(),
+        );
+        assert_eq!(
+            child.controller.args,
+            [
+                "controller",
+                "--with-parent",
+                "--seam-dir",
+                "/x/a-controller.seam",
+                "--control",
+                "127.0.0.1:7443",
+                "--data",
+                "/x/a-controller",
+                "--socket",
+                "/x/agent.sock",
+            ]
+        );
+        assert_eq!(
+            child.serving.args,
+            [
+                "serve",
+                "--with-parent",
+                "--seam-dir",
+                "/x/a-controller.seam",
+                "--data",
+                "/x/a-controller-serve",
+                "--control",
+                "127.0.0.1:7443",
+                "--api",
+                "127.0.0.1:8080",
+            ]
+        );
     }
 
     /// H-o4 (#144 step 1, S1-7b): the refusal in the node's status is the controller program's

@@ -1,21 +1,24 @@
 //! The API on a member that does not run the controller's services (#144 8c): a standby, or a
-//! controller member before it holds the keys a leader needs. It serves the API's router on the
-//! same two listeners as a voter (loopback and network), with a certificate for `api.torngat` that
-//! the leader issued it on its own peer connection (`Cluster.IssueApiCertificate`,
-//! [`torngat_peer::api_cert`]), for a key it made and keeps. It answers only its version and sends
+//! controller member before it holds the keys a leader needs. Its serving program ([`crate::serve`]
+//! in mode no services, #144 S2-6e) serves the API's router on the same two listeners as a voter
+//! (loopback and network), with a certificate for `api.torngat` that the leader issued it, for a
+//! key it made and keeps: asked of its controller program (`Server.Certificate`), which asks the
+//! leader on the member's peer connection (`Cluster.IssueApiCertificate`,
+//! [`torngat_peer::api_cert`]). It answers only its version and sends
 //! the administrator to the leader (or answers that none is known), whatever its replica takes
 //! itself for ([`torngat_apiserver::Runs::NoServices`]); it never reports that it runs the
 //! services, and runs no control and no join endpoint.
 //!
-//! - The key: `member/api.key` (PKCS#8 PEM, 0600), made once (P-256, as the controller
-//!   certificate's, [`crate::promotion::key`]) and written before its request leaves the node.
-//!   The chain: `member/api.pem`. Both go with the member directory when the membership ends.
+//! - The key: `tls/api.key` in the serving program's directory (PKCS#8 PEM, 0600), made once
+//!   (P-256, as the controller certificate's, [`crate::promotion::key`]) and written before its
+//!   request leaves the node. The chain: `tls/api.pem`. A pair of another cluster is removed at
+//!   start ([`crate::certs::drop_other_clusters`]).
 //! - A chain is kept and presented only if its leaf has the API profile (`api.torngat` alone,
 //!   server authentication only), is for that key, is the cluster CA's and is valid now. A kept
 //!   chain is served at start without asking anyone.
 //! - Asked when there is none valid, and again once two thirds of its life have passed, looked at
-//!   at start and each hour, only once its own record learns (`learner` or `ready`, as this
-//!   replica's roster has it, Q69 b: the leader issues one only then; looked at every 5 s until
+//!   at start and each hour, only once its own record learns (`learner` or `ready`, as the
+//!   member records say, Q69 b: the leader issues one only then; looked at every 5 s until
 //!   then, so no request leaves while the record is `adding`).
 //!   A renewed chain is written before it is presented. A failure waits one minute, doubling up
 //!   to 16, each new reason logged once.
@@ -27,7 +30,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,15 +38,13 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use torngat_api::Name;
-use torngat_apiserver::Listener;
 use torngat_controller::CertSlot;
 use zeroize::Zeroizing;
 
 use crate::Res;
 use crate::promotion::{FIRST_WAIT, LONGEST_WAIT};
 
-/// The API certificate's key (PEM, 0600) and chain (PEM), in the member directory.
+/// The API certificate's key (PEM, 0600) and chain (PEM).
 pub(crate) const KEY: &str = "api.key";
 pub(crate) const CHAIN: &str = "api.pem";
 /// How often the certificate held is looked at for renewal.
@@ -54,12 +55,12 @@ const LEARNS_LOOK: Duration = Duration::from_secs(5);
 /// How often a member whose leader does not know the call asks again, and says so.
 const OLDER_LEADER_EVERY: Duration = Duration::from_secs(60);
 /// How long the leader may take to answer.
-const ASK_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const ASK_WAIT: Duration = Duration::from_secs(10);
 /// The wait before a listener that could not open, or that ended, is tried again.
 pub(crate) const LISTEN_RETRY: Duration = Duration::from_secs(30);
 
-/// Where a member's API listens: the controller program's addresses (`torngatd controller`'s
-/// flags, the same as a voter's), and how long it waits before it tries a listener again.
+/// Where a member's API listens: the serving program's addresses (`torngatd serve`'s flags, the
+/// same as a voter's), and how long it waits before it tries a listener again.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct At {
     pub loopback: SocketAddr,
@@ -67,55 +68,23 @@ pub(crate) struct At {
     pub retry: Duration,
 }
 
-/// The leader's answer to a request for a certificate, by the member this replica takes for the
-/// leader ([`ask_leader`] on the member's peer connection, or a test's).
+/// The leader's answer to a request for a certificate: `Server.Certificate` of the member's
+/// controller program, which asks the leader on its peer connection, or a test's.
 pub(crate) type Ask = Arc<
     dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<String, Failure>> + Send>> + Send + Sync,
 >;
 
-/// [`torngat_peer::api_cert::ask`] on `wired`'s peer connections: a leader that does not know the
-/// call is [`Failure::OlderLeader`].
-async fn ask_leader(wired: &torngat_peer::Wired, csr: Vec<u8>) -> Result<String, Failure> {
-    torngat_peer::api_cert::ask(&wired.dialer, &wired.store, csr, ASK_WAIT)
-        .await
-        .map_err(|e| {
-            if e.unknown_call() {
-                Failure::OlderLeader
-            } else {
-                Failure::Other(e.to_string())
-            }
-        })
-}
-
-/// Whether this member's own record learns (`learner` or `ready`), as its replica's roster has it.
+/// Whether this member's own record learns (`learner` or `ready`), as the member records say.
 pub(crate) type Learns = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Whether member `id`'s record learns (`learner` or `ready`, not removed) in `roster`: this
-/// replica's records, read from its own copy by the roster's task (no read of the store here).
-pub(crate) fn own_record_learns(
-    roster: &dyn torngat_peer::Roster,
-    id: torngat_store::NodeId,
-) -> bool {
-    roster
-        .members()
-        .is_some_and(|m| m.iter().any(|m| m.id == id && m.learns && !m.removed))
-}
-
-/// The certificate's files and what checks a chain: the member directory and the cluster CA's
-/// certificate (DER).
+/// The certificate's files and what checks a chain: the serving program's `tls/` directory and the
+/// cluster CA's certificate (DER).
 pub(crate) struct Files {
     pub dir: PathBuf,
     pub ca_der: Vec<u8>,
 }
 
 impl Files {
-    pub(crate) fn of(data: &Path, ca_der: &[u8]) -> Self {
-        Self {
-            dir: data.join(crate::member::MEMBER_DIR),
-            ca_der: ca_der.to_vec(),
-        }
-    }
-
     /// The key (PEM): read, or made and written (0600) once. Its directory made if it is not
     /// there.
     pub(crate) fn key(&self) -> Res<Zeroizing<String>> {
@@ -181,6 +150,15 @@ pub(crate) enum Failure {
     /// The member taken for the leader does not know the call (an earlier release).
     OlderLeader,
     Other(String),
+}
+
+impl From<torngat_seam::OpError> for Failure {
+    fn from(e: torngat_seam::OpError) -> Self {
+        match e {
+            torngat_seam::OpError::Unimplemented(_) => Self::OlderLeader,
+            e => Self::Other(e.to_string()),
+        }
+    }
 }
 
 /// What the certificate loop says after an attempt.
@@ -322,118 +300,38 @@ impl Certs {
     }
 }
 
-/// Serves `state` on the two listeners of `at` once `slot` holds a certificate, for ever: a
-/// listener that cannot open, or that ends, is logged and both are tried again after `at.retry`.
+/// Serves `state` on the two listeners of `at` once `slot` holds a certificate, until `stop` (the
+/// requests under way then have their time, [`crate::serve::api_listeners`]): a listener that
+/// cannot open, or that ends, is logged and both are tried again after `at.retry`.
 pub(crate) async fn serve(
     at: At,
     state: torngat_apiserver::AppState,
     mut slot: watch::Receiver<Option<Arc<CertSlot>>>,
+    stop: torngat_controller::Stop,
 ) {
-    let held = match slot.wait_for(Option::is_some).await {
-        Ok(held) => held.clone(),
-        Err(_) => return,
+    let held = tokio::select! {
+        held = slot.wait_for(Option::is_some) => held.ok().and_then(|h| h.clone()),
+        () = stop.clone().requested() => None,
     };
     let Some(slot) = held else {
         return;
     };
     loop {
-        let opened =
-            crate::api_listener(at.loopback, slot.clone(), state.clone(), Listener::Loopback)
-                .and_then(|local| {
-                    let network = crate::api_listener(
-                        at.network,
-                        slot.clone(),
-                        state.clone(),
-                        Listener::Network,
-                    )?;
-                    Ok((local, network))
-                });
-        match opened {
-            Ok((local, network)) => {
+        match crate::serve::api_listeners((at.loopback, at.network), &slot, &state, &stop) {
+            Ok(serving) => {
                 tracing::info!(api = %at.loopback, api_tls = %at.network,
                     "API up (a member that does not run the controller's services: it answers its \
                      version and sends the administrator to the leader)");
-                let ended = tokio::select! {
-                    r = local => r,
-                    r = network => r,
-                };
-                let why = ended.err().unwrap_or_default();
+                let Err(why) = serving.await else { return };
                 tracing::error!(error = %why, retry = ?at.retry, "the API's listeners stopped: tried again");
             }
             Err(e) => tracing::error!(error = %e, retry = ?at.retry,
                 "cannot open the API's listeners: tried again (the store runs on)"),
         }
-        tokio::time::sleep(at.retry).await;
-    }
-}
-
-/// The API of a member without the controller's services, running until [`StandbyApi::stop`].
-pub(crate) struct StandbyApi {
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl StandbyApi {
-    /// Starts it for the member whose store and peer connections are `wired`, on node `node`
-    /// whose controller program keeps its files in `data`, of the cluster CA `ca_der`.
-    pub(crate) fn start(
-        data: &Path,
-        node: Name,
-        ca_der: &[u8],
-        at: At,
-        wired: Arc<torngat_peer::Wired>,
-    ) -> Res<Self> {
-        let seam = crate::serving_seam(&wired, &node);
-        let state = torngat_apiserver::AppState {
-            seam: seam.clone(),
-            admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
-            ca_hash: torngat_pki::CaHash::of(ca_der),
-            cluster: wired.cluster(),
-            backup: torngat_apiserver::Backup::new(|| async {
-                Err(torngat_apiserver::ApiError::Unavailable)
-            }),
-            uploads: None,
-            consoles: torngat_apiserver::Consoles::new(
-                |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
-                |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
-            ),
-            leader: crate::roster_leader(&wired),
-            current: torngat_members::leader::Current::new(seam.clone()),
-            runs: torngat_apiserver::Runs::NoServices,
-            // No scheduler runs on a standby: `status.scheduler` is never shown here.
-            scheduler: torngat_seam::SchedulerStatusHandle::default(),
-        };
-        // A read index of the leader each second, for the follower half of `Current` (#144 8d,
-        // Q91 a): stopped with the API.
-        let follow = crate::follow_leader(&wired, state.current.clone());
-        let (tx, rx) = watch::channel(None);
-        let asking = wired.clone();
-        let certs = Certs {
-            files: Files::of(data, ca_der),
-            ask: Arc::new(move |csr| {
-                let w = asking.clone();
-                Box::pin(async move { ask_leader(&w, csr).await })
-            }),
-            learns: {
-                use torngat_store::Leadership as _;
-                let (roster, id) = (wired.roster.clone(), seam.id());
-                Arc::new(move || own_record_learns(&*roster, id))
-            },
-            slot: tx,
-        };
-        let task = tokio::spawn(async move {
-            tokio::join!(certs.run(), serve(at, state, rx), follow);
-        });
-        Ok(Self { task })
-    }
-
-    /// Stops it: its listeners close (no connection is taken from then on) and its certificate
-    /// is no longer looked at. A connection already open runs in a task of its own and ends on
-    /// its own (the client's close or the read timeout); after the store stops, it can only be
-    /// answered that nothing is known. Harmless: this stop comes only when the member's program
-    /// stops or its membership ends, and the process exits or the connection ends with it.
-    pub(crate) async fn stop(self) {
-        self.task.abort();
-        let _ = self.task.await;
+        tokio::select! {
+            () = tokio::time::sleep(at.retry) => {}
+            () = stop.clone().requested() => return,
+        }
     }
 }
 
