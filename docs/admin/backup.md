@@ -65,7 +65,12 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 ## Restore
 
 1. Make sure that the old controllers are all off and never come back: two at once corrupt the cluster. If one was
-   stolen, do not restore: its disk may hold the CA and platform keys. Reinstall.
+   stolen, do not restore: its disk may hold the CA and platform keys. Reinstall. Off means powered off for good, or
+   its agent masked and stopped. A stop alone is not enough, and neither is a `--runtime` mask: `torngatd` starts
+   again at the next boot. On each old controller that runs, or may be started again, except one you restore on in
+   place, run `systemctl mask torngatd` (without `--runtime`), then `systemctl stop torngatd torngat-controller`.
+   Its instances keep running. To use that machine again, after you have cleared it (see "Controllers of then",
+   below), also run `systemctl unmask torngatd` before you start `torngatd`.
 2. Choose the machine. Either:
    - a new machine: [install](install.md) a node up to sealing it, with the **address the other nodes know the
      controller by**, and the new disks or the old ones with the volumes; or
@@ -76,9 +81,14 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 
    ```sh
    torngatd restore --backup torngat-backup-... --admin-key torngatk1-sha256:...
+   # A machine installed again with LVM data disks, once for each disk: lvm lvmdevices --adddev <disk>
    systemctl unmask --runtime torngatd
    systemctl start torngatd
    ```
+
+   A machine installed again does not find an LVM pool until each of its data disks is added again, and the
+   instances that use the pool cannot start until then: add them before you start `torngatd`
+   ([storage](storage.md#nothing-is-opened-by-itself)).
 
    `torngatd restore` asks for the recovery code: type it and press Enter. On a terminal it is not shown as you type
    it; it can also come from a pipe on standard input. A Ctrl-C at that prompt leaves the terminal without echo: bash
@@ -104,7 +114,8 @@ become the new machine's): to make such a node the controller, restore in place 
 own name (`--name` is refused).
 
 The restored node keeps the node id (`metadata.uid`) of the backup's record of its name, whatever key it holds now:
-a controller installed again on the same machine, with its data disks, finds its pools and volumes again. Restore
+a controller installed again on the same machine, with its data disks, finds its pools and volumes again (an LVM
+pool once its disks are added again, step 3). Restore
 under the name of the machine you restore on: under another node's name, the restored machine takes that node's
 pools, host networks and instances. A name the backup has no record of gets a new id.
 
@@ -225,7 +236,7 @@ The cluster is then as it was at the backup:
   being taken away stay so, and end by themselves.
 
   ```sh
-  torngatd restore --backup torngat-backup-... --keep-standby n2 --keep-standby n3
+  torngatd restore --backup torngat-backup-... --admin-key torngatk1-sha256:... --keep-standby n2 --keep-standby n3
   ```
 - Controllers of then (voting or not, see [More controllers](nodes.md#more-controllers)): none is kept but the
   restored node. Their copy of the store and the keys they hold are of the old cluster. Each membership ends
