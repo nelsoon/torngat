@@ -326,7 +326,8 @@ A project's key belongs to that project, known by its `uid`: a project made late
   image's that this node imports now, or that it copies into a boot disk. The controller logs `volume key given`. A node must ask again after a reboot.
 - A removed node gets no key ([remove a node](nodes.md#remove-a-node)). A node cannot be removed while it has pools or
   instances (a lost or stolen one: later); it is only given the keys of volumes on it that an instance uses.
-- A minute or so after a volume is gone, its key is destroyed: the platform never gives it out again. It is not erased.
+- A minute or so after a volume is gone, its key is destroyed: the platform does not give it out again, except after
+  a restore, or a recovery of the store, from a copy that still has the key. It is not erased.
   Its encrypted copy stays, with no time bound, in the store's own log, snapshots and old files on every controller, one
   that is behind or was removed too, and in every backup made before; reading it takes the platform key, or
   for a backup the recovery code. How long you keep backups is your rule to set.

@@ -57,6 +57,7 @@ mod fence;
 pub mod heard;
 mod on_node;
 pub mod operations;
+pub mod project_key;
 pub mod relay;
 mod remove_instance;
 pub mod server;

@@ -10,6 +10,7 @@ use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
+use torngat_seam::project_key::{LiveProjectKey, ProjectKeyRecord};
 use torngat_seam::{
     KeyFuture, OpError, PlatformKeyOperations, QuestionFuture, SchedulingQuestions, VolumeKeyAnswer,
 };
@@ -20,7 +21,6 @@ use uuid::Uuid;
 
 use crate::identity::Caller;
 use crate::keys;
-use crate::project_keys::{LiveProjectKey, ProjectKeyRecord};
 use crate::scheduler::{ScheduleError, list_all};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -381,13 +381,20 @@ async fn project_key(
     let refused = |why: &str| Err(OpError::Refused(why.into()));
     let path = scope.segments().join("/");
     let state_at = torngat_seam::tenancy_state_key(scope)?;
-    let not_found = "the volume's project is not found";
+    let not_found = || {
+        // A volume that has a key had a project: its state key is gone or damaged.
+        if let Some(id) = needs {
+            tracing::error!(volume = %volume, project = path, needs = %id,
+                "the project of a volume that has a key is not found");
+        }
+        refused("the volume's project is not found")
+    };
     let Some(v) = store.get(&state_at).await? else {
-        return refused(not_found);
+        return not_found();
     };
     let Ok(state) = StateKey::decode(TenancyKind::Project, &v.value) else {
         tracing::error!(project = path, "the project's state key is unreadable");
-        return refused(not_found);
+        return not_found();
     };
     let uid = state.uid;
     let state_as_read = Condition::Revision {

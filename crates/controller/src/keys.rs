@@ -132,9 +132,9 @@ pub fn platform_scope_key() -> Result<Key, KeyError> {
     Key::new("keys", ["projects", "platform"])
 }
 
-/// A project's wrapped key ([`crate::project_keys::ProjectKeyRecord`]), by the project's uid.
+/// A project's wrapped key ([`torngat_seam::project_key`]), by the project's uid.
 pub fn project_key(uid: Uuid) -> Result<Key, KeyError> {
-    Key::new("keys", ["projects", &uid.hyphenated().to_string()])
+    torngat_seam::project_key::key(uid)
 }
 
 /// A volume's wrapped key ([`crate::volume_keys::VolumeKeyRecord`]), by the volume's uid.

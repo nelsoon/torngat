@@ -1,13 +1,21 @@
-//! The record of a project's key (#555), which `Volume.Key` makes ([`crate::volume_keys`]).
+//! The record of a project's key (#555), which `Volume.Key` makes
+//! (`crates/controller/src/volume_keys.rs`), and where it is stored.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Scope;
 use torngat_keys::Wrapped;
-use torngat_seam::OpError;
+use torngat_store::{Key, KeyError};
 use uuid::Uuid;
 
-/// The record of a project's key, by the project's uid ([`crate::keys::project_key`]), never by its name:
+use crate::OpError;
+
+/// Where the key record of the project whose uid is `uid` is stored.
+pub fn key(uid: Uuid) -> Result<Key, KeyError> {
+    Key::new("keys", ["projects", &uid.hyphenated().to_string()])
+}
+
+/// The record of a project's key, by the project's uid ([`key`]), never by its name:
 /// a project made later under the same name is another project and has another key.
 ///
 /// At-rest format, version 1, JSON with no other field. Live:

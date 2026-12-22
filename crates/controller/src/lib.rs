@@ -33,7 +33,6 @@ pub mod membership;
 mod node_index;
 mod node_refs;
 mod ops;
-pub mod project_keys;
 pub mod reachability;
 pub mod removals;
 mod sched;

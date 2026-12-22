@@ -19,8 +19,8 @@ use torngat_api::Scope;
 use torngat_api::node::Node;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_controller::keys;
-use torngat_controller::project_keys::ProjectKeyRecord;
 use torngat_controller::volume_keys::VolumeKeyRecord;
+use torngat_seam::project_key::ProjectKeyRecord;
 use torngat_seam::{OpError, VolumeKeyAnswer};
 use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
 use uuid::Uuid;
@@ -702,6 +702,35 @@ async fn a_project_key_is_found_by_uid() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The wrapped key is bound to the project's uid: a live record copied to another uid's place, its
+/// `project` made to match, does not open there, not even for the volume that names its key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_key_copied_to_another_uid_opens_nothing() {
+    let (e, p, uid) = ready().await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let (_, key) = given(ask(&e, "n1", &v).await);
+    let live = get(&e.store, &keys::project_key(uid).unwrap()).await;
+    let mut copy: serde_json::Value = serde_json::from_slice(&live.unwrap().value).unwrap();
+    let other = Uuid::now_v7();
+    copy["project"] = json!(other);
+    put(&e.store, keys::project_key(other).unwrap(), &copy).await;
+    // Every check before the unwrapping passes: a live record, of this scope, with the id needed.
+    let id = key_record(&e, &v).await.project_key;
+    match project_record(&e, other).await {
+        Some(ProjectKeyRecord::Live(rec)) => assert_eq!((rec.scope, rec.id), (web(), id)),
+        r => panic!("{r:?}"),
+    }
+    let before = key_records(&e).await;
+    name_project(&e, &web(), other).await;
+    let r = ask(&e, "n1", &v).await;
+    assert!(matches!(r.key, Err(OpError::Internal(_))), "{r:?}");
+    assert_eq!(r.writes, 0);
+    assert_eq!(key_records(&e).await, before);
+    name_project(&e, &web(), uid).await;
+    assert_eq!(given(ask(&e, "n1", &v).await), (0, key));
+    e.store.shutdown().await.unwrap();
+}
+
 /// Two first volumes of a project at once, whichever write comes first: one project key, both
 /// volumes under it. In a few projects one after the other, as the race may go either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -883,17 +912,59 @@ impl std::io::Write for ToLog {
     }
 }
 
+fn keep_the_log() {
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(|| ToLog)
+        .with_env_filter("torngat_controller=info")
+        .try_init();
+}
+
+/// A volume that has a key, whose project's state key is gone or cannot be read: refused, with an
+/// error line that names the volume and the key's id; for a volume without a key there is none.
+/// Nothing is written, and the volume opens again once the state key is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_state_key_of_a_volume_that_has_a_key_is_logged() {
+    keep_the_log();
+    let (e, p, uid) = ready().await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let new = volume(&e, &web(), "b", &p, true).await;
+    let (_, key) = given(ask(&e, "n1", &v).await);
+    let id = key_record(&e, &v).await.project_key.to_string();
+    let before = key_records(&e).await;
+    let of = |v: &Volume| {
+        let log = String::from_utf8(LOG.lock().unwrap().clone()).unwrap();
+        let disk = v.metadata.uid.to_string();
+        let lines = log.lines().filter(|l| {
+            l.contains("the project of a volume that has a key is not found") && l.contains(&disk)
+        });
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let not_found = refused("the volume's project is not found");
+    let gone = e.store.delete(state_at(&web()), Precondition::None).await;
+    gone.unwrap();
+    assert_eq!(refusal(ask(&e, "n1", &v).await), not_found);
+    let unreadable = json!({"v": 2, "uid": uid});
+    put(&e.store, state_at(&web()), &unreadable).await;
+    assert_eq!(refusal(ask(&e, "n1", &v).await), not_found);
+    assert_eq!(refusal(ask(&e, "n1", &new).await), not_found);
+    let lines = of(&v);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|l| l.contains("ERROR") && l.contains(&id)));
+    assert!(of(&new).is_empty());
+    assert_eq!(key_records(&e).await, before);
+    name_project(&e, &web(), uid).await;
+    assert_eq!(given(ask(&e, "n1", &v).await), (0, key));
+    e.store.shutdown().await.unwrap();
+}
+
 /// A disk made before project keys went by uid: its key record names a project key that is under
 /// the project's name, which nothing reads. It is refused with the one text, whatever its project
 /// is now (active, being deleted, with a key of its own), with an error line that names the disk;
 /// nothing is made for it, and nothing it had is touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disk_made_before_keys_went_by_uid_is_refused_with_its_text() {
-    let _ = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(|| ToLog)
-        .with_env_filter("torngat_controller=info")
-        .try_init();
+    keep_the_log();
     let (e, p, uid) = ready().await;
     let mut old = volume(&e, &web(), "old", &p, true).await;
     old.status.formatted = true;

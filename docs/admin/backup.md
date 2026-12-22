@@ -185,7 +185,8 @@ The cluster is then as it was at the backup:
   backup that has them. Until a node connects, its instances made since then keep running, and their network
   addresses, free in the restored controller, can be given to new instances. Instances deleted since then start again.
   Use the latest backup.
-- Volumes made since then are unknown, and their keys are gone: their data is lost.
+- Volumes made since then are unknown, and their keys are gone: their data is lost. So is that of a volume which was made
+  before the backup and first used after it: it is still listed, but with an error, as its disk does not open.
 - A node that joined since then must join again: on it, stop `torngatd`, remove `node.json` and `identity` from
   `/var/lib/torngat`, and use a new token. One that was removed since then is accepted again. A node that was
   [registered in advance](nodes.md#register-a-node-in-advance) and joined since then comes back as a registration, so
