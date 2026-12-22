@@ -33,7 +33,9 @@ fn the_written_out_ml_dsa_tokens_give_what_they_must() {
     let file = include_str!("vectors-add-only/tokens-ml-dsa-1.json");
     let file: Value = serde_json::from_str(file).unwrap();
     let keys = file["jwks"]["keys"].as_array().unwrap();
-    for vector in file["vectors"].as_array().unwrap() {
+    let vectors = file["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 8);
+    for vector in vectors {
         let given = match verdict(vector[1].as_str().unwrap(), keys) {
             Ok(()) => "ok".to_owned(),
             Err(refusal) => format!("{refusal:?}"),
