@@ -289,10 +289,10 @@ pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
 
 /// The scheduler's state as the leader's scheduling side last told it, read by the serving side
 /// for `status.scheduler` on its own node (#157 PR B2, owner's decision Q361 a). Memory only:
-/// never stored, no store call. In one process until the programs are split; then the liveness
-/// stream carries it from the scheduling program to the serving program ([`heard`], #144 S2-8,
-/// owner's decision Q524 a): its client sends each change ([`SchedulerStatusHandle::changes`]),
-/// its server sets what passed its checks in a handle of its own. Empty on a controller whose
+/// never stored, no store call. The liveness stream carries it from the scheduling program to the
+/// serving program ([`heard`], #144 S2-8, owner's decision Q524 a): its client sends each change
+/// ([`SchedulerStatusHandle::changes`]), its server sets what passed its checks in a handle of its
+/// own, and the serving program shows the API that, or why there is none. Empty on a controller whose
 /// scheduler does not lead. Clones share the state.
 #[derive(Debug, Clone)]
 pub struct SchedulerStatusHandle(

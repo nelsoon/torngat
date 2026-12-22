@@ -1315,6 +1315,46 @@ mod tests {
         assert_eq!(disks.waiting, None);
     }
 
+    /// Of the volumes open on the node, an instance gets those it lists that the controller
+    /// attached to it, and no other.
+    #[test]
+    fn an_instance_gets_only_the_volumes_it_lists_that_are_attached_to_it() {
+        let inst: Instance = object(
+            "i1",
+            serde_json::json!({"vcpus": 1, "memory_mib": 256,
+                "disks": [{"volume": "own"}, {"volume": "others"}, {"volume": "free"}]}),
+            serde_json::json!({}),
+        );
+        let volume = |name: &str, attached: Option<Uuid>| -> Volume {
+            object(
+                name,
+                serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+                serde_json::json!({"phase": "ready", "formatted": true, "attached_to": attached}),
+            )
+        };
+        let volumes = [
+            volume("own", Some(inst.metadata.uid)),
+            volume("others", Some(Uuid::now_v7())),
+            volume("free", None),
+            volume("unlisted", Some(inst.metadata.uid)),
+        ];
+        let fast = object(
+            "fast",
+            serde_json::json!({"pools": ["p1"]}),
+            serde_json::json!(null),
+        );
+        let s = storage(&volumes.iter().collect::<Vec<_>>());
+        let a = Assigned {
+            volumes: volumes.to_vec(),
+            volume_types: vec![fast],
+            ..Default::default()
+        };
+        let disks = s.disks(Some(&a), &inst);
+        let ready: Vec<Uuid> = disks.ready.iter().map(|d| d.volume).collect();
+        assert_eq!(ready, [volumes[0].metadata.uid]);
+        assert_eq!(disks.waiting.as_deref(), Some("waiting for volume others"));
+    }
+
     #[test]
     fn a_fill_writes_only_once_the_controller_has_formatted() {
         let image = Uuid::now_v7();
