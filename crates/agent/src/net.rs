@@ -1517,11 +1517,14 @@ mod tests {
         );
     }
 
-    /// A host of files only, under a directory; it runs nothing. Its writes fail with `fail`.
+    /// A host of files only, under a directory; it runs nothing, and notes what it was asked to.
+    /// Its writes fail with `fail`.
+    #[derive(Default)]
     struct Files {
         leases: PathBuf,
         metadata: PathBuf,
         fail: bool,
+        asked: std::sync::Mutex<Vec<String>>,
     }
 
     impl Files {
@@ -1534,7 +1537,9 @@ mod tests {
     }
 
     impl Host for Files {
-        async fn run(&self, _: &str, _: &[&str], _: Option<&[u8]>) -> Result<String, String> {
+        async fn run(&self, p: &str, args: &[&str], _: Option<&[u8]>) -> Result<String, String> {
+            let asked = format!("{p} {}", args.join(" "));
+            self.asked.lock().unwrap().push(asked);
             Err("runs nothing".into())
         }
 
@@ -1573,6 +1578,18 @@ mod tests {
         }
     }
 
+    /// The bridge is in secure fail mode from the one command that makes it: it forwards nothing
+    /// before its flows are there. Nothing more is set up when that command fails.
+    #[tokio::test]
+    async fn the_bridge_is_made_in_secure_fail_mode() {
+        let mut ovs = Ovs::new(Files::default(), None);
+        ovs.base().await.unwrap_err();
+        assert!(!ovs.based);
+        let bridge =
+            format!("{VSCTL} --may-exist add-br {BRIDGE} -- set Bridge {BRIDGE} fail-mode=secure");
+        assert_eq!(*ovs.host.asked.lock().unwrap(), [bridge]);
+    }
+
     /// Emptying the tables, as the node stops running its instance side: those left by an earlier
     /// run are emptied by a datapath never set up in this one; none is made where there is none,
     /// and the temporary file of a write cut short is removed; a write that fails is an error,
@@ -1584,6 +1601,7 @@ mod tests {
             leases: dir.path().join("leases.json"),
             metadata: dir.path().join("table.json"),
             fail,
+            ..Default::default()
         };
         // A first write cut short leaves only its temporary file, user data in it.
         std::fs::write(dir.path().join("table.tmp"), b"{\"10.0.0.2\":{}}").unwrap();

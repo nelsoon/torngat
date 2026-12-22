@@ -1123,4 +1123,251 @@ mod tests {
         }
         store.shutdown().await.unwrap();
     }
+
+    /// A store with a controller, a node `node-1` and its pool `pool-1`, another node `node-2`
+    /// and its `pool-2`: names no message to a tenant may hold.
+    struct Fx {
+        store: torngat_store::Store,
+        ctl: Controller,
+        pools: [StoragePool; 2],
+        _dir: tempfile::TempDir,
+    }
+
+    impl Fx {
+        async fn new() -> Self {
+            let (_dir, store) = crate::node_index::tests::store().await;
+            let ctl = Controller::new(
+                store.clone(),
+                std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+            );
+            let pools = [1, 2].map(|i| {
+                let node = format!("node-{i}");
+                obj::<StoragePool>(
+                    &format!("pool-{i}"),
+                    json!({"kind": "platform"}),
+                    json!({"node": node, "driver": "lvm", "source": "data"}),
+                    json!({"claimed": true, "ready": true,
+                           "node_uid": crate::node_index::tests::node_uid(&node)}),
+                )
+            });
+            let fx = Self {
+                store,
+                ctl,
+                pools,
+                _dir,
+            };
+            for p in &fx.pools {
+                let node = &p.spec.node;
+                let record = crate::node_index::tests::node_record(
+                    node.as_str(),
+                    p.status.node_uid.unwrap(),
+                );
+                fx.put(keys::node(node).unwrap(), record).await;
+                let at = keys::storage_pool(&p.metadata.name).unwrap();
+                fx.put(at, serde_json::to_vec(p).unwrap()).await;
+            }
+            fx
+        }
+
+        async fn put(&self, key: torngat_store::Key, value: Vec<u8>) {
+            self.store
+                .put(key, value, Precondition::None)
+                .await
+                .unwrap();
+        }
+
+        /// The volume `name`, ready on `pool`, with `status` besides.
+        async fn volume(&self, name: &str, pool: &StoragePool, status: serde_json::Value) {
+            let mut s = json!({"phase": "ready",
+                "pool": {"name": pool.metadata.name, "uid": pool.metadata.uid}});
+            s.as_object_mut()
+                .unwrap()
+                .extend(status.as_object().unwrap().clone());
+            let spec = json!({"volume_type": "fast", "size_gib": 1});
+            let v: Volume = obj(name, project(), spec, s);
+            self.put(vkey(name), serde_json::to_vec(&v).unwrap()).await;
+        }
+
+        /// The instance `name` with these data disks, on `node` if any.
+        async fn instance(&self, name: &str, disks: &[&str], node: Option<&str>) -> Instance {
+            let disks: Vec<_> = disks.iter().map(|d| json!({"volume": d})).collect();
+            let i: Instance = obj(
+                name,
+                project(),
+                json!({"vcpus": 1, "memory_mib": 64, "disks": disks}),
+                json!({"node": node, "node_uid": node.map(crate::node_index::tests::node_uid)}),
+            );
+            self.put(ikey(name), serde_json::to_vec(&i).unwrap()).await;
+            i
+        }
+
+        async fn read<T: serde::de::DeserializeOwned>(&self, key: torngat_store::Key) -> Option<T> {
+            let v = self.store.get(&key).await.unwrap()?;
+            Some(serde_json::from_slice(&v.value).unwrap())
+        }
+
+        async fn user_of(&self, volume: &str) -> Option<Uuid> {
+            let v: Volume = self.read(vkey(volume)).await.unwrap();
+            v.status.attached_to
+        }
+
+        async fn pass(&self) {
+            disks_once(self.ctl.sched()).await.unwrap();
+        }
+    }
+
+    fn scope() -> Scope {
+        serde_json::from_value(project()).unwrap()
+    }
+
+    fn vkey(name: &str) -> torngat_store::Key {
+        keys::volume(&scope(), &n(name)).unwrap()
+    }
+
+    fn ikey(name: &str) -> torngat_store::Key {
+        keys::instance(&scope(), &n(name)).unwrap()
+    }
+
+    /// Two instances that list one volume, both decided from the same read of the store (two
+    /// passes at once): one gets it, the other is told it is used.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_volume_is_attached_to_one_of_two_instances_at_once() {
+        let fx = Fx::new().await;
+        let node = (&n("node-1"), fx.pools[0].status.node_uid.unwrap());
+        for round in 0..10 {
+            fx.volume("data", &fx.pools[0], json!({})).await;
+            let a = fx.instance("a", &["data"], Some("node-1")).await;
+            let b = fx.instance("b", &["data"], Some("node-1")).await;
+            let s = fx.ctl.sched();
+            let w = World::read(&s.seam).await.unwrap().unwrap();
+            let (ra, rb) = tokio::join!(attach_all(s, &w, &a, node), attach_all(s, &w, &b, node));
+            let (winner, refused) = match (ra, rb) {
+                (Ok(_), Err(e)) => (a, e),
+                (Err(e), Ok(_)) => (b, e),
+                r => panic!("round {round}: {r:?}"),
+            };
+            assert_eq!(refused, "volume data is used by another instance");
+            assert_eq!(fx.user_of("data").await, Some(winner.metadata.uid));
+        }
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// A volume is attached only once its instance has a node and the volume is on that node. What
+    /// an instance is told when it cannot have its volumes names no node and no pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_volume_is_attached_only_on_its_instance_s_node() {
+        let fx = Fx::new().await;
+        let other = json!({"owner": {"instance": Uuid::now_v7(), "delete_with_it": true}});
+        for (name, pool, status) in [
+            ("here", 0, json!({})),
+            ("there", 1, json!({})),
+            ("waits", 0, json!({})),
+            (
+                "used",
+                0,
+                json!({"attached_to": Uuid::now_v7(), "open": true}),
+            ),
+            ("closing", 0, json!({"open": true})),
+            ("failed", 0, json!({"phase": "failed"})),
+            ("placing", 0, json!({"phase": "placing"})),
+            ("images", 0, json!({"owner": {"image": Uuid::now_v7()}})),
+        ] {
+            fx.volume(name, &fx.pools[pool], status).await;
+        }
+        // Another instance's boot disk; its owner exists, so that it stays.
+        let owner = fx.instance("owner", &[], None).await;
+        let mut boot = other;
+        boot["owner"]["instance"] = json!(owner.metadata.uid);
+        fx.volume("boot", &fx.pools[0], boot).await;
+        // Never placed: no pool of its type.
+        let v: Volume = obj(
+            "unplaced",
+            project(),
+            json!({"volume_type": "fast", "size_gib": 1}),
+            json!({}),
+        );
+        fx.put(vkey("unplaced"), serde_json::to_vec(&v).unwrap())
+            .await;
+        let here = fx.instance("i-here", &["here"], Some("node-1")).await;
+        fx.instance("i-waits", &["waits"], None).await;
+        let refused = [
+            "there", "used", "closing", "failed", "placing", "images", "boot", "unplaced",
+            "missing",
+        ];
+        for name in refused {
+            fx.instance(&format!("i-{name}"), &[name], Some("node-1"))
+                .await;
+        }
+        fx.instance("i-gone", &["waits"], Some("node-3")).await;
+        fx.pass().await;
+
+        assert_eq!(fx.user_of("here").await, Some(here.metadata.uid));
+        assert_eq!(fx.user_of("waits").await, None, "its instance has no node");
+        assert_eq!(fx.user_of("there").await, None, "on another node");
+        for name in refused.into_iter().chain(["gone"]) {
+            let i: Instance = fx.read(ikey(&format!("i-{name}"))).await.unwrap();
+            let told = i
+                .status
+                .message
+                .unwrap_or_else(|| panic!("{name}: not told"));
+            assert!(!told.contains("node-") && !told.contains("pool-"), "{told}");
+        }
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// A volume whose instance is gone, or no longer lists it, is released only once its node
+    /// reports it closed: also by a pass that read it closed and writes after it was opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_volume_is_released_only_once_closed() {
+        let fx = Fx::new().await;
+        let user = fx.instance("app", &[], Some("node-1")).await.metadata.uid;
+        for (what, by) in [("gone", Uuid::now_v7()), ("not listing it", user)] {
+            fx.volume(
+                "data",
+                &fx.pools[0],
+                json!({"attached_to": by, "open": true}),
+            )
+            .await;
+            fx.pass().await;
+            assert_eq!(fx.user_of("data").await, Some(by), "{what}, open");
+            release(&fx.store, &scope(), &n("data"), by).await.unwrap();
+            assert_eq!(fx.user_of("data").await, Some(by), "{what}, opened since");
+            fx.volume("data", &fx.pools[0], json!({"attached_to": by}))
+                .await;
+            fx.pass().await;
+            assert_eq!(fx.user_of("data").await, None, "{what}, closed");
+        }
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// While an instance or a volume does not decode, no volume is released and no boot disk
+    /// deleted, though their instance is in no list. The control: once it decodes, they are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_released_or_deleted_while_an_object_does_not_decode() {
+        let fx = Fx::new().await;
+        for broken in [ikey("broken"), vkey("broken")] {
+            let by = Uuid::now_v7();
+            fx.volume("data", &fx.pools[0], json!({"attached_to": by}))
+                .await;
+            let owner = json!({"owner": {"instance": by, "delete_with_it": true}});
+            fx.volume("gone-boot", &fx.pools[0], owner).await;
+            fx.put(broken.clone(), b"{}".to_vec()).await;
+            let deleting = async || {
+                let v: Volume = fx.read(vkey("gone-boot")).await.unwrap();
+                v.metadata.delete_time.is_some()
+            };
+            fx.pass().await;
+            let what = broken.as_str();
+            assert_eq!(fx.user_of("data").await, Some(by), "{what}");
+            assert!(!deleting().await, "{what}");
+            fx.store
+                .delete(broken.clone(), Precondition::None)
+                .await
+                .unwrap();
+            fx.pass().await;
+            assert_eq!(fx.user_of("data").await, None, "{what}");
+            assert!(deleting().await, "{what}");
+        }
+        fx.store.shutdown().await.unwrap();
+    }
 }

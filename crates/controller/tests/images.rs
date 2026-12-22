@@ -856,3 +856,139 @@ async fn a_part_that_lands_after_the_delete_leaves_nothing() {
     }
     until("the late part removed", || no_parts_left(&e, uid)).await;
 }
+/// A pool of `node`, claimed and ready, and an image `debian` ready in the volume `debian-image`
+/// on it; written by hand.
+async fn ready_image(e: &Env, node: &str) -> (Image, Volume, StoragePool) {
+    let pool = object(
+        "data",
+        &Scope::Platform,
+        json!({"node": node, "driver": "lvm", "source": "data"}),
+        json!({"node_uid": common::node_uid(node), "claimed": true, "ready": true}),
+    );
+    put(&e.store, keys::storage_pool(&n("data")).unwrap(), &pool).await;
+    let pool: StoragePool = serde_json::from_value(pool).unwrap();
+    let p = Scope::Platform;
+    let mut img = image(e, &p, "debian").await;
+    img.status.phase = ImagePhase::Ready;
+    put(&e.store, keys::image(&p, &n("debian")).unwrap(), &img).await;
+    let v = object(
+        "debian-image",
+        &p,
+        json!({"volume_type": "fast", "size_gib": 1}),
+        json!({"phase": "ready", "owner": {"image": img.metadata.uid},
+               "pool": {"name": "data", "uid": pool.metadata.uid}}),
+    );
+    put(&e.store, keys::volume(&p, &n("debian-image")).unwrap(), &v).await;
+    (img, serde_json::from_value(v).unwrap(), pool)
+}
+
+/// The boot disk `web-boot` on `pool`, being filled from the volume `from` of `img`.
+fn filling(img: &Image, from: &Volume, pool: &StoragePool) -> Volume {
+    let project = Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    serde_json::from_value(object(
+        "web-boot",
+        &project,
+        json!({"volume_type": "fast", "size_gib": 1}),
+        json!({"phase": "ready", "pool": {"name": pool.metadata.name, "uid": pool.metadata.uid},
+               "owner": {"instance": Uuid::now_v7(), "delete_with_it": true},
+               "fill": {"image": img.metadata.uid, "volume": from.metadata.uid, "size_bytes": 1}}),
+    ))
+    .unwrap()
+}
+
+/// The key of a ready image's volume goes to its node only while a volume on that node is being
+/// filled from it: not with no such volume, one already filled, one being deleted, one filled from
+/// another volume or on another node, nor once the image is not ready or is being deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_volume_s_key_is_given_only_for_a_fill() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let mut n1 = node(&e, "n1").await;
+    let mut n2 = node(&e, "n2").await;
+    let (img, from, pool) = ready_image(&e, "n1").await;
+    let mut elsewhere = pool.clone();
+    elsewhere.metadata.name = n("other");
+    elsewhere.metadata.uid = Uuid::now_v7();
+    elsewhere.spec.node = n("n2");
+    elsewhere.status.node_uid = Some(common::node_uid("n2"));
+    let at = keys::storage_pool(&n("other")).unwrap();
+    put(&e.store, at, &elsewhere).await;
+    let no = Err(Code::FailedPrecondition);
+    assert_eq!(key(&mut n1, &from).await, no, "nothing filled from it");
+
+    let good = filling(&img, &from, &pool);
+    let vkey = keys::volume(&good.metadata.scope, &good.metadata.name).unwrap();
+    let ikey = keys::image(&Scope::Platform, &n("debian")).unwrap();
+    let time = Some(time::OffsetDateTime::now_utc());
+    for what in [
+        "filled",
+        "being deleted",
+        "from another volume",
+        "on another node",
+        "the image failed",
+        "the image being deleted",
+    ] {
+        put(&e.store, vkey.clone(), &good).await;
+        put(&e.store, ikey.clone(), &img).await;
+        // The control before each: being filled from it.
+        let got = key(&mut n1, &from).await;
+        assert_eq!(got.map(|k| k.len()), Ok(32), "before: {what}");
+        assert_eq!(key(&mut n2, &from).await, Err(Code::PermissionDenied));
+        let (mut v, mut i) = (good.clone(), img.clone());
+        match what {
+            "filled" => v.status.filled = true,
+            "being deleted" => v.metadata.delete_time = time,
+            "from another volume" => v.status.fill.as_mut().unwrap().volume = Uuid::now_v7(),
+            "on another node" => {
+                let pool = v.status.pool.as_mut().unwrap();
+                (pool.name, pool.uid) = (n("other"), elsewhere.metadata.uid);
+            }
+            "the image failed" => i.status.phase = ImagePhase::Failed,
+            _ => i.metadata.delete_time = time,
+        }
+        put(&e.store, vkey.clone(), &v).await;
+        put(&e.store, ikey.clone(), &i).await;
+        assert_eq!(key(&mut n1, &from).await, no, "{what}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// An image being deleted stays, with its volume, while a boot disk is being filled from it; once
+/// that is filled, its volume is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_is_not_deleted_while_a_copy_from_it_runs() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let (mut img, from, pool) = ready_image(&e, "n1").await;
+    let mut disk = filling(&img, &from, &pool);
+    let vkey = keys::volume(&disk.metadata.scope, &disk.metadata.name).unwrap();
+    put(&e.store, vkey.clone(), &disk).await;
+    img.metadata.delete_time = Some(time::OffsetDateTime::now_utc());
+    img.status.phase = ImagePhase::Deleting;
+    let ikey = keys::image(&Scope::Platform, &n("debian")).unwrap();
+    put(&e.store, ikey, &img).await;
+    // One pass, then: whether the image is still there, and its volume's phase.
+    let pass = async || {
+        torngat_controller::images_once(e.ctl.sched())
+            .await
+            .unwrap();
+        let v = volume_now(&e, &Scope::Platform, "debian-image").await;
+        let image = image_now(&e, &img).await;
+        (image.is_some(), v.map(|v| v.status.phase))
+    };
+    assert_eq!(pass().await, (true, Some(VolumePhase::Ready)));
+    // Also when its volume is not there: the image alone is kept for the copy.
+    let at = keys::volume(&Scope::Platform, &n("debian-image")).unwrap();
+    e.store
+        .delete(at.clone(), Precondition::None)
+        .await
+        .unwrap();
+    assert_eq!(pass().await, (true, None));
+    put(&e.store, at, &from).await;
+
+    disk.status.filled = true;
+    put(&e.store, vkey, &disk).await;
+    assert_eq!(pass().await, (true, Some(VolumePhase::Deleting)));
+    e.store.shutdown().await.unwrap();
+}

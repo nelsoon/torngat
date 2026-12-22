@@ -413,6 +413,28 @@ fn the_profiles_ship_with_the_agent_and_their_loader_with_the_base() {
     }
 }
 
+/// `--fake-storage` (pools that are directories, for tests) is asked for by nothing the image ships:
+/// neither the base nor the platform extension names it outside a comment, and the agent's unit
+/// starts it without. Given by hand it is not refused: it only warns in the log.
+#[test]
+fn nothing_shipped_asks_for_fake_storage() {
+    let mut paths = Vec::new();
+    for tree in ["mkosi.extra", "sysext/tree"] {
+        walk(&image_file(tree), &mut paths);
+    }
+    let mut read = 0;
+    for path in paths.iter().filter(|p| p.is_file()) {
+        let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+        read += 1;
+        for line in lines(&text) {
+            let code = line.split(" #").next().unwrap();
+            assert!(!code.contains("fake-storage"), "{}: {line}", path.display());
+        }
+    }
+    assert!(read > 50, "the check looks at nothing: {read} files");
+    assert_eq!(values(SERVICE, "ExecStart"), ["/usr/bin/torngatd run"]);
+}
+
 /// The loader cannot be skipped and stops at the first error (Q73 a, Q142 a): a unit skipped by a
 /// condition satisfies `Requires=`, and an ignored failure (`-`) would let the agent start without
 /// its profile. It compiles every profile before it loads any (`--skip-kernel-load`, then
