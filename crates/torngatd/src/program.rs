@@ -68,6 +68,8 @@ pub(crate) struct Args {
     /// Child form (tests): it ends when its standard input closes, the agent that started it
     /// gone.
     pub with_parent: bool,
+    /// Where it binds the seam's two sockets (#144 S2-6d).
+    pub seam: crate::seam_sockets::SeamAt,
 }
 
 /// The program's refusal to start while a recovery of the store was cut short: `torngatd` ends
@@ -607,7 +609,7 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
         if let Some(leader) = crate::recover::at_start(&a.data, Some(&section))? {
             return crate::run_void(a.data, section.id, agent, reports, a.at.control, leader).await;
         }
-        return crate::run_controller(a.data, node, section, agent, reports, a.at).await;
+        return crate::run_controller(a.data, node, section, agent, reports, a.at, a.seam).await;
     }
     crate::recover::at_start(&a.data, None)?;
     standby(a.data, node, section, agent, reports, &m.ca()?, a.at).await
@@ -923,6 +925,7 @@ pub(crate) mod tests {
                 join: none,
             },
             with_parent: false,
+            seam: crate::seam_sockets::SeamAt::Test(dir.join("seam")),
         };
         (args, fake)
     }

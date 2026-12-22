@@ -61,6 +61,7 @@ mod promotion;
 mod recover;
 mod replaced;
 mod reset;
+mod seam_sockets;
 mod standby_api;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
@@ -451,6 +452,12 @@ enum Cmd {
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
+        /// Tests only: the seam's two socket directories are DIR/serve and DIR/schedule, made by
+        /// this program (mode 2750, its own group), and its sockets admit its own user. Without
+        /// it (a node): /run/torngat-controller/serve and /schedule, made by root steps of its
+        /// unit, for the user torngat-serving.
+        #[arg(long, value_name = "DIR", hide = true)]
+        seam_dir: Option<PathBuf>,
     },
     /// Empties what an ended membership left in the controller program's directory (its store,
     /// member directory and key, the keys a leader needs), once the agent says the node holds no
@@ -648,22 +655,35 @@ fn node_name(raw: &str) -> Res<Name> {
     Name::new(raw).map_err(|e| format!("invalid node name {raw:?}: {e}").into())
 }
 
-/// Holds `data`, the node's state directory, for as long as the file returned is open: an
+/// A directory held by [`hold`], let go when dropped. Unlocked, not only closed: a process started
+/// by another thread holds a copy of the descriptor, and the `flock` with it, until it executes its
+/// program, so a directory only closed could still be found busy just after (#139).
+#[derive(Debug)]
+struct Held(std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Nothing to do on an error: the close lets it go.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Holds `data`, the node's state directory, for as long as the [`Held`] returned lives: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
 /// with the process), the node halves of the offline commands ([`offline::node_half`]) take before
 /// they read or change anything, and `join`, `init` and `restore` before they make or write a key
 /// (#227, through [`hold_fresh`]); the controller program and the controller halves take the
 /// controller's directory the same way ([`hold_controller_dir`]). Refused with [`Busy`] while
 /// another process holds it, as [`hold`] and [`hold_fresh`] are.
-fn hold_state(data: &Path) -> Res<std::fs::File> {
+fn hold_state(data: &Path) -> Res<Held> {
     hold(data, STOP_FIRST)
 }
 
 /// [`hold_state`], refused with a [`Busy`] that says `busy`.
-fn hold(data: &Path, busy: &'static str) -> Res<std::fs::File> {
+fn hold(data: &Path, busy: &'static str) -> Res<Held> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
     match dir.try_lock() {
-        Ok(()) => Ok(dir),
+        Ok(()) => Ok(Held(dir)),
         Err(std::fs::TryLockError::WouldBlock) => Err(Box::new(Busy(data.to_path_buf(), busy))),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", data.display()).into()),
     }
@@ -672,7 +692,7 @@ fn hold(data: &Path, busy: &'static str) -> Res<std::fs::File> {
 /// [`hold`], then `fresh` (the command's check for a node already there) again under it: a
 /// `join`, `init` or `restore` may have set up the node between the command's first check and
 /// the lock (#227). The directory is let go when `fresh` refuses.
-fn hold_fresh(data: &Path, busy: &'static str, fresh: fn(&Path) -> Res<()>) -> Res<std::fs::File> {
+fn hold_fresh(data: &Path, busy: &'static str, fresh: fn(&Path) -> Res<()>) -> Res<Held> {
     let held = hold(data, busy)?;
     #[cfg(test)]
     if let Some(meanwhile) = tests::SET_UP_MEANWHILE.take() {
@@ -699,7 +719,7 @@ fn fresh_node_or_busy(data: &Path) -> Res<()> {
 }
 
 /// [`hold`] for the controller program's directory ([`controller_dir`]), which no join takes.
-fn hold_controller_dir(cdata: &Path) -> Res<std::fs::File> {
+fn hold_controller_dir(cdata: &Path) -> Res<Held> {
     hold(cdata, STOP_CONTROLLER)
 }
 
@@ -2134,9 +2154,14 @@ async fn run_controller(
     agent: Arc<program::Agent>,
     reports: program::Reports,
     at: Addresses,
+    seam: seam_sockets::SeamAt,
 ) -> Res<()> {
     // First: every stop signal from here on is counted.
     let stops = Stops::listen();
+    // This run of the controller program, as its seam's servers name it (#144 S2-6b, Q519 a):
+    // the same for every start of its services in this run.
+    let program = torngat_seam::server::Program::new(torngat_seam::Mode::Services);
+    let seam = (&seam, program);
     let started = tokio::time::Instant::now();
     let timing = meeting::Timing::DEFAULT;
     let guard = meeting::Guard::new(started, timing);
@@ -2236,7 +2261,7 @@ async fn run_controller(
             break (s, None);
         }
         let started = tokio::select! {
-            r = start_services(&data, &node, (&agent, &reports), at, &opened, &desk) => r,
+            r = start_services(&data, &node, (&agent, &reports), at, &opened, &desk, seam) => r,
             s = ending.any() => break (s, None),
         };
         let e = match started {
@@ -2283,9 +2308,10 @@ async fn run_controller(
         tracing::error!(error = %e, "torngatd stopping");
     }
     // The listeners first: the API's, the control and join endpoints (the calls in progress get
-    // `STOP_GRACE`), then the peer listener. Nodes that try again meanwhile are refused by the
-    // kernel at once, instead of being served by a controller whose store is stopping. The store
-    // last.
+    // `STOP_GRACE`), then the seam's servers (`CALL_WITHIN` for the calls and writes in progress;
+    // the store must outlive them), then the peer listener. Nodes that try again meanwhile are
+    // refused by the kernel at once, instead of being served by a controller whose store is
+    // stopping. The store last.
     let stopping = async {
         if let Some(services) = services {
             services.stop().await;
@@ -2671,6 +2697,8 @@ struct Services {
     controller: Task<Result<(), torngat_controller::ServeError>>,
     joiner: Task<Result<(), torngat_controller::ServeError>>,
     renewer: Task<()>,
+    /// The re-signing of its node's certificate (`own_certs::OwnNode`).
+    own_node: Task<()>,
     scheduler: Task<()>,
     members: Task<()>,
     /// The clean-up of this controller's uploads: [`Services::stop`] does not end it (as the
@@ -2680,6 +2708,9 @@ struct Services {
     stop_servers: tokio::sync::watch::Sender<bool>,
     /// The peer listener gives the keys a leader needs with this controller while it is held.
     keys: torngat_controller::controller_keys::DeskOpen,
+    /// The seam's two servers (#144 S2-6d), stopped after the endpoints, before the peer listener
+    /// and the store.
+    seam: seam_sockets::SeamTasks,
 }
 
 impl Services {
@@ -2694,17 +2725,24 @@ impl Services {
             r = &mut self.joiner => Err(format!("join endpoint stopped: {r:?}").into()),
             r = &mut self.scheduler => Err(format!("scheduler stopped: {r:?}").into()),
             r = &mut self.renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
+            r = &mut self.own_node =>
+                Err(format!("node certificate renewal stopped: {r:?}").into()),
             r = &mut self.members =>
                 Err(format!("membership reconciler stopped: {r:?}").into()),
             r = &mut self.uploads => Err(format!("upload clean-up stopped: {r:?}").into()),
+            r = &mut self.seam.serving =>
+                Err(format!("seam server (serving) stopped: {r:?}").into()),
+            r = &mut self.seam.scheduling =>
+                Err(format!("seam server (scheduling) stopped: {r:?}").into()),
             s = ending.any() => return s,
         };
         Stop::new(result, ending.stops)
     }
 
     /// Closes the desk of the keys a leader needs, the API's listeners, then the control and join
-    /// endpoints (with `STOP_GRACE` for the calls in progress). A task that ended has been awaited
-    /// in [`Services::serve`].
+    /// endpoints (with `STOP_GRACE` for the calls in progress), then the seam's two servers (with
+    /// `CALL_WITHIN` for theirs, [`seam_sockets::SeamTasks::stop`]). A task that ended has been
+    /// awaited in [`Services::serve`].
     async fn stop(self) {
         drop(self.keys);
         if !self.api.is_finished() {
@@ -2717,6 +2755,7 @@ impl Services {
                 let _ = server.await;
             }
         }
+        self.seam.stop().await;
     }
 }
 
@@ -2730,16 +2769,19 @@ pub(crate) fn serving_seam(wired: &torngat_peer::Wired, node: &Name) -> torngat_
 /// Who leads, named from the member records `wired`'s replica applied (the peer transport's): where
 /// the API sends the administrator, on a voter and on a member without the services alike.
 pub(crate) fn roster_leader(wired: &torngat_peer::Wired) -> torngat_controller::leader::Leader {
+    torngat_controller::leader::Leader::new(wired.store.clone(), roster_records(wired))
+}
+
+/// Each member's node and peer address, from the member records `wired`'s replica applied (the
+/// peer transport's roster): what names the leader, to the API and in a seam view.
+fn roster_records(wired: &torngat_peer::Wired) -> torngat_members::leader::Records {
     let roster = wired.roster.clone();
-    torngat_controller::leader::Leader::new(
-        wired.store.clone(),
-        Arc::new(move |id| {
-            use torngat_peer::Roster as _;
-            let members = roster.members()?;
-            let m = members.iter().find(|m| m.id == id && !m.removed)?;
-            Some((m.node.clone(), m.address))
-        }),
-    )
+    Arc::new(move |id| {
+        use torngat_peer::Roster as _;
+        let members = roster.members()?;
+        let m = members.iter().find(|m| m.id == id && !m.removed)?;
+        Some((m.node.clone(), m.address))
+    })
 }
 
 /// One of the API's two listeners, opened at `addr` now, presenting `slot`, and the router of
@@ -2763,7 +2805,12 @@ pub(crate) fn api_listener(
 }
 
 /// Starts the controller's services on the store `o` opened: an error is why they could not
-/// start, and nothing they started is left running.
+/// start, and nothing they started is left running. Two halves, called one after the other in this
+/// process (#144 S2-6c): the keys' side ([`start_keys_side`]: the store's checks, the platform key,
+/// the controller, its node's certificate), then the serving side ([`start_serving_side`]: uploads,
+/// the server certificates, the API's listeners, the control and join endpoints), which is given a
+/// handle and no store ([`ServingHand`]). The keys' side's tasks start once the serving side
+/// started ([`KeysSide::run`]): a serving side that cannot start leaves none of them running.
 async fn start_services(
     data: &Path,
     node: &Name,
@@ -2771,9 +2818,115 @@ async fn start_services(
     at: Addresses,
     o: &Opened,
     desk: &torngat_controller::controller_keys::Desk,
+    (seam_at, program): (&seam_sockets::SeamAt, torngat_seam::server::Program),
 ) -> Res<Services> {
+    let (keys, hand) = start_keys_side(data, node, agent, o).await?;
+    // The seam's two servers and their sockets, bound between the halves (#144 S2-6d): only once
+    // the keys' half passed, so there is no socket while a start waits; served once the serving
+    // half started, and removed with them if it cannot.
+    let seam = keys.seam(seam_at, program)?;
+    let serving = start_serving_side(data, at, hand).await?;
+    let keys = keys.run(desk, reports);
+    let seam = seam.serve();
+    tracing::info!(node = %node, member = o.m.id, api = %at.api, api_tls = %at.api_tls,
+        control = %at.control, join = %at.join, "torngatd running (controller)");
+    Ok(Services {
+        api: serving.api,
+        controller: serving.controller,
+        joiner: serving.joiner,
+        renewer: serving.renewer,
+        own_node: keys.own_node,
+        scheduler: keys.scheduler,
+        members: keys.members,
+        uploads: serving.uploads,
+        stop_servers: serving.stop_servers,
+        keys: keys.keys,
+        seam,
+    })
+}
+
+/// The keys' side of the controller's services, made by [`start_keys_side`]: what holds the
+/// store, the CA and the platform key. Its tasks start with [`KeysSide::run`].
+struct KeysSide {
+    ctl: torngat_controller::Controller,
+    /// The re-signing of its node's certificate, with the CA and the store.
+    own_node: own_certs::OwnNode,
+    /// The follower half of `Current` ([`follow_leader`]), made by [`start_keys_side`] so that
+    /// `Current` has its source before the serving side's tasks read it.
+    follow: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+    wired: Arc<torngat_peer::Wired>,
+    /// What the seam's two servers serve ([`KeysSide::seam`]).
+    seam: SeamHandles,
+}
+
+/// What the controller program's seam servers serve (#144 S2-6d): on the serving socket, the
+/// controller's own handle (its operations that sign and `Volume.Key`, with one table of open TPM
+/// challenges) with this node and its backup; on the scheduling socket, the scheduling code's
+/// handle; and beside both, the peer transport's read index, the member records, the cluster's
+/// uid and the CA's certificate.
+struct SeamHandles {
+    serving: torngat_seam::Seam,
+    scheduling: torngat_seam::Seam,
+    source: Arc<dyn torngat_members::leader::ReadIndexed>,
+    records: torngat_members::leader::Records,
+    cluster: torngat_store::ClusterUid,
+    ca_pem: String,
+}
+
+/// The keys' side's tasks once they run ([`KeysSide::run`]).
+struct KeysTasks {
+    own_node: Task<()>,
+    scheduler: Task<()>,
+    members: Task<()>,
+    /// The peer listener gives the keys a leader needs with this controller while it is held.
+    keys: torngat_controller::controller_keys::DeskOpen,
+}
+
+/// What the keys' side hands the serving side (#144 S2-6c): handles and certificates, no store,
+/// no key, no CA. Not shown here: the serving value's in-memory tables, `live` and `links`, are
+/// shared with the keys' side's `Sched`, boot relay and desk; S2-6e replaces them (liveness:
+/// S2-8's socket; links: S2-6b's `Relay`).
+struct ServingHand {
+    /// The serving code's value: its handle on the store (`seam`, with the operations the keys'
+    /// side gave it), liveness, the links, the leader, `Current`.
+    serving: torngat_controller::Serving,
+    /// The API's one handle (#144 S2-5d): it carries the controller program's backup.
+    api_seam: torngat_seam::Seam,
+    /// The scheduler's state as the API shows it (`status.scheduler`).
+    scheduler: torngat_seam::SchedulerStatusHandle,
+    /// The cluster CA's certificate (DER and PEM) and its hash.
+    ca_der: Vec<u8>,
+    ca_pem: String,
+    ca_hash: torngat_pki::CaHash,
+    cluster: torngat_store::ClusterUid,
+    /// This controller's peer address, from its member record, if it has one.
+    own: Option<SocketAddr>,
+    /// Whether an address is a member's: a join connection from one is served here, never
+    /// passed on again.
+    is_member: torngat_controller::join_pass::Members,
+}
+
+/// The serving side's tasks once it started ([`start_serving_side`]).
+struct ServingTasks {
+    api: Task<Result<(), String>>,
+    controller: Task<Result<(), torngat_controller::ServeError>>,
+    joiner: Task<Result<(), torngat_controller::ServeError>>,
+    renewer: Task<()>,
+    uploads: Task<()>,
+    stop_servers: tokio::sync::watch::Sender<bool>,
+}
+
+/// The keys' side of [`start_services`] on the store `o` opened: checks that the store may serve
+/// (initialized, a leader known, this membership current, its settings and node identities
+/// readable), loads the platform key, makes the controller and the API's handle, and re-signs its
+/// node's certificate once (#144 S2-6a). It starts no task: [`KeysSide::run`] does.
+async fn start_keys_side(
+    data: &Path,
+    node: &Name,
+    agent: &Arc<program::Agent>,
+    o: &Opened,
+) -> Res<(KeysSide, ServingHand)> {
     let Opened { ca, m, uid, wired } = o;
-    let pki = data.join("pki");
     let store = wired.store.clone();
     if !store.raft().is_initialized().await? {
         return Err(
@@ -2814,6 +2967,183 @@ async fn start_services(
             // The single voter of a cluster that never had one: made, as `init` does.
             None => Arc::new(load_platform_key(&store, data).await?),
         };
+    // Who leads, named from the member records this replica applied (the peer transport's).
+    let roster = wired.roster.clone();
+    // The other controllers send the administrator to this one's record's address, port 8443.
+    let own = {
+        use torngat_peer::Roster as _;
+        roster.members().and_then(|ms| {
+            ms.iter()
+                .find(|r| r.id == m.id && !r.removed)
+                .map(|r| r.address)
+        })
+    };
+    // A join connection from a member's address is served here, never passed on again.
+    let is_member = move |ip: IpAddr| {
+        use torngat_peer::Roster as _;
+        roster.members().is_some_and(|ms| {
+            ms.iter()
+                .any(|m| !m.removed && m.address.ip().to_canonical() == ip)
+        })
+    };
+    let leader = roster_leader(wired);
+    let ctl = torngat_controller::Controller::new(store.clone(), platform_key.clone())
+        .with_ca(ca.clone())
+        .with_cluster(*uid)
+        .with_leader(leader)
+        .with_placement_hold(torngat_controller::PLACEMENT_HOLD);
+    // The API's one handle (#144 S2-5d): it carries the controller program's backup.
+    let backups = Arc::new(backup::Backups {
+        store: store.clone(),
+        platform_key,
+        data: data.to_path_buf(),
+        name: node.clone(),
+        cluster: *uid,
+    });
+    let api_seam = torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone()))
+        .with_backup_operations(backups.clone());
+    let seam = SeamHandles {
+        serving: ctl
+            .seam
+            .clone()
+            .with_node(node.clone())
+            .with_backup_operations(backups),
+        scheduling: ctl.scheduling_seam(),
+        source: Arc::new(torngat_peer::read::ReadIndexClient::new(
+            wired.dialer.clone(),
+            store.clone(),
+        )),
+        records: roster_records(wired),
+        cluster: *uid,
+        ca_pem: ca.cert_pem().to_owned(),
+    };
+    // Its node's certificate, re-signed by this program with the CA, apart from the server
+    // certificates' renewer (#144 S2-6a).
+    let own_node = own_certs::OwnNode {
+        ca: ca.clone(),
+        store: store.clone(),
+        node: node.clone(),
+        node_certs: own_certs::NodeCerts::Agent(agent.clone()),
+    };
+    // The API and the other nodes need not wait for this one: tried again at the next check. A
+    // renewed `node.pem` is taken by the agent under its own rule, and read before it connects
+    // (`cert_path`).
+    if let Err(e) = own_node.node(time::OffsetDateTime::now_utc()).await {
+        tracing::error!(error = %e, "cannot renew this node's certificate");
+    }
+    // While it does not lead: a read index of the leader each second, for the follower half of
+    // `Current` (#144 8d, Q91 a). Its source is set here; it runs with the keys' side's tasks.
+    let follow = Box::pin(follow_leader(wired, ctl.current.clone()));
+    let hand = ServingHand {
+        serving: ctl.clone().into(),
+        api_seam,
+        scheduler: ctl.scheduler_status(),
+        ca_der: ca.cert_der().to_vec(),
+        ca_pem: ca.cert_pem().to_owned(),
+        ca_hash: ca.hash(),
+        cluster: *uid,
+        own,
+        is_member: Arc::new(is_member),
+    };
+    let keys = KeysSide {
+        ctl,
+        own_node,
+        follow,
+        wired: wired.clone(),
+        seam,
+    };
+    Ok((keys, hand))
+}
+
+impl KeysSide {
+    /// Starts the keys' side's tasks, once the serving side started: the re-signing of its node's
+    /// certificate, the protocol's level, the follower half of `Current`, the membership
+    /// reconciler and the reconcile loops. Then opens the desk of the keys a leader needs and
+    /// reports that this node runs the controller's services.
+    fn run(
+        self,
+        desk: &torngat_controller::controller_keys::Desk,
+        reports: &program::Reports,
+    ) -> KeysTasks {
+        let Self {
+            ctl,
+            own_node,
+            follow,
+            wired,
+            seam: _,
+        } = self;
+        let own_node = tokio::spawn(own_node.run());
+        // The peer protocol's active number follows the cluster level (from the lowest number this
+        // member accepts, which `Wired::open` set before Raft started).
+        tokio::spawn(member::follow_level(
+            wired.store.clone(),
+            wired.dialer.protocol().clone(),
+            member::LEVEL_EVERY,
+        ));
+        tokio::spawn(follow);
+        let members = tokio::spawn(torngat_controller::membership::run(
+            wired.store.clone(),
+            Duration::from_secs(1),
+        ));
+        let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(500)));
+        // The keys a leader needs are given on the peer listener from now on, with this controller
+        // (its nodes' `Requests` streams, for the boot proof), until its services stop.
+        let keys = desk.open(ctl);
+        // Its node's report says it runs the controller's services, from this program's report to
+        // the agent: what lets the leader make it a voter (a node that does not run them never
+        // votes).
+        reports.services(true);
+        KeysTasks {
+            own_node,
+            scheduler,
+            members,
+            keys,
+        }
+    }
+
+    /// The seam's two servers, of this run of the controller program (`program`), each with its
+    /// socket bound where `at` says ([`seam_sockets::SeamAt::bind`]): not served yet.
+    fn seam(
+        &self,
+        at: &seam_sockets::SeamAt,
+        program: torngat_seam::server::Program,
+    ) -> Res<seam_sockets::SeamServers> {
+        let h = &self.seam;
+        let server = |seam: &torngat_seam::Seam| {
+            torngat_seam::server::Server::new(
+                seam.clone(),
+                h.source.clone(),
+                h.records.clone(),
+                h.cluster,
+                h.ca_pem.clone(),
+                program,
+            )
+        };
+        let (serving, scheduling) = (server(&h.serving)?, server(&h.scheduling)?);
+        let sockets = at.bind()?;
+        Ok(seam_sockets::SeamServers {
+            serving: (serving, sockets.serving),
+            scheduling: (scheduling, sockets.scheduling),
+        })
+    }
+}
+
+/// The serving side of [`start_services`], on what the keys' side handed it (`hand`: a handle,
+/// no store): uploads, the two server certificates (asked on the handle), the API's listeners,
+/// the control and join endpoints, the renewer and the clean-up of uploads.
+async fn start_serving_side(data: &Path, at: Addresses, hand: ServingHand) -> Res<ServingTasks> {
+    let ServingHand {
+        serving,
+        api_seam,
+        scheduler,
+        ca_der,
+        ca_pem,
+        ca_hash,
+        cluster,
+        own,
+        is_member,
+    } = hand;
+    let pki = data.join("pki");
     // Image uploads, until their node has them.
     let uploads_dir = data.join("uploads");
     private_dir(&uploads_dir)?;
@@ -2831,77 +3161,41 @@ async fn start_services(
         }
         Err(e) => tracing::warn!(error = %e, "cannot remove temporary upload files"),
     }
-    // Who leads, named from the member records this replica applied (the peer transport's).
-    let roster = wired.roster.clone();
-    // The other controllers send the administrator to this one's record's address, port 8443.
-    let own = {
-        use torngat_peer::Roster as _;
-        roster.members().and_then(|ms| {
-            ms.iter()
-                .find(|r| r.id == m.id && !r.removed)
-                .map(|r| r.address)
-        })
-    };
     if let Some(warning) = api_tls_warning(at.api_tls, own) {
         tracing::warn!(api_tls = %at.api_tls, "{warning}");
     }
     if let Some(warning) = join_warning(at.join, own) {
         tracing::warn!(join = %at.join, "{warning}");
     }
-    // A join connection from a member's address is served here, never passed on again.
-    let is_member = {
-        let roster = roster.clone();
-        move |ip: IpAddr| {
-            use torngat_peer::Roster as _;
-            roster.members().is_some_and(|ms| {
-                ms.iter()
-                    .any(|m| !m.removed && m.address.ip().to_canonical() == ip)
-            })
-        }
-    };
-    let leader = roster_leader(wired);
-    let ctl = torngat_controller::Controller::new(store.clone(), platform_key.clone())
-        .with_uploads(uploads.clone())
-        .with_ca(ca.clone())
-        .with_cluster(*uid)
-        .with_leader(leader.clone())
-        .with_placement_hold(torngat_controller::PLACEMENT_HOLD);
-    // The API's one handle (#144 S2-5d): it carries the controller program's backup.
-    let api_seam = torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone()))
-        .with_backup_operations(Arc::new(backup::Backups {
-            store: store.clone(),
-            platform_key,
-            data: data.to_path_buf(),
-            name: node.clone(),
-            cluster: *uid,
-        }));
+    let serving = serving.with_uploads(uploads.clone());
     // Renewed first if due (or expired), through `Server.Certificate` on the controller's handle:
     // the serving half makes and keeps the keys and asks with a CSR. A missing pair is made that
     // way too (a voter's first start, or a pair an operator removed); half a pair or a bad file
     // stops the start: the API has no plain HTTP to fall back to.
     let now = time::OffsetDateTime::now_utc();
-    let asker = certs::Asker::on_handle(ctl.seam.clone(), ca.cert_der().to_vec());
+    let asker = certs::Asker::on_handle(serving.seam.clone(), ca_der);
     let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?;
     let slot = cert.slot()?;
     let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &asker, now).await?;
     let api_slot = api_cert.slot()?;
     // It has its own certificates now: the controller certificate a leader issued it while it
     // did not vote goes (only once its own pair is in place; again at each start until it is gone).
+    // S2-6e: moves to the controller program (spec section 4).
     if let Err(e) = promotion::remove_leader_issued(data) {
         tracing::error!(error = %e,
             "cannot remove the certificates a leader issued this node: tried again at the next \
              start");
     }
     let state = torngat_apiserver::AppState {
-        consoles: consoles(ctl.links.clone()),
-        leader: leader.clone(),
-        current: ctl.current.clone(),
-        scheduler: ctl.scheduler_status(),
+        consoles: consoles(serving.links.clone()),
+        leader: serving.leader.clone(),
+        current: serving.current.clone(),
+        scheduler,
         uploads: Some(uploads.clone()),
         seam: api_seam.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
-        ca_hash: ca.hash(),
-        cluster: *uid,
+        ca_hash,
+        cluster,
         // `Backup.Make`, the controller program's operation (#144 S2-5c, Q383 c), through the
         // API's one handle.
         backup: torngat_apiserver::Backup::through(api_seam),
@@ -2913,24 +3207,12 @@ async fn start_services(
         cert,
         slot: slot.clone(),
         api: (api_cert, api_slot),
-        pki: pki.clone(),
+        pki,
         asker,
-        own: own_certs::OwnNode {
-            ca: ca.clone(),
-            store: store.clone(),
-            node: node.clone(),
-            node_certs: own_certs::NodeCerts::Agent(agent.clone()),
-        },
     };
-    // The API and the other nodes need not wait for this one: tried again at the next check. A
-    // renewed `node.pem` is taken by the agent under its own rule, and read before it connects
-    // (`cert_path`).
-    if let Err(e) = renewer.node(now).await {
-        tracing::error!(error = %e, "cannot renew this node's certificate");
-    }
     let tls = torngat_controller::TlsConfig {
         cert: slot.clone(),
-        client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
+        client_ca_pem: ca_pem.into_bytes(),
     };
     let control_l =
         torngat_controller::tls::listen(at.control, torngat_controller::CONTROL_BACKLOG)?;
@@ -2938,73 +3220,46 @@ async fn start_services(
         torngat_controller::tls::listen(at.join, torngat_controller::join_service::JOIN_BACKLOG)?;
     // The join endpoint asks the join's operations on the controller's handle, which `with_ca`
     // gave them: one table of open TPM challenges for this controller.
-    let joins = torngat_controller::JoinService::new(ctl.seam.clone());
+    let joins = torngat_controller::JoinService::new(serving.seam.clone());
     let (stop_servers, stop) = torngat_controller::Stop::new();
     let controller = tokio::spawn(torngat_controller::serve(
-        ctl.clone(),
+        serving.clone(),
         control_l,
-        tls.clone(),
+        tls,
         stop.clone(),
     ));
     // While this controller does not lead, join connections are passed on to the leader's
     // join endpoint, from this controller's peer address.
-    let pass = torngat_controller::join_pass::JoinPass::new(leader.clone(), Arc::new(is_member))
+    let pass = torngat_controller::join_pass::JoinPass::new(serving.leader.clone(), is_member)
         .from(own.map(|a| a.ip()));
     let joiner = tokio::spawn(torngat_controller::serve_join(
         joins,
         join_l,
-        slot.clone(),
+        slot,
         Some(pass),
         stop,
     ));
     let renewer = tokio::spawn(renewer.run());
-    // The peer protocol's active number follows the cluster level (from the lowest number this
-    // member accepts, which `Wired::open` set before Raft started).
-    tokio::spawn(member::follow_level(
-        store.clone(),
-        wired.dialer.protocol().clone(),
-        member::LEVEL_EVERY,
-    ));
-    // While it does not lead: a read index of the leader each second, for the follower half of
-    // `Current` (#144 8d, Q91 a).
-    tokio::spawn(follow_leader(wired, ctl.current.clone()));
-    let members = tokio::spawn(torngat_controller::membership::run(
-        store.clone(),
-        Duration::from_secs(1),
-    ));
-    let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(500)));
     // Its own uploads cleaned up, whether it leads or not (#443): its `Current` reads behind the
-    // leader from the source `follow_leader` gave it above.
+    // leader from the source the keys' side gave it ([`follow_leader`]).
     let uploads = tokio::spawn(torngat_controller::uploads::run(
-        ctl.clone(),
+        serving,
         uploads,
         torngat_controller::uploads::UPLOADS_EVERY,
     ));
-    let (api, api_tls) = (at.api, at.api_tls);
-    let api_task = tokio::spawn(async move {
+    let api = tokio::spawn(async move {
         tokio::select! {
             r = local_api => r,
             r = network_api => r,
         }
     });
-    // The keys a leader needs are given on the peer listener from now on, with this controller (its
-    // nodes' `Requests` streams, for the boot proof), until its services stop.
-    let keys = desk.open(ctl);
-    // Its node's report says it runs the controller's services, from this program's report to the
-    // agent: what lets the leader make it a voter (a node that does not run them never votes).
-    reports.services(true);
-    tracing::info!(node = %node, member = m.id, %api, %api_tls, control = %at.control,
-        join = %at.join, "torngatd running (controller)");
-    Ok(Services {
-        api: api_task,
+    Ok(ServingTasks {
+        api,
         controller,
         joiner,
         renewer,
-        scheduler,
-        members,
         uploads,
         stop_servers,
-        keys,
     })
 }
 
@@ -3029,16 +3284,17 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
     }
 }
 
-/// How long the controller's stop (and the agent's) may take before `torngatd run` ends anyway:
-/// the servers' grace (`STOP_GRACE`, 1 s), Raft's stop (not bounded by the store itself: a disk
-/// frozen in the middle of one of its storage calls holds it) and the store's two waits (for its
+/// How long the controller program's stop (and the agent's, which shares it) may take before
+/// `torngatd` ends anyway. Its bounded parts: the control and join endpoints' `STOP_GRACE` (1 s),
+/// then the seam's servers' `CALL_WITHIN` (30 s, #144 S2-6d), then the store's two waits (for its
 /// files' holders to let go, `torngat_store::RELEASE_TIMEOUT`, then for their close,
-/// `CLOSE_TIMEOUT`: 60 s at most together), and running volume formats (seconds) alongside, with
-/// room, so that the store reports a slow close itself rather than being cut short by this limit
-/// (issue 397). Within the unit's `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds
-/// the store's stop longer still ends here, before systemd's SIGKILL. The store survives an
-/// abrupt end by design (as after a power loss).
-const STOP_LIMIT: Duration = Duration::from_secs(90);
+/// `CLOSE_TIMEOUT`: 60 s together), 91 s; the 9 s left are the room for what has no bound of its
+/// own: the peer listener's graceful close, Raft's stop (a disk frozen in one of its storage calls
+/// holds it) and running volume formats (seconds). So the store reports a slow close itself rather
+/// than being cut short by this limit (issue 397). Within the units' `TimeoutStopSec` (120 s): a
+/// frozen disk (issue 160) that holds the stop longer still ends here, before systemd's SIGKILL.
+/// The store survives an abrupt end by design (as after a power loss). 90 s before S2-6d.
+const STOP_LIMIT: Duration = Duration::from_secs(100);
 
 /// How a stop sequence ended ([`race_stop`]).
 #[derive(Debug, PartialEq)]
@@ -3482,6 +3738,7 @@ async fn main_async() -> Res<()> {
             control,
             join,
             with_parent,
+            seam_dir,
         } => {
             let at = Addresses {
                 api,
@@ -3494,6 +3751,7 @@ async fn main_async() -> Res<()> {
                 socket,
                 at,
                 with_parent,
+                seam: seam_dir.map_or(seam_sockets::SeamAt::Node, seam_sockets::SeamAt::Test),
             })
             .await
         }
@@ -3537,6 +3795,19 @@ mod tests {
     /// [`hold_fresh`].
     pub(crate) fn set_up_ran() -> bool {
         SET_UP_MEANWHILE.with_borrow(Option::is_none)
+    }
+
+    /// #139: a directory let go is free at once, also while another copy of its descriptor is open,
+    /// as a process just started by another thread has until it executes its program.
+    #[test]
+    fn a_directory_let_go_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = hold_state(dir.path()).unwrap();
+        let copy = held.0.try_clone().unwrap();
+        assert!(hold_state(dir.path()).is_err(), "held");
+        drop(held);
+        drop(hold_state(dir.path()).unwrap());
+        drop(copy);
     }
 
     /// [`hold_fresh`] on a half-set-up directory (`identity/` and no `node.json`), which a check
@@ -4442,9 +4713,15 @@ mod tests {
     }
 
     /// The agent's and the controller program's (#144 step 1, S1-6: each stops with
-    /// [`STOP_LIMIT`]).
+    /// [`STOP_LIMIT`]), with the servers' grace counted in it (#144 S2-6d): the control and join
+    /// endpoints', then the seam's servers', then the store's two waits.
     #[test]
     fn the_stop_fits_in_the_units_stop_timeout() {
+        let parts = torngat_controller::STOP_GRACE
+            + torngat_seam::bounds::CALL_WITHIN
+            + torngat_store::RELEASE_TIMEOUT
+            + torngat_store::CLOSE_TIMEOUT;
+        assert!(parts < STOP_LIMIT, "{parts:?} past {STOP_LIMIT:?}");
         for unit in [
             include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service"),
             include_str!(
@@ -4459,6 +4736,84 @@ mod tests {
             assert!(timeout.is_some(), "an explicit TimeoutStopSec in seconds");
             let timeout = timeout.unwrap();
             assert!(STOP_LIMIT + torngat_controller::STOP_GRACE < Duration::from_secs(timeout));
+        }
+    }
+
+    /// S6-N2 (#144 S2-6d, Q410 b): the seam's socket directories are made by root steps of the
+    /// controller program's unit, in a directory of root's (GNU `install -d` follows a link and
+    /// changes its target: with the parent root's, only root can put one where a step works), in
+    /// the order parent first, with the owner, group and mode the program checks before it binds
+    /// (`torngat_seam::server::DIRECTORY_MODE`) and where the program binds on a node
+    /// ([`seam_sockets::SEAM_DIR`]); no other command of the unit runs with full privileges; the
+    /// sandbox lets it write in those two directories only; and the base image makes the users
+    /// they name.
+    #[test]
+    fn the_seam_s_directories_are_made_by_root_in_a_directory_of_root_s() {
+        let unit = include_str!(
+            "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller.service"
+        );
+        let settings: Vec<&str> = unit
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        // Every command line, and those run with full privileges (`+`, `!`, `!!`, whatever the
+        // other prefixes beside them).
+        let commands: Vec<&str> = settings
+            .iter()
+            .filter(|l| l.starts_with("Exec"))
+            .filter_map(|l| l.split_once('=').map(|(_, v)| v.trim()))
+            .collect();
+        let privileged: Vec<&str> = commands
+            .iter()
+            .filter(|c| {
+                let prefix: String = c.chars().take_while(|c| "-@:+!|".contains(*c)).collect();
+                prefix.contains(['+', '!'])
+            })
+            .copied()
+            .collect();
+        let (dir, group) = (seam_sockets::SEAM_DIR, seam_sockets::SERVING_USER);
+        let mode = format!("{:o}", torngat_seam::server::DIRECTORY_MODE);
+        let child = |name: &str| {
+            format!("+/usr/bin/install -d -m {mode} -o torngat-controller -g {group} {dir}/{name}")
+        };
+        assert_eq!(
+            privileged,
+            [
+                format!("+/usr/bin/install -d -m 0755 -o root -g root {dir}"),
+                child(seam_sockets::SERVE),
+                child(seam_sockets::SCHEDULE),
+            ],
+            "the root steps"
+        );
+        assert_eq!(mode, "2750");
+        let writable: Vec<&str> = settings
+            .iter()
+            .filter_map(|l| l.strip_prefix("ReadWritePaths="))
+            .collect();
+        // `-`: systemd makes the unit's mount namespace for the root steps too, before they made
+        // the directories; a path that must be there fails the first start of each boot (status
+        // 226, measured on systemd 257). ExecStart= gets the namespace again, with both there.
+        assert_eq!(
+            writable,
+            [format!(
+                "-{dir}/{} -{dir}/{}",
+                seam_sockets::SERVE,
+                seam_sockets::SCHEDULE
+            )]
+        );
+        assert!(settings.contains(&"ProtectSystem=strict"));
+        // /run read-only but for those two: strict alone leaves it writable once a setting such as
+        // ProtectProc= or ProtectControlGroups= mounts it again (measured on systemd 257).
+        assert!(settings.contains(&"ReadOnlyPaths=/run"));
+        assert!(settings.contains(&"User=torngat-controller"));
+        // The users the steps name, made by the base image.
+        let users = include_str!("../../../image/mkosi.extra/usr/lib/sysusers.d/torngat.conf");
+        for user in [group, "torngat-scheduling", "torngat-controller"] {
+            assert!(
+                users.lines().any(|l| l.starts_with(&format!("u! {user} "))),
+                "{user} in sysusers.d"
+            );
         }
     }
 
@@ -4959,7 +5314,9 @@ mod tests {
     /// #181: a controller does not start on a store holding a node identity without a node id
     /// (made by an earlier release), and says why; a store whose identities all have one, or
     /// none, starts. `start_services` checks the store's identities before it serves anything
-    /// (before it reads the platform key), and `recover-store` checks them too (its own test,
+    /// (in its keys' half, before it reads the platform key; the keys' half runs before the serving
+    /// half: `the_serving_half_takes_a_handle_and_no_store`), and `recover-store` checks them too
+    /// (its own test,
     /// `recover_store_refuses_an_identity_without_a_node_uid`).
     #[test]
     fn a_store_with_an_identity_without_a_node_uid_is_refused_at_start() {
@@ -4992,7 +5349,7 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
         )
         .unwrap();
-        let start = item(code_of(&text), "\nasync fn start_services(");
+        let start = item(code_of(&text), "\nasync fn start_keys_side(");
         let checked = start.find("check_node_uids(");
         let served = start.find("keys::platform_key()");
         assert!(
@@ -5048,7 +5405,9 @@ mod tests {
     /// agent puts in `status.runs_controller`, and nothing else does), which the leader requires
     /// before it makes the member a voter (`may_promote`,
     /// `a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead`). This pins the middle
-    /// links: nothing else in this program sets that report.
+    /// links: nothing else in this program sets that report. Since #144 S2-6c the report is made
+    /// by the keys' side's start of its tasks (`KeysSide::run`), which `start_services` alone
+    /// calls.
     #[test]
     fn only_a_node_whose_role_is_the_controller_s_reports_that_it_runs_its_services() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -5079,12 +5438,16 @@ mod tests {
         let text = std::fs::read_to_string(&agent_side).unwrap();
         assert!(text.contains("set_runs_controller(r.services == Some(true))"));
         assert!(text.contains("services: cfg.role == Role::Controller,"));
-        // The report says so from `start_services` alone.
+        // The report says so from `start_services` alone: its keys' side's tasks, which only
+        // `start_services` starts.
         assert_eq!(says, [src.join("main.rs")], "said only in main.rs, once");
         let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
         let code = code_of(&text);
+        let keys = item(code, "\nimpl KeysSide {");
+        assert!(keys.contains("reports.services(true)"));
         let start = item(code, "\nasync fn start_services(");
-        assert!(start.contains("reports.services(true)"));
+        assert!(start.contains("let keys = keys.run(desk, reports);"));
+        assert_eq!(code.matches(".run(desk, reports)").count(), 1);
         // `start_services` is called by `run_controller` alone.
         let calls = code.matches("start_services(").count();
         let defined = code.matches("fn start_services(").count();
@@ -5108,7 +5471,9 @@ mod tests {
     }
 
     /// #144 8d, Q91 a: the follower half of `Current` is recorded on every member that does not
-    /// lead: a voter from its services' start, for the `Current` its API and node index share; a
+    /// lead: a voter from its services' start (its source set in their keys' half, the recorder
+    /// run with the keys' side's tasks, #144 S2-6c), for the `Current` its API and node index
+    /// share (the serving value the keys' half hands the serving half); a
     /// member without the services with its API, for its API's `Current`, stopped with it. A scan
     /// of the source, not a proof (the recorder itself: `torngat_members::leader`'s tests and
     /// `torngat_peer`'s `a_follower_is_fresh_only_while_it_applies_the_leaders_read_index`).
@@ -5117,9 +5482,14 @@ mod tests {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
         let code = code_of(&text);
-        let services = item(code, "\nasync fn start_services(");
-        assert!(services.contains("tokio::spawn(follow_leader(wired, ctl.current.clone()));"));
-        assert!(services.contains("current: ctl.current.clone(),"));
+        let keys = item(code, "\nasync fn start_keys_side(");
+        let at = |s: &str| keys.find(s).expect(s);
+        let follows = at("let follow = Box::pin(follow_leader(wired, ctl.current.clone()));");
+        let handed = at("serving: ctl.clone().into(),");
+        assert!(follows < handed);
+        assert!(item(code, "\nimpl KeysSide {").contains("tokio::spawn(follow);"));
+        let serving = item(code, "\nasync fn start_serving_side(");
+        assert!(serving.contains("current: serving.current.clone(),"));
         let helper = item(code, "\npub(crate) fn follow_leader(");
         assert!(helper.contains("torngat_peer::read::ReadIndexClient::new("));
         assert!(helper.contains("current.read_from(Arc::new(source));"));
@@ -5141,7 +5511,9 @@ mod tests {
 
     /// #157 PR B2 (owner's decision Q359 a): the hold after a new lead is off in
     /// `Controller::new` and set here, on the controller whose services run, and that
-    /// controller's scheduler state is the one its API shows (`status.scheduler`). A scan of the
+    /// controller's scheduler state is the one its API shows (`status.scheduler`). Since #144
+    /// S2-6c the keys' half makes the controller, sets the hold and hands the state to the serving
+    /// half, which gives it to the API; the loops start with the keys' side's tasks. A scan of the
     /// source, so a signal: the hold itself is tested in the controller.
     #[test]
     fn start_services_sets_the_hold_and_hands_the_scheduler_state_to_the_api() {
@@ -5149,13 +5521,19 @@ mod tests {
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
                 .unwrap();
         let code = code_of(&text);
-        let services = item(code, "\nasync fn start_services(");
-        let at = |s: &str| services.find(s).expect(s);
+        let keys = item(code, "\nasync fn start_keys_side(");
+        let at = |s: &str| keys.find(s).expect(s);
         let made = at("let ctl = torngat_controller::Controller::new(");
         let hold = at(".with_placement_hold(torngat_controller::PLACEMENT_HOLD);");
         let handed = at("scheduler: ctl.scheduler_status(),");
-        let runs = at("ctl.clone().run_scheduler(");
-        assert!(made < hold && hold < handed && hold < runs);
+        assert!(made < hold && hold < handed);
+        // The loops run on that controller, started once the halves started.
+        let run = item(code, "\nimpl KeysSide {");
+        assert!(run.contains("ctl.clone().run_scheduler("));
+        assert_eq!(code.matches("run_scheduler(").count(), 1);
+        // The serving half gives the state it was handed to the API.
+        let serving = item(code, "\nasync fn start_serving_side(");
+        assert!(serving.contains("current: serving.current.clone(),\n        scheduler,\n"));
         // Once: one controller, one hold.
         assert_eq!(code.matches("with_placement_hold(").count(), 1);
         assert_eq!(code.matches("scheduler: ctl.scheduler_status()").count(), 1);
@@ -5163,49 +5541,63 @@ mod tests {
 
     /// #144 S2-3a-2: the join endpoint asks the join's operations on the controller's own handle
     /// (`ctl.seam`, which `with_ca` gave them), so that one table of open TPM challenges serves the
-    /// controller, and `start_services` makes no `Signing` of its own. A scan of the source, so a
-    /// signal (the table itself: `a_challenge_outlives_the_join_service_that_began_it`).
+    /// controller, and `start_services` makes no `Signing` of its own. Since #144 S2-6c the keys'
+    /// half hands that handle to the serving half (in the serving value, after `with_ca`), which
+    /// builds the join service on it. A scan of the source, so a signal (the table itself:
+    /// `a_challenge_outlives_the_join_service_that_began_it`).
     #[test]
     fn start_services_builds_the_join_service_on_the_controller_s_handle() {
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
                 .unwrap();
         let code = code_of(&text);
-        let services = item(code, "\nasync fn start_services(");
-        let at = |s: &str| services.find(s).expect(s);
-        let ca = at(".with_ca(ca.clone())");
-        let joins = at("let joins = torngat_controller::JoinService::new(ctl.seam.clone());");
+        let keys = item(code, "\nasync fn start_keys_side(");
+        let at = |s: &str| keys.find(s).expect(s);
+        assert!(at(".with_ca(ca.clone())") < at("serving: ctl.clone().into(),"));
+        let serving = item(code, "\nasync fn start_serving_side(");
+        let at = |s: &str| serving.find(s).expect(s);
+        let joins = at("let joins = torngat_controller::JoinService::new(serving.seam.clone());");
         let served = at("torngat_controller::serve_join(\n        joins,");
-        assert!(ca < joins && joins < served);
-        assert_eq!(services.matches("JoinService::new(").count(), 1);
-        assert!(
-            !services.contains("Signing"),
-            "start_services makes a Signing"
-        );
+        assert!(joins < served);
+        assert_eq!(serving.matches("JoinService::new(").count(), 1);
+        assert_eq!(keys.matches("JoinService::new(").count(), 0);
+        let services = item(code, "\nasync fn start_services(");
+        for (what, it) in [
+            ("start_services", services),
+            ("keys", keys),
+            ("serving", serving),
+        ] {
+            assert!(!it.contains("Signing"), "{what} makes a Signing");
+        }
     }
 
     /// #144 Q364 c: `start_services` asks its two server certificates through `Server.Certificate`
     /// on the controller's own handle (`ctl.seam`, which `with_ca` gave the operations), at load
-    /// and at the hourly check, and gives neither load the CA. A scan of the source, so a signal
-    /// (the serving half itself: `certs.rs`'s tests).
+    /// and at the hourly check, and gives neither load the CA. Since #144 S2-6c in its serving
+    /// half, on the handle the keys' half hands it after `with_ca`, with the CA's certificate only.
+    /// A scan of the source, so a signal (the serving half of the certificates itself: `certs.rs`'s
+    /// tests).
     #[test]
     fn start_services_asks_its_server_certificates_on_the_controller_s_handle() {
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
                 .unwrap();
         let code = code_of(&text);
-        let services = item(code, "\nasync fn start_services(");
+        let keys = item(code, "\nasync fn start_keys_side(");
+        let at = |s: &str| keys.find(s).expect(s);
+        assert!(at(".with_ca(ca.clone())") < at("serving: ctl.clone().into(),"));
+        assert!(keys.contains("ca_der: ca.cert_der().to_vec(),"));
+        assert!(!keys.contains("Asker::") && !keys.contains("load_or_issue("));
+        let services = item(code, "\nasync fn start_serving_side(");
         let at = |s: &str| services.find(s).expect(s);
-        let ca = at(".with_ca(ca.clone())");
-        let asker =
-            at("let asker = certs::Asker::on_handle(ctl.seam.clone(), ca.cert_der().to_vec());");
+        let asker = at("let asker = certs::Asker::on_handle(serving.seam.clone(), ca_der);");
         let loads = [
             at(
                 "certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?",
             ),
             at("certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &asker, now).await?"),
         ];
-        assert!(ca < asker && loads.iter().all(|l| asker < *l));
+        assert!(loads.iter().all(|l| asker < *l));
         assert_eq!(services.matches("load_or_issue(").count(), 2);
         assert!(services.contains("asker,"), "the renewer asks the same way");
         assert_eq!(services.matches("Asker::").count(), 1);
@@ -5236,22 +5628,30 @@ mod tests {
     /// #443 (S1, owner's decisions Q375 a, Q378 a): `start_services` removes the uploads'
     /// temporary files before the API's listeners are made, and runs the clean-up of its uploads
     /// once `follow_leader` gave its `Current` a source, at the period stated to operators, as a
-    /// service whose end ends the services. A scan of the source, so a signal: the clean-up itself
-    /// is tested in the controller.
+    /// service whose end ends the services. Since #144 S2-6c the serving half does all of it; the
+    /// keys' half, called first, gives `Current` its source. A scan of the source, so a signal: the
+    /// clean-up itself is tested in the controller.
     #[test]
     fn start_services_cleans_up_the_uploads() {
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
                 .unwrap();
         let code = code_of(&text);
-        let services = item(code, "\nasync fn start_services(");
+        let keys = item(code, "\nasync fn start_keys_side(");
+        assert!(keys.contains("follow_leader(wired, ctl.current.clone())"));
+        let start = item(code, "\nasync fn start_services(");
+        let at = |s: &str| start.find(s).expect(s);
+        assert!(
+            at("start_keys_side(") < at("start_serving_side("),
+            "it follows, then runs"
+        );
+        let services = item(code, "\nasync fn start_serving_side(");
         let at = |s: &str| services.find(s).expect(s);
         let made = at("let uploads = torngat_uploads::Uploads::new(uploads_dir);");
         let temporary = at("uploads.remove_temporary().await");
         let listeners = at("api_listener(");
-        let follows = at("tokio::spawn(follow_leader(wired, ctl.current.clone()));");
         let runs = at("tokio::spawn(torngat_controller::uploads::run(");
-        assert!(made < temporary && temporary < listeners && follows < runs);
+        assert!(made < temporary && temporary < listeners && listeners < runs);
         assert!(services.contains("torngat_controller::uploads::UPLOADS_EVERY,"));
         let serve = item(
             code,
@@ -5259,6 +5659,183 @@ mod tests {
         );
         assert!(serve.contains("r = &mut self.uploads =>"));
         assert_eq!(code.matches("torngat_controller::uploads::run(").count(), 1);
+    }
+
+    /// #144 S2-6a: the controller program re-signs its node's certificate at start and hourly,
+    /// apart from the server certificates' renewer: `start_services` makes one `OwnNode` (the CA
+    /// and the store, the agent's node certificates), re-signs once before the endpoints listen,
+    /// then spawns its loop, every `certs::CHECK_EVERY` (one hour), as a service whose end ends
+    /// the services; the renewer holds no `OwnNode`. Since #144 S2-6c `OwnNode` is the keys'
+    /// half's: made and used once there, before the serving half listens, and its loop started
+    /// with the keys' side's tasks. A scan of the source, so a signal: the
+    /// re-signing itself is tested in `certs.rs` (`each_check_renews_all_and_retries_a_failed_node_re_sign`).
+    #[test]
+    fn start_services_re_signs_its_node_s_certificate_at_start_and_hourly() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = std::fs::read_to_string(dir.join("main.rs")).unwrap();
+        let code = code_of(&text);
+        let keys = item(code, "\nasync fn start_keys_side(");
+        let at = |s: &str| keys.find(s).expect(s);
+        let made = at("let own_node = own_certs::OwnNode {");
+        let at_start = at("if let Err(e) = own_node.node(time::OffsetDateTime::now_utc()).await {");
+        assert!(made < at_start);
+        let serving = item(code, "\nasync fn start_serving_side(");
+        assert!(serving.contains("torngat_controller::tls::listen(at.control,"));
+        let start = item(code, "\nasync fn start_services(");
+        let at = |s: &str| start.find(s).expect(s);
+        let (listens, runs) = (at("start_serving_side("), at("keys.run(desk, reports)"));
+        assert!(at("start_keys_side(") < listens && listens < runs);
+        let run = item(code, "\nimpl KeysSide {");
+        assert!(run.contains("let own_node = tokio::spawn(own_node.run());"));
+        assert_eq!(code.matches("OwnNode {").count(), 1);
+        assert_eq!(code.matches("own_node.run()").count(), 1);
+        let at = |s: &str| serving.find(s).expect(s);
+        let renewer = &serving[at("let renewer = certs::Renewer {")..];
+        let renewer = &renewer[..renewer.find("};").expect("its end")];
+        assert!(!renewer.contains("own"), "{renewer}");
+        let serve = item(
+            code,
+            "\n    async fn serve(&mut self, ending: &mut Ending<'_>)",
+        );
+        assert!(serve.contains("r = &mut self.own_node =>"));
+        // The loop: a check every `CHECK_EVERY`, one hour.
+        let own = std::fs::read_to_string(dir.join("own_certs.rs")).unwrap();
+        let run = item(code_of(&own), "\n    pub async fn run(self) {");
+        assert!(run.contains("tokio::time::sleep(crate::certs::CHECK_EVERY).await;"));
+        assert!(run.contains("self.check(OffsetDateTime::now_utc()).await;"));
+        assert_eq!(certs::CHECK_EVERY, Duration::from_secs(3600));
+    }
+
+    /// #144 S2-6c: the serving half of `start_services` (`start_serving_side`) takes a handle and
+    /// no store: neither its function nor what the keys' half hands it (`ServingHand`) names the
+    /// peer transport (`wired`, which holds the store), a store, the CA, the platform key, the
+    /// controller (`ctl`, `torngat_controller::Controller`), its node's re-signing or the keys'
+    /// directory; it is handed the serving value (whose handle reaches the store) and the API's
+    /// handle. The scan finds the same names in the keys' half, which `start_services` calls
+    /// first. A scan of the source, so a signal (the serving value itself:
+    /// `the_control_service_holds_no_store_and_no_key`).
+    #[test]
+    fn the_serving_half_takes_a_handle_and_no_store() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let code = code_of(&text);
+        // The names of the keys' side, as words of the code (comments left out).
+        let named = |item: &str| -> std::collections::BTreeSet<String> {
+            const NAMES: &[&str] = &[
+                "wired",
+                "Wired",
+                "store",
+                "Store",
+                "Ca",
+                "ca",
+                "PlatformKey",
+                "platform_key",
+                "platform_key_path",
+                "Opened",
+                "ctl",
+                "OwnNode",
+                "Signing",
+            ];
+            let code: Vec<&str> = item
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .collect();
+            let mut names: std::collections::BTreeSet<String> = code
+                .iter()
+                .flat_map(|l| l.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+                .filter(|w| NAMES.contains(w))
+                .map(str::to_string)
+                .collect();
+            let code = code.join("\n");
+            // `Controller` alone is also a server certificate's role (`ServerRole::Controller`).
+            let paths = [
+                "wired.store",
+                "data.join(\"keys\")",
+                "torngat_controller::Controller",
+            ];
+            for path in paths {
+                if code.contains(path) {
+                    names.insert(path.to_string());
+                }
+            }
+            names
+        };
+        let serving = item(code, "\nasync fn start_serving_side(");
+        let hand = item(code, "\nstruct ServingHand {");
+        for (what, it) in [("start_serving_side", serving), ("ServingHand", hand)] {
+            assert_eq!(named(it), Default::default(), "{what} names the keys' side");
+        }
+        assert!(serving.starts_with("data: &Path, at: Addresses, hand: ServingHand)"));
+        assert!(hand.contains("serving: torngat_controller::Serving,"));
+        assert!(hand.contains("api_seam: torngat_seam::Seam,"));
+        // The scan sees them where they are: in the keys' half.
+        let keys = named(item(code, "\nasync fn start_keys_side("));
+        for name in [
+            "wired.store",
+            "data.join(\"keys\")",
+            "ca",
+            "store",
+            "ctl",
+            "torngat_controller::Controller",
+            "Opened",
+            "platform_key_path",
+        ] {
+            assert!(
+                keys.contains(name),
+                "{name} not found in the keys' half: {keys:?}"
+            );
+        }
+        // One after the other, the keys' half first, in `start_services` alone.
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let keys = at("let (keys, hand) = start_keys_side(data, node, agent, o).await?;");
+        let serving = at("let serving = start_serving_side(data, at, hand).await?;");
+        let runs = at("let keys = keys.run(desk, reports);");
+        assert!(keys < serving && serving < runs);
+        for f in ["start_keys_side(", "start_serving_side("] {
+            assert_eq!(code.matches(f).count(), 2, "{f}: defined, called once");
+        }
+        assert_eq!(code.matches(".run(desk, reports)").count(), 1);
+    }
+
+    /// #144 S2-6d (spec-144-s2-6 3.6): the controller program stops its seam's two servers after
+    /// the control and join endpoints and before its peer listener and its store (the store must
+    /// outlive the servers, which let the writes in progress end), and a server that ends on its
+    /// own ends the services as any other does. A scan of the source, so a signal: the servers'
+    /// own stop is tested in `crates/seam`
+    /// (`a_server_that_stops_waits_for_its_running_calls_within_its_grace`,
+    /// `a_server_that_stops_cuts_what_its_grace_did_not_end`).
+    #[test]
+    fn the_seam_stops_before_the_peer_listener_and_the_store() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
+        let code = code_of(&text);
+        let stop = item(code, "\n    async fn stop(self) {");
+        let at = |s: &str| stop.find(s).expect(s);
+        let endpoints = at("let _ = self.stop_servers.send(true);");
+        let seam = at("self.seam.stop().await;");
+        assert!(endpoints < seam, "the endpoints first");
+        assert_eq!(code.matches(".seam.stop()").count(), 1);
+        let run = item(code, "\nasync fn run_controller(");
+        let at = |s: &str| run.find(s).expect(s);
+        let services = at("services.stop().await;");
+        let peer = at("let _ = stop_peer.send(true);");
+        let listener = at("let _ = peer.await;");
+        let store = at("store.shutdown().await");
+        assert!(services < peer && peer < listener && listener < store);
+        let serve = item(
+            code,
+            "\n    async fn serve(&mut self, ending: &mut Ending<'_>)",
+        );
+        assert!(serve.contains("r = &mut self.seam.serving =>"));
+        assert!(serve.contains("r = &mut self.seam.scheduling =>"));
+        // The seam's stop sends it to both servers and waits for each.
+        let text = std::fs::read_to_string(src.join("seam_sockets.rs")).unwrap();
+        let tasks = item(code_of(&text), "\nimpl SeamTasks {");
+        let at = |s: &str| tasks.find(s).expect(s);
+        assert!(at("let _ = self.stop.send(true);") < at("let _ = server.await;"));
+        assert!(tasks.contains("for server in [self.serving, self.scheduling] {"));
     }
 
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its
@@ -5275,10 +5852,11 @@ mod tests {
         let desk = at("let desk = torngat_controller::controller_keys::Desk::default();");
         let giver = at("let giver = desk.giver();");
         let listener = at(".with_keys(giver.clone())");
-        let start = at("start_services(&data, &node, (&agent, &reports), at, &opened, &desk)");
+        let start =
+            at("start_services(&data, &node, (&agent, &reports), at, &opened, &desk, seam)");
         assert!(desk < giver && giver < listener && listener < start);
-        let services = item(code, "\nasync fn start_services(");
-        assert!(services.contains("let keys = desk.open(ctl);"));
+        let keys = item(code, "\nimpl KeysSide {");
+        assert!(keys.contains("let keys = desk.open(ctl);"));
         assert_eq!(code.matches(".with_keys(").count(), 1);
         assert_eq!(code.matches(".open(ctl)").count(), 1);
     }
@@ -6023,9 +6601,20 @@ mod tests {
             control: unused,
             join: unused,
         };
+        // Where its seam's sockets would be: none is bound while a start waits (#144 S2-6d).
+        let seam = seam_sockets::SeamAt::Test(d.join("seam"));
+        let program = torngat_seam::server::Program::new(torngat_seam::Mode::Services);
         let attempt = || async {
             let desk = Default::default();
-            let services = start_services(d, &cfg.name, (&agent, &reports), at, &opened, &desk);
+            let services = start_services(
+                d,
+                &cfg.name,
+                (&agent, &reports),
+                at,
+                &opened,
+                &desk,
+                (&seam, program),
+            );
             match services.await {
                 // Started without a leader: neither a retry nor a failure.
                 Ok(_) => (None, "started".to_string()),
@@ -6035,6 +6624,10 @@ mod tests {
         for _ in 0..2 {
             let (after, e) = attempt().await;
             assert_eq!(after, Some(AfterStart::Retry), "{e}");
+            for which in [seam_sockets::SERVE, seam_sockets::SCHEDULE] {
+                let socket = seam_sockets::socket_in(&d.join("seam"), which);
+                assert!(!socket.exists(), "{which} bound while the start waits");
+            }
         }
         assert!(opened.wired.store.raft().is_initialized().await.is_ok());
         opened.wired.store.shutdown().await.unwrap();

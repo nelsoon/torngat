@@ -2,7 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -3677,6 +3678,75 @@ async fn an_undo_keeps_the_volume_its_request_recorded() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The controller's status writes to the object at `key` while a test's updates run, each on the
+/// value read (`status.message` set to a count): a write lost to an update is made again at once,
+/// one that lands is followed by a pause of `pause`, doubled after each one that lands while no
+/// update ended ([`Statuses::updated`]), up to a second (#139). An update reads, then writes on the
+/// revision read, and is refused `409` after `CAS_RETRIES` attempts lost: on a loaded machine its
+/// read-to-write took longer than a fixed pause, every attempt lost to a status write, and the
+/// update was refused, as it should be against a writer that fast.
+struct Statuses {
+    updates: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<Option<Value>>,
+}
+
+impl Statuses {
+    fn write(store: &Store, key: torngat_store::Key, pause: Duration) -> Self {
+        let updates = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let (store, updates, stop) = (store.clone(), updates.clone(), stop.clone());
+            async move {
+                let (mut last, mut i) = (None, 0);
+                // No update ended before the first write lands: it waits `pause`.
+                let (mut wait, mut since) = (pause, usize::MAX);
+                while !stop.load(Ordering::SeqCst) {
+                    i += 1;
+                    let cur = store.get(&key).await.unwrap().unwrap();
+                    let mut v: Value = serde_json::from_slice(&cur.value).unwrap();
+                    v["status"]["message"] = json!(format!("{i}"));
+                    let put = store
+                        .put(
+                            key.clone(),
+                            serde_json::to_vec(&v).unwrap(),
+                            torngat_store::Precondition::Revision(cur.revision),
+                        )
+                        .await;
+                    if put.is_ok() {
+                        last = Some(v["status"]["message"].clone());
+                        let done = updates.load(Ordering::SeqCst);
+                        wait = if done == since {
+                            (wait * 2).min(Duration::from_secs(1))
+                        } else {
+                            pause
+                        };
+                        since = done;
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+                last
+            }
+        });
+        Self {
+            updates,
+            stop,
+            task,
+        }
+    }
+
+    /// An update ended: the pause after the next status write is `pause` again.
+    fn updated(&self) {
+        self.updates.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Stops the writes; the message of the last status written.
+    async fn stop(self) -> Option<Value> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.task.await.unwrap()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn updates_survive_status_changes() {
     let e = storage_env().await;
@@ -3691,30 +3761,16 @@ async fn updates_survive_status_changes() {
         ["orgs", "acme", "projects", "web", "volumes", "v1"],
     )
     .unwrap();
-    let store = e.store.clone();
-    let platform = tokio::spawn(async move {
-        for i in 0..200 {
-            let cur = store.get(&key).await.unwrap().unwrap();
-            let mut v: Value = serde_json::from_slice(&cur.value).unwrap();
-            v["status"]["message"] = json!(format!("{i}"));
-            let _ = store
-                .put(
-                    key.clone(),
-                    serde_json::to_vec(&v).unwrap(),
-                    torngat_store::Precondition::Revision(cur.revision),
-                )
-                .await;
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    let platform = Statuses::write(&e.store, key, Duration::from_millis(1));
     let one = format!("{VOLUMES}/v1");
     for gib in 2..40 {
         let b = json!({"spec": {"volume_type": "fast", "size_gib": gib}});
         let (s, v) = call(&e.app, "PATCH", &one, Some(b), true).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["spec"]["size_gib"], gib);
+        platform.updated();
     }
-    platform.await.unwrap();
+    platform.stop().await;
     e.store.shutdown().await.unwrap();
 }
 
@@ -3723,44 +3779,13 @@ async fn updates_survive_status_changes() {
 /// read is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn instance_updates_survive_status_changes() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let e = env().await;
     let uri = format!("{BASE}?instance_id=vm-s");
     let (s, v) = call(&e.app, "POST", &uri, Some(json!({"spec": spec()})), true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let segs = ["orgs", "acme", "projects", "web", "instances", "vm-s"];
     let key = torngat_store::Key::new("compute", segs).unwrap();
-    // The controller's status writes while the updates run: a write lost to an update is made
-    // again at once, one that lands is followed by a pause of a few milliseconds (so the updates'
-    // retries are not starved). Answers the message of the last one written.
-    let stop = Arc::new(AtomicBool::new(false));
-    let platform = tokio::spawn({
-        let (store, stop) = (e.store.clone(), stop.clone());
-        async move {
-            let mut last = None;
-            let mut i = 0;
-            while !stop.load(Ordering::SeqCst) {
-                i += 1;
-                let cur = store.get(&key).await.unwrap().unwrap();
-                let mut v: Value = serde_json::from_slice(&cur.value).unwrap();
-                v["status"]["message"] = json!(format!("{i}"));
-                let put = store
-                    .put(
-                        key.clone(),
-                        serde_json::to_vec(&v).unwrap(),
-                        torngat_store::Precondition::Revision(cur.revision),
-                    )
-                    .await;
-                if put.is_ok() {
-                    last = Some(v["status"]["message"].clone());
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }
-            last
-        }
-    });
+    let platform = Statuses::write(&e.store, key, Duration::from_millis(5));
     let one = format!("{BASE}/vm-s");
     let mut seen = std::collections::BTreeSet::new();
     for mib in 1..40 {
@@ -3769,9 +3794,9 @@ async fn instance_updates_survive_status_changes() {
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["spec"]["memory_mib"], 1024 + mib * 64);
         seen.insert(v["status"]["message"].to_string());
+        platform.updated();
     }
-    stop.store(true, Ordering::SeqCst);
-    let last = platform.await.unwrap();
+    let last = platform.stop().await;
     // Status writes came in between the updates, and the updates lost none of them.
     assert!(
         seen.len() > 1,
@@ -7036,19 +7061,21 @@ async fn boot_checks_are_shown_to_administrators_only() {
     e.store.shutdown().await.unwrap();
 }
 
-/// What this thread logs, as text, while the guard lives (#248). The request runs inline in the
-/// test's own task, so a thread-local subscriber sees what the handler logs.
-struct LogCapture {
-    buf: Arc<Mutex<Vec<u8>>>,
-    _guard: tracing::subscriber::DefaultGuard,
+thread_local! {
+    /// What this thread logged since its [`LogCapture`] started; `None`: not capturing.
+    static CAPTURED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[derive(Clone)]
-struct LogBuf(Arc<Mutex<Vec<u8>>>);
+/// The log's writer: to this thread's capture, if it captures; else nowhere.
+struct ThisThread;
 
-impl std::io::Write for LogBuf {
+impl std::io::Write for ThisThread {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
+        CAPTURED.with_borrow_mut(|c| {
+            if let Some(c) = c {
+                c.extend_from_slice(b);
+            }
+        });
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -7056,22 +7083,39 @@ impl std::io::Write for LogBuf {
     }
 }
 
+/// What this thread logs, as text, while this lives (#248). The request runs inline in the test's
+/// own task, so this thread's capture holds what the handler logs.
+///
+/// Through one subscriber for the whole program, set at the first capture: with one of this thread
+/// alone, a callsite another test's thread reached first meanwhile was cached as of no interest,
+/// and the line was lost (#139). The interest of each callsite is computed again once it is set,
+/// for one reached while it was being set.
+struct LogCapture;
+
 impl LogCapture {
     fn start() -> Self {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let writer = LogBuf(buf.clone());
-        let guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
+        static SET: std::sync::Once = std::sync::Once::new();
+        SET.call_once(|| {
+            let all = tracing_subscriber::fmt()
                 .with_ansi(false)
                 .with_max_level(tracing::Level::INFO)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
-        Self { buf, _guard: guard }
+                .with_writer(|| ThisThread)
+                .finish();
+            tracing::subscriber::set_global_default(all).unwrap();
+            tracing::callsite::rebuild_interest_cache();
+        });
+        CAPTURED.set(Some(Vec::new()));
+        Self
     }
 
     fn text(&self) -> String {
-        String::from_utf8(self.buf.lock().unwrap().clone()).unwrap()
+        CAPTURED.with_borrow(|c| String::from_utf8(c.clone().unwrap()).unwrap())
+    }
+}
+
+impl Drop for LogCapture {
+    fn drop(&mut self) {
+        CAPTURED.set(None);
     }
 }
 

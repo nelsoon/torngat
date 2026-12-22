@@ -15,8 +15,16 @@
 //! S2-5d-3, the scheduling program's, with its own list of calls ([`SCHEDULING_CALLS`]: the store's
 //! shared calls and its four of its own) and its own bounds ([`crate::bounds::Bounds::of`]). The
 //! fence of its barriers and pinned writes is the handle's, as every rule.
+//!
+//! Since protocol 6 (#144 S2-6b) a server is one run of its controller program ([`Program`]:
+//! its run and its mode, which `Describe` gives and every other call names), serves a handle of
+//! the first form only ([`Server::new`] refuses the second), and serves the serving socket the two
+//! services the controller program asks of the serving program: the boot proof's relay
+//! ([`Server::relay`], [`crate::relay::RelayOverSeam`]) and the serving program's state
+//! ([`Server::serving`]), each one call at a time, a newer one in place of the older.
 
 mod operations;
+mod relay;
 mod socket;
 mod watch;
 
@@ -36,19 +44,21 @@ use tonic::codegen::http;
 use tonic::{Request, Response, Status, Streaming};
 use torngat_members::leader::{ReadIndexed, Records};
 use torngat_proto::http2::{
-    MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS, MAX_PENDING_ACCEPT_RESETS,
+    KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS,
+    MAX_PENDING_ACCEPT_RESETS,
 };
 use torngat_proto::seam::{
-    MAX_MESSAGE_BYTES, OTHER_STORE, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, SEAM_STORE_HEADER,
-    store_header, v1,
+    MAX_MESSAGE_BYTES, OTHER_RUN, OTHER_STORE, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER,
+    SEAM_RUN_HEADER, SEAM_STORE_HEADER, run_header, store_header, v1,
 };
 use torngat_store::{ClusterUid, Key, Prefix, StoreError, Unconfirmed};
 
 pub use socket::{DIRECTORY_MODE, SOCKET_MODE, SOCKET_NAME, Socket};
 
 use crate::bounds::{Bounds, CALL_WITHIN};
+use crate::relay::RelayOverSeam;
 use crate::wire::{self, Wire, WireError};
-use crate::{Caller, Seam, View};
+use crate::{Caller, Mode, Seam, View};
 
 /// The gRPC path of each call of the seam's `Store` service.
 macro_rules! store_calls {
@@ -75,8 +85,9 @@ const SHARED_CALLS: &[&str] = store_calls![
     "View",
 ];
 
-/// The calls the serving program may make (`seam.proto`): every call of `Store`, and every
-/// operation.
+/// The calls the serving program may make (`seam.proto`): every call of `Store`, every
+/// operation, and since protocol 6 the two services asked the other way, the boot proof's relay
+/// and its state.
 pub const SERVING_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
     store_calls!["LocalGet", "ApplyReadIndex", "ReadBehindLeader"],
@@ -102,6 +113,10 @@ pub const SERVING_CALLS: &[&[&str]] = &[
         "MembersEndWait",
         "AdminKeysReplace",
         "LevelHold",
+    ],
+    &[
+        "/torngat.seam.v1.Relay/ProveBoot",
+        "/torngat.seam.v1.Serving/State",
     ],
 ];
 
@@ -142,6 +157,9 @@ pub(crate) struct Conn {
     calls: Arc<Semaphore>,
     watches: Arc<Semaphore>,
     views: Arc<Semaphore>,
+    /// Its relay call and its state call ([`crate::bounds::RELAYS`], [`crate::bounds::STATES`]).
+    relays: Arc<Semaphore>,
+    states: Arc<Semaphore>,
     /// The revision of its last write answered; a write's task holds it alone, not the connection.
     written: Arc<tokio::sync::watch::Sender<u64>>,
     /// A second handle on its socket, to cut it.
@@ -155,6 +173,8 @@ impl Conn {
             calls: Arc::new(Semaphore::new(bounds.calls_in_flight)),
             watches: Arc::new(Semaphore::new(bounds.watches)),
             views: Arc::new(Semaphore::new(bounds.views)),
+            relays: Arc::new(Semaphore::new(crate::bounds::RELAYS)),
+            states: Arc::new(Semaphore::new(crate::bounds::STATES)),
             written: Arc::new(tokio::sync::watch::Sender::new(0)),
             socket,
         }
@@ -255,9 +275,50 @@ fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The release of this build: the workspace's version, which `Describe` gives and a client
+/// matches exactly (protocol 6, owner's decision Q288 a).
+pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
+
+/// One run of the controller program (protocol 6, #144 S2-6b, owner's decision Q519 a): what a
+/// server of it says in `Describe` beside the store, the same on both its sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Program {
+    /// 16 random bytes made when the controller program starts: every call but `Describe` names
+    /// it, and a client that finds another ends. Not a secret.
+    pub run: uuid::Uuid,
+    /// What its serving program runs.
+    pub mode: Mode,
+}
+
+impl Program {
+    /// A new run of the controller program, in `mode`: its run a random (v4) uuid.
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            run: uuid::Uuid::new_v4(),
+            mode,
+        }
+    }
+}
+
+/// [`Server::new`]'s refusal of a handle of the second form: a server of a client would check
+/// nothing itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a seam server serves a handle of the first form only (the store in its own process)")]
+pub struct SecondForm;
+
 /// What a server serves: the caller's handle and what the controller program gives beside it.
 pub struct Server {
     seam: Seam,
+    /// The run of the controller program it is.
+    program: Program,
+    /// The release `Describe` gives: [`RELEASE`].
+    release: &'static str,
+    /// The boot proof's relay, which each `Relay.ProveBoot` call attaches.
+    relay: RelayOverSeam,
+    /// Whether the serving program says it serves (`Serving.State`), and the number of the last
+    /// state call, whose end sets it `false`.
+    serving: tokio::sync::watch::Sender<bool>,
+    state_calls: tokio::sync::watch::Sender<u64>,
     /// The read index source of `ApplyReadIndex` and `ReadBehindLeader` (the peer transport's).
     source: Arc<dyn ReadIndexed>,
     /// The member records, which name the known leader's node and address in a view.
@@ -301,21 +362,30 @@ impl std::fmt::Debug for Server {
 
 impl Server {
     /// A server of `seam`'s caller, with the controller program's read index `source`, its
-    /// member `records`, its store's `cluster` uid and the cluster CA's certificate (PEM).
-    /// `seam` is meant to be the first form (the store in this process): a server of a client
-    /// would check nothing itself. S2-6, which runs the programs, is to make `new` refuse a
-    /// handle of the second form.
+    /// member `records`, its store's `cluster` uid, the cluster CA's certificate (PEM) and the
+    /// run of the controller program it is (`program`). `seam` must be the first form (the store
+    /// in this process): a server of a client would check nothing itself, and is refused
+    /// ([`SecondForm`], #144 S2-6b).
     pub fn new(
         seam: Seam,
         source: Arc<dyn ReadIndexed>,
         records: Records,
         cluster: ClusterUid,
         ca_certificate_pem: String,
-    ) -> Self {
+        program: Program,
+    ) -> Result<Self, SecondForm> {
+        if seam.client().is_some() {
+            return Err(SecondForm);
+        }
         let calls = calls(seam.caller());
         let bounds = Bounds::of(seam.caller());
-        Self {
+        Ok(Self {
             seam,
+            program,
+            release: RELEASE,
+            relay: RelayOverSeam::default(),
+            serving: tokio::sync::watch::Sender::new(false),
+            state_calls: tokio::sync::watch::Sender::new(0),
             source,
             records,
             cluster,
@@ -335,7 +405,38 @@ impl Server {
             hold_groups: None,
             #[cfg(test)]
             last_backup: Arc::default(),
-        }
+        })
+    }
+
+    /// The same, its socket's relay calls attaching to `relay` (#144 S2-6b): the controller
+    /// program makes the relay before its boot proof and its server, and gives each the same.
+    /// Without, the server has a relay of its own ([`Server::relay`]).
+    pub fn with_relay(mut self, relay: RelayOverSeam) -> Self {
+        self.relay = relay;
+        self
+    }
+
+    /// The boot proof's relay of this server's socket (a [`crate::relay::BootRelay`] for the
+    /// controller program's boot proof): each `Relay.ProveBoot` call of its serving program
+    /// attaches to it, in place of the one before. Without a call open, every proof is
+    /// `NotConnected`. A socket of the scheduling caller refuses the call: its relay never
+    /// carries anything.
+    pub fn relay(&self) -> RelayOverSeam {
+        self.relay.clone()
+    }
+
+    /// Whether the serving program says it serves (`Serving.State`, owner's decision Q521 a):
+    /// `true` while its last state call is open and its last message said so; `false` before,
+    /// and once that call ended in any way.
+    pub fn serving(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.serving.subscribe()
+    }
+
+    /// The same, giving `release` in place of [`RELEASE`] (tests).
+    #[cfg(test)]
+    fn with_release(mut self, release: &'static str) -> Self {
+        self.release = release;
+        self
     }
 
     /// Its connections, for a test to cut them.
@@ -409,6 +510,7 @@ impl Server {
         let gate = Gate {
             calls: self.calls,
             store: store_header(self.cluster.as_bytes(), self.seam.view().id()).into(),
+            run: run_header(self.program.run.as_bytes()).into(),
         };
         let grace = self.grace;
         let call_within = self.call_within;
@@ -422,6 +524,12 @@ impl Server {
             v1::operations_server::OperationsServer::new(operations::Ops(shared.clone()))
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let relay = v1::relay_server::RelayServer::new(relay::Relays(shared.clone()))
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let states = v1::serving_server::ServingServer::new(relay::States(shared.clone()))
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let service = v1::store_server::StoreServer::new(Handler(shared))
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
@@ -431,6 +539,10 @@ impl Server {
             .http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESETS))
             .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
             .timeout(call_within)
+            // A client that hangs with its connection open is noticed as the client notices a
+            // server that hangs: the relay's and the state's calls then end (#144 S2-6b).
+            .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .max_concurrent_streams(bounds.streams())
             .layer(tower::layer::layer_fn(move |inner| Gated {
                 inner,
@@ -438,6 +550,8 @@ impl Server {
             }))
             .add_service(service)
             .add_service(operations)
+            .add_service(relay)
+            .add_service(states)
             .serve_with_incoming_shutdown(incoming, async move {
                 stop.await;
                 stopping.stopping.send_replace(true);
@@ -482,12 +596,16 @@ const DESCRIBE: &str = "/torngat.seam.v1.Store/Describe";
 /// The checks made on a call's head, before its body is decoded, in this order: the protocol
 /// number (`FAILED_PRECONDITION` with the server's number), a call the caller may make
 /// (`PERMISSION_DENIED`), and, on every call but `Describe`, the store the client was described
-/// (`FAILED_PRECONDITION`, its message beginning with [`OTHER_STORE`]).
+/// (`FAILED_PRECONDITION`, its message beginning with [`OTHER_STORE`]) and the run of the
+/// controller program (protocol 6: `FAILED_PRECONDITION`, its message beginning with
+/// [`OTHER_RUN`]).
 #[derive(Debug, Clone)]
 struct Gate {
     calls: &'static [&'static [&'static str]],
     /// This server's store, as [`store_header`] writes it.
     store: Arc<str>,
+    /// Its controller program's run, as [`run_header`] writes it.
+    run: Arc<str>,
 }
 
 /// A refusal the client's program ends on (the protocol number's, the store's): the one status
@@ -514,6 +632,12 @@ impl Gate {
             return Some(ends_the_client(format!(
                 "{OTHER_STORE}this seam server serves {}",
                 self.store
+            )));
+        }
+        if path != DESCRIBE && header(SEAM_RUN_HEADER) != Some(&*self.run) {
+            return Some(ends_the_client(format!(
+                "{OTHER_RUN}this seam server is the controller program's run {}",
+                self.run
             )));
         }
         None
@@ -707,6 +831,9 @@ impl v1::store_server::Store for Handler {
             ca_certificate_pem: self.0.ca_certificate_pem.clone(),
             election_timeout_max_ms: millis(view.election_timeout_max()),
             signs: self.0.seam.renews_certificates().is_ok(),
+            mode: self.0.program.mode.to_wire(),
+            run: self.0.program.run.to_wire(),
+            release: self.0.release.to_owned(),
         }))
     }
 

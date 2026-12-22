@@ -1312,6 +1312,9 @@ async fn a_cut_off_leader_is_not_confirmed() {
         stores.push(open(&net, d.path(), i as NodeId + 1).await);
     }
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    // The confirmation waits for the leader's apply of its own term's first entry: just elected on
+    // a loaded disk, that took over the second given here, and the healthy leader was late (#139).
+    settle(&stores).await;
     let leader_id = wait_leader(&stores.iter().collect::<Vec<_>>(), None).await;
     let leader = stores.iter().find(|s| s.id() == leader_id).unwrap();
     let second = Duration::from_secs(1);

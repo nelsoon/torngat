@@ -1249,7 +1249,13 @@ async fn a_node_revoked_during_a_batch_is_refused_or_ended() {
     let (_dir, store) = store().await;
     let ca = torngat_pki::Ca::generate().unwrap();
     let cert = enrolled(&store, &ca, "n1").await;
-    let (_faults, reads, index) = follower(&store, Faults::default()).await;
+    // The batch is held while the removal is written: with the production bounds (the heartbeat's
+    // 2 s, the read index's 3 s) a slow disk let it give up before it was released (#139).
+    let faults = Faults {
+        timing: Some(unreachable_bounds()),
+        ..Default::default()
+    };
+    let (_faults, reads, index) = follower(&store, faults).await;
     assert!(index.sync().await);
     let mut rx = stream(
         &index,

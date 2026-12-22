@@ -13,9 +13,10 @@ use tokio::sync::oneshot;
 use torngat_members::leader::{Answer, Read, ReadIndexed, Records};
 use torngat_store::{ClusterUid, Prefix, Store};
 
-use crate::Seam;
 use crate::client::{Client, Config};
-use crate::server::{DIRECTORY_MODE, Server, Socket};
+use crate::relay::RelayOverSeam;
+use crate::server::{DIRECTORY_MODE, Program, Server, Socket};
+use crate::{Mode, Seam};
 
 /// The read index source of a store of one replica that leads: its confirmations and its reads.
 #[derive(Debug, Clone)]
@@ -39,12 +40,17 @@ struct Serves {
     cluster: ClusterUid,
     ca_pem: String,
     dir: PathBuf,
+    /// The run of the controller program it is: the same at each start, unless a test starts
+    /// another ([`OverSocket::start_another_run`]).
+    program: Program,
 }
 
 /// A server running, stopped when its sender is dropped.
 struct Running {
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    relay: RelayOverSeam,
+    serving: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Serves {
@@ -58,12 +64,31 @@ impl Serves {
             self.records.clone(),
             self.cluster,
             self.ca_pem.clone(),
-        );
+            self.program,
+        )
+        .unwrap();
+        let (relay, serving) = (server.relay(), server.serving());
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve(socket, async {
             let _ = stopped.await;
         }));
-        Running { stop, task }
+        Running {
+            stop,
+            task,
+            relay,
+            serving,
+        }
+    }
+
+    /// A client of the socket, of `here`'s caller, as the test's own user.
+    async fn connect(&self) -> Client {
+        Client::connect(Config {
+            path: self.dir.join(crate::server::SOCKET_NAME),
+            server_uid: rustix::process::geteuid().as_raw(),
+            caller: self.here.caller(),
+        })
+        .await
+        .unwrap()
     }
 }
 
@@ -87,9 +112,9 @@ impl std::fmt::Debug for OverSocket {
 
 /// Serves `here` (a handle of the first form, of either caller) on a socket in a new directory
 /// (mode 2750, the test's own group), with the controller program's read index `source`, its
-/// member `records`, the store's `cluster` uid and the CA's certificate `ca_pem`; connects a
-/// client of `here`'s caller as the test's own user; returns once `Describe` and the first view
-/// arrived.
+/// member `records`, the store's `cluster` uid and the CA's certificate `ca_pem`, as one run of
+/// a controller program in mode [`Mode::Services`]; connects a client of `here`'s caller as the
+/// test's own user; returns once `Describe` and the first view arrived.
 pub async fn over_socket(
     here: Seam,
     source: Arc<dyn ReadIndexed>,
@@ -108,15 +133,10 @@ pub async fn over_socket(
         cluster,
         ca_pem,
         dir,
+        program: Program::new(Mode::Services),
     };
     let server = serves.start();
-    let client = Client::connect(Config {
-        path: serves.dir.join(crate::server::SOCKET_NAME),
-        server_uid: rustix::process::geteuid().as_raw(),
-        caller: serves.here.caller(),
-    })
-    .await
-    .unwrap();
+    let client = serves.connect().await;
     OverSocket {
         seam: Seam::connected(client),
         serves,
@@ -134,11 +154,131 @@ impl OverSocket {
         }
     }
 
-    /// Starts the server again on the same socket: the client connects again when a call needs
-    /// it, its view's stream after its back-off.
+    /// Starts the server again on the same socket, the same run of its controller program: the
+    /// client connects again when a call needs it, its view's stream after its back-off.
     pub fn start_server(&mut self) {
         if self.server.is_none() {
             self.server = Some(self.serves.start());
+        }
+    }
+
+    /// Starts the server again on the same socket as another run of its controller program (a
+    /// controller program started again): the client's next call meets a fault
+    /// (`Fault::OtherRun`).
+    pub fn start_another_run(&mut self) {
+        if self.server.is_none() {
+            self.serves.program = Program::new(self.serves.program.mode);
+            self.server = Some(self.serves.start());
+        }
+    }
+
+    /// The boot proof's relay of the server running (the controller program's side); a relay
+    /// with no call (every proof `NotConnected`) while none runs.
+    pub fn relay(&self) -> RelayOverSeam {
+        self.server
+            .as_ref()
+            .map_or_else(RelayOverSeam::default, |r| r.relay.clone())
+    }
+
+    /// A new client of the same socket, on a connection of its own.
+    pub async fn client(&self) -> Client {
+        self.serves.connect().await
+    }
+
+    /// Whether the serving program says it serves, as the server running hears it.
+    pub fn serving(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.server.as_ref().map(|r| r.serving.clone())
+    }
+}
+
+/// The liveness stream's times for tests: batches every 20 ms, a reader that calls again 10 to
+/// 50 ms after a break; the bounds a running program has otherwise.
+pub const HEARD_TIMING: crate::heard::Timing = crate::heard::Timing {
+    batch_every: Duration::from_millis(20),
+    backoff: (Duration::from_millis(10), Duration::from_millis(50)),
+    ..crate::heard::TIMING
+};
+
+/// A server's task.
+type Served = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
+
+/// A liveness stream's server on a socket in a new directory (mode 2750, the test's own group),
+/// admitting the test's own user, started and stopped by the test (#144 S2-8a).
+pub struct HeardOverSocket {
+    table: Arc<dyn crate::heard::Table>,
+    shown: crate::SchedulerStatusHandle,
+    timing: crate::heard::Timing,
+    dir: PathBuf,
+    /// Its stop, and its task.
+    running: Option<(oneshot::Sender<()>, Served)>,
+    _root: tempfile::TempDir,
+}
+
+impl std::fmt::Debug for HeardOverSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeardOverSocket")
+            .field("serving", &self.running.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeardOverSocket {
+    /// A server of `table` that shows the scheduler's state in `shown`, with `timing`; not
+    /// started.
+    pub fn new(
+        table: Arc<dyn crate::heard::Table>,
+        shown: crate::SchedulerStatusHandle,
+        timing: crate::heard::Timing,
+    ) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("heard");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
+        Self {
+            table,
+            shown,
+            timing,
+            dir,
+            running: None,
+            _root: root,
+        }
+    }
+
+    /// Where a client of the test's own user finds it.
+    pub fn config(&self) -> crate::heard::Config {
+        crate::heard::Config {
+            path: self.dir.join(crate::heard::SOCKET_NAME),
+            server_uid: rustix::process::geteuid().as_raw(),
+        }
+    }
+
+    /// Serves `table` from the next start on (a serving program started again: a new table).
+    pub fn set_table(&mut self, table: Arc<dyn crate::heard::Table>) {
+        self.table = table;
+    }
+
+    /// Starts it, if it is not running.
+    pub fn start(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        let socket = Socket::bind_named(&self.dir, crate::heard::SOCKET_NAME, gid, uid).unwrap();
+        let server = crate::heard::Server::new(self.table.clone(), self.shown.clone())
+            .with_timing(self.timing);
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.serve(socket, async {
+            let _ = stopped.await;
+        }));
+        self.running = Some((stop, task));
+    }
+
+    /// Stops it and waits until it ended: its call ends.
+    pub async fn stop(&mut self) {
+        if let Some((stop, task)) = self.running.take() {
+            let _ = stop.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
         }
     }
 }

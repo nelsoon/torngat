@@ -375,10 +375,6 @@ pub(crate) enum HoldLine {
 pub(crate) struct Lead {
     token: LeadToken,
     pub(crate) hold: Hold,
-    /// The last opening of the liveness source seen in this lead (#144 S2-4c,
-    /// [`crate::Heard::since`]): kept while the source cannot tell; `None` only if it could not
-    /// tell at the lead's first confirmation and has said nothing since.
-    pub(crate) opened: Option<Instant>,
     /// Whether the source could not tell at the last look: the hold's warning is logged once per
     /// change, not at every pass.
     pub(crate) blind: bool,
@@ -510,21 +506,16 @@ impl Memory {
         (counts != PassCounts::default()).then(|| (counts, now.saturating_duration_since(began)))
     }
 
-    /// The pass confirmed `token` at `now`, the liveness source open since `opened`: a lead other
-    /// than the one kept starts now, its hold not over, and the answer is true. The same lead
-    /// keeps its start (also after a failed confirmation between).
-    pub(crate) fn confirmed(
-        &mut self,
-        token: &LeadToken,
-        now: Instant,
-        opened: Option<Instant>,
-    ) -> bool {
+    /// The pass confirmed `token` at `now`: a lead other than the one kept starts now, its hold not
+    /// over, and the answer is true. The same lead keeps its start (also after a failed
+    /// confirmation between). The liveness source's opening moves the hold's start in
+    /// [`super::held`], never here.
+    pub(crate) fn confirmed(&mut self, token: &LeadToken, now: Instant) -> bool {
         let new = self.lead.as_ref().is_none_or(|l| l.token != *token);
         if new {
             self.lead = Some(Lead {
                 token: *token,
                 hold: Hold::new(now),
-                opened,
                 blind: false,
             });
         }
