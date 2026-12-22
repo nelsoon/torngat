@@ -1244,7 +1244,7 @@ mod tests {
             let (winner, refused) = match (ra, rb) {
                 (Ok(_), Err(e)) => (a, e),
                 (Err(e), Ok(_)) => (b, e),
-                r => panic!("round {round}: {r:?}"),
+                r => unreachable!("round {round}: {r:?}"),
             };
             assert_eq!(refused, "volume data is used by another instance");
             assert_eq!(fx.user_of("data").await, Some(winner.metadata.uid));
@@ -1312,10 +1312,8 @@ mod tests {
         assert_eq!(fx.user_of("i-boots-boot").await, None, "not its own");
         for name in refused.into_iter().chain(["gone", "boots"]) {
             let i: Instance = fx.read(ikey(&format!("i-{name}"))).await.unwrap();
-            let told = i
-                .status
-                .message
-                .unwrap_or_else(|| panic!("{name}: not told"));
+            let told = i.status.message.unwrap_or_default();
+            assert!(!told.is_empty(), "{name}: not told");
             assert!(!told.contains("node-") && !told.contains("pool-"), "{told}");
         }
         fx.store.shutdown().await.unwrap();
