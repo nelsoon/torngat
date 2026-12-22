@@ -398,3 +398,90 @@ async fn a_create_gives_up_on_a_type_that_keeps_changing() {
     assert_eq!(e.stored().await, Vec::<String>::new());
     e.store.shutdown().await.unwrap();
 }
+
+impl Env {
+    /// Creates the instance or the volume `new`, of `size_gib` of `fast`, with the request `id`: what
+    /// it answers, by the operation's id or the volume's uid.
+    async fn request(&self, instance: bool, id: Uuid, size_gib: u64) -> Result<Uuid, String> {
+        let within = resolve(&self.st, &self.web).await.unwrap();
+        let (st, new) = (self.st.clone(), Name::new("new").unwrap());
+        let volume = json!({"volume_type": "fast", "size_gib": size_gib});
+        let made = if instance {
+            let spec = json!({"vcpus": 1, "memory_mib": 512, "boot_disk": volume});
+            let input = serde_json::from_value(json!({"spec": spec})).unwrap();
+            let made = crate::handlers::create(st, within, new, input, Some(id));
+            made.await.map(|op| op.id)
+        } else {
+            let input = serde_json::from_value(json!({"spec": volume})).unwrap();
+            let request = RequestId::new("volumerequests", &within, id);
+            let made = create_requested(st, within, new, input, request);
+            made.await.map(|v| v.metadata.uid)
+        };
+        made.map_err(|e| format!("{e:?}"))
+    }
+}
+
+/// A create sent again with its request id answers what the first one made, also when its type is
+/// being deleted or gone since; an id that nothing used is refused for the type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_id_is_replayed_whatever_became_of_the_type() {
+    let missing = r#"InvalidArgument("there is no volume type fast")"#;
+    for instance in [true, false] {
+        for (gone, refused) in [(false, deleting()), (true, missing.to_owned())] {
+            let what = format!("instance: {instance}, gone: {gone}");
+            let e = Env::new().await;
+            let id = Uuid::now_v7();
+            let first = e.request(instance, id, 1).await;
+            assert!(first.is_ok(), "{what}: {first:?}");
+            if gone {
+                e.remove("platform/volumetypes/fast").await;
+            } else {
+                let mark = |t: &mut Value| {
+                    t["metadata"]["delete_time"] = json!("2026-12-22T10:00:00Z");
+                };
+                e.put_fast(mark, e.fast().await.unwrap()).await;
+            }
+            let stored = e.stored().await;
+            assert_eq!(e.request(instance, id, 1).await, first, "{what}");
+            let other = "request_id was already used for a different request";
+            let other = Err(format!("InvalidArgument({other:?})"));
+            assert_eq!(e.request(instance, id, 2).await, other, "{what}");
+            let unused = e.request(instance, Uuid::now_v7(), 1).await;
+            assert_eq!(unused, Err(refused), "{what}");
+            assert_eq!(e.stored().await, stored, "{what}");
+            e.store.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// A type deleted and made again under its name between two tries of a delete is not the one asked
+/// for: it stays, not marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_does_not_go_on_to_a_type_made_again_under_its_name() {
+    let e = Env::new().await;
+    let mut new = e.fast().await.unwrap();
+    new["metadata"]["uid"] = json!(Uuid::now_v7());
+    let at = async |step| {
+        assert_eq!(step, Step::Mark);
+        e.put("platform/volumetypes/fast", &new).await;
+    };
+    assert_eq!(e.delete(at).await, GONE);
+    assert_eq!(e.fast().await.unwrap(), new);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A delete with an etag from before a change of the type is refused, and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_a_type_changed_since_its_etag_is_refused() {
+    let e = Env::new().await;
+    let read = async || e.store.get(&key()).await.unwrap().unwrap();
+    let old = crate::revision::etag(e.st.cluster, read().await.revision);
+    let edit = |t: &mut Value| t["spec"]["description"] = json!("faster");
+    e.put_fast(edit, e.fast().await.unwrap()).await;
+    let before = read().await.revision;
+    let refused = delete_type_then(&e.st, &fast(), Some(old), async |_| {}).await;
+    assert!(matches!(refused, Err(ApiError::Aborted(_))), "{refused:?}");
+    assert_eq!(read().await.revision, before);
+    assert!(!e.marked().await);
+    e.store.shutdown().await.unwrap();
+}

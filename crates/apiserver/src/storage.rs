@@ -261,8 +261,9 @@ pub async fn update_type(
 /// made on the condition that its record is as read, without the mark ([`type_as_read`]): one made
 /// before the mark is found, and one after it is refused.
 ///
-/// A delete cut short leaves the mark. The next one goes on from it, whatever its etag: the type
-/// has changed only by the mark, which a delete with a good etag set.
+/// A delete cut short leaves the mark. The next one goes on from it, whatever its etag. That etag may
+/// be older than a change made before the mark, if the delete that set the mark had none: it ends
+/// what that delete began, and nothing changes a marked type.
 pub async fn delete_type(
     State(st): State<AppState>,
     Path(t): Path<String>,

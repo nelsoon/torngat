@@ -97,7 +97,7 @@ pub(crate) async fn create_in(
     within: &Resolved,
     object: (Key, Vec<u8>),
     operation: Option<Write>,
-    claim: Option<(Condition, Write)>,
+    claim: Option<Claim<'_>>,
     volume_type: Option<&Name>,
 ) -> Result<Result<u64, NotMade>, ApiError> {
     let write = |conditions, writes| transact_within(st, within.clone(), conditions, writes);
@@ -106,40 +106,48 @@ pub(crate) async fn create_in(
 
 /// Makes `object`, as [`create_in`] does, by `write`, which writes all of it in one transaction and
 /// answers what the store answered. The volume type it names is read here and is a condition of the
-/// write: one that is not there, or is being deleted, refuses the create. When only the type's
-/// record changed since, it is read again, at most [`CAS_RETRIES`] times; a type made again under
-/// the name is then the one the object names, and nothing of the earlier one is kept.
+/// write: one that is not there, or is being deleted, refuses the create, unless its request id was
+/// used ([`NotMade::IdUsed`]). When only the type's record changed since, it is read again, at most
+/// [`CAS_RETRIES`] times; a type made again under the name is then the one the object names, and
+/// nothing of the earlier one is kept.
 pub(crate) async fn make<F>(
     st: &AppState,
     object: (Key, Vec<u8>),
     operation: Option<Write>,
-    claim: Option<(Condition, Write)>,
+    claim: Option<Claim<'_>>,
     volume_type: Option<&Name>,
     write: impl Fn(Vec<Condition>, Vec<Write>) -> F,
 ) -> Result<Result<u64, NotMade>, ApiError>
 where
     F: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
 {
-    let as_read = match volume_type {
-        Some(t) => Some(type_as_read(st, t).await?),
-        None => None,
-    };
-    let claimed = claim.is_some();
-    let (mut conditions, writes) = parts(object, operation, claim, as_read);
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
-            if let (Some(t), Some(last)) = (volume_type, conditions.last_mut()) {
-                *last = type_as_read(st, t).await?;
-            }
         }
-        match write(conditions.clone(), writes.clone()).await? {
+        let as_read = match volume_type {
+            None => None,
+            Some(t) => match type_as_read(st, t).await {
+                Ok(as_read) => Some(as_read),
+                // What an earlier attempt of the request made is its answer, whatever became of the
+                // type since.
+                Err(refused) => {
+                    return match &claim {
+                        Some(claim) if claim.request.used(st).await? => Ok(Err(NotMade::IdUsed)),
+                        _ => Err(refused),
+                    };
+                }
+            },
+        };
+        let made_with = claim.clone().map(|c| (c.as_read, c.record));
+        let (conditions, writes) = parts(object.clone(), operation.clone(), made_with, as_read);
+        match write(conditions, writes).await? {
             Ok(revision) => return Ok(Ok(revision)),
             Err(StoreError::ConditionFailed { failed }) => {
                 let at = |position| failed.iter().any(|f| f.position == position);
                 // The claim first: when another attempt of the same request made the object, both
                 // fail.
-                if claimed && at(1) {
+                if claim.is_some() && at(1) {
                     return Ok(Err(NotMade::IdUsed));
                 }
                 if at(0) {
@@ -192,6 +200,15 @@ impl<T: DeserializeOwned> Record<T> {
     }
 }
 
+/// The claim of a request id by a create: what the create writes with its object.
+#[derive(Debug, Clone)]
+pub(crate) struct Claim<'a> {
+    request: &'a RequestId,
+    /// What is at the record's key is as the request read it.
+    as_read: Condition,
+    record: Write,
+}
+
 /// The request id of a create in a project, and what the request read at its record's key.
 #[derive(Debug)]
 pub(crate) struct RequestId {
@@ -236,7 +253,7 @@ impl RequestId {
 
     /// The claim of the id for [`create_in`]: the record that says `made`, on the condition that
     /// what is at its key is as read.
-    pub(crate) fn claim<T: Serialize>(&self, made: &T) -> Result<(Condition, Write), ApiError> {
+    pub(crate) fn claim<T: Serialize>(&self, made: &T) -> Result<Claim<'_>, ApiError> {
         let (key, value) = (self.record_key()?, self.record(made)?);
         let as_read = match self.revision {
             Some(revision) => Condition::Revision {
@@ -245,7 +262,17 @@ impl RequestId {
             },
             None => Condition::Absent { key: key.clone() },
         };
-        Ok((as_read, Write::Put { key, value }))
+        Ok(Claim {
+            request: self,
+            as_read,
+            record: Write::Put { key, value },
+        })
+    }
+
+    /// Whether a create used the id since the request read its record: a [`Claim`] fails then.
+    async fn used(&self, st: &AppState) -> Result<bool, ApiError> {
+        let now = st.seam.get(&self.record_key()?).await?;
+        Ok(now.map(|v| v.revision) != self.revision)
     }
 
     /// What an earlier create in this project made with the id, and its record's revision. `None`:

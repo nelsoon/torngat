@@ -16,7 +16,7 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
-use crate::creates::{NamesType, NotMade, create_in, make};
+use crate::creates::{Claim, NamesType, NotMade, create_in, make};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
@@ -277,7 +277,7 @@ impl Kind {
         within: &Resolved,
         (n, uid): (Name, Uuid),
         input: Input<S>,
-        claim: Option<(Condition, Operation)>,
+        claim: Option<Claim<'_>>,
     ) -> Result<Result<(Object<S, So>, u64), NotMade>, ApiError>
     where
         S: Serialize + NamesType,
