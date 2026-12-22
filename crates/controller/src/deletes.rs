@@ -3,9 +3,9 @@
 //! The API marks an instance it deletes (`metadata.delete_time`, and a new generation); the
 //! instance stays in its node's wanted set, with its addresses and volumes, and its node stops it
 //! and reports it `stopped` at that generation. This pass removes it then, and only then: the
-//! object gone and its operation done are one write, on the condition that both are as read. An
-//! operation already done is a decision too (an earlier version wrote it before the removal): the
-//! object goes whatever its status says. An instance whose boot volume does not decode stays, its
+//! object gone and its operation done are one write, on the condition that both are as read. As
+//! a safeguard, an operation found done counts as a decision too, and the object goes whatever its
+//! status says: no known version leaves one with its object. An instance whose boot volume does not decode stays, its
 //! operation not done (#602); an operation that does not decode is made again, done, and holds up
 //! nothing. Once the object is gone, the interface pass releases its addresses and the disks pass
 //! its volumes (its boot disk as the write that removed the object settled it, from the instance's
@@ -46,7 +46,7 @@ fn confirmed(i: &Instance, nodes: &NodeUids) -> bool {
 }
 
 /// One pass. Returns how many instances it removed. Each instance on its own: one whose step
-/// fails (its operation record does not decode, a store error) is tried again at the next pass,
+/// fails (its boot volume does not decode, a store error) is tried again at the next pass,
 /// and does not hold back the others' deletes; the failures are logged once per pass.
 pub async fn finish_deletes_once(s: &Sched) -> Result<usize, ScheduleError> {
     finish_deletes_then(&s.seam, async {}).await
@@ -95,10 +95,9 @@ async fn finish_deletes_then(
     Ok(removed)
 }
 
-/// Removes `inst` (read at `revision`) if its delete is decided: confirmed by its
-/// node, or its operation already done, which only this pass writes, after a confirmation (one of
-/// an earlier version may have stopped before the removal). The operation is done in the same
-/// write. Whether it removed it.
+/// Removes `inst` (read at `revision`) if its delete is decided: confirmed by its node, or, a
+/// safeguard, its operation found done, which only the write of the removal makes so. The operation
+/// is done in the same write. Whether it removed it.
 async fn finish_one(
     seam: &Seam,
     revision: u64,
@@ -456,8 +455,8 @@ mod tests {
         }
     }
 
-    /// A pass of an earlier version wrote the operation done and stopped before the removal:
-    /// the next pass removes the object, also if its status no longer says `stopped` by then, so
+    /// The safeguard: an operation found done with its object still there (no known version leaves
+    /// that): the next pass removes the object, also if its status no longer says `stopped` by then, so
     /// the operation never says done while the instance stays. An operation not done is never
     /// taken for a decision.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

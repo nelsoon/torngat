@@ -654,6 +654,9 @@ async fn cancelled(
     if stored.as_ref().is_some_and(|op| op.done) {
         return Ok(None);
     }
+    if read.is_some() && stored.is_none() {
+        tracing::warn!(operation = %id, "a create's operation does not decode: made again, cancelled");
+    }
     let as_read = torngat_seam::allocations::as_read(&key, read.as_ref());
     let error = torngat_api::operation::OperationError {
         code: "CANCELLED".into(),

@@ -67,8 +67,8 @@ fn target(inst: &Instance) -> String {
     )
 }
 
-/// Tries of [`complete`] while other writers keep changing the operation; the next
-/// pass tries again.
+/// Tries of [`complete`] while other writers keep changing the operation; the next pass tries
+/// again.
 const TRIES: usize = 8;
 
 /// The operation `id` of `inst`, ended now with `error`: the `stored` one, its other fields kept.
@@ -99,6 +99,9 @@ pub(crate) async fn finish(
     let stored = read.as_ref().and_then(decoded);
     if stored.as_ref().is_some_and(|op| op.done) {
         return Ok(None);
+    }
+    if read.is_some() && stored.is_none() {
+        tracing::warn!(operation = %id, "a delete's operation does not decode: made again");
     }
     let value = serde_json::to_vec(&ended(stored, inst, id, None))?;
     let as_read = as_read(&key, read.as_ref());
