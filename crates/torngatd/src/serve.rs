@@ -288,7 +288,8 @@ async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client)
     serving.current.read_from(Arc::new(client.clone()));
 
     // Renewed first if due (or expired); a missing pair is made, and a key without its
-    // certificate gets one; a certificate without its key or a bad file stops the start: the API has no plain HTTP to fall back to.
+    // certificate gets one; a certificate without its key or a bad file stops the start: the API
+    // has no plain HTTP to fall back to.
     let now = time::OffsetDateTime::now_utc();
     let asker = certs::Asker::on_handle(seam.clone(), ca_der.clone());
     for role in [ServerRole::Controller, ServerRole::Api] {
