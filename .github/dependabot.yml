@@ -16,6 +16,18 @@ updates:
       # is moved by hand together with axum (#581). Patch versions still come.
       - dependency-name: tungstenite
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    # As web/pnpm-workspace.yaml's minimumReleaseAge: a younger version does not install.
+    cooldown:
+      default-days: 1
+    groups:
+      # Patch and minor bumps in one PR; majors (API changes) come one by one.
+      npm-minor:
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:

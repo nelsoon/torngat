@@ -15,6 +15,7 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
   volume keys) · `local` node agent ↔ controller program socket protocol (same node) · `pki` cluster CA,
   certificates, join tokens · `proto` controller↔agent
   protocol · `store` replicated KV on openraft · `torngatd` node daemon (init, join, run).
+- `web/` web interface, TypeScript, only a client of the public API (`scripts/web-check.sh`; web/README.md).
 - `image/` host OS image (mkosi) · `third_party/` vendored crates · `scripts/` CI helpers.
 
 ## Commands
