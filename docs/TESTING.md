@@ -90,6 +90,14 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   only (`with_timeouts` on a clone): the store's setup writes and the read after the stall go
   through the handle with the store's bounds. On a disk busy with other writers a setup write
   took more than 400 ms (`crates/store/tests/store.rs`).
+- A test that stalls an apply to hold a write back, and asserts what comes after that write, makes
+  the write on a handle whose write bound is out of its reach
+  (`a_key_pull_cut_by_a_leader_change_gives_nothing` in `crates/controller/tests/follow_leader.rs`):
+  with the store's 10 s, an apply that ended late on a busy disk came after the write had given up.
+- A hand-over of leadership asked just after a write can fail by design: the member it goes to
+  ignores it while its log misses the leader's last entry, and an election then picks any member. A
+  test that needs a given member to lead asks again until it does, within a deadline (`Joins::hand`
+  in `crates/controller/tests/common/joins.rs`).
 - A replica restarted from a committed vote names that vote's leader (`known_leader`) until the
   leader's lease and an election timeout have passed, then campaigns: a test that asserts it
   names none waits until it has campaigned, not a fixed time (`crates/store/tests/recover.rs`).
@@ -117,6 +125,12 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   out of reach (`KeyCache::with_max_age` in `crates/apiserver/src/admin_keys.rs`), and checks
   the production age with a second cache that it lets expire: two store writes between its reads
   took more than the production second.
+- A test that counts a store's reads while its copy is fresh gives the copy bounds that last the
+  whole test (`Three::form_lasting` in `crates/apiserver/tests/forward.rs`): past the production 3 s
+  the copy catches up again, which counts as a read.
+- A test of how a voter that does not lead refuses a node opens the stream once that voter answers
+  the node's heartbeat (`sync_at` in `crates/controller/tests/follow_leader.rs`): a voter held up
+  for more than 3 s refuses every node as not current, before it looks at the node.
 - A writer that stands in for the controller beside a client's read-modify-write updates pauses
   after each write it lands, longer while no update ends (`Statuses` in
   `crates/apiserver/tests/api.rs`): an update's read-to-write grew past a fixed pause, each of its
