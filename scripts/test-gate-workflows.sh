@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests for the merge gates: scripts/test-integrity.sh on made-up diffs, the run blocks of
-# .github/workflows/test-integrity.yml (approvals-reset, test-integrity, risk-gate) run as they are
-# in a scratch git repository with a stub `gh` (labels and label events from the test, no network),
-# and static checks of the permissions and Claude tool rules in the workflows.
+# .github/workflows/test-integrity.yml (approvals-reset, test-integrity, risk-gate) and the risk
+# label check of claude-review.yml, run as they are in a scratch git repository with a stub `gh`
+# (labels and label events from the test, no network), and static checks of the permissions and Claude tool rules in the workflows.
 # Needs python3 with PyYAML (python3-yaml) and git. Usage: scripts/test-gate-workflows.sh [-v]
 set -euo pipefail
 export LC_ALL=C
@@ -183,6 +183,18 @@ done
 pr "rename out of keys" 'mkdir -p crates/moved && git mv crates/keys/src/lib.rs crates/moved/lib.rs'
 check "risk-gate: a file moved out of crates/keys" fail "$(gate risk-gate risk:low "")"
 
+# --- claude-review.yml: the risk job fails without exactly one risk label ------------------------
+wf=.github/workflows/claude-review.yml block risk-review >"$tmp/risk-label.sh"
+check "risk label check: no label" fail "$(gate risk-label "" "")"
+check "risk label check: other labels only" fail "$(gate risk-label risk-high-approved,risk:low-x "")"
+for l in low medium high; do
+  check "risk label check: risk:$l" pass "$(gate risk-label "bug,risk:$l" "")"
+done
+check "risk label check: two risk labels" fail "$(gate risk-label risk:low,risk:high "")"
+touch "$tmp/labels-fail"
+check "risk label check: the labels call fails" fail "$(gate risk-label risk:low "")"
+rm "$tmp/labels-fail"
+
 # --- approvals-reset ----------------------------------------------------------------------------
 gate approvals-reset "risk:high,risk-high-approved,tests-change-approved" "" >/dev/null
 check "approvals-reset: removes both approvals" "risk-high-approved tests-change-approved" "$(tr '\n' ' ' <"$tmp/deleted" | sed 's/ $//')"
@@ -239,6 +251,19 @@ prompt = open(".github/prompts/security-review.md").read()
 for a in ("add", "remove"):
     ok(f"security-review prompt: {a}s tests-weakened with the allowed command",
        f"`gh pr edit {{PR}} --{a}-label tests-weakened`" in prompt)
+for name, a in (("risk-review", risk), ("security-review", sec)):
+    ok(f"{name}: the only comment rule is --body on this PR",
+       [t for t in tools(a, "--allowedTools") if t.startswith("Bash(gh pr comment")] ==
+       ["Bash(gh pr comment ${{ github.event.pull_request.number }} --body:*)"])
+    ok(f"{name}: no allow rule for git", not any(t.startswith("Bash(git") for t in tools(a, "--allowedTools")))
+    ok(f"{name}: git's writing and program-running options are denied",
+       {f"Bash(git * {o}*)" for o in ("--output", "--ext-diff", "--textconv", "-o", "-O")} <= set(tools(a, "--disallowedTools")))
+ok("security-review prompt: posts its summary with the allowed command",
+   '`gh pr comment {PR} --body "..."`' in prompt)
+last = load(".github/workflows/claude-review.yml")["jobs"]["risk-review"]["steps"][-1]
+ok("risk-review: the label check is the last step, not skippable, no expression in its script",
+   "risk:(low|medium|high)" in last.get("run", "") and "if" not in last and "continue-on-error" not in last
+   and "${{" not in last["run"])
 c = args(".github/workflows/claude.yml", "claude")
 ok("claude.yml: --permission-mode dontAsk", "--permission-mode dontAsk" in c)
 deny = set(tools(c, "--disallowedTools"))
