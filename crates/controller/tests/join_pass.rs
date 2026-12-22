@@ -725,6 +725,10 @@ async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_mem
     let j = Joins::form().await;
     // Rounds whose write was proposed before the handover met it: answered not confirmed, or
     // enrolled although leadership moved after the write was asked.
+    // The first handover of a round is asked while its write is in flight. One that failed is asked
+    // again (`Joins::hand`), and leadership may then move only after the stall, the write answered:
+    // such a round is counted too, so nothing here proves that a move met a write in flight. What
+    // is checked on every member holds either way.
     let mut proposed = 0;
     for round in 0..6 {
         let node = format!("r{round}");

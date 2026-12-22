@@ -295,19 +295,22 @@ impl Joins {
         // Past the longest election timeout (1.2 s): a hand-over that failed was followed by its
         // election.
         const EACH: Duration = Duration::from_secs(2);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut leader = from;
-        while leader != to {
-            assert!(
-                Instant::now() < deadline,
-                "leadership did not move to m{to}"
-            );
-            match self.store(leader).transfer_leader(to, EACH).await {
-                Ok(()) | Err(StoreError::Unavailable | StoreError::NotLeader { .. }) => {}
-                Err(e) => panic!("{e}"),
+        let moved = async {
+            let mut leader = from;
+            while leader != to {
+                match self.store(leader).transfer_leader(to, EACH).await {
+                    Ok(()) | Err(StoreError::Unavailable | StoreError::NotLeader { .. }) => {}
+                    Err(e) => panic!("{e}"),
+                }
+                leader = self.leader_id().await;
             }
-            leader = self.leader_id().await;
-        }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), moved)
+                .await
+                .is_ok(),
+            "leadership did not move to m{to}"
+        );
     }
 
     /// Stops member `id`'s join endpoint (its port closed), and waits until it refuses.
