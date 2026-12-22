@@ -1,0 +1,447 @@
+//! Decides, from the roles there are and the facts the gate read, whether a caller has a
+//! permission on a node.
+//!
+//! The order never changes: deny rules, the credential's own ceiling, the built-in rule of the
+//! administrator's key, role bindings; whatever none of them allows is refused. The first two
+//! steps are empty in this version.
+//!
+//! A fact that is missing where it must be, contradicts another or is not known is an error
+//! ([`Undecided`]), never an allow and never left out: what was left out could be what refuses.
+
+use torngat_api::Name;
+use torngat_api::iam::{
+    MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, PrincipalKind, RoleBinding, RoleName,
+};
+use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
+use uuid::Uuid;
+
+use crate::{Catalogue, Permission, Principal, Scope};
+
+/// Who asks, as a decision sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Who {
+    /// An administrator's key.
+    Key,
+    User(User),
+}
+
+/// A user an identity provider vouched for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    /// Whose provider it is: the user is nobody anywhere else.
+    pub owner: Owner,
+    /// The uid of the provider's record.
+    pub provider_uid: Uuid,
+    /// The user's identifier at that provider.
+    pub id: String,
+    /// The identifiers of the user's groups at that provider.
+    pub groups: Vec<String>,
+}
+
+/// Who an identity provider belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    Platform,
+    /// The organization of this uid.
+    Organization(Uuid),
+}
+
+impl From<&Principal> for Who {
+    fn from(principal: &Principal) -> Self {
+        match principal {
+            Principal::AdminKey { .. } => Self::Key,
+        }
+    }
+}
+
+/// What the gate read for one decision, in one view of the store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// The node asked about, last, and every node above it: the organization, the folders down to
+    /// it, itself; or the platform alone.
+    pub chain: Vec<NodeFacts>,
+    /// The identity providers of the first node of the chain, the organization or the platform.
+    pub providers: Vec<Provider>,
+}
+
+/// One node of a chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeFacts {
+    pub node: Node,
+    /// The folder it is in, as its own record says.
+    pub parent: Option<Name>,
+    /// Which object has the name now. `None`: there is none; always so for the platform.
+    pub state: Option<StateKey>,
+    /// Every role binding stored under the node's name.
+    pub bindings: Vec<RoleBinding>,
+}
+
+/// An identity provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Provider {
+    pub uid: Uuid,
+    pub disabled: bool,
+}
+
+/// A decision.
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Allow {
+        by: By,
+    },
+    /// Refused, whether or not the node exists.
+    Deny {
+        /// The roles that hold the permission on that kind of node: from the catalogue alone, so
+        /// it can be told to the caller.
+        held_by: Vec<RoleName>,
+    },
+}
+
+/// What allowed a request. For the server's log, never for an answer: it says where a grant is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum By {
+    /// The rule that an administrator's key may do everything.
+    AdminKey,
+    /// The role binding `id`. When several allow, the one nearest the organization, and there the
+    /// one with the lowest id.
+    Binding {
+        id: Uuid,
+        node: Node,
+        role: RoleName,
+    },
+}
+
+/// Why nothing was decided. For the log: it names a role binding by its id, and no principal.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Undecided {
+    #[error("the nodes read are not the chain of the node asked about")]
+    BrokenChain,
+    #[error("more than {MAX_ROLE_BINDINGS_PER_NODE} role bindings were read on {0}")]
+    TooManyBindings(Node),
+    #[error("the role binding {0} is not one this server writes")]
+    BadBinding(Uuid),
+    #[error("the role binding {0} names a role this server does not know")]
+    UnknownRole(Uuid),
+}
+
+/// Whether `who` has `permission` on `scope`. `facts` are not looked at for an administrator's key.
+pub fn decide(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permission: Permission,
+    scope: Scope<'_>,
+) -> Result<Outcome, Undecided> {
+    STEPS.decide(&Question {
+        catalogue,
+        facts,
+        who,
+        permission,
+        scope,
+    })
+}
+
+/// Whether someone may give a role to someone.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Give {
+    Yes,
+    /// There is no such role, or it is not granted on that kind of node.
+    NoSuchRole,
+    /// The caller lacks this permission of the role there; `None` for a role that holds nothing
+    /// yet, which nobody can show they hold.
+    NotHeld(Option<Permission>),
+}
+
+/// Whether `who` holds all of `role` on `scope`, without which nobody gives it to anyone. Not the
+/// permission to make role bindings there, which is asked beside it.
+pub fn may_give(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    role: &RoleName,
+    scope: Scope<'_>,
+) -> Result<Give, Undecided> {
+    let role = kind(scope).and_then(|k| catalogue.role(role).filter(|r| r.is_for(k)));
+    let Some(role) = role else {
+        return Ok(Give::NoSuchRole);
+    };
+    if role.permissions.is_empty() && *who != Who::Key {
+        return Ok(Give::NotHeld(None));
+    }
+    for p in &role.permissions {
+        if let Outcome::Deny { .. } = decide(catalogue, facts, who, *p, scope)? {
+            return Ok(Give::NotHeld(Some(*p)));
+        }
+    }
+    Ok(Give::Yes)
+}
+
+/// Why `binding`, stored on `on`, gives nothing now; `None` when it gives its role. `providers`
+/// are those of the node's organization, or the platform's.
+pub fn standing(
+    catalogue: &Catalogue,
+    on: &NodeFacts,
+    providers: &[Provider],
+    binding: &RoleBinding,
+) -> Result<Option<NotApplied>, Undecided> {
+    let RoleBinding { metadata, spec, .. } = binding;
+    let provider_uid = spec.principal.provider_uid.unwrap_or_default();
+    if metadata.uid.is_nil()
+        || metadata.node != on.node
+        || metadata.node_uid.is_some() == (on.node == Node::Platform)
+        || metadata.node_uid.is_some_and(|u| u.is_nil())
+        || provider_uid.is_nil()
+        || spec.principal.id.is_empty()
+    {
+        return Err(Undecided::BadBinding(metadata.uid));
+    }
+    // No binding is made on a node that is not there: one stored there is an earlier object's.
+    if metadata.node_uid != on.uid() {
+        return Ok(Some(NotApplied::AnotherIncarnation));
+    }
+    let Some(role) = catalogue.role(&spec.role) else {
+        return Ok(Some(NotApplied::UnknownRole));
+    };
+    if !role.is_for(on.node.kind()) {
+        return Ok(Some(NotApplied::MisplacedRole));
+    }
+    // Read twice and disabled once is disabled.
+    let read = providers.iter().filter(|p| p.uid == provider_uid);
+    Ok(match read.map(|p| p.disabled).max() {
+        None => Some(NotApplied::ProviderGone),
+        Some(true) => Some(NotApplied::ProviderDisabled),
+        Some(false) => None,
+    })
+}
+
+impl NodeFacts {
+    /// The uid of the object that has the name now. `None`: there is none, or it is the platform.
+    fn uid(&self) -> Option<Uuid> {
+        let there = self.state.filter(|s| !matches!(s.state, State::Gone(_)));
+        there.map(|s| s.uid)
+    }
+}
+
+/// The kind of node a permission is asked on; `None` for an operation, whose node is not known.
+fn kind(scope: Scope<'_>) -> Option<NodeKind> {
+    match scope {
+        Scope::Platform => Some(NodeKind::Platform),
+        Scope::Organization { .. } => Some(NodeKind::Organization),
+        Scope::Folder { .. } => Some(NodeKind::Folder),
+        Scope::Project { .. } => Some(NodeKind::Project),
+        Scope::Operation { .. } => None,
+    }
+}
+
+/// Whether `node` is the one `scope` names.
+fn is_at(node: &Node, scope: Scope<'_>) -> bool {
+    match (node, scope) {
+        (Node::Platform, Scope::Platform) => true,
+        (Node::Organization { org }, Scope::Organization { org: o }) => org.as_str() == o,
+        (Node::Folder { org, folder }, Scope::Folder { org: o, folder: f }) => {
+            (org.as_str(), folder.as_str()) == (o, f)
+        }
+        (Node::Project { org, project }, Scope::Project { org: o, project: p }) => {
+            (org.as_str(), project.as_str()) == (o, p)
+        }
+        _ => false,
+    }
+}
+
+/// What is asked, and what it is decided from.
+struct Question<'a> {
+    catalogue: &'a Catalogue,
+    facts: &'a Facts,
+    who: &'a Who,
+    permission: Permission,
+    scope: Scope<'a>,
+}
+
+/// Whether a rule refuses.
+type Refuses = fn(&Question<'_>) -> Result<bool, Undecided>;
+
+/// What comes before anything that allows, in this order.
+struct Steps {
+    /// Deny rules: they win over the administrator's key too.
+    deny: &'static [Refuses],
+    /// What the caller's credential is limited to, whoever holds it.
+    ceiling: &'static [Refuses],
+}
+
+/// Neither has a rule in this version.
+const STEPS: Steps = Steps {
+    deny: &[],
+    ceiling: &[],
+};
+
+impl Steps {
+    fn decide(&self, q: &Question<'_>) -> Result<Outcome, Undecided> {
+        for refuses in self.deny.iter().chain(self.ceiling) {
+            if refuses(q)? {
+                return Ok(q.deny());
+            }
+        }
+        match q.who {
+            Who::Key => Ok(Outcome::Allow { by: By::AdminKey }),
+            Who::User(user) => q.by_binding(user),
+        }
+    }
+}
+
+impl Question<'_> {
+    fn deny(&self) -> Outcome {
+        let held_by = kind(self.scope).map(|k| self.catalogue.holding(self.permission, k));
+        Outcome::Deny {
+            held_by: held_by.unwrap_or_default(),
+        }
+    }
+
+    /// Allows by a role binding that names `user` on a node of the chain, or refuses.
+    fn by_binding(&self, user: &User) -> Result<Outcome, Undecided> {
+        if let Scope::Operation { .. } = self.scope {
+            return Ok(self.deny());
+        }
+        let root = self.root()?;
+        let at_home = match user.owner {
+            Owner::Platform => root.node == Node::Platform,
+            Owner::Organization(uid) => root.uid() == Some(uid),
+        };
+        if !at_home {
+            return Ok(self.deny());
+        }
+        // Every binding is looked at, also once one allows: a later one may not be readable.
+        let mut by = None;
+        for on in &self.facts.chain {
+            if on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE {
+                return Err(Undecided::TooManyBindings(on.node.clone()));
+            }
+            let mut here: Option<&RoleBinding> = None;
+            for b in &on.bindings {
+                let lower = here.is_none_or(|h| b.metadata.uid < h.metadata.uid);
+                if self.gives(on, b, user)? && lower {
+                    here = Some(b);
+                }
+            }
+            by = by.or(here);
+        }
+        Ok(match by {
+            None => self.deny(),
+            Some(b) => Outcome::Allow {
+                by: By::Binding {
+                    id: b.metadata.uid,
+                    node: b.metadata.node.clone(),
+                    role: b.spec.role.clone(),
+                },
+            },
+        })
+    }
+
+    /// Whether `b`, stored on `on`, gives `user` the permission.
+    fn gives(&self, on: &NodeFacts, b: &RoleBinding, user: &User) -> Result<bool, Undecided> {
+        match standing(self.catalogue, on, &self.facts.providers, b)? {
+            None => {}
+            Some(NotApplied::UnknownRole) => return Err(Undecided::UnknownRole(b.metadata.uid)),
+            Some(_) => return Ok(false),
+        }
+        let to = &b.spec.principal;
+        let named = match to.kind {
+            PrincipalKind::User => to.id == user.id,
+            PrincipalKind::Group => user.groups.contains(&to.id),
+        };
+        let role = self.catalogue.role(&b.spec.role);
+        Ok(named
+            && to.provider_uid == Some(user.provider_uid)
+            && role.is_some_and(|r| r.permissions.contains(&self.permission)))
+    }
+
+    /// The first node of the chain, once the chain is known to be the scope's: from the
+    /// organization down, each node in the one before it, to the node asked about. That last one
+    /// can be missing, and the organization.
+    fn root(&self) -> Result<&NodeFacts, Undecided> {
+        let chain = &self.facts.chain;
+        let (Some(root), Some(last)) = (chain.first(), chain.last()) else {
+            return Err(Undecided::BrokenChain);
+        };
+        let mut folders: Vec<&Name> = Vec::new();
+        let mut whole = is_at(&last.node, self.scope);
+        for (i, n) in chain.iter().enumerate() {
+            let (first, last) = (i == 0, i + 1 == chain.len());
+            // A node that is not there is in no folder, as far as anyone knows.
+            let missing = last && n.state.is_none() && n.parent.is_none();
+            let below = |org: &Name| {
+                matches!(&root.node, Node::Organization { org: o } if o == org)
+                    && (missing || n.uid().is_some())
+                    && n.parent.as_ref() == folders.last().copied()
+            };
+            whole &= n.state.is_none_or(|s| !s.uid.is_nil())
+                && match &n.node {
+                    Node::Platform => first && missing,
+                    Node::Organization { .. } => first && n.parent.is_none(),
+                    Node::Folder { org, folder } => below(org) && !folders.contains(&folder),
+                    Node::Project { org, .. } => last && below(org),
+                };
+            if let Node::Folder { folder, .. } = &n.node {
+                folders.push(folder);
+            }
+        }
+        if whole && folders.len() <= MAX_FOLDER_DEPTH {
+            Ok(root)
+        } else {
+            Err(Undecided::BrokenChain)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const READ: Permission = Permission::PlatformNodesGet;
+    const WRITE: Permission = Permission::PlatformNodesUpdate;
+
+    const NEVER: Refuses = |_| Ok(false);
+    const ALWAYS: Refuses = |_| Ok(true);
+    const FAILS: Refuses = |_| Err(Undecided::BrokenChain);
+    const WRITES: Refuses = |q| Ok(!q.permission.name().ends_with(".get"));
+
+    /// Whether the administrator's key, which everything after these steps allows, is allowed.
+    fn key(
+        deny: &'static [Refuses],
+        ceiling: &'static [Refuses],
+        permission: Permission,
+    ) -> Result<bool, Undecided> {
+        let outcome = Steps { deny, ceiling }.decide(&Question {
+            catalogue: &Catalogue::predefined(),
+            facts: &Facts::default(),
+            who: &Who::Key,
+            permission,
+            scope: Scope::Platform,
+        })?;
+        Ok(matches!(outcome, Outcome::Allow { .. }))
+    }
+
+    /// I15: a deny rule refuses what anything after it allows, the administrator's key included;
+    /// one that cannot be decided allows nothing. This version has none.
+    #[test]
+    fn a_deny_wins_over_a_grant() {
+        assert_eq!(key(&[], &[], WRITE), Ok(true));
+        assert_eq!(key(&[NEVER], &[], WRITE), Ok(true));
+        assert_eq!(key(&[NEVER, ALWAYS], &[], WRITE), Ok(false));
+        assert_eq!(key(&[WRITES], &[], WRITE), Ok(false));
+        assert_eq!(key(&[WRITES], &[], READ), Ok(true));
+        assert_eq!(key(&[FAILS], &[], WRITE), Err(Undecided::BrokenChain));
+        assert!(STEPS.deny.is_empty() && STEPS.ceiling.is_empty());
+    }
+
+    /// I15: what a credential is limited to holds whoever uses it, and is asked after the deny
+    /// rules.
+    #[test]
+    fn a_ceiling_limits_whoever_uses_the_credential() {
+        assert_eq!(key(&[], &[WRITES], WRITE), Ok(false));
+        assert_eq!(key(&[], &[WRITES], READ), Ok(true));
+        assert_eq!(key(&[NEVER], &[FAILS], READ), Err(Undecided::BrokenChain));
+        assert_eq!(key(&[ALWAYS], &[FAILS], READ), Ok(false));
+    }
+}

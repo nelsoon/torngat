@@ -118,6 +118,13 @@ catalogue! {
     PlatformImagesUpload = "platform.images.upload",
 }
 
+impl Permission {
+    /// Whether it is asked on the platform; every other is asked on an organization or below.
+    pub fn is_platform(self) -> bool {
+        self.name().starts_with("platform.")
+    }
+}
+
 impl std::fmt::Display for Permission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name())

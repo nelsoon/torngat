@@ -622,9 +622,22 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
-  wildcard) and the evaluator, and does no I/O. Its one evaluator, `AllowEvery`, allows the
-  administrator's key everything; roles come behind the same trait. A custom method that shares a
+  wildcard) and the evaluator, and does no I/O. The gate's one evaluator, `AllowEvery`, allows the
+  administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
+
+  **Roles** are in the same crate, and nothing calls them yet. A role is a named list of
+  permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
+  organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
+  value given to each decision, so that customers' own roles are more entries of it. A role
+  binding (`api/src/iam.rs`; people say *grant*) gives one role to one user or group on one node,
+  and reaches everything below that node. `decide` is given the catalogue, the facts the gate read
+  (the node, those above it up to the organization, their grants, the identity providers), who
+  asks, the permission and the scope. It answers what allowed the request, for the log, or which
+  roles would have, for the caller; or that it cannot decide, which is never an allow. Its order is
+  fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
+  key, grants, else refused. `may_give` says whether someone holds all of a role they want to
+  give, and `standing` why a stored grant gives nothing.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
