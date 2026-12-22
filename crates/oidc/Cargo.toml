@@ -1,0 +1,23 @@
+[package]
+name = "torngat-oidc"
+description = "Torngat's sign-in: the checks of an OpenID Connect provider's key set and ID tokens. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Verifies the signatures (rustls' own backend). No other cryptography is used here.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
+base64 = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+zeroize = "1.9"
+torngat-api = { path = "../../api" }
+
+[lints]
+workspace = true

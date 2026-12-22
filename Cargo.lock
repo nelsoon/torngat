@@ -3588,6 +3588,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-oidc"
+version = "2026.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "torngat-api",
+ "zeroize",
+]
+
+[[package]]
 name = "torngat-peer"
 version = "2026.1.0"
 dependencies = [
