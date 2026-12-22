@@ -186,6 +186,10 @@ impl torngat_seam::heard::Table for Liveness {
             .map(|(node, (at, _))| (*node, *at));
         (after.collect(), heard.last)
     }
+
+    fn since(&self) -> Option<Instant> {
+        Heard::since(self)
+    }
 }
 
 /// The liveness source of a scheduling program apart from the serving program (#144 S2-8a,
