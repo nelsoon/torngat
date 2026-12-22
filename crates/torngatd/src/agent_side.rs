@@ -24,6 +24,8 @@ use crate::{NodeConfig, Res, Role, member};
 pub(crate) const CONTROLLER_UNIT: &str = "torngat-controller.service";
 /// The unit that empties the controller's directory once a membership ended.
 pub(crate) const WIPE_UNIT: &str = "torngat-controller-wipe.service";
+/// The unit that empties the serving program's directory after it (#144 S2-6f).
+pub(crate) const SERVE_WIPE_UNIT: &str = "torngat-controller-serve-wipe.service";
 /// The controller program's user (and group).
 pub(crate) const CONTROLLER_USER: &str = "torngat-controller";
 
@@ -96,6 +98,13 @@ pub(crate) trait Program: Send + Sync {
     fn start(&self) -> Pending<'_>;
     fn stop(&self) -> Pending<'_>;
     fn wipe(&self) -> Pending<'_>;
+}
+
+/// Whose directory a wipe empties.
+#[derive(Clone, Copy)]
+enum Wipes {
+    Controller,
+    Serving,
 }
 
 #[cfg(test)]
@@ -201,19 +210,26 @@ impl Child {
         self.controller.stop().await
     }
 
-    /// `torngatd controller-wipe`, waited for (it does not follow the agent's end: short, and its
-    /// standard input is closed at once).
-    async fn wipe(&self) -> Res<()> {
+    /// `torngatd controller-wipe` or `torngatd serve-wipe`, waited for (it does not follow the
+    /// agent's end: short, and its standard input is closed at once).
+    async fn wipe(&self, whose: Wipes) -> Res<()> {
+        let (wipe, args) = match whose {
+            Wipes::Controller => ("controller-wipe", self.at.to_vec()),
+            Wipes::Serving => {
+                let data = serving_dir(Path::new(&self.at[1]));
+                ("serve-wipe", vec!["--data".into(), data.into()])
+            }
+        };
         let status = tokio::process::Command::new(&self.exe)
-            .arg("controller-wipe")
-            .args(&self.at)
+            .arg(wipe)
+            .args(args)
             .stdin(std::process::Stdio::null())
             .status()
             .await?;
         if !status.success() {
             return Err(Box::new(WipeFailed {
                 status: status.code(),
-                why: format!("the controller's wipe ended with {status}"),
+                why: format!("torngatd {wipe} ended with {status}"),
             }));
         }
         Ok(())
@@ -494,29 +510,45 @@ impl Supervisor {
         }
     }
 
-    /// Empties what an ended membership left in the controller's directory, as the controller user
-    /// (`torngatd controller-wipe`, which refuses without the program's own evidence that the
-    /// membership ended), and waits until it ended. A failure carries the wipe's exit status when
-    /// it is known ([`WipeFailed`]): the unit's once it failed, or the child's.
+    /// Empties what an ended membership left, and waits until it is done: the controller's
+    /// directory, as the controller user (`torngatd controller-wipe`, which refuses without the
+    /// program's own evidence that the membership ended), and only once that exited 0 the serving
+    /// program's, as its user (`torngatd serve-wipe`, #144 S2-6f). Done only when both exited 0; a
+    /// failure of either is the wipe's, tried again from the first.
     pub(crate) async fn wipe(&self) -> Res<()> {
+        self.wipe_one(Wipes::Controller).await?;
+        self.wipe_one(Wipes::Serving).await
+    }
+
+    /// One of the two. A failure carries the wipe's exit status when it is known
+    /// ([`WipeFailed`]): the unit's once it failed, or the child's.
+    async fn wipe_one(&self, whose: Wipes) -> Res<()> {
         match self {
             Self::Systemd => {
+                let unit = match whose {
+                    Wipes::Controller => WIPE_UNIT,
+                    Wipes::Serving => SERVE_WIPE_UNIT,
+                };
                 // The unit's status counts only for a run of this start (a failed unit keeps the
                 // status of its last run when a start does not run it).
-                let before = show(WIPE_UNIT).await;
-                match systemctl("start", WIPE_UNIT).await {
+                let before = show(unit).await;
+                match systemctl("start", unit).await {
                     Ok(()) => Ok(()),
                     Err(e) => Err(Box::new(WipeFailed {
-                        status: show(WIPE_UNIT)
+                        status: show(unit)
                             .await
                             .and_then(|after| status_of_this_start(before.as_deref(), &after)),
                         why: e.to_string(),
                     })),
                 }
             }
-            Self::Child(c) | Self::External(c) => c.wipe().await,
+            Self::Child(c) | Self::External(c) => c.wipe(whose).await,
             #[cfg(test)]
-            Self::Test(p) => p.wipe().await,
+            Self::Test(p) => match whose {
+                Wipes::Controller => p.wipe().await,
+                // Its own tests run the child form.
+                Wipes::Serving => Ok(()),
+            },
         }
     }
 
@@ -825,14 +857,14 @@ type Mark = (String, u64);
 /// The membership the node reports (`status.membership`), kept current by the agent: built from
 /// `node.json` as it is on disk and the wipes of this run ([`membership_report`]), and handed to
 /// the node's status when it changes, which sends it at once. `cleared` is reported only once a
-/// wipe begun under the mark `node.json` holds exited 0 in this run (or the node had no section
-/// and no controller's directory at the agent's start): a mark written after a wipe is not cleared
-/// by it.
+/// wipe (both, [`Supervisor::wipe`]) begun under the mark `node.json` holds exited 0 in this run
+/// (or the node had no section and neither directory at the agent's start): a mark written after a
+/// wipe is not cleared by it.
 pub(crate) struct Clearing {
     data: PathBuf,
     /// Whether the node runs the wipe (it has the controller's user).
     runs_wipe: bool,
-    /// The mark `node.json` held at the agent's start when it had no section and no controller's
+    /// The mark `node.json` held at the agent's start when it had no section and neither program's
     /// directory: no wipe is needed for it. Only that mark: a later end in this run writes a mark
     /// of its own (marks only grow in a cluster, and an end needs a section first, which a join
     /// writes after a wipe), so the same mark coming back after a join is not possible.
@@ -847,8 +879,8 @@ pub(crate) struct Clearing {
 }
 
 impl Clearing {
-    /// For `node.json` as the agent read it at its start (`cfg`), whether the controller's
-    /// directory was there then (`directory`), and whether the node runs the wipe.
+    /// For `node.json` as the agent read it at its start (`cfg`), whether the controller's or the
+    /// serving program's directory was there then (`directory`), and whether the node runs the wipe.
     pub(crate) fn new(data: &Path, cfg: &NodeConfig, directory: bool, runs_wipe: bool) -> Self {
         let no_directory = cfg
             .cleared_member
@@ -1013,9 +1045,9 @@ pub(crate) fn ctx(data: &Path, cfg: &NodeConfig, local: &Arc<Local>) -> member::
 }
 
 /// The node's membership while the agent runs: the controller program started when `node.json`
-/// has a member section; when it has none and the controller's directory is there (`leftovers`: a
+/// has a member section; when it has none and either program's directory is there (`leftovers`: a
 /// node that never was a member has none, and gets none made), the program stopped (a leave cut
-/// before the agent stopped it) and the directory emptied of an ended membership's leftovers
+/// before the agent stopped it) and both emptied of an ended membership's leftovers
 /// (refused without the program's own evidence that it ended); each tried again every [`RETRY`]
 /// until done, and what the controller tells it (`told`) acted on as it changes
 /// ([`member::act`]). Ends with why the agent restarts after a change of membership (the program
@@ -1143,13 +1175,14 @@ pub(crate) async fn membership(
     }
 }
 
-/// After a membership ended on disk: the program stopped, then its directory emptied ([`wipe`]).
+/// After a membership ended on disk: the programs stopped, then their directories emptied
+/// ([`wipe`]).
 async fn ended(supervisor: &Supervisor, clearing: &Clearing) -> Res<()> {
     supervisor.stop().await?;
     wipe(supervisor, clearing).await
 }
 
-/// The controller's directory emptied ([`Supervisor::wipe`]), the wipe recorded under the mark
+/// Both directories emptied ([`Supervisor::wipe`]), the wipe recorded under the mark
 /// `node.json` held when it began, and the membership reported.
 async fn wipe(supervisor: &Supervisor, clearing: &Clearing) -> Res<()> {
     let mark = clearing.mark();
@@ -2050,6 +2083,76 @@ mod tests {
         assert_eq!(wipe_reason(&none), "unknown");
         let other: Box<dyn std::error::Error + Send + Sync> = "not started".into();
         assert_eq!(wipe_reason(&*other), "unknown");
+    }
+
+    /// The agent's form of its programs whose executable is a script in `dir`: each command is
+    /// noted in `dir/ran`, whole, and ends with the status `dir/<command>` holds (0 without).
+    fn scripted_wipes(dir: &Path) -> Supervisor {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("torngatd");
+        let d = dir.display();
+        let script =
+            format!("#!/bin/sh\necho \"$@\" >>{d}/ran\n[ ! -e {d}/$1 ] || exit $(cat {d}/$1)\n");
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (data, socket) = (dir.join("c"), dir.join("agent.sock"));
+        Supervisor::Child(Child::new(exe, data, socket, Vec::new()))
+    }
+
+    /// S6-N5 (#144 S2-6f): the serving program's directory is wiped only once the controller's
+    /// wipe exited 0 (that one refuses without the program's evidence), in the directory beside
+    /// the controller's; after a failure of either, the next attempt begins with the controller's
+    /// again.
+    #[tokio::test]
+    async fn the_serving_wipe_runs_only_after_the_controller_s_wipe_exited_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let supervisor = scripted_wipes(d);
+        let ran = || -> Vec<String> {
+            let text = std::fs::read_to_string(d.join("ran")).unwrap();
+            std::fs::remove_file(d.join("ran")).unwrap();
+            text.lines().map(ToOwned::to_owned).collect()
+        };
+        let at = d.display();
+        let controller_s = format!("controller-wipe --data {at}/c --socket {at}/agent.sock");
+        let serving_s = format!("serve-wipe --data {at}/c-serve");
+        for status in [1, i32::from(crate::EXIT_NO_EVIDENCE)] {
+            std::fs::write(d.join("controller-wipe"), status.to_string()).unwrap();
+            supervisor.wipe().await.unwrap_err();
+            assert_eq!(ran(), [controller_s.as_str()], "{status}");
+        }
+        std::fs::remove_file(d.join("controller-wipe")).unwrap();
+        std::fs::write(d.join("serve-wipe"), "1").unwrap();
+        supervisor.wipe().await.unwrap_err();
+        assert_eq!(ran(), [controller_s.as_str(), serving_s.as_str()]);
+        std::fs::remove_file(d.join("serve-wipe")).unwrap();
+        supervisor.wipe().await.unwrap();
+        assert_eq!(ran(), [controller_s, serving_s]);
+    }
+
+    /// S6-N5 (#144 S2-6f, N6 of its spec): the membership is `cleared` only once both wipes
+    /// exited 0; while the serving one fails it is `clearing`, with the reason its exit status
+    /// gives.
+    #[tokio::test]
+    async fn cleared_is_reported_only_after_both_wipes_exited_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let cfg = marked(None, Some(4));
+        write(d, &cfg);
+        let supervisor = scripted_wipes(d);
+        let clearing = Clearing::new(d, &cfg, true, true);
+        for (status, reason) in [(1, "unknown"), (crate::EXIT_BUSY, "busy")] {
+            std::fs::write(d.join("serve-wipe"), status.to_string()).unwrap();
+            wipe(&supervisor, &clearing).await.unwrap_err();
+            assert_eq!(clearing.reported(), report_of(4, Some(reason)));
+        }
+        std::fs::remove_file(d.join("serve-wipe")).unwrap();
+        std::fs::write(d.join("controller-wipe"), "77").unwrap();
+        wipe(&supervisor, &clearing).await.unwrap_err();
+        assert_eq!(clearing.reported(), report_of(4, Some("no_evidence")));
+        std::fs::remove_file(d.join("controller-wipe")).unwrap();
+        wipe(&supervisor, &clearing).await.unwrap();
+        assert_eq!(clearing.reported(), report_of(4, None));
     }
 
     /// RR-2 (#240): a membership that ends in the agent's run is reported with its mark: the

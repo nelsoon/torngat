@@ -208,6 +208,60 @@ impl Launch {
         running.send(&ToHalf::Start(Box::new(start)))?;
         Ok(running)
     }
+
+    /// Empties the serving program's directory of the node whose state directory is `data`, once
+    /// the controller half emptied the controller's (`member reset`, #144 S2-6f): on a node by the
+    /// unit the agent starts too, which stops that program first and runs as its user. What was
+    /// there and is gone: nothing is run when [`serving_left`] finds nothing.
+    pub(crate) fn empty_serving(&self, data: &Path) -> Res<Vec<PathBuf>> {
+        let left = serving_left(data)?;
+        if left.is_empty() {
+            return Ok(left);
+        }
+        let mut c = match self {
+            Self::Systemd => {
+                let mut c = std::process::Command::new("/usr/bin/systemctl");
+                c.args(["start", crate::agent_side::SERVE_WIPE_UNIT]);
+                c
+            }
+            Self::Child { exe, data } => {
+                let mut c = std::process::Command::new(exe);
+                c.args(["serve-wipe", "--data"])
+                    .arg(crate::agent_side::serving_dir(data));
+                c
+            }
+            #[cfg(test)]
+            Self::Thread(_) => {
+                let cdata = crate::controller_dir(data)?;
+                crate::serve_wipe::wipe(&crate::agent_side::serving_dir(&cdata))?;
+                return Ok(left);
+            }
+        };
+        let status = c.stdin(std::process::Stdio::null()).status()?;
+        if !status.success() {
+            return Err(format!(
+                "the serving program's directory is not emptied ({status}): it still holds {}. \
+                 Look at `journalctl -u {}`, then run `torngatd member reset` again",
+                serving_left(data)?
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" and "),
+                crate::agent_side::SERVE_WIPE_UNIT
+            )
+            .into());
+        }
+        Ok(left)
+    }
+}
+
+/// What a membership left in the serving program's directory of the node whose state directory is
+/// `data` ([`crate::serve_wipe::left`]): looked at by name, nothing opened.
+pub(crate) fn serving_left(data: &Path) -> Res<Vec<PathBuf>> {
+    let cdata = crate::controller_dir(data)?;
+    Ok(crate::serve_wipe::left(&crate::agent_side::serving_dir(
+        &cdata,
+    )))
 }
 
 /// The uid of the controller's user in `passwd`; refused on a base image without it.

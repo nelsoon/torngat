@@ -66,6 +66,7 @@ mod replaced;
 mod reset;
 mod seam_sockets;
 mod serve;
+mod serve_wipe;
 mod standby_api;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
@@ -494,6 +495,14 @@ enum Cmd {
         #[arg(long, default_value = torngat_local::SOCKET)]
         socket: PathBuf,
     },
+    /// Empties what an ended membership left in the serving program's directory (its server keys
+    /// and certificates, image uploads). Run by `torngat-controller-serve-wipe.service`, for the
+    /// agent or `member reset`, only once the controller program's directory was emptied.
+    #[command(name = "serve-wipe", hide = true)]
+    ServeWipe {
+        #[arg(long, default_value = "/var/lib/torngat-controller-serve")]
+        data: PathBuf,
+    },
     /// The controller half of an offline command (#144 step 1, S1-7a): run by the command, as the
     /// controller's user, on the controller's directory; it talks to the command on its standard
     /// input and output.
@@ -638,6 +647,12 @@ fn private_dir(p: &Path) -> Res<()> {
         .create(p)?;
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+/// Whether `p` is there, a link itself whatever it names; one that cannot be looked at counts as
+/// there.
+fn may_exist(p: &Path) -> bool {
+    !matches!(p.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The state root: traversable by the QEMU user, not listable.
@@ -1636,10 +1651,13 @@ async fn run(
     // the socket the program asks on.
     let (stop_membership, membership_stopped) = tokio::sync::watch::channel(false);
     let (stop_serving, mut serving_stopped) = tokio::sync::watch::channel(false);
-    // Whether the controller's directory is there (`/var/lib/torngat-controller` beside
-    // `/var/lib/torngat`): a node that never was a member has none, and the agent has none made
-    // for it (the wipe's unit would make it). Its metadata alone: the agent opens nothing in it.
-    let leftovers = controller_dir(&data)?.exists();
+    // Whether the controller's directory or the serving program's is there
+    // (`/var/lib/torngat-controller`, `/var/lib/torngat-controller-serve` beside
+    // `/var/lib/torngat`): a node that never was a member has neither, and the agent has none made
+    // for it (the wipes' units would make them). Their metadata alone: the agent opens nothing in
+    // them.
+    let cdata = controller_dir(&data)?;
+    let leftovers = may_exist(&cdata) || may_exist(&agent_side::serving_dir(&cdata));
     let supervised = supervisor(&data, socket, child)?;
     // What the node reports of its membership (`status.membership`), in its first registration
     // already; then as the membership loop changes it and wipes.
@@ -3480,6 +3498,7 @@ async fn main_async() -> Res<()> {
             .await
         }
         Cmd::ControllerWipe { data, socket } => program::wipe(data, socket).await,
+        Cmd::ServeWipe { data } => serve_wipe::wipe(&data),
         Cmd::ControllerHalf { data } => offline::controller_half::main(data).await,
     }
 }

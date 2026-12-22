@@ -6,7 +6,8 @@
 //! directory (`store/`, `member/`, the member key included), and the keys a leader needs if the
 //! node holds them (`pki/`, `keys/platform.key`), as a node does when it is told to leave
 //! ([`member::write_section`], then [`member::wipe`]), without the controller program's evidence that
-//! the membership ended: the operator's word is the evidence. Nothing
+//! the membership ended: the operator's word is the evidence. Then the serving program's directory
+//! is emptied (its server keys and image uploads, `crate::serve_wipe`, #144 S2-6f). Nothing
 //! else is touched: not the node's identity or key files, not its
 //! volumes, pools or instances. Nothing remote triggers it: it is a command an operator runs as
 //! root on the node.
@@ -18,7 +19,9 @@
 //! `node.json` is written ([`controller_half`], this module). A reset cut between the two (the
 //! half ended before its wipe) leaves a plain node whose controller's directory still holds the
 //! copy, which the agent's wipe unit does not empty (no evidence): the reset run again finishes
-//! it.
+//! it. One cut after it, before the serving program's directory is empty, is finished by the reset
+//! run again, or by the agent's next start (the controller's wipe then finds nothing and lets the
+//! serving one run); a serving wipe that fails fails the reset.
 //!
 //! On a node whose role is the controller's (one set up by `init` or `restore`, or a former voter:
 //! a controller of a cluster replaced by a restore), it asks first for a typed confirmation that

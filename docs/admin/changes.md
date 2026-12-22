@@ -43,8 +43,12 @@ node; without them no update can be made.
   `pki/controller.pem`, `pki/controller.key` and `uploads/` in `/var/lib/torngat-controller`. Remove them by hand if you
   want, **but no other file of `pki/`, which holds the cluster's CA key**; leave `pki/controller.*` on a
   controller whose vote a recovery took away. An image upload that was not imported before the update must be sent again.
-- When a node leaves the cluster, and at `torngatd member reset`, `/var/lib/torngat-controller-serve` is not emptied yet
+- When a node's membership ends, and at `torngatd member reset`, `/var/lib/torngat-controller-serve` is emptied after
+  `/var/lib/torngat-controller`: the two keys go, and so do **image uploads that were not imported yet** (send them again
+  to another controller). The node reports the membership `cleared` only once both are empty
   ([the programs of a node](nodes.md#the-two-programs-of-a-node)).
+- A host update's trial boot is marked good on a member of the store only when the serving program has also run for 30
+  seconds without restarting, as the controller program must.
 - Logs of the API, the endpoints and the scheduling: `journalctl -u torngat-controller-serve`.
 - Restarting the serving program does not change which controller leads. While it does not run on the controller that
   leads, the API and the endpoints do not answer; another controller does not take over by itself yet.
