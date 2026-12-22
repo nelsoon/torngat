@@ -676,19 +676,14 @@ pub async fn get_operation(
     let segment = id.hyphenated().to_string();
     let all = Prefix::new("ops", ["operations", "orgs"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let (mut found, mut after) = (None, None);
+    let mut after = None;
     loop {
         let rows = st.seam.list(&all, after.as_ref(), MAX_PAGE).await?;
-        let Some((last, _)) = rows.last() else { break };
-        after = Some(last.clone());
-        for (key, v) in rows {
-            if last_segment(&key) == segment && found.replace(v).is_some() {
-                return Err(ApiError::Internal("two operations of one id".into()));
-            }
+        after = Some(rows.last().ok_or_else(|| no_operation(id))?.0.clone());
+        if let Some((_, v)) = rows.iter().find(|(k, _)| last_segment(k) == segment) {
+            return Ok(Json(serde_json::from_slice(&v.value)?));
         }
     }
-    let v = found.ok_or_else(|| no_operation(id))?;
-    Ok(Json(serde_json::from_slice(&v.value)?))
 }
 
 // ---------- nodes (operator API: agents register through the controller) ----------

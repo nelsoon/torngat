@@ -33,6 +33,8 @@ node; without them no update can be made.
 - No migration: an operation recorded before the update can no longer be read (`404`). Its record stays in the store,
   unused. An instance that was being created or deleted during the update still finishes. Until then, a second
   delete of an instance already `deleting` answers `404` for its operation; the first delete goes on.
+- A create sent before the update cannot be sent again with its request id: it is refused with `409` if the instance
+  exists, and with `503` each time if the instance is gone. Send it with a new request id.
 - Update all controllers together: a controller of the earlier version does not find the new operations, nor this one
   the earlier ones.
 - Deleting an instance records its operation, and cancels a create still in progress, in the same write as the delete
