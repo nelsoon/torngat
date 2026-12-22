@@ -23,7 +23,8 @@ NOT_FOUND`; a change sent with the old `etag` is refused if the first one was ma
 you sent a create or delete again may mean that the first one was done.
 
 To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept
-for its retries; ids are per project. A create sent again with the same `request_id` makes nothing twice: it answers
+for its retries; ids are per project (a project's own create takes none). A create sent again with the same
+`request_id` makes nothing twice: it answers
 what the first one made (for an instance, its operation; for a volume, the volume, made now if the first one did not
 make it, or `404 NOT_FOUND` once it was deleted), or `409 ALREADY_EXISTS` if the name was taken by another create,
 not by yours: then your create made nothing. For an instance, `503 UNAVAILABLE` means the first one is not finished,
@@ -50,6 +51,12 @@ instance), a number, or the parameter given twice is refused with `400 INVALID_A
 Today every read is current, so it is always met. After your operator recovered the platform from the loss of most
 of its controllers, an `etag` from before is still accepted, though the change it names may have been lost: read
 the object again.
+
+## Projects
+
+Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`. See
+[Projects](projects.md) to create, list and change projects. Today a create in a project that nobody made is not refused;
+a later version refuses it, so make the project first.
 
 ## Instances
 

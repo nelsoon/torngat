@@ -427,6 +427,73 @@ async fn cli_against_the_api() {
     }
 }
 
+/// Organizations and projects are made, listed, shown and changed; a create sent again with its
+/// request id answers the same organization, and a change keeps the text that was not given.
+#[tokio::test(flavor = "multi_thread")]
+async fn organizations_and_projects_against_the_api() {
+    let e = Env::new().await;
+    let id = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
+    let create = [
+        "org",
+        "create",
+        "acme",
+        "--display-name",
+        "Acme Inc.",
+        "--request-id",
+        id,
+    ];
+    let made = e.ok(&create).await.json();
+    assert_eq!(e.ok(&create).await.json(), made);
+    let uid = made["metadata"]["uid"].as_str().unwrap();
+    let o = e.run(&["org", "create", "acme"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr
+            .contains("ALREADY_EXISTS: orgs/acme already exists"),
+        "{}",
+        o.stderr
+    );
+    for bad in ["a&b", &id[1..], &id.replace('-', "0"), &format!("{id}&a")] {
+        let o = e.run(&["org", "create", "x", "--request-id", bad]).await;
+        assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
+    }
+    let text = ["org", "update", "acme", "--description", "since 1949"];
+    let changed = e.ok(&text).await.json();
+    let spec = json!({"display_name": "Acme Inc.", "description": "since 1949"});
+    assert_eq!(changed["spec"], spec);
+    let o = e.run(&["org", "update", "acme"]).await;
+    assert!(o.stderr.contains("--display-name"), "{}", o.stderr);
+    assert_eq!(e.ok(&["org", "show", "acme"]).await.json(), changed);
+    let want = format!(
+        "NAME  UID{}PHASE   DISPLAY NAME\nacme  {uid}  active  Acme Inc.\n",
+        " ".repeat(35)
+    );
+    assert_eq!(e.ok(&["org", "list"]).await.stdout, want);
+
+    let o = e.run(&["project", "create", "none/web"]).await;
+    assert!(
+        o.stderr.contains("NOT_FOUND: orgs/none not found"),
+        "{}",
+        o.stderr
+    );
+    let made = e.ok(&["project", "create", "acme/web"]).await.json();
+    assert_eq!(made["status"]["phase"], "active");
+    let text = ["project", "update", "acme/web", "--display-name", "Website"];
+    let changed = e.ok(&text).await.json();
+    assert_eq!(changed["spec"]["display_name"], "Website");
+    let o = e.ok(&["project", "get", "acme/web"]).await.json();
+    assert_eq!(o["metadata"], changed["metadata"]);
+    let o = e
+        .ok(&["project", "list", "--org", "acme", "-o", "json"])
+        .await;
+    assert_eq!(o.json(), json!([changed]));
+    for bad in ["acme", "acme/web/x", "Acme/web", "acme/"] {
+        let o = e.run(&["project", "show", bad]).await;
+        assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// With no option, the client is set up for the controller itself: its loopback listener, over
 /// TLS, verified against the node's own copy of the cluster CA.
 #[tokio::test(flavor = "multi_thread")]
@@ -2887,6 +2954,9 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["--api=@", "node", "list"],
         vec!["--project=@", "volume", "list"],
         vec!["trust", "--ca-fingerprint=@"],
+        vec!["org", "create", "acme", "--display-name=@"],
+        vec!["org", "create", "acme", "--request-id=@"],
+        vec!["project", "update", "acme/web", "--description=@"],
         vec!["admin-key", "add", "x", "@"],
         vec!["admin-key", "remove", "x", "--fingerprint=@"],
         vec!["admin-key", "new", "--label=@"],

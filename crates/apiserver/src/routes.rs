@@ -173,6 +173,10 @@ impl Access {
         Self::needs(ScopeFrom::Platform, permission)
     }
 
+    const fn organization(permission: Permission) -> Self {
+        Self::needs(ScopeFrom::Organization, permission)
+    }
+
     const fn project(permission: Permission) -> Self {
         Self::needs(ScopeFrom::Project, permission)
     }
@@ -474,12 +478,13 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::{
         admin_keys, backup, console, images, join_tokens, members, networks, registrations,
-        removals, settings, storage,
+        removals, settings, storage, tenancy,
     };
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
     let (platform, project, operation) = (Access::platform, Access::project, Access::operation);
+    let organization = Access::organization;
     // The methods that share `POST {node}:<method>`: one the handler does not know is `404`.
     let node_methods = platform(PlatformNodesCreateRenewalToken).with_methods(&[
         (removals::WITHDRAW, PlatformNodesWithdrawForce),
@@ -509,6 +514,10 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     const PROVIDER_NETWORK: &str = "/v1/platform/providerNetworks/{network}";
     const NETWORKS: &str = "/v1/orgs/{org}/projects/{project}/networks";
     const NETWORK: &str = "/v1/orgs/{org}/projects/{project}/networks/{network}";
+    const ORGANIZATIONS: &str = "/v1/platform/organizations";
+    const ORGANIZATION: &str = "/v1/orgs/{org}";
+    const PROJECTS: &str = "/v1/orgs/{org}/projects";
+    const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
         router: Router::new(),
         table: Vec::new(),
@@ -1121,6 +1130,69 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         Writes,
         project(NetworkNetworksDelete),
         networks::delete_network,
+    )
+    .add(
+        Get,
+        ORGANIZATIONS,
+        Reads,
+        platform(PlatformOrganizationsList),
+        tenancy::list_organizations,
+    )
+    .add(
+        Post,
+        ORGANIZATIONS,
+        Writes,
+        platform(PlatformOrganizationsCreate),
+        tenancy::create_organization,
+    )
+    .add(
+        Get,
+        "/v1/platform/organizations/{org}",
+        Reads,
+        platform(PlatformOrganizationsGet),
+        tenancy::get_organization,
+    )
+    .add(
+        Get,
+        ORGANIZATION,
+        Reads,
+        organization(TenancyOrganizationsGet),
+        tenancy::get_organization,
+    )
+    .add(
+        Patch,
+        ORGANIZATION,
+        Writes,
+        organization(TenancyOrganizationsUpdate),
+        tenancy::update_organization,
+    )
+    .add(
+        Get,
+        PROJECTS,
+        Reads,
+        organization(TenancyProjectsList),
+        tenancy::list_projects,
+    )
+    .add(
+        Post,
+        PROJECTS,
+        Writes,
+        organization(TenancyProjectsCreate),
+        tenancy::create_project,
+    )
+    .add(
+        Get,
+        PROJECT,
+        Reads,
+        project(TenancyProjectsGet),
+        tenancy::get_project,
+    )
+    .add(
+        Patch,
+        PROJECT,
+        Writes,
+        project(TenancyProjectsUpdate),
+        tenancy::update_project,
     );
     (r.router, Table(r.table))
 }
@@ -1317,7 +1389,12 @@ mod tests {
                 .collect();
             let want = if r.path.starts_with("/v1/platform/") {
                 Scope::Platform
-            } else if r.path.starts_with("/v1/orgs/{org}/projects/{project}/") {
+            } else if r.path == "/v1/orgs/{org}" || r.path == "/v1/orgs/{org}/projects" {
+                // The organization itself, and the collection of its projects.
+                Scope::Organization { org: "a-org" }
+            } else if r.path == "/v1/orgs/{org}/projects/{project}"
+                || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
+            {
                 Scope::Project {
                     org: "a-org",
                     project: "a-project",
@@ -1452,6 +1529,15 @@ POST /v1/orgs/{org}/projects/{project}/networks network.networks.create
 GET /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.get
 PATCH /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.update
 DELETE /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.delete
+GET /v1/platform/organizations platform.organizations.list
+POST /v1/platform/organizations platform.organizations.create
+GET /v1/platform/organizations/{org} platform.organizations.get
+GET /v1/orgs/{org} tenancy.organizations.get
+PATCH /v1/orgs/{org} tenancy.organizations.update
+GET /v1/orgs/{org}/projects tenancy.projects.list
+POST /v1/orgs/{org}/projects tenancy.projects.create
+GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
+PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
 GET /v1/version any-caller
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
