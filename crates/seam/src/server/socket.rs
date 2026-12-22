@@ -1,6 +1,8 @@
 //! The seam's socket (owner's decision Q410 b on #144): the controller program binds it itself, in
 //! a directory a root step of its unit made for one client (S2-6's unit lines), and admits that
-//! client's user only, from the kernel's credentials, before a byte is read.
+//! client's user only, from the kernel's credentials, before a byte is read. The serving program
+//! binds the liveness stream's socket the same way, with the same code ([`Socket::bind_named`],
+//! [`Socket::admit`]; #144 S2-8a).
 
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -32,7 +34,7 @@ const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100
 /// The least time between two warnings of a refused connection, per socket.
 const WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// A seam socket, bound and checked, for one client user.
+/// A local socket (the seam's, the liveness stream's), bound and checked, for one client user.
 #[derive(Debug)]
 pub struct Socket {
     listener: UnixListener,
@@ -44,18 +46,18 @@ pub struct Socket {
 
 /// A socket's file, removed when its server ends if it is still that socket's.
 #[derive(Debug)]
-pub(super) struct Bound {
+pub(crate) struct Bound {
     path: PathBuf,
     file: (u64, u64),
 }
 
 impl Bound {
     /// Removes the socket's file, unless another one took its place.
-    pub(super) fn remove(&self) {
+    pub(crate) fn remove(&self) {
         let same =
             std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.file);
         if same && let Err(e) = std::fs::remove_file(&self.path) {
-            tracing::warn!(error = %e, socket = %self.path.display(), "seam socket: not removed");
+            tracing::warn!(error = %e, socket = %self.path.display(), "local socket: not removed");
         }
     }
 }
@@ -111,12 +113,22 @@ impl Socket {
     /// that serves. A stale socket of an earlier run is removed first. Must be called within a
     /// tokio runtime.
     pub fn bind(dir: &Path, group: u32, client_uid: u32) -> std::io::Result<Self> {
+        Self::bind_named(dir, SOCKET_NAME, group, client_uid)
+    }
+
+    /// The same, the socket named `name` in `dir` (the liveness stream's, `heard.sock`).
+    pub fn bind_named(
+        dir: &Path,
+        name: &str,
+        group: u32,
+        client_uid: u32,
+    ) -> std::io::Result<Self> {
         if client_uid == 0 {
-            return Err(refused("the seam's client may not be root".into()));
+            return Err(refused("a local socket's client may not be root".into()));
         }
         client_dir(dir, group)?;
-        let path = dir.join(SOCKET_NAME);
-        let tmp = dir.join(format!("{SOCKET_NAME}.{}.new", std::process::id()));
+        let path = dir.join(name);
+        let tmp = dir.join(format!("{name}.{}.new", std::process::id()));
         remove_stale(&path)?;
         remove_stale(&tmp)?;
         let listener = std::os::unix::net::UnixListener::bind(&tmp)?;
@@ -154,7 +166,7 @@ impl Socket {
     }
 
     /// Its file, to remove when its server ends.
-    pub(super) fn bound(&self) -> Bound {
+    pub(crate) fn bound(&self) -> Bound {
         Bound {
             path: self.path.clone(),
             file: self.file,
@@ -168,7 +180,28 @@ impl Socket {
         self,
         conns: Conns,
         bounds: Bounds,
-    ) -> mpsc::Receiver<std::io::Result<Accepted>> {
+    ) -> mpsc::Receiver<std::io::Result<Accepted<Arc<Conn>>>> {
+        self.admit(move |stream| {
+            // A second handle on the socket, to cut the connection ([`Conn::cut`]).
+            let stream = stream.into_std()?;
+            let handle = stream.try_clone()?;
+            let conn = Arc::new(Conn::new(handle, bounds));
+            let mut all = conns.lock().unwrap_or_else(PoisonError::into_inner);
+            all.retain(|c| c.strong_count() > 0);
+            all.extend([Arc::downgrade(&conn)]);
+            Ok((UnixStream::from_std(stream)?, conn))
+        })
+    }
+
+    /// The connections of the client user, at most [`CONNECTIONS`] at once, each with what
+    /// `keep` makes of it (a connection it fails to keep is closed); every other connection is
+    /// closed before a byte is read, with a warning at most once a minute. Ends when the server
+    /// stops taking them (the receiver is dropped).
+    pub(crate) fn admit<C, K>(self, mut keep: K) -> mpsc::Receiver<std::io::Result<Accepted<C>>>
+    where
+        C: Send + 'static,
+        K: FnMut(UnixStream) -> std::io::Result<(UnixStream, C)> + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel(CONNECTIONS);
         let places = Arc::new(Semaphore::new(CONNECTIONS));
         tokio::spawn(async move {
@@ -176,7 +209,7 @@ impl Socket {
             let mut warn = |what: &str, uid: Option<u32>| {
                 if warned.is_none_or(|w| w.elapsed() >= WARN_EVERY) {
                     warned = Some(tokio::time::Instant::now());
-                    tracing::warn!(uid, socket = %self.path.display(), "seam socket: {what}: closed");
+                    tracing::warn!(uid, socket = %self.path.display(), "local socket: {what}: closed");
                 }
             };
             loop {
@@ -187,7 +220,7 @@ impl Socket {
                 let stream = match accepted {
                     Ok((s, _)) => s,
                     Err(e) => {
-                        tracing::warn!(error = %e, "seam socket: accepting failed: tried again");
+                        tracing::warn!(error = %e, "local socket: accepting failed: tried again");
                         tokio::time::sleep(ACCEPT_BACKOFF).await;
                         continue;
                     }
@@ -201,20 +234,10 @@ impl Socket {
                     warn("a connection over the bound", uid);
                     continue;
                 };
-                // A second handle on the socket, to cut the connection ([`Conn::cut`]).
-                let Ok((stream, handle)) = stream.into_std().and_then(|s| {
-                    let handle = s.try_clone()?;
-                    Ok((UnixStream::from_std(s)?, handle))
-                }) else {
+                let Ok((stream, conn)) = keep(stream) else {
                     warn("a connection that cannot be kept", uid);
                     continue;
                 };
-                let conn = Arc::new(Conn::new(handle, bounds));
-                {
-                    let mut all = conns.lock().unwrap_or_else(PoisonError::into_inner);
-                    all.retain(|c| c.strong_count() > 0);
-                    all.extend([Arc::downgrade(&conn)]);
-                }
                 let accepted = Accepted {
                     stream,
                     conn,
@@ -229,24 +252,24 @@ impl Socket {
     }
 }
 
-/// A connection of the client user: its stream, its state, and its place among
-/// [`CONNECTIONS`], given back when it closes.
+/// A connection of the client user: its stream, its state (the seam's: [`Conn`]), and its place
+/// among [`CONNECTIONS`], given back when it closes.
 #[derive(Debug)]
-pub(super) struct Accepted {
+pub(crate) struct Accepted<C> {
     stream: UnixStream,
-    conn: Arc<Conn>,
+    conn: C,
     _place: OwnedSemaphorePermit,
 }
 
-impl Connected for Accepted {
-    type ConnectInfo = Arc<Conn>;
+impl<C: Clone + Send + Sync + 'static> Connected for Accepted<C> {
+    type ConnectInfo = C;
 
-    fn connect_info(&self) -> Arc<Conn> {
+    fn connect_info(&self) -> C {
         self.conn.clone()
     }
 }
 
-impl AsyncRead for Accepted {
+impl<C: Unpin> AsyncRead for Accepted<C> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -256,7 +279,7 @@ impl AsyncRead for Accepted {
     }
 }
 
-impl AsyncWrite for Accepted {
+impl<C: Unpin> AsyncWrite for Accepted<C> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

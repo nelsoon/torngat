@@ -70,21 +70,30 @@ pub(crate) fn scan_words(dir: &str, words: &[&str]) -> (usize, Vec<String>) {
     (code.len(), found)
 }
 
-/// The files of `dir` (under the crate), `tests.rs` left out, each without its comment lines.
+/// The files of `dir` (under the crate), `tests.rs` and the directory of its modules (`tests/`)
+/// left out, each without its comment lines; `dir` may be one file too.
 fn code_of(dir: &str) -> Vec<(std::path::PathBuf, String)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+    let uncommented = |text: &str| {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if dir.is_file() {
+        let text = std::fs::read_to_string(&dir).unwrap();
+        return vec![(dir, uncommented(&text))];
+    }
     let mut code = vec![];
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
-        if path.file_name().is_some_and(|n| n == "tests.rs") {
+        if path.file_name().is_some_and(|n| n == "tests.rs")
+            || (path.is_dir() && path.file_name().is_some_and(|n| n == "tests"))
+        {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
-        code.extend([(path, lines.join("\n"))]);
+        code.push((path, uncommented(&text)));
     }
     code
 }
@@ -716,6 +725,24 @@ async fn gone(store: &Store) -> bool {
         all &= store.get(&key(k)).await.unwrap().is_none();
     }
     all
+}
+
+/// `Seam::with_node` (#144 S2-6d): a handle made without a node and given one later refuses to
+/// remove that node or to make a renewal token for it, as one made with it does, and keeps the
+/// operations it was given; the handle it was made from keeps no node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_given_its_node_later_refuses_it_as_one_made_with_it() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    removable(&store, Uuid::new_v4()).await;
+    let without = Seam::serving(store.clone(), None);
+    let own = without.clone().with_node(n("n1"));
+    assert_eq!(own.node(), Some(&n("n1")));
+    assert_eq!(without.node(), None);
+    assert!(matches!(
+        own.remove_node(&n("n1")).await,
+        Err(OpError::Refused(_))
+    ));
 }
 
 /// `Node.Remove` (Q323 a, Q332 a): refused for the controller's own node, for a node that is not
@@ -1662,6 +1689,67 @@ async fn without_a_connection_the_handle_s_view_knows_no_leader() {
     drop(over);
     store.shutdown().await.unwrap();
 }
+
+/// The answer of a get through `over`'s handle once its client connected again after a cut (a
+/// call sent before the client saw the cut is `Unavailable`, an unknown outcome), or the first
+/// one sent once the client met a fault (a refusal is `Unavailable` too): at most 20 s.
+async fn after_cut(
+    over: &crate::testing::OverSocket,
+) -> Result<Option<torngat_store::Versioned>, StoreError> {
+    let client = over.seam.client().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match over.seam.get(&key("compute/a")).await {
+                Err(StoreError::Unavailable) if client.fault().is_none() => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                r => return r,
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// #144 S2-6b, S6-N3, Q519 a (fails first: a connection made again took any run): a client whose
+/// controller program was started again (the same store, another run) meets a fault its program
+/// ends on, `Fault::OtherRun`, at its next call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_to_another_run_is_a_fault() {
+    use crate::client::Fault;
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, mut over) = two_forms(&store).await;
+    let client = over.seam.client().unwrap().clone();
+    over.seam.get(&key("compute/a")).await.unwrap();
+    over.stop_server().await;
+    over.start_another_run();
+    assert!(after_cut(&over).await.is_err());
+    match client.fault() {
+        Some(Fault::OtherRun(m)) => assert!(m.starts_with("another run: "), "{m}"),
+        f => panic!("{f:?}"),
+    }
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// #144 S2-6b, S6-N3: a client whose controller program's server was stopped and started again
+/// as the same run (the same program) connects again and goes on, with no fault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_to_the_same_run_goes_on() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, mut over) = two_forms(&store).await;
+    let client = over.seam.client().unwrap().clone();
+    over.seam.get(&key("compute/a")).await.unwrap();
+    over.stop_server().await;
+    over.start_server();
+    assert!(after_cut(&over).await.is_ok());
+    assert_eq!(client.fault(), None);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
 /// #144 S2-5d-1 review, M1: a client that finds another store behind its socket (the controller
 /// program came back restored, or joined again) meets a fault its program ends on: it can be
 /// awaited (`Client::faulted`), the view's stream is not made again, and the view's changes end.
@@ -1680,7 +1768,9 @@ async fn a_client_that_finds_another_store_stops_following_it() {
         rustix::process::geteuid().as_raw(),
         rustix::process::getegid().as_raw(),
     );
-    // A server of `store`, named as the cluster `[cluster; 16]`.
+    // A server of `store`, named as the cluster `[cluster; 16]`: the same run of its controller
+    // program, so that only the store differs.
+    let program = crate::server::Program::new(crate::Mode::Services);
     let serve = |cluster: u8| {
         let socket = Socket::bind(&dir, gid, uid).unwrap();
         let server = Server::new(
@@ -1689,7 +1779,9 @@ async fn a_client_that_finds_another_store_stops_following_it() {
             std::sync::Arc::new(|_| None),
             torngat_store::ClusterUid::from_bytes([cluster; 16]),
             "the CA's certificate".into(),
-        );
+            program,
+        )
+        .unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(server.serve(socket, async {
             let _ = stopped.await;

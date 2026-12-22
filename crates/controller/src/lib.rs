@@ -38,6 +38,7 @@ pub mod removals;
 mod sched;
 mod scheduler;
 mod service;
+mod serving;
 pub mod signing;
 pub mod storage;
 pub mod sync_history;
@@ -65,6 +66,7 @@ pub use join_service::{JoinService, serve_join};
 pub use sched::Sched;
 pub use scheduler::{ScheduleError, schedule_once};
 pub use service::{ControlService, create_first_node};
+pub use serving::Serving;
 pub use tls::CertSlot;
 pub use volume_keys::destroy_volume_keys_once;
 
@@ -113,12 +115,21 @@ pub trait Heard: Send + Sync + std::fmt::Debug {
 
 /// In-memory liveness table, by node id (#181): a node removed and joined again under its name is
 /// a new node, heard only once it sends its own heartbeat. Rebuilt from heartbeats after a
-/// controller restart or failover. Clones share the table and its opening.
+/// controller restart or failover. Clones share the table and its opening. Each heartbeat is
+/// counted, so that the liveness stream's server sends the nodes heard since its last batch
+/// (`torngat_seam::heard::Table`, #144 S2-8a).
 #[derive(Debug, Clone)]
 pub struct Liveness {
-    heard: Arc<Mutex<HashMap<Uuid, Instant>>>,
+    heard: Arc<Mutex<Counted>>,
     /// When the table was made: it has listened since then, without a break ([`Heard::since`]).
     opened: Instant,
+}
+
+/// Each node's last heartbeat and its count, and the count of the last one.
+#[derive(Debug, Default)]
+struct Counted {
+    by_node: HashMap<Uuid, (Instant, u64)>,
+    last: u64,
 }
 
 impl Default for Liveness {
@@ -140,10 +151,10 @@ impl Liveness {
     /// Counts a heartbeat of the node of id `node` as heard at `at`. For tests (a heartbeat on a
     /// controlled clock): the service counts with [`Liveness::touch`], now.
     pub fn touch_at(&self, node: Uuid, at: Instant) {
-        self.heard
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(node, at);
+        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        heard.last += 1;
+        let count = heard.last;
+        heard.by_node.insert(node, (at, count));
     }
 
     /// Whether the node of id `node` was heard within [`LIVENESS_TIMEOUT`].
@@ -158,8 +169,45 @@ impl Liveness {
         self.heard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .by_node
             .get(&node)
-            .copied()
+            .map(|(at, _)| *at)
+    }
+}
+
+/// What the liveness stream's server sends (#144 S2-8a): the nodes counted after a mark.
+impl torngat_seam::heard::Table for Liveness {
+    fn heard_after(&self, mark: u64) -> (Vec<(Uuid, Instant)>, u64) {
+        let heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        let after = heard
+            .by_node
+            .iter()
+            .filter(|(_, (_, count))| *count > mark)
+            .map(|(node, (at, _))| (*node, *at));
+        (after.collect(), heard.last)
+    }
+}
+
+/// The liveness source of a scheduling program apart from the serving program (#144 S2-8a,
+/// spec-144-s2-8 3.4): the client of the liveness stream ([`torngat_seam::heard::Listener`]).
+/// Without a stream, or before its opening is whole, it cannot tell: `since` is `None` and no
+/// node is live or heard; its opening is later after every gap. Nothing runs it until S2-8c.
+#[derive(Debug, Clone)]
+pub struct Streamed(pub torngat_seam::heard::Listener);
+
+impl Heard for Streamed {
+    fn is_live(&self, node: Uuid) -> bool {
+        self.0
+            .last_heard(node)
+            .is_some_and(|t| t.elapsed() < LIVENESS_TIMEOUT)
+    }
+
+    fn last_heard(&self, node: Uuid) -> Option<Instant> {
+        self.0.last_heard(node)
+    }
+
+    fn since(&self) -> Option<Instant> {
+        self.0.since()
     }
 }
 
@@ -179,85 +227,56 @@ impl Heard for Liveness {
     }
 }
 
+/// The controller: the store, the keys it holds, the boot proof's nonces and relay, the
+/// scheduling code's context ([`Sched`]), and the serving code's value ([`Serving`]), which it
+/// derefs to (read only) and converts into (`From`) while both run in one process (#144 S2-6a; S2-6e takes
+/// the serving code into a process of its own). The control service and the clean-up of uploads
+/// are given the [`Serving`] value only, never this one.
 #[derive(Debug, Clone)]
 pub struct Controller {
     pub store: Store,
-    /// The serving program's handle on [`Controller::store`] (#144 S2-2): what the control
-    /// service and the node index reach the store through, each call checked against the
-    /// serving program's lists.
-    pub seam: torngat_seam::Seam,
-    /// The liveness table, written by the serving side's heartbeats (`service.rs`). The source
-    /// the scheduling code reads, as its [`Heard`] (#144 S2-4c): its [`Sched`] holds a clone of
-    /// it, which shares its one table, and only reads it.
-    pub live: Liveness,
-    /// Requests to the nodes connected to this controller. The boot proof's relay is a clone taken
-    /// in [`Controller::new`] (`boot_relay`): do not replace it afterwards.
-    pub links: links::Links,
+    /// The serving code's value: its handle on [`Controller::store`] (`seam`), liveness, the
+    /// links, uploads, the leader, `Current`, the cluster uid and the control protocol numbers.
+    /// The boot proof's relay is a clone of its links taken in [`Controller::new`]
+    /// (`boot_relay`): do not replace them afterwards.
+    serving: Serving,
     /// What carries a boot proof's nonce to its node and the quote back (#144 S2-4c,
-    /// [`boot::BootRelay`]): [`Controller::links`] in this process. The boot proof's code names
-    /// no link; it makes the nonce and checks the quote itself. A clone of `links` taken in
+    /// [`boot::BootRelay`]): the serving value's links in this process. The boot proof's code
+    /// names no link; it makes the nonce and checks the quote itself. A clone of `links` taken in
     /// [`Controller::new`], sharing its table: a `links` replaced later would leave the boot
     /// proof on the old table.
     boot_relay: Arc<dyn boot::BootRelay>,
     /// The platform key: for the keys it gives a controller member (`controller_keys`). The
-    /// control service reaches volume keys only through the operation that uses it, on
-    /// [`Controller::seam`] (`Volume.Key`: [`volume_keys::VolumeKeys`], given by
-    /// [`Controller::new`]).
+    /// control service reaches volume keys only through the operation that uses it, on the
+    /// serving handle (`Volume.Key`: [`volume_keys::VolumeKeys`], given by [`Controller::new`]).
     platform_key: Arc<PlatformKey>,
-    /// Image uploads, if this controller keeps them.
-    pub uploads: Option<torngat_uploads::Uploads>,
     /// The cluster CA, if this controller holds it: for the keys it gives a controller member
     /// (`controller_keys`). The control service reaches it only through the operations that sign,
-    /// on [`Controller::seam`] ([`Controller::with_ca`]).
+    /// on the serving handle ([`Controller::with_ca`]).
     ca: Option<Arc<torngat_pki::Ca>>,
-    /// The store's cluster uid: with it, nodes are told of their membership of the store's Raft
-    /// group in their `Sync` stream.
-    cluster: Option<torngat_store::ClusterUid>,
     /// Nonces sent for boot proofs ([`boot::prove_boot`]), each used once and briefly.
     boot_nonces: Arc<torngat_attest::boot::Nonces>,
-    /// Who leads the store's group, as this replica sees it ([`leader::Leader`]).
-    pub leader: leader::Leader,
-    /// Whether this controller is current as the leader ([`leader::Current`]): recorded by its
-    /// node index's confirmations.
-    pub current: leader::Current,
-    /// The control protocol numbers this controller speaks (this release's, unless a test builds
-    /// a controller of another number: [`Controller::with_control_protocol`]).
-    control_protocol: torngat_proto::protocol::Speaks,
     /// The scheduling code's context (#144 S2-4b): the scheduling caller's handle on
     /// [`Controller::store`], and the scheduler's placements in flight, view and hold
     /// ([`Sched`]).
     pub(crate) sched: Sched,
-    /// The node index of the control service serving it, once one does (tests only:
-    /// [`Controller::sync_stream_of`]).
-    #[cfg(any(test, feature = "test-util"))]
-    served_index: ServedIndex,
-    #[cfg(any(test, feature = "test-util"))]
-    enforced_budget: Option<(u32, Duration)>,
-    /// `GetVolumeKey` calls, per volume uid (tests only: [`Controller::volume_key_asks`]).
-    #[cfg(any(test, feature = "test-util"))]
-    key_asks: Arc<std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, u32>>>,
-    /// Holds `GetVolumeKey` answers (tests only: [`Controller::hold_key_answers`]).
-    #[cfg(any(test, feature = "test-util"))]
-    key_hold: Arc<KeyHold>,
 }
 
-/// A hold of `GetVolumeKey` answers, and the answers it holds now (tests only).
-#[cfg(any(test, feature = "test-util"))]
-#[derive(Debug, Default)]
-struct KeyHold {
-    hold: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
-    holding: std::sync::atomic::AtomicUsize,
+/// The serving value's fields read as the controller's own (`ctl.seam`, `ctl.live`, ...) while
+/// both are in one process; read only: the controller's builders set them.
+impl std::ops::Deref for Controller {
+    type Target = Serving;
+
+    fn deref(&self) -> &Serving {
+        &self.serving
+    }
 }
 
-/// The node index of a controller's control service, set when the service starts (tests only).
-#[cfg(any(test, feature = "test-util"))]
-#[derive(Clone, Default)]
-struct ServedIndex(Arc<std::sync::OnceLock<node_index::NodeIndex>>);
-
-#[cfg(any(test, feature = "test-util"))]
-impl std::fmt::Debug for ServedIndex {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ServedIndex")
+/// What the serving code is given in a process that has both (#144 S2-6a): the controller's own
+/// value, whose clones share its tables (liveness, links, the leader's and `Current`'s state).
+impl From<Controller> for Serving {
+    fn from(ctl: Controller) -> Self {
+        ctl.serving
     }
 }
 
@@ -273,144 +292,16 @@ impl Controller {
         let questions = volume_keys::VolumeKeyQuestions::new(store.clone());
         let scheduling = torngat_seam::Seam::scheduling(store.clone())
             .with_scheduling_questions(Arc::new(questions));
-        let live = Liveness::default();
-        let links = links::Links::default();
+        let serving = Serving::new(seam);
         Self {
-            sched: Sched::new(scheduling, Arc::new(live.clone())),
-            live,
-            boot_relay: Arc::new(links.clone()),
-            links,
+            sched: Sched::new(scheduling, Arc::new(serving.live.clone())),
+            boot_relay: Arc::new(serving.links.clone()),
+            serving,
             platform_key,
-            uploads: None,
             ca: None,
-            cluster: None,
             boot_nonces: Arc::default(),
-            leader: leader::Leader::unnamed(seam.clone()),
-            current: leader::Current::new(seam.clone()),
-            control_protocol: torngat_proto::protocol::Speaks::THIS_RELEASE,
-            #[cfg(any(test, feature = "test-util"))]
-            served_index: ServedIndex::default(),
-            seam,
-            #[cfg(any(test, feature = "test-util"))]
-            enforced_budget: None,
-            #[cfg(any(test, feature = "test-util"))]
-            key_asks: Arc::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            key_hold: Arc::default(),
             store,
         }
-    }
-
-    /// The number of `node`'s open `Sync` stream on this controller, if it serves one (tests:
-    /// which controller serves a node's stream).
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn sync_stream_of(&self, node: &torngat_api::Name) -> Option<u64> {
-        self.served_index.0.get()?.stream_of(node)
-    }
-
-    /// When this controller's node index last began a complete read of the node identities (or
-    /// its build): as a voter that does not lead, it ends its streams once that read is 10 s old
-    /// (tests: a window measured from the read, not from a later instant).
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn index_identities_read(&self) -> Option<std::time::Instant> {
-        self.served_index.0.get()?.identities_read()
-    }
-
-    /// Ends `node`'s open `Sync` stream on this controller with `status`, as the controller would
-    /// end it (tests: a stream that ends with a given answer). Whether it served one.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn end_sync_stream_of(&self, node: &torngat_api::Name, status: tonic::Status) -> bool {
-        self.served_index
-            .0
-            .get()
-            .is_some_and(|index| index.end_stream_of(node, status))
-    }
-
-    /// The `seq` of the last message of `node`'s open `Sync` stream on this controller, if it
-    /// serves one and has no change queued on it (tests: how far the controller sent).
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn sync_quiet_seq_of(&self, node: &torngat_api::Name) -> Option<u64> {
-        self.served_index.0.get()?.quiet_seq(node)
-    }
-
-    /// How many streams this controller ended with "compare again" (tests: a node taken for
-    /// stalled, or found to differ).
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn sync_compares_ordered(&self) -> u64 {
-        self.served_index
-            .0
-            .get()
-            .map_or(0, node_index::NodeIndex::compares_ordered)
-    }
-
-    /// How many times a node asked this controller for the key of volume `uid`, whatever the
-    /// answer (tests: what a node's passes cost in key calls).
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn volume_key_asks(&self, uid: uuid::Uuid) -> u32 {
-        self.key_asks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&uid)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// Counts an ask for the key of volume `uid` (tests).
-    #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn note_key_ask(&self, uid: uuid::Uuid) {
-        *self
-            .key_asks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(uid)
-            .or_default() += 1;
-    }
-
-    /// From now on, each `GetVolumeKey` answered with a key waits for a permit of `hold` (taken
-    /// for good) after the key is made or read, before it is answered (tests: a node's step held
-    /// after its key call).
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn hold_key_answers(&self, hold: Arc<tokio::sync::Semaphore>) {
-        *self
-            .key_hold
-            .hold
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
-    }
-
-    /// How many `GetVolumeKey` answers wait for a permit now (tests).
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn key_answers_held(&self) -> usize {
-        self.key_hold
-            .holding
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Waits for a permit if answers are held (tests).
-    #[cfg(any(test, feature = "test-util"))]
-    pub(crate) async fn key_answer_wait(&self) {
-        use std::sync::atomic::Ordering::SeqCst;
-        let hold = self
-            .key_hold
-            .hold
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(hold) = hold {
-            self.key_hold.holding.fetch_add(1, SeqCst);
-            if let Ok(p) = hold.acquire().await {
-                p.forget();
-            }
-            self.key_hold.holding.fetch_sub(1, SeqCst);
-        }
-    }
-
-    /// Notes the node index of the control service that serves this controller (tests). Only the
-    /// first is kept: a second control service on the same controller (no test makes one) would
-    /// not be seen by [`Controller::sync_stream_of`] nor [`Controller::end_sync_stream_of`].
-    #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn note_index(&self, index: &node_index::NodeIndex) {
-        let _ = self.served_index.0.set(index.clone());
     }
 
     /// Makes the control service refuse a node's writes past a write budget of `burst`, refilled
@@ -419,31 +310,26 @@ impl Controller {
     /// are larger, #158).
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_enforced_write_budget(mut self, burst: u32, every: Duration) -> Self {
-        self.enforced_budget = Some((burst, every));
+        self.serving = self.serving.with_enforced_write_budget(burst, every);
         self
     }
 
     /// Speaks the control protocol numbers `speaks` instead of this release's: for tests of a
     /// cluster of two releases.
     pub fn with_control_protocol(mut self, speaks: torngat_proto::protocol::Speaks) -> Self {
-        self.control_protocol = speaks;
+        self.serving = self.serving.with_control_protocol(speaks);
         self
-    }
-
-    /// The control protocol numbers this controller speaks.
-    pub fn control_protocol(&self) -> torngat_proto::protocol::Speaks {
-        self.control_protocol
     }
 
     /// Names the leader with `leader` (its node and addresses, from the member records).
     pub fn with_leader(mut self, leader: leader::Leader) -> Self {
-        self.leader = leader;
+        self.serving = self.serving.with_leader(leader);
         self
     }
 
     /// Tells nodes of their membership of the store's Raft group, in the cluster `uid`.
     pub fn with_cluster(mut self, uid: torngat_store::ClusterUid) -> Self {
-        self.cluster = Some(uid);
+        self.serving = self.serving.with_cluster(uid);
         self
     }
 
@@ -453,7 +339,7 @@ impl Controller {
     /// that uses this handle.
     pub fn with_ca(mut self, ca: Arc<torngat_pki::Ca>) -> Self {
         let signing = signing::Signing::new(self.store.clone(), ca.clone());
-        self.seam = self.seam.with_operations(Arc::new(signing));
+        self.serving.seam = self.serving.seam.with_operations(Arc::new(signing));
         self.ca = Some(ca);
         self
     }
@@ -464,6 +350,12 @@ impl Controller {
     pub fn with_placement_hold(mut self, hold: Duration) -> Self {
         self.sched.placement_hold = Some(hold);
         self
+    }
+
+    /// The scheduling code's handle (its [`Sched`]'s, with the one question it may ask): what the
+    /// controller program serves on its scheduling socket (#144 S2-6d). A clone shares its fence.
+    pub fn scheduling_seam(&self) -> torngat_seam::Seam {
+        self.sched.seam.clone()
     }
 
     /// The scheduler's state as the API shows it on this controller's node (`status.scheduler`,
@@ -480,7 +372,7 @@ impl Controller {
 
     /// Keeps image uploads in `uploads`.
     pub fn with_uploads(mut self, uploads: torngat_uploads::Uploads) -> Self {
-        self.uploads = Some(uploads);
+        self.serving = self.serving.with_uploads(uploads);
         self
     }
 
@@ -600,6 +492,122 @@ impl Heard for OpenedAt {
 
     fn since(&self) -> Option<Instant> {
         *self.since.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The liveness source a test runs over (#144 S2-8a): a source the test opens itself
+/// ([`OpenedAt`]), or the liveness stream, over a socket, from the serving side's table to a
+/// [`Streamed`] source whose openings are read on the test's clock.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Over {
+    Table,
+    Stream,
+}
+
+/// A liveness source of a test, of either kind ([`Over`]): opened again and given heartbeats by
+/// the test, each step done once the source says so.
+#[cfg(test)]
+pub(crate) enum TestSource {
+    Table(Liveness, Arc<OpenedAt>),
+    Stream(Box<StreamTest>),
+}
+
+/// The liveness stream of a test: its server, the client, and the clock the client's openings
+/// are read on.
+#[cfg(test)]
+pub(crate) struct StreamTest {
+    table: Liveness,
+    server: tokio::sync::Mutex<torngat_seam::testing::HeardOverSocket>,
+    clock: Arc<Mutex<Instant>>,
+    listener: torngat_seam::heard::Listener,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+impl TestSource {
+    /// The heartbeats `table` counts, opened at `since` (`None`: it cannot tell).
+    pub(crate) async fn new(over: Over, table: &Liveness, since: Option<Instant>) -> Self {
+        let source = match over {
+            Over::Table => return Self::Table(table.clone(), OpenedAt::new(table, since)),
+            Over::Stream => {
+                use torngat_seam::testing::{HEARD_TIMING, HeardOverSocket};
+                let server = HeardOverSocket::new(
+                    Arc::new(table.clone()),
+                    torngat_seam::SchedulerStatusHandle::default(),
+                    HEARD_TIMING,
+                );
+                let clock = Arc::new(Mutex::new(Instant::now()));
+                let read = clock.clone();
+                let listener = torngat_seam::heard::Listener::start_with_clock(
+                    server.config(),
+                    torngat_seam::SchedulerStatusHandle::default(),
+                    HEARD_TIMING,
+                    Arc::new(move || *read.lock().unwrap()),
+                );
+                Self::Stream(Box::new(StreamTest {
+                    table: table.clone(),
+                    server: tokio::sync::Mutex::new(server),
+                    clock,
+                    listener,
+                }))
+            }
+        };
+        source.set(since).await;
+        source
+    }
+
+    /// The source, as the scheduling code reads it.
+    pub(crate) fn heard(&self) -> Arc<dyn Heard> {
+        match self {
+            Self::Table(_, s) => s.clone(),
+            Self::Stream(s) => Arc::new(Streamed(s.listener.clone())),
+        }
+    }
+
+    /// Opened again at `since` (`None`: it can no longer tell), once the source says so. Over the
+    /// stream: the serving side started again, and the client's opening read at `since`.
+    pub(crate) async fn set(&self, since: Option<Instant>) {
+        let s = match self {
+            Self::Table(_, s) => return s.set(since),
+            Self::Stream(s) => s,
+        };
+        if s.listener.since() == since {
+            return;
+        }
+        let mut server = s.server.lock().await;
+        server.stop().await;
+        if let Some(at) = since {
+            *s.clock.lock().unwrap() = at;
+            server.start();
+        }
+        until(|| s.listener.since() == since).await;
+    }
+
+    /// A heartbeat of `node` at `at`, counted by the table and, while it can tell, by the source.
+    pub(crate) async fn touch_at(&self, node: Uuid, at: Instant) {
+        match self {
+            Self::Table(t, _) => t.touch_at(node, at),
+            Self::Stream(s) => {
+                s.table.touch_at(node, at);
+                if s.listener.since().is_some() {
+                    until(|| s.listener.last_heard(node) == Some(at)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Waits, at most 10 s, until `done` holds.
+#[cfg(test)]
+#[allow(clippy::panic)]
+async fn until(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        if Instant::now() > deadline {
+            panic!("the liveness stream did not say so in time");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -743,8 +751,7 @@ mod led_tests {
     /// from another program that started again, has heard nothing before its opening. A leader
     /// that has led two minutes, its source opened a second ago, calls no silent node `offline`
     /// before the source has listened a minute.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_liveness_source_that_just_opened_calls_no_node_offline() {
+    async fn a_liveness_source_that_just_opened_calls_no_node_offline_over(over: Over) {
         use torngat_api::node::Node;
         use torngat_api::node::ReachabilityState::{Offline, Online};
         let (_dir, s) = crate::node_index::tests::store().await;
@@ -768,8 +775,8 @@ mod led_tests {
         };
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
-        let source = OpenedAt::new(&ctl.live, Some(t0));
-        ctl.sched.live = source.clone();
+        let source = TestSource::new(over, &ctl.live, Some(t0)).await;
+        ctl.sched.live = source.heard();
         let clock = Mutex::new(t0);
         let now = || *clock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut rounds = sched::Rounds::default();
@@ -783,11 +790,264 @@ mod led_tests {
             (184, 119, Offline),
         ] {
             *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
-            source.set(Some(at(opened)));
+            source.set(Some(at(opened))).await;
             sched::tick(&ctl.sched, &mut rounds, &now).await;
             assert_eq!(state().await, want, "{secs} s");
         }
         s.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_liveness_source_that_just_opened_calls_no_node_offline() {
+        a_liveness_source_that_just_opened_calls_no_node_offline_over(Over::Table).await;
+    }
+
+    /// The same over the liveness stream (#144 S2-8a, spec-144-s2-8 S2-8a: the tests of a
+    /// source opened by the test pass a second time over the streamed source).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_liveness_source_that_just_opened_calls_no_node_offline_over_the_stream() {
+        a_liveness_source_that_just_opened_calls_no_node_offline_over(Over::Stream).await;
+    }
+
+    /// #144 S2-8a (spec-144-s2-8 S6): the same heartbeats through the table and through the
+    /// liveness stream give the same `is_live` and `last_heard` (to the nanosecond, in one
+    /// process; across two, to the read of the clock).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_streamed_source_answers_as_the_table() {
+        let table = Liveness::default();
+        let now = Instant::now();
+        let nodes: Vec<Uuid> = (0..4).map(|_| Uuid::now_v7()).collect();
+        table.touch_at(nodes[0], now - Duration::from_secs(15));
+        table.touch_at(nodes[1], now - Duration::from_secs(5));
+        table.touch_at(nodes[2], now);
+        let source = TestSource::new(Over::Stream, &table, Some(now)).await;
+        let streamed = source.heard();
+        let same = |what: &str| {
+            for n in &nodes {
+                assert_eq!(streamed.is_live(*n), table.is_live(*n), "{what}: is_live");
+                assert_eq!(
+                    streamed.last_heard(*n),
+                    table.last_heard(*n),
+                    "{what}: last_heard"
+                );
+            }
+        };
+        same("the opening");
+        source.touch_at(nodes[0], Instant::now()).await;
+        source.touch_at(nodes[3], Instant::now()).await;
+        same("a batch");
+        assert!(streamed.is_live(nodes[0]) && streamed.is_live(nodes[3]));
+        assert!(!streamed.is_live(nodes[1]) || table.is_live(nodes[1]));
+    }
+
+    /// #144 S2-8a (spec-144-s2-8 E12; fails first when a source that opened again kept its first
+    /// opening): a serving program started again on a leader that led for an hour, its new table
+    /// empty, calls no node `offline`: the minute counts from the stream's new opening, and the
+    /// node is `offline` only a minute after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_that_opened_again_calls_no_node_offline_for_a_minute() {
+        use torngat_api::node::Node;
+        use torngat_api::node::ReachabilityState::{Offline, Online};
+        use torngat_seam::testing::{HEARD_TIMING, HeardOverSocket};
+        let (_dir, s) = crate::node_index::tests::store().await;
+        let mut ctl = Controller::new(
+            s.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let key = keys::node(&torngat_api::Name::new("n1").unwrap()).unwrap();
+        let uid = Uuid::now_v7();
+        let node = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": uid},
+            "spec": {"roles": []},
+            "status": {"phase": "active",
+                       "reachability": {"state": "online", "since": "2026-12-14T10:00:00Z"}}});
+        let value = serde_json::to_vec(&node).unwrap();
+        s.put(key.clone(), value, torngat_store::Precondition::Absent)
+            .await
+            .unwrap();
+        let state = || async {
+            let v = s.get(&key).await.unwrap().unwrap();
+            let node: Node = serde_json::from_slice(&v.value).unwrap();
+            node.status.reachability.unwrap().state
+        };
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        // The serving program's first table, streamed; the stream's openings on the test's clock.
+        let first = Liveness::default();
+        let mut server = HeardOverSocket::new(
+            Arc::new(first.clone()),
+            torngat_seam::SchedulerStatusHandle::default(),
+            HEARD_TIMING,
+        );
+        server.start();
+        let opens = Arc::new(Mutex::new(t0));
+        let read = opens.clone();
+        let listener = torngat_seam::heard::Listener::start_with_clock(
+            server.config(),
+            torngat_seam::SchedulerStatusHandle::default(),
+            HEARD_TIMING,
+            Arc::new(move || *read.lock().unwrap()),
+        );
+        until(|| listener.since().is_some()).await;
+        ctl.sched.live = Arc::new(Streamed(listener.clone()));
+        // Heard now, just after 0 (the stream refuses a time ahead of the reader's clock).
+        let heard = Instant::now();
+        first.touch_at(uid, heard);
+        until(|| listener.last_heard(uid) == Some(heard)).await;
+        let clock = Mutex::new(t0);
+        let now = || *clock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rounds = sched::Rounds::default();
+        // Led from 0; the node heard just after it. The ticks are at least the pass's 5 s apart.
+        for (secs, want) in [(0, Online), (55, Online)] {
+            *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
+            sched::tick(&ctl.sched, &mut rounds, &now).await;
+            assert_eq!(state().await, want, "{secs} s");
+        }
+        // The serving program starts again at 3,600 s: a new, empty table. The minute from it
+        // ends at 3,660 s; the next pass, at least 5 s after the last, writes `offline`.
+        server.stop().await;
+        until(|| listener.since().is_none()).await;
+        server.set_table(Arc::new(Liveness::default()));
+        *opens.lock().unwrap() = at(3600);
+        server.start();
+        until(|| listener.since().is_some()).await;
+        for (secs, want) in [(3630, Online), (3659, Online), (3664, Offline)] {
+            *clock.lock().unwrap_or_else(PoisonError::into_inner) = at(secs);
+            sched::tick(&ctl.sched, &mut rounds, &now).await;
+            assert_eq!(state().await, want, "{secs} s");
+        }
+        s.shutdown().await.unwrap();
+    }
+
+    /// A liveness source that breaks at the `reads`-th read of a node's time: from that read on
+    /// its table is `after` and its opening `opening` (`None`: it cannot tell).
+    #[derive(Debug)]
+    struct BreaksAt {
+        before: Liveness,
+        opened: Instant,
+        after: Liveness,
+        opening: Option<Instant>,
+        reads: usize,
+        read: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BreaksAt {
+        fn broken(&self) -> bool {
+            self.read.load(std::sync::atomic::Ordering::SeqCst) >= self.reads
+        }
+    }
+
+    impl Heard for BreaksAt {
+        fn is_live(&self, node: Uuid) -> bool {
+            if self.broken() {
+                self.after.is_live(node)
+            } else {
+                self.before.is_live(node)
+            }
+        }
+
+        fn last_heard(&self, node: Uuid) -> Option<Instant> {
+            self.read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.broken() {
+                self.after.last_heard(node)
+            } else {
+                self.before.last_heard(node)
+            }
+        }
+
+        fn since(&self) -> Option<Instant> {
+            if self.broken() {
+                self.opening
+            } else {
+                Some(self.opened)
+            }
+        }
+    }
+
+    /// One reachability pass, the lead and the source since `t0`, at 120 s, over two active
+    /// `online` nodes both heard at 110 s, the source breaking between them into `after` and
+    /// `opening`: what it wrote, and the second node's state.
+    async fn a_pass_across_a_break(
+        after: impl FnOnce(Uuid, Instant) -> (Liveness, Option<Instant>),
+    ) -> (usize, torngat_api::node::ReachabilityState) {
+        use torngat_api::node::Node;
+        let (_dir, s) = crate::node_index::tests::store().await;
+        let mut ctl = Controller::new(
+            s.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let t0 = Instant::now();
+        let before = Liveness::default();
+        let mut uids = Vec::new();
+        for name in ["n1", "n2"] {
+            let uid = Uuid::now_v7();
+            uids.push(uid);
+            let key = keys::node(&torngat_api::Name::new(name).unwrap()).unwrap();
+            let node = serde_json::json!({"metadata": {"name": name, "scope": {"kind": "platform"}, "uid": uid},
+                "spec": {"roles": []},
+                "status": {"phase": "active",
+                           "reachability": {"state": "online", "since": "2026-12-14T10:00:00Z"}}});
+            s.put(
+                key,
+                serde_json::to_vec(&node).unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+            before.touch_at(uid, t0 + Duration::from_secs(110));
+        }
+        let (after, opening) = after(uids[0], t0);
+        ctl.sched.live = Arc::new(BreaksAt {
+            before,
+            opened: t0,
+            after,
+            opening,
+            reads: 2,
+            read: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let now = (
+            t0 + Duration::from_secs(120),
+            time::OffsetDateTime::now_utc(),
+        );
+        let written = reachability::reachability_once(&ctl.sched, t0, now)
+            .await
+            .unwrap();
+        let key = keys::node(&torngat_api::Name::new("n2").unwrap()).unwrap();
+        let v = s.get(&key).await.unwrap().unwrap();
+        let n2: Node = serde_json::from_slice(&v.value).unwrap();
+        s.shutdown().await.unwrap();
+        (written, n2.status.reachability.unwrap().state)
+    }
+
+    /// #144 S2-8a round 1 (fails first while the pass read the source's opening once, before it
+    /// awaited the store: the second node, read from the empty table after the break, was written
+    /// `offline`): a source that cannot tell from between two nodes ends the pass; nothing is
+    /// written after the break.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_that_goes_blind_during_the_pass_ends_it() {
+        let (written, n2) = a_pass_across_a_break(|_, _| (Liveness::default(), None)).await;
+        assert_eq!(written, 0);
+        assert_eq!(n2, torngat_api::node::ReachabilityState::Online);
+    }
+
+    /// #144 S2-8a round 1 (fails first as above): a source that opened again between two nodes,
+    /// on a table that heard only the first, ends the pass; nothing is written after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_that_opens_again_during_the_pass_ends_it() {
+        let (written, n2) = a_pass_across_a_break(|n1, t0| {
+            let after = Liveness::default();
+            after.touch_at(n1, t0 + Duration::from_secs(116));
+            (after, Some(t0 + Duration::from_secs(115)))
+        })
+        .await;
+        assert_eq!(written, 0);
+        assert_eq!(n2, torngat_api::node::ReachabilityState::Online);
+    }
+
+    /// #144 S2-8a round 1: the liveness stream's client holds as many nodes as this controller
+    /// remembers per node elsewhere.
+    #[test]
+    fn the_streamed_table_is_bounded_as_the_write_budget() {
+        assert_eq!(torngat_seam::heard::MAX_TABLE, write_budget::MAX_NODES);
     }
 }
 
@@ -930,11 +1190,12 @@ fn control_server(limits: ControlLimits) -> tonic::transport::Server {
 /// `Sync` stream and its `Heartbeat` on a voting controller that serves them (#144 7d); callers
 /// must also be enrolled (see [`identity::authenticate`]).
 pub async fn serve(
-    ctl: Controller,
+    ctl: impl Into<Serving>,
     listener: tokio::net::TcpListener,
     tls: TlsConfig,
     stop: Stop,
 ) -> Result<(), ServeError> {
+    let ctl = ctl.into();
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
     let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
     let leader = ctl.leader.clone();

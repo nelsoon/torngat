@@ -302,6 +302,9 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         .arg(common::ctl(&a))
         .arg("--socket")
         .arg(a.with_extension("run").join("agent.sock"))
+        // The test form's seam sockets (#144 S2-6d).
+        .arg("--seam-dir")
+        .arg(common::ctl(&a).with_extension("seam"))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

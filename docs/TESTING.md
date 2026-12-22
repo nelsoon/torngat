@@ -53,7 +53,9 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 
 - A replica that just became leader may lose the election's aftermath to another one, and refuses
   a membership change until an entry of its term is committed: a test acts on a leader once it has
-  committed a write (`settle` in the store's tests, `settled_leader` in the controller's).
+  committed a write (`settle` in the store's tests, `settled_leader` in the controller's and the
+  members'). A confirmation of that leader with a short bound waits for the same first entry
+  (`a_cut_off_leader_is_not_confirmed`).
 - A bound shorter than the store's, given to a store handle to make a step time out, applies to
   that handle only: the test's own writes and reads go through a handle with the store's bounds.
 - A window asserted "not before" a bound is measured from the instant the code measures it from
@@ -66,7 +68,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A test that captures log lines sets one subscriber for its whole program and captures per
   thread (`logged` in `crates/controller/tests/operations.rs`): tracing caches each callsite's
   interest, and a callsite first reached on another thread while a subscriber of this thread
-  alone was set can be cached as of no interest, its line lost.
+  alone was set can be cached as of no interest, its line lost. `LogCapture` in
+  `crates/apiserver/tests/api.rs` does the same.
 - A race between two sides asserted to be won by each side at least once gives the slower side a
   lead that grows while it loses, and runs rounds until each side won one, with a limit.
 - A test that writes beside background tasks of its own (a reconciler it paused, whose last
@@ -94,7 +97,9 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A test of what the node index answers gives the index bounds out of its reach
   (`unreachable_bounds` in `crates/controller/src/node_index/tests.rs`), and a stream's first sync
   a wait to match: with the production ones, a confirmation late on a slow disk ends a new
-  stream `UNAVAILABLE` before its first set, as it should.
+  stream `UNAVAILABLE` before its first set, as it should. So does a test that holds a batch while
+  it writes (`a_node_revoked_during_a_batch_is_refused_or_ended`): the batch gave up at its bound
+  before the write was answered.
 - A write racing a clean-up that removes its directory can fail with `NotFound`: a test whose
   point is that nothing is left takes that failure as one outcome
   (`a_part_that_lands_after_the_delete_leaves_nothing`).
@@ -106,6 +111,31 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A scheduler test that gives the controller's handle 300 ms bounds to make a stalled pass fail
   makes its other passes through the same scheduler on a handle with the store's bounds
   (`unhurried`): a barrier or a placement on a busy disk took longer than 300 ms.
+- A test of what a cache answers while its copy is young gives that cache an age of its own, far
+  out of reach (`KeyCache::with_max_age` in `crates/apiserver/src/admin_keys.rs`), and checks
+  the production age with a second cache that it lets expire: two store writes between its reads
+  took more than the production second.
+- A writer that stands in for the controller beside a client's read-modify-write updates pauses
+  after each write it lands, longer while no update ends (`Statuses` in
+  `crates/apiserver/tests/api.rs`): an update's read-to-write grew past a fixed pause, each of its
+  `CAS_RETRIES` attempts lost to a status write, and it was refused `409`, as it should be against
+  a writer that fast.
+- A test in which a voter must tell a removed member that it was removed serves the voter's peer
+  listener, as `run_controller` does (`Wired::controller_listener`), not a non-voting member's
+  (`Wired::listener`), which closes a connection from a removed member's address before TLS
+  (`Leader::start` in `crates/torngatd/src/reset/tests.rs`). A standby whose removal the restarted leader committed
+  before the standby had connected again was never refused as removed there, so its leave guard
+  held its leave for good and no new member was made.
+- A `flock` belongs to every copy of the descriptor it was taken on, and a process started by
+  another test's thread has such a copy until it executes its program: a state directory let go
+  only by closing it could be busy for its next holder. `torngatd`'s lock is unlocked when it is
+  dropped (`Held` in `crates/torngatd/src/main.rs`), not only closed.
+- A test that asks whether one write of two keys is there reads both keys from one view
+  (`token_and_identity` in `crates/controller/tests/join.rs`): with a read of each, the write that
+  landed between them looked half made.
+- A look at a state a test has a time to reach (`until` in `crates/controller/tests/storage.rs`)
+  reads with that time as its bound (`read`), not the store's 5 s: a disk stalled for longer than
+  that failed seven tests at once, `Unavailable`, each with most of its time left.
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on

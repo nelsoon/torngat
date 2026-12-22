@@ -59,7 +59,7 @@ pub(crate) async fn once(ctl: &Controller, last: &mut Last) {
     let leads = || ctl.store.believes_leader();
     // At every round: a renewal or a role given back waits for it.
     let now = time::OffsetDateTime::now_utc();
-    match removals::members_once(&ctl.store, ctl.cluster.as_ref(), now).await {
+    match removals::members_once(&ctl.store, ctl.serving.cluster.as_ref(), now).await {
         Ok(_) | Err(membership::ReconcileError::NotLeader) => {}
         Err(e) => tracing::warn!(error = %e, "member removal pass failed"),
     }

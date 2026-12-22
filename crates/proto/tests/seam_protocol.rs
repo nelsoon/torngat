@@ -79,10 +79,11 @@ fn calls(service: &str) -> Vec<(String, String, String)> {
 }
 
 /// A message of a call without an entry in the codec's table would be refused whole: each has
-/// one, and the table names nothing else.
+/// one, and the table names nothing else. The services asked the other way (protocol 6) among
+/// them.
 #[test]
 fn every_seam_message_has_a_bound() {
-    let used: BTreeSet<String> = ["Store", "Operations"]
+    let used: BTreeSet<String> = ["Store", "Operations", "Relay", "Serving"]
         .iter()
         .flat_map(|s| calls(s))
         .flat_map(|(_, req, answer)| [req, answer])
@@ -99,7 +100,9 @@ fn every_seam_message_has_a_bound() {
 /// lead this replica holds, it moves nothing. The six `Members.*` write member records, not
 /// Raft's voters (the reconciler changes those, under its own rule): they and
 /// `Member.FirstCertificates` are let through the word `member` by name, and every other name
-/// holding it is refused (owner's decision Q449 a on #144).
+/// holding it is refused (owner's decision Q449 a on #144). Since protocol 6 (S2-6b) the two
+/// services the controller program asks of the serving program, each of one call: the boot
+/// proof's relay (`Node.ProveBoot`) and the serving program's state.
 #[test]
 fn the_seam_s_calls_are_the_pinned_list() {
     const STORE: &[&str] = &[
@@ -159,7 +162,20 @@ fn the_seam_s_calls_are_the_pinned_list() {
     assert_eq!(names("Store"), STORE);
     let ops: Vec<String> = OPERATIONS.iter().map(|o| o.replace('.', "")).collect();
     assert_eq!(names("Operations"), ops);
-    for n in names("Store").iter().chain(&names("Operations")) {
+    assert_eq!(names("Relay"), ["ProveBoot"]);
+    assert_eq!(names("Serving"), ["State"]);
+    let text = proto();
+    let services: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("service "))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert_eq!(services, ["Store", "Operations", "Relay", "Serving"]);
+    let all: Vec<String> = ["Store", "Operations", "Relay", "Serving"]
+        .into_iter()
+        .flat_map(names)
+        .collect();
+    for n in &all {
         let n = n.to_lowercase();
         for word in [
             "voter", "learner", "member", "transfer", "snapshot", "elect",
@@ -473,4 +489,93 @@ fn seam_scheduling_calls_encode_as_known_answers() {
         ..Default::default()
     };
     assert_eq!(described.encode_to_vec(), [0x38, 1]); // caller: SERVING
+}
+
+/// Protocol 6 (#144 S2-6b): the encoding of what `Describe` adds (the mode, the run, the release),
+/// of a relay's request and of its three answers, and of the serving program's state. Added beside
+/// the vectors above, which are never edited.
+#[test]
+fn seam_relay_and_state_encode_as_known_answers() {
+    let described = v1::Description {
+        mode: v1::Mode::NoServices.into(),
+        run: vec![5; 16],
+        release: "r".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        described.encode_to_vec(),
+        [
+            0x40, 2, // mode: NO_SERVICES
+            0x4a, 16, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, // run
+            0x52, 1, b'r' // release
+        ]
+    );
+    let prove = v1::RelayRequest {
+        id: 3,
+        request: Some(v1::relay_request::Request::Prove(v1::ProveRequest {
+            uid: vec![1; 16],
+            nonce: vec![2, 2],
+        })),
+    };
+    assert_eq!(
+        prove.encode_to_vec(),
+        [
+            0x08, 3, // id
+            0x12, 22, // prove {
+            0x0a, 16, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // uid
+            0x12, 2, 2, 2 // nonce }
+        ]
+    );
+    let stream_of = v1::RelayRequest {
+        id: 4,
+        request: Some(v1::relay_request::Request::StreamOf(v1::StreamOfRequest {
+            uid: vec![1; 16],
+        })),
+    };
+    assert_eq!(
+        stream_of.encode_to_vec(),
+        [
+            0x08, 4, // id
+            0x1a, 18, 0x0a, 16, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1 // stream_of { uid }
+        ]
+    );
+    let proved = v1::RelayAnswer {
+        id: 3,
+        answer: Some(v1::relay_answer::Answer::Proved(v1::RelayProved {
+            quote: Some(v1::BootQuote {
+                quote: vec![9],
+                ..Default::default()
+            }),
+            ak_public: vec![8],
+            stream: 300,
+        })),
+    };
+    assert_eq!(
+        proved.encode_to_vec(),
+        [
+            0x08, 3, // id
+            0x12, 11, // proved {
+            0x0a, 3, 0x0a, 1, 9, // quote { quote }
+            0x12, 1, 8, // ak_public
+            0x18, 0xac, 0x02 // stream: 300 }
+        ]
+    );
+    // No stream open: `stream` unset, an empty message.
+    let none = v1::RelayAnswer {
+        id: 4,
+        answer: Some(v1::relay_answer::Answer::Stream(v1::RelayStream {
+            stream: None,
+        })),
+    };
+    assert_eq!(none.encode_to_vec(), [0x08, 4, 0x1a, 0]); // id, stream {}
+    let failed = v1::RelayAnswer {
+        id: 5,
+        answer: Some(v1::relay_answer::Answer::Failed(
+            v1::LinkFailure::NoAnswer.into(),
+        )),
+    };
+    assert_eq!(failed.encode_to_vec(), [0x08, 5, 0x20, 3]); // id, failed: NO_ANSWER
+    let serving = v1::ServingState { serving: true };
+    assert_eq!(serving.encode_to_vec(), [0x08, 1]); // serving: true
 }

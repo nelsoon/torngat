@@ -592,6 +592,22 @@ async fn leader(stores: &[Store], exclude: Option<NodeId>) -> Store {
     }
 }
 
+/// [`leader`], once it has committed a write of its own term: a leader just elected may lose the
+/// election's aftermath to another one on a loaded machine, and answer its first write
+/// `NotLeader` (#139).
+async fn settled_leader(stores: &[Store]) -> Store {
+    let key = torngat_store::Key::new("test", ["settled"]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let s = leader(stores, None).await;
+        match s.put(key.clone(), b"1".to_vec(), Precondition::None).await {
+            Ok(_) => return s,
+            Err(e) => assert!(Instant::now() < deadline, "no leader commits a write: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Concurrent creators on three replicas while the leader is cut off and another is elected (half
 /// of them start before the cut, half while it lasts, so that some write to the old leader and get
 /// no answer): writes whose answer was lost are read back, and the rules hold over the result: no
@@ -608,7 +624,7 @@ async fn the_rules_hold_through_a_leader_change() {
         .initialize((1..=3).map(|id| (id, Node::default())).collect())
         .await
         .unwrap();
-    let first = leader(&stores, None).await;
+    let first = settled_leader(&stores).await;
     init_first(&first, new("c1"), at(0)).await.unwrap();
 
     let spawn = |i: i64| {

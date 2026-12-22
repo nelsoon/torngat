@@ -6,8 +6,10 @@
 //!
 //! Its node's certificate (`identity/node.pem`): its agent renews it over its connection like any
 //! node's (`RenewCertificate`). Here too, for the key the node is enrolled with, when it is due or
-//! has expired, at start and at each check: an expired certificate cannot ask over the
-//! connection, which refuses it, so a failed re-sign at start is tried again without a restart.
+//! has expired, at start and at each check ([`OwnNode::run`], a task of the controller program's
+//! own since #144 S2-6a, apart from the server certificates' renewer): an expired certificate
+//! cannot ask over the connection, which refuses it, so a failed re-sign at start is tried again
+//! without a restart.
 //! The controller program never opens the node's identity (#144 step 1, S1-6): it asks the agent
 //! for a request of the node key and the chain held (`node_csr`), and hands it the chain it
 //! signed (`node_certificate`), which the agent takes under its own rule and reads from the file
@@ -127,5 +129,20 @@ impl OwnNode {
             tracing::info!(node = %self.node, not_after = %issued.not_after, "node certificate renewed");
         }
         Ok(written)
+    }
+
+    /// [`OwnNode::node`] at `now`; a failure is logged, and tried again at the next check.
+    pub async fn check(&self, now: OffsetDateTime) {
+        if let Err(e) = self.node(now).await {
+            tracing::warn!(node = %self.node, error = %e, "cannot renew the node certificate");
+        }
+    }
+
+    /// Checks every [`crate::certs::CHECK_EVERY`], forever.
+    pub async fn run(self) {
+        loop {
+            tokio::time::sleep(crate::certs::CHECK_EVERY).await;
+            self.check(OffsetDateTime::now_utc()).await;
+        }
     }
 }

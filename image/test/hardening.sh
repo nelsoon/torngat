@@ -124,6 +124,27 @@ scenario_unit() {
     fail "the agent's socket is not root:torngat-controller 0660"
   [ "$(guest stat -c '%U:%G %a' /run/torngat-meta)" = "root:torngat-meta 2750" ] ||
     fail "/run/torngat-meta is not root:torngat-meta 2750"
+  # #144 S2-6d: the seam's directories, made by the controller unit's root steps, and its sockets,
+  # bound by the controller program once its keys' side started. Whether its services run is told
+  # by its control endpoint (port 7443, the unit's default), which listens while they do: then
+  # both sockets must be there; on a member without the services there is none. (A controller that
+  # stood down listens there too and binds none: not a node this scenario is for.)
+  [ "$(guest stat -c '%U:%G %a' /run/torngat-controller)" = "root:root 755" ] ||
+    fail "/run/torngat-controller is not root:root 0755"
+  listens=$(guest "ss -Hltn 'sport = :7443'") || fail "cannot read the node's listening ports"
+  if [ -n "$listens" ]; then services=1; else services=0; fi
+  for d in serve schedule; do
+    [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "torngat-controller:torngat-serving 2750" ] ||
+      fail "/run/torngat-controller/$d is not torngat-controller:torngat-serving 2750"
+    if guest test -S "/run/torngat-controller/$d/seam.sock"; then
+      [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d/seam.sock")" = "torngat-controller:torngat-serving 660" ] ||
+        fail "the seam's $d socket is not torngat-controller:torngat-serving 0660"
+    elif [ "$services" = 1 ]; then
+      fail "no seam socket in /run/torngat-controller/$d though the controller's services run (7443 listens)"
+    else
+      note "no seam socket in /run/torngat-controller/$d: a member without the controller's services (7443 does not listen)"
+    fi
+  done
   # Q67 a, Q71 a: its system call filter, a deny list with the debugging calls, bpf, fanotify and
   # the new mount calls, applied; a refused call answers EPERM (systemd shows it as a name or as
   # its number, 1); native calls only.
@@ -243,12 +264,15 @@ scenario_memory() {
 }
 
 # N8: which long-running processes hold a capability that reads another's memory or files.
-# Skipped: kernel threads (PPid 2), the test's own login (user.slice, limit 3), processes that end
-# while read. The list (lab-only default), each with its reason in SECURITY-NOTES N8.
+# Skipped: kernel threads (PPid 2), root logins (user.slice, limit 3), the shell this check runs in
+# (the image has no pam_systemd, so its SSH session stays in ssh.service; another login there is
+# reported), processes that end while read. The list (lab-only default), each with its reason in
+# SECURITY-NOTES N8. Real paths: /proc/PID/exe never names a link.
 allowed_exe=" /usr/lib/systemd/systemd /usr/lib/systemd/systemd-journald /usr/lib/systemd/systemd-udevd
   /usr/bin/udevadm /usr/lib/systemd/systemd-logind /usr/sbin/sshd /usr/lib/openssh/sshd-session
-  /usr/sbin/agetty /usr/sbin/ovs-vswitchd /usr/sbin/ovsdb-server /usr/sbin/dmeventd /usr/sbin/mdadm
-  /usr/sbin/zed "
+  /usr/sbin/agetty /usr/lib/openvswitch-switch/ovs-vswitchd /usr/sbin/ovsdb-server
+  /usr/sbin/dmeventd /usr/sbin/mdadm /usr/sbin/zed "
+allowed_exe=${allowed_exe//$'\n'/ } # the match below wants a space on both sides of each name
 # A process the system manager forked and has not yet made the program it starts: its exe is
 # systemd-executor for an instant. One still that a second later is not tolerated.
 executor=/usr/lib/systemd/systemd-executor
@@ -275,6 +299,7 @@ scenario_inventory() {
   # CAP_DAC_OVERRIDE 1, CAP_DAC_READ_SEARCH 2, CAP_SYS_MODULE 16, CAP_SYS_PTRACE 19.
   out=$(guest 'for s in /proc/[0-9]*/status; do
       p=${s%/status}; p=${p#/proc/}
+      [ "$p" != "$$" ] || continue
       st=$(cat "$s" 2>/dev/null) || continue
       [ "$(sed -n "s/^PPid:[[:space:]]*//p" <<<"$st")" != 2 ] && [ "$p" != 2 ] || continue
       grep -q "/user.slice/" "/proc/$p/cgroup" 2>/dev/null && continue

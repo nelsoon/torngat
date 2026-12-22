@@ -26,6 +26,20 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The controller program opens its local sockets for the serving program (breaking)
+
+- The base image makes two more users, `torngat-serving` and `torngat-scheduling`. When the controller program's unit
+  starts, it makes `/run/torngat-controller` (root's) and in it `serve` and `schedule`, and the controller program
+  listens on a local socket in each (`seam.sock`, mode 0660, for the user `torngat-serving` only) once it can serve.
+  They are for the serving program a later update adds: nothing connects to them yet, and the API and the endpoints
+  work as before.
+- A platform extension of this release needs this release's base image: on an older one the controller program's unit
+  fails at its start, for want of the `torngat-serving` group, and is tried again every 2 seconds, so the node's
+  controller program does not run. Install the node again from this release's host image.
+- The controller program's stop may take up to 100 seconds before it ends anyway (90 before): it gives the calls on its
+  local sockets up to 30 seconds to end. The node agent's stop shares this limit, so it too may take up to 100 seconds
+  (90 before). Both stay within the units' 120-second stop timeout.
+
 ## A controller whose services wait for a read tries again within seconds
 
 - A controller whose services could not start because a read could not be made yet (its copy of the member records not

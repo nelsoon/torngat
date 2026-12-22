@@ -4,6 +4,10 @@
 Description=Torngat controller program (store, API, control and join endpoints)
 Documentation=https://github.com/nelsoon/torngat
 After=network-online.target systemd-sysext.service
+# Its serving program (#144 S2-6): started by this unit only, never by the agent; its unit names
+# this one under PartOf= and After= only (N11). Wants=, not Requires=: a serving program that
+# cannot start does not keep the store from starting.
+Wants=torngat-controller-serve.service
 # Started again every 2 s after a failure (RestartSec=), never given up on: a refusal it
 # cannot get past (a recovery cut short) keeps it trying until an operator acts.
 StartLimitIntervalSec=0
@@ -16,10 +20,19 @@ Group=torngat-controller
 # certificates, uploads, the copies a restore set aside, recover.json.
 StateDirectory=torngat-controller
 StateDirectoryMode=0700
+# The seam's socket directories (#144 S2-6d, Q410 b): made by root steps (+: as root, outside the
+# sandbox below), each for its client's group, in /run/torngat-controller, a directory of root's.
+# GNU install -d follows a link and changes its target: with the parent root's, only root can put
+# one at serve or schedule. The program binds seam.sock (0660) in each itself, and checks the
+# directory (its own user, the client's group, 2750, not a link) before it does. The scheduling
+# directory has the serving program's group until the scheduling program is its own (S2-8).
+ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /run/torngat-controller
+ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-serving /run/torngat-controller/serve
+ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-serving /run/torngat-controller/schedule
 ExecStart=/usr/bin/torngatd controller
 Restart=on-failure
 RestartSec=2s
-# Its stop sequence ends within this (the services' grace, the store's stop).
+# Its stop sequence ends within this (the services' and the seam's grace, the store's stop).
 TimeoutStopSec=120s
 # It holds keys.
 LimitCORE=0
@@ -35,6 +48,14 @@ AmbientCapabilities=
 PrivateDevices=yes
 PrivateTmp=yes
 ProtectSystem=strict
+# /run read-only but for the seam's two socket directories. ProtectSystem=strict alone does not
+# keep it so: ProtectProc=, ProtectKernelTunables= or ProtectControlGroups= below each mount /run
+# writable again (systemd 257). Connecting to the agent's socket needs no writable mount.
+ReadOnlyPaths=/run
+# "-": systemd sets up this namespace for the root steps above too, before they made the two
+# directories; without it the first start of each boot fails at that step (status 226). The
+# program's own start gets the namespace again, with both there and writable.
+ReadWritePaths=-/run/torngat-controller/serve -/run/torngat-controller/schedule
 ProtectHome=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes

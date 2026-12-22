@@ -13,9 +13,8 @@
 //! one from their next handshake on. At start, a failed renewal is fatal only once the
 //! certificate has expired.
 //!
-//! "Names no CA" is about the server certificates' path only: until S2-6 the renewer still holds
-//! the controller program's [`OwnNode`] (the CA and the store, [`crate::own_certs`]), with which
-//! it has its node's own certificate re-signed at each check.
+//! The node's own certificate is not this half's: the controller program re-signs it with the CA
+//! it holds, in a task of its own (`crate::own_certs::OwnNode`, #144 S2-6a).
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -29,7 +28,6 @@ use torngat_pki::{ServerRole, Validity, renew_due};
 use torngat_seam::{Certificate, OpError};
 use zeroize::Zeroizing;
 
-use crate::own_certs::OwnNode;
 use crate::{Res, replace_private};
 
 /// How often a running controller checks whether its certificates are due for renewal.
@@ -286,7 +284,7 @@ fn label(role: ServerRole) -> &'static str {
     }
 }
 
-/// Keeps the controller's certificates and its node's renewed.
+/// Keeps the controller's two server certificates renewed.
 pub(crate) struct Renewer {
     pub pki: PathBuf,
     /// How the server certificates are asked for.
@@ -296,25 +294,14 @@ pub(crate) struct Renewer {
     pub slot: Arc<CertSlot>,
     /// The API's, and the slot both of its listeners present it from.
     pub api: (ServerCert, Arc<CertSlot>),
-    /// Its node, whose certificate the controller program re-signs.
-    pub own: OwnNode,
 }
 
 impl Renewer {
-    /// Re-signs this node's certificate (`node.pem`) if it is due at `now` (or expired), for the
-    /// key it is enrolled with ([`OwnNode::node`]). Whether it did.
-    pub async fn node(&self, now: OffsetDateTime) -> Res<bool> {
-        self.own.node(now).await
-    }
-
-    /// All of them at `now`; failures are logged, and tried again at the next check.
+    /// Both at `now`; failures are logged, and tried again at the next check.
     pub async fn check(&mut self, now: OffsetDateTime) {
         renew(&mut self.cert, &self.slot, &self.pki, &self.asker, now).await;
         let (cert, slot) = &mut self.api;
         renew(cert, slot, &self.pki, &self.asker, now).await;
-        if let Err(e) = self.node(now).await {
-            tracing::warn!(node = %self.own.node, error = %e, "cannot renew the node certificate");
-        }
     }
 
     /// Checks every [`CHECK_EVERY`], forever.
@@ -460,7 +447,14 @@ mod tests {
         assert!(load(dir.path(), &ca, now).await.is_err());
     }
 
-    async fn renewer(dir: &Path, ca: Arc<Ca>, controller: Validity, node: Validity) -> Renewer {
+    /// The server certificates' renewer, and the node the controller program re-signs apart from
+    /// it (#144 S2-6a), as `start_services` makes them.
+    async fn renewer(
+        dir: &Path,
+        ca: Arc<Ca>,
+        controller: Validity,
+        node: Validity,
+    ) -> (Renewer, OwnNode) {
         let pki = dir.join("pki");
         let ident = dir.join("identity");
         std::fs::create_dir(&pki).unwrap();
@@ -491,34 +485,34 @@ mod tests {
         .await
         .unwrap();
         let api_slot = api.slot().unwrap();
-        Renewer {
+        let renewer = Renewer {
             slot: cert.slot().unwrap(),
             cert,
             api: (api, api_slot),
             pki,
             asker: signing(&ca, None).0,
-            own: OwnNode {
-                ca,
-                store,
-                node: name,
-                node_certs: NodeCerts::File {
-                    path: ident.join("node.pem"),
-                    key: Box::new(torngat_agent::NodeKey::File(
-                        key.serialize_pem().into_bytes(),
-                    )),
-                },
+        };
+        let own = OwnNode {
+            ca,
+            store,
+            node: name,
+            node_certs: NodeCerts::File {
+                path: ident.join("node.pem"),
+                key: Box::new(torngat_agent::NodeKey::File(
+                    key.serialize_pem().into_bytes(),
+                )),
             },
-        }
+        };
+        (renewer, own)
     }
 
     async fn renew_controller(
         r: &mut Renewer,
+        ca: &Ca,
         now: OffsetDateTime,
         present: impl FnOnce(&[u8], &[u8]) -> Res<()>,
     ) -> Res<bool> {
-        r.cert
-            .renew(&r.pki, &by(&r.own.ca, now), now, present)
-            .await
+        r.cert.renew(&r.pki, &by(ca, now), now, present).await
     }
 
     #[tokio::test]
@@ -527,11 +521,11 @@ mod tests {
         let ca = Arc::new(Ca::generate().unwrap());
         let start = now();
         let v = Validity::starting(start, LEAF_LIFETIME);
-        let mut r = renewer(dir.path(), ca, v, v).await;
+        let (mut r, own) = renewer(dir.path(), ca, v, v).await;
         let before = r.cert.chain_pem.clone();
         let ok = |_: &[u8], _: &[u8]| Ok(());
         assert!(
-            !renew_controller(&mut r, start + LEAF_LIFETIME / 2, ok)
+            !renew_controller(&mut r, &own.ca, start + LEAF_LIFETIME / 2, ok)
                 .await
                 .unwrap()
         );
@@ -539,21 +533,28 @@ mod tests {
         let due = start + LEAF_LIFETIME * 2 / 3;
         // Presenting it fails: not taken as current, so tried again.
         let refused = |_: &[u8], _: &[u8]| Err("refused".into());
-        assert!(renew_controller(&mut r, due, refused).await.is_err());
+        assert!(
+            renew_controller(&mut r, &own.ca, due, refused)
+                .await
+                .is_err()
+        );
         assert_eq!(r.cert.chain_pem, before);
         let presented = std::cell::RefCell::new(Vec::new());
         let take = |c: &[u8], _: &[u8]| {
             presented.replace(c.to_vec());
             Ok(())
         };
-        assert!(renew_controller(&mut r, due, take).await.unwrap());
+        assert!(renew_controller(&mut r, &own.ca, due, take).await.unwrap());
         assert_eq!(*presented.borrow(), r.cert.chain_pem);
         assert_eq!(
             validity(&r.cert.chain_pem).unwrap(),
             Validity::starting(due, LEAF_LIFETIME)
         );
-        assert!(!renew_controller(&mut r, due, ok).await.unwrap(), "once");
-        r.own.store.shutdown().await.unwrap();
+        assert!(
+            !renew_controller(&mut r, &own.ca, due, ok).await.unwrap(),
+            "once"
+        );
+        own.store.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -562,10 +563,10 @@ mod tests {
         let ca = Arc::new(Ca::generate().unwrap());
         let start = now();
         let v = Validity::starting(start, LEAF_LIFETIME);
-        let r = renewer(dir.path(), ca, v, late(start)).await;
+        let (_, own) = renewer(dir.path(), ca, v, late(start)).await;
         let path = dir.path().join("identity").join("node.pem");
         let before = leaf(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(r.node(start).await.unwrap());
+        assert!(own.node(start).await.unwrap());
         let after = leaf(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             Validity::of(&after).unwrap(),
@@ -577,21 +578,24 @@ mod tests {
             "same key"
         );
         // Not due any more.
-        assert!(!r.node(start).await.unwrap());
+        assert!(!own.node(start).await.unwrap());
         // Past a year without a renewal in between, it is renewed again.
         let year = start + LEAF_LIFETIME + DAY;
-        assert!(r.node(year).await.unwrap());
+        assert!(own.node(year).await.unwrap());
         let last = leaf(&std::fs::read(&path).unwrap()).unwrap();
         assert!(Validity::of(&last).unwrap().contains(year));
-        r.own.store.shutdown().await.unwrap();
+        own.store.shutdown().await.unwrap();
     }
 
+    /// Each check renews both server certificates (the renewer's) and the node's (the controller
+    /// program's own task since #144 S2-6a, checked at the same times), and a node re-sign that
+    /// failed is tried again at the next check, without a restart.
     #[tokio::test]
     async fn each_check_renews_all_and_retries_a_failed_node_re_sign() {
         let dir = tempfile::tempdir().unwrap();
         let ca = Arc::new(Ca::generate().unwrap());
         let now = now();
-        let mut r = renewer(dir.path(), ca.clone(), late(now), expired(now)).await;
+        let (mut r, own) = renewer(dir.path(), ca.clone(), late(now), expired(now)).await;
         // The API's, as `run` loads it.
         let api_spki = write_server(&r.pki, &ca, ServerRole::Api, late(now));
         let api = ServerCert::load(
@@ -611,6 +615,7 @@ mod tests {
         let blocked = ident.join("node.pem.tmp");
         std::fs::create_dir(&blocked).unwrap();
         r.check(now).await;
+        own.check(now).await;
         assert!(
             slot.validity().contains(now + DAY * 2),
             "controller renewed"
@@ -629,9 +634,10 @@ mod tests {
         // The next check tries again, without a restart.
         std::fs::remove_dir(&blocked).unwrap();
         r.check(now).await;
+        own.check(now).await;
         let held = leaf(&std::fs::read(&node_pem).unwrap()).unwrap();
         assert!(Validity::of(&held).unwrap().contains(now), "node re-signed");
-        r.own.store.shutdown().await.unwrap();
+        own.store.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -849,7 +855,7 @@ mod tests {
         let ca = Arc::new(Ca::generate().unwrap());
         let now = now();
         let v = Validity::starting(now, LEAF_LIFETIME);
-        let mut r = renewer(dir.path(), ca.clone(), v, v).await;
+        let (mut r, own) = renewer(dir.path(), ca.clone(), v, v).await;
         let (asker, asked) = signing(&ca, None);
         for role in [ServerRole::Controller, ServerRole::Api] {
             ServerCert::load_or_issue(&r.pki, role, &asker, now)
@@ -860,7 +866,7 @@ mod tests {
         r.check(now).await;
         r.check(now + LEAF_LIFETIME / 2).await;
         assert!(asked.lock().unwrap().is_empty(), "asked");
-        r.own.store.shutdown().await.unwrap();
+        own.store.shutdown().await.unwrap();
     }
 
     /// #144 Q364 c: a missing pair is made from a key made here, which never leaves: what is asked
