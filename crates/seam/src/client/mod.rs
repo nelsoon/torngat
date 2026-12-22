@@ -1205,4 +1205,8 @@ impl ReadIndexed for Client {
     ) -> Answer<'_, Read> {
         Box::pin(async move { Ok(self.read_behind_leader(prefixes, deadline).await?) })
     }
+
+    fn read_set(&self, set: ReadSet, deadline: tokio::time::Instant) -> Answer<'_, SetRead> {
+        Box::pin(async move { Ok(self.read_set(set, deadline).await?) })
+    }
 }

@@ -219,6 +219,83 @@ async fn a_set_is_answered_by_its_deadline() {
     s.stop().await;
 }
 
+/// A set that a source leaves without an answer past the deadline says so in this program's log.
+#[tokio::test]
+async fn a_set_past_its_deadline_is_logged() {
+    let s = serve(With {
+        hold: true,
+        ..Default::default()
+    })
+    .await;
+    let path = s._root.path().join("log");
+    // This test's runtime runs on this thread alone.
+    let _on = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+            .finish(),
+    );
+    let logged = || {
+        let text = std::fs::read_to_string(&path).unwrap();
+        text.matches("a read of a set did not end by its deadline")
+            .count()
+    };
+    let behind = s.here.clone().with_read_index(s.source.clone());
+    let by = tokio::time::Instant::now() + Duration::from_millis(50);
+    assert!(behind.read_set(set(&["compute/a"], &[]), by).await.is_err());
+    assert_eq!(logged(), 1);
+    s.release();
+    assert!(
+        behind
+            .read_set(set(&["compute/a"], &[]), soon())
+            .await
+            .is_ok()
+    );
+    assert_eq!(logged(), 1);
+    s.stop().await;
+}
+
+/// The deadline holds whatever a set waits for on the client's side too: a server that answers
+/// nothing, and a place among the calls in flight, which others hold for longer. Asked of the
+/// client as a read index source, a set crosses the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_waits_past_its_deadline_for_no_server_and_no_place() {
+    let s = serve(With::default()).await;
+    let (path, hang, _dir) = hanging_proxy(&s);
+    let client = Client::connect(Config {
+        path,
+        server_uid: me().0,
+        caller: Caller::Serving,
+    })
+    .await
+    .unwrap();
+    let asked = set(&["compute/a"], &["ops"]);
+    let source: &dyn ReadIndexed = &client;
+    let read = source.read_set(asked.clone(), soon()).await.unwrap();
+    assert_eq!(read, s.store.read_set(&asked).await.unwrap());
+
+    hang.send_replace(true);
+    let seam = Seam::connected(client.clone());
+    let in_time = async || {
+        let from = tokio::time::Instant::now();
+        let read = seam.read_set(asked.clone(), from + Duration::from_millis(200));
+        let read = tokio::time::timeout(Duration::from_secs(2), read).await;
+        assert!(matches!(read, Ok(Err(StoreError::Unavailable))), "{read:?}");
+    };
+    in_time().await;
+    let held: Vec<_> = (0..CALLS_IN_FLIGHT)
+        .map(|_| {
+            let (client, asked) = (client.clone(), asked.clone());
+            tokio::spawn(async move { client.read_set(asked, soon()).await })
+        })
+        .collect();
+    eventually(async || client.free_calls() == 0).await;
+    in_time().await;
+    for h in held {
+        h.abort();
+    }
+    s.stop().await;
+}
+
 /// The replicas of a cluster of three, and the read indexes of its leader applied on another,
 /// as the peer transport gives them; none while `cut`.
 struct Behind {
@@ -256,10 +333,13 @@ async fn a_replica_that_does_not_lead_answers_a_set_from_one_view() {
     let root = tempfile::tempdir().unwrap();
     let net = TestNet::default();
     let mut stores = vec![];
+    // The leader found first is used to the end: a loaded machine must not make it lose its lead.
+    let mut config = torngat_store::default_config();
+    (config.election_timeout_min, config.election_timeout_max) = (3_000, 4_000);
     for id in 1..=3 {
         let dir = root.path().join(id.to_string());
         std::fs::create_dir(&dir).unwrap();
-        let store = Store::open(&dir, id, torngat_store::default_config(), net.factory(id))
+        let store = Store::open(&dir, id, config.clone(), net.factory(id))
             .await
             .unwrap();
         net.register(id, store.raft().clone());

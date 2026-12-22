@@ -852,25 +852,29 @@ impl Seam {
         deadline: tokio::time::Instant,
     ) -> Result<SetRead, StoreError> {
         self.may_call(server::STORE, "ReadSet")?;
-        let h = match &self.form {
-            Form::Here(h) => h,
-            Form::There(c) => return c.read_set(set, deadline).await,
-        };
-        for k in set.keys() {
-            self.may_read_key(k)?;
-        }
-        for p in set.prefixes() {
-            self.may_read_prefix(p)?;
+        if let Form::Here(_) = self.form {
+            for k in set.keys() {
+                self.may_read_key(k)?;
+            }
+            for p in set.prefixes() {
+                self.may_read_prefix(p)?;
+            }
         }
         let read = async {
-            match &h.source {
-                None => h.store.read_set(&set).await,
-                Some(source) => source.read_set(set, deadline).await.map_err(set_failure),
+            match &self.form {
+                Form::Here(h) => match &h.source {
+                    None => h.store.read_set(&set).await,
+                    Some(source) => source.read_set(set, deadline).await.map_err(set_failure),
+                },
+                Form::There(c) => c.read_set(set, deadline).await,
             }
         };
         tokio::time::timeout_at(deadline, read)
             .await
-            .unwrap_or(Err(StoreError::Unavailable))
+            .unwrap_or_else(|_| {
+                tracing::info!("a read of a set did not end by its deadline");
+                Err(StoreError::Unavailable)
+            })
     }
 
     /// `ConfirmLeader`: as [`Store::confirm_leader_index_within`].
