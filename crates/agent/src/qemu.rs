@@ -2317,8 +2317,11 @@ mod tests {
     }
 
     /// The sandbox of SECURITY-NOTES, **compute**, setting by setting, with nothing added to a
-    /// setting that lets more in: QEMU's unit, and the units that make and empty its state. That
-    /// systemd applies it is for the lab (`tests/qemu_units.rs`).
+    /// setting that lets more in: what QEMU's unit has in common with the units that make and
+    /// empty its state, then QEMU's own (those see more of the host's files, #513). What systemd
+    /// makes of it is looked at in the lab, for the user, capabilities, namespaces, files seen,
+    /// CPU limit, core dumps and seccomp (`instances_are_units_of_their_own` in
+    /// `tests/qemu_units.rs`).
     #[test]
     fn each_unit_of_an_instance_has_the_whole_sandbox() {
         let i = inst("vm-1", 2, 1024, &[]);
@@ -2337,6 +2340,7 @@ mod tests {
                 ("RestrictAddressFamilies", &["AF_UNIX"]),
                 ("MemoryDenyWriteExecute", &["yes"]),
                 ("ProtectSystem", &["strict"]),
+                ("ProtectHome", &["yes"]),
                 ("LimitCORE", &["0"]),
                 ("LimitFSIZE", &["268435456"]),
                 (
@@ -2571,6 +2575,14 @@ mod tests {
         assert_eq!(r.held_off(Uuid::now_v7()), Ok(()), "another instance");
     }
 
+    /// A QEMU that cannot be asked at all (here: no such unit) starts the wait too.
+    #[tokio::test]
+    async fn a_failure_to_give_disks_starts_the_wait() {
+        let (r, uid) = (QemuRuntime::new(QemuConfig::default()), Uuid::now_v7());
+        let e = r.attach(uid, &[]).await.unwrap_err();
+        assert_eq!(r.held_off(uid), Err(e));
+    }
+
     /// This file without its tests.
     fn code() -> &'static str {
         let end = include_str!("qemu.rs").split_once("\n#[cfg(test)]\nmod tests");
@@ -2592,6 +2604,45 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {s:?} in its place: {body}"))
                 .1;
         }
+    }
+
+    /// A unit whose guest was seen running is not asked again, one that failed to answer only
+    /// after its wait, which its failure starts; one still paused is stopped. A source check:
+    /// `running` lists systemd's units.
+    #[test]
+    fn a_unit_found_is_asked_once_and_not_again_before_its_wait() {
+        in_order(
+            source("async fn running(&self)", "\n    }\n"),
+            &[
+                "if self.started_set().contains(&uid) {",
+                "continue;",
+                "if self.held_off(uid).is_err() {",
+                "continue;",
+                "let status = self.status(uid).await;",
+                "Err(e) => {",
+                "self.failed(uid, e.to_string());",
+                "Ok(\"prelaunch\") => {",
+                "self.stop_unit(uid).await",
+                "Ok(_) => {",
+                "self.started_set().insert(uid);",
+            ],
+        );
+    }
+
+    /// `start` runs QEMU's unit only once `state_made` found the instance's two files, and not
+    /// something else in their place. A source check: `start` needs root and systemd.
+    #[test]
+    fn an_instance_starts_only_with_its_two_files() {
+        in_order(
+            source("async fn start(&self, inst", "\n    }\n"),
+            &[
+                "if !state_made(uid)? {",
+                "init_command(uid, &self.cfg)",
+                "if !state_made(uid)? {",
+                "return Err(",
+                "output(SYSTEMD_RUN, &run).await?;",
+            ],
+        );
     }
 
     /// Both control sockets are reached through `connect_own`: it connects within a timeout, only

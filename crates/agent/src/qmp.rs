@@ -251,6 +251,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// A QEMU that takes no more commands does not hold the agent.
+    #[test]
+    fn a_command_that_qemu_does_not_take_times_out() {
+        if as_root() {
+            return;
+        }
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs
+            .write_all(b"{\"QMP\": {}}\n{\"return\": {}}\n")
+            .unwrap();
+        let (io, total) = (Duration::from_millis(100), Duration::from_secs(60));
+        let mut q = Qmp::new(ours, me(), io, total).unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        // More than the socket holds.
+        std::thread::spawn(move || {
+            let _ = done.send(q.execute("x", Some(json!("x".repeat(16 << 20)))).is_err());
+        });
+        assert_eq!(ended.recv_timeout(total / 2), Ok(true));
+        drop(theirs);
+    }
+
     /// A QEMU taken over by its guest neither fills the agent's memory nor holds it: a line has
     /// a bound, each read a timeout, and the session one that slow answers do not move.
     #[test]

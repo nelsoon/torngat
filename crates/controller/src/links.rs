@@ -491,15 +491,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn at_most_16_requests_wait_on_a_node_for_10_seconds() {
         let links = Links::default();
-        let (_opened, _rx) = links.open(&node());
+        let (_opened, mut rx) = links.open(&node());
         let begun = tokio::time::Instant::now();
         let ask = || {
             let links = links.clone();
             async move { links.console_output(node().uid, Uuid::now_v7(), 5).await }
         };
         let waiting: Vec<_> = (0..16).map(|_| tokio::spawn(ask())).collect();
-        while links.pending(node().uid) < 16 {
-            tokio::task::yield_now().await;
+        // Taken by the node: what refuses the 17th is not a full stream.
+        for _ in 0..16 {
+            rx.recv().await.unwrap();
         }
         assert_eq!(ask().await, Err(LinkError::Busy));
         assert_eq!(begun.elapsed(), Duration::ZERO, "refused at once");
