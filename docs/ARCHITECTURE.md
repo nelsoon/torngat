@@ -845,10 +845,13 @@ instance's link cleared (one transaction).
 - Organization → folder → project hierarchy with inherited role bindings, deny policies and
   resource tags. Policy decisions use Cedar; organization constraints use CEL.
 - Sign-in with an organization's OpenID Connect provider (#557, being built): `crates/oidc` checks a
-  provider's key set and its ID tokens, with no I/O and the time as an argument. A token goes through
+  provider's key set and its ID tokens, with no I/O and the time as an argument, and fetches and holds
+  the key sets (`ProviderKeys`): in memory, in the background, each program for itself. A token goes through
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
+- `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
+  checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
