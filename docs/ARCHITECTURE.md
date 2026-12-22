@@ -38,6 +38,12 @@ that does not decode is a bad request. An update without an etag is read-modify-
 compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
+What a tenant may read of an instance, a volume, an image or a network is a type of its own, a
+view (`api/src/view.rs`): it lists the fields shown, and leaves out what is the operator's (the
+node, the pool, the format state). A field added to a stored object is hidden until it is added to
+the view and to the pinned list beside it. The API's routes do not answer the views yet: they
+answer the stored objects.
+
 ## Components
 
 | Daemon | Role |
