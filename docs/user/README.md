@@ -34,7 +34,7 @@ the one your create made (a slow attempt of the same create; it has another `cre
 retry, which answers `404 NOT_FOUND`, unless it is attached to an instance or has `delete_protection`: then it stays,
 and you delete it like any volume. If a volume's create was cut short just after it made the volume (no answer, or
 `503`), and you delete that volume without sending the create again first, sending it again later makes the volume
-again, empty.
+again, empty, and it may never become usable: delete it, and create it with a new `request_id`.
 
 Every read today is answered with the current state. Any request may carry `consistency=leader` in its query: it
 asks that the request be answered current, never from data a few seconds old, and it stays so if the platform later
@@ -153,8 +153,10 @@ A session already open runs on until it closes, even if the key it was opened wi
 - It is a real terminal: text programs (`vim`, `htop`), text installers, GRUB's menu and the firmware's setup
   screen work. A serial line does not carry the window size: after resizing, run `resize` or
   `stty rows R cols C` in the guest.
-- Logging in needs a password: cloud images have none by default. Set one with `user_data`, e.g.
-  `#cloud-config` with `chpasswd` (it is part of the instance: anyone who can read it can read the password).
+- Logging in needs a password: cloud images have none by default. Set one from inside the guest, over SSH with your
+  `ssh_keys` (`sudo passwd debian`), or give its hash, never the password itself, in `user_data`: `#cloud-config` with
+  `chpasswd: {users: [{name: debian, password: "<hash>", type: hash}]}`, the hash made with `openssl passwd -6`. Whoever
+  can read the instance can read the hash and try passwords against it: take a long random one, used nowhere else.
 - `mode=interactive` (the default) may type: one session at a time per instance (`409 ABORTED` for a second).
   `mode=watch` only sees the output; up to 8 sessions per instance in all.
 - A session starts with what the guest writes from then on: for what it wrote before, read the console output.
@@ -225,7 +227,8 @@ A session already open runs on until it closes, even if the key it was opened wi
   64 KiB of text: cloud-config, a script, ...).
 - Both can be changed at any time, running or stopped, but cloud-init reads them once, at the instance's first boot:
   after that, changing them does not change the guest.
-- `user_data` is part of the instance: whoever can read the instance can read it. Do not put secrets in it.
+- `user_data` is part of the instance: whoever can read the instance can read it. Do not put secrets in it, nor a password
+  that is not hashed.
 - The guest gets them from its node's metadata service, at `http://169.254.169.254/openstack/`. It also gets its
   instance's `uid` as its id and its name as hostname. Each instance gets only its own; a request that came through
   a proxy (`X-Forwarded-For`) is refused.
@@ -251,7 +254,7 @@ POST /v1/orgs/acme/projects/web/volumes?volume_id=data
 - It is placed on a node at its first use by an instance, and stays on that node.
 - A volume in an instance's `disks` cannot be deleted. Remove it from the instance (stopped) first.
 - After you deleted a volume, do not send its create again with its `request_id`: if that create was cut short, the volume
-  is made again, empty.
+  is made again, empty, and may never become usable: delete it, and create it with a new `request_id`.
 
 ## Images
 

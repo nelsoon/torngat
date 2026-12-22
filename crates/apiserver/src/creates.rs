@@ -246,6 +246,13 @@ mod tests {
             r#""created":"2026-12-22T10:00:00Z","#,
             r#""project_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c"}"#
         ));
+        // As the create itself writes it, before the volume's time is recorded.
+        read_and_written::<VolumeRequest>(concat!(
+            r#"{"v":1,"target":"orgs/acme/projects/web/volumes/data","#,
+            r#""spec":{"volume_type":"fast","size_gib":10,"delete_protection":false},"#,
+            r#""labels":{},"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","created":null,"#,
+            r#""project_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c"}"#
+        ));
     }
 
     /// A record of another version or shape is an error; one from before the versions is of no
