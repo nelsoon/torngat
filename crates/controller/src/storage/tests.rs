@@ -3,11 +3,10 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
 use torngat_api::storage::GIB;
-use torngat_store::{Leadership, NodeId, Prefix, Rows, Store, Transaction};
+use torngat_store::Store;
 
 use super::*;
 use crate::node_index::tests::{n, store};
@@ -58,89 +57,42 @@ async fn holders(store: &Store) -> Vec<Uuid> {
     pools.remove(0).0.status.reservations.into_keys().collect()
 }
 
-/// The store, where `volume` is placed right after the volumes were first listed.
-#[derive(Clone)]
-struct PlacedAfterList {
-    store: Store,
-    volume: Volume,
-    placed: Arc<AtomicBool>,
-}
-
-impl PlacedAfterList {
-    async fn listed(&self, prefixes: &[Prefix]) {
-        if prefixes.contains(&keys::all_volumes().unwrap())
-            && !self.placed.swap(true, Ordering::SeqCst)
-        {
-            put(&self.store, volume_key(&self.volume).unwrap(), &self.volume).await;
-            finish_placing(&self.store, &self.volume).await.unwrap();
-        }
-    }
-}
-
-impl Leadership for PlacedAfterList {
-    fn id(&self) -> NodeId {
-        self.store.id()
-    }
-    fn known_leader(&self) -> Option<NodeId> {
-        self.store.known_leader()
-    }
-}
-
-impl Kv for PlacedAfterList {
-    async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
-        self.store.get(key).await
-    }
-    async fn list(
-        &self,
-        prefix: &Prefix,
-        start_after: Option<&Key>,
-        limit: usize,
-    ) -> Result<Rows, StoreError> {
-        let r = self.store.list(prefix, start_after, limit).await;
-        self.listed(std::slice::from_ref(prefix)).await;
-        r
-    }
-    async fn read_prefixes(&self, prefixes: &[Prefix]) -> Result<(Rows, Option<u64>), StoreError> {
-        let r = self.store.read_prefixes(prefixes).await;
-        self.listed(prefixes).await;
-        r
-    }
-    async fn put(&self, key: Key, value: Vec<u8>, pre: Precondition) -> Result<u64, StoreError> {
-        self.store.put(key, value, pre).await
-    }
-    async fn delete(&self, key: Key, pre: Precondition) -> Result<u64, StoreError> {
-        self.store.delete(key, pre).await
-    }
-    async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
-        self.store.transact(txn).await
-    }
-    async fn confirm_leader(&self) -> Result<(), StoreError> {
-        self.store.confirm_leader().await
-    }
-}
-
-/// The sweep decides on pools read before the volumes: a volume placed right after the volumes
-/// were listed keeps its reservation, though that list does not have it. The next sweep still
-/// takes back what no volume holds.
+/// The sweep decides on pools read before the volumes: a volume placed since that read keeps its
+/// reservation, also when the sweep has something else to take back in that pool (its write is on
+/// the condition that the pool is as read). The next sweep still takes that back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reservation_made_during_the_sweep_is_kept() {
+async fn a_reservation_made_since_the_pools_were_read_is_kept() {
     let (_dir, store) = store().await;
-    let p = pool([(Uuid::now_v7(), GIB)]);
+    let gone = Uuid::now_v7();
+    let p = pool([(gone, GIB)]);
     put(&store, keys::storage_pool(&n("p1")).unwrap(), &p).await;
+    let read = pools(&store).await;
     let volume = volume(1, "placing", &p);
     let uid = volume.metadata.uid;
-    let kv = PlacedAfterList {
-        store: store.clone(),
-        volume,
-        placed: Arc::default(),
-    };
-    sweep(&kv, &pools(&store).await).await.unwrap();
-    assert!(kv.placed.load(Ordering::SeqCst), "placed during the sweep");
-    assert!(holders(&store).await.contains(&uid));
+    put(&store, volume_key(&volume).unwrap(), &volume).await;
+    finish_placing(&store, &volume).await.unwrap();
 
-    sweep(&store, &pools(&store).await).await.unwrap();
+    assert_eq!(sweep(&store, &read).await.unwrap(), 0);
+    let held = holders(&store).await;
+    assert!(held.contains(&uid) && held.contains(&gone));
+    assert_eq!(sweep(&store, &pools(&store).await).await.unwrap(), 1);
     assert_eq!(holders(&store).await, [uid]);
     store.shutdown().await.unwrap();
+}
+
+/// The sweep reads the volumes only, never the pools again: a volume placed between the two would
+/// have its reservation taken for one that nobody holds. A source check: no test can stop the
+/// sweep between two reads.
+#[test]
+fn the_sweep_reads_no_pool() {
+    let src = include_str!("../storage.rs");
+    let (_, body) = src.split_once("async fn sweep(").unwrap();
+    let (body, _) = body.split_once("\n}\n").unwrap();
+    // All it does with the store: that one list, and the write of a pool.
+    assert_eq!(body.matches("(kv, ").count(), 1);
+    assert!(body.contains("all::<Volume>(kv, &keys::all_volumes()?)"));
+    assert_eq!(body.matches("kv.").count(), 1);
+    assert!(body.contains("kv.put(key, "));
 }
 
 /// A stated limit, as it is today: a growth taken back after its space was reserved and before it
