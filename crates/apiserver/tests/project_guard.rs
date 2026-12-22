@@ -366,6 +366,45 @@ async fn a_request_record_of_an_earlier_project_is_not_replayed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The request id of an instance's create sent again with anything else asked, its spec, its labels
+/// or its user data, is refused, and makes nothing. What was asked is what counts, not the instance
+/// as it is now. The record does not keep the user data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_s_request_id_with_another_body_is_refused() {
+    let e = Env::with_project().await;
+    let uri = format!("{}&request_id={}", creates()[0].0, Uuid::now_v7());
+    let body = json!({"spec": {"vcpus": 1, "memory_mib": 512, "user_data": "#cloud-config of one"},
+        "labels": {"env": "dev"}});
+    let (s, first) = e.call("POST", &uri, Some(body.clone())).await;
+    assert_eq!(s, 200, "{first}");
+    let record = e.record("requests").await.2.to_string();
+    assert!(!record.contains("cloud-config"), "{record}");
+    let changed = json!({"labels": {"env": "prod"}});
+    let (s, v) = e.call("PATCH", VM, Some(changed)).await;
+    assert_eq!(s, 200, "{v}");
+
+    let before = e.stored().await;
+    let with = |pointer: &str, value: Value| {
+        let mut other = body.clone();
+        *other.pointer_mut(pointer).unwrap() = value;
+        other
+    };
+    for other in [
+        with("/spec/vcpus", json!(2)),
+        with("/spec/user_data", json!("#cloud-config of two")),
+        with("/spec/user_data", Value::Null),
+        with("/labels", json!({"env": "prod"})),
+    ] {
+        let (s, v) = e.call("POST", &uri, Some(other.clone())).await;
+        let want = "request_id was already used for a different request";
+        assert_eq!((s, &v["error"]["message"]), (400, &json!(want)), "{other}");
+    }
+    let (s, again) = e.call("POST", &uri, Some(body)).await;
+    assert_eq!((s, &again["id"]), (200, &first["id"]), "{again}");
+    assert_eq!(e.stored().await, before);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A record that does not decode is not taken for an id that was not used: the create is refused,
 /// and makes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

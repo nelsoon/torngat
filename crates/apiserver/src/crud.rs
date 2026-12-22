@@ -655,6 +655,54 @@ mod tests {
         .unwrap()
     }
 
+    /// An update whose object is deleted and made again under its name, with the same spec and
+    /// labels, between its read and its write is refused: the new one stays as it was made. After a
+    /// status write there it is tried again and made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_does_not_land_in_an_object_made_again_under_its_name() {
+        use torngat_api::storage::{Volume, VolumeSpec};
+
+        use crate::storage::VOLUMES;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let scope = crate::handlers::project_scope("acme", "web").unwrap();
+        let v1 = n("v1");
+        let key = VOLUMES.key(&scope, &v1).unwrap();
+        let volume = |uid: Uuid| {
+            let meta = json!({"name": "v1", "scope": scope, "uid": uid, "generation": 1});
+            let spec = json!({"volume_type": "fast", "size_gib": 1});
+            serde_json::to_vec(&json!({"metadata": meta, "spec": spec, "status": {}})).unwrap()
+        };
+        let put = async |v| store.put(key.clone(), v, Precondition::None).await.unwrap();
+        for made_again in [true, false] {
+            let old = Uuid::now_v7();
+            let now = if made_again { Uuid::now_v7() } else { old };
+            put(volume(old)).await;
+            let grown = json!({"spec": {"volume_type": "fast", "size_gib": 2}});
+            let upd: Update<VolumeSpec> = serde_json::from_value(grown).unwrap();
+            let tries = std::sync::atomic::AtomicUsize::new(0);
+            // Runs between the read and the write of each attempt.
+            let check = async |_: Volume, _: VolumeSpec| {
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    put(volume(now)).await;
+                }
+                Ok(())
+            };
+            let r = VOLUMES.update(&st, &scope, &v1, upd, check).await;
+            let stored = store.get(&key).await.unwrap().unwrap().value;
+            let tries = tries.into_inner();
+            if made_again {
+                assert!(matches!(r, Err(ApiError::Aborted(_))), "{r:?}");
+                assert_eq!((tries, stored), (1, volume(now)));
+            } else {
+                assert_eq!((tries, r.unwrap().0.metadata.uid), (2, old));
+                assert_ne!(stored, volume(now));
+            }
+        }
+        store.shutdown().await.unwrap();
+    }
+
     /// What is written to the node's record between the creation's read and its write.
     #[derive(Debug, Clone, Copy)]
     enum Meanwhile {
