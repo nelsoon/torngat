@@ -635,18 +635,20 @@ scenario_rootdev() {
 # holds no membership it empties the directory, as its own user.
 scenario_wipe() {
   local dir=/var/lib/torngat-controller-serve unit=torngat-controller-serve-wipe.service before t=0
-  local asserted member rc=0
-  # (systemctl show says AssertResult=no of a unit that is not installed or never started.)
+  local member said rc=0
   [ "$(guest systemctl show -P LoadState "$unit")" = loaded ] || fail "$unit is not installed"
   member=$(guest "if test -e $ctl_dir/member; then echo yes; else echo no; fi") || fail "cannot look at $ctl_dir"
   if [ "$member" = yes ]; then
     before=$(guest "stat -c '%n %i' $dir/tls/*.key") || fail "no server key in $dir/tls"
-    asserted=$(guest systemctl show -P AssertTimestampMonotonic "$unit") || fail "cannot ask for $unit"
-    # Exit 1 is the refused start; ssh's own failure is 255.
-    guest systemctl start "$unit" 2>/dev/null || rc=$?
-    [ "$rc" = 1 ] || fail "$unit on a member: systemctl start exited $rc, not 1"
-    [ "$(guest systemctl show -P AssertResult "$unit")" = no ] || fail "$unit was refused for another reason than its assertion"
-    [ "$(guest systemctl show -P AssertTimestampMonotonic "$unit")" != "$asserted" ] || fail "$unit's assertion was not checked"
+    # Exit 1 is a start that failed; ssh's own failure is 255. Only the message says that the assertion
+    # refused it: systemd forgets an inactive unit at once, and `systemctl show` then says
+    # AssertResult=no with no time, whatever happened.
+    said=$(guest "LC_ALL=C systemctl start $unit 2>&1") || rc=$?
+    [ "$rc" = 1 ] || fail "$unit on a member: systemctl start exited $rc, not 1: $said"
+    case $said in
+      *"Assertion failed on job for $unit."*) ;;
+      *) fail "$unit was not refused by its assertion: $said" ;;
+    esac
     case $(guest systemctl show -P ActiveState torngat-controller.service) in
       inactive | failed) ;;
       *) fail "torngat-controller still runs after $unit was started" ;;
