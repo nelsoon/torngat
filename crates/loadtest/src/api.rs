@@ -7,13 +7,18 @@
 //! (`307`: that controller does not lead), it tries the next address, never the redirect's
 //! `Location`. A call served that way is counted and timed as `api.<what>.moved`, apart from
 //! `api.<what>`, so that those keep the timings of a leader's own answers.
+//!
+//! A call held back (`429` with `Retry-After`: nothing was done) is sent again to the same address
+//! after that wait, [`HELD_BACK_TRIES`] times in all at most: each `429` is counted as
+//! `api.<what>.429`, each time it was sent again as `api.<what>.sent_again`, and a call served so
+//! is timed, its waits included, as `api.<what>.held_back` alone.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use http::header::{CONTENT_TYPE, HOST};
+use http::header::{CONTENT_TYPE, HOST, RETRY_AFTER};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -22,6 +27,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::Deserialize;
+use torngat_agent::backoff::spread_seed;
 use uuid::Uuid;
 
 use crate::check::ApiView;
@@ -43,6 +49,19 @@ const BACKSTOP: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most reads and writes of an object that changed in between (as the CLI's `RMW_TRIES`).
 const RMW_TRIES: u32 = 4;
+
+/// Times a call is sent to an address that holds it back (`429` with `Retry-After`: too many
+/// requests at once, nothing done), at most.
+const HELD_BACK_TRIES: u64 = 5;
+/// The longest `Retry-After` waited as said.
+const MAX_HELD_BACK: Duration = Duration::from_secs(10);
+
+/// The wait before a call held back is sent again: what the server said, and up to as much again
+/// by `jitter`, so that calls refused together do not come back together.
+fn held_back_wait(after: Duration, jitter: u64) -> Duration {
+    let after = after.min(MAX_HELD_BACK);
+    after + after.mul_f64(jitter as f64 / u64::MAX as f64)
+}
 
 /// One HTTP/1.1 connection's sending side.
 type Sender = SendRequest<Full<Bytes>>;
@@ -72,6 +91,8 @@ enum Miss {
     /// Not there: no connection could be made, or a redirect (that controller does not lead).
     /// The next address is tried.
     Elsewhere(ApiError),
+    /// Held back there for now, nothing done: sent again after about this long.
+    HeldBack(ApiError, Duration),
     /// Its answer, or an error once the request may have been sent: not tried elsewhere (it
     /// may have been done).
     Failed(ApiError),
@@ -177,8 +198,9 @@ impl Api {
         Ok(sender)
     }
 
-    /// Sends a request and times it as `api.<what>`, or as `api.<what>.moved` (also counted)
-    /// when the address that served the last call did not serve it; the body of a success.
+    /// Sends a request and times it as `api.<what>`, as `api.<what>.moved` (also counted) when the
+    /// address that served the last call did not serve it, or as `api.<what>.held_back` when it
+    /// was held back first; the body of a success.
     pub async fn call(
         &self,
         what: &str,
@@ -187,15 +209,23 @@ impl Api {
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
         let started = Instant::now();
-        let r = tokio::time::timeout(BACKSTOP, self.send_any(method, path, body))
+        let mut held_back = false;
+        let sent = self.send_any(what, method, path, body, &mut held_back);
+        let r = tokio::time::timeout(BACKSTOP, sent)
             .await
             .unwrap_or_else(|_| Err(local("timed out")));
         match &r {
-            Ok((_, false)) => self.stats.time(&format!("api.{what}"), started.elapsed()),
-            Ok((_, true)) => {
-                let moved = format!("api.{what}.moved");
-                self.stats.count(&moved);
-                self.stats.time(&moved, started.elapsed());
+            Ok((_, moved)) => {
+                if *moved {
+                    self.stats.count(&format!("api.{what}.moved"));
+                }
+                let how = match (held_back, moved) {
+                    (true, _) => ".held_back",
+                    (false, true) => ".moved",
+                    (false, false) => "",
+                };
+                self.stats
+                    .time(&format!("api.{what}{how}"), started.elapsed());
             }
             Err(e) => self.stats.count(&format!("api.{what}.err.{}", e.0)),
         }
@@ -203,12 +233,15 @@ impl Api {
     }
 
     /// Sends the request to each address in turn from the current one, until one serves it (or
-    /// fails it where it was sent); its body, and whether it moved to another address.
+    /// fails it where it was sent); its body, and whether it moved to another address. Sets
+    /// `held_back` when one held it back.
     async fn send_any(
         &self,
+        what: &str,
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
+        held_back: &mut bool,
     ) -> Result<(Vec<u8>, bool), ApiError> {
         let json = body.is_some();
         let body = Bytes::from(body.unwrap_or_default());
@@ -216,17 +249,31 @@ impl Api {
         let mut last = None;
         for k in 0..self.addrs.len() {
             let at = (first + k) % self.addrs.len();
-            match self
-                .send(at, method.clone(), path, json, body.clone())
-                .await
-            {
+            let mut tries = 1;
+            let sent = loop {
+                let sent = self.send(at, method.clone(), path, json, body.clone());
+                match sent.await {
+                    Err(Miss::HeldBack(_, after)) if tries < HELD_BACK_TRIES => {
+                        self.stats.count(&format!("api.{what}.429"));
+                        *held_back = true;
+                        tokio::time::sleep(held_back_wait(after, spread_seed())).await;
+                        self.stats.count(&format!("api.{what}.sent_again"));
+                        tries += 1;
+                    }
+                    sent => break sent,
+                }
+            };
+            match sent {
                 Ok(b) => {
                     if k > 0 {
                         self.current.store(at, Ordering::Relaxed);
                     }
                     return Ok((b, k > 0));
                 }
-                Err(Miss::Failed(e)) => {
+                Err(Miss::Failed(e) | Miss::HeldBack(e, _)) => {
+                    if e.0 == 429 {
+                        self.stats.count(&format!("api.{what}.429"));
+                    }
                     // Never sent again (it may have been done). A connection lost there: the
                     // next call starts at the next address; an answer: here.
                     let next = if e.0 == 0 {
@@ -270,10 +317,12 @@ impl Api {
         let answer = async {
             let resp = sender.send_request(req).await.map_err(failed)?;
             let status = resp.status();
+            let after = resp.headers().get(RETRY_AFTER);
+            let after = after.and_then(|v| v.to_str().ok()?.trim().parse().ok());
             let bytes = resp.into_body().collect().await.map_err(failed)?.to_bytes();
-            Ok((status, bytes))
+            Ok((status, after, bytes))
         };
-        let (status, bytes) = tokio::time::timeout(ANSWER_WITHIN, answer)
+        let (status, after, bytes) = tokio::time::timeout(ANSWER_WITHIN, answer)
             .await
             .map_err(|_| failed("timed out"))??;
         if !sender.is_closed() {
@@ -292,10 +341,14 @@ impl Api {
                     .into(),
             )))
         } else {
-            Err(Miss::Failed(ApiError(
-                status.as_u16(),
-                String::from_utf8_lossy(&bytes).chars().take(300).collect(),
-            )))
+            let text = String::from_utf8_lossy(&bytes).chars().take(300).collect();
+            let e = ApiError(status.as_u16(), text);
+            Err(match after {
+                Some(s) if status == http::StatusCode::TOO_MANY_REQUESTS => {
+                    Miss::HeldBack(e, Duration::from_secs(s))
+                }
+                _ => Miss::Failed(e),
+            })
         }
     }
 
@@ -596,5 +649,81 @@ mod tests {
             phase.counts
         );
         assert_eq!(phase.hists["api.get"].count, 1);
+    }
+
+    /// A call answered `429` with `Retry-After` (nothing was done) is sent again to the same
+    /// address, five times in all at most; each `429` and each time it was sent again is counted,
+    /// and a call served so is timed apart, so that `api.<what>` keeps the timings of calls that
+    /// were not held back. A `429` without `Retry-After` is the answer.
+    #[tokio::test]
+    async fn a_429_is_waited_out_and_counted() {
+        let pki = Pki::new();
+        let (busy, asked) = api(&pki, ApiFake::HeldBack(4)).await;
+        let (other, others) = api(&pki, ApiFake::Serve).await;
+        let (held, stats) = client(&pki, &[busy, other]);
+        for _ in 0..2 {
+            let r = held.call("create", Method::GET, "/x", None).await;
+            assert_eq!(r.unwrap(), b"{}");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 6);
+        assert_eq!(others.load(Ordering::SeqCst), 0);
+        let phase = stats.rotate("next");
+        let count = |p: &crate::stats::Phase, what: &str| p.counts.get(what).copied();
+        assert_eq!(count(&phase, "api.create.429"), Some(4));
+        assert_eq!(count(&phase, "api.create.sent_again"), Some(4));
+        assert_eq!(count(&phase, "api.create.err.429"), None);
+        assert_eq!(phase.hists["api.create.held_back"].count, 1);
+        assert_eq!(phase.hists["api.create"].count, 1);
+
+        for (does, sent) in [(ApiFake::HeldBack(u64::MAX), 5), (ApiFake::Refused, 1)] {
+            let (busy, asked) = api(&pki, does).await;
+            let (held, stats) = client(&pki, &[busy]);
+            let r = held.call("create", Method::GET, "/x", None).await;
+            assert_eq!(r.unwrap_err().0, 429, "{does:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), sent, "{does:?}");
+            let phase = stats.rotate("next");
+            assert_eq!(count(&phase, "api.create.429"), Some(sent), "{does:?}");
+            let again = (sent > 1).then_some(sent - 1);
+            assert_eq!(count(&phase, "api.create.sent_again"), again, "{does:?}");
+            assert_eq!(count(&phase, "api.create.err.429"), Some(1), "{does:?}");
+            assert!(phase.hists.is_empty(), "{does:?}");
+        }
+    }
+
+    /// A call held back is sent again only after the wait: its `429` is counted, then nothing more
+    /// happens until the clock is put past the longest wait. The clock is moved while the call
+    /// waits, never while something is on its way on a socket.
+    #[tokio::test]
+    async fn a_held_back_call_is_sent_again_only_after_the_wait() {
+        let pki = Pki::new();
+        let (busy, asked) = api(&pki, ApiFake::HeldBackLong).await;
+        let (held, stats) = client(&pki, &[busy]);
+        let call = tokio::spawn(async move { held.call("get", Method::GET, "/x", None).await });
+        let counts = loop {
+            let counts = stats.rotate("next").counts;
+            if !counts.is_empty() {
+                break counts;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(counts, [("api.get.429".to_owned(), 1)].into(), "no wait");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        tokio::time::pause();
+        tokio::time::advance(2 * MAX_HELD_BACK).await;
+        tokio::time::resume();
+        assert_eq!(call.await.unwrap().unwrap(), b"{}");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let counts = stats.rotate("next").counts;
+        assert_eq!(counts, [("api.get.sent_again".to_owned(), 1)].into());
+    }
+
+    /// The wait is what the server says, plus up to as much again; a long one is cut.
+    #[test]
+    fn a_held_back_call_waits_as_told_and_up_to_as_much_again() {
+        let s = Duration::from_secs;
+        assert_eq!(held_back_wait(s(1), 0), s(1));
+        assert_eq!(held_back_wait(s(1), u64::MAX), s(2));
+        assert_eq!(held_back_wait(s(0), u64::MAX), s(0));
+        assert_eq!(held_back_wait(s(3600), 0), MAX_HELD_BACK);
     }
 }
