@@ -1870,8 +1870,9 @@ fn parse_units(out: &str) -> Vec<Uuid> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use crate::qmp::tests::{Sent, as_root, fake};
 
     /// RR-5 (#240): the sweep stops the VM units by systemd's pattern, then the slice, without
     /// looking at the node's own list of instance state (here: none at all), through `systemctl`
@@ -2305,6 +2306,383 @@ mod tests {
         assert!(s.contains(&format!("BindsTo={}", unit(uid))));
     }
 
+    /// The values `props` give the setting `key`, in order.
+    fn values<'a>(props: &'a [String], key: &str) -> Vec<&'a str> {
+        props
+            .iter()
+            .filter_map(|p| p.split_once('='))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// The sandbox of SECURITY-NOTES, **compute**, setting by setting, with nothing added to a
+    /// setting that lets more in: what QEMU's unit has in common with the units that make and
+    /// empty its state, then QEMU's own (those see more of the host's files, #513). What systemd
+    /// makes of it is looked at in the lab, for the user, capabilities, namespaces, files seen,
+    /// CPU limit, core dumps and seccomp (`instances_are_units_of_their_own` in
+    /// `tests/qemu_units.rs`).
+    #[test]
+    fn each_unit_of_an_instance_has_the_whole_sandbox() {
+        let i = inst("vm-1", 2, 1024, &[]);
+        let uid = i.metadata.uid;
+        let (qemu, init) = (properties(&i), init_properties(uid));
+        for p in [&qemu, &init, &forget_properties(uid)] {
+            for (key, want) in [
+                ("DynamicUser", &["yes"][..]),
+                ("User", &[]),
+                ("CapabilityBoundingSet", &[""]),
+                ("AmbientCapabilities", &[""]),
+                ("NoNewPrivileges", &["yes"]),
+                ("PrivateDevices", &["yes"]),
+                ("PrivateIPC", &["yes"]),
+                ("PrivateNetwork", &["yes"]),
+                ("RestrictAddressFamilies", &["AF_UNIX"]),
+                ("MemoryDenyWriteExecute", &["yes"]),
+                ("ProtectSystem", &["strict"]),
+                ("ProtectHome", &["yes"]),
+                ("LimitCORE", &["0"]),
+                ("LimitFSIZE", &["268435456"]),
+                (
+                    "SystemCallFilter",
+                    &["@system-service", "~@privileged @resources"],
+                ),
+            ] {
+                assert_eq!(values(p, key), want, "{key}");
+            }
+            // No D-Bus.
+            assert!(
+                values(p, "InaccessiblePaths")
+                    .iter()
+                    .any(|v| v.starts_with("-/run/dbus "))
+            );
+        }
+        assert_eq!(values(&init, "RuntimeMaxSec"), ["30"]);
+        assert!(values(&init, "SupplementaryGroups").is_empty());
+
+        let (vars, log) = (uefi_vars(uid), unit_console_log(uid));
+        for (key, want) in [
+            ("SupplementaryGroups", &["kvm"][..]),
+            ("DevicePolicy", &["closed"]),
+            ("DeviceAllow", &["/dev/kvm rw"]),
+            ("BindPaths", &["/dev/kvm"]),
+            ("BindReadOnlyPaths", &["-/etc/ld.so.cache"]),
+            (
+                "TemporaryFileSystem",
+                &["/var:ro /etc:ro /run:ro", "/tmp /var/tmp"],
+            ),
+            ("ReadOnlyPaths", &[&state_dir(uid)]),
+            ("ReadWritePaths", &[&format!("{vars} {log}")]),
+            ("MemorySwapMax", &["0"]),
+            ("CPUQuota", &["250%"]),
+        ] {
+            assert_eq!(values(&qemu, key), want, "{key}");
+        }
+        assert!(
+            values(&qemu, "InaccessiblePaths").contains(&"-/boot -/efi -/srv -/opt -/mnt -/media")
+        );
+        let a = args(&i, &QemuConfig::default());
+        assert!(a.windows(2).any(|w| w[0] == "-sandbox"
+            && w[1] == "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"));
+    }
+
+    /// An instance whose UEFI variables or console log is something else than a file (here a link
+    /// to one) is not started.
+    #[test]
+    fn a_link_in_place_of_a_state_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n).to_str().unwrap().to_owned();
+        std::fs::write(at("file"), "").unwrap();
+        std::os::unix::fs::symlink(at("file"), at("link")).unwrap();
+        assert!(files_made(&at("link"), &at("file")).is_err());
+        assert!(files_made(&at("file"), &at("link")).is_err());
+    }
+
+    /// systemd would apply a limit of the unit to the whole disk of the node, its guests' volumes
+    /// included: none is set. A guest's disk has its volume type's limits, in QEMU.
+    #[test]
+    fn disk_io_is_limited_per_guest_disk_and_not_per_unit() {
+        let p = properties(&inst("vm-1", 2, 1024, &[]));
+        assert!(
+            !p.iter()
+                .any(|x| x.starts_with("IO") || x.starts_with("BlockIO")),
+            "{p:?}"
+        );
+        if as_root() {
+            return;
+        }
+        let d = Disk {
+            throttle: Throttle {
+                iops: 500,
+                bps_wr: 1 << 20,
+                ..Default::default()
+            },
+            ..disk("/dev/null")
+        };
+        let (mut q, qemu) = fake(|_| json!({}));
+        let now = throttle_disks(&mut q, &[&d], &Limited::new(), &mut |e| panic!("{e}"));
+        assert_eq!(now, Limited::from([(d.volume, d.throttle)]));
+        drop(q);
+        let sent = qemu.join().unwrap();
+        assert_eq!(commands(&sent), ["block_set_io_throttle"]);
+        let a = &sent[0].0["arguments"];
+        assert_eq!(
+            (&a["iops"], &a["bps_wr"], &a["bps"]),
+            (&json!(500), &json!(1 << 20), &json!(0))
+        );
+    }
+
+    fn disk(path: &str) -> Disk {
+        Disk {
+            volume: Uuid::now_v7(),
+            path: path.into(),
+            boot: false,
+            size: 1,
+            throttle: Throttle::default(),
+        }
+    }
+
+    fn commands(sent: &Sent) -> Vec<&str> {
+        sent.iter()
+            .map(|(c, _)| c["execute"].as_str().unwrap())
+            .collect()
+    }
+
+    /// Whether the file `passed` along is `file`.
+    fn same_file(passed: Option<&std::fs::File>, file: &std::fs::File) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let id = |f: &std::fs::File| f.metadata().map(|m| (m.dev(), m.ino())).unwrap();
+        passed.is_some_and(|p| id(p) == id(file))
+    }
+
+    /// QEMU starts paused and its guest runs last, once it has its interfaces: each an open file
+    /// the agent passes, with the interface's MAC, and nothing more (no tap's name, no
+    /// vhost-net). With a disk that cannot be given, the guest never runs.
+    #[test]
+    fn a_guest_runs_only_once_it_has_what_the_agent_passed() {
+        let i = inst("vm-1", 1, 256, &[]);
+        let uid = i.metadata.uid;
+        assert!(args(&i, &QemuConfig::default()).contains(&"-S".to_owned()));
+        if as_root() {
+            return;
+        }
+        let tap = tempfile::tempfile().unwrap();
+        let taps = [OwnedFd::from(tap.try_clone().unwrap())];
+        let (mut q, qemu) = fake(|_| json!([]));
+        attach_and_run(&mut q, uid, &[], &taps).unwrap();
+        drop(q);
+        let sent = qemu.join().unwrap();
+        assert_eq!(
+            commands(&sent),
+            [
+                "getfd",
+                "netdev_add",
+                "device_add",
+                "query-named-block-nodes",
+                "cont"
+            ]
+        );
+        assert!(same_file(sent[0].1.as_ref(), &tap));
+        assert_eq!(
+            sent[1].0["arguments"],
+            json!({ "type": "tap", "id": "net0", "fd": "tap0" })
+        );
+        assert_eq!(sent[2].0["arguments"]["mac"], json!(mac_of(uid, 0)));
+
+        let (mut q, qemu) = fake(|_| json!([]));
+        assert!(attach_and_run(&mut q, uid, &[disk("/dev/null")], &taps).is_err());
+        drop(q);
+        assert!(qemu.join().unwrap().is_empty());
+    }
+
+    /// QEMU gets a disk as the file the agent opened, never as a path of the node; what is not a
+    /// block device is not opened for it.
+    #[test]
+    fn a_disk_is_passed_to_qemu_as_an_open_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "x").unwrap();
+        for not in [path.to_str().unwrap(), "/dev/null"] {
+            let e = open_disk(&disk(not)).unwrap_err().to_string();
+            assert!(e.contains("not a block device"), "{e}");
+        }
+        if as_root() {
+            return;
+        }
+        let (d, file) = (disk("/dev/a-volume"), std::fs::File::open(&path).unwrap());
+        let (mut q, qemu) = fake(|_| json!({}));
+        add_disk(&mut q, 3, &d, &file).unwrap();
+        drop(q);
+        let sent = qemu.join().unwrap();
+        assert_eq!(
+            commands(&sent),
+            ["remove-fd", "add-fd", "blockdev-add", "device_add"]
+        );
+        assert!(same_file(sent[1].1.as_ref(), &file));
+        assert_eq!(sent[2].0["arguments"]["file"]["filename"], "/dev/fdset/3");
+        assert!(
+            sent.iter()
+                .all(|(c, _)| !c.to_string().contains("a-volume")),
+            "{sent:?}"
+        );
+    }
+
+    /// What a running QEMU says of its disks only decides where the agent tries: nothing is done
+    /// for a volume it claims that is not its instance's, and a disk it does not have is still
+    /// checked by the agent before anything is passed.
+    #[test]
+    fn what_qemu_says_of_its_disks_gives_it_nothing() {
+        if as_root() {
+            return;
+        }
+        let not_a_device = tempfile::NamedTempFile::new().unwrap();
+        let claimed = Uuid::now_v7();
+        for disks in [vec![], vec![disk(not_a_device.path().to_str().unwrap())]] {
+            let (mut q, qemu) = fake(move |command| match command {
+                "query-pci" => json!([{ "devices": [{ "qdev_id": "disk0", "pci_bridge":
+                    { "devices": [{ "qdev_id": format!("disk-{claimed}") }] } }] }]),
+                _ => {
+                    json!([{ "node-name": disk_names(claimed).0, "image": { "virtual-size": 1 } }])
+                }
+            });
+            let (known, limited, failure) = update_disks(&mut q, &disks, Limited::new()).unwrap();
+            assert!(known.is_empty() && limited.is_empty());
+            // The node's own refusal, not QEMU's.
+            assert_eq!(failure.map(|f| f.qemu), disks.first().map(|_| false));
+            drop(q);
+            let sent = qemu.join().unwrap();
+            assert!(
+                commands(&sent).iter().all(|c| c.starts_with("query-")),
+                "{sent:?}"
+            );
+        }
+    }
+
+    /// A QEMU that fails is asked again only after a wait that doubles up to 5 minutes; until
+    /// then its last failure is the answer.
+    #[tokio::test]
+    async fn a_qemu_that_fails_is_asked_again_after_a_growing_wait() {
+        let (r, uid) = (QemuRuntime::new(QemuConfig::default()), Uuid::now_v7());
+        assert_eq!(r.held_off(uid), Ok(()));
+        for want in [10, 20, 40, 80, 160, 300, 300] {
+            let begun = Instant::now();
+            r.failed(uid, "stalled".into());
+            let (until, wait, _) = r.failing_map()[&uid].clone();
+            assert_eq!(wait, Duration::from_secs(want));
+            assert!(until >= begun + wait);
+            assert_eq!(r.attach(uid, &[]).await, Err("stalled".into()));
+        }
+        assert_eq!(r.held_off(Uuid::now_v7()), Ok(()), "another instance");
+    }
+
+    /// A QEMU that cannot be asked at all (here: no such unit) starts the wait too.
+    #[tokio::test]
+    async fn a_failure_to_give_disks_starts_the_wait() {
+        let (r, uid) = (QemuRuntime::new(QemuConfig::default()), Uuid::now_v7());
+        let e = r.attach(uid, &[]).await.unwrap_err();
+        assert_eq!(r.held_off(uid), Err(e));
+    }
+
+    /// This file without its tests.
+    fn code() -> &'static str {
+        let end = include_str!("qemu.rs").split_once("\n#[cfg(test)]\nmod tests");
+        end.expect("the tests").0
+    }
+
+    /// The body of the function of this file that starts with `f`, which ends at `end`.
+    fn source(f: &str, end: &str) -> &'static str {
+        let body = code().split_once(f).expect(f).1;
+        body.split_once(end).expect(f).0
+    }
+
+    /// That `body` has each of `steps`, in this order.
+    fn in_order(body: &str, steps: &[&str]) {
+        let mut rest = body;
+        for s in steps {
+            rest = rest
+                .split_once(s)
+                .unwrap_or_else(|| panic!("no {s:?} in its place: {body}"))
+                .1;
+        }
+    }
+
+    /// A unit whose guest was seen running is not asked again, one that failed to answer only
+    /// after its wait, which its failure starts; one still paused is stopped. A source check:
+    /// `running` lists systemd's units.
+    #[test]
+    fn a_unit_found_is_asked_once_and_not_again_before_its_wait() {
+        in_order(
+            source("async fn running(&self)", "\n    }\n"),
+            &[
+                "if self.started_set().contains(&uid) {",
+                "continue;",
+                "if self.held_off(uid).is_err() {",
+                "continue;",
+                "let status = self.status(uid).await;",
+                "Err(e) => {",
+                "self.failed(uid, e.to_string());",
+                "Ok(\"prelaunch\") => {",
+                "self.stop_unit(uid).await",
+                "Ok(_) => {",
+                "self.started_set().insert(uid);",
+            ],
+        );
+    }
+
+    /// `start` runs QEMU's unit only once `state_made` found the instance's two files, and not
+    /// something else in their place. A source check: `start` needs root and systemd.
+    #[test]
+    fn an_instance_starts_only_with_its_two_files() {
+        in_order(
+            source("async fn start(&self, inst", "\n    }\n"),
+            &[
+                "if !state_made(uid)? {",
+                "init_command(uid, &self.cfg)",
+                "if !state_made(uid)? {",
+                "return Err(",
+                "output(SYSTEMD_RUN, &run).await?;",
+            ],
+        );
+    }
+
+    /// Both control sockets are reached through `connect_own`: it connects within a timeout, only
+    /// while the unit runs, and gives the connection only if its peer is the unit's main process
+    /// and not root. A source check: the sockets are systemd's, with a QEMU behind them.
+    #[test]
+    fn a_control_socket_is_used_only_if_its_peer_is_the_unit_s_process() {
+        assert_eq!(code().matches("UnixStream::connect(").count(), 1);
+        in_order(
+            source("async fn connect_own(", "\n    }\n"),
+            &[
+                "if main <= 0 {",
+                "return Err(",
+                "tokio::time::timeout(QMP_TIMEOUT, UnixStream::connect(path))",
+                "let peer = rustix::net::sockopt::socket_peercred(&stream)?;",
+                "if peer.pid.as_raw_nonzero().get() != main || peer.uid.is_root() {",
+                "return Err(",
+                "Ok((stream, main))",
+            ],
+        );
+    }
+
+    /// An instance's taps are removed before it starts and once it is stopped, and are not made
+    /// persistent. A source check: making a tap needs root (`tests/guests.rs` does).
+    #[test]
+    fn an_instance_s_taps_are_removed_before_its_start_and_after_its_stop() {
+        in_order(
+            source("async fn start(&self, inst", "\n    }\n"),
+            &[
+                "remove_taps(uid).await?;",
+                "open_taps(inst).await?;",
+                "output(SYSTEMD_RUN, &run).await?;",
+            ],
+        );
+        in_order(
+            source("async fn stop(&self, uid", "\n    }\n"),
+            &["self.halt(uid).await?;", "remove_taps(uid).await"],
+        );
+        assert!(!source("async fn open_taps(", "\n}\n").contains("persist"));
+    }
     /// Q57 a: every unit of an instance gives its state directory mode 0711 (the agent, without
     /// CAP_DAC_OVERRIDE, searches it as "other"), as its own dynamic user, files private by default.
     #[test]
