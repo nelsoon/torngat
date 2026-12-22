@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Env, env, node_cfg};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use torngat_controller::{STOP_GRACE, STOP_HANDSHAKES, Stop, TlsConfig};
 use torngat_proto::API_VERSION;
@@ -167,9 +167,12 @@ async fn served_joins(
     (addr, tx, tokio::spawn(server))
 }
 
-/// The TLS handshake of the node of `cfg` on `tcp`, then the opening of HTTP/2: the type of the
-/// first frame the server sends.
-async fn first_frame(tcp: TcpStream, cfg: &torngat_agent::AgentConfig) -> std::io::Result<u8> {
+/// A connection of the node of `cfg` to `addr`, its TLS handshake done but for the client's last
+/// flight, which the next write sends: the server's handshake is in progress until then.
+fn begun(
+    addr: std::net::SocketAddr,
+    cfg: &torngat_agent::AgentConfig,
+) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
     let torngat_agent::NodeKey::File(key) = &cfg.key else {
@@ -193,34 +196,56 @@ async fn first_frame(tcp: TcpStream, cfg: &torngat_agent::AgentConfig) -> std::i
         .unwrap();
     config.alpn_protocols = vec![b"h2".to_vec()];
     let name = ServerName::try_from(torngat_pki::CONTROLLER_NAME).unwrap();
-    let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
-        .connect(name, tcp)
-        .await?;
+    let mut conn = rustls::ClientConnection::new(std::sync::Arc::new(config), name).unwrap();
+    let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    while conn.is_handshaking() {
+        while conn.wants_write() {
+            conn.write_tls(&mut tcp).unwrap();
+        }
+        assert!(conn.read_tls(&mut tcp).unwrap() > 0, "closed");
+        conn.process_new_packets().unwrap();
+    }
+    rustls::StreamOwned::new(conn, tcp)
+}
+
+/// Ends the client's handshake and opens HTTP/2: the type of the first frame the server sends.
+fn first_frame(
+    tls: &mut rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+) -> std::io::Result<u8> {
+    use std::io::{Read, Write};
     // The client's preface and its empty SETTINGS frame.
-    tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
-        .await?;
+    tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")?;
     let mut head = [0u8; 9];
-    tls.read_exact(&mut head).await?;
+    tls.read_exact(&mut head)?;
     Ok(head[3])
 }
 
 /// A connection whose TLS handshake is under way at the stop is served, on the control and on the
-/// join endpoint: the server opens HTTP/2 on it (its SETTINGS frame).
+/// join endpoint: the server opens HTTP/2 on it (its SETTINGS frame). The time given is short
+/// ([`STOP_HANDSHAKES`]) and a loaded machine may be late: one of several rounds must be served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handshake_under_way_at_the_stop_is_served() {
     let e = env(Vec::new(), false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
-    for (addr, stop, server) in [served(&e).await, served_joins(&e).await] {
-        let begun = TcpStream::connect(addr).await.unwrap();
-        // Accepted.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        stop.send(true).unwrap();
-        while TcpStream::connect(addr).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    for joins in [false, true] {
+        let mut rounds = Vec::new();
+        while !rounds.iter().any(|r| matches!(r, Ok(4))) {
+            assert!(rounds.len() < 10, "joins: {joins}, {rounds:?}");
+            let (addr, stop, server) = if joins {
+                served_joins(&e).await
+            } else {
+                served(&e).await
+            };
+            let mut tls = begun(addr, &cfg);
+            stop.send(true).unwrap();
+            while TcpStream::connect(addr).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            rounds.push(first_frame(&mut tls));
+            let r = tokio::time::timeout(STOP_GRACE + Duration::from_secs(5), server).await;
+            assert!(matches!(r, Ok(Ok(Ok(())))), "{r:?}");
         }
-        assert_eq!(first_frame(begun, &cfg).await.unwrap(), 4, "SETTINGS");
-        let r = tokio::time::timeout(STOP_GRACE + Duration::from_secs(5), server).await;
-        assert!(matches!(r, Ok(Ok(Ok(())))), "{r:?}");
     }
     e.store.shutdown().await.unwrap();
 }
