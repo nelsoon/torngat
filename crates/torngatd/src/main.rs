@@ -4679,6 +4679,25 @@ mod tests {
         }
     }
 
+    /// `torngatd serve` has no flag that serves the API without TLS: its flags are these, the
+    /// addresses of two listeners among them, both with TLS. A flag added is looked at here.
+    #[test]
+    fn serve_has_no_flag_for_an_api_without_tls() {
+        let cli = <Cli as clap::CommandFactory>::command();
+        let serve = cli.find_subcommand("serve").unwrap();
+        let flags: Vec<&str> = serve.get_arguments().map(|a| a.get_id().as_str()).collect();
+        let want = [
+            "data",
+            "api",
+            "api_tls",
+            "control",
+            "join",
+            "with_parent",
+            "seam_dir",
+        ];
+        assert_eq!(flags, want);
+    }
+
     /// G1: `run` warns when the API's network listener does not take the address the other
     /// controllers send the administrator to (this controller's peer address, port 8443); not
     /// when it does, by that address or every address that includes it, nor without a record.
