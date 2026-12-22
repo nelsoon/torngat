@@ -9,8 +9,8 @@
 # a Cargo.toml, deleted test files, changed or deleted known-answer vectors (fixtures, testdata,
 # vectors*/ directories, vectors.rs, long hex strings), or fewer default store-simulation seeds.
 # In web/ (*.test.*, *.spec.*): the name of a test or of a case that is gone, fewer expect(), a new
-# skip, only, todo, fixme or fails, a deleted test file, or a change of the settings that pick the
-# test files that run.
+# skip, only, todo, fixme or fails, a deleted test file, a change of the runners' test settings, or
+# a test script of web/package.json or a line of scripts/web-check.sh changed or removed.
 # Usage: scripts/test-integrity.sh [base-ref]  (default origin/main)
 # CI runs the base branch's copy of this script (.github/workflows/test-integrity.yml), so a PR
 # cannot weaken the checker that checks it; a change here takes effect for the PRs after it.
@@ -399,11 +399,16 @@ del=$(git diff --name-only --diff-filter=D "$base" HEAD -- '*/tests/*' 'tests/*'
 #    `context.skip()`, `test["skip"]`) or an option (`{ skip: true }`);
 #  - `expect`: an `expect(`.
 # Limits: a title that is not a string literal is not seen, nor is a change inside a case (its code,
-# what it expects); a quote in a regular expression or in JSX text reads as a string up to the end
-# of its line; a test file moved to where no runner looks is not seen. A file that ends inside a
-# comment or a template string fails the check.
-js_scan() { # REF FILE
-  git show "$1:$2" | awk '
+# what it expects), nor a table cut at run time (`test.each(rows.slice(1))`); a quote in a regular
+# expression or in JSX text reads as a string up to the end of its line, and a backtick there as a
+# template string up to the next backtick, so what stands between is not seen; a test file moved to
+# where no runner looks is not seen. A file that ends inside a comment or a template string fails
+# the check.
+# With WHAT it prints instead the settings of a runner, as one line of code without comments: all of
+# the file (`all`), or the values of the keys `test` and `root` (`test`, for vite.config, which also
+# builds). Limit: a setting that comes from a variable, a spread or another file is not followed.
+js_scan() { # REF FILE [WHAT]
+  git show "$1:$2" | awk -v what="${3-}" '
     { src = src $0 "\n" }
     END {
       n = length(src); code = ""; ns = 0
@@ -428,6 +433,17 @@ js_scan() { # REF FILE
       }
       gsub(/[[:space:]]+/, " ", code)
       str = "\"[0-9]+\""; before = "(^|[^A-Za-z0-9_$.])"
+      if (what == "all") print text_of(code)
+      for (s = code; what == "test" && match(s, /[{,] ?(test|root) ?:/);) {
+        t = substr(s, RSTART + 1, RLENGTH - 1); s = substr(s, RSTART + RLENGTH); depth = 0
+        for (i = 1; i <= length(s); i++) { # up to the comma or the bracket that ends the value
+          c = substr(s, i, 1)
+          if (c ~ /[[({]/) depth++
+          if (c ~ /[])}]/ && --depth < 0 || c == "," && !depth) break
+        }
+        print text_of(t substr(s, 1, i - 1)); s = substr(s, i)
+      }
+      if (what != "") exit
       words = "(skip|skipIf|runIf|only|todo|fixme|fails)"
       titles(before "(test|it|describe)( ?\\.[A-Za-z]+)* ?\\( ?" str) # test("title"
       titles("\\) ?\\( ?" str)                                        # .each(…)("title"
@@ -443,6 +459,11 @@ js_scan() { # REF FILE
       marks("[{,] ?" words " ?[:,}]")
       for (i = 1; i <= ns; i++) if (S[i] ~ "^" words "$" && index(code, "[\"" i "\"]")) print "+" S[i]
       for (s = code; match(s, before "expect( ?\\.[a-z]+)* ?\\("); s = substr(s, RSTART + RLENGTH)) print "expect"
+    }
+    function text_of(s,    out) { # code with its strings back
+      for (out = ""; match(s, str); s = substr(s, RSTART + RLENGTH))
+        out = out substr(s, 1, RSTART) S[substr(s, RSTART + 1, RLENGTH - 2)] "\""
+      return out s
     }
     function titles(re,    s, t) { # the string that ends each match of re
       for (s = code; match(s, re); s = substr(s, RSTART + RLENGTH)) {
@@ -476,11 +497,35 @@ else
 fi
 js_del=$(git diff --name-only --diff-filter=D "$base" HEAD -- 'web/*.test.*' 'web/*.spec.*')
 [[ -n "$js_del" ]] && fail+=("deletes test files of web/: $(tr '\n' ' ' <<<"$js_del")")
-picks_diff=$(git diff -U0 "$base" HEAD -- 'web/vite.config.*' 'web/vitest.config.*' 'web/playwright.config.*')
-picks=$(grep -E '^[-+][^-+]' <<<"$picks_diff" \
-  | grep -oE '\<(include|exclude|testDir|testMatch|testIgnore|grep|grepInvert|passWithNoTests|allowOnly|forbidOnly)\>' \
-  | sort -u | tr '\n' ' ' || true)
-[[ -n "$picks" ]] && git cat-file -e "$base:web" 2>/dev/null && fail+=("changes which tests of web/ run: $picks")
+# What runs the tests of web/. js_runs prints `config FILE: SETTINGS` for the runners' configuration,
+# which may not change at all; `script NAME: COMMAND` for each script of web/package.json with "test"
+# in its name, and `check LINE` for each code line of scripts/web-check.sh, which may only be added
+# to. Limit: a line added there that ends the script early or hides a failure is not seen.
+js_runs() { # REF OUT
+  local f
+  git ls-tree -r -z --name-only "$1" -- web scripts/web-check.sh >"$tmp/ls" || return 1
+  : >"$tmp/js"
+  while IFS= read -r -d '' f; do
+    case $f in
+    web/vite.config.*) js_scan "$1" "$f" test | sed "s|^|config $f: |" ;;
+    web/vitest.config.* | web/vitest.workspace.* | web/playwright.config.*)
+      js_scan "$1" "$f" all | sed "s|^|config $f: |" ;;
+    web/package.json) git show "$1:$f" \
+      | jq -r '.scripts // {} | to_entries[] | select(.key | contains("test")) | "script \(.key): \(.value)"' ;;
+    scripts/web-check.sh) git show "$1:$f" | sed -nE 's/^[[:space:]]+//; /^(#|$)/!s/^/check /p' ;;
+    esac >>"$tmp/js" || return 1
+  done <"$tmp/ls"
+  sort "$tmp/js" >"$2"
+}
+if ! git cat-file -e "$base:web" 2>/dev/null; then : # the change that brings web/ in
+elif js_runs "$base" "$tmp/b.runs" && js_runs HEAD "$tmp/h.runs"; then
+  runs=$(comm -3 "$tmp/b.runs" "$tmp/h.runs" | tr -d '\t' | sed -nE 's/^config ([^:]*):.*/\1/p' | sort -u | tr '\n' ' ')
+  [[ -n "$runs" ]] && fail+=("changes the test settings of web/ in: $runs")
+  runs=$(comm -23 "$tmp/b.runs" "$tmp/h.runs" | sed -nE '/^config /!p' | tr '\n' ';')
+  [[ -n "$runs" ]] && fail+=("changes or removes what runs the checks of web/: $runs")
+else
+  fail+=("could not list what runs the tests of web/ (git, awk or jq failed)")
+fi
 if git cat-file -e "$base:crates/store/tests/sim.rs" 2>/dev/null && ! grep -q '(None, None) => (0\.\.8)' crates/store/tests/sim.rs; then
   fail+=("changes the default store-simulation seeds")
 fi

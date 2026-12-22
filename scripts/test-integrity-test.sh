@@ -16,7 +16,8 @@
 # `target_feature`); and an awk or a git that fails. The same for the tests of web/ (*.test.*,
 # *.spec.*): a test or a case removed, renamed, moved or commented out, fewer expect(), the forms
 # of skip, only, todo, fixme and fails, text that only looks like one, a deleted file, a file that
-# cannot be read, and the settings that pick the test files.
+# cannot be read, and what runs them: the runners' settings, the scripts of web/package.json and
+# scripts/web-check.sh.
 # Usage: scripts/test-integrity-test.sh [SCRIPT] (SCRIPT defaults to scripts/test-integrity.sh;
 # pass the previous copy to see the cases it misses.)
 set -euo pipefail
@@ -161,7 +162,22 @@ for (const scheme of ['light', 'dark'] as const) {
 }
 TS
 printf "test('in the browser', () => {})\n" >web/e2e/b.spec.ts
-printf "export default { test: { include: ['a'] } }\n" >web/vite.config.ts
+cat >web/vite.config.ts <<'TS'
+export default defineConfig({
+  plugins: [react()],
+  build: { assetsInlineLimit: 0 },
+  test: {
+    include: [
+      'a, }',
+      'b',
+    ],
+    environment: 'happy-dom',
+  },
+})
+TS
+printf "export default { testDir: 'e2e', forbidOnly: true }\n" >web/playwright.config.ts
+printf '{\n  "scripts": {\n    "lint": "eslint .",\n    "test": "vitest run",\n    "test:browser": "playwright test"\n  }\n}\n' >web/package.json
+printf '#!/bin/sh\n# checks\nset -e\npnpm run lint\npnpm run test\n' >scripts/web-check.sh
 printf "export const a = { only: 1 }\n" >web/src/a.ts
 git add -A && git commit -qm base
 
@@ -413,8 +429,46 @@ echo '/* open' >>web/test/a.test.ts
 check 1 "web: a file that ends inside a comment" 'could not list the tests of web/'
 echo 'const s = `open' >>web/test/a.test.ts
 check 1 "web: a file that ends inside a template string" 'could not list the tests of web/'
-sed -i "s/include: \['a'\]/include: ['b']/" web/vite.config.ts
-check 1 "web: another include in the runner's configuration" 'changes which tests of web/ run: include'
+# What runs the tests of web/.
+conf() { sed -i "$1" web/vite.config.ts; }
+settings='changes the test settings of web/ in: '
+conf "/^      'b',/d"
+check 1 "web: an item gone from a list over several lines in vite.config" "${settings}web/vite.config.ts"
+for key in "testNamePattern: 'x'" "dir: 'x'" "root: 'x'" "projects: []" "exclude: ['x']"; do
+  conf "s/^    environment/    $key,\n&/"
+  check 1 "web: test.$key in vite.config" "${settings}web/vite.config.ts"
+done
+conf "s/^  plugins/  root: 'x',\n&/"
+check 1 "web: another root in vite.config" "${settings}web/vite.config.ts"
+conf "s/assetsInlineLimit: 0/assetsInlineLimit: 1/;s/^  test: {/  test: { \/\/ a comment/"
+check 0 "web: a build setting and a comment in vite.config" 'test-integrity: ok'
+sed -i "s/forbidOnly: true/forbidOnly: true, testNamePattern: 'x'/" web/playwright.config.ts
+check 1 "web: a setting added to playwright.config" "${settings}web/playwright.config.ts"
+echo "export default { test: {} }" >web/vitest.config.ts
+check 1 "web: a new vitest.config, which wins over vite.config" "${settings}web/vitest.config.ts"
+rm web/playwright.config.ts
+check 1 "web: playwright.config removed" "${settings}web/playwright.config.ts"
+runs='changes or removes what runs the checks of web/: '
+sed -i 's/"vitest run"/"vitest run --passWithNoTests"/' web/package.json
+check 1 "web: the script test changed" "${runs}script test: vitest run;"
+sed -i 's/"playwright test"/"true"/' web/package.json
+check 1 "web: the script test:browser changed" "${runs}script test:browser: playwright test;"
+sed -i '/"lint"/d;s/"test":/"unit":/' web/package.json
+check 1 "web: the script test removed" "${runs}script test: vitest run;"
+sed -i 's/"lint": .*/"lint": "eslint src",\n    "test:more": "x",/' web/package.json
+check 0 "web: a test script added, another script changed" 'test-integrity: ok'
+sed -i '/run test/d' scripts/web-check.sh
+check 1 "web: a check removed from web-check.sh" "${runs}check pnpm run test;"
+sed -i 's/pnpm run test/& || true/' scripts/web-check.sh
+check 1 "web: a check of web-check.sh whose failure is hidden" "${runs}check pnpm run test;"
+sed -i 's/^pnpm run lint/# &/' scripts/web-check.sh
+check 1 "web: a check of web-check.sh commented out" "${runs}check pnpm run lint;"
+rm scripts/web-check.sh
+check 1 "web: web-check.sh removed" "${runs}check pnpm run lint;check pnpm run test;"
+sed -i 's/# checks/# all checks/;$ a pnpm audit' scripts/web-check.sh
+check 0 "web: a check added to web-check.sh" 'test-integrity: ok'
+echo '{' >web/package.json
+check 1 "web: a package.json that cannot be read" 'could not list what runs the tests of web/'
 echo '// touched' >>web/test/a.test.ts
 PATH="$bin:$PATH" FAKE_AWK_FAIL=titles check 1 "web: an awk that fails" 'could not list the tests of web/'
 echo '// touched' >>web/test/a.test.ts

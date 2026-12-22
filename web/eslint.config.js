@@ -54,7 +54,9 @@ function importRefused(file, specifier) {
   if (/\.(test|spec)([.?]|$)/.test(specifier)) return 'A test file is not shipped.'
   const inside = /^\.\.?\//.test(specifier)
     ? resolve(dirname(file), specifier).startsWith(src)
-    : runtime.some((name) => specifier === name || specifier.startsWith(`${name}/`))
+    : // `react/../happy-dom` is not react.
+      !/\/\.\.?([/?#]|$)/.test(specifier) &&
+      runtime.some((name) => specifier === name || specifier.startsWith(`${name}/`))
   return inside ? undefined : 'Import files of src/ (by a relative path) or runtime dependencies.'
 }
 

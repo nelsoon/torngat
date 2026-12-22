@@ -110,6 +110,8 @@ const refused: [string, string, string][] = [
     'torngat/shipped-imports',
   ],
   ['import of a development dependency', 'import "happy-dom"', 'torngat/shipped-imports'],
+  ['import through a dependency', 'import "react/../happy-dom"', 'torngat/shipped-imports'],
+  ['import with a dot segment', 'import "react/./../happy-dom/.."', 'torngat/shipped-imports'],
   ['a disabling comment', '// eslint-disable-next-line\neval("1")', 'no-eval'],
 ]
 
