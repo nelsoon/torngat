@@ -1,16 +1,19 @@
 //! The liveness stream (#144 S2-8a, spec-144-s2-8 3.4 and 3.5; `heard.proto`, owner's decisions
 //! Q311 a and Q524 a): the serving program tells the scheduling program which nodes it heard, and
 //! the scheduling program tells the serving program its scheduler's state, on one call over a
-//! Unix socket the serving program binds. Nothing runs it yet: S2-8b binds it in the serving
-//! program, S2-8c starts its client in the scheduling program.
+//! Unix socket the serving program binds (S2-8b). Nothing calls it yet: S2-8c starts its client in
+//! the scheduling program.
 //!
 //! - **The server** ([`Server`]) serves the serving program's table ([`Table`]): at a call's
 //!   opening the whole of it, then every [`Timing::batch_every`] the nodes heard since, also none
 //!   (a batch that says only when it was sent). One call at a time: a newer one replaces the
 //!   older. A message the transport does not take within [`Timing::take_within`] ends the call:
-//!   nothing is queued without bound. It takes the scheduler's state from the call, checked as
-//!   input from another program ([`checked`]), and shows it to the API through a
-//!   [`crate::SchedulerStatusHandle`]; when its call ends, nothing is shown.
+//!   nothing is queued without bound. While the table cannot tell since when it has listened
+//!   ([`Table::since`]), and once it tells another time (it may have missed a heartbeat), a call
+//!   is ended (`UNAVAILABLE`), so that the client's next opening is after the gap. It takes
+//!   the scheduler's state from the call, checked as input from another program ([`checked`]), and
+//!   shows it to the API through a [`crate::SchedulerStatusHandle`]; when its call ends, nothing is
+//!   shown.
 //! - **The client** ([`Listener`]) is the scheduling program's: its table of when each node was
 //!   last heard, and since when it has listened without a break. Before a call's `opened`, and
 //!   from any end of it, **it cannot tell** (`since` is `None`, no node was heard); at each
@@ -43,7 +46,7 @@ pub use client::{Config, Listener};
 pub use server::Server;
 
 /// The socket's name in its directory (`/run/torngat-controller/heard`, made by a root step of the
-/// serving program's unit in S2-8b).
+/// serving program's unit).
 pub const SOCKET_NAME: &str = "heard.sock";
 
 /// The nodes the serving program heard: what the stream's server sends.
@@ -52,6 +55,13 @@ pub trait Table: Send + Sync + std::fmt::Debug {
     /// and the mark of the last count. A node counted again since is in the answer once, with its
     /// last time.
     fn heard_after(&self, mark: u64) -> (Vec<(Uuid, Instant)>, u64);
+
+    /// Since when the table has listened without a break that its source can see; `None` while it
+    /// sees one. After a break, a later time than before it, also when nobody asked meanwhile. The
+    /// server sends a table only while this says one time: at `None`, or another, it ends the
+    /// call. Which breaks the serving program's table sees, and how late, is in
+    /// `docs/SECURITY-NOTES.md` (S8-N3).
+    fn since(&self) -> Option<Instant>;
 }
 
 /// The stream's times (spec-144-s2-8 9.8: judgement; S2-7's load runs may move them).

@@ -162,6 +162,17 @@ scenario_unit() {
     ls /var/lib/torngat-controller >/dev/null 2>&1 || fail "torngat-serving lists the controller program's directory"
   ! guest "ls -l /proc/$serve/fd" | grep -q '/var/lib/torngat-controller/' ||
     fail "the serving program has a file of the controller program's directory open"
+  # S8-N2 (#144 S2-8b): the liveness stream's directory, made by the serving unit's root step, and
+  # its socket, on a controller only.
+  [ "$(guest stat -c '%U:%G %a' /run/torngat-controller/heard)" = "torngat-serving:torngat-scheduling 2750" ] ||
+    fail "/run/torngat-controller/heard is not torngat-serving:torngat-scheduling 2750"
+  if [ "$services" = 1 ]; then
+    [ "$(guest stat -c '%F %U:%G %a' /run/torngat-controller/heard/heard.sock)" = "socket torngat-serving:torngat-scheduling 660" ] ||
+      fail "the liveness socket is not a socket of torngat-serving:torngat-scheduling 0660"
+  else
+    ! guest test -e /run/torngat-controller/heard/heard.sock ||
+      fail "a liveness socket on a member without the controller's services"
+  fi
   # Q67 a, Q71 a: its system call filter, a deny list with the debugging calls, bpf, fanotify and
   # the new mount calls, applied; a refused call answers EPERM (systemd shows it as a name or as
   # its number, 1); native calls only.
