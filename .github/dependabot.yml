@@ -11,6 +11,11 @@ updates:
       # Patch and minor bumps in one PR; majors (API changes) come one by one.
       cargo-minor:
         update-types: [minor, patch]
+    ignore:
+      # Must be the version axum's own tokio-tungstenite uses (crates/apiserver/Cargo.toml), so it
+      # is moved by hand together with axum (#581). Patch versions still come.
+      - dependency-name: tungstenite
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

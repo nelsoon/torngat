@@ -2221,6 +2221,40 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     leader.stop().await;
 }
 
+/// K2, S8-N4 (#144 S2-8c): on a member without the controller's services the scheduling program
+/// waits for as long as its controller program runs, and after: that program binds the serving
+/// socket alone, and the serving program no liveness socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_scheduling_program_waits_on_a_member_without_the_services() {
+    let ca = Arc::new(Ca::generate().unwrap());
+    let cluster = uid(7);
+    let mut leader = Leader::open(&ca, cluster, address(ip(1)), &member_key()).await;
+    leader.init().await;
+    let admin = administrator(&leader).await;
+    leader.reconcile();
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let at = api_at().await;
+    let (standby, _c, mut serving) = standby_with_api(&leader, cluster, d, at, |_| {}).await;
+    let (_, status, _) = api_up(&admin, at.api, "/v1/version").await;
+    assert_eq!(status, 200);
+    let seam = d.join("seam");
+    let mut scheduling = tokio::spawn(crate::schedule::run(Some(seam.clone())));
+    let waits = tokio::time::timeout(Duration::from_secs(4), &mut scheduling).await;
+    assert!(waits.is_err(), "it ended beside a standby: {waits:?}");
+    let socket = |dir: &str| seam.join(dir).join("seam.sock").exists();
+    assert!(socket(crate::seam_sockets::SERVE));
+    assert!(!socket(crate::seam_sockets::SCHEDULE));
+    assert!(!seam.join(crate::seam_sockets::HEARD).exists());
+    standby.stop().await.unwrap();
+    let waits = tokio::time::timeout(Duration::from_secs(2), &mut scheduling).await;
+    assert!(waits.is_err(), "it ended with the standby: {waits:?}");
+    scheduling.abort();
+    serving.ended().await;
+    serving.stop().await;
+    leader.stop().await;
+}
+
 /// #144 8c: a standby that holds an API certificate due for renewal serves it at start, then asks
 /// the leader for a new one, writes it and presents it from the next handshake on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

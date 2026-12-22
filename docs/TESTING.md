@@ -58,6 +58,10 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   (`a_cut_off_leader_is_not_confirmed`).
 - A bound shorter than the store's, given to a store handle to make a step time out, applies to
   that handle only: the test's own writes and reads go through a handle with the store's bounds.
+- A test that something stops at a point waits until that point is reached, with a deadline, and
+  only then watches for a fixed time that it goes no further
+  (`the_boot_image_s_install_halts_at_the_stop_asked` in `crates/agent/src/stage/system.rs`): one
+  that watched from the start read a file whose sync before the rename had not ended.
 - A window asserted "not before" a bound is measured from the instant the code measures it from
   (an index's last identity read, not the cut that came after it), and a floor of work done is
   reached by running until it is, with a deadline, not by counting what a fixed time allowed.
@@ -90,6 +94,15 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   only (`with_timeouts` on a clone): the store's setup writes and the read after the stall go
   through the handle with the store's bounds. On a disk busy with other writers a setup write
   took more than 400 ms (`crates/store/tests/store.rs`).
+- A test that stalls an apply to hold a write back, and asserts what comes after that write, makes
+  the write on a handle whose write bound is out of its reach
+  (`a_key_pull_cut_by_a_leader_change_gives_nothing` in `crates/controller/tests/follow_leader.rs`):
+  with the store's 10 s, an apply that ended late on a busy disk came after the write had given up.
+- A hand-over of leadership asked just after a write can fail by design: the member it goes to
+  ignores it while its log misses the leader's last entry, and an election then picks any member. A
+  test that needs a given member to lead asks again until it does, within a deadline (`Joins::hand`
+  in `crates/controller/tests/common/joins.rs`), and one that needs the move to meet that write
+  counts only a move that ended while the write was still held.
 - A replica restarted from a committed vote names that vote's leader (`known_leader`) until the
   leader's lease and an election timeout have passed, then campaigns: a test that asserts it
   names none waits until it has campaigned, not a fixed time (`crates/store/tests/recover.rs`).
@@ -99,7 +112,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A test of what the node index answers gives the index bounds out of its reach
   (`unreachable_bounds` in `crates/controller/src/node_index/tests.rs`), and a stream's first sync
   a wait to match: with the production ones, a confirmation late on a slow disk ends a new
-  stream `UNAVAILABLE` before its first set, as it should. So does a test that holds a batch while
+  stream `UNAVAILABLE` before its first set, as it should, and an apply later than its bound
+  refuses a sync (`a_sync_holds_every_write_answered_before_it`). So does a test that holds a batch while
   it writes (`a_node_revoked_during_a_batch_is_refused_or_ended`): the batch gave up at its bound
   before the write was answered.
 - A write racing a clean-up that removes its directory can fail with `NotFound`: a test whose
@@ -117,6 +131,12 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   out of reach (`KeyCache::with_max_age` in `crates/apiserver/src/admin_keys.rs`), and checks
   the production age with a second cache that it lets expire: two store writes between its reads
   took more than the production second.
+- A test that counts a store's reads while its copy is fresh gives the copy bounds that last the
+  whole test (`Three::form_lasting` in `crates/apiserver/tests/forward.rs`): past the production 3 s
+  the copy catches up again, which counts as a read.
+- A test of how a voter that does not lead refuses a node opens the stream once that voter answers
+  the node's heartbeat (`sync_at` in `crates/controller/tests/follow_leader.rs`): a voter held up
+  for more than 3 s refuses every node as not current, before it looks at the node.
 - A writer that stands in for the controller beside a client's read-modify-write updates pauses
   after each write it lands, longer while no update ends (`Statuses` in
   `crates/apiserver/tests/api.rs`): an update's read-to-write grew past a fixed pause, each of its
@@ -142,6 +162,10 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   it, not only those of the member it hands leadership to
   (`a_stream_ended_by_a_leader_that_knew_no_successor_names_it_once_known`): on a loaded machine
   that member lost the lead to the third within the hand-over's wait, and the third told it.
+- A wait for a state to settle (unchanged for a time) does not count its absence: a node with no
+  stream for 2 s may only be between two, waiting before it connects again, so the time starts
+  again while there is none, within a deadline
+  (`a_controller_back_as_a_follower_sends_nodes_on` in `crates/controller/tests/follow_leader.rs`).
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
@@ -149,7 +173,9 @@ ports the system picks), so that the listener's check of source addresses is rea
 the whole `127.0.0.0/8` to loopback. Their bounds that are times, rates or large sizes (handshake and
 request timeouts, snapshot size, wait and rate, connection caps) are shortened in the tests that
 reach them, each passing case kept well apart from its bound for loaded runners; the defaults are
-pinned by `the_bounds_are_pinned`.
+pinned by `the_bounds_are_pinned`. A listener's key can be made to sleep while it signs (`Slow` in
+`crates/peer/src/tests/mod.rs`, in place of a TPM's): the test ends the sleep, so none measures how
+long a signature takes.
 
 The joins through any controller (`crates/controller/tests/join_pass.rs`, and the TPM cases in
 `join_tpm.rs`) run three voters of one store on the in-process Raft network, each with a real join
