@@ -2399,12 +2399,15 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/controller/src/interfaces.rs`, an address given on the condition that the provider
 /// network and its record are as read) and the API's provider networks
 /// (`crates/apiserver/src/networks.rs`, a provider network deleted with its record, on the
-/// condition that both are as read), and the removal of an instance's record
+/// condition that both are as read), the removal of an instance's record
 /// (`crates/seam/src/remove_instance.rs`, #602: with what becomes of its boot volume, on the
-/// condition that both are as read). A change that adds a caller adds its file here by name.
+/// condition that both are as read), and the volumes the scheduling passes make
+/// (`crates/controller/src/disks.rs`, #145: an instance's boot volume and, by its `create_volume`
+/// called from `crates/controller/src/images.rs`, an image's volumes, each made on the condition
+/// that its owner's record is as read). A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 21] = [
+    const ALLOWED: [&str; 22] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2426,6 +2429,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/controller/src/interfaces.rs",
         "crates/apiserver/src/networks.rs",
         "crates/seam/src/remove_instance.rs",
+        "crates/controller/src/disks.rs",
     ];
     let found = files_using("transact");
     assert!(
@@ -2469,8 +2473,10 @@ fn transact_is_called_only_where_allowed() {
 /// handle) and the scheduler view's tests
 /// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1), the interface pass
 /// (`crates/controller/src/interfaces.rs`, #144 S2-4n, likewise), the API's provider networks
-/// (`crates/apiserver/src/networks.rs`, #144 S2-4n, likewise) and the removal of an instance's
-/// record (`crates/seam/src/remove_instance.rs`, #602, likewise). (A struct literal or a decoded
+/// (`crates/apiserver/src/networks.rs`, #144 S2-4n, likewise), the removal of an instance's
+/// record (`crates/seam/src/remove_instance.rs`, #602, likewise) and the volumes of instances and
+/// images (`crates/controller/src/disks.rs`, #145, likewise, for
+/// `crates/controller/src/images.rs` too). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
@@ -2496,6 +2502,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/controller/src/interfaces.rs"
             || f == "crates/apiserver/src/networks.rs"
             || f == "crates/seam/src/remove_instance.rs"
+            || f == "crates/controller/src/disks.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);
