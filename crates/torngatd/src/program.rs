@@ -1411,7 +1411,8 @@ pub(crate) mod tests {
     }
 
     /// N1: its units run it as its own user, never root, with no capabilities, without access to
-    /// the node's state directory, and nothing enables them (the agent starts them).
+    /// the node's state directory nor (#144 S2-8d) to the host's shared memory and message queues,
+    /// and nothing enables them (the agent starts them).
     #[test]
     fn its_units_run_it_as_its_own_user_without_the_node_s_state() {
         for unit in [
@@ -1432,6 +1433,7 @@ pub(crate) mod tests {
                 "CapabilityBoundingSet=",
                 "AmbientCapabilities=",
                 "ProtectSystem=strict",
+                "PrivateIPC=yes",
                 "UMask=0077",
                 "LimitCORE=0",
             ] {
@@ -1441,7 +1443,9 @@ pub(crate) mod tests {
                 .iter()
                 .find_map(|l| l.strip_prefix("InaccessiblePaths="))
                 .unwrap();
-            assert!(hidden.split_whitespace().any(|p| p == "-/var/lib/torngat"));
+            for want in ["-/var/lib/torngat", "-/dev/shm", "-/dev/mqueue"] {
+                assert!(hidden.split_whitespace().any(|p| p == want), "{want}");
+            }
             assert!(!lines.contains(&"[Install]"), "enabled by nothing");
             if unit.contains("ExecStart=/usr/bin/torngatd controller\n") {
                 // Restarted after each failure, never given up on (the "every 2 s" of the docs).

@@ -116,9 +116,11 @@ controller whose vote was taken away by a recovery answers nodes there itself.
 The controller's store and keys are in the controller program (`torngat-controller.service`, as the user
 `torngat-controller`, its data in `/var/lib/torngat-controller`); its API, control and join endpoints are in the serving
 program (`torngat-controller-serve.service`, as the user `torngat-serving`, its data in
-`/var/lib/torngat-controller-serve`). Both run apart from the node's agent (`torngatd.service`, `torngatd run`). The agent
-starts, stops and restarts the controller program as the node's membership asks, and the serving program follows it:
-do not enable or start either yourself. Their logs are `journalctl -u torngat-controller -u torngat-controller-serve`.
+`/var/lib/torngat-controller-serve`). The scheduling program (`torngat-controller-schedule.service`, as the user
+`torngat-scheduling`, with no data and no network) places instances. The three run apart from the node's agent
+(`torngatd.service`, `torngatd run`). The agent starts, stops and restarts the controller program as the node's
+membership asks, and the other two follow it: do not enable or start any of them yourself. Their logs are
+`journalctl -u torngat-controller -u torngat-controller-serve -u torngat-controller-schedule`.
 
 Listening on every address exposes the API on every network the controller is on.
 
@@ -209,7 +211,7 @@ user's alone (mode 0700). Every image also closes the ways other processes on th
   `cat /sys/kernel/security/apparmor/profiles` lists them; `cat /proc/$(systemctl show -P MainPID torngatd)/attr/apparmor/current`
   shows the daemon's (`torngat-agent (enforce)`). `torngat-install-extension` restarts the daemon after an install
   so that it runs under the new profiles, except while it is masked for maintenance
-  ([The two programs of a node](nodes.md#the-two-programs-of-a-node)): then it says so, and the daemon starts under
+  ([The programs of a node](nodes.md#the-programs-of-a-node)): then it says so, and the daemon starts under
   them once unmasked.
 
 A root login (SSH, console) still has every capability: it can read the controller's files, and it keeps another

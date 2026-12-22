@@ -75,6 +75,7 @@ pub(crate) const HALF_UNIT: &[&str] = &[
     "AmbientCapabilities=",
     "PrivateDevices=yes",
     "PrivateTmp=yes",
+    "PrivateIPC=yes",
     "ProtectSystem=strict",
     "ReadOnlyPaths=/run",
     "ProtectHome=yes",
@@ -93,7 +94,7 @@ pub(crate) const HALF_UNIT: &[&str] = &[
     "SystemCallArchitectures=native",
     "SystemCallFilter=@system-service",
     "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
-    "InaccessiblePaths=-/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot",
+    "InaccessiblePaths=-/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue",
 ];
 
 /// How a controller half talks to the operator, through the node half.

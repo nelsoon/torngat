@@ -989,3 +989,148 @@ async fn the_scheduler_s_state_crosses_the_stream() {
     until("none", || shown.get().is_none()).await;
     drop(l);
 }
+
+/// S8-N5 (#144 S2-8c, fails first without the bound: each call read it at once): the whole table
+/// is read at most once each `open_every`, for however many calls. Calls that wait for their
+/// table are each given it in turn; of a flood of calls, each in place of the one before, the
+/// replaced ones read nothing, and the last is given the table.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_whole_table_is_read_at_a_bounded_rate() {
+    /// Counts its whole readings.
+    #[derive(Debug)]
+    struct Reads(std::sync::atomic::AtomicU32, Instant);
+    impl Table for Reads {
+        fn heard_after(&self, mark: u64) -> (Vec<(Uuid, Instant)>, u64) {
+            if mark == 0 {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            (Vec::new(), 1)
+        }
+        fn since(&self) -> Option<Instant> {
+            Some(self.1)
+        }
+    }
+    async fn opened(down: &mut Streaming<v1::Hears>) {
+        while let Ok(Some(m)) = down.message().await {
+            if matches!(m.message, Some(v1::hears::Message::Opened(_))) {
+                return;
+            }
+        }
+        panic!("ended before it opened");
+    }
+    let every = Duration::from_millis(200);
+    let timing = Timing {
+        open_every: every,
+        ..HEARD_TIMING
+    };
+    let table = Arc::new(Reads(0.into(), Instant::now()));
+    let reads = || table.0.load(std::sync::atomic::Ordering::SeqCst);
+    let mut server = HeardOverSocket::new(table.clone(), SchedulerStatusHandle::default(), timing);
+    server.start();
+    let channel = connection(&server.config(), 64 << 10).await;
+    let begun = Instant::now();
+    for _ in 0..5 {
+        let (call, _up) = raw_on(channel.clone(), "1", RELEASE).await;
+        opened(&mut call.unwrap()).await;
+    }
+    assert!(begun.elapsed() >= every * 4, "{:?}", begun.elapsed());
+    assert_eq!(reads(), 5);
+
+    let begun = Instant::now();
+    let mut last = None;
+    for _ in 0..100 {
+        let (call, up) = raw_on(channel.clone(), "1", RELEASE).await;
+        last = Some((call.unwrap(), up));
+    }
+    let (mut last, _up) = last.unwrap();
+    opened(&mut last).await;
+    let most = begun.elapsed().as_millis() / every.as_millis() + 1;
+    assert!(u128::from(reads() - 5) <= most, "{} of {most}", reads() - 5);
+}
+
+/// #144 S2-8c (review round 1): each opening is logged with its count, so that a stream that opens
+/// again and again, which delays placements and `offline` each time, shows in the log.
+#[tokio::test]
+async fn each_opening_is_logged_with_its_count() {
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Logged {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logged = Logged::default();
+    let writer = logged.clone();
+    // This test's runtime runs on this thread alone, its client included.
+    let _on = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let (server, table, _) = served(HEARD_TIMING);
+    let l = listen(server.config(), HEARD_TIMING);
+    for n in 1..=3 {
+        until("opened", || l.since().is_some()).await;
+        let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|l| l.contains("the liveness stream opened"))
+            .collect();
+        assert_eq!(lines.len(), n, "{text}");
+        assert!(lines[n - 1].contains(&format!("openings={n} ")), "{text}");
+        table.listens(None);
+        until("a gap", || l.since().is_none()).await;
+        table.listens(Some(Instant::now()));
+    }
+}
+
+/// #144 S2-8c (spec-144-s2-8 section 17): what the server knows of its calls tells a scheduling
+/// program that is away (no call open, the last one's end) from one that calls and is not given the
+/// table (`withheld`, from the first call ended for it, through the calls that follow, until one
+/// opens), and from one that has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_tells_a_program_that_is_away_from_one_without_its_table() {
+    // Its calls are short: each counts as one that stayed.
+    let timing = Timing {
+        away_after: Duration::ZERO,
+        ..HEARD_TIMING
+    };
+    let (server, table, _) = served(timing);
+    let calls = server.calls();
+    let now = || calls.borrow().clone();
+    assert!(!now().open && now().last.is_none() && now().withheld.is_none());
+    let l = listen(server.config(), HEARD_TIMING);
+    until("opened", || l.since().is_some()).await;
+    until("open", || now().open && now().withheld.is_none()).await;
+
+    // A gap: it calls again and again.
+    let gap = Instant::now();
+    table.listens(None);
+    until("withheld", || now().withheld.is_some()).await;
+    let (withheld, last) = (now().withheld, now().last);
+    assert!(withheld.unwrap() > gap);
+    until("it calls again", || now().last > last).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(now().withheld, withheld, "one gap");
+    table.listens(Some(Instant::now()));
+    until("opened again", || l.since().is_some()).await;
+    until("given", || now().open && now().withheld.is_none()).await;
+
+    // Away.
+    let end = Instant::now();
+    drop(l);
+    until("away", || !now().open).await;
+    assert!(now().last.unwrap() >= end && now().withheld.is_none());
+    let last = now().last;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(now().last, last);
+    // A program of another release calls, and is refused before it is one: still away.
+    let (call, _up) = raw(&server.config(), "1", "1999.1.0", 64 << 10).await;
+    assert!(call.is_err());
+    assert_eq!(now().last, last);
+}

@@ -39,8 +39,8 @@ impl Run {
     /// The run of id `id`, as the seam's socket carries it (`torngat_seam::wire`). A run made up
     /// by a client of the scheduling socket fences every other run, the real scheduler's too,
     /// until the controller program restarts: placements stop, and no key or data is given that
-    /// way. Until S2-8 that socket admits the serving program's user too (docs/SECURITY-NOTES.md,
-    /// the seam's socket, **The places**).
+    /// way. That socket admits the scheduling program's user only (docs/SECURITY-NOTES.md, the
+    /// seam's socket, **The places**).
     pub(crate) fn from_uuid(id: Uuid) -> Self {
         Self(id)
     }
