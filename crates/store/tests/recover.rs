@@ -21,7 +21,7 @@ use torngat_store::{
 };
 mod common;
 
-use common::{copy_dir, files, members, open, wait_leader};
+use common::{copy_dir, files, members, open, stopped_before_purge, wait_leader};
 
 fn key(name: &str) -> Key {
     Key::new("compute", ["orgs", "acme", "instances", name]).unwrap()
@@ -903,8 +903,6 @@ async fn forcing_is_refused_when_the_log_is_behind_its_state_machine() {
     copy_dir(&older.path().join("log"), &copy.path().join("log"));
     let seen = summary(copy.path()).await.unwrap();
     assert!(seen.applied.unwrap().index > seen.last_log.unwrap().index);
-    // Entries lost from the log, not a snapshot's: what the store simulation tells apart.
-    assert_ne!(stored_snapshot(copy.path()).await.unwrap(), seen.applied);
     let log = files(&copy.path().join("log"));
     let res = force_single_voter(
         copy.path(),
@@ -919,6 +917,43 @@ async fn forcing_is_refused_when_the_log_is_behind_its_state_machine() {
     );
     assert_eq!(summary(copy.path()).await.unwrap(), seen);
     assert!(files(&copy.path().join("log")) == log, "the log changed");
+}
+
+/// A log that lost its tail is not taken for a stop before the purge, even when the replica's own
+/// snapshot covers all it applied: no leader sent it that snapshot. The store simulation fails on
+/// such a log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_log_tail_under_the_replicas_own_snapshot_is_told_apart() {
+    let net = TestNet::default();
+    let dirs = dirs();
+    let stores = three(&net, &dirs).await;
+    let (leader, survivor, _) = roles(&stores).await;
+    let dir = dirs[survivor as usize - 1].path();
+    net.unregister(survivor);
+    of(&stores, survivor).shutdown().await.unwrap();
+    let older = copy_of(dir);
+    let s = open(&net, dir, survivor).await;
+    let last = of(&stores, leader)
+        .put(key("a"), b"1".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    applied(&[&s], last).await;
+    s.raft().trigger().snapshot().await.unwrap();
+    s.raft()
+        .wait(Some(Duration::from_secs(15)))
+        .metrics(|m| m.snapshot.map(|l| l.index) >= Some(last), "snapshot")
+        .await
+        .unwrap();
+    s.shutdown().await.unwrap();
+    stop(&stores).await;
+
+    let copy = copy_of(dir);
+    std::fs::remove_dir_all(copy.path().join("log")).unwrap();
+    copy_dir(&older.path().join("log"), &copy.path().join("log"));
+    let seen = summary(copy.path()).await.unwrap();
+    assert!(seen.applied.unwrap().index > seen.last_log.unwrap().index);
+    assert_eq!(stored_snapshot(copy.path()).await.unwrap(), seen.applied);
+    assert!(!stopped_before_purge(&net, survivor, copy.path(), &seen).await);
 }
 
 /// A replica stopped (gracefully) between the install of the leader's snapshot and the purge of
@@ -978,7 +1013,7 @@ async fn a_store_stopped_before_its_log_was_purged_is_repaired_by_a_start() {
     let ends = seen.last_log.unwrap();
     assert!(ends.index < last, "its log was not purged: {seen:?}");
     assert_eq!(seen.applied.map(|a| a.index), Some(last));
-    assert_eq!(stored_snapshot(copy.path()).await.unwrap(), seen.applied);
+    assert!(stopped_before_purge(&net, survivor, copy.path(), &seen).await);
     let res = force_single_voter(copy.path(), survivor, ends, seen.vote.unwrap()).await;
     assert!(
         matches!(res, Err(OfflineError::LogBehindApplied { .. })),

@@ -498,8 +498,11 @@ holds and that copy holds at least 2 voters in all) and its directory copied; th
 install of the leader's snapshot and the purge of its log has applied past its log's last entry, and
 forcing its copy is refused: the copy is then started once with no network and stopped, as the
 recovery command always does first, must hold what it had applied, and is forced (the seed's summary
-line says `repaired: true`). The seed fails if such a log's end is not explained by the copy's stored
-snapshot: a node stopped gracefully loses no log entry. The forced copy must lead at once, be
+line says `repaired: true`). The seed fails unless the copy's stored snapshot is exactly what it had
+applied and a leader sent that snapshot to that voter: any other log that ends early has lost
+entries (a snapshot the voter built itself proves nothing). Every stop in the simulation is graceful,
+its `crash_restart` too, so the other way to such a log, a crash after an entry was applied and
+before its append was flushed, is not made here. The forced copy must lead at once, be
 the only voter of its committed membership and take a write (one that answers `Unavailable`, an
 unknown outcome at the clients' bound, counts only once the copy applies it, with its value, within
 the 60 s of virtual time the copy had to lead: a loaded disk turns slow fsyncs into virtual time,

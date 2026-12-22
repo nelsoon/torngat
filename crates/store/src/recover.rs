@@ -182,8 +182,8 @@ pub enum OfflineError {
     NotAVoter(NodeId),
     /// The state machine applied an entry above the log's last one, at a higher index: a stop
     /// between the install of a leader's snapshot and the purge of the log, or a log entry lost
-    /// in a crash after its commit was applied (and before it was flushed here, so never
-    /// acknowledged to the leader). Raft repairs it at its next start (it purges the log up to
+    /// in a crash after its commit was applied (and before it was flushed here, so not
+    /// acknowledged from this log). Raft repairs it at its next start (it purges the log up to
     /// the applied entry); started once with no network and stopped, the store can be read again.
     #[error(
         "the state machine applied {applied}, past the log's last entry {last}: start the store \
@@ -351,8 +351,7 @@ pub async fn summary(dir: &Path) -> Result<Summary, OfflineError> {
 }
 
 /// The last entry covered by the snapshot stored in the stopped store in `dir` (`None`: it holds
-/// no snapshot). For tests: it tells a store stopped between the install of a leader's snapshot
-/// and the purge of its log (its applied entry is this one) from a log that lost entries.
+/// no snapshot), whether a leader sent that snapshot or the replica built it. For tests.
 #[cfg(feature = "test-util")]
 pub async fn stored_snapshot(dir: &Path) -> io::Result<Option<LogPosition>> {
     let mut sm = StateMachine::open(dir.join("sm"))?;

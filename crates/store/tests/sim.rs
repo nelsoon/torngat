@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{copy_dir, current_leader, files, members, open_unregistered};
+use common::{copy_dir, current_leader, files, members, open_unregistered, stopped_before_purge};
 use openraft::alias::LogIdOf;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
@@ -45,7 +45,7 @@ use torngat_store::nonet::NoNetwork;
 use torngat_store::testnet::{SplitMix64, TestNet};
 use torngat_store::{
     Condition, Key, Node, NodeId, OfflineError, Operation, Precondition, Prefix, Store, StoreError,
-    Summary, Transaction, TypeConfig, Versioned, force_single_voter, stored_snapshot, summary,
+    Summary, Transaction, TypeConfig, Versioned, force_single_voter, summary,
 };
 
 /// Virtual time a client waits for a write or read before calling the outcome unknown.
@@ -1817,16 +1817,17 @@ async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
         let mut forced = force(&seen).await;
         let repaired = matches!(forced, Err(OfflineError::LogBehindApplied { .. }));
         if repaired {
-            // Stopped between the install of a leader's snapshot and the purge of its log: the
-            // one way a node stopped gracefully gets there (a log that lost an entry fails here).
-            // Repaired as the recovery command does, by one start with no network, which must
-            // keep what was applied.
+            // Every stop here is graceful (`Store::shutdown`, also in `crash_restart`), and then
+            // the one way there is a stop between the install of a leader's snapshot and the
+            // purge of the log; anything else is a log that lost entries, and fails. (A crash
+            // that applied an entry before its append was flushed is not made here.) Repaired as
+            // the recovery command does, by one start with no network, which must keep what was
+            // applied.
             let applied = seen.applied;
-            let snapshot = stored_snapshot(copy.path()).await.unwrap();
             ensure!(
                 seed,
-                snapshot == applied,
-                "the log of {id} lost entries: {seen:?}, its snapshot {snapshot:?}"
+                stopped_before_purge(&sim.net, id, copy.path(), &seen).await,
+                "the log of {id} lost entries, no snapshot sent to it covers them: {seen:?}"
             );
             alone().await.unwrap().shutdown().await.unwrap();
             seen = summary(copy.path()).await.unwrap();
