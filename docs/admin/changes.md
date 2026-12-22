@@ -78,6 +78,9 @@ node; without them no update can be made.
 - Logs of the API and the endpoints: `journalctl -u torngat-controller-serve`.
 - Restarting the serving program does not change which controller leads. While it does not run on the controller that
   leads, the API and the endpoints do not answer; another controller does not take over by itself yet.
+- A request sent just before the serving program stops is normally answered, also when its connection was only being
+  opened. What can still be cut, and what to do then:
+  [the programs of a node](nodes.md#the-programs-of-a-node).
 
 ## The controller program opens its local sockets for the serving program (breaking)
 
@@ -153,6 +156,19 @@ node; without them no update can be made.
   sent. So a key in hex pasted by mistake can no longer become a signer that the setting keeps and shows.
 - `torngat boot remove-signer` still takes `--sha256 <hex>`, the value `torngat boot show` lists.
 - Update scripts that call `add-signer --sha256`.
+
+## A boot disk set to be kept is kept, also right before the delete
+
+- `boot_disk.keep` set to `true` on an instance that was deleted right after (or while no controller placed instances)
+  could be ignored: the boot disk was deleted, and its key destroyed. A delete now follows the last change of `keep`
+  that the API answered.
+- `delete_protection` set on a boot disk just after its instance was gone could be ignored in the same way: the API
+  answered the change, and the disk was still deleted. A disk protected before its delete began now stays.
+- An instance whose boot volume's stored object cannot be read is no longer removed, since whether to keep that volume
+  cannot be told. The delete of one on no node answers `500 INTERNAL` and changes nothing; one on a node stays
+  `deleting`, its operation not done (the controller's log says so). No command repairs one stored object: restoring a
+  [backup](backup.md) brings the whole cluster back to the time of the backup, and every later change is lost.
+- Nothing to do on update.
 
 ## A request body the API cannot read is refused with a fixed message
 
@@ -1252,7 +1268,7 @@ to a classical exchange.
 
 Until now `DELETE` on an instance removed it at once, whatever its node was doing. Now an instance that is on a node
 stays, with the phase `deleting`, until its node has stopped it; only then does it disappear, its operation become
-done, and its network address, memory and volumes get free (its boot disk is deleted then, unless it was made to be
+done, and its network address, memory and volumes get free (its boot disk is deleted then, unless it is set to be
 kept). The call answers an operation. While an instance is `deleting` nothing can change it (`FAILED_PRECONDITION`,
 "being deleted"), and a second delete answers the same operation. An instance that was never placed on a node is
 removed at once, as before. A create still in progress ends `CANCELLED`.

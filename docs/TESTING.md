@@ -112,7 +112,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A test of what the node index answers gives the index bounds out of its reach
   (`unreachable_bounds` in `crates/controller/src/node_index/tests.rs`), and a stream's first sync
   a wait to match: with the production ones, a confirmation late on a slow disk ends a new
-  stream `UNAVAILABLE` before its first set, as it should. So does a test that holds a batch while
+  stream `UNAVAILABLE` before its first set, as it should, and an apply later than its bound
+  refuses a sync (`a_sync_holds_every_write_answered_before_it`). So does a test that holds a batch while
   it writes (`a_node_revoked_during_a_batch_is_refused_or_ended`): the batch gave up at its bound
   before the write was answered.
 - A write racing a clean-up that removes its directory can fail with `NotFound`: a test whose
@@ -161,6 +162,10 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   it, not only those of the member it hands leadership to
   (`a_stream_ended_by_a_leader_that_knew_no_successor_names_it_once_known`): on a loaded machine
   that member lost the lead to the third within the hand-over's wait, and the third told it.
+- A wait for a state to settle (unchanged for a time) does not count its absence: a node with no
+  stream for 2 s may only be between two, waiting before it connects again, so the time starts
+  again while there is none, within a deadline
+  (`a_controller_back_as_a_follower_sends_nodes_on` in `crates/controller/tests/follow_leader.rs`).
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
