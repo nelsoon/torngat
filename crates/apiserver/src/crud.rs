@@ -65,8 +65,8 @@ pub(crate) fn invalid(e: impl std::fmt::Display) -> ApiError {
     ApiError::InvalidArgument(e.to_string())
 }
 
-/// Refuses fields that this version does not know, in requests only: stored objects may have been
-/// written by a newer one. Top level only;
+/// Refuses fields that this version does not know, in requests and in a record of one that has a
+/// version of its own: stored objects may have been written by a newer one. Top level only;
 /// types must serialize every field they know, and have no aliases.
 fn known_only<S: DeserializeOwned + Serialize>(v: serde_json::Value) -> Result<S, String> {
     let s = S::deserialize(&v).map_err(|e| e.to_string())?;
@@ -78,7 +78,9 @@ fn known_only<S: DeserializeOwned + Serialize>(v: serde_json::Value) -> Result<S
     }
 }
 
-fn strict<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>(d: D) -> Result<S, D::Error> {
+pub(crate) fn strict<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>(
+    d: D,
+) -> Result<S, D::Error> {
     known_only(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
 }
 
@@ -133,7 +135,7 @@ pub(crate) struct Kind {
 }
 
 impl Kind {
-    fn segments<'a>(&self, scope: &'a Scope) -> Vec<&'a str> {
+    pub(crate) fn segments<'a>(&self, scope: &'a Scope) -> Vec<&'a str> {
         // The platform keyspace holds platform objects only.
         match scope {
             Scope::Platform => vec![self.segment],
@@ -350,20 +352,23 @@ impl Kind {
         let put = async |key: Key, value: Vec<u8>, rev: u64| {
             Ok(st.seam.put(key, value, Precondition::Revision(rev)).await)
         };
-        self.update_writing(st, scope, n, upd, check, put).await
+        let read = |v| decode(st, v);
+        self.update_writing(st, (scope, n), upd, read, check, put)
+            .await
     }
 
-    /// [`Kind::update`], whose write is `write`: given the key, the new value and the revision
-    /// read, it writes the value only if the key is still at that revision (a compare-and-swap,
-    /// or a store transaction with that condition among others), and answers what the store
-    /// answered, `PreconditionFailed` for "changed: read again" (tried again as the plain write
-    /// is), or an error that is the request's answer.
+    /// [`Kind::update`] with its own read and write. `read` decodes the value found, on every
+    /// attempt, and may refuse it, before anything is answered from it. `write`, given the key, the
+    /// new value and the revision read, writes the value only if the key is still at that revision
+    /// (a compare-and-swap, or a store transaction with that condition among others), and answers
+    /// what the store answered, `PreconditionFailed` for "changed: read again" (tried again as the
+    /// plain write is), or an error that is the request's answer.
     pub(crate) async fn update_writing<S, So, F, W>(
         &self,
         st: &AppState,
-        scope: &Scope,
-        n: &Name,
+        (scope, n): (&Scope, &Name),
         upd: Update<S>,
+        read: impl Fn(Versioned) -> Result<Object<S, So>, ApiError>,
         check: impl Fn(Object<S, So>, S) -> F,
         write: impl Fn(Key, Vec<u8>, u64) -> W,
     ) -> Result<Json<Object<S, So>>, ApiError>
@@ -381,7 +386,7 @@ impl Kind {
             let cur = self.find(st, scope, n).await?;
             check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
             let rev = cur.revision;
-            let old: Object<S, So> = decode(st, cur)?;
+            let old = read(cur)?;
             let seen = first.get_or_insert_with(|| (old.spec.clone(), old.metadata.labels.clone()));
             if (&seen.0, &seen.1) != (&old.spec, &old.metadata.labels) {
                 return Err(ApiError::Aborted("the object changed; retry".into()));
@@ -496,7 +501,7 @@ where
 }
 
 /// A new object's first version, from what the client gave, its metadata checked.
-fn new_object<S, So>(
+pub(crate) fn new_object<S, So>(
     (scope, name, uid): (Scope, Name, Uuid),
     input: Input<S>,
     status: So,
