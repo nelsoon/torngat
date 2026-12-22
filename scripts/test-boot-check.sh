@@ -4,7 +4,7 @@
 # torngatd writes after its first completed comparison with its controller; on a node that has not, nothing of it. It runs the script's
 # own function (extracted, with its paths moved under a temporary tree and systemctl replaced).
 # Also its 30 s wait (healthy_for_30s), on a clock of its own: on a member of the store, the
-# controller program active and not restarting.
+# controller program and its serving program active and not restarting.
 # Usage: scripts/test-boot-check.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -37,26 +37,32 @@ stray=$(grep -vE '^[[:space:]]*#' <<<"$moved" | grep -v "^uptime_s() " | grep -o
 report "" "$stray" "every path waiting_for looks at is moved under the test tree"
 say() { :; }
 eval "$moved"
-# Every unit active, or none, torngat-controller as CTL says (active, restarting: active with
-# another run at each sample, inactive: no run); is-failed: only torngat-controller, when FAILED=yes.
+# Every unit active, or none, torngat-controller as CTL says and torngat-controller-serve as SERVE
+# says (active, restarting: active with another run at each sample, inactive: no run); is-failed:
+# only torngat-controller, when FAILED=yes.
 systemctl() {
   case "$1 $2" in
     "-q is-failed") [ "${FAILED:-no}" = yes ] && [ "$3" = torngat-controller.service ] ;;
     "-q is-active")
-      if [ "$3" = torngat-controller.service ]; then
-        [ "${CTL:-active}" != inactive ]
-      else
-        [ "${ACTIVE:-yes}" = yes ]
-      fi ;;
+      case $3 in
+        torngat-controller.service) [ "${CTL:-active}" != inactive ] ;;
+        torngat-controller-serve.service) [ "${SERVE:-active}" != inactive ] ;;
+        *) [ "${ACTIVE:-yes}" = yes ] ;;
+      esac ;;
     "show -P")
       [ "$3" != MainPID ] || { [ "$4" = torngatd.service ] && echo 4242; return; }
-      local u
+      local u state
       for u in "${@:4}"; do
-        case "$u ${CTL:-active}" in
+        state=${CTL:-active}
+        [ "$u" != torngat-controller-serve.service ] || state=${SERVE:-active}
+        case "$u $state" in
           "torngatd.service "*) echo agent-run ;;
           "torngat-controller.service active") echo ctl-run ;;
           "torngat-controller.service restarting") echo "ctl-run-$CLOCK" ;;
           "torngat-controller.service inactive") echo ;;
+          "torngat-controller-serve.service active") echo serve-run ;;
+          "torngat-controller-serve.service restarting") echo "serve-run-$CLOCK" ;;
+          "torngat-controller-serve.service inactive") echo ;;
           *) echo "unexpected unit $u" >&2; return 2 ;;
         esac
       done ;;
@@ -106,7 +112,7 @@ hardened() {
   echo 'torngat-agent (enforce)' >"$T/proc/4242/attr/apparmor/current"
   rm -rf "$T/usr/lib/torngat/apparmor-dev.d"
 }
-reset() { rm -f "$T/run/torngat/ready" "$T/var/lib/torngat/node.json"; ACTIVE=yes; FAILED=no; CTL=active; hardened; }
+reset() { rm -f "$T/run/torngat/ready" "$T/var/lib/torngat/node.json"; ACTIVE=yes; FAILED=no; CTL=active; SERVE=active; hardened; }
 member() { printf '{\n  "name": "n1",\n  "member": {\n    "id": 5\n  }\n}\n' >"$T/var/lib/torngat/node.json"; }
 
 # Each part of the hardening missing: never healthy, whatever else holds.
@@ -216,10 +222,19 @@ CTL=restarting
 report 3 "$(waits)" "member, controller program active but restarting: never healthy"
 CTL=active
 report 0 "$(waits)" "member, controller program stable for 30 s: healthy"
+# Its serving program too (#144 S2-6f), whichever kind of member it is.
+SERVE=inactive
+report "torngat-controller-serve to be active" "$(waiting_for)" "member, serving program not active: not healthy"
+report 3 "$(waits)" "member, serving program not active: never healthy"
+SERVE=restarting
+report "" "$(waiting_for)" "member, serving program active at the sample: nothing waited for"
+report 3 "$(waits)" "member, serving program active but restarting: never healthy"
+SERVE=active
+report 0 "$(waits)" "member, both programs stable for 30 s: healthy"
 ACTIVE=no
 report 3 "$(waits)" "member, services down: never healthy"
-# A node without a section: the controller program does not run.
-reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"; CTL=inactive
+# A node without a section: neither program runs.
+reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"; CTL=inactive SERVE=inactive
 report "" "$(waiting_for)" "no section, controller program inactive: healthy"
 report 0 "$(waits)" "no section, controller program inactive for 30 s: healthy"
 

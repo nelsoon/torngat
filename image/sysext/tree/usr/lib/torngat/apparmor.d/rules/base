@@ -41,6 +41,7 @@ deny capability sys_nice,
 deny ptrace,
 
 # The controller's directory, whether it exists or not (its CA key, the store's files).
+# sysext/check-profiles.sh refuses profiles without this line or the next one.
 deny /var/lib/torngat-controller{,/**} rwklmx,
 # Its serving program's (its servers' keys, the uploads).
 deny /var/lib/torngat-controller-serve{,/**} rwklmx,
