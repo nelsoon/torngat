@@ -143,7 +143,8 @@ async fn a_stop_waits_a_short_time_for_a_connection_s_first_request() {
     }
     asks.write_all(GET).await.unwrap();
     assert_eq!(status_line(&mut asks).await.unwrap(), "HTTP/1.1 200 OK");
-    let r = tokio::time::timeout(Duration::from_secs(20), ended).await;
+    // Well before the time a request's head has at any time, which would close it too.
+    let r = tokio::time::timeout(HEAD_TIMEOUT / 2, ended).await;
     assert!(r.unwrap().unwrap().is_ok());
     assert!(told.elapsed() >= STOP_FIRST_REQUEST);
     assert_eq!(status_line(&mut silent).await, None);
