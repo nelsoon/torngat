@@ -580,8 +580,8 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/handlers.rs",
-        "list",
-        "the prefix of its caller: a `Kind`'s, the instances', the nodes'",
+        "page",
+        "the prefix of its caller, `list`'s too: a `Kind`'s, the instances', the nodes'",
     ),
     (
         "crates/apiserver/src/handlers.rs",
