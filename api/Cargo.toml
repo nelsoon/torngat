@@ -7,6 +7,12 @@ rust-version.workspace = true
 license = "Apache-2.0"
 repository.workspace = true
 
+[features]
+# `view::samples` and `Operation::sample`: stored objects with every field set and the pinned lists
+# of what a view shows, for tests of the crates that serve or read the views; never in a release
+# build.
+test-util = []
+
 [dependencies]
 base64 = "0.23"
 serde.workspace = true

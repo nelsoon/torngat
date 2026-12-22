@@ -24,8 +24,9 @@ pub fn nodes() -> Result<Prefix, KeyError> {
     Prefix::new("platform", ["nodes"])
 }
 
-pub fn operation(id: Uuid) -> Result<Key, KeyError> {
-    Key::new("ops", ["operations", &id.hyphenated().to_string()])
+/// The operation `id` of `scope`, a project or the platform ([`torngat_seam::operation_key`]).
+pub fn operation(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
+    torngat_seam::operation_key(scope, id)
 }
 
 /// Credential record of an enrolled node ([`torngat_pki::NodeIdentity`]).

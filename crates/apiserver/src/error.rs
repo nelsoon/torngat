@@ -115,7 +115,9 @@ impl From<StoreError> for ApiError {
             StoreError::NotLeader { .. } | StoreError::Closed | StoreError::Unavailable => {
                 ApiError::Unavailable
             }
-            StoreError::ValueTooLarge => ApiError::InvalidArgument("object too large".into()),
+            StoreError::ValueTooLarge | StoreError::TransactionTooLarge => {
+                ApiError::InvalidArgument("object too large".into())
+            }
             StoreError::PreconditionFailed { .. } => {
                 ApiError::Aborted("the object changed; re-read it and retry".into())
             }
@@ -209,7 +211,7 @@ mod tests {
 
     /// A store that cannot answer in time, has no leader here or is stopping is "try again"
     /// (503), never an internal error: for a write that timed out the client reads the object
-    /// first.
+    /// first. A write too large for one entry is the caller's to fix.
     #[test]
     fn a_store_that_cannot_answer_now_is_unavailable() {
         for e in [
@@ -220,6 +222,8 @@ mod tests {
             let a = ApiError::from(e);
             assert_eq!(a.parts(), (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"));
         }
+        let a = ApiError::from(StoreError::TransactionTooLarge);
+        assert_eq!(a.parts(), (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"));
         let a = ApiError::from(StoreError::Raft("raft stopped".into()));
         assert_eq!(a.parts().0, StatusCode::INTERNAL_SERVER_ERROR);
     }
