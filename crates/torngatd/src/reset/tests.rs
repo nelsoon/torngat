@@ -2185,11 +2185,20 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     tokio::time::timeout(crate::serve::STOP_LIMIT, serving.stop())
         .await
         .expect("the serving program's stop took too long");
+    // The task that accepts holds the listener and closes it once it saw that its server is gone,
+    // which under load can be after the stop returned.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     for down in [at.api, at.api_tls] {
-        assert!(
-            tokio::net::TcpStream::connect(down).await.is_err(),
-            "the API outlived the member: {down}"
-        );
+        loop {
+            match tokio::net::TcpStream::connect(down).await {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                r => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the API outlived the member: {down}: {r:?}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     leader.stop().await;
 }
