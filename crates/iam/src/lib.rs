@@ -63,6 +63,10 @@ impl fmt::Debug for Principal {
 pub enum Scope<'a> {
     /// The platform itself.
     Platform,
+    /// An organization.
+    Organization { org: &'a str },
+    /// A folder of an organization.
+    Folder { org: &'a str, folder: &'a str },
     /// A project of an organization.
     Project { org: &'a str, project: &'a str },
     /// The scope of an operation's target, which its path does not say: only its record does.
@@ -74,6 +78,8 @@ impl fmt::Display for Scope<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Platform => f.write_str("platform"),
+            Self::Organization { org } => write!(f, "orgs/{org}"),
+            Self::Folder { org, folder } => write!(f, "orgs/{org}/folders/{folder}"),
             Self::Project { org, project } => write!(f, "orgs/{org}/projects/{project}"),
             Self::Operation { id } => write!(f, "operations/{id}"),
         }
@@ -132,6 +138,11 @@ mod tests {
         project: "web",
     };
 
+    const FOLDER: Scope<'_> = Scope::Folder {
+        org: "acme",
+        folder: "eng",
+    };
+
     fn admin() -> Principal {
         Principal::AdminKey {
             name: Name::new("laptop").unwrap_or_else(|e| unreachable!("{e}")),
@@ -143,7 +154,13 @@ mod tests {
     #[test]
     fn the_administrator_key_may_do_everything() {
         for p in Permission::ALL {
-            for scope in [Scope::Platform, PROJECT, Scope::Operation { id: "1" }] {
+            for scope in [
+                Scope::Platform,
+                Scope::Organization { org: "acme" },
+                FOLDER,
+                PROJECT,
+                Scope::Operation { id: "1" },
+            ] {
                 assert_eq!(AllowEvery.decide(&admin(), *p, scope), Ok(Decision::Allow));
             }
         }
@@ -160,6 +177,8 @@ mod tests {
     fn a_scope_reads_as_its_path() {
         assert_eq!(PROJECT.to_string(), "orgs/acme/projects/web");
         assert_eq!(Scope::Platform.to_string(), "platform");
+        assert_eq!(Scope::Organization { org: "acme" }.to_string(), "orgs/acme");
+        assert_eq!(FOLDER.to_string(), "orgs/acme/folders/eng");
         assert_eq!(Scope::Operation { id: "7" }.to_string(), "operations/7");
     }
 }

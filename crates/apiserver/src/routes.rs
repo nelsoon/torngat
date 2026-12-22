@@ -138,7 +138,10 @@ pub struct Needs {
     pub permission: Permission,
     /// The custom methods that share the route (`POST {node}:<method>` is one path to axum), each
     /// by the suffix its handler tells it by, in the handler's order, and its own permission. A
-    /// request for none of them needs [`Needs::permission`].
+    /// request for none of them needs [`Needs::permission`], and its suffix is taken for part of
+    /// the name. So every method of the route is listed, one that needs [`Needs::permission`]
+    /// too, or its scope would be wrong (`every_route_names_its_permission`). `:renewalToken` and
+    /// `:renew` are not: they are on the platform's routes, whose scope has no name.
     pub methods: &'static [(&'static str, Permission)],
 }
 
@@ -147,6 +150,10 @@ pub struct Needs {
 pub enum ScopeFrom {
     /// Nowhere: the platform.
     Platform,
+    /// `{org}`.
+    Organization,
+    /// `{org}` and `{folder}`.
+    Folder,
     /// `{org}` and `{project}`.
     Project,
     /// In the record of the operation `{id}`, not in the path ([`Scope::Operation`]).
@@ -188,26 +195,33 @@ impl Needs {
     /// handler gets them) needs, and on what. `None`: the path lacks a parameter its scope is read
     /// from, which no route of the table does (`every_route_names_its_permission`).
     pub(crate) fn of<'a>(&self, params: &'a [(String, String)]) -> Option<(Permission, Scope<'a>)> {
+        // A custom method's suffix is in the last parameter, and no part of the name before it.
+        let method = params.last().and_then(|(_, last)| {
+            let mut methods = self.methods.iter();
+            methods.find_map(|(suffix, p)| Some((last.strip_suffix(suffix)?, *p)))
+        });
         let param = |name: &str| {
-            let found = params.iter().find(|(n, _)| n == name);
-            found.map(|(_, value)| value.as_str())
+            let mut named = params.iter().enumerate();
+            let (at, (_, value)) = named.find(|(_, (n, _))| n == name)?;
+            match method {
+                Some((cut, _)) if at + 1 == params.len() => Some(cut),
+                _ => Some(value.as_str()),
+            }
         };
         let scope = match self.scope {
             ScopeFrom::Platform => Scope::Platform,
+            ScopeFrom::Organization => Scope::Organization { org: param("org")? },
+            ScopeFrom::Folder => Scope::Folder {
+                org: param("org")?,
+                folder: param("folder")?,
+            },
             ScopeFrom::Project => Scope::Project {
                 org: param("org")?,
                 project: param("project")?,
             },
             ScopeFrom::Operation => Scope::Operation { id: param("id")? },
         };
-        let method = params.last().and_then(|(_, last)| {
-            let found = self
-                .methods
-                .iter()
-                .find(|(suffix, _)| last.ends_with(suffix));
-            found.map(|(_, permission)| *permission)
-        });
-        Some((method.unwrap_or(self.permission), scope))
+        Some((method.map_or(self.permission, |(_, p)| p), scope))
     }
 }
 
@@ -222,8 +236,8 @@ pub struct Route {
 }
 
 impl Route {
-    /// Who may call it: a project's routes take a tenant's token too (from R3), the platform's
-    /// and the version the administrator's key only.
+    /// Who may call it: a project's routes take a tenant's token too (from R3), every other (an
+    /// organization's and a folder's too, for now) the administrator's key only.
     pub fn credential(&self) -> Credential {
         match self.access {
             Access::Needs(Needs {
@@ -1207,6 +1221,75 @@ mod tests {
         assert_eq!(table.find(&Method::PUT, "/v1/version"), None);
     }
 
+    /// Whether `r` is a `POST` on the very object its scope is read from, so for custom methods
+    /// only, and lists none: their suffix would be part of the scope.
+    fn lacks_methods(r: &Route) -> bool {
+        let Access::Needs(needs) = r.access else {
+            return false;
+        };
+        let object = match needs.scope {
+            ScopeFrom::Platform => return false,
+            ScopeFrom::Organization => "/{org}",
+            ScopeFrom::Folder => "/{folder}",
+            ScopeFrom::Project => "/{project}",
+            ScopeFrom::Operation => "/{id}",
+        };
+        r.verb == Verb::Post && r.path.ends_with(object) && needs.methods.is_empty()
+    }
+
+    /// The table has no `POST` on an organization, a folder, a project or an operation yet: what
+    /// [`lacks_methods`] refuses, on routes made here.
+    #[test]
+    fn a_post_on_a_scope_s_own_object_lists_its_methods() {
+        const MOVE: Permission = Permission::ComputeInstancesUpdate;
+        const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
+        let lacks = |verb, path, access| {
+            lacks_methods(&Route {
+                verb,
+                path,
+                group: Group::Writes,
+                access,
+            })
+        };
+        let organization = Access::needs(ScopeFrom::Organization, MOVE);
+        let folder = Access::needs(ScopeFrom::Folder, MOVE);
+        let project = Access::project(MOVE);
+        assert!(lacks(Verb::Post, "/v1/orgs/{org}", organization));
+        assert!(lacks(Verb::Post, "/v1/orgs/{org}/folders/{folder}", folder));
+        assert!(lacks(Verb::Post, PROJECT, project));
+        assert!(lacks(
+            Verb::Post,
+            "/v1/operations/{id}",
+            Access::operation(MOVE)
+        ));
+        let listed = project.with_methods(&[(":move", MOVE)]);
+        assert!(!lacks(Verb::Post, PROJECT, listed));
+        // Another verb, and a create in one of the object's collections, have no custom method.
+        assert!(!lacks(Verb::Patch, PROJECT, project));
+        assert!(!lacks(Verb::Post, "/v1/orgs/{org}/projects", organization));
+    }
+
+    /// A tenant's token will be taken on a project's routes only: an organization's and a folder's
+    /// take the administrator's key alone until it is decided otherwise.
+    #[test]
+    fn the_credential_of_each_scope_known_answer() {
+        for (scope, want) in [
+            (ScopeFrom::Platform, Credential::Administrator),
+            (ScopeFrom::Organization, Credential::Administrator),
+            (ScopeFrom::Folder, Credential::Administrator),
+            (ScopeFrom::Operation, Credential::Administrator),
+            (ScopeFrom::Project, Credential::TenantOrAdministrator),
+        ] {
+            let route = Route {
+                verb: Verb::Get,
+                path: "/v1/x",
+                group: Group::Reads,
+                access: Access::needs(scope, Permission::ComputeInstancesGet),
+            };
+            assert_eq!(route.credential(), want, "{scope:?}");
+        }
+    }
+
     /// N1 (#554): every route says what it asks of its caller. The routes that ask for no
     /// permission are named here, one by one. The scope each other one declares is the one its path
     /// is under, its path has the parameters that scope is read from, and the custom methods of a
@@ -1254,10 +1337,88 @@ mod tests {
             }
             // A path without the parameters its scope is read from gives no scope.
             assert_eq!(needs.of(&[]).is_none(), want != Scope::Platform, "{r:?}");
+            assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
         let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
+    }
+
+    /// A custom method's suffix is in the path's last parameter, which can be the one its scope is
+    /// read from: the scope is the object's, never one named with the suffix, and the permission is
+    /// the method's. Only the last parameter is cut, once, and only a method of the route: anything
+    /// else stays in the name, for the handler to refuse.
+    #[test]
+    fn a_custom_method_is_not_part_of_its_scope() {
+        const GET: Permission = Permission::ComputeInstancesGet;
+        const MOVE: Permission = Permission::ComputeInstancesUpdate;
+        let of = |scope, path: &[(&str, &str)]| {
+            let needs = Needs {
+                scope,
+                permission: GET,
+                methods: &[(":move", MOVE)],
+            };
+            let params: Vec<_> = path
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            needs.of(&params).map(|(p, s)| (p, s.to_string()))
+        };
+        use ScopeFrom::{Folder, Operation, Organization, Project};
+        for (scope, last, permission, want) in [
+            (Organization, ("org", "acme"), GET, "orgs/acme"),
+            (Organization, ("org", "acme:move"), MOVE, "orgs/acme"),
+            (
+                Folder,
+                ("folder", "eng:move"),
+                MOVE,
+                "orgs/acme/folders/eng",
+            ),
+            (Project, ("project", "web"), GET, "orgs/acme/projects/web"),
+            (
+                Project,
+                ("project", "web:move"),
+                MOVE,
+                "orgs/acme/projects/web",
+            ),
+            (
+                Project,
+                ("project", "web:other"),
+                GET,
+                "orgs/acme/projects/web:other",
+            ),
+            (
+                Project,
+                ("project", "web:move:move"),
+                MOVE,
+                "orgs/acme/projects/web:move",
+            ),
+            (Operation, ("id", "7:move"), MOVE, "operations/7"),
+        ] {
+            let path = [("org", "acme"), last];
+            let path = if last.0 == "org" {
+                &path[1..]
+            } else {
+                &path[..]
+            };
+            assert_eq!(
+                of(scope, path),
+                Some((permission, want.to_owned())),
+                "{path:?}"
+            );
+        }
+        // The scope is read from a parameter before the last: it is not cut.
+        let path = [
+            ("org", "acme"),
+            ("project", "web:move"),
+            ("instance", "vm:move"),
+        ];
+        let want = "orgs/acme/projects/web:move".to_owned();
+        assert_eq!(of(Project, &path), Some((MOVE, want)));
+        // A path without the parameters its scope is read from gives no scope.
+        assert_eq!(of(Organization, &[("folder", "eng")]), None);
+        assert_eq!(of(Folder, &[("org", "acme")]), None);
+        assert_eq!(of(Folder, &[("folder", "eng")]), None);
     }
 
     /// The routes and what each asks, all of them: the method, the path (a custom method's own
