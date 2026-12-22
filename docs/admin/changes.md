@@ -34,6 +34,9 @@ node; without them no update can be made.
 - **Make the organization and the project of every `ORG/PROJECT` you already use**, with the same names: what is in them
   stays as it is. This version still creates instances, volumes, images and networks in a project that nobody made; a
   later one refuses it.
+- **An `ORG` named `default`, `platform`, `system` or `torngat` cannot be made**: these names are reserved. If you use one,
+  move to another name before that later version: see [After an
+  update](organizations.md#after-an-update).
 - Nothing can be deleted yet, and there are no folders yet.
 
 ## The log names the administrator key that changed a node

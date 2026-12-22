@@ -427,8 +427,6 @@ async fn cli_against_the_api() {
     }
 }
 
-/// With no option, the client is set up for the controller itself: its loopback listener, over
-/// TLS, verified against the node's own copy of the cluster CA.
 /// Organizations and projects are made, listed, shown and changed; a create sent again with its
 /// request id answers the same organization, and a change keeps the text that was not given.
 #[tokio::test(flavor = "multi_thread")]
@@ -496,6 +494,8 @@ async fn organizations_and_projects_against_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
+/// With no option, the client is set up for the controller itself: its loopback listener, over
+/// TLS, verified against the node's own copy of the cluster CA.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_defaults_are_the_controllers_own_listener_and_ca() {
     let e = Env::new().await;

@@ -30,8 +30,8 @@ use uuid::Uuid;
 
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, invalid, new_object, retry_wait};
 use crate::handlers::{
-    DEFAULT_PAGE, ListQuery, ListResponse, body, decode, list, name, project_scope, query,
-    store_key,
+    DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
+    project_scope, query, store_key,
 };
 use crate::revision::etag;
 use crate::{ApiError, AppState};
@@ -101,6 +101,15 @@ fn decode_state(of: &Scope, v: &Versioned) -> Result<StateKey, ApiError> {
         _ => TenancyKind::Organization,
     };
     StateKey::decode(kind, &v.value).map_err(|e| unreadable(&path(of), e))
+}
+
+/// The record of `of`. Why it does not decode is not said, as that may quote its texts.
+fn decode_record<S, So>(st: &AppState, of: &Scope, v: Versioned) -> Result<Object<S, So>, ApiError>
+where
+    S: DeserializeOwned,
+    So: DeserializeOwned + Default,
+{
+    decode(st, v).map_err(|_| unreadable(&path(of), "its record does not decode"))
 }
 
 /// An organization or a project that is not being deleted, as this request found it: the condition
@@ -228,7 +237,7 @@ where
         (None, None) => Ok(None),
         (None, Some(s)) if matches!(s.state, Life::Gone(_)) => Ok(None),
         (Some(record), Some(s)) => {
-            let obj: Object<S, So> = decode(st, record)?;
+            let obj: Object<S, So> = decode_record(st, of, record)?;
             if obj.metadata.uid != s.uid {
                 return Err(unreadable(&path(of), "its state is another object's"));
             }
@@ -268,39 +277,47 @@ where
     let mut after = token
         .map(|t| name("page_token", t).and_then(|n| state_key(&of(&n))))
         .transpose()?;
-    let read: Json<ListResponse<Object<S, So>>> =
-        list(st, q, &kind.prefix(scope)?, |n| kind.key(scope, n)).await?;
-    let mut page = read.0;
-    let Some(last) = page.items.last() else {
-        return Ok(Json(page));
+    let (records, next_page_token) =
+        page(st, q, &kind.prefix(scope)?, |n| kind.key(scope, n)).await?;
+    let mut read = Vec::with_capacity(records.len());
+    for (key, v) in records {
+        let of = of(&name(kind.segment, last_segment(&key))?);
+        let obj: Object<S, So> = decode_record(st, &of, v)?;
+        read.push((state_key(&of)?, of, obj));
+    }
+    let mut items = Vec::with_capacity(read.len());
+    let Some((last, ..)) = read.last() else {
+        return Ok(Json(ListResponse {
+            items,
+            next_page_token,
+        }));
     };
-    let last = state_key(&of(&last.metadata.name))?;
     // More state keys than records: a gone organization keeps its own.
     let prefix = Prefix::new("tenancy", state_segments(kind, scope))
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let size = page.items.len().max(DEFAULT_PAGE);
+    let size = read.len().max(DEFAULT_PAGE);
     let mut states: HashMap<Key, Versioned> = HashMap::new();
     loop {
         let rows = st.seam.list(&prefix, after.as_ref(), size).await?;
         after = rows.last().map(|(k, _)| k.clone());
-        let more = rows.len() == size && after.as_ref().is_some_and(|k| *k < last);
+        let more = rows.len() == size && after.as_ref().is_some_and(|k| k < last);
         states.extend(rows);
         if !more {
             break;
         }
     }
-    let mut items = Vec::with_capacity(page.items.len());
-    for obj in page.items {
-        let of = of(&obj.metadata.name);
-        let state = states.get(&state_key(&of)?);
+    for (key, of, obj) in read {
+        let state = states.get(&key);
         let state = state.map(|v| decode_state(&of, v)).transpose()?;
         items.extend(match state {
             Some(s) if s.uid == obj.metadata.uid => shown(obj, s.state),
             _ => load(st, &of).await?,
         });
     }
-    page.items = items;
-    Ok(Json(page))
+    Ok(Json(ListResponse {
+        items,
+        next_page_token,
+    }))
 }
 
 /// The write of the new object `of`: its record and its state key, where neither is.
@@ -323,16 +340,39 @@ fn write_of_new<S: Serialize, So: Serialize>(
     Ok((absent.into(), puts))
 }
 
-/// The answer to the create that wrote `obj` at `revision`, logged.
-fn created<S, So: Phased>(
-    st: &AppState,
+/// Logs a write of `of`, whose object has `uid`, once the store answered: made, or not known to be
+/// (it may still be made). One that the store refused changed nothing and logs nothing. `change`:
+/// "created" or "changed".
+fn log_write(
     by: &Principal,
     of: &Scope,
+    uid: Uuid,
+    change: &'static str,
+    done: &Result<u64, StoreError>,
+) {
+    let (object, by_name) = (path(of), by.name());
+    match done {
+        Ok(_) => tracing::info!(%object, %uid, %by_name, "tenancy object {change}"),
+        Err(
+            StoreError::ConditionFailed { .. }
+            | StoreError::PreconditionFailed { .. }
+            | StoreError::ValueTooLarge
+            | StoreError::InvalidTransaction(_)
+            | StoreError::TransactionTooLarge
+            | StoreError::Refused(_),
+        ) => {}
+        // Any other, `NotLeader` too: a leader that lost its place may have proposed the write.
+        Err(_) => tracing::warn!(%object, %uid, %by_name,
+            "tenancy object not known to be {change}"),
+    }
+}
+
+/// The answer to the create that wrote `obj` at `revision`.
+fn created<S, So: Phased>(
+    st: &AppState,
     mut obj: Object<S, So>,
     revision: u64,
 ) -> Json<Object<S, So>> {
-    tracing::info!(object = %path(of), uid = %obj.metadata.uid, by_name = %by.name(),
-        "tenancy object created");
     obj.metadata.etag = Some(etag(st.cluster, revision));
     obj.status.set_phase(TenancyPhase::Active);
     Json(obj)
@@ -383,10 +423,7 @@ where
         };
         let put = Operation::Put { key, value };
         let done = transact_within(st, within.clone(), vec![read], vec![put]).await?;
-        if done.is_ok() {
-            tracing::info!(object = %path(of), uid = %within.uid, by_name = %by.name(),
-                "tenancy object changed");
-        }
+        log_write(by, of, within.uid, "changed", &done);
         Ok(done.map_err(|e| match e {
             StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
                 current: failed.first().and_then(|f| f.current),
@@ -394,20 +431,26 @@ where
             e => e,
         }))
     };
-    // The record is read after the state key: one that is not there, or another object's, was
-    // deleted since, or made again, unless the two do not agree.
-    let check = async |old: Object<S, So>, new: S| {
-        if old.metadata.uid != within.uid {
-            find::<S, So>(st, of).await?;
-            return Err(changed(of));
+    let read = |v| {
+        let old: Object<S, So> = decode_record(st, of, v)?;
+        if old.metadata.uid == within.uid {
+            Ok(old)
+        } else {
+            Err(changed(of))
         }
-        check(old, new).await
     };
-    let done = kind.update_writing(st, &scope, n, upd, check, write).await;
+    let done = kind
+        .update_writing(st, (&scope, n), upd, read, check, write)
+        .await;
     let Json(mut obj) = match done {
-        Err(ApiError::NotFound(_)) => {
+        // The record is read after the state key: one that is not there, or another object's, was
+        // deleted since, or made again, unless the two do not agree.
+        Err(e @ (ApiError::NotFound(_) | ApiError::Aborted(_))) => {
             find::<S, So>(st, of).await?;
-            return Err(changed(of));
+            return Err(match e {
+                ApiError::NotFound(_) => changed(of),
+                e => e,
+            });
         }
         done => done?,
     };
@@ -490,6 +533,18 @@ pub async fn create_organization(
     validate_organization_name(&n)?;
     let input = body(b)?;
     input.spec.validate()?;
+    in_own_task(async move { create_organization_as(&st, &by, n, input, q.request_id).await }).await
+}
+
+/// The rest of [`create_organization`], in a task of its own: a write is logged also when its
+/// client goes away meanwhile. As the three other writes here.
+async fn create_organization_as(
+    st: &AppState,
+    by: &Principal,
+    n: Name,
+    input: Input<OrganizationSpec>,
+    request_id: Option<Uuid>,
+) -> Result<Json<Organization>, ApiError> {
     let of = Scope::Organization { org: n.clone() };
     let uid = Uuid::now_v7();
     let status = OrganizationStatus::default();
@@ -498,8 +553,7 @@ pub async fn create_organization(
     let (mut conditions, mut writes) = write_of_new(&of, &obj)?;
     // The record of the request id in the same write: there is no organization without it, nor it
     // without its organization. Organizations are the platform's, and so are these ids.
-    let request = q
-        .request_id
+    let request = request_id
         .map(|id| {
             let id = id.hyphenated().to_string();
             store_key("tenancy", &["requests", "organizations", &id])
@@ -516,15 +570,17 @@ pub async fn create_organization(
             })?,
         });
     }
-    match st.seam.transact(Transaction::new(conditions, writes)).await {
-        Ok(revision) => Ok(created(&st, &by, &of, obj, revision)),
+    let done = st.seam.transact(Transaction::new(conditions, writes)).await;
+    log_write(by, &of, uid, "created", &done);
+    match done {
+        Ok(revision) => Ok(created(st, obj, revision)),
         Err(StoreError::ConditionFailed { .. }) => {
             if let Some(key) = &request
-                && let Some(made) = repeated(&st, key, &of, &n).await?
+                && let Some(made) = repeated(st, key, &of, &n).await?
             {
                 return Ok(made);
             }
-            Err(taken::<OrganizationSpec, OrganizationStatus>(&st, &of).await?)
+            Err(taken::<OrganizationSpec, OrganizationStatus>(st, &of).await?)
         }
         Err(e) => Err(e.into()),
     }
@@ -554,7 +610,11 @@ pub async fn update_organization(
     let within = organization(&org)?;
     let upd = body(b)?;
     let check = async |_: Organization, new: OrganizationSpec| Ok(new.validate()?);
-    update(&st, &by, resolve(&st, &within).await?, upd, check).await
+    in_own_task(async move {
+        let within = resolve(&st, &within).await?;
+        update(&st, &by, within, upd, check).await
+    })
+    .await
 }
 
 // ---------- projects ----------
@@ -580,8 +640,11 @@ pub async fn create_project(
             "parent: there are no folders yet, a project is made directly under its organization",
         ));
     }
-    let within = resolve(&st, &Scope::Organization { org: org.clone() }).await?;
-    create_project_in(&st, &by, within, (org, n), input).await
+    in_own_task(async move {
+        let within = resolve(&st, &Scope::Organization { org: org.clone() }).await?;
+        create_project_in(&st, &by, within, (org, n), input).await
+    })
+    .await
 }
 
 /// The rest of [`create_project`], in its organization as resolved.
@@ -596,8 +659,10 @@ async fn create_project_in(
     let of = Scope::Project { org, project };
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
     let (conditions, writes) = write_of_new(&of, &obj)?;
-    match transact_within(st, within, conditions, writes).await? {
-        Ok(revision) => Ok(created(st, by, &of, obj, revision)),
+    let done = transact_within(st, within, conditions, writes).await?;
+    log_write(by, &of, obj.metadata.uid, "created", &done);
+    match done {
+        Ok(revision) => Ok(created(st, obj, revision)),
         Err(StoreError::ConditionFailed { .. }) => {
             Err(taken::<ProjectSpec, ProjectStatus>(st, &of).await?)
         }
@@ -652,7 +717,11 @@ pub async fn update_project(
         }
         Ok(())
     };
-    update(&st, &by, resolve(&st, &of).await?, upd, check).await
+    in_own_task(async move {
+        let within = resolve(&st, &of).await?;
+        update(&st, &by, within, upd, check).await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -728,7 +797,17 @@ mod race_tests {
             Meanwhile::Nothing => return,
             Meanwhile::PutBack => state(uid, Life::Active),
             Meanwhile::DeleteBegan => state(uid, Life::Deleting(at)),
-            Meanwhile::MadeAgain => state(Uuid::now_v7(), Life::Active),
+            Meanwhile::MadeAgain => {
+                let (kind, scope, n) = record_of(of).unwrap();
+                let key = kind.key(&scope, n).unwrap();
+                let v = st.seam.get(&key).await.unwrap().unwrap();
+                let mut again: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
+                let uid = Uuid::now_v7();
+                again["metadata"]["uid"] = json!(uid);
+                let again = again.to_string().into_bytes();
+                st.seam.put(key, again, Precondition::None).await.unwrap();
+                state(uid, Life::Active)
+            }
             Meanwhile::Unreadable => br#"{"v":2}"#.to_vec(),
             Meanwhile::Deleted => {
                 let (kind, scope, n) = record_of(of).unwrap();

@@ -400,6 +400,29 @@ where
     S: serde::de::DeserializeOwned,
     So: serde::de::DeserializeOwned + Default,
 {
+    let (rows, next_page_token) = page(st, q, prefix, key).await?;
+    let items = rows
+        .into_iter()
+        .map(|(_, v)| decode(st, v))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(ListResponse {
+        items,
+        next_page_token,
+    }))
+}
+
+/// The name of the object at `key`.
+pub(crate) fn last_segment(key: &Key) -> &str {
+    key.as_str().rsplit('/').next().unwrap_or_default()
+}
+
+/// What [`list`] reads, not decoded: the page's keys and values, and the next page's token.
+pub(crate) async fn page(
+    st: &AppState,
+    q: ListQuery,
+    prefix: &Prefix,
+    key: impl Fn(&Name) -> Result<Key, ApiError>,
+) -> Result<(Vec<(Key, Versioned)>, Option<String>), ApiError> {
     let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     // The page token is the last returned name; it is validated like any name.
     let after = q
@@ -409,19 +432,9 @@ where
         .transpose()?;
     let rows = st.seam.list(prefix, after.as_ref(), size).await?;
     let next_page_token = (rows.len() == size)
-        .then(|| {
-            rows.last()
-                .map(|(k, _)| k.as_str().rsplit('/').next().unwrap_or_default().to_owned())
-        })
+        .then(|| rows.last().map(|(k, _)| last_segment(k).to_owned()))
         .flatten();
-    let items = rows
-        .into_iter()
-        .map(|(_, v)| decode(st, v))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(ListResponse {
-        items,
-        next_page_token,
-    }))
+    Ok((rows, next_page_token))
 }
 
 /// Client-writable fields for update. `etag`, if given, must match (AIP-154).
@@ -823,8 +836,9 @@ pub async fn update_node(
             Some(change) => role_write(&st, key, value, rev, change).await,
         }
     };
+    let read = |v| decode(&st, v);
     let Json(mut node) = NODES
-        .update_writing(&st, &Scope::Platform, &n, upd, check, write)
+        .update_writing(&st, (&Scope::Platform, &n), upd, read, check, write)
         .await?;
     // As written (`write` dropped the same entries).
     node.spec.drop_unheld_placements();

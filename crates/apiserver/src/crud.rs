@@ -350,20 +350,23 @@ impl Kind {
         let put = async |key: Key, value: Vec<u8>, rev: u64| {
             Ok(st.seam.put(key, value, Precondition::Revision(rev)).await)
         };
-        self.update_writing(st, scope, n, upd, check, put).await
+        let read = |v| decode(st, v);
+        self.update_writing(st, (scope, n), upd, read, check, put)
+            .await
     }
 
-    /// [`Kind::update`], whose write is `write`: given the key, the new value and the revision
-    /// read, it writes the value only if the key is still at that revision (a compare-and-swap,
-    /// or a store transaction with that condition among others), and answers what the store
-    /// answered, `PreconditionFailed` for "changed: read again" (tried again as the plain write
-    /// is), or an error that is the request's answer.
+    /// [`Kind::update`] with its own read and write. `read` decodes the value found, on every
+    /// attempt, and may refuse it, before anything is answered from it. `write`, given the key, the
+    /// new value and the revision read, writes the value only if the key is still at that revision
+    /// (a compare-and-swap, or a store transaction with that condition among others), and answers
+    /// what the store answered, `PreconditionFailed` for "changed: read again" (tried again as the
+    /// plain write is), or an error that is the request's answer.
     pub(crate) async fn update_writing<S, So, F, W>(
         &self,
         st: &AppState,
-        scope: &Scope,
-        n: &Name,
+        (scope, n): (&Scope, &Name),
         upd: Update<S>,
+        read: impl Fn(Versioned) -> Result<Object<S, So>, ApiError>,
         check: impl Fn(Object<S, So>, S) -> F,
         write: impl Fn(Key, Vec<u8>, u64) -> W,
     ) -> Result<Json<Object<S, So>>, ApiError>
@@ -381,7 +384,7 @@ impl Kind {
             let cur = self.find(st, scope, n).await?;
             check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
             let rev = cur.revision;
-            let old: Object<S, So> = decode(st, cur)?;
+            let old = read(cur)?;
             let seen = first.get_or_insert_with(|| (old.spec.clone(), old.metadata.labels.clone()));
             if (&seen.0, &seen.1) != (&old.spec, &old.metadata.labels) {
                 return Err(ApiError::Aborted("the object changed; retry".into()));

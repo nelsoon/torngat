@@ -458,7 +458,7 @@ async fn an_unreadable_state_is_never_a_free_name() {
     let id = uuid::Uuid::now_v7();
     let new_org = format!("{ORGS}?organization_id=acme&request_id={id}");
     let new_web = format!("{PROJECTS}?project_id=web");
-    e.post(&new_org).await;
+    let org = e.post(&new_org).await;
     e.post(&new_web).await;
     let unavailable = async |calls: &[(&str, &str)]| {
         let before = e.stored().await;
@@ -475,6 +475,22 @@ async fn an_unreadable_state_is_never_a_free_name() {
     let changes_web = [("PATCH", WEB), ("POST", new_web.as_str())];
     e.put(&web, format!(r#"{{"v":1,"uid":"{other}"}}"#)).await;
     unavailable(&[of_web, [("PATCH", WEB); 2]].concat()).await;
+    // Whatever the change is, also one that writes nothing.
+    let before = e.stored().await;
+    let mut taken = Vec::new();
+    for body in [
+        json!({"labels": {"a": "b"}}),
+        json!({"spec": {}}),
+        json!({}),
+        json!({"etag": org["metadata"]["etag"], "spec": {}}),
+    ] {
+        let (s, v) = e.call("PATCH", WEB, Some(body.clone())).await;
+        if s != 503 {
+            taken.push(format!("{body}: {s} {v}"));
+        }
+    }
+    assert_eq!(taken, Vec::<String>::new());
+    assert_eq!(e.stored().await, before);
     let key = Key::new("tenancy", web).unwrap();
     e.store.delete(key, Precondition::None).await.unwrap();
     // A change resolves the state key first: none is `404`, which writes nothing either.

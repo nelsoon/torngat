@@ -91,6 +91,14 @@ Instances, volumes, images and networks made before this version are in projects
 keep working. For each `ORG/PROJECT` you use, make the organization, then the project, with the same names. This changes
 nothing in what is already there, and `torngat --project ORG/PROJECT instance list` lists it as before.
 
+If the `ORG` you use is `default`, `platform`, `system` or `torngat`, it cannot be made: these names are reserved. What is
+under it keeps working, and can still be listed, stopped and deleted, but a later version creates nothing new there. Nothing
+can be moved to another organization, so:
+
+1. Make an organization with another name, and its projects.
+2. Create the networks, images, volumes and instances again there, and copy the data from inside the instances.
+3. Delete the old ones.
+
 ## After a restore
 
 A [backup](backup.md) holds the organizations and projects of the moment it was made. After a restore, one that was made
