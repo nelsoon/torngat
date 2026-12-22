@@ -3432,10 +3432,10 @@ pub(crate) mod tests {
         assert!(!uploads.exists() && !d.join(MEMBER_DIR).exists());
         // Left alone there, by a wipe of the earlier release.
         std::fs::create_dir(&uploads).unwrap();
-        assert_eq!(wipe(d).unwrap(), [uploads.clone()]);
+        assert_eq!(wipe(d).unwrap(), std::slice::from_ref(&uploads));
         // A link in its place.
         symlink(elsewhere.path(), &uploads).unwrap();
-        assert_eq!(wipe(d).unwrap(), [uploads.clone()]);
+        assert_eq!(wipe(d).unwrap(), std::slice::from_ref(&uploads));
         assert!(uploads.symlink_metadata().is_err());
         assert_eq!(std::fs::read(&kept).unwrap(), b"x");
     }
