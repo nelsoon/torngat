@@ -848,7 +848,7 @@ instance's link cleared (one transaction).
   provider's key set and its ID tokens, with no I/O and the time as an argument. A token goes through
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
-  how such a key is read): ES256 and RS256; ML-DSA is to follow as rows. Nothing uses the crate yet.
+  how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.

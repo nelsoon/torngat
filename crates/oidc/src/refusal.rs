@@ -45,6 +45,8 @@ pub enum Refusal {
     UnknownKey,
     #[error("the token's algorithm is not its key's")]
     KeyAlgorithm,
+    /// Also from `Unverified::parse`, before any provider is matched: a signature of another length
+    /// than its algorithm's.
     #[error("the token's signature does not hold")]
     Signature,
 
