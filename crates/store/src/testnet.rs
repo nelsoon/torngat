@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use openraft::alias::{SnapshotOf, VoteOf};
+use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::RPCOption;
 use openraft::network::v2::RaftNetworkV2;
@@ -16,6 +17,7 @@ use openraft::raft::{
 };
 use openraft::{OptionalSend, RaftNetworkFactory};
 
+use crate::recover::LogPosition;
 use crate::types::{Node, NodeId, Raft, SnapshotData, TypeConfig};
 
 type RpcError = openraft::errors::RPCError<TypeConfig>;
@@ -71,6 +73,9 @@ struct Inner {
     refused: BTreeMap<NodeId, u64>,
     /// Vote and pre-vote requests delivered, by sender.
     votes: BTreeMap<NodeId, u64>,
+    /// Snapshots handed to a node that had not committed up to them, by the last entry each
+    /// covers ([`TestNet::sent_snapshot`]).
+    snapshots: BTreeSet<(NodeId, LogPosition)>,
 }
 
 /// Shared routing table. Clone it into every node's network factory.
@@ -178,6 +183,13 @@ impl TestNet {
     /// another node's term.
     pub fn votes_delivered(&self, from: NodeId) -> u64 {
         self.lock().votes.get(&from).copied().unwrap_or(0)
+    }
+
+    /// Whether a leader's snapshot whose last entry is `last` was handed to `to` while `to` had
+    /// not committed that entry: only then does openraft install it (it ignores one at or below
+    /// its committed log).
+    pub fn sent_snapshot(&self, to: NodeId, last: LogPosition) -> bool {
+        self.lock().snapshots.contains(&(to, last))
     }
 
     /// Sends a vote or pre-vote request: [`Self::request`], counted once delivered.
@@ -375,6 +387,14 @@ impl RaftNetworkV2<TypeConfig> for Conn {
         _o: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
         let raft = self.net.request(self.from, self.to).await?;
+        // Metrics lag at most behind the commit, so no snapshot that is installed is missed.
+        let committed = raft.metrics().borrow_watched().local_committed;
+        if let Some(last) = &snapshot.meta.last_log_id
+            && committed.as_ref() < Some(last)
+        {
+            let sent = (self.to, LogPosition::from(last));
+            self.net.lock().snapshots.insert(sent);
+        }
         let res = raft
             .install_full_snapshot(vote, snapshot)
             .await
