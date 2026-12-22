@@ -26,6 +26,12 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A volume type that an instance waits for is not deleted
+
+- Deleting a volume type is refused with `400 FAILED_PRECONDITION` while an instance names it for its boot disk, also one
+  whose volume is not made yet because its image is still being imported. The message names one such instance. Before, the
+  type could be deleted then, and the instance stayed without a boot disk.
+
 ## Nothing is created in a project that does not exist (breaking)
 
 - Creating an instance, a volume, an image or a network in a project that nobody made is refused with `404 NOT_FOUND`,

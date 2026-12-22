@@ -1,25 +1,28 @@
 //! Storage pools and volume types (operator API), and volumes (tenant API).
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use torngat_api::compute::Instance;
 use torngat_api::image::Image;
 use torngat_api::storage::{
     StorageError, StoragePool, StoragePoolSpec, StoragePoolStatus, Volume, VolumePhase, VolumeSpec,
     VolumeType, VolumeTypeSpec,
 };
 use torngat_api::{Name, Object, Scope};
-use torngat_store::{Key, Precondition, StoreError};
+use torngat_store::{Key, Precondition, Prefix, StoreError};
 use uuid::Uuid;
 
 use crate::creates::{NotMade, RequestId};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, project_scope, query,
+    resource_path,
 };
 use crate::tenancy::{Resolved, resolve};
 use crate::{ApiError, AppState};
@@ -248,18 +251,38 @@ pub async fn delete_type(
     let cur = TYPES
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
         .await?;
-    // Looks at every volume: rare, and for operators only. A volume created meanwhile keeps the name
-    // of a missing type and is not placed.
-    if any(&st, &VOLUMES.all()?, |v: &Volume| v.spec.volume_type == n).await? {
+    // Looks at every instance, image and volume: rare, and for operators only. What is created
+    // meanwhile keeps the name of a missing type, and its volume is not placed (#623).
+    //
+    // Instances and images before the volumes: their volumes may not be made yet, and one made
+    // since, also one kept by an instance gone since, is then among the volumes. An instance being
+    // deleted gets no volume any more.
+    let instances = Prefix::new("compute", ["orgs"]);
+    let instances = instances.map_err(|e| ApiError::Internal(e.to_string()))?;
+    let user = OnceLock::new();
+    let boots = |i: &Instance| {
+        let (m, boot) = (&i.metadata, i.spec.boot_disk.as_ref());
+        m.delete_time.is_none()
+            && boot.is_some_and(|b| b.volume_type == n)
+            && user
+                .set(resource_path(&m.scope, "instances", &m.name))
+                .is_ok()
+    };
+    any(&st, &instances, boots).await?;
+    if let Some(user) = user.into_inner() {
         return Err(ApiError::FailedPrecondition(format!(
-            "{n} is used by volumes"
+            "{n} is used by the boot disk of {user}"
         )));
     }
-    // Their volumes may not be made yet.
     let images = crate::images::IMAGES.all()?;
     if any(&st, &images, |i: &Image| i.spec.volume_type == n).await? {
         return Err(ApiError::FailedPrecondition(format!(
             "{n} is used by images"
+        )));
+    }
+    if any(&st, &VOLUMES.all()?, |v: &Volume| v.spec.volume_type == n).await? {
+        return Err(ApiError::FailedPrecondition(format!(
+            "{n} is used by volumes"
         )));
     }
     TYPES.delete(&st, &Scope::Platform, &n, cur.revision).await

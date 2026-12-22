@@ -92,8 +92,9 @@ POST /v1/platform/volumeTypes?volume_type_id=fast
 
 - `source` is the name of the volume group or pool: lowercase letters, digits, `-` and `_`.
 - The node, driver and source of a pool cannot change. `"unschedulable": true` stops new volumes.
-- A pool that holds volumes or is in a type, and a type that volumes use, cannot be deleted. A pool holds at most 1024
-  volumes.
+- A pool that holds volumes or is in a type cannot be deleted. A pool holds at most 1024 volumes.
+- A type cannot be deleted while a volume, an image or an instance's boot disk uses it, also a boot disk that is not made
+  yet because its image is still being imported. The answer then names one such instance.
 - Space is never promised twice: a volume takes its full size from the pool, plus 16 MiB for encryption.
 - Deleting a pool waits until its node removed its mark from the storage, and until no volume type lists it. If the node is lost,
   or no longer sees the volume group (its disks missing), the pool stays in deletion: there is no way to force it yet.
