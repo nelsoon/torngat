@@ -133,7 +133,7 @@ pub(crate) struct Kind {
 }
 
 impl Kind {
-    fn segments<'a>(&self, scope: &'a Scope) -> Vec<&'a str> {
+    pub(crate) fn segments<'a>(&self, scope: &'a Scope) -> Vec<&'a str> {
         // The platform keyspace holds platform objects only.
         match scope {
             Scope::Platform => vec![self.segment],
@@ -496,7 +496,7 @@ where
 }
 
 /// A new object's first version, from what the client gave, its metadata checked.
-fn new_object<S, So>(
+pub(crate) fn new_object<S, So>(
     (scope, name, uid): (Scope, Name, Uuid),
     input: Input<S>,
     status: So,

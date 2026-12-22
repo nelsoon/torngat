@@ -1,0 +1,176 @@
+use std::fmt::Write as _;
+
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+use torngat_api::Name;
+
+use crate::Cli;
+use crate::common::{
+    NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
+};
+use crate::http::Client;
+use crate::output;
+
+const ORGS_PATH: &str = "/v1/platform/organizations";
+
+/// The texts of an organization or a project.
+#[derive(Args, Debug)]
+pub(crate) struct Texts {
+    /// A name for people, at most 128 bytes: it may change, and need not be unique
+    #[arg(long)]
+    display_name: Option<String>,
+    /// At most 256 bytes
+    #[arg(long)]
+    description: Option<String>,
+}
+
+impl Texts {
+    /// Sets in `spec` the texts that were given.
+    fn set(&self, spec: &mut Value) {
+        for (field, text) in [
+            ("display_name", &self.display_name),
+            ("description", &self.description),
+        ] {
+            if let Some(text) = text {
+                spec[field] = json!(text);
+            }
+        }
+    }
+
+    fn create_body(&self) -> Vec<u8> {
+        let mut spec = json!({});
+        self.set(&mut spec);
+        json!({"spec": spec}).to_string().into_bytes()
+    }
+
+    async fn update(&self, c: &Client, path: &str) -> Result<(), String> {
+        if self.display_name.is_none() && self.description.is_none() {
+            return Err("give --display-name or --description, or both".into());
+        }
+        patch_spec(c, path, |spec| self.set(spec)).await
+    }
+}
+
+/// A UUID as `uuidgen` writes it. Anything else is refused here: it would go in an address.
+fn parse_request_id(s: &str) -> Result<String, &'static str> {
+    let shape = s.bytes().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    });
+    if s.len() == 36 && shape {
+        Ok(s.into())
+    } else {
+        Err("not a UUID")
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum OrgCmd {
+    List,
+    #[command(visible_alias = "show")]
+    Get(NameArg),
+    /// Create an organization. Its name never changes and is never given to another one
+    Create {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        #[command(flatten)]
+        texts: Texts,
+        /// A UUID of your own for this create: sent again with the same one, it makes nothing
+        /// twice and answers the organization the first one made
+        #[arg(long, value_parser = parse_request_id)]
+        request_id: Option<String>,
+    },
+    /// Change the display name or the description
+    Update {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        #[command(flatten)]
+        texts: Texts,
+    },
+}
+
+/// `ORG/PROJECT`.
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectName {
+    org: Name,
+    project: Name,
+}
+
+fn parse_project(s: &str) -> Result<ProjectName, &'static str> {
+    let (org, project) = org_and_project(s).ok_or("ORG/PROJECT, with valid names")?;
+    Ok(ProjectName { org, project })
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum ProjectCmd {
+    /// The projects of an organization
+    List {
+        #[arg(long, value_parser = parse_name)]
+        org: Name,
+    },
+    #[command(visible_alias = "show")]
+    Get {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+    },
+    /// Create a project in an organization
+    Create {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        #[command(flatten)]
+        texts: Texts,
+    },
+    /// Change the display name or the description
+    Update {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        #[command(flatten)]
+        texts: Texts,
+    },
+}
+
+async fn show(c: &Client, path: &str) -> Result<(), String> {
+    print_json(&parse(&c.request("GET", path, None).await?)?);
+    Ok(())
+}
+
+pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), String> {
+    match cmd {
+        OrgCmd::List => show_list(c, cli, ORGS_PATH, &output::ORGS).await,
+        OrgCmd::Get(a) => show(c, &format!("{ORGS_PATH}/{}", a.name)).await,
+        OrgCmd::Create {
+            name,
+            texts,
+            request_id,
+        } => {
+            let mut path = format!("{ORGS_PATH}?organization_id={name}");
+            if let Some(id) = request_id {
+                let _ = write!(path, "&request_id={id}");
+            }
+            answer(&c.request("POST", &path, Some(texts.create_body())).await?);
+            Ok(())
+        }
+        OrgCmd::Update { name, texts } => texts.update(c, &format!("/v1/orgs/{name}")).await,
+    }
+}
+
+pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(), String> {
+    let path = |n: &ProjectName| format!("/v1/orgs/{}/projects/{}", n.org, n.project);
+    match cmd {
+        ProjectCmd::List { org } => {
+            let path = format!("/v1/orgs/{org}/projects");
+            show_list(c, cli, &path, &output::ORG_PROJECTS).await
+        }
+        ProjectCmd::Get { name } => show(c, &path(name)).await,
+        ProjectCmd::Create { name, texts } => {
+            let ProjectName { org, project } = name;
+            let path = format!("/v1/orgs/{org}/projects?project_id={project}");
+            answer(&c.request("POST", &path, Some(texts.create_body())).await?);
+            Ok(())
+        }
+        ProjectCmd::Update { name, texts } => texts.update(c, &path(name)).await,
+    }
+}

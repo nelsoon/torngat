@@ -1,0 +1,102 @@
+# Organizations and projects
+
+An **organization** is one tenant of the platform: a customer, a company, a department. A **project** is a place inside
+an organization where instances, volumes, images and networks are. The operator makes the organizations, by hand or
+from a program such as a billing system.
+
+## What does not work yet
+
+- **Nothing can be deleted**: neither an organization nor a project. Choose names with care.
+- **There are no folders** to group projects in. Every project is directly under its organization.
+- **The other creates do not check the project.** An instance, a volume, an image or a network can still be created in a
+  project that nobody made, as before. A later version refuses it: make the organization and the project of what you
+  already have now (see [After an update](#after-an-update)).
+- **There are no accounts for tenants.** Only an administrator's key can use the API, for these objects too.
+
+## Names
+
+Each organization and each project has three things that say which one it is:
+
+| | What it is | Can it change? |
+|---|---|---|
+| Name | short, used in every address and command: `acme`, `acme/web`. Lowercase letters, digits and `-`, starting with a letter, at most 63 characters | never |
+| Display name | a text for people, at most 128 bytes; may be empty. Two organizations can have the same one: it proves nothing | yes |
+| `uid` | given by the platform when the object is made; no other object ever has it | never |
+
+- An organization's name is unique on the platform. It is meant for that organization for ever: once organizations can
+  be deleted, the name of a deleted one is not given to another.
+- A project's name is unique in its organization. Two organizations can each have a project `web`.
+- No organization can be named `platform`, `system`, `torngat` or `default`.
+
+There is also a description, at most 256 bytes, which can change.
+
+## By hand
+
+```sh
+torngat org create acme --display-name "Acme Inc."
+torngat org list
+torngat org show acme
+torngat org update acme --display-name "Acme Group" --description "contract 1042"
+
+torngat project create acme/web --display-name "Website"
+torngat project list --org acme
+torngat project show acme/web
+torngat project update acme/web --description "public site"
+```
+
+`status.phase` is `active`. It is `deleting` while an object is being deleted, which nothing does yet.
+
+## From a program
+
+Make an organization with a **request id**: a UUID that your program makes, and keeps, before it sends the create.
+
+```
+POST /v1/platform/organizations?organization_id=acme&request_id=0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b
+{"spec": {"display_name": "Acme Inc."}}
+```
+
+If the answer does not come, or is `503`, send the same request again, as often as needed. It never makes a second
+organization: it answers the one the first request made, as it is now.
+
+| Answer | Meaning |
+|---|---|
+| `200` | the organization exists, made by this request or by an earlier one with the same request id |
+| `409 ALREADY_EXISTS` | another create took the name: yours made nothing. Choose another name; the request id can be used again |
+| `400 INVALID_ARGUMENT`, "request_id was already used for a different request" | the same request id was sent before with another name: a fault in the program |
+| `404 NOT_FOUND` | the organization this request id made was deleted since |
+| `503 UNAVAILABLE` | not known: send the same request again |
+
+- A request id counts for the name only. If you send it again with another display name, the first one stays: change it
+  with an update.
+- Store the organization's **name and `uid`** (`metadata.uid`). To check later that it is still the same organization, read
+  `GET /v1/platform/organizations/acme` and compare the `uid`.
+- To compare all of them, read `GET /v1/platform/organizations`. A page has 100 organizations, or `page_size` (at most
+  1000); while the answer has a `next_page_token`, ask again with `page_token` set to it.
+- A project's create takes no request id. Sent again after it was made, it answers `409 ALREADY_EXISTS`: read the project.
+
+| Operation | Request |
+|---|---|
+| Create, list | `POST /v1/platform/organizations?organization_id={name}`, `GET /v1/platform/organizations` |
+| Read | `GET /v1/platform/organizations/{name}`, or `GET /v1/orgs/{name}` (the same answer) |
+| Change | `PATCH /v1/orgs/{name}` |
+| Create, list projects | `POST /v1/orgs/{org}/projects?project_id={name}`, `GET /v1/orgs/{org}/projects` |
+| Read, change a project | `GET`, `PATCH /v1/orgs/{org}/projects/{name}` |
+
+A `PATCH` replaces the whole `spec`: read the object, change its `spec`, and send it back with the `metadata.etag` you
+read. A text you leave out becomes empty.
+
+## After an update
+
+Instances, volumes, images and networks made before this version are in projects that are only names in an address. They
+keep working. For each `ORG/PROJECT` you use, make the organization, then the project, with the same names. This changes
+nothing in what is already there, and `torngat --project ORG/PROJECT instance list` lists it as before.
+
+## After a restore
+
+A [backup](backup.md) holds the organizations and projects of the moment it was made. After a restore, one that was made
+since the backup is unknown, and its name is free: another organization could be given it. A display name changed since is the old
+one again. **Before you create any organization after a restore, compare `torngat org list`, names and `uid`s, with your
+billing system or your own list**, and stop the program that creates organizations until you have. An organization that
+is missing can be made again under its name, but has a new `uid`.
+
+A request id from after the backup is forgotten too: sent again, it makes the organization, with a new `uid`.

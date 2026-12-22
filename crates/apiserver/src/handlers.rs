@@ -22,7 +22,7 @@ use crate::crud::{CAS_RETRIES, Kind, Update, retry_wait};
 use crate::revision::{check_etag, etag};
 use crate::{ApiError, AppState};
 
-const DEFAULT_PAGE: usize = 100;
+pub(crate) const DEFAULT_PAGE: usize = 100;
 const MAX_PAGE: usize = 1000;
 
 pub(crate) fn name(kind: &str, s: &str) -> Result<Name, ApiError> {

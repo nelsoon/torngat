@@ -7164,6 +7164,52 @@ async fn adding_and_removing_an_admin_key_logs_the_callers_fingerprint_and_never
     e.store.shutdown().await.unwrap();
 }
 
+/// Every create and change of an organization or a project logs its path with its uid, as another
+/// object can have the path later, and the administrator key's name; never a text of the request.
+/// A repeated create and a refused one changed nothing and log no such line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenancy_change_is_logged_with_its_uid() {
+    let e = env().await;
+    let id = uuid::Uuid::now_v7();
+    let new_org = format!("/v1/platform/organizations?organization_id=acme&request_id={id}");
+    let logs = LogCapture::start();
+    let mut want = Vec::new();
+    for (method, uri, line) in [
+        ("POST", new_org.as_str(), Some("created object=orgs/acme")),
+        ("POST", new_org.as_str(), None),
+        ("PATCH", "/v1/orgs/acme", Some("changed object=orgs/acme")),
+        (
+            "POST",
+            "/v1/orgs/acme/projects?project_id=web",
+            Some("created object=orgs/acme/projects/web"),
+        ),
+        (
+            "PATCH",
+            "/v1/orgs/acme/projects/web",
+            Some("changed object=orgs/acme/projects/web"),
+        ),
+        // The same text again.
+        ("PATCH", "/v1/orgs/acme/projects/web", None),
+    ] {
+        let text = json!({"spec": {"display_name": format!("Secret {method}")}});
+        let (s, v) = call(&e.app, method, uri, Some(text), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let uid = v["metadata"]["uid"].as_str().unwrap();
+        want.extend(line.map(|l| format!("tenancy object {l} uid={uid} by_name=test")));
+    }
+    let again = "/v1/platform/organizations?organization_id=acme";
+    let (s, _) = call(&e.app, "POST", again, Some(json!({"spec": {}})), true).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let text = logs.text();
+    let lines: Vec<_> = text
+        .lines()
+        .filter_map(|l| l.find("tenancy object").map(|at| &l[at..]))
+        .collect();
+    assert_eq!(lines, want);
+    assert!(!text.contains("Secret"), "{text}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// #174, first half: the log lines of a change of a node's target host version, of its role
 /// `compute`, and of the end of a role removal's wait name the administrator key that made it
 /// (`by_name`, its label in the store). The host target's line, which named no key before, gets the

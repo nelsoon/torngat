@@ -1,7 +1,7 @@
 # The command-line client
 
-`torngat` is a small client for the API. It does the main operations on nodes, pools, volume types, volumes,
-instances, images and networks. Anything else is one `torngat api` call away.
+`torngat` is a small client for the API. It does the main operations on nodes, organizations, projects, pools,
+volume types, volumes, instances, images and networks. Anything else is one `torngat api` call away.
 
 ## Install
 
@@ -467,6 +467,28 @@ torngat volume-type delete fast
 
 `--driver` is `lvm` or `zfs`. The pool list shows its capacity; reservations are in `torngat pool get`.
 See [storage](storage.md).
+
+## Organizations and projects
+
+```sh
+torngat org create acme --display-name "Acme Inc." [--description TEXT] [--request-id UUID]
+torngat org list
+torngat org show acme
+torngat org update acme --display-name "Acme Group"
+
+torngat project create acme/web [--display-name TEXT] [--description TEXT]
+torngat project list --org acme
+torngat project show acme/web
+torngat project update acme/web --description "public site"
+```
+
+- A project is written `ORG/PROJECT`. These commands do not use `--project`.
+- `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
+  organization the first one made.
+- `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
+- There is no `delete` yet.
+
+See [organizations and projects](organizations.md).
 
 ## Volumes
 

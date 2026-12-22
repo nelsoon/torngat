@@ -624,6 +624,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "a volume type's or a pool's key (`TYPES`, `POOLS`), from its callers",
     ),
     (
+        "crates/apiserver/src/tenancy.rs",
+        "repeated",
+        "the request record's key, from `create_organization`",
+    ),
+    (
         "crates/controller/src/deletes.rs",
         "finish_one",
         "an instance's key, from the pass's listing",
@@ -705,6 +710,7 @@ const SERVING_READS: &[&str] = &[
     "platform/synchistory",
     "platform/volumetypes",
     "storage",
+    "tenancy",
 ];
 /// What the serving program writes (keys named in its functions that write). Since S2-2: no
 /// `keys/` and no identity (`Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove`).
@@ -732,6 +738,7 @@ const SERVING_WRITES: &[&str] = &[
     "platform/synchistory",
     "platform/volumetypes",
     "storage",
+    "tenancy",
 ];
 /// What the scheduling program reads today.
 const SCHEDULING_READS: &[&str] = &[
@@ -760,7 +767,7 @@ const SCHEDULING_WRITES: &[&str] = &[
 ];
 
 const KEYSPACES: &[&str] = &[
-    "compute", "images", "keys", "network", "ops", "platform", "storage",
+    "compute", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
 ];
 
 /// What a store call does: whether it writes (takes a `Precondition` or a `Transaction`: a
