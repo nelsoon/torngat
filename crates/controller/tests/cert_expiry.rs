@@ -98,6 +98,32 @@ async fn a_stream_ends_once_its_certificate_expires() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The controller's requests to a node (console output, console sessions, boot proofs) end with
+/// its enrollment: its open stream ends at the next re-check (every 5 seconds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requests_stream_ends_once_its_node_is_revoked() {
+    let e = env(Vec::new(), false).await;
+    let cfg = common::node_cfg(&e, "n1", "active").await;
+    let mut client = torngat_agent::connect(&cfg).await.unwrap();
+    let (_answers, rx) = tokio::sync::mpsc::channel(1);
+    let mut requests = client
+        .requests(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let identity = torngat_controller::keys::node_identity(&common::n("n1")).unwrap();
+    e.store
+        .delete(identity, torngat_store::Precondition::None)
+        .await
+        .unwrap();
+    // With room for a loaded machine.
+    let end = tokio::time::timeout(Duration::from_secs(15), requests.message())
+        .await
+        .expect("the stream must end");
+    assert_eq!(end.unwrap_err().code(), tonic::Code::PermissionDenied);
+    e.store.shutdown().await.unwrap();
+}
+
 fn csr_of(cfg: &torngat_agent::AgentConfig) -> Vec<u8> {
     // Other kinds exist only with the `tpm` feature.
     #[allow(irrefutable_let_patterns)]
