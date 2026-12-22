@@ -800,6 +800,13 @@ async fn raw_client(three: &Three, name: &str, id: NodeId, dir: &std::path::Path
         .connect()
         .await
         .unwrap();
+    until_serves(&c).await;
+    c
+}
+
+/// Waits until the member `c` is connected to answers its node's heartbeat: it serves nodes now
+/// (on one that does not lead: its copy is current with the leader).
+async fn until_serves(c: &ControlClient) {
     until("the member serves", Duration::from_secs(20), || {
         let mut c = c.clone();
         async move {
@@ -809,7 +816,6 @@ async fn raw_client(three: &Three, name: &str, id: NodeId, dir: &std::path::Path
         }
     })
     .await;
-    c
 }
 
 /// A `Sync` stream opened on `c`, read up to its `Compared`: the stream and what the node holds.
@@ -1245,22 +1251,25 @@ async fn a_controller_back_as_a_follower_sends_nodes_on() {
     let next = three
         .served_by_leader("n1", &[first], Duration::from_secs(30))
         .await;
-    // Its session there settled: the same stream for 2 s (a stream opened before the new
-    // leader's index serves ends with "retry", and the node opens another).
+    // Its session there settled: one stream, the same for 2 s (a stream opened before the new
+    // leader's index serves ends with "retry", and the node opens another after its wait, which
+    // with the connection can take longer than that: no stream does not count).
     let mut stream = three
         .member(next)
         .ctl
         .links
         .stream_of(common::node_uid("n1"));
     let mut since = Instant::now();
+    let deadline = since + Duration::from_secs(30);
     while since.elapsed() < Duration::from_secs(2) {
+        assert!(Instant::now() < deadline, "no settled stream: {stream:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
         let now = three
             .member(next)
             .ctl
             .links
             .stream_of(common::node_uid("n1"));
-        if now != stream {
+        if now != stream || now.is_none() {
             (stream, since) = (now, Instant::now());
         }
     }
@@ -2103,11 +2112,18 @@ fn applied(three: &Three, id: NodeId, key: &torngat_store::Key) -> bool {
 /// after, and only the confirmation of its leadership stands between that and the key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_pull_cut_by_a_leader_change_gives_nothing() {
-    let three = Three::form().await;
-    // Quiet: nothing written from here on but what the test writes.
-    three.stop_schedulers();
+    let mut three = Three::form().await;
     let dir = TempDir::new().unwrap();
     let old = three.leader_id_but(&[]).await;
+    // The leader's controller on a handle whose write bound is out of this test's reach: with the
+    // store's (10 s), an apply a busy disk held for 3 s past the stall below came after the write
+    // had given up, and the confirmation was never asked (#139).
+    let store = three.member(old).store.clone();
+    three.members.get_mut(&old).unwrap().store =
+        store.with_timeouts(torngat_store::READ_TIMEOUT, Duration::from_secs(60));
+    three.restart(old).await;
+    // Quiet: nothing written from here on but what the test writes.
+    three.stop_schedulers();
     let cfg = three.node("n1", old, dir.path()).await;
     let pool = pool_of(&three, "n1-data", "n1").await;
     let a = volume_in(&three, "a", &pool).await;
@@ -2124,8 +2140,8 @@ async fn a_key_pull_cut_by_a_leader_change_gives_nothing() {
 
     let leader = three.member(old).store.clone();
     // Room for a slow runner to see the write committed and cut the leader. The call outlives the
-    // stall: its write waits for the apply within the store's write bound (10 s), and the node's
-    // HTTP/2 keepalive is answered by the server's transport meanwhile.
+    // stall: its write waits for the apply within its bound (above), and the node's HTTP/2
+    // keepalive is answered by the server's transport meanwhile.
     let released = Instant::now() + Duration::from_secs(7);
     leader.stall_apply_until(released).unwrap();
     let call = tokio::spawn(async move { pull_key(&mut c, "b", b).await });
@@ -2158,7 +2174,7 @@ async fn a_key_pull_cut_by_a_leader_change_gives_nothing() {
     assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
     assert!(
         applied(&three, old, &record),
-        "the write was applied: only the confirmation refused"
+        "the write was applied: only the confirmation refused ({s:?})"
     );
 
     // Tried again, at the next leader: the record made then gives the key.
@@ -4369,7 +4385,9 @@ async fn a_voter_that_shares_no_number_with_the_node_sends_its_stream_to_the_lea
 }
 
 /// What member `id` answers a `Sync` opened by the node of `cfg` speaking `speaks`: its refusal
-/// (the test fails if it serves a stream).
+/// (the test fails if it serves a stream). Asked once the member serves: one that a loaded machine
+/// held up for longer than its copy stays fresh (3 s) refuses every node as not current, before it
+/// looks at the node (#139).
 async fn sync_at(three: &Three, id: NodeId, cfg: &AgentConfig, speaks: Speaks) -> tonic::Status {
     let mut c = torngat_agent::Connector::new(cfg)
         .unwrap()
@@ -4377,6 +4395,7 @@ async fn sync_at(three: &Three, id: NodeId, cfg: &AgentConfig, speaks: Speaks) -
         .connect()
         .await
         .unwrap();
+    until_serves(&c).await;
     let mut synced = torngat_agent::Synced::new();
     synced.set_speaks(speaks);
     async {

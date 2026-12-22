@@ -3889,6 +3889,116 @@ async fn instance_disks() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The record of the boot volume of the instance `vm-1`.
+fn vm_1_boot() -> torngat_store::Key {
+    let segs = ["orgs", "acme", "projects", "web", "volumes", "vm-1-boot"];
+    torngat_store::Key::new("storage", segs).unwrap()
+}
+
+/// #602: `keep` changed and the instance deleted right after, with no disks pass in between (no
+/// leader, or the scheduling program stopped): an instance on no node is removed at once, and its
+/// boot disk goes or stays as the last answered change says, whatever the volume was marked with.
+/// Kept, it has no owner any more, so nothing deletes it; not kept, it is marked to go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_boot_disk_follows_the_last_change_of_keep_when_its_instance_is_deleted() {
+    let e = storage_env().await;
+    let spec = |keep: bool| {
+        json!({"vcpus": 1, "memory_mib": 512,
+               "boot_disk": {"volume_type": "fast", "size_gib": 10, "keep": keep}})
+    };
+    let vkey = vm_1_boot();
+    // As made, and as changed (more than once) before the delete; with an etag or not.
+    for (made, changes, etag) in [
+        (false, vec![true], false),
+        (false, vec![true], true),
+        (true, vec![false], false),
+        (false, vec![true, false, true], false),
+        (true, vec![], false),
+        (false, vec![], false),
+    ] {
+        let what = format!("made with {made}, changed to {changes:?}");
+        let uri = format!("{BASE}?instance_id=vm-1");
+        let body = Some(json!({"spec": spec(made)}));
+        let (s, v) = call(&e.app, "POST", &uri, body, true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let one = format!("{BASE}/vm-1");
+        let (_, vm) = call(&e.app, "GET", &one, None, true).await;
+        let uid = vm["metadata"]["uid"].clone();
+        // The boot volume, as the disks pass made it then.
+        let mut meta = vm["metadata"].clone();
+        meta["name"] = json!("vm-1-boot");
+        meta["uid"] = json!("0193a000-0000-7000-8000-00000000b007");
+        let owner = |with_it: bool| json!({"instance": uid, "delete_with_it": with_it});
+        let volume = json!({"metadata": meta, "spec": {"volume_type": "fast", "size_gib": 10},
+                            "status": {"phase": "ready", "owner": owner(!made)}});
+        e.store
+            .put(
+                vkey.clone(),
+                serde_json::to_vec(&volume).unwrap(),
+                torngat_store::Precondition::None,
+            )
+            .await
+            .unwrap();
+        let mut last = vm;
+        for keep in &changes {
+            let body = Some(json!({"spec": spec(*keep)}));
+            let (s, v) = call(&e.app, "PATCH", &one, body, true).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            last = v;
+        }
+        let uri = match last["metadata"]["etag"].as_str().filter(|_| etag) {
+            Some(tag) => format!("{one}?etag={}", tag.replace('"', "%22")),
+            None => one.clone(),
+        };
+        let (s, op) = call(&e.app, "DELETE", &uri, None, true).await;
+        assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(true)), "{op}");
+        let (s, _) = call(&e.app, "GET", &one, None, true).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+
+        let stored: Value =
+            serde_json::from_slice(&e.store.get(&vkey).await.unwrap().unwrap().value).unwrap();
+        let left = match changes.last().unwrap_or(&made) {
+            true => Value::Null,
+            false => owner(true),
+        };
+        assert_eq!(stored["status"]["owner"], left, "{what}");
+        assert_eq!(stored["metadata"]["uid"], meta["uid"], "{what}");
+        assert_eq!(stored["status"]["phase"], "ready", "{what}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #602: an instance on no node whose boot volume does not decode is not removed: whether that
+/// volume is its own, and is to be kept, cannot be told. Readable again, it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_whose_boot_volume_does_not_decode_is_not_removed() {
+    let e = storage_env().await;
+    let spec = json!({"vcpus": 1, "memory_mib": 512,
+                      "boot_disk": {"volume_type": "fast", "size_gib": 10, "keep": true}});
+    let uri = format!("{BASE}?instance_id=vm-1");
+    let (s, create) = call(&e.app, "POST", &uri, Some(json!({"spec": spec})), true).await;
+    assert_eq!(s, StatusCode::OK, "{create}");
+    let vkey = vm_1_boot();
+    let none = torngat_store::Precondition::None;
+    e.store
+        .put(vkey.clone(), b"not a volume".to_vec(), none)
+        .await
+        .unwrap();
+    let one = format!("{BASE}/vm-1");
+    let (s, v) = call(&e.app, "DELETE", &one, None, true).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    let (s, _) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::OK);
+    // Nothing was done: its create still runs.
+    let create = format!("/v1/operations/{}", create["id"].as_str().unwrap());
+    let (_, c) = call(&e.app, "GET", &create, None, true).await;
+    assert_eq!(c["done"], false, "{c}");
+    e.store.delete(vkey, none).await.unwrap();
+    let (s, v) = call(&e.app, "DELETE", &one, None, true).await;
+    assert_eq!((s, &v["done"]), (StatusCode::OK, &json!(true)), "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn images() {
     let e = storage_env().await;
@@ -4493,6 +4603,50 @@ async fn console_output_needs_a_node() {
     .await;
     let (s, v) = call(&e.app, "GET", &console, None, true).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Console output is asked of the node in the instance's status, whatever the request says, and
+/// the guest's bytes are served as they are, as a type no browser renders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_output_comes_from_the_status_node_and_is_served_as_bytes() {
+    use torngat_apiserver::{ConsoleError, Consoles};
+    const GUEST: &[u8] = b"<script>\x1b[2J\xff";
+    let e = env().await;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let mut state = testing::state(&e.store, e._dir.path());
+    state.consoles = Consoles::new(
+        move |node, _, _| {
+            log.lock().unwrap().push((node.name.to_string(), node.uid));
+            async { Ok(GUEST.to_vec()) }
+        },
+        |_, _, _| async { Err(ConsoleError::Unreachable) },
+    );
+    let app = router(state);
+    for node in ["n1", "n2"] {
+        add_node(&e.store, node).await;
+    }
+    let create = format!("{BASE}?instance_id=vm-1");
+    let (s, v) = call(&app, "POST", &create, Some(json!({"spec": spec()})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let segs = ["orgs", "acme", "projects", "web", "instances", "vm-1"];
+    edit(&e.store, &segs, "compute", |v| {
+        v["status"]["node"] = json!("n1");
+        v["status"]["node_uid"] = json!(uid_of("n1"));
+    })
+    .await;
+    let mut req = Request::get(format!("{BASE}/vm-1/consoleOutput?node=n2"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(testing::admin());
+    let r = app.oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "application/octet-stream");
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(body, GUEST);
+    assert_eq!(*asked.lock().unwrap(), [("n1".to_owned(), uid_of("n1"))]);
     e.store.shutdown().await.unwrap();
 }
 

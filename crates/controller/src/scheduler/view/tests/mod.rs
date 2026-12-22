@@ -1794,6 +1794,106 @@ async fn the_hold_counts_from_an_opening_later_than_the_lead_s_first_confirmatio
     ctl.store.shutdown().await.unwrap();
 }
 
+/// The liveness source of a test that opens again, with only `after` heard, when it was asked
+/// `asks` times whether a node is live.
+#[derive(Debug)]
+struct OpensAgain {
+    asks: std::sync::atomic::AtomicUsize,
+    before: Arc<crate::OpenedAt>,
+    after: Arc<crate::OpenedAt>,
+}
+
+impl OpensAgain {
+    fn now(&self) -> &crate::OpenedAt {
+        if self.asks.load(SeqCst) == 0 {
+            &self.after
+        } else {
+            &self.before
+        }
+    }
+}
+
+impl crate::Heard for OpensAgain {
+    fn is_live(&self, node: Uuid) -> bool {
+        let live = self.now().is_live(node);
+        let _ = self
+            .asks
+            .fetch_update(SeqCst, SeqCst, |n| Some(n.saturating_sub(1)));
+        live
+    }
+    fn last_heard(&self, node: Uuid) -> Option<Instant> {
+        self.now().last_heard(node)
+    }
+    fn since(&self) -> Option<Instant> {
+        self.now().since()
+    }
+}
+
+/// #144 S2-8c (review round 1; fails first: 397 of 400 on n1): the liveness source opens again
+/// under a pass, with one of four nodes heard since. The pass places nothing more, the hold starts
+/// again, and once the others are heard the rest is spread over the four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_ends_when_the_liveness_source_opens_again_under_it() {
+    const PENDING: usize = 400;
+    let s = |n| Duration::from_secs(n);
+    let nodes = ["n1", "n2", "n3", "n4"];
+    let (_dir, st) = store().await;
+    let mut ctl = controller_of(st).with_placement_hold(HOLD);
+    for name in nodes {
+        put_node(&ctl, name, 1 << 20, false).await;
+    }
+    let names: Vec<String> = (0..PENDING).map(|i| format!("i{i}")).collect();
+    for name in &names {
+        put_instance(&ctl, name, instance(name, None, &[])).await;
+    }
+    let (first, second) = (crate::Liveness::default(), crate::Liveness::default());
+    let t0 = Instant::now();
+    for name in nodes {
+        first.touch_at(node_uid(name), t0);
+    }
+    second.touch_at(node_uid("n1"), t0 + s(1));
+    let after = crate::OpenedAt::new(&second, Some(t0 + s(1)));
+    ctl.sched.live = Arc::new(OpensAgain {
+        // Under the fourth decision, whose first question the old table still answered.
+        asks: 4.into(),
+        before: crate::OpenedAt::new(&first, Some(t0)),
+        after,
+    });
+    let spread = || async {
+        let mut on_node = BTreeMap::new();
+        for name in &names {
+            if let Some(node) = on(&ctl, name).await {
+                *on_node.entry(node.to_string()).or_insert(0) += 1;
+            }
+        }
+        on_node
+    };
+    assert_eq!(
+        loop_pass(&ctl, t0).await.unwrap(),
+        3,
+        "{:?}",
+        spread().await
+    );
+    assert_eq!(loop_pass(&ctl, t0 + s(2)).await.unwrap(), 0);
+    assert_eq!(
+        ctl.scheduler_state(),
+        waiting(t0 + s(1)),
+        "since the opening"
+    );
+    // Ahead of the real clock, so that no node stops being live during a slow pass (#139).
+    let later = Instant::now() + s(10);
+    for name in nodes {
+        second.touch_at(node_uid(name), later);
+    }
+    assert_eq!(loop_pass(&ctl, later).await.unwrap(), PENDING - 3);
+    let spread = spread().await;
+    assert!(
+        spread.len() == 4 && spread.values().all(|n| *n == PENDING / 4),
+        "{spread:?}"
+    );
+    ctl.store.shutdown().await.unwrap();
+}
+
 /// #144 S2-4c (spec-144-s2-4 5.1 and 7, "the liveness source broke"): while the liveness source
 /// cannot tell since when it listens, the hold holds, past its time too, and the reachability
 /// pass writes nothing; once it answers again, the hold counts from its new opening (a node heard
