@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use openraft::Config;
 use torngat_store::testnet::TestNet;
-use torngat_store::{Node, NodeId, Store};
+use torngat_store::{Node, NodeId, Store, Summary, stored_snapshot};
 
 /// Opens replica `id` in `dir` without making it reachable on `net` yet.
 pub async fn open_unregistered(net: &TestNet, dir: &Path, id: NodeId, config: Config) -> Store {
@@ -53,6 +53,16 @@ pub fn files(dir: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     walk(dir, dir, &mut out);
     out
+}
+
+/// Whether replica `id`, gracefully stopped in `dir` (`seen`: its summary) with its applied entry
+/// past its log's last one, was stopped between the install of a leader's snapshot and the purge
+/// of its log: its stored snapshot is what it applied, and a leader sent it that snapshot on
+/// `net`. The first alone proves nothing: a replica also builds snapshots itself, so a log that
+/// lost its tail can end before one.
+pub async fn stopped_before_purge(net: &TestNet, id: NodeId, dir: &Path, seen: &Summary) -> bool {
+    stored_snapshot(dir).await.unwrap() == seen.applied
+        && seen.applied.is_some_and(|a| net.sent_snapshot(id, a))
 }
 
 pub fn members(ids: &[NodeId]) -> BTreeMap<NodeId, Node> {
