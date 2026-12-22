@@ -39,6 +39,22 @@ that does not decode is a bad request. An update without an etag is read-modify-
 compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
+**Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
+read and changed; no delete, no folder, and the creates of other objects do not check their project yet). In the
+keyspace `tenancy`:
+
+| Key | Holds |
+|---|---|
+| `organizations/<org>`, `orgs/<org>/projects/<project>` | the object, its status left empty |
+| `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
+| `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; nothing removes it yet |
+
+A create writes them in one transaction, on the condition that none is there; a change writes the object only.
+So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
+conditioned on the revision the request read (`tenancy::resolve`, `transact_within`): it lands in that object while it is not
+being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
+that does not agree with its object, answers `503`, never "free".
+
 ## Components
 
 | Daemon | Role |
@@ -1790,6 +1806,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 |---|---|---|---|---|
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
+| `tenancy/` | read, write | read, write (#555) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |

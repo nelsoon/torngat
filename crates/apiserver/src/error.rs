@@ -29,6 +29,10 @@ pub enum ApiError {
     NotFound(String),
     #[error("{0} already exists")]
     AlreadyExists(String),
+    /// As [`ApiError::AlreadyExists`], for a name that cannot be taken though no live object has
+    /// it: the message says why.
+    #[error("{0}")]
+    NameTaken(String),
     #[error("{0}")]
     Aborted(String),
     #[error("{0}")]
@@ -74,7 +78,9 @@ impl ApiError {
             }
             ApiError::PermissionDenied { .. } => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
-            ApiError::AlreadyExists(_) => (StatusCode::CONFLICT, "ALREADY_EXISTS"),
+            ApiError::AlreadyExists(_) | ApiError::NameTaken(_) => {
+                (StatusCode::CONFLICT, "ALREADY_EXISTS")
+            }
             ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
             ApiError::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
             ApiError::Unavailable

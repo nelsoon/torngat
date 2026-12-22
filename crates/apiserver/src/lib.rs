@@ -44,6 +44,7 @@ pub mod revision;
 pub mod routes;
 mod settings;
 mod storage;
+mod tenancy;
 #[cfg(feature = "test-util")]
 pub mod testing;
 

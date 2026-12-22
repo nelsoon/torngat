@@ -7382,6 +7382,204 @@ async fn adding_and_removing_an_admin_key_logs_the_callers_fingerprint_and_never
     e.store.shutdown().await.unwrap();
 }
 
+/// The lines of the log on organizations and projects, from their message on.
+fn tenancy_lines(logs: &LogCapture) -> Vec<String> {
+    let at = |l: &str| l.find("tenancy object").map(|at| l[at..].to_owned());
+    logs.text().lines().filter_map(at).collect()
+}
+
+/// The four writes of organizations and projects, in an order in which each can be made.
+const TENANCY_WRITES: [(&str, &str, &str); 4] = [
+    (
+        "POST",
+        "/v1/platform/organizations?organization_id=acme",
+        "created object=orgs/acme ",
+    ),
+    ("PATCH", "/v1/orgs/acme", "changed object=orgs/acme "),
+    (
+        "POST",
+        "/v1/orgs/acme/projects?project_id=web",
+        "created object=orgs/acme/projects/web ",
+    ),
+    (
+        "PATCH",
+        "/v1/orgs/acme/projects/web",
+        "changed object=orgs/acme/projects/web ",
+    ),
+];
+
+/// A create or a change of an organization or a project whose client goes away while the store
+/// writes it (its request future dropped, as hyper does when the connection closes) is logged all
+/// the same. On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_tenancy_write_is_logged_when_its_client_goes_away() {
+    let e = env().await;
+    let logs = LogCapture::start();
+    let mut missing = Vec::new();
+    for (method, uri, line) in TENANCY_WRITES {
+        let released = tokio::time::Instant::now() + Duration::from_secs(4);
+        e.store.stall_apply_until(released).unwrap();
+        let app = e.app.clone();
+        let text = json!({"spec": {"display_name": method}});
+        let request = tokio::spawn(async move { call(&app, method, uri, Some(text), true).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled(), "{method} {uri}");
+        // The store writes it, with or without its log line.
+        let path = uri.replace("platform/organizations?organization_id=", "orgs/");
+        let path = path.replace("?project_id=", "/");
+        let deadline = released + Duration::from_secs(20);
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (s, v) = call(&e.app, "GET", &path, None, true).await;
+            let written = s == StatusCode::OK && v["spec"]["display_name"] == method;
+            if written && tenancy_lines(&logs).iter().any(|l| l.contains(line)) {
+                break;
+            }
+            if tokio::time::Instant::now() > deadline {
+                assert!(written, "{method} {uri}: {v}");
+                missing.push(line);
+                break;
+            }
+        }
+    }
+    assert_eq!(missing, Vec::<&str>::new());
+    e.store.shutdown().await.unwrap();
+}
+
+/// A write whose outcome the API does not learn (the store answers too late) is logged as that,
+/// with the path and the uid: of an organization's create, the uid that its retry then answers,
+/// which made nothing and logs nothing.
+#[tokio::test]
+async fn a_tenancy_write_of_unknown_outcome_is_logged() {
+    let e = env().await;
+    // The same store, which waits less for a write.
+    let store = e.store.clone();
+    let store = store.with_timeouts(Duration::from_secs(10), Duration::from_millis(500));
+    let dir = tempfile::TempDir::new().unwrap();
+    let app = torngat_apiserver::router(testing::state(&store, dir.path()));
+    let logs = LogCapture::start();
+    let mut want = Vec::new();
+    for (i, (method, uri, line)) in TENANCY_WRITES.into_iter().enumerate() {
+        let uri = match i {
+            0 => format!("{uri}&request_id={}", uuid::Uuid::now_v7()),
+            _ => uri.to_owned(),
+        };
+        let text = || Some(json!({"spec": {"display_name": format!("Secret {i}")}}));
+        let released = tokio::time::Instant::now() + Duration::from_secs(2);
+        store.stall_apply_until(released).unwrap();
+        let (s, v) = call(&app, method, &uri, text(), true).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}: {v}");
+        tokio::time::sleep_until(released).await;
+        // The write was made all the same.
+        let read = match i {
+            0 => call(&e.app, "POST", &uri, text(), true).await,
+            2 => call(&e.app, "GET", "/v1/orgs/acme/projects/web", None, true).await,
+            _ => call(&e.app, "GET", &uri, None, true).await,
+        };
+        assert_eq!(read.0, StatusCode::OK, "{}", read.1);
+        assert_eq!(read.1["spec"]["display_name"], format!("Secret {i}"));
+        let uid = read.1["metadata"]["uid"].as_str().unwrap();
+        want.push(format!(
+            "tenancy object not known to be {line}uid={uid} by_name=test"
+        ));
+    }
+    assert_eq!(tenancy_lines(&logs), want);
+    assert!(!logs.text().contains("Secret"), "{}", logs.text());
+    e.store.shutdown().await.unwrap();
+}
+
+/// An organization or a project whose record cannot be read answers `503`, as one whose state key
+/// cannot, also to a list, and the log names it; a list goes on after it by its name.
+#[tokio::test]
+async fn a_damaged_tenancy_record_is_unavailable_and_named() {
+    let e = env().await;
+    for (_, uri, _) in [TENANCY_WRITES[0], TENANCY_WRITES[2]] {
+        let (s, v) = call(&e.app, "POST", uri, Some(json!({"spec": {}})), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let mut wrong = Vec::new();
+    for (segs, one, list) in [
+        (
+            &["orgs", "acme", "projects", "web"][..],
+            "/v1/orgs/acme/projects/web",
+            "/v1/orgs/acme/projects",
+        ),
+        (
+            &["organizations", "acme"][..],
+            "/v1/orgs/acme",
+            "/v1/platform/organizations",
+        ),
+    ] {
+        let key = torngat_store::Key::new("tenancy", segs.iter().copied()).unwrap();
+        let damaged = br#"{"spec": {"display_name": "Secret"}, "metadata": "Secret"}"#.to_vec();
+        let any = torngat_store::Precondition::None;
+        e.store.put(key, damaged, any).await.unwrap();
+        for (method, uri) in [("GET", one), ("GET", list), ("PATCH", one)] {
+            let logs = LogCapture::start();
+            let text = (method == "PATCH").then(|| json!({"spec": {"display_name": "x"}}));
+            let (s, _) = call(&e.app, method, uri, text, true).await;
+            let named = format!("tenancy record cannot be used object=\"{}\"", &one[4..]);
+            let log = logs.text();
+            if s != StatusCode::SERVICE_UNAVAILABLE || !log.contains(&named) {
+                wrong.push(format!("{method} {uri}: {s} {log}"));
+            }
+            assert!(!log.contains("Secret"), "{log}");
+        }
+        let name = one.rsplit('/').next().unwrap();
+        let after = format!("{list}?page_token={name}");
+        let (s, v) = call(&e.app, "GET", &after, None, true).await;
+        assert_eq!((s, v), (StatusCode::OK, json!({"items": []})));
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    e.store.shutdown().await.unwrap();
+}
+
+/// Every create and change of an organization or a project logs its path with its uid, as another
+/// object can have the path later, and the administrator key's name; never a text of the request.
+/// A repeated create and a refused one changed nothing and log no such line.
+/// On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_tenancy_change_is_logged_with_its_uid() {
+    let e = env().await;
+    let id = uuid::Uuid::now_v7();
+    let new_org = format!("/v1/platform/organizations?organization_id=acme&request_id={id}");
+    let logs = LogCapture::start();
+    let mut want = Vec::new();
+    for (method, uri, line) in [
+        ("POST", new_org.as_str(), Some("created object=orgs/acme")),
+        ("POST", new_org.as_str(), None),
+        ("PATCH", "/v1/orgs/acme", Some("changed object=orgs/acme")),
+        (
+            "POST",
+            "/v1/orgs/acme/projects?project_id=web",
+            Some("created object=orgs/acme/projects/web"),
+        ),
+        (
+            "PATCH",
+            "/v1/orgs/acme/projects/web",
+            Some("changed object=orgs/acme/projects/web"),
+        ),
+        // The same text again.
+        ("PATCH", "/v1/orgs/acme/projects/web", None),
+    ] {
+        let text = json!({"spec": {"display_name": format!("Secret {method}")}});
+        let (s, v) = call(&e.app, method, uri, Some(text), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let uid = v["metadata"]["uid"].as_str().unwrap();
+        want.extend(line.map(|l| format!("tenancy object {l} uid={uid} by_name=test")));
+    }
+    let again = "/v1/platform/organizations?organization_id=acme";
+    let (s, _) = call(&e.app, "POST", again, Some(json!({"spec": {}})), true).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let other = Some(json!({"spec": {"display_name": "Secret other"}}));
+    let (s, _) = call(&e.app, "POST", &new_org, other, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(tenancy_lines(&logs), want);
+    assert!(!logs.text().contains("Secret"), "{}", logs.text());
+    e.store.shutdown().await.unwrap();
+}
+
 /// #174, first half: the log lines of a change of a node's target host version, of its role
 /// `compute`, and of the end of a role removal's wait name the administrator key that made it
 /// (`by_name`, its label in the store). The host target's line, which named no key before, gets the
