@@ -142,6 +142,7 @@ impl RequestId {
         Ok(ours.then_some((record.made, v.revision)))
     }
 }
+
 #[cfg(all(test, feature = "test-util"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]

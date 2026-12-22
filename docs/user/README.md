@@ -22,17 +22,17 @@ then repeat only what is missing (a create repeated after it was made answers `4
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
 you sent a create or delete again may mean that the first one was done.
 
-To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept
-for its retries; ids are per project (a project's own create takes none). A create sent again with the same
-`request_id` makes nothing twice: it answers
-what the first one made (for an instance, its operation; for a volume, the volume, or `404 NOT_FOUND` once it was
-deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the name was taken by another
-create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome is not known: try again
-with the same `request_id`. Once it was used, the same `request_id` for another name (or, for a volume, another `spec`
-or labels) is refused with `400 INVALID_ARGUMENT`; a create that was refused did not use it. In a project that was
-deleted and made again with the same name, no `request_id` was used yet. A volume of that name that came back after you deleted the one your create made (a slow
-attempt of the same create; it has another `create_time`) is deleted by your next retry, which answers `404 NOT_FOUND`,
-unless it is attached to an instance or has `delete_protection`: then it stays, and you delete it like any volume.
+To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept for
+its retries; ids are per project (a project's own create takes none). A create sent again with the same `request_id`
+makes nothing twice: it answers what the first one made (for an instance, its operation; for a volume, the volume, or
+`404 NOT_FOUND` once it was deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
+name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
+is not known: try again with the same `request_id`. Once it was used, the same `request_id` for another name (or, for a
+volume, another `spec` or labels) is refused with `400 INVALID_ARGUMENT`; a create that was refused did not use it. In a
+project that was deleted and made again with the same name, no `request_id` was used yet. A volume of that name that
+came back after you deleted the one your create made (a slow attempt of the same create; it has another `create_time`)
+is deleted by your next retry, which answers `404 NOT_FOUND`, unless it is attached to an instance or has
+`delete_protection`: then it stays, and you delete it like any volume.
 
 Every read today is answered with the current state. Any request may carry `consistency=leader` in its query: it
 asks that the request be answered current, never from data a few seconds old, and it stays so if the platform later

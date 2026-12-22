@@ -89,8 +89,9 @@ Nothing is created in a project that nobody made: an instance, a volume, an imag
 `404 NOT_FOUND`, naming the project.
 
 Instances, volumes, images and networks made before projects could be made are in projects that are only names in an
-address. They keep working, and can be read, changed and deleted. For each `ORG/PROJECT` you use, make the organization, then the project, with the same names. This changes
-nothing in what is already there, and `torngat --project ORG/PROJECT instance list` lists it as before.
+address. They keep working, and can be read, changed and deleted. For each `ORG/PROJECT` you use, make the organization,
+then the project, with the same names. This changes nothing in what is already there, and `torngat --project ORG/PROJECT
+instance list` lists it as before.
 
 If the `ORG` you use is `default`, `platform`, `system` or `torngat`, it cannot be made: these names are reserved. What is
 under it keeps working, and can still be listed, stopped and deleted, but nothing new is created there. Nothing
