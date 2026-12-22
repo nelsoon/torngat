@@ -137,10 +137,9 @@ async fn a_stop_waits_a_short_time_for_a_connection_s_first_request() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let told = Instant::now();
     stop.send(()).unwrap();
-    // Told: the port is closed.
-    while TcpStream::connect(s.addr).await.is_ok() {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    // Told. (No probe of the port: one that meets the listener as it closes is retried by the
+    // kernel after a second, past the time this request has.)
+    tokio::time::sleep(Duration::from_millis(50)).await;
     asks.write_all(GET).await.unwrap();
     assert_eq!(status_line(&mut asks).await.unwrap(), "HTTP/1.1 200 OK");
     // Well before the time a request's head has at any time, which would close it too.

@@ -626,8 +626,13 @@ only by asking the controller program on the same machine.
 - Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
   while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
   restart it. The API and the endpoints of that controller refuse connections for a few seconds meanwhile; a request
-  sent before is answered if that takes less than a second. One that takes longer is cut: if it was a change, it may
-  have been made (the CLI says so), so read before you send it again.
+  sent just before is normally answered. What can still be cut, without an answer:
+  - a request that takes longer than a second, or less for one sent on an open connection after the stop began: if it
+    was a change, it may have been made (the CLI says so), so read before you send it again;
+  - a request on a slow connection, whose TLS handshake takes more than half a second after the stop;
+  - a connection beyond the number that may be opening at once (256 on each API address and on the join endpoint);
+  - a request sent on an idle connection just as the controller closes it;
+  - a join through a controller that does not lead, whose connection was not taken yet: run the same command again.
 - Before a command that works on the store with the controller stopped (`member reset`, `recover-store`, `restore` in
   place, `new-recovery-code`, `set-admin-key`, `set-controller`), mask the agent, then stop both:
   `systemctl mask --runtime torngatd`, then `systemctl stop torngatd torngat-controller`. The mask keeps anything from

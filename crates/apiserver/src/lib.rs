@@ -345,13 +345,16 @@ impl Connections {
                     std::future::pending::<()>().await;
                 }
             };
+            // The connection first: a request that came by now is read before it is told to end.
             let ended = tokio::select! {
+                biased;
                 r = &mut conn => r,
                 () = stop => {
                     // hyper closes a connection it has read nothing from yet: its first request may
                     // be on its way, sent as soon as the client's side of the handshake ended.
                     let first = tokio::time::timeout(STOP_FIRST_REQUEST, asked.notified());
                     tokio::select! {
+                        biased;
                         r = &mut conn => r,
                         _ = first => {
                             conn.as_mut().graceful_shutdown();

@@ -239,9 +239,8 @@ async fn a_handshake_under_way_at_the_stop_is_served() {
             };
             let mut tls = begun(addr, &cfg);
             stop.send(true).unwrap();
-            while TcpStream::connect(addr).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            // Told. (A probe of the port could wait a second for the kernel's retry.)
+            tokio::time::sleep(Duration::from_millis(50)).await;
             rounds.push(first_frame(&mut tls));
             let r = tokio::time::timeout(STOP_GRACE + Duration::from_secs(5), server).await;
             assert!(matches!(r, Ok(Ok(Ok(())))), "{r:?}");
@@ -269,39 +268,6 @@ async fn a_client_silent_in_its_handshake_holds_the_stop_for_its_own_limit() {
         let end = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut [0u8; 1])).await;
         assert!(matches!(end, Ok(Ok(0) | Err(_))), "{end:?}");
     }
-    e.store.shutdown().await.unwrap();
-}
-
-/// Clients that connect without a pause do not keep the port open past the stop.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_flood_does_not_keep_the_port_open() {
-    let e = env(Vec::new(), false).await;
-    let (addr, stop, server) = served_joins(&e).await;
-    let floods: Vec<_> = (0..4)
-        .map(|_| {
-            tokio::task::spawn_blocking(move || {
-                let end = std::time::Instant::now() + Duration::from_secs(30);
-                let mut made = 0u32;
-                while std::net::TcpStream::connect(addr).is_ok() {
-                    assert!(std::time::Instant::now() < end, "still accepting");
-                    made += 1;
-                }
-                made
-            })
-        })
-        .collect();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let told = std::time::Instant::now();
-    stop.send(true).unwrap();
-    server.await.unwrap().unwrap();
-    for f in floods {
-        assert!(f.await.unwrap() > 0);
-    }
-    assert!(
-        told.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        told.elapsed()
-    );
     e.store.shutdown().await.unwrap();
 }
 

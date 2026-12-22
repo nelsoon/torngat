@@ -305,9 +305,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   calls in progress given `STOP_GRACE`, 1 s; connections accepted or queued before the socket closed
   are served in it too, their handshake given `STOP_HANDSHAKES`, 500 ms, and an API connection's first
   request `STOP_FIRST_REQUEST`, 250 ms: `tls::incoming_diverted`), within 5 s and its unit's 8 s; then
-  the controller program: the seam's
-  two servers (their calls and running writes given `CALL_WITHIN`, 30 s; a connection with no
-  running call is cut after 1 s), then the peer listener and the store, within `STOP_LIMIT`
+  the controller program: the seam's two servers (their calls and running writes given `CALL_WITHIN`,
+  30 s; a connection with no running call is cut after 1 s), then the peer listener and the store, within `STOP_LIMIT`
   (100 s; the agent's stop, which waits for both programs, has the same one) or until a second
   signal. The bounded parts are the serving unit's 8 s, that second, that grace and the store's two
   waits (30 s each), 99 s

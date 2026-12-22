@@ -21,6 +21,7 @@
 //! Every accepted connection has `TCP_NODELAY`: the endpoints answer small requests, which Nagle's
 //! algorithm would otherwise hold back about 40 ms when the peer delays its acknowledgements.
 
+use std::io::ErrorKind;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -192,9 +193,6 @@ pub const API_HANDSHAKES: Handshakes = Handshakes {
     timeout: Duration::from_secs(10),
 };
 
-/// How long a stopping endpoint takes connections the kernel had queued, at most ([`queued`]).
-const STOP_ACCEPT: Duration = Duration::from_millis(100);
-
 /// The API's TLS connections on `listener` ([`torngat_pki::admin::api_server_config`]: HTTP/1.1,
 /// no early data), presenting `cert`: a client certificate is asked for and not required, and one
 /// given is checked by [`torngat_pki::admin::AdminVerifier`] (the client proves its key; no issuer
@@ -270,10 +268,12 @@ pub fn incoming_diverted(
         let mut stopping = std::pin::pin!(stop.clone().requested());
         loop {
             let accepted = tokio::select! {
-                a = listener.accept() => a,
+                // In this order: nothing is accepted here, so nothing diverted, after the stop.
+                biased;
                 // tonic has gone: stop accepting.
                 () = here.tx.closed() => return,
                 () = &mut stopping => break,
+                a = listener.accept() => a,
             };
             let (tcp, peer) = match accepted {
                 Ok(c) => c,
@@ -306,8 +306,7 @@ pub fn incoming_diverted(
             }
         }
         // The port is closed once `queued` returns.
-        let until = std::time::Instant::now() + STOP_ACCEPT;
-        for (tcp, peer) in queued(listener, limits.max, until) {
+        for (tcp, peer) in queued(listener, limits.max) {
             if let Err(tcp) = offer(divert.as_deref(), tcp, peer) {
                 here.handshake(tcp, peer);
             }
@@ -336,22 +335,17 @@ fn offer(
     }
 }
 
-/// The connections the kernel completed on `listener` and nobody accepted yet, at most `max` of them
-/// and none after `until`, so that a flood cannot keep the port open; `listener` is closed
-/// when it returns. The kernel resets what it still held: those clients had no TLS, so they sent no
-/// request. The system call is made directly: tokio's `accept` can wait with a connection queued
-/// (its reactor has not told it yet).
-fn queued(
-    listener: TcpListener,
-    max: usize,
-    until: std::time::Instant,
-) -> Vec<(TcpStream, std::net::SocketAddr)> {
-    use std::io::ErrorKind::{ConnectionAborted, Interrupted};
+/// The connections the kernel completed on `listener` and nobody accepted yet: at most `max` tries,
+/// none of which waits, so that a flood cannot keep the port open; `listener` is closed when it
+/// returns. The kernel resets what it still held: those clients had no TLS, so they sent no request.
+/// The system call is made directly: tokio's `accept` can wait with a connection queued (its reactor
+/// has not told it yet).
+fn queued(listener: TcpListener, max: usize) -> Vec<(TcpStream, std::net::SocketAddr)> {
     let mut taken = Vec::new();
     let Ok(listener) = listener.into_std() else {
         return taken;
     };
-    while taken.len() < max && std::time::Instant::now() < until {
+    for _ in 0..max {
         match listener.accept() {
             Ok((tcp, peer)) => {
                 let tcp = tcp
@@ -359,7 +353,11 @@ fn queued(
                     .and_then(|()| TcpStream::from_std(tcp));
                 taken.extend(tcp.map(|tcp| (tcp, peer)));
             }
-            Err(e) if matches!(e.kind(), ConnectionAborted | Interrupted) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+                ) => {}
             // None left (`WouldBlock`), or none can be taken.
             Err(_) => break,
         }
@@ -649,23 +647,18 @@ mod tests {
             .unwrap();
     }
 
-    /// A stopping endpoint takes what the kernel had queued up to a number and an instant, and the
-    /// port is closed then, whatever is left: a flood cannot keep it open.
+    /// A stopping endpoint takes what the kernel had queued up to a number, and the port is closed
+    /// then, whatever is left: a flood cannot keep it open.
     #[tokio::test]
     async fn a_stop_takes_a_bounded_number_of_queued_connections_and_closes_the_port() {
-        let later = std::time::Instant::now() + Duration::from_secs(60);
-        for (max, until, taken) in [
-            (8, later, 5),
-            (3, later, 3),
-            (8, std::time::Instant::now(), 0),
-        ] {
+        for (max, taken) in [(8, 5), (3, 3)] {
             let l = listen("127.0.0.1:0".parse().unwrap(), 16).unwrap();
             let addr = l.local_addr().unwrap();
             let mut clients = Vec::new();
             for _ in 0..5 {
                 clients.push(std::net::TcpStream::connect(addr).unwrap());
             }
-            let got = queued(l, max, until);
+            let got = queued(l, max);
             assert_eq!(got.len(), taken, "at most {max}");
             let refused = std::net::TcpStream::connect(addr).unwrap_err();
             assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
@@ -751,8 +744,12 @@ mod tests {
         assert!(closed(&mut silent, Duration::from_secs(5)).await);
     }
 
-    /// Takes every connection; its tasks never end, and tell that they run.
-    struct TakesAll(tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>);
+    /// Takes every connection; its tasks never end, and tell that they run. With a `stop`, it
+    /// requests it at the first one.
+    struct TakesAll {
+        runs: tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>,
+        stop: std::sync::OnceLock<tokio::sync::watch::Sender<bool>>,
+    }
 
     impl Divert for TakesAll {
         fn divert(
@@ -760,7 +757,10 @@ mod tests {
             tcp: TcpStream,
             peer: std::net::SocketAddr,
         ) -> Result<Diverted, TcpStream> {
-            let runs = self.0.clone();
+            if let Some(stop) = self.stop.get() {
+                stop.send(true).unwrap();
+            }
+            let runs = self.runs.clone();
             Ok(Box::pin(async move {
                 let _ = runs.send(peer);
                 let _held = tcp;
@@ -770,31 +770,31 @@ mod tests {
     }
 
     /// A connection diverted before the stop goes on and does not hold the endpoint's end; one
-    /// still queued at the stop is closed, not diverted. (The accept loop finds the queued
-    /// connection and the stop together, and may take it first: rounds until the stop won.)
+    /// still queued at the stop is closed, not diverted. The stop comes while the first is
+    /// diverted, so the accept loop finds it and the second connection both ready: the stop must
+    /// win each time (in no order, one round in three would divert the second).
     #[tokio::test]
     async fn a_stop_waits_for_no_diverted_connection_and_diverts_none() {
         use tokio_stream::StreamExt;
-        let mut rounds = 0;
-        loop {
+        let within = Duration::from_secs(5);
+        for _ in 0..20 {
             let (tx, mut runs) = tokio::sync::mpsc::unbounded_channel();
-            let (addr, mut conns, stop) = stoppable(slot(), 2, Some(Arc::new(TakesAll(tx))));
-            let mut before = TcpStream::connect(addr).await.unwrap();
-            assert_eq!(runs.recv().await, Some(before.local_addr().unwrap()));
-            let mut queued = connect_queued(addr);
-            stop.send(true).unwrap();
-            let ended = tokio::time::timeout(Duration::from_secs(5), conns.next()).await;
+            let all = Arc::new(TakesAll {
+                runs: tx,
+                stop: std::sync::OnceLock::new(),
+            });
+            let (addr, mut conns, stop) = stoppable(slot(), 2, Some(all.clone()));
+            assert!(all.stop.set(stop).is_ok());
+            let (mut before, mut queued) = (connect_queued(addr), connect_queued(addr));
+            let ended = tokio::time::timeout(within, conns.next()).await;
             assert!(ended.unwrap().is_none(), "held by the diverted connection");
+            assert_eq!(runs.recv().await, Some(before.local_addr().unwrap()));
+            assert!(closed(&mut queued, within).await);
+            assert!(runs.try_recv().is_err(), "diverted after the stop");
             assert!(
-                !closed(&mut before, Duration::from_millis(100)).await,
+                !closed(&mut before, Duration::from_millis(20)).await,
                 "it goes on"
             );
-            if runs.try_recv().is_err() {
-                assert!(closed(&mut queued, Duration::from_secs(5)).await);
-                return;
-            }
-            rounds += 1;
-            assert!(rounds < 50, "diverted after the stop");
         }
     }
 
