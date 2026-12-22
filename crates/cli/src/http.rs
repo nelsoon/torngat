@@ -22,21 +22,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::header::{CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER};
-use http::{Method, Request, Uri};
+use http::{HeaderMap, Method, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Bytes;
+use hyper::body::{Body as _, Bytes, Incoming};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::Value;
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 use crate::output::FileArg;
 
-/// Largest response that is read.
+/// Largest response that is read into memory.
 const MAX_BODY: usize = 64 << 20;
 /// Time for a request once it is sent, its answer included.
-const TIMEOUT: Duration = Duration::from_secs(60);
+pub const TIMEOUT: Duration = Duration::from_secs(60);
 /// Time to connect and verify the server, before anything is sent: past it, the next address.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Redirects followed for one request, at most: a leader is reached in one; more means that the
@@ -176,13 +177,78 @@ enum Failed {
     Sent(ApiError),
 }
 
-/// An answer of the API.
-struct Answer {
+/// An answer of the API: its status and headers, and its body, not read yet.
+pub struct Answer {
     status: u16,
-    location: Option<String>,
+    headers: HeaderMap,
+    body: Incoming,
+    /// Until when [`Answer::bytes`] reads.
+    deadline: Instant,
+    /// Whether the request only read: its answer lost, nothing was changed.
+    read: bool,
+}
+
+impl Answer {
+    /// The header `name`, if it is there and is text.
+    pub fn header(&self, name: impl http::header::AsHeaderName) -> Option<&str> {
+        self.headers.get(name)?.to_str().ok()
+    }
+
+    /// Whether it has no body.
+    pub fn is_empty(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
     /// `Retry-After`, in seconds; a value that is not a number of seconds is taken as 1.
-    retry_after: Option<Duration>,
-    body: Bytes,
+    fn retry_after(&self) -> Option<Duration> {
+        let after = self.headers.get(RETRY_AFTER)?;
+        let secs = after.to_str().ok().and_then(|v| v.trim().parse().ok());
+        Some(Duration::from_secs(secs.unwrap_or(1)))
+    }
+
+    /// The whole body, at most [`MAX_BODY`].
+    pub async fn bytes(self) -> Result<Bytes, ApiError> {
+        let read = self.read;
+        let body = Limited::new(self.body, MAX_BODY).collect();
+        match tokio::time::timeout_at(self.deadline, body).await {
+            Ok(Ok(body)) => Ok(body.to_bytes()),
+            Ok(Err(e)) => Err(unanswered(read, format!("cannot read the answer: {e}"))),
+            Err(_) => Err(unanswered(read, TIMED_OUT.into())),
+        }
+    }
+
+    /// The next part of the body, whatever the whole takes, but each within [`TIMEOUT`]; `None`
+    /// at its end. A body cut short is an error.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, ApiError> {
+        loop {
+            let frame = tokio::time::timeout(TIMEOUT, self.body.frame())
+                .await
+                .map_err(|_| unanswered(self.read, TIMED_OUT.into()))?;
+            match frame {
+                None => return Ok(None),
+                Some(Ok(frame)) => {
+                    // Anything else is trailers.
+                    if let Ok(part) = frame.into_data() {
+                        return Ok(Some(part));
+                    }
+                }
+                Some(Err(e)) => {
+                    return Err(unanswered(
+                        self.read,
+                        format!("cannot read the answer: {e}"),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+const TIMED_OUT: &str = "the request timed out";
+
+/// The error of a request that was sent and whose answer was not read: a change may have been
+/// made.
+fn unanswered(read: bool, text: String) -> ApiError {
+    local(if read { text } else { text + UNKNOWN_OUTCOME })
 }
 
 /// The host and port of an API URL: `https://` to any host.
@@ -339,16 +405,28 @@ impl Client {
         })
     }
 
-    /// Sends a request; the body of a 2xx answer, or the error. To each address in turn while
-    /// nothing was done at one, following its redirects to the leader; one more round, after
-    /// `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was done anywhere and a controller
-    /// said to come back (see the module's documentation).
+    /// Sends a request ([`Client::fetch`]) and reads the answer's body, all within [`TIMEOUT`].
     pub async fn request(
         &self,
         method: &str,
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
+        let answer = self.fetch(method, path, body, TIMEOUT).await?;
+        Ok(answer.bytes().await?.to_vec())
+    }
+
+    /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address in
+    /// turn while nothing was done at one, following its redirects to the leader; one more round,
+    /// after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was done anywhere and a
+    /// controller said to come back (see the module's documentation).
+    pub async fn fetch(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        within: Duration,
+    ) -> Result<Answer, ApiError> {
         let method = METHODS
             .into_iter()
             .find(|m| m.as_str().eq_ignore_ascii_case(method))
@@ -367,7 +445,7 @@ impl Client {
             let mut wait: Option<Duration> = None;
             let mut nothing_done = true;
             for api in &self.apis {
-                match self.follow(api, &method, path, body.as_ref()).await {
+                match self.follow(api, &method, path, body.as_ref(), within).await {
                     Ok(answer) => return Ok(answer),
                     Err(Failed::NothingDone(e)) => failed.push(e),
                     Err(Failed::ComeBack(e, after)) => {
@@ -405,10 +483,11 @@ impl Client {
         method: &Method,
         path: &str,
         body: Option<&Bytes>,
-    ) -> Result<Vec<u8>, Failed> {
+        within: Duration,
+    ) -> Result<Answer, Failed> {
         let mut at = api.clone();
         for redirects in 0..=MAX_REDIRECTS {
-            let answer = match self.send(&at, method, path, body).await {
+            let answer = match self.send(&at, method, path, body, within).await {
                 Ok(a) => a,
                 // Sent there by a controller: the leader. Nothing was sent to it: the next
                 // address may reach a leader (another one, after an election).
@@ -423,11 +502,12 @@ impl Client {
                 Err(e) => return Err(e),
             };
             if (200..300).contains(&answer.status) {
-                return Ok(answer.body.to_vec());
+                return Ok(answer);
             }
             if answer.status != 307 {
-                let (status, text) = (answer.status, error_text(answer.status, &answer.body));
-                return Err(match (status, answer.retry_after) {
+                let (status, after) = (answer.status, answer.retry_after());
+                let text = error_text(status, &answer.bytes().await.map_err(Failed::Sent)?);
+                return Err(match (status, after) {
                     (503 | 429, Some(after)) => Failed::ComeBack(ApiError { status, text }, after),
                     (503, None) if !is_read(method) => Failed::Sent(ApiError {
                         status,
@@ -440,8 +520,7 @@ impl Client {
                 });
             }
             at = answer
-                .location
-                .as_deref()
+                .header(LOCATION)
                 .and_then(|l| Api::redirect(l, path))
                 .ok_or_else(|| {
                     Failed::Sent(local(format!(
@@ -458,24 +537,19 @@ impl Client {
         ))))
     }
 
-    /// One try at `api`: connected and verified within [`CONNECT_TIMEOUT`], then answered within
-    /// [`TIMEOUT`].
+    /// One try at `api`: connected and verified within [`CONNECT_TIMEOUT`], then answered (its
+    /// status and headers) `within` that time.
     async fn send(
         &self,
         api: &Api,
         method: &Method,
         path: &str,
         body: Option<&Bytes>,
+        within: Duration,
     ) -> Result<Answer, Failed> {
         let not_sent = |text: String| Failed::NothingDone(local(text));
-        // Sent, and no answer: a change may have been made.
-        let sent = |text: String| {
-            Failed::Sent(local(if is_read(method) {
-                text
-            } else {
-                text + UNKNOWN_OUTCOME
-            }))
-        };
+        let read = is_read(method);
+        let sent = |text: String| Failed::Sent(unanswered(read, text));
         let mut req = Request::builder()
             .method(method.clone())
             .uri(path)
@@ -513,36 +587,19 @@ impl Client {
             .await
             .map_err(|e| not_sent(format!("cannot talk to {api}: {e}")))?;
         tokio::spawn(conn);
-        let exchange = async {
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| sent(format!("request failed: {e}")))?;
-            let status = resp.status().as_u16();
-            let location = resp
-                .headers()
-                .get(LOCATION)
-                .and_then(|l| l.to_str().ok())
-                .map(str::to_owned);
-            let retry_after = resp.headers().get(RETRY_AFTER).map(|v| {
-                let secs = v.to_str().ok().and_then(|v| v.trim().parse().ok());
-                Duration::from_secs(secs.unwrap_or(1))
-            });
-            let body = Limited::new(resp.into_body(), MAX_BODY)
-                .collect()
-                .await
-                .map_err(|e| sent(format!("cannot read the answer: {e}")))?
-                .to_bytes();
-            Ok(Answer {
-                status,
-                location,
-                retry_after,
-                body,
-            })
-        };
-        tokio::time::timeout(TIMEOUT, exchange)
+        let deadline = Instant::now() + within;
+        let resp = tokio::time::timeout_at(deadline, sender.send_request(req))
             .await
-            .map_err(|_| sent("the request timed out".into()))?
+            .map_err(|_| sent(TIMED_OUT.into()))?
+            .map_err(|e| sent(format!("request failed: {e}")))?;
+        let (head, body) = resp.into_parts();
+        Ok(Answer {
+            status: head.status.as_u16(),
+            headers: head.headers,
+            body,
+            deadline,
+            read,
+        })
     }
 }
 

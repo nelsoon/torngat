@@ -39,6 +39,12 @@ that does not decode is a bad request. An update without an etag is read-modify-
 compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
+What a tenant may read of an instance, a volume, an image or a network is a type of its own, a
+view (`api/src/view.rs`): it lists the fields shown, and leaves out what is the operator's (the
+node, the pool, the format state). A field added to the stored metadata or status is hidden until
+it is added to the view and to the pinned list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
+answer the stored objects.
+
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
 read and changed; no delete and no folder yet). In the keyspace `tenancy`:
 
@@ -862,6 +868,11 @@ instance's link cleared (one transaction).
 
 - Organization → folder → project hierarchy with inherited role bindings, deny policies and
   resource tags. Policy decisions use Cedar; organization constraints use CEL.
+- Sign-in with an organization's OpenID Connect provider (#557, being built): `crates/oidc` checks a
+  provider's key set and its ID tokens, with no I/O and the time as an argument. A token goes through
+  types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
+  subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
+  how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
@@ -960,7 +971,9 @@ instance's link cleared (one transaction).
   versioned, `crates/torngatd/src/replaced.rs`), never deleted but by `torngatd member reset
   --replaced`; once confirmed, and before that move, it names the other controllers the old store
   holds (opened offline, `torngat_store::applied_rows`), which keep the old cluster's keys until
-  reset. Backups record their cluster uid (contents version 2; version 1 still opens), and
+  reset. The API sends a backup with its SHA-256 (`Repr-Digest`, RFC 9530), which `torngat backup
+  save` (`crates/cli/src/backup.rs`) checks before the file takes its name.
+  Backups record their cluster uid (contents version 2; version 1 still opens), and
   nodes' renewal tokens are dropped at restore. It makes no standby member: the role stays only
   on the nodes the operator names (`--keep-standby`), every other node loses it, and the running
   leader's reconciler makes a kept one a member again under a new id with the grant's checks,

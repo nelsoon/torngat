@@ -9,8 +9,9 @@ use crate::Scope;
 /// Returned by mutating calls that do not complete synchronously. Clients poll or watch it.
 ///
 /// Made by [`Operation::in_project`] or [`Operation::of_platform`] and ended by
-/// [`Operation::ended`], nowhere else: a stored one is changed, never built again, so that no
-/// field of it is lost (`non_exhaustive`: no other crate can write it as a literal).
+/// [`Operation::ended`], nowhere else (except `sample`, for tests): a stored one is changed, never
+/// built again, so that no field of it is lost (`non_exhaustive`: no other crate can write it as a
+/// literal).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Operation {
@@ -96,6 +97,27 @@ impl Operation {
             message: None,
             end_time: Some(now),
             ..self
+        }
+    }
+
+    /// For tests: an operation with every field set, each to a value that is not left out of the
+    /// JSON (as in `crate::view::samples`).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn sample() -> Self {
+        Self {
+            id: Uuid::from_u128(5),
+            name: Some("orgs/acme/projects/web/operations/5".to_owned()),
+            target: "orgs/acme/projects/web/instances/vm".to_owned(),
+            done: true,
+            error: Some(OperationError {
+                code: "CANCELLED".to_owned(),
+                message: "the instance was deleted".to_owned(),
+            }),
+            message: Some("waiting".to_owned()),
+            project_uid: Some(Uuid::from_u128(6)),
+            create_time: Some(OffsetDateTime::UNIX_EPOCH),
+            end_time: Some(OffsetDateTime::UNIX_EPOCH),
+            request_id: Some(Uuid::from_u128(7)),
         }
     }
 }

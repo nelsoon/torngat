@@ -4,8 +4,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::header;
+use axum::http::{HeaderName, header};
 use axum::response::IntoResponse;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::{ApiError, AppState};
@@ -55,6 +57,18 @@ impl Backup {
     }
 }
 
+/// RFC 9530: the hash of the backup, for the client to check what it received and saved.
+const REPR_DIGEST: HeaderName = HeaderName::from_static("repr-digest");
+
+/// `Repr-Digest` of `bytes`: their SHA-256.
+fn repr_digest(bytes: &[u8]) -> String {
+    let hash = Sha256::digest(bytes);
+    let hash = base64::engine::general_purpose::STANDARD.encode(hash);
+    format!("sha-256=:{hash}:")
+}
+
+/// The backup, with its SHA-256 in `Repr-Digest`, taken from the bytes that are sent. It proves
+/// that a copy is what the cluster sent, not that it opens.
 pub async fn get_backup(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let one = st
         .backup
@@ -67,18 +81,25 @@ pub async fn get_backup(State(st): State<AppState>) -> Result<impl IntoResponse,
     // in the request's place.
     let made = tokio::spawn(crate::places::carry(async move {
         let _one = one;
-        making.await
+        let Some(backup) = making.await? else {
+            return Ok(None);
+        };
+        // It may be long: not on a thread that serves other requests.
+        tokio::task::spawn_blocking(move || Some((repr_digest(&backup), backup)))
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))
     }))
     .await
     .map_err(|e| ApiError::Internal(e.to_string()))??;
-    let backup = made.ok_or_else(|| {
+    let (digest, backup) = made.ok_or_else(|| {
         ApiError::FailedPrecondition(
             "there is no recovery code: run `torngatd new-recovery-code`".into(),
         )
     })?;
     let headers = [
-        (header::CONTENT_TYPE, "application/octet-stream"),
-        (header::CACHE_CONTROL, "no-store"),
+        (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+        (header::CACHE_CONTROL, "no-store".to_owned()),
+        (REPR_DIGEST, digest),
     ];
     Ok((headers, backup))
 }

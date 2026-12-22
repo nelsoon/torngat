@@ -1270,6 +1270,14 @@ mod tests {
         .unwrap()
     }
 
+    /// A volume that is formatted and ready, with `status` besides.
+    fn ready_volume(name: &str, mut status: serde_json::Value) -> Volume {
+        status["phase"] = "ready".into();
+        status["formatted"] = true.into();
+        let spec = serde_json::json!({"volume_type": "fast", "size_gib": 1});
+        object(name, spec, status)
+    }
+
     /// Storage on no driver, with `open` open as of its last pass.
     fn storage(open: &[&Volume]) -> Storage<NoDriver, FakeCrypt> {
         let mut s = Storage::new(NoDriver, FakeCrypt::default(), Uuid::now_v7());
@@ -1571,5 +1579,349 @@ mod tests {
         assert!(!volume_gives_back(&v, &r(false, false)));
         assert!(!volume_gives_back(&v, &r(false, true)));
         assert!(volume_gives_back(&v, &r(true, false)));
+    }
+
+    /// A pool, volume or image that does not decode (a newer controller) leaves nothing to act on:
+    /// not the others without it. A volume type that does not decode is left out alone (the
+    /// volumes of that type wait, without their limits).
+    #[test]
+    fn storage_with_an_entry_that_does_not_decode_is_not_acted_on() {
+        let json = |o: &serde_json::Value| serde_json::to_vec(o).unwrap();
+        let of = |name: &str, spec: serde_json::Value| -> Vec<u8> {
+            let mut o: serde_json::Value = object(name, spec, serde_json::json!({}));
+            if name == "fast" {
+                // A volume type has no status.
+                o.as_object_mut().unwrap().remove("status");
+            }
+            json(&o)
+        };
+        let good = Sent {
+            pools_json: vec![of(
+                "p1",
+                serde_json::json!({"node": "n1", "driver": "lvm", "source": "data"}),
+            )],
+            volumes_json: vec![of(
+                "v1",
+                serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            )],
+            volume_types_json: vec![of("fast", serde_json::json!({"pools": []}))],
+            images_json: vec![of(
+                "i1",
+                serde_json::json!({"volume_type": "fast",
+                    "source": {"checksum": {"sha256": "ab".repeat(32)}}}),
+            )],
+            image_settings_json: Vec::new(),
+        };
+        let decode = |s: &Sent| Assigned::decode(s, BTreeMap::new());
+        let a = decode(&good).unwrap();
+        assert_eq!(
+            (a.pools.len(), a.volumes.len(), a.volume_types.len()),
+            (1, 1, 1)
+        );
+        assert_eq!(a.images.len(), 1);
+        type Kind = fn(&mut Sent) -> &mut Vec<Vec<u8>>;
+        let kinds: [(&str, Kind); 3] = [
+            ("pool", |s| &mut s.pools_json),
+            ("volume", |s| &mut s.volumes_json),
+            ("image", |s| &mut s.images_json),
+        ];
+        for (what, kind) in kinds {
+            let mut bad = good.clone();
+            kind(&mut bad).push(b"{}".to_vec());
+            assert!(decode(&bad).is_none(), "{what}");
+        }
+        let mut bad = good.clone();
+        bad.volume_types_json.push(b"{}".to_vec());
+        let a = decode(&bad).unwrap();
+        assert_eq!((a.volumes.len(), a.volume_types.len()), (1, 1));
+    }
+
+    /// Without a view of storage (it cannot be read, or an entry does not decode) a pass does
+    /// nothing: a mapping no volume is known for stays open. The control: with an empty view, it
+    /// is closed.
+    #[tokio::test]
+    async fn without_a_view_a_pass_changes_nothing() {
+        let crypt = FakeCrypt::default();
+        let name = mapping(Uuid::now_v7());
+        let open = |c: &FakeCrypt| c.state().open.contains_key(&name);
+        crypt
+            .state()
+            .open
+            .insert(name.clone(), PathBuf::from("/nonexistent"));
+        let mut s = Storage::new(NoDriver, crypt.clone(), Uuid::now_v7());
+        let mut client =
+            ControlClient::new(Channel::from_static("http://127.0.0.1:9").connect_lazy());
+        // The third view asked for is that of the walk of the volumes.
+        type View = fn(u32) -> bool;
+        let cases: [(&str, View, bool); 3] = [
+            ("no view", |_| false, true),
+            ("none for a moment of the walk", |asked| asked != 3, true),
+            ("an empty view", |_| true, false),
+        ];
+        for (what, seen, stays) in cases {
+            let asked = std::cell::Cell::new(0);
+            s.reconcile(
+                &mut client,
+                || {
+                    asked.set(asked.get() + 1);
+                    seen(asked.get()).then(Arc::default)
+                },
+                &BTreeSet::new(),
+                |_| None,
+                &mut HeldBack::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(open(&crypt), stays, "{what}");
+        }
+    }
+
+    /// What keeps a volume's mapping open, each with its control: an instance on this node that
+    /// lists it and has it attached; an image this node imports, for its own two volumes; such an
+    /// instance's volume still to be filled, for the image volume it is filled from. Never one
+    /// being deleted, nor one on a pool the pass released.
+    #[test]
+    fn a_volume_is_open_only_for_an_instance_an_import_or_a_fill_here() {
+        let (inst, image) = (Uuid::now_v7(), Uuid::now_v7());
+        let pool = drv::Pool {
+            uid: Uuid::now_v7().to_string(),
+            ..Default::default()
+        };
+        let on: Uuid = pool.uid.parse().unwrap();
+        let mine: Mine = [(on, (pool, StorageDriver::Lvm))].into();
+        let on_pool = |name: &str, status: serde_json::Value| -> Volume {
+            let mut v = ready_volume(name, status);
+            v.status.pool = Some(torngat_api::storage::PoolRef {
+                name: Name::new("p1").unwrap(),
+                uid: on,
+            });
+            v
+        };
+        let source = on_pool(
+            "debian-image",
+            serde_json::json!({"owner": {"image": image}}),
+        );
+        let used = on_pool(
+            "disk",
+            serde_json::json!({"attached_to": inst,
+                "fill": {"image": image, "volume": source.metadata.uid, "size_bytes": 1}}),
+        );
+        let importing: Image = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "debian", "scope": Scope::Platform, "uid": image, "generation": 1},
+            "spec": {"volume_type": "fast", "source": {"checksum": {"sha256": "ab".repeat(32)}}},
+            "status": {"phase": "importing"},
+        }))
+        .unwrap();
+        let view = |disk: &Volume, lists: &str, images: &[Image]| Assigned {
+            volumes: vec![source.clone(), disk.clone()],
+            instances: [(
+                inst,
+                (Scope::Platform, BTreeSet::from([Name::new(lists).unwrap()])),
+            )]
+            .into(),
+            images: images.to_vec(),
+            ..Default::default()
+        };
+        // Whether the disk, and the image volume, stay open.
+        let kept = |a: &Assigned, disk: &Volume| (keeps(a, &mine, disk), keeps(a, &mine, &source));
+
+        assert_eq!(kept(&view(&used, "disk", &[]), &used), (true, true));
+        assert_eq!(kept(&view(&used, "other", &[]), &used), (false, false));
+        let with = |f: fn(&mut Volume)| {
+            let mut v = used.clone();
+            f(&mut v);
+            kept(&view(&v, "disk", &[]), &v)
+        };
+        assert_eq!(with(|v| v.status.filled = true), (true, false), "filled");
+        let gone = with(|v| v.status.attached_to = Some(Uuid::now_v7()));
+        assert_eq!(gone, (false, false), "of an instance not here");
+        let deleting = with(|v| v.status.phase = VolumePhase::Deleting);
+        assert_eq!(deleting, (false, false), "being deleted");
+        let elsewhere = with(|v| v.status.pool.as_mut().unwrap().uid = Uuid::now_v7());
+        assert_eq!(elsewhere, (false, false), "on a pool released");
+
+        // The image's own volume while it is imported here, not another image's.
+        let mut other = importing.clone();
+        other.metadata.uid = Uuid::now_v7();
+        for (images, open) in [([importing], true), ([other], false)] {
+            let a = view(&used, "other", &images);
+            assert_eq!(kept(&a, &used), (false, open));
+        }
+    }
+
+    /// An instance gets no boot disk that is not filled from its image yet, and a fill copies only
+    /// from the volume the controller recorded, which that image owns.
+    #[test]
+    fn an_unfilled_boot_disk_is_not_given_and_is_filled_only_from_its_image() {
+        let image = Uuid::now_v7();
+        let inst: Instance = object(
+            "web",
+            serde_json::json!({"vcpus": 1, "memory_mib": 256,
+                "boot_disk": {"volume_type": "fast", "size_gib": 1}}),
+            serde_json::json!({}),
+        );
+        let source = ready_volume(
+            "debian-image",
+            serde_json::json!({"owner": {"image": image}}),
+        );
+        let boot = ready_volume(
+            "web-boot",
+            serde_json::json!({"attached_to": inst.metadata.uid,
+                "fill": {"image": image, "volume": source.metadata.uid, "size_bytes": 1024}}),
+        );
+        let s = storage(&[&source, &boot]);
+        // How many disks the instance gets, and how many copies run, with these two volumes.
+        let with = |source: &Volume, boot: &Volume| {
+            let a = Assigned {
+                volumes: vec![source.clone(), boot.clone()],
+                volume_types: vec![object(
+                    "fast",
+                    serde_json::json!({"pools": ["p1"]}),
+                    serde_json::json!(null),
+                )],
+                ..Default::default()
+            };
+            (s.disks(Some(&a), &inst).ready.len(), s.fills(&a).len())
+        };
+        assert_eq!(with(&source, &boot), (0, 1), "being filled");
+        let mut filled = boot.clone();
+        filled.status.filled = true;
+        assert_eq!(with(&source, &filled), (1, 0), "filled");
+        let mut others = source.clone();
+        others.status.owner = Some(VolumeOwner::Image {
+            image: Uuid::now_v7(),
+        });
+        assert_eq!(with(&others, &boot), (0, 0), "another image's volume");
+        others.status.owner = None;
+        assert_eq!(with(&others, &boot), (0, 0), "a volume of no image");
+        let mut another = boot.clone();
+        another.status.fill.as_mut().unwrap().volume = boot.metadata.uid;
+        assert_eq!(with(&source, &another), (0, 0), "not the one recorded");
+    }
+
+    /// A driver whose volumes attach as what it is told.
+    #[derive(Clone)]
+    struct Answers(Option<drv::attach_volume_response::Device>);
+
+    impl Driver for Answers {
+        async fn claim_pool(
+            &self,
+            _: drv::ClaimPoolRequest,
+        ) -> Result<drv::ClaimPoolResponse, tonic::Status> {
+            Ok(Default::default())
+        }
+        async fn release_pool(
+            &self,
+            _: drv::ReleasePoolRequest,
+        ) -> Result<drv::ReleasePoolResponse, tonic::Status> {
+            Ok(Default::default())
+        }
+        async fn get_pool(
+            &self,
+            _: drv::GetPoolRequest,
+        ) -> Result<drv::GetPoolResponse, tonic::Status> {
+            Ok(Default::default())
+        }
+        async fn list_volumes(
+            &self,
+            _: drv::ListVolumesRequest,
+        ) -> Result<drv::ListVolumesResponse, tonic::Status> {
+            Ok(Default::default())
+        }
+        async fn create_volume(
+            &self,
+            r: drv::CreateVolumeRequest,
+        ) -> Result<drv::CreateVolumeResponse, tonic::Status> {
+            Ok(drv::CreateVolumeResponse {
+                size_bytes: r.size_bytes,
+            })
+        }
+        async fn grow_volume(
+            &self,
+            _: drv::GrowVolumeRequest,
+        ) -> Result<drv::GrowVolumeResponse, tonic::Status> {
+            Ok(Default::default())
+        }
+        async fn delete_volume(
+            &self,
+            _: drv::DeleteVolumeRequest,
+        ) -> Result<drv::DeleteVolumeResponse, tonic::Status> {
+            Ok(Default::default())
+        }
+        async fn attach_volume(
+            &self,
+            _: drv::AttachVolumeRequest,
+        ) -> Result<drv::AttachVolumeResponse, tonic::Status> {
+            Ok(drv::AttachVolumeResponse {
+                device: self.0.clone(),
+            })
+        }
+        async fn detach_volume(
+            &self,
+            _: drv::DetachVolumeRequest,
+        ) -> Result<drv::DetachVolumeResponse, tonic::Status> {
+            Ok(Default::default())
+        }
+    }
+
+    impl Drivers for Answers {
+        type Driver = Self;
+        fn get(&self, _: StorageDriver) -> &Self {
+            self
+        }
+    }
+
+    /// A driver's device is used only if it is a block device at an absolute path: with a relative
+    /// path, or a kind this agent does not know (read as none), the volume is not looked at. The
+    /// control: an absolute path is (here a file that is not there).
+    #[tokio::test]
+    async fn a_device_that_is_not_a_block_device_at_an_absolute_path_is_refused() {
+        use drv::attach_volume_response::Device;
+        let v: Volume = object(
+            "v1",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({"phase": "placed", "granted_bytes": GIB}),
+        );
+        let mut client =
+            ControlClient::new(Channel::from_static("http://127.0.0.1:9").connect_lazy());
+        let on = (drv::Pool::default(), StorageDriver::Lvm);
+        let block = |path: &str| Some(Device::Block(drv::BlockDevice { path: path.into() }));
+        let unknown = "the driver answered with an unknown kind of device";
+        for (device, refused) in [
+            (block("dev/vg/v1"), true),
+            (block(""), true),
+            (None, true),
+            (block("/nonexistent/v1"), false),
+        ] {
+            let tools = Tools {
+                drivers: Answers(device.clone()),
+                crypt: FakeCrypt::default(),
+            };
+            let r = tools
+                .volume_step(
+                    &mut client,
+                    &v,
+                    &on,
+                    Some(None),
+                    &mut VolumeState::default(),
+                )
+                .await
+                .unwrap();
+            assert!(!r.open && !r.format_started, "{device:?}");
+            assert_eq!(r.message == unknown, refused, "{device:?}: {}", r.message);
+        }
+    }
+
+    /// The one place a key arrives from the controller holds it in memory that is erased when it
+    /// is dropped, and hands it on as such. A source check: that the memory is erased is
+    /// `zeroize`'s own promise.
+    #[test]
+    fn a_received_key_is_kept_in_memory_that_is_erased() {
+        let src = include_str!("mod.rs");
+        let (src, _) = src.split_once("#[cfg(test)]\nmod tests {").unwrap();
+        assert_eq!(src.matches("get_volume_key(").count(), 1);
+        assert_eq!(src.matches("into_inner().key").count(), 1);
+        assert!(src.contains("let key = Zeroizing::new(r.into_inner().key);"));
+        assert!(src.contains(") -> Result<Zeroizing<Vec<u8>>, String> {"));
     }
 }
