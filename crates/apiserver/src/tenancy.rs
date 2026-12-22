@@ -6,7 +6,7 @@
 //! ([`torngat_api::tenancy::StateKey`]): which object has the name now (its uid), and whether it is
 //! being deleted. A create writes both in one transaction, on the condition that the state key is
 //! absent; a change of the record leaves the state key as it is. So the revision of a state key
-//! names one object in one state, and a write conditioned on it ([`transact_in`]) is made in that
+//! names one object in one state, and a write conditioned on it ([`transact_within`]) is made in that
 //! object while it is not being deleted, or not at all. No revision is stored: revisions start
 //! again after a restore.
 //!
@@ -142,7 +142,7 @@ fn changed(of: &Scope) -> ApiError {
 /// delete was refused meanwhile), is tried again, at most [`CAS_RETRIES`] times; another object of
 /// that name is `ABORTED`, none `NOT_FOUND`, one being deleted `FAILED_PRECONDITION`. Otherwise
 /// the store's own answer: a failed condition has its position in `conditions`.
-pub(crate) async fn transact_in(
+pub(crate) async fn transact_within(
     st: &AppState,
     mut within: Resolved,
     conditions: Vec<Condition>,
@@ -382,7 +382,7 @@ where
             revision,
         };
         let put = Operation::Put { key, value };
-        let done = transact_in(st, within.clone(), vec![read], vec![put]).await?;
+        let done = transact_within(st, within.clone(), vec![read], vec![put]).await?;
         if done.is_ok() {
             tracing::info!(object = %path(of), uid = %within.uid, by_name = %by.name(),
                 "tenancy object changed");
@@ -596,7 +596,7 @@ async fn create_project_in(
     let of = Scope::Project { org, project };
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
     let (conditions, writes) = write_of_new(&of, &obj)?;
-    match transact_in(st, within, conditions, writes).await? {
+    match transact_within(st, within, conditions, writes).await? {
         Ok(revision) => Ok(created(st, by, &of, obj, revision)),
         Err(StoreError::ConditionFailed { .. }) => {
             Err(taken::<ProjectSpec, ProjectStatus>(st, &of).await?)

@@ -50,7 +50,7 @@ keyspace `tenancy`:
 
 A create writes them in one transaction, on the condition that none is there; a change writes the object only.
 So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
-conditioned on the revision the request read (`tenancy::resolve`, `transact_in`): it lands in that object while it is not
+conditioned on the revision the request read (`tenancy::resolve`, `transact_within`): it lands in that object while it is not
 being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
 
