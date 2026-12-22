@@ -117,7 +117,7 @@ impl KeySet {
 impl fmt::Debug for KeySet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeySet")
-            .field("keys", &self.keys.len())
+            .field("usable", &self.keys.len())
             .field("unnamed", &self.unnamed)
             .finish()
     }

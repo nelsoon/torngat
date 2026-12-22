@@ -44,7 +44,8 @@ impl Double {
     #[track_caller]
     fn takes(&self, changes: Value) -> torngat_oidc::Identity {
         self.judge(&self.signer.with(changes.clone()))
-            .unwrap_or_else(|refusal| panic!("{changes}: {refusal:?}"))
+            .map_err(|refusal| format!("{changes}: {refusal:?}"))
+            .unwrap()
     }
 
     /// What the good token gives with these header members changed, before any key is looked at.
@@ -650,7 +651,7 @@ fn a_token_never_reaches_the_log_or_an_error() {
             .count(),
         3
     );
-    assert_eq!(format!("{:?}", d.keys), "KeySet { keys: 1, unnamed: 0 }");
+    assert_eq!(format!("{:?}", d.keys), "KeySet { usable: 1, unnamed: 0 }");
     // A refusal is one of a closed list and has no field to carry anything in: one byte.
     assert_eq!(std::mem::size_of::<Refusal>(), 1);
     assert_eq!(std::mem::size_of::<KeySetError>(), 1);
