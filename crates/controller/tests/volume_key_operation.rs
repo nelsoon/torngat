@@ -1075,7 +1075,8 @@ async fn a_project_key_is_not_used_under_another_path() {
 /// Limit: a taken-over serving program that names a project's uid under another path, and has a
 /// key made there before the project's first one, takes the uid's one key record: the project gets
 /// no key from then on, as the record is another path's. No data is lost, as no disk of the project
-/// had a key, and no key of it is given out. The project has to be made again under another uid.
+/// had a key, and no key of it is given out. No remedy yet: the project cannot be ended until the
+/// end of a project is built (#555), which lets it be deleted and made again; preventing it is #643.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_serving_program_that_uses_a_project_s_uid_first_denies_it_its_keys() {
     let (e, p, uid) = ready().await;
@@ -1086,7 +1087,8 @@ async fn a_serving_program_that_uses_a_project_s_uid_first_denies_it_its_keys() 
     let another = refused("the project's key is another project's");
     assert_eq!(refusal(ask(&e, "n1", &v).await), another);
     assert_eq!(key_records(&e).await, before);
-    // Made again, it has a key of its own.
+    // Only the uid is taken, not the name: with the state key set to a new uid by hand, which is no
+    // operator's remedy, keys are made.
     name_project(&e, &web(), Uuid::now_v7()).await;
     assert_eq!(given(ask(&e, "n1", &v).await).0, 2);
     e.store.shutdown().await.unwrap();
