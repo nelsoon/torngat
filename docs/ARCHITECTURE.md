@@ -1120,7 +1120,8 @@ instance's link cleared (one transaction).
   platform shipped as signed systemd-sysext layers that update without a reboot.
 - Two `/usr` slots: an OS update is written to the one not running, with its signed UKI, and is
   tried once (systemd-boot boot counting). It is kept only if `torngat-boot-check` passes in that
-  boot (`systemd-bless-boot`); any failure, or a recovery key prompt the TPM would need, reboots into
+  boot (`systemd-bless-boot`), on a member of the store with its controller, serving and scheduling
+  programs up for 30 s without a restart; any failure, or a recovery key prompt the TPM would need, reboots into
   the previous version instead (`image/README.md`, "Trial boots and fallback"). Before an update
   writes anything, `crates/hostupdate` checks it against the running image: signatures by the
   image's own certificate, a newer version, the same PCR policy key and command-line rules, and
@@ -1436,7 +1437,10 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   the liveness stream's socket directory (S2-8b, below); its sandbox is the controller program's,
   with `/run` read-only but for that directory and that program's directory hidden
   (`the_serving_unit_runs_it_as_its_own_user_without_the_controller_s_state`,
-  `the_liveness_directory_is_made_by_root`).
+  `the_liveness_directory_is_made_by_root`). Since S2-8d no unit of the three programs, of the
+  wipes or of the offline commands' controller half sees the host's IPC namespace, `/dev/shm` or
+  `/dev/mqueue`, which `PrivateDevices=yes` leaves writable; `image/test/hardening.sh` scenario
+  `unit` checks the three running programs on a node.
   It offers reads and watches, writes under the caller's list of key prefixes, and, to the serving
   program only, named operations. The scheduling program has no operation that uses a key or signs:
   it may ask one question, whether a volume's key was destroyed, and is answered yes or no (Q459 a);

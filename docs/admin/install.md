@@ -116,9 +116,11 @@ controller whose vote was taken away by a recovery answers nodes there itself.
 The controller's store and keys are in the controller program (`torngat-controller.service`, as the user
 `torngat-controller`, its data in `/var/lib/torngat-controller`); its API, control and join endpoints are in the serving
 program (`torngat-controller-serve.service`, as the user `torngat-serving`, its data in
-`/var/lib/torngat-controller-serve`). Both run apart from the node's agent (`torngatd.service`, `torngatd run`). The agent
-starts, stops and restarts the controller program as the node's membership asks, and the serving program follows it:
-do not enable or start either yourself. Their logs are `journalctl -u torngat-controller -u torngat-controller-serve`.
+`/var/lib/torngat-controller-serve`). The scheduling program (`torngat-controller-schedule.service`, as the user
+`torngat-scheduling`, with no data and no network) places instances. The three run apart from the node's agent
+(`torngatd.service`, `torngatd run`). The agent starts, stops and restarts the controller program as the node's
+membership asks, and the other two follow it: do not enable or start any of them yourself. Their logs are
+`journalctl -u torngat-controller -u torngat-controller-serve -u torngat-controller-schedule`.
 
 Listening on every address exposes the API on every network the controller is on.
 

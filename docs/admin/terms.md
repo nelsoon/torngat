@@ -35,7 +35,8 @@ the [controller program](#controller-program). See [The programs of a node](node
 **Controller program**: the program `torngatd controller` (the unit `torngat-controller.service`) that the agent
 starts, as a user of its own, on a node that holds a copy of the store (a controller or a standby controller). It
 holds the store and the cluster's keys; the serving program (`torngatd serve`, the unit
-`torngat-controller-serve.service`), which starts and stops with it, serves the API and the endpoints. It is a program; the [controller role](#controller-role) is
+`torngat-controller-serve.service`) serves the API and the endpoints, and the scheduling program (`torngatd schedule`,
+the unit `torngat-controller-schedule.service`) places instances; both start and stop with it. It is a program; the [controller role](#controller-role) is
 what an administrator gives a node. See [The programs of a node](nodes.md#the-programs-of-a-node).
 
 **Instance**: a virtual machine that the cluster runs. It is placed on a node with the compute role and runs there as

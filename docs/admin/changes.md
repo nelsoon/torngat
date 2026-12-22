@@ -36,6 +36,12 @@ node; without them no update can be made.
 - When it does not run on the controller that leads, nothing is placed, `torngat node get` of that controller's node
   shows `status.scheduler` `paused` with the new reason `scheduler_not_running`, and its `controller` role is in
   `error` ([A paused scheduler](nodes.md#a-paused-scheduler)). The lead does not move for it.
+- A host update's trial boot is marked good on a controller or a standby controller only when the scheduling program,
+  too, has run for 30 seconds without restarting. On a node that has the serving program already, install this
+  release's platform extension before its host image: with the new image and an extension without the scheduling
+  program, the boot check waits for it, and after 15 minutes the node reboots into its previous image.
+- The controller and the serving programs no longer see the shared memory and the message queues of the machine
+  (`/dev/shm`, `/dev/mqueue`), nor does the scheduling program. Nothing to do.
 
 ## The API and the endpoints run in a program of their own (breaking)
 
