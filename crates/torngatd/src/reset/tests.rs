@@ -2202,8 +2202,8 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
         .await
         .expect("the serving program's stop took too long");
     // The task that accepts holds the listener and closes it once it saw that its server is gone,
-    // which under load can be after the stop returned.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    // which under load can be just after the stop returned: both within 2 s of it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     for down in [at.api, at.api_tls] {
         loop {
             match tokio::net::TcpStream::connect(down).await {
