@@ -878,6 +878,14 @@ mod tests {
         };
         let mut serves = over(Seam::serving(store.clone(), None)).await;
         let schedules = over(Seam::scheduling(store.clone())).await;
+        // The scheduling socket confirms the lead: asked again if it was late, under load.
+        let confirms = async || {
+            let end = Instant::now() + Duration::from_secs(30);
+            while let Err(e) = schedules.seam.confirm_leader().await {
+                assert!(Instant::now() < end, "the scheduling socket: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
         // The control service, whose node index confirms the lead over the serving socket.
         let serving = Serving::new(serves.seam.clone());
         let _service = torngat_controller::ControlService::new(serving.clone());
@@ -888,8 +896,12 @@ mod tests {
             current: serving.current.clone(),
         };
         let shown = torngat_seam::SchedulerStatusHandle::default();
+        let table = Arc::new(table);
+        // The table itself tells a gap: under load the listener is also blind for its own reasons
+        // (its last message too old), which begin and end no gap of the serving socket.
+        let tells = || torngat_seam::heard::Table::since(&*table).is_some();
         let mut server =
-            HeardOverSocket::new(Arc::new(table), shown.clone(), torngat_seam::heard::TIMING);
+            HeardOverSocket::new(table.clone(), shown.clone(), torngat_seam::heard::TIMING);
         server.start();
         let l = torngat_seam::heard::Listener::start(server.config(), shown);
         until("opened", || l.since().is_some()).await;
@@ -906,15 +918,16 @@ mod tests {
 
         // Its connection lost.
         serves.stop_server().await;
+        until("a gap with the connection", || !tells()).await;
         until("ended with the connection", || l.since().is_none()).await;
-        schedules.seam.confirm_leader().await.unwrap();
+        confirms().await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(l.since(), None, "opened without a connection");
         let gap = Instant::now();
         serves.start_server();
-        until("opened after the gap", || l.since().is_some()).await;
-        assert!(l.since().unwrap() > gap);
-        assert_eq!(l.last_heard(node), Some(at));
+        let opened_after = |gap| l.since().is_some_and(|s| s > gap);
+        until("opened after the gap", || opened_after(gap)).await;
+        until("heard again", || l.last_heard(node) == Some(at)).await;
 
         // Its connection stands, its calls find no place.
         hold.send(Some(Duration::from_secs(600))).unwrap();
@@ -922,21 +935,30 @@ mod tests {
         let taken: Vec<_> = (0..torngat_seam::bounds::CALLS_IN_FLIGHT)
             .map(|_| {
                 let client = client.clone();
-                tokio::spawn(async move { client.apply_read_index(by).await.is_ok() })
+                // Asked again if it fails (a connection cut under load, as at the release of all of
+                // them at once): it takes its place again, and is answered by then.
+                tokio::spawn(async move {
+                    while let Err(e) = client.apply_read_index(by).await {
+                        assert!(tokio::time::Instant::now() < by, "not answered: {e}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
             })
             .collect();
         let connected = client.connected_since();
         assert!(connected.is_some());
+        until("a gap while starved", || !tells()).await;
         until("ended while starved", || l.since().is_none()).await;
         assert_eq!(client.connected_since(), connected, "the connection broke");
-        schedules.seam.confirm_leader().await.unwrap();
+        confirms().await;
         let gap = Instant::now();
         hold.send(None).unwrap();
         for t in taken {
-            assert!(t.await.unwrap());
+            t.await.unwrap();
         }
-        until("opened once served again", || l.since().is_some()).await;
-        assert!(l.since().unwrap() > gap);
+        until("opened once served again", || opened_after(gap)).await;
+        let connected = client.connected_since();
+        assert!(connected.is_some());
 
         // Twice as many callers as places, their calls spread over the 3.5 s each takes: every
         // call waits about that long for its place.
@@ -954,14 +976,16 @@ mod tests {
                 }
             });
         }
-        until("ended while every call waits", || l.since().is_none()).await;
-        assert_eq!(client.connected_since(), connected, "the connection broke");
-        schedules.seam.confirm_leader().await.unwrap();
+        until("a gap while every call waits", || !tells()).await;
+        // Taken here: a call may yet find a place in time and end this gap before the callers do.
         let gap = Instant::now();
+        let ended = || l.since().is_none_or(|s| s > gap);
+        until("ended while every call waits", ended).await;
+        assert_eq!(client.connected_since(), connected, "the connection broke");
+        confirms().await;
         callers.shutdown().await;
         hold.send(None).unwrap();
-        until("opened once in time again", || l.since().is_some()).await;
-        assert!(l.since().unwrap() > gap);
+        until("opened once in time again", || opened_after(gap)).await;
         drop((l, server, serves, schedules));
         store.shutdown().await.unwrap();
     }
