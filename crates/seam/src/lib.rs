@@ -58,6 +58,7 @@ pub mod heard;
 mod on_node;
 pub mod operations;
 pub mod relay;
+mod remove_instance;
 pub mod server;
 #[cfg(feature = "test-util")]
 pub mod testing;
@@ -90,6 +91,7 @@ pub use operations::{
     OpError, OpFuture, Operations, PlatformKeyOperations, SealedBackup, Secret, ServerCertificates,
     TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
 };
+pub use remove_instance::remove_instance;
 pub use watch::Watch;
 
 /// Who calls the controller program through a seam.
