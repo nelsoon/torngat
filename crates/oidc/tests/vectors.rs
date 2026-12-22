@@ -25,8 +25,8 @@ fn the_written_out_tokens_give_what_they_must() {
         let given = match judge(token, &provider(), &keys, at(NOW)) {
             Ok(user) => {
                 assert_eq!(
-                    (user.subject.as_str(), user.groups),
-                    ("alice-1", vec!["dev".into(), "ops".into()])
+                    (user.subject(), user.groups()),
+                    ("alice-1", &["dev".to_owned(), "ops".to_owned()][..])
                 );
                 "ok".to_owned()
             }

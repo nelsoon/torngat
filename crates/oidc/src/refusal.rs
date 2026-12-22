@@ -37,6 +37,9 @@ pub enum Refusal {
     AlgorithmNotAccepted,
 
     // Of its key and signature (`Unverified::verify`).
+    /// No fault of the token: the caller holds other keys than the record's.
+    #[error("the keys held are not those of the provider's record")]
+    KeysOfAnotherSource,
     /// The issuer and the audience fit: the provider may have begun to sign with a new key.
     #[error("the token names a key that is not held")]
     UnknownKey,

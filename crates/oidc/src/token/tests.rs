@@ -6,12 +6,14 @@
 use serde_json::{Value, json};
 
 use super::*;
+use crate::provider::KeySource;
 
 /// Whether the signature of `token` holds under the one key `jwk`.
 fn holds(jwk: &Value, token: &str) -> bool {
     let mut jwk = jwk.clone();
     jwk["kid"] = "key".into();
-    let set = KeySet::parse(json!({ "keys": [jwk] }).to_string().as_bytes()).unwrap();
+    let source = KeySource::new(Uuid::nil(), 0);
+    let set = KeySet::parse(source, json!({ "keys": [jwk] }).to_string().as_bytes()).unwrap();
     let Ok(token) = Compact::parse(token.as_bytes()) else {
         return false;
     };

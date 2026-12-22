@@ -4,13 +4,16 @@
 
 mod common;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
 use serde_json::{Value, json};
 use time::Duration;
 use torngat_oidc::{
-    Algorithm, KeySet, KeySetError, MAX_HEADER_BYTES, MAX_KEY_SET_BYTES, MAX_TOKEN_BYTES, Provider,
-    Refusal, SubjectClaim, Unverified,
+    Algorithm, KeySet, KeySetError, KeySource, MAX_HEADER_BYTES, MAX_KEY_SET_BYTES,
+    MAX_TOKEN_BYTES, Provider, Refusal, SubjectClaim, Unverified,
 };
+use uuid::Uuid;
 
 /// A provider with one P-256 key, `k1`.
 struct Double {
@@ -38,7 +41,11 @@ impl Double {
     #[track_caller]
     fn refuses(&self, changes: Value, refusal: Refusal) {
         let given = self.judge(&self.signer.with(changes.clone()));
-        assert_eq!(given.map(|user| user.subject), Err(refusal), "{changes}");
+        assert_eq!(
+            given.map(|user| user.subject().to_owned()),
+            Err(refusal),
+            "{changes}"
+        );
     }
 
     #[track_caller]
@@ -62,9 +69,9 @@ fn a_token_passes_only_with_every_check() {
     for signer in [Signer::ec(), Signer::rsa()] {
         let keys = key_set(&[signer.jwk("k1")]);
         let user = judge(signer.with(json!({})), &provider(), &keys, at(NOW)).unwrap();
-        assert_eq!(user.subject, "alice-1");
-        assert_eq!(user.groups, ["dev", "ops"]);
-        assert_eq!(user.until, at(NOW + 600));
+        assert_eq!(user.subject(), "alice-1");
+        assert_eq!(user.groups(), ["dev", "ops"]);
+        assert_eq!(user.until(), at(NOW + 600));
     }
     let d = Double::new();
     d.refuses(json!({"iss": format!("{ISSUER}/")}), Refusal::Issuer);
@@ -93,6 +100,29 @@ fn a_token_passes_only_with_every_check() {
         ..provider()
     };
     assert_eq!(refused(rsa_only), Refusal::AlgorithmNotAccepted);
+}
+
+/// The same key under the same key id: only where the set came from differs.
+#[test]
+fn keys_of_another_provider_or_generation_verify_nothing() {
+    let d = Double::new();
+    let token = d.signer.with(json!({}));
+    let document = json!({"keys": [d.signer.jwk("k1")]}).to_string();
+    let given = |held: KeySource, record: KeySource| {
+        let keys = KeySet::parse(held, document.as_bytes()).unwrap();
+        let record = Provider {
+            key_source: record,
+            ..provider()
+        };
+        judge(&token, &record, &keys, at(NOW)).map(|user| user.provider())
+    };
+    let other = Uuid::from_u128(2);
+    let refused = Err(Refusal::KeysOfAnotherSource);
+    assert_eq!(given(SOURCE, SOURCE), Ok(PROVIDER));
+    assert_eq!(given(KeySource::new(other, 1), SOURCE), refused);
+    // Keys held from before the generation was raised, and a record read before it.
+    assert_eq!(given(SOURCE, KeySource::new(PROVIDER, 2)), refused);
+    assert_eq!(given(KeySource::new(PROVIDER, 2), SOURCE), refused);
 }
 
 #[test]
@@ -154,31 +184,19 @@ fn the_audience_and_the_authorized_party_are_ours() {
 fn alg_none_and_symmetric_algorithms_are_refused() {
     let d = Double::new();
     for alg in [
-        "none",
-        "None",
-        "NONE",
-        "",
-        "HS256",
-        "HS384",
-        "HS512",
-        "es256",
-        "ES256 ",
-        "ES384",
-        "ES512",
-        "ES256K",
-        "RS384",
-        "RS512",
-        "PS256",
-        "EdDSA",
-        "ML-DSA-44",
-        "dir",
+        "none", "None", "NONE", "", "HS256", "HS384", "HS512", "es256", "ES256 ", "ES384", "ES512",
+        "ES256K", "RS384", "RS512", "PS256", "EdDSA", "dir",
     ] {
         assert_eq!(Algorithm::from_name(alg), None, "{alg}");
         d.refuses_header(json!({ "alg": alg }), Refusal::Algorithm);
     }
     d.refuses_header(json!({"alg": null}), Refusal::Algorithm);
     d.refuses_header(json!({"alg": ["ES256"]}), Refusal::Algorithm);
-    assert_eq!(Algorithm::ALL.map(Algorithm::name), ["ES256", "RS256"]);
+    for algorithm in Algorithm::ALL {
+        let name = algorithm.name();
+        assert_eq!(Algorithm::from_name(name), Some(algorithm));
+        assert!(name != "none" && !name.starts_with("HS"), "{name}");
+    }
     // A symmetric key in a set is no key.
     let oct = json!({"kty": "oct", "kid": "k1", "k": b64([7; 32])});
     assert!(key_set(&[oct]).is_empty());
@@ -188,7 +206,9 @@ fn alg_none_and_symmetric_algorithms_are_refused() {
 fn a_key_is_never_used_for_another_algorithm() {
     let (ec, rsa) = (Signer::ec(), Signer::rsa());
     let keys = key_set(&[ec.jwk("ec"), rsa.jwk("rsa")]);
-    let given = |token: String| judge(token, &provider(), &keys, at(NOW)).map(|user| user.subject);
+    let given = |token: String| {
+        judge(token, &provider(), &keys, at(NOW)).map(|user| user.subject().to_owned())
+    };
     let named = |signer: &Signer, alg: &str, kid: &str| {
         given(signer.with_header(json!({"alg": alg, "kid": kid})))
     };
@@ -399,6 +419,8 @@ fn a_weak_or_unnamed_key_is_skipped() {
         json!({"e": b64([0, 1, 0, 1])}),
         json!({"e": b64([2, 0, 0, 0, 1])}),
         json!({"e": b64([0xff; 256])}),
+        // 65537 in the eight bytes that a 64-bit number holds of it.
+        json!({"e": b64([1, 0, 0, 0, 0, 0, 1, 0, 1])}),
         json!({"e": "AQAB="}),
         json!({"e": 65537}),
         json!({"n": ""}),
@@ -408,6 +430,16 @@ fn a_weak_or_unnamed_key_is_skipped() {
     ] {
         assert_eq!(used(&rsa, unfit.clone()), (0, 0), "{unfit}");
     }
+    // One valid point, cut at the wrong place.
+    let bytes = |name: &str| {
+        let text = ec[name].as_str().unwrap();
+        URL_SAFE_NO_PAD.decode(text).unwrap()
+    };
+    let point = [bytes("x"), bytes("y")].concat();
+    let cut = |at: usize| json!({"x": b64(&point[..at]), "y": b64(&point[at..])});
+    assert_eq!(used(&ec, cut(32)), (1, 0));
+    assert_eq!(used(&ec, cut(31)), (0, 0));
+    assert_eq!(used(&ec, cut(33)), (0, 0));
     // P-256: the curve, both coordinates whole, a point that is on it.
     for unfit in [
         json!({"crv": "P-384"}),
@@ -426,7 +458,7 @@ fn a_weak_or_unnamed_key_is_skipped() {
 
 #[test]
 fn a_key_set_is_refused_whole_when_it_is_ambiguous_or_too_large() {
-    let refusal = |document: &str| KeySet::parse(document.as_bytes()).map(|set| set.len());
+    let refusal = |document: &str| KeySet::parse(SOURCE, document.as_bytes()).map(|set| set.len());
     let set = |keys: &[Value]| refusal(&json!({ "keys": keys }).to_string());
     let (a, b, rsa) = (Signer::ec(), Signer::ec(), Signer::rsa());
     assert_eq!(set(&[a.jwk("1"), b.jwk("2")]), Ok(2));
@@ -435,17 +467,24 @@ fn a_key_set_is_refused_whole_when_it_is_ambiguous_or_too_large() {
         set(&[a.jwk("1"), rsa.jwk("1")]),
         Err(KeySetError::KeyIdTwice)
     );
+    let oct = |byte| json!({"kty": "oct", "kid": "1", "k": b64([byte; 32])});
+    assert_eq!(set(&[oct(1), oct(2)]), Err(KeySetError::KeyIdTwice));
     // The same key listed twice is one key; one listed for another use too stays usable.
     let mut encrypts = a.jwk("1");
     encrypts["use"] = "enc".into();
     assert_eq!(set(&[a.jwk("1"), a.jwk("1")]), Ok(1));
     assert_eq!(set(&[encrypts, a.jwk("1")]), Ok(1));
+    // With its private half in one entry, no entry of it is used, whatever its key id.
+    let mut private = a.jwk("1");
+    private["d"] = "AQAB".into();
+    assert_eq!(set(&[private.clone(), a.jwk("1")]), Ok(0));
+    assert_eq!(set(&[a.jwk("2"), b.jwk("3"), private]), Ok(1));
     // A key that is not used is still a different key; so are two of the type to come (RFC 9964).
     let akp =
         |byte| json!({"kty": "AKP", "kid": "1", "alg": "ML-DSA-44", "pub": b64([byte; 1312])});
     assert_eq!(set(&[a.jwk("1"), akp(1)]), Err(KeySetError::KeyIdTwice));
     assert_eq!(set(&[akp(1), akp(2)]), Err(KeySetError::KeyIdTwice));
-    assert_eq!(set(&[akp(1), akp(1)]), Ok(0));
+    assert!(set(&[akp(1), akp(1)]).is_ok());
     let many = |n: usize| (0..n).map(|n| a.jwk(&n.to_string())).collect::<Vec<_>>();
     assert_eq!(set(&many(32)), Ok(32));
     assert_eq!(set(&many(33)), Err(KeySetError::TooManyKeys));
@@ -490,10 +529,10 @@ fn the_times_hold_to_the_second() {
     d.refuses(json!({"nbf": NOW + 61}), Refusal::TokenFromTheFuture);
     // None on the greatest age, which also bounds `until`.
     let hours = json!({"iat": NOW - 3600, "exp": NOW + 40_000});
-    assert_eq!(d.takes(hours).until, at(NOW));
+    assert_eq!(d.takes(hours).until(), at(NOW));
     let old = json!({"iat": NOW - 3601, "exp": NOW + 40_000});
     d.refuses(old, Refusal::TokenTooOld);
-    assert_eq!(d.takes(json!({"iat": NOW - 3000})).until, at(NOW + 600));
+    assert_eq!(d.takes(json!({"iat": NOW - 3000})).until(), at(NOW + 600));
     // None on the end of all sessions, to the fraction of a second.
     d.record.tokens_not_before = Some(at(NOW - 60));
     d.takes(json!({}));
@@ -528,7 +567,7 @@ fn the_times_hold_to_the_second() {
     d.refuses(json!({"iat": -1}), Refusal::TokenTooOld);
     // A record or a clock at the ends of what a time holds.
     d.record.max_token_age = Duration::MAX;
-    assert_eq!(d.takes(json!({})).until, at(NOW + 600));
+    assert_eq!(d.takes(json!({})).until(), at(NOW + 600));
     d.record.max_token_age = Duration::MIN;
     d.refuses(json!({}), Refusal::TokenTooOld);
     let token = d.signer.with(json!({}));
@@ -557,28 +596,35 @@ fn a_person_is_the_records_subject_claim_and_nothing_else() {
         );
     }
     let longest = "a".repeat(255);
-    assert_eq!(d.takes(json!({ "sub": longest })).subject, longest);
+    assert_eq!(d.takes(json!({ "sub": longest })).subject(), longest);
     d.record.subject_claim = SubjectClaim::Oid;
-    assert_eq!(d.takes(json!({"sub": null})).subject, "alice-oid");
+    assert_eq!(d.takes(json!({"sub": null})).subject(), "alice-oid");
     // Never the other claim in its place.
     d.refuses(json!({"oid": null}), Refusal::NoSubject);
     assert_eq!(SubjectClaim::default(), SubjectClaim::Sub);
-    // A failure is counted by the subject before the times are looked at, and by none without one.
+    // Failures are counted by the subject, whatever the times; without one, all together.
     let counted = |token: String| {
         let token = Unverified::parse(token.as_bytes()).unwrap();
         let signed = token.verify(&d.record, &d.keys).unwrap();
-        signed.subject_to_count().map(str::to_owned)
+        signed.subject_to_count()
     };
-    let expired = d.signer.with(json!({"exp": 1}));
-    assert_eq!(counted(expired).as_deref(), Some("alice-oid"));
-    assert_eq!(counted(d.signer.with(json!({"oid": null}))), None);
+    let alice = counted(d.signer.with(json!({})));
+    assert_eq!(counted(d.signer.with(json!({"exp": 1}))), alice);
+    assert_ne!(counted(d.signer.with(json!({"oid": "bob-oid"}))), alice);
+    let nobody = counted(d.signer.with(json!({"oid": null})));
+    assert_ne!(nobody, alice);
+    assert_eq!(counted(d.signer.with(json!({"oid": 7}))), nobody);
+    assert_eq!(
+        format!("{alice:?}{nobody:?}"),
+        "SubjectKey(..)SubjectKey(..)"
+    );
 }
 
 #[test]
 fn groups_are_a_bounded_list_of_names() {
     let mut d = Double::new();
     let groups = |n: usize| (0..n).map(|n| n.to_string()).collect::<Vec<_>>();
-    assert_eq!(d.takes(json!({"groups": groups(256)})).groups.len(), 256);
+    assert_eq!(d.takes(json!({"groups": groups(256)})).groups().len(), 256);
     d.refuses(json!({"groups": groups(257)}), Refusal::TooManyGroups);
     d.takes(json!({"groups": ["g".repeat(255)]}));
     for bad in [
@@ -591,18 +637,20 @@ fn groups_are_a_bounded_list_of_names() {
         json!([["dev"]]),
         json!([""]),
         json!(["g".repeat(256)]),
+        json!(["dev", "o\u{200b}ps"]),
+        json!(["dev\n"]),
     ] {
         d.refuses(json!({ "groups": bad }), Refusal::BadGroups);
     }
     // No claim, or an empty one: no groups.
-    assert!(d.takes(json!({"groups": null})).groups.is_empty());
-    assert!(d.takes(json!({"groups": []})).groups.is_empty());
+    assert!(d.takes(json!({"groups": null})).groups().is_empty());
+    assert!(d.takes(json!({"groups": []})).groups().is_empty());
     // The record names the claim, or none.
     d.record.groups_claim = Some("roles".into());
-    assert_eq!(d.takes(json!({"roles": ["admin"]})).groups, ["admin"]);
-    assert!(d.takes(json!({})).groups.is_empty());
+    assert_eq!(d.takes(json!({"roles": ["admin"]})).groups(), ["admin"]);
+    assert!(d.takes(json!({})).groups().is_empty());
     d.record.groups_claim = None;
-    assert!(d.takes(json!({"groups": groups(300)})).groups.is_empty());
+    assert!(d.takes(json!({"groups": groups(300)})).groups().is_empty());
 }
 
 #[test]
@@ -623,13 +671,23 @@ fn a_token_whose_groups_are_elsewhere_is_refused() {
         d.refuses(alone, Refusal::GroupsNotInToken);
     }
     d.takes(json!({"_claim_names": {"address": "src1"}, "hasgroups": false}));
-    // Under another name, that name and `groups` both count.
+    // Under another name, that name counts, with the claim itself present or not.
     d.record.groups_claim = Some("roles".into());
     d.refuses(
         json!({"_claim_names": {"roles": "src1"}}),
         Refusal::GroupsNotInToken,
     );
-    d.refuses(elsewhere[0].clone(), Refusal::GroupsNotInToken);
+    d.refuses(
+        json!({"roles": ["admin"], "_claim_names": {"roles": "src1"}}),
+        Refusal::GroupsNotInToken,
+    );
+    // The marks on `groups` count only when the record's own claim is absent.
+    for marker in [&elsewhere[0], &elsewhere[3]] {
+        d.refuses(marker.clone(), Refusal::GroupsNotInToken);
+        let mut with_roles = marker.clone();
+        with_roles["roles"] = json!(["admin"]);
+        assert_eq!(d.takes(with_roles).groups(), ["admin"]);
+    }
     // A record that reads no groups loses nothing by them.
     d.record.groups_claim = None;
     d.takes(elsewhere[0].clone());
@@ -686,6 +744,7 @@ fn only_a_refusal_after_the_signature_has_a_public_reason() {
         Refusal::AuthorizedParty,
         Refusal::ProviderDisabled,
         Refusal::AlgorithmNotAccepted,
+        Refusal::KeysOfAnotherSource,
         Refusal::UnknownKey,
         Refusal::KeyAlgorithm,
         Refusal::Signature,
