@@ -303,7 +303,7 @@ pub struct CreateVolumeQuery {
 
 /// What a request id was used for: the volume that was made with it, in the same write.
 #[derive(Debug, Serialize, Deserialize)]
-struct VolumeRequest {
+pub(crate) struct VolumeRequest {
     target: String,
     spec: VolumeSpec,
     labels: BTreeMap<String, String>,
