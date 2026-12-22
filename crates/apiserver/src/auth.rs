@@ -29,7 +29,7 @@ use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::routes::{self, Access, Place};
-use crate::{ApiError, AppState, Gate, Listener, places};
+use crate::{ApiError, AppState, Gate, Listener, body_time, places};
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -366,7 +366,23 @@ pub async fn gate(
                 return Ok(answer);
             }
             req.extensions_mut().insert(principal);
-            Ok(places::holding(held, next.run(req)).await)
+            if held.is_none() {
+                return Ok(next.run(req).await);
+            }
+            // The body is read in the request's place: a client that stops sending it, or has
+            // vanished, must not keep the place.
+            let part = admitted
+                .route
+                .is_some_and(|r| r.group == routes::Group::Upload);
+            let in_all = (!part).then_some(body_time::BODY_TIME);
+            let (head, body) = req.into_parts();
+            let (body, late) = body_time::within(body, in_all);
+            let req = Request::from_parts(head, body);
+            let answer = places::holding(held, next.run(req)).await;
+            if late.is_late() {
+                return Err(ApiError::BodyTooSlow);
+            }
+            Ok(answer)
         }
         Place::Redirect(leader) => {
             let answer = redirect(leader, req.uri());

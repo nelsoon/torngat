@@ -264,5 +264,61 @@ fn the_refusals_named_are_bounded() {
     assert_eq!(minute(&p), (SMALL.total, 100, 0));
 }
 
+/// What this test's thread logged.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The log has one line at the end of a minute in which something was refused, with the counts and
+/// the key's label and fingerprint, and none for a quiet one.
+#[tokio::test(start_paused = true)]
+async fn a_minute_with_refusals_is_logged_once() {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let all = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone());
+    let _set = tracing::subscriber::set_default(all.finish());
+    tracing::callsite::rebuild_interest_cache();
+    let lines = || {
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let of = text.lines().filter(|l| l.contains("API requests at once"));
+        of.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let p = Places::with(SMALL);
+    let places = p.clone();
+    let log = tokio::spawn(async move { places.log_every_minute().await });
+    let held: Vec<_> = (0..2)
+        .map(|_| p.take(Listener::Network, &key(1)).unwrap())
+        .collect();
+    for _ in 0..3 {
+        assert!(p.take(Listener::Network, &key(1)).is_err());
+    }
+    drop(held);
+    tokio::time::sleep(LOG_EVERY - Duration::from_secs(1)).await;
+    assert_eq!(lines(), Vec::<String>::new());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let said = lines();
+    assert_eq!(said.len(), 1, "{said:?}");
+    let most = format!("k1 ({}): 3", AdminFingerprint([1; 32]));
+    let counts = ["peak=2 of=6", "peak_of_one_key=2", "refused_one_key=3"];
+    for has in counts.into_iter().chain([most.as_str()]) {
+        assert!(said[0].contains(has), "{has}: {said:?}");
+    }
+    tokio::time::sleep(10 * LOG_EVERY).await;
+    assert_eq!(lines(), said, "a quiet minute has no line");
+    assert!(!log.is_finished());
+    log.abort();
+}
 #[cfg(feature = "test-util")]
 mod gate;

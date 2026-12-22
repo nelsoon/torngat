@@ -665,6 +665,7 @@ condition of their owner's record, not of the project.
   (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
   listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the
   permission; it is given back when the request, or the task that finishes its work, ends. The version takes none.
+  Such a request's body has 30 s, an image part's 30 s without a byte (`body_time.rs`), then `408`.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes

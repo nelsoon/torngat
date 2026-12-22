@@ -447,6 +447,30 @@ async fn a_request_held_back_is_answered_before_its_body_and_keeps_its_connectio
     s.store.shutdown().await.unwrap();
 }
 
+/// On the wire: a client that says nothing more in the middle of its body, as one that vanished,
+/// is answered `408` once the bound on the body has passed (30 s, waited for here), its connection
+/// is closed and its place is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_silent_in_its_body_loses_its_connection_and_its_place() {
+    let s = server(Listener::Network).await;
+    let all = testing::hold_network_places(&s.places).len();
+    let mut c = s.connect(admin()).await;
+    c.write_all(
+        b"POST /v1/platform/joinTokens HTTP/1.1\r\nHost: api\r\n\
+          Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+    )
+    .await
+    .unwrap();
+    let mut told = Vec::new();
+    let to_the_end = c.read_to_end(&mut told);
+    let ended = tokio::time::timeout(Duration::from_secs(120), to_the_end).await;
+    ended.expect("the connection was kept open").unwrap();
+    let told = String::from_utf8(told).unwrap();
+    assert!(told.starts_with("HTTP/1.1 408 Request Timeout"), "{told}");
+    assert_eq!(testing::hold_network_places(&s.places).len(), all);
+    s.store.shutdown().await.unwrap();
+}
+
 /// The loopback listener marks its requests as its own: they are served from the places kept for
 /// it while the network's are all taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

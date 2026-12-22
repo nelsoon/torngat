@@ -7,7 +7,8 @@
 //! The version alone takes none ([`crate::routes::takes_a_place`]), nor does a request that is
 //! refused `401`, sent to the leader or told that there is none. A place is a value ([`Held`])
 //! that gives itself back when it is dropped, so every end of the request gives it back: an
-//! answer, an error, a panic, a client that went away. Work that goes on in a task of its own
+//! answer, an error, a panic, a client that went away; one that vanished in its body is cut off
+//! after a time ([`crate::body_time`]). Work that goes on in a task of its own
 //! after its client left keeps the place until that task ends ([`carry`]).
 //!
 //! The places are in three parts: [`LOOPBACK_RESERVE`] only the loopback listener can take, the

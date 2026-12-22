@@ -837,6 +837,21 @@ mod tests {
         assert_eq!(code.matches(of).count(), 1);
     }
 
+    /// The serving program logs what its API held back (`a_minute_with_refusals_is_logged_once`,
+    /// `crates/apiserver`): of the places its requests take, by one of the program's own tasks.
+    #[test]
+    fn the_api_s_places_are_logged_by_a_task_of_the_program() {
+        let code = include_str!("serve.rs");
+        let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for once in [
+            "let places = Places::default();",
+            "places: places.clone(),",
+            "tasks.spawn(async move \u{7b}\n        places.log_every_minute().await;",
+        ] {
+            assert_eq!(code.matches(once).count(), 1, "{once}");
+        }
+    }
+
     /// A store of one replica that leads.
     async fn leads(dir: &Path) -> torngat_store::Store {
         let net = torngat_store::testnet::TestNet::default();

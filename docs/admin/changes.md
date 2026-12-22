@@ -34,6 +34,8 @@ node; without them no update can be made.
 - 32 of the 320 are kept for the controller's own loopback listener, so a busy script cannot keep you out. See
   [Too many requests at once](install.md#too-many-requests-at-once).
 - `torngat` now waits and tries once more when every controller answered such a `429`.
+- A request must send its data within 30 seconds; a part of an image may take longer, but not stop for 30 seconds.
+  Otherwise it is ended with `408 DEADLINE_EXCEEDED`, and nothing was done. Before, there was no limit.
 - **Scripts that send more than 128 requests at once with one key** must send fewer, or try again after a `429`.
 
 ## Nothing is created in a project that does not exist (breaking)

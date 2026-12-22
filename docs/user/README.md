@@ -25,6 +25,9 @@ you sent a create or delete again may mean that the first one was done.
 `429 RESOURCE_EXHAUSTED` with a `Retry-After` header means that too many requests are being served at once, yours or
 everyone's. Nothing was done: send the same request again after that many seconds, and fewer at a time if it comes back.
 
+`408 DEADLINE_EXCEEDED` means that the data of your request did not arrive within 30 seconds, or, for a part of an
+image, stopped coming for 30 seconds. Nothing was done: send it again.
+
 To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept for
 its retries; ids are per project (a project's own create takes none). A create sent again with the same `request_id`
 makes nothing twice: it answers what the first one made (for an instance, its operation; for a volume, the volume, or

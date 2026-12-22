@@ -690,6 +690,33 @@ mod tests {
         }
     }
 
+    /// A call held back is sent again only after the wait: its `429` is counted, then nothing more
+    /// happens until the clock is put past the longest wait. The clock is moved while the call
+    /// waits, never while something is on its way on a socket.
+    #[tokio::test]
+    async fn a_held_back_call_is_sent_again_only_after_the_wait() {
+        let pki = Pki::new();
+        let (busy, asked) = api(&pki, ApiFake::HeldBackLong).await;
+        let (held, stats) = client(&pki, &[busy]);
+        let call = tokio::spawn(async move { held.call("get", Method::GET, "/x", None).await });
+        let counts = loop {
+            let counts = stats.rotate("next").counts;
+            if !counts.is_empty() {
+                break counts;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(counts, [("api.get.429".to_owned(), 1)].into(), "no wait");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        tokio::time::pause();
+        tokio::time::advance(2 * MAX_HELD_BACK).await;
+        tokio::time::resume();
+        assert_eq!(call.await.unwrap().unwrap(), b"{}");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let counts = stats.rotate("next").counts;
+        assert_eq!(counts, [("api.get.sent_again".to_owned(), 1)].into());
+    }
+
     /// The wait is what the server says, plus up to as much again; a long one is cut.
     #[test]
     fn a_held_back_call_waits_as_told_and_up_to_as_much_again() {

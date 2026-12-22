@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::Response;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use tower::ServiceExt as _;
 
 use super::*;
 use crate::admin_keys::{AdminKey, AdminKeys};
+use crate::body_time::{BODY_IDLE, BODY_TIME};
 use crate::testing::{self, hold_network_places, hold_places};
 use crate::{AppState, Backup};
 
@@ -411,5 +412,129 @@ async fn every_answer_gives_the_place_back() {
         }
         assert_eq!(minute(e.places()), (1, 0, 0), "{method} {uri}: took one");
     }
+    e.store.shutdown().await.unwrap();
+}
+/// The place is taken before the permission is looked at: with none free, a caller without the
+/// permission is told so, and its permission is not evaluated.
+#[tokio::test]
+async fn a_place_is_taken_before_the_permission_is_looked_at() {
+    let e = Env::new(SMALL).await;
+    let app = |f| crate::router_with(e.state.clone(), Arc::new(f));
+    let held = hold_network_places(e.places());
+    for f in [Faulty::Denies, Faulty::Panics] {
+        is_held_back(&app(f), get(NODES), "API_BUSY").await;
+    }
+    drop(held);
+    assert_eq!(status(&app(Faulty::Denies), get(NODES)).await, 403);
+    e.store.shutdown().await.unwrap();
+}
+
+/// `r` with a body that tells `begun` once it is read, then sends `piece` after each `every`,
+/// `times` times, and ends.
+fn slowly(
+    r: Request<Body>,
+    begun: &Arc<Notify>,
+    piece: &'static str,
+    every: Duration,
+    times: usize,
+) -> Request<Body> {
+    use futures_util::StreamExt as _;
+    let begun = begun.clone();
+    let first = futures_util::stream::once(async move {
+        begun.notify_one();
+        Ok::<_, std::io::Error>(Bytes::new())
+    });
+    let pieces = futures_util::stream::iter(0..times).then(move |_| async move {
+        tokio::time::sleep(every).await;
+        Ok(Bytes::from_static(piece.as_bytes()))
+    });
+    r.map(|_| Body::from_stream(first.chain(pieces)))
+}
+
+/// Sends `r`, whose body tells `begun` once it is read; from there the clock runs ahead. Its
+/// answer, and how long it took. It holds its place until then, and none after.
+async fn on_a_paused_clock(
+    e: &Env,
+    r: Request<Body>,
+    begun: &Notify,
+) -> ((StatusCode, HeaderMap, Value), Duration) {
+    let app = e.app();
+    let from = tokio::time::Instant::now();
+    let client = tokio::spawn(async move { send(&app, r).await });
+    begun.notified().await;
+    tokio::time::pause();
+    assert_eq!(e.places().in_flight(), 1);
+    let answer = client.await.unwrap();
+    let took = from.elapsed();
+    tokio::time::resume();
+    assert_eq!(free(e.places()), ALL_FREE);
+    (answer, took)
+}
+
+/// The answer to a body cut for its time: `408`, and the connection closed.
+fn is_too_slow((status, headers, v): (StatusCode, HeaderMap, Value)) {
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{v}");
+    assert_eq!(headers[header::CONNECTION], "close");
+    assert!(headers.get(header::RETRY_AFTER).is_none());
+    assert_eq!(v["error"]["status"], "DEADLINE_EXCEEDED", "{v}");
+}
+
+/// Far past any bound on a body.
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// A create whose client stops in the middle of its body, or vanished there, is ended after 30 s,
+/// and so is one that sends a byte a second: nothing is written, and the place is free.
+#[tokio::test]
+async fn a_body_that_stalls_or_drips_gives_the_place_back() {
+    assert_eq!((BODY_IDLE, BODY_TIME), (HOUR / 120, HOUR / 120));
+    let e = Env::new(SMALL).await;
+    let (_, writes) = e.store.op_counts();
+    for (every, times) in [(HOUR, 1), (HOUR / 3600, 3600)] {
+        let begun = Arc::new(Notify::new());
+        let r = slowly(create("vm-1"), &begun, " ", every, times);
+        let (answer, took) = on_a_paused_clock(&e, r, &begun).await;
+        is_too_slow(answer);
+        assert!(took >= BODY_TIME && took < HOUR, "{took:?}");
+    }
+    assert_eq!(e.store.op_counts().1, writes, "nothing written");
+    assert_eq!(status(&e.app(), create("vm-1")).await, 200);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A part of an image that stalls is ended after 30 s without a byte, and is not kept; one that
+/// comes slowly but steadily is taken, long past the time another body has in all.
+#[tokio::test]
+async fn a_stalled_part_gives_its_place_back_and_a_slow_one_is_taken() {
+    let e = Env::new(SMALL).await;
+    let image = json!({
+        "metadata": {"name": "disk", "scope": torngat_api::Scope::Platform, "generation": 1,
+            "uid": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b"},
+        "spec": {"source": {"checksum": {"sha256": "0".repeat(64)}}, "volume_type": "fast"},
+        "status": {},
+    });
+    let name = Name::new("disk").unwrap();
+    let key = crate::images::IMAGES.key(&torngat_api::Scope::Platform, &name);
+    let image = serde_json::to_vec(&image).unwrap();
+    let any = torngat_store::Precondition::None;
+    e.store.put(key.unwrap(), image, any).await.unwrap();
+    let upload = "/v1/platform/images/disk/upload";
+    let part = || {
+        let uri = format!("{upload}/parts/1");
+        request("PUT", &uri, admin(), Listener::Network)
+    };
+
+    let begun = Arc::new(Notify::new());
+    let r = slowly(part(), &begun, "ab", HOUR, 1);
+    let (answer, took) = on_a_paused_clock(&e, r, &begun).await;
+    is_too_slow(answer);
+    assert!(took >= BODY_IDLE && took < HOUR, "{took:?}");
+    let (_, _, v) = send(&e.app(), get(upload)).await;
+    assert_eq!(v["parts"], json!([]), "{v}");
+
+    let every = BODY_IDLE - Duration::from_secs(10);
+    let r = slowly(part(), &begun, "ab", every, 10);
+    let ((status, _, v), took) = on_a_paused_clock(&e, r, &begun).await;
+    assert_eq!((status, &v["bytes"]), (StatusCode::OK, &json!(20)), "{v}");
+    assert!(took >= every * 10, "{took:?}");
     e.store.shutdown().await.unwrap();
 }

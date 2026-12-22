@@ -192,10 +192,16 @@ again after a second. The message says which limit it was, and a program can rea
 - When the network is full, you still get in on the controller that leads: its loopback listener (`torngat` on that
   controller, or an SSH tunnel to `127.0.0.1:8080`) has its 32 places, which no caller from the network can take, and no
   limit per key. Do not run heavy scripts there: they would fill the places kept for you.
+- On a controller that does not lead, the loopback listener does not help: it sends `torngat` on to the leader's network
+  address, where no places are kept for you. Go to the controller that leads.
+- A place kept for you means that your request is taken, not that it is fast: the member list, the removal of a node or
+  a role, and reads of a project can still wait behind other requests.
 - `torngat version` is always answered, so it still tells you that a controller is up.
 - A create or a node removal whose client went away goes on to its end, and counts until then.
-- Each part of an image being uploaded counts as one request for as long as it is being sent; an open console does not
-  count.
+- A request whose data stops coming for 30 seconds is ended with `408 DEADLINE_EXCEEDED`, and so is one, other than a
+  part of an image, whose data takes more than 30 seconds in all. Nothing was done; its connection is closed.
+- Each part of an image being uploaded counts as one request for as long as its data keeps coming; an open console does
+  not count.
 - The limits are per controller and cannot be changed. The controller that leads serves nearly all requests.
 - When requests were refused, or more than half of a limit was in use, the controller's log says so once a minute, in a
   line `API requests at once`: the most requests at once in all (`peak`) and of one key (`peak_of_one_key`), how many were

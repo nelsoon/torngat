@@ -36,6 +36,10 @@ pub enum ApiError {
     /// as [`ApiError::PrincipalInFlight`]. Says nothing of who else is served.
     #[error("this controller is serving as many requests at once as it can: retry")]
     ApiBusy,
+    /// The request's body did not arrive in its time ([`crate::body_time`]): `408`, and the
+    /// connection is closed. Nothing was done.
+    #[error("the request's body did not arrive in time: nothing was done")]
+    BodyTooSlow,
     #[error("{0} not found")]
     NotFound(String),
     #[error("{0} already exists")]
@@ -88,6 +92,7 @@ impl ApiError {
             | ApiError::TooManyInFlight
             | ApiError::PrincipalInFlight
             | ApiError::ApiBusy => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
+            ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
             ApiError::PermissionDenied { .. } => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             ApiError::AlreadyExists(_) | ApiError::NameTaken(_) => {
@@ -210,8 +215,11 @@ impl IntoResponse for ApiError {
         }
         let mut resp = (code, Json(body)).into_response();
         // A refused caller does not keep its connection: hyper closes it after this answer, so
-        // that refused requests cannot hold connections open.
-        if matches!(self, ApiError::Unauthenticated | ApiError::TooManyRefusals) {
+        // that refused requests cannot hold connections open. Nor does one whose body did not come.
+        if matches!(
+            self,
+            ApiError::Unauthenticated | ApiError::TooManyRefusals | ApiError::BodyTooSlow
+        ) {
             resp.headers_mut().insert(
                 axum::http::header::CONNECTION,
                 axum::http::HeaderValue::from_static("close"),

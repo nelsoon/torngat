@@ -106,6 +106,8 @@ pub enum ApiFake {
     Silent,
     /// `429` to its first requests, that many, with `Retry-After: 0`; then as [`ApiFake::Serve`].
     HeldBack(u64),
+    /// `429` with `Retry-After: 3600` to its first request; then as [`ApiFake::Serve`].
+    HeldBackLong,
     /// `429` without `Retry-After`: refused for a while, not held back for a moment.
     Refused,
 }
@@ -142,6 +144,9 @@ pub async fn api(pki: &Pki, does: ApiFake) -> (SocketAddr, Arc<AtomicU64>) {
                         let answer = match does {
                             ApiFake::HeldBack(first) if earlier < first => {
                                 "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-length: 0\r\n\r\n"
+                            }
+                            ApiFake::HeldBackLong if earlier == 0 => {
+                                "HTTP/1.1 429 Too Many Requests\r\nretry-after: 3600\r\ncontent-length: 0\r\n\r\n"
                             }
                             ApiFake::Refused => {
                                 "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n"
