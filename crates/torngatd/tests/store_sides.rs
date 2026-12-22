@@ -594,11 +594,6 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/handlers.rs",
-        "replay",
-        "the request record's key, from the create it answers",
-    ),
-    (
-        "crates/apiserver/src/handlers.rs",
         "role_write",
         "the node record's key, from its callers (a node's update, a member's spec)",
     ),
@@ -611,16 +606,6 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/networks.rs",
         "exists",
         "the key of the `Kind` given, named by its caller's constant (`PROVIDER_NETWORKS`)",
-    ),
-    (
-        "crates/apiserver/src/storage.rs",
-        "claim",
-        "the volume request's key, from `create_volume`",
-    ),
-    (
-        "crates/apiserver/src/storage.rs",
-        "request_record",
-        "the volume request's key, from `claim`",
     ),
     (
         "crates/apiserver/src/storage.rs",

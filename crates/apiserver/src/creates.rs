@@ -9,6 +9,7 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use torngat_api::Scope;
 use torngat_store::{Condition, Key, Operation as Write, StoreError};
 use uuid::Uuid;
 
@@ -84,25 +85,34 @@ struct Record<T> {
 /// The request id of a create in a project, and what the request read at its record's key.
 #[derive(Debug)]
 pub(crate) struct RequestId {
-    pub(crate) key: Key,
+    /// Where the records of the kind are: `ops/<segment>`.
+    segment: &'static str,
+    id: Uuid,
+    of: Scope,
     project_uid: Uuid,
     /// The revision of the record there; `None`: none, or not read yet.
     revision: Option<u64>,
 }
 
 impl RequestId {
-    /// The id `id` of a create in `within`, its record under `ops/<segment>`: by project, so that
-    /// tenants cannot observe each other's request ids.
-    pub(crate) fn new(segment: &str, within: &Resolved, id: Uuid) -> Result<Self, ApiError> {
-        let id = id.hyphenated().to_string();
-        let mut segs = vec![segment];
-        segs.extend(within.of.segments());
-        segs.push(&id);
-        Ok(Self {
-            key: store_key("ops", &segs)?,
+    /// The id `id` of a create in `within`, its record under `ops/<segment>`.
+    pub(crate) fn new(segment: &'static str, within: &Resolved, id: Uuid) -> Self {
+        Self {
+            segment,
+            id,
+            of: within.of.clone(),
             project_uid: within.uid,
             revision: None,
-        })
+        }
+    }
+
+    /// The key of the record: by project, so that tenants cannot observe each other's request ids.
+    pub(crate) fn record_key(&self) -> Result<Key, ApiError> {
+        let id = self.id.hyphenated().to_string();
+        let mut segs = vec![self.segment];
+        segs.extend(self.of.segments());
+        segs.push(&id);
+        store_key("ops", &segs)
     }
 
     /// The value of the record that says `made`.
@@ -116,7 +126,7 @@ impl RequestId {
     /// The claim of the id for [`create_in`]: the record that says `made`, on the condition that
     /// what is at its key is as read.
     pub(crate) fn claim<T: Serialize>(&self, made: &T) -> Result<(Condition, Write), ApiError> {
-        let (key, value) = (self.key.clone(), self.record(made)?);
+        let (key, value) = (self.record_key()?, self.record(made)?);
         let as_read = match self.revision {
             Some(revision) => Condition::Revision {
                 key: key.clone(),
@@ -134,7 +144,7 @@ impl RequestId {
         &mut self,
         st: &AppState,
     ) -> Result<Option<(T, u64)>, ApiError> {
-        let read = st.seam.get(&self.key).await?;
+        let read = st.seam.get(&self.record_key()?).await?;
         self.revision = read.as_ref().map(|v| v.revision);
         let Some(v) = read else { return Ok(None) };
         let record: Record<T> = serde_json::from_slice(&v.value)?;
@@ -147,7 +157,7 @@ impl RequestId {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use serde_json::{Value, json};
-    use torngat_api::{Name, Scope};
+    use torngat_api::Name;
     use torngat_store::{MAX_CONDITIONS, MAX_OPERATIONS, Precondition, Prefix, Store};
 
     use super::*;
@@ -214,7 +224,7 @@ mod tests {
                     return made.await.map(drop);
                 }
                 "volume by id" => {
-                    let request = RequestId::new("volumerequests", &within, id).unwrap();
+                    let request = RequestId::new("volumerequests", &within, id);
                     let input = input(volume);
                     let st = st.clone();
                     let made = crate::storage::create_requested(st, within, n, input, request);
@@ -332,7 +342,7 @@ mod tests {
         let e = Env::new().await;
         let within = resolve(&e.st, &e.web).await.unwrap();
         let id = Uuid::now_v7();
-        let mut request = RequestId::new("requests", &within, id).unwrap();
+        let mut request = RequestId::new("requests", &within, id);
         let object = || (Key::new("compute", ["x"]).unwrap(), Vec::new());
         let make = async |r: &RequestId, made: &str| {
             let claim = Some(r.claim(&json!({"made": made})).unwrap());
@@ -342,14 +352,14 @@ mod tests {
             json!({"made": "old"}),
             json!({"made": "old", "project_uid": Uuid::now_v7()}),
         ] {
-            let (key, any) = (request.key.clone(), Precondition::None);
+            let (key, any) = (request.record_key().unwrap(), Precondition::None);
             let old = old.to_string().into_bytes();
             e.store.put(key, old, any).await.unwrap();
             assert_eq!(make(&request, "new").await.unwrap(), Err(NotMade::IdUsed));
             assert_eq!(request.earlier::<Value>(&e.st).await.unwrap(), None);
         }
         // Another create of this project replaces it first.
-        let mut other = RequestId::new("requests", &within, id).unwrap();
+        let mut other = RequestId::new("requests", &within, id);
         other.earlier::<Value>(&e.st).await.unwrap();
         make(&other, "other").await.unwrap().unwrap();
         assert_eq!(make(&request, "new").await.unwrap(), Err(NotMade::IdUsed));

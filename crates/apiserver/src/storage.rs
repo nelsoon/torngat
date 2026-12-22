@@ -351,7 +351,7 @@ pub async fn create_volume(
         return VOLUMES.create(&st, scope, n, Uuid::now_v7(), input).await;
     };
     let within = resolve(&st, &scope).await?;
-    let request = RequestId::new("volumerequests", &within, rid)?;
+    let request = RequestId::new("volumerequests", &within, rid);
     // In a task of its own (#157, owner's decision Q352 a): a client that goes away must not stop
     // an attempt between its create and its undo.
     in_own_task(create_requested(st, within, n, input, request))
@@ -422,7 +422,7 @@ pub(crate) async fn create_requested(
         match st
             .seam
             .put(
-                request.key.clone(),
+                request.record_key()?,
                 request.record(&rec)?,
                 Precondition::Revision(revision),
             )

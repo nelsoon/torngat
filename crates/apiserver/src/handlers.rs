@@ -194,9 +194,7 @@ pub(crate) async fn create(
         key: op_key(scope, id)?,
         value: serde_json::to_vec(&op)?,
     };
-    let mut request = request_id
-        .map(|id| RequestId::new("requests", &within, id))
-        .transpose()?;
+    let mut request = request_id.map(|id| RequestId::new("requests", &within, id));
     let record = RequestRecord {
         target: target.clone(),
         operation: id,
