@@ -423,11 +423,16 @@ async fn handshake<T: Send + 'static>(
     let rt = tokio::runtime::Handle::current();
     let thread = tokio::task::spawn_blocking(move || {
         let tls = rt.block_on(async {
+            // Past its deadline once it gets its thread: it signs nothing. A new timer may not be
+            // ready at its first poll, so the clock is read. Counted, then closed.
+            if tokio::time::Instant::now() >= deadline {
+                Stats::count(&stats.handshakes_timed_out);
+                return None;
+            }
             let mut accept = std::pin::pin!(acceptor.accept(tcp));
             tokio::select! {
                 biased;
                 () = server.closed() => None,
-                // Before the handshake: one that gets its thread past its deadline signs nothing.
                 () = tokio::time::sleep_until(deadline) => {
                     // Counted, then closed: `accept` holds the connection.
                     Stats::count(&stats.handshakes_timed_out);
