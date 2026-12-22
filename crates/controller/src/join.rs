@@ -1472,7 +1472,7 @@ mod tests {
             "crates/controller/src/join.rs",
             "crates/apiserver/src/settings.rs",
             "crates/apiserver/src/routes.rs",
-            "crates/cli/src/main.rs",
+            "crates/cli/src/settings.rs",
             "api/src/settings.rs",
         ];
         let found = platform_files_naming("newnodes");
