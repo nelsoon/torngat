@@ -3052,3 +3052,299 @@ async fn no_key_is_asked_for_a_volume_the_newest_view_calls_formatted_elsewhere(
     );
     e.store.shutdown().await.unwrap();
 }
+// ---------- the order of writes, and what holds a pool (#513) ----------
+
+/// The writes `w` saw since it was last asked: what a pool reserves for the volume `uid`, what a
+/// volume's status says, whether a key record holds a key; `gone` for a delete.
+fn writes(w: &mut torngat_store::Watch, uid: Uuid) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(ev) = w.try_next() {
+        let ev = ev.unwrap();
+        let Some(value) = ev.value else {
+            out.push(format!("{} gone", ev.key.as_str()));
+            continue;
+        };
+        let under = |p: torngat_store::Prefix| ev.key.as_str().starts_with(p.as_str());
+        out.push(if under(keys::storage_pools().unwrap()) {
+            let p: StoragePool = serde_json::from_slice(&value).unwrap();
+            let held = p.status.reservations.get(&uid).map(|b| (b - HEADER) / GIB);
+            format!("reserved {held:?}")
+        } else if under(keys::volume_keys().unwrap()) {
+            let r: VolumeKeyRecord = serde_json::from_slice(&value).unwrap();
+            let what = if r.wrapped.is_some() {
+                "made"
+            } else {
+                "destroyed"
+            };
+            format!("key {what}")
+        } else {
+            let s = serde_json::from_slice::<Volume>(&value).unwrap().status;
+            let granted = s.granted_bytes / GIB;
+            format!("{:?} pool={} granted={granted}", s.phase, s.pool.is_some())
+        });
+    }
+    out
+}
+
+/// A pool of `n1`, claimed and ready, with room for `volumes` of 1 GiB; written by hand.
+async fn made_pool(e: &Env, name: &str, volumes: u64) -> StoragePool {
+    pool(e, name, "n1").await;
+    change_pool(e, name, |p| {
+        p.status.claimed = true;
+        p.status.ready = true;
+        p.status.capacity_bytes = volumes * (GIB + HEADER);
+        p.status.allocation_unit_bytes = 4 << 20;
+    })
+    .await;
+    pool_now(e, name).await.unwrap()
+}
+
+async fn change_pool(e: &Env, name: &str, f: impl Fn(&mut StoragePool)) {
+    change(e, keys::storage_pool(&n(name)).unwrap(), f).await;
+}
+
+/// What pool `p1` reserves for `uid`, in GiB of the volume.
+async fn reserved(e: &Env, uid: Uuid) -> Option<u64> {
+    let p = pool_now(e, "p1").await.unwrap();
+    p.status.reservations.get(&uid).map(|b| (b - HEADER) / GIB)
+}
+
+/// One storage pass, by hand.
+async fn pass(e: &Env) {
+    torngat_controller::storage::storage_once(e.ctl.sched())
+        .await
+        .unwrap();
+}
+
+fn now() -> Option<time::OffsetDateTime> {
+    Some(time::OffsetDateTime::now_utc())
+}
+
+/// The order of writes that keeps space from being promised twice: a placement names the pool and
+/// the size in the volume, then reserves, then says `Placed`; without room both are cleared again;
+/// a growth reserves, then grants; a deletion writes the pool (also one that reserves nothing for
+/// the volume), destroys the key, then removes the volume. No pass runs meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn placement_growth_and_deletion_write_in_their_order() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut n1 = node(&e, "n1", "active").await;
+    made_pool(&e, "p1", 4).await;
+    volume_type(&e, "fast", &["p1"]).await;
+    let a = pending(&e, "a", 1).await;
+    let uid = a.metadata.uid;
+    let mut w = e.store.watch_any(vec![
+        keys::storage_pools().unwrap(),
+        keys::all_volumes().unwrap(),
+        keys::volume_keys().unwrap(),
+    ]);
+
+    place(&e, &a, None).await.unwrap();
+    let order = [
+        "Placing pool=true granted=1",
+        "reserved Some(1)",
+        "Placed pool=true granted=1",
+    ];
+    assert_eq!(writes(&mut w, uid), order);
+
+    // As a placement that was cut leaves it, on a pool that has no room for it.
+    let mut b = pending(&e, "b", 9).await;
+    b.status = volume_now(&e, "a").await.unwrap().status;
+    b.status.phase = VolumePhase::Placing;
+    save(&e, &scope(), &b).await;
+    writes(&mut w, uid);
+    pass(&e).await;
+    let order = ["Pending pool=false granted=0"];
+    assert_eq!(writes(&mut w, b.metadata.uid), order);
+
+    change_volume(&e, "a", |v| v.spec.size_gib = 2).await;
+    writes(&mut w, uid);
+    pass(&e).await;
+    let order = ["reserved Some(2)", "Placed pool=true granted=2"];
+    assert_eq!(writes(&mut w, uid), order);
+
+    let p = pool_now(&e, "p1").await.unwrap();
+    for held in [true, false] {
+        let v = volume(&e, &scope(), "d", &p).await;
+        let uid = v.metadata.uid;
+        key(&mut n1, &v).await.unwrap();
+        change_volume(&e, "d", |v| {
+            v.status.phase = VolumePhase::Deleting;
+            v.metadata.delete_time = now();
+        })
+        .await;
+        if held {
+            change_pool(&e, "p1", |p| {
+                p.status.reservations.insert(uid, GIB + HEADER);
+            })
+            .await;
+        }
+        writes(&mut w, uid);
+        n1.report_volume(VolumeReport {
+            org: "acme".into(),
+            project: "web".into(),
+            name: "d".into(),
+            uid: uid.to_string(),
+            deleted: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let gone = format!("{} gone", keys::volume(&scope(), &n("d")).unwrap().as_str());
+        let order = ["reserved None", "key destroyed", &gone];
+        assert_eq!(writes(&mut w, uid), order, "reserved before: {held}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// Space is reserved and granted only in the pool the volume names by uid, and not while that pool
+/// is being deleted: a placement that was cut is given back, with nothing reserved, when the pool
+/// of that name is another one or is being deleted; a growth on another pool of that name grants
+/// nothing. The control for each: the volume's own pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn space_is_reserved_only_in_the_volume_s_own_pool() {
+    let e = env_with(Vec::new(), false, false).await;
+    let own = made_pool(&e, "p1", 9).await.metadata.uid;
+    let another = Uuid::now_v7();
+    let on = |phase: VolumePhase, pool: Uuid, gib: u64| {
+        let v = object(
+            "a",
+            &scope(),
+            json!({"volume_type": "fast", "size_gib": gib}),
+            json!({"phase": phase, "pool": {"name": "p1", "uid": pool}, "granted_bytes": GIB}),
+        );
+        serde_json::from_value::<Volume>(v).unwrap()
+    };
+    for (what, pool, deleting) in [
+        ("its own", own, false),
+        ("another", another, false),
+        ("being deleted", own, true),
+    ] {
+        change_pool(&e, "p1", |p| {
+            p.metadata.delete_time = now().filter(|_| deleting);
+        })
+        .await;
+        let v = on(VolumePhase::Placing, pool, 1);
+        save(&e, &scope(), &v).await;
+        pass(&e).await;
+        let placed = what == "its own";
+        let s = volume_now(&e, "a").await.unwrap().status;
+        assert_eq!(s.phase == VolumePhase::Placed, placed, "{what}");
+        assert_eq!(s.pool.is_some(), placed, "{what}");
+        let held = reserved(&e, v.metadata.uid).await;
+        assert_eq!(held, placed.then_some(1), "{what}");
+    }
+    for (what, pool, granted) in [("its own", own, 2), ("another", another, 1)] {
+        let v = on(VolumePhase::Placed, pool, 2);
+        let uid = v.metadata.uid;
+        save(&e, &scope(), &v).await;
+        change_pool(&e, "p1", |p| {
+            p.metadata.delete_time = None;
+            p.status.reservations = [(uid, GIB + HEADER)].into();
+        })
+        .await;
+        pass(&e).await;
+        let s = volume_now(&e, "a").await.unwrap().status;
+        assert_eq!(s.granted_bytes / GIB, granted, "{what}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A deleted pool is removed only by the controller's pass, and only once its node released it, no
+/// volume type lists it, no volume names it and nothing is reserved in it: each of them alone
+/// keeps it. One that is not deleted stays too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_use_of_a_deleted_pool_keeps_it() {
+    let e = env_with(Vec::new(), false, false).await;
+    let uid = made_pool(&e, "p1", 4).await.metadata.uid;
+    let on_it = keys::volume(&scope(), &n("on-it")).unwrap();
+    for hold in [
+        "not deleted",
+        "claimed",
+        "type",
+        "volume",
+        "reservation",
+        "nothing",
+    ] {
+        change_pool(&e, "p1", |p| {
+            p.metadata.delete_time = now().filter(|_| hold != "not deleted");
+            p.status.claimed = matches!(hold, "claimed" | "not deleted");
+            p.status.reservations.clear();
+            if hold == "reservation" {
+                p.status.reservations.insert(Uuid::now_v7(), GIB);
+            }
+        })
+        .await;
+        let listed: &[&str] = if hold == "type" { &["p1"] } else { &[] };
+        volume_type(&e, "fast", listed).await;
+        if hold == "volume" {
+            let mut v = pending(&e, "on-it", 1).await;
+            v.status.phase = VolumePhase::Deleting;
+            v.status.pool = Some(torngat_api::storage::PoolRef { name: n("p1"), uid });
+            save(&e, &scope(), &v).await;
+        }
+        pass(&e).await;
+        let stays = pool_now(&e, "p1").await.is_some();
+        assert_eq!(stays, hold != "nothing", "{hold}");
+        if hold == "volume" {
+            e.store
+                .delete(on_it.clone(), Precondition::None)
+                .await
+                .unwrap();
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A node cannot release a pool in which something is reserved, though no volume names it: it is
+/// refused, and the pool stays claimed. The control: the reservation gone, it is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pool_with_a_reservation_is_not_released() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut n1 = node(&e, "n1", "active").await;
+    let uid = made_pool(&e, "p1", 4).await.metadata.uid;
+    change_pool(&e, "p1", |p| {
+        p.metadata.delete_time = now();
+        p.status.reservations = [(Uuid::from_u128(7), GIB)].into();
+    })
+    .await;
+    let released = PoolReport {
+        released: true,
+        ..report("p1", uid, GIB)
+    };
+    let r = n1.report_pool(released.clone()).await;
+    assert_eq!(r.unwrap_err().code(), Code::FailedPrecondition);
+    assert!(pool_now(&e, "p1").await.unwrap().status.claimed);
+    change_pool(&e, "p1", |p| p.status.reservations.clear()).await;
+    n1.report_pool(released).await.unwrap();
+    assert!(!pool_now(&e, "p1").await.unwrap().status.claimed);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A stated limit, as it is today: with its node lost (nobody reports the blocks gone), a volume
+/// being deleted stays, with its space, and so does its pool, whatever passes run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_node_s_volume_and_pool_are_not_removed() {
+    let e = env_with(Vec::new(), false, false).await;
+    made_pool(&e, "p1", 4).await;
+    volume_type(&e, "fast", &["p1"]).await;
+    let a = pending(&e, "a", 1).await;
+    place(&e, &a, None).await.unwrap();
+    change_volume(&e, "a", |v| {
+        v.status.phase = VolumePhase::Deleting;
+        v.metadata.delete_time = now();
+    })
+    .await;
+    volume_type(&e, "fast", &[]).await;
+    change_pool(&e, "p1", |p| p.metadata.delete_time = now()).await;
+    let state = async || (volume_now(&e, "a").await, pool_now(&e, "p1").await);
+    let before = state().await;
+    for _ in 0..3 {
+        pass(&e).await;
+        let s = e.ctl.sched();
+        torngat_controller::disks_once(s).await.unwrap();
+        torngat_controller::images_once(s).await.unwrap();
+    }
+    assert_eq!(state().await, before);
+    assert_eq!(reserved(&e, a.metadata.uid).await, Some(1));
+    e.store.shutdown().await.unwrap();
+}

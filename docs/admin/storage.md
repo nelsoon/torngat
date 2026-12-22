@@ -19,7 +19,7 @@ A disk is not used just because it is attached:
 
 - **LVM** only looks at disks listed in `/etc/lvm/devices/system.devices`, which starts empty. `vgcreate`
   adds to it. Use disks with a serial number: LVM finds others by what is written on them, so a copy could
-  be taken for the original. A volume group made elsewhere is invisible until you run `lvmdevices --adddev <disk>`.
+  be taken for the original. A volume group made elsewhere is invisible until you run `lvm lvmdevices --adddev <disk>`.
   The list is on the root file system: after the root is made anew, add the disks again.
 - **LVM volumes** are not activated at boot: `vgchange -ay <group>`.
 - **ZFS pools** are not imported or mounted at boot. `torngatd` imports a pool that the API names when it needs it

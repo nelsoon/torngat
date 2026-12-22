@@ -205,3 +205,43 @@ async fn a_backup_is_made_through_the_api_s_one_handle() {
     drop(over);
     store.shutdown().await.unwrap();
 }
+
+/// #619: the backup is sent with its SHA-256 in `Repr-Digest` (RFC 9530), base64 between colons
+/// (FIPS 180-4's example `abc`), and no error carries one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_is_sent_with_its_sha_256() {
+    let dir = TempDir::new().unwrap();
+    let store = testing::open_store(dir.path()).await;
+    for (made, status, digest) in [
+        (
+            Some(b"abc".to_vec()),
+            StatusCode::OK,
+            Some("sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:"),
+        ),
+        (None, StatusCode::BAD_REQUEST, None),
+    ] {
+        let app = router(AppState {
+            backup: Backup::new({
+                let made = made.clone();
+                move || {
+                    let made = made.clone();
+                    async move { Ok(made) }
+                }
+            }),
+            ..testing::state(&store, dir.path())
+        });
+        let req = Request::get("/v1/platform/backup")
+            .extension(testing::admin())
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status);
+        let sent = resp.headers().get("repr-digest");
+        assert_eq!(sent.map(|d| d.to_str().unwrap()), digest);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        if let Some(made) = made {
+            assert_eq!(body, made);
+        }
+    }
+    store.shutdown().await.unwrap();
+}

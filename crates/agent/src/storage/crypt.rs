@@ -468,4 +468,104 @@ mod tests {
         assert_eq!(luks2::LAYOUT[0].0, 0..0x4000);
         assert_eq!(luks2::LAYOUT[1].0, 0x4000..0x8000);
     }
+
+    /// A driver's answer is used only if it is a block device: a file, a directory, a character
+    /// device and a path to nothing are refused by every call that reads or writes a device, and a
+    /// file stays as it is.
+    #[tokio::test]
+    async fn only_a_block_device_is_read_formatted_or_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        let content = b"not a volume".to_vec();
+        std::fs::write(&file, &content).unwrap();
+        let refused = [
+            (file.as_path(), "is not a block device"),
+            (dir.path(), "is not a block device"),
+            (Path::new("/dev/null"), "is not a block device"),
+            (Path::new("/nonexistent/device"), "No such file"),
+        ];
+        let c = Cryptsetup;
+        for (dev, why) in refused {
+            let key = [7; 32];
+            for (call, e) in [
+                ("header", c.header(dev).await.unwrap_err()),
+                ("key_slots", c.key_slots(dev).await.unwrap_err()),
+                ("wipe", c.wipe(dev).await.unwrap_err()),
+                ("format", c.format(dev, &key).await.unwrap_err()),
+                ("open", c.open(dev, "torngat-test", &key).await.unwrap_err()),
+            ] {
+                assert!(e.contains(why), "{call} of {}: {e}", dev.display());
+            }
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), content);
+    }
+
+    /// A volume's key goes to `cryptsetup` on its standard input, never in its arguments or its
+    /// environment: seen by a program of that name put first on the `PATH` of a child of this
+    /// test (the environment is the whole process's). `resize` is the call that needs no device;
+    /// the other two are given the same way ([`every_key_is_read_from_standard_input`]).
+    #[tokio::test]
+    async fn a_key_is_given_on_standard_input_only() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "TORNGAT_TEST_CRYPTSETUP";
+        const NAME: &str = "storage::crypt::tests::a_key_is_given_on_standard_input_only";
+        const KEY: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+        if std::env::var_os(CHILD).is_some() {
+            Cryptsetup.resize("torngat-vol-x", KEY).await.unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let tool = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {0}/args\n/bin/cat /proc/$$/environ > {0}/env\n\
+             /bin/cat > {0}/stdin\n",
+            dir.path().display()
+        );
+        std::fs::write(at("cryptsetup"), tool).unwrap();
+        std::fs::set_permissions(at("cryptsetup"), PermissionsExt::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let args = std::fs::read_to_string(at("args")).unwrap();
+        assert_eq!(args, "resize\n--key-file\n-\ntorngat-vol-x\n");
+        assert_eq!(std::fs::read(at("stdin")).unwrap(), KEY);
+        // The child's own variable is there: the environment was read.
+        let env = std::fs::read(at("env")).unwrap();
+        let has = |what: &[u8]| env.windows(what.len()).any(|w| w == what);
+        assert!(has(CHILD.as_bytes()));
+        assert!(!has(KEY) && !has(torngat_pki::hex(KEY).as_bytes()));
+    }
+
+    /// Each call that gives `cryptsetup` a key tells it to read one from its standard input
+    /// (`--key-file -`), and there is no other call with a key. A source check: `format` and `open`
+    /// take a block device, which no unit test has.
+    #[test]
+    fn every_key_is_read_from_standard_input() {
+        let src = include_str!("crypt.rs");
+        let (_, src) = src.split_once("impl Crypt for Cryptsetup {").unwrap();
+        let (src, _) = src.split_once("\n}\n").unwrap();
+        let mut keyed = Vec::new();
+        for f in src.split("async fn ").skip(1) {
+            let name = f.split('(').next().unwrap();
+            let body: String = f.split_whitespace().collect();
+            assert_eq!(
+                body.contains("key:&[u8]"),
+                body.contains("Some(key)"),
+                "{name}"
+            );
+            if body.contains("Some(key)") {
+                let given = body.contains(r#"os("--key-file"),os("-"),"#)
+                    || body.contains("format_args(&offset)");
+                assert!(given, "{name}");
+                keyed.push(name);
+            }
+        }
+        assert_eq!(keyed, ["format", "open", "resize"]);
+        let format = format_args("32768");
+        assert_eq!(format[format.len() - 2..], ["--key-file", "-"]);
+    }
 }
