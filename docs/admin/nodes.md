@@ -625,7 +625,7 @@ only by asking the controller program on the same machine.
   `torngat-controller` there for another controller to lead.
 - Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
   while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
-  restart it. The API and the endpoints of that controller refuse connections for a second or two meanwhile; a request
+  restart it. The API and the endpoints of that controller refuse connections for a few seconds meanwhile; a request
   sent before is answered if that takes less than a second. One that takes longer is cut: if it was a change, it may
   have been made (the CLI says so), so read before you send it again.
 - Before a command that works on the store with the controller stopped (`member reset`, `recover-store`, `restore` in

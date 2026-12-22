@@ -13,9 +13,9 @@
 //!   [`Divert`] that may take it (the join endpoint passes connections on to the leader,
 //!   [`crate::join_pass`]).
 //! - At a stop ([`Stop`]) the connections the kernel had queued are taken (bounded), the port closes,
-//!   and the handshakes in progress may end for [`crate::STOP_HANDSHAKES`]: a TLS 1.3 client ends its own
-//!   first and sends its request at once, so a connection dropped there loses a request its client
-//!   sent.
+//!   and the handshakes in progress may end for [`crate::STOP_HANDSHAKES`]: a TLS 1.3 client ends
+//!   its own first and sends its request at once, so a connection dropped there loses a request its
+//!   client sent.
 //! - [`listen`]: binds a listener with a pending-connection queue of a given length.
 //!
 //! Every accepted connection has `TCP_NODELAY`: the endpoints answer small requests, which Nagle's
@@ -247,9 +247,9 @@ pub fn incoming(
 /// [`incoming`], each connection first offered to `divert` (when given), before any TLS and
 /// before it counts as a handshake. At `stop` it takes the connections the kernel had queued
 /// ([`queued`]), closes the port, and ends once the handshakes in progress ended. Its server waits
-/// for that end [`crate::STOP_HANDSHAKES`] at most ([`Stop::handshakes_over`]), then drops it, which closes
-/// what is left. `divert` takes no connection after the stop: one it would take is closed, before
-/// any TLS; one it took goes on as before, and the end does not wait for it.
+/// for that end [`crate::STOP_HANDSHAKES`] at most ([`Stop::handshakes_over`]), then drops it,
+/// which closes what is left. `divert` takes no connection after the stop: one it would take is
+/// closed, before any TLS; one it took goes on as before, and the end does not wait for it.
 pub fn incoming_diverted(
     listener: TcpListener,
     config: rustls::ServerConfig,
