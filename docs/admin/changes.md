@@ -26,6 +26,16 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The log names the administrator key that changed a node
+
+- These log lines of the API say which administrator key made the change, `by_name=`, the key's name in
+  `torngat admin-key list`: a node's target host version, its roles (`roles changed`, with the roles before and after)
+  or its placement changed; its role `compute` taken away or given back; a role removal forced, withdrawn or
+  forgotten; and a node update that the server undid, whole or in part (`node update undone`, `node update partly
+  undone`). Read them with `journalctl -u torngat-controller-serve` on the controller that led at the time.
+- When the server undoes an update that changed `compute`, its line for `compute` put back has no `by_name=`; the
+  `node update undone` line after it has.
+
 ## The scheduling runs in a program of its own (breaking)
 
 - A controller has a third program: the scheduling program, `torngatd schedule`, unit
