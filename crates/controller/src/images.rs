@@ -1,7 +1,8 @@
 //! Images on the controller.
 //!
 //! The sizes are known only on the node, so the volumes come in steps (each one a compare-and-swap
-//! that the next pass repeats if it was interrupted):
+//! that the next pass repeats if it was interrupted; a volume is made only while the image is as
+//! the pass read it):
 //! 1. a pending image gets a node: one with a usable pool of its volume type and the most room;
 //! 2. the node reports the length of the download: the staging volume `<image>-staging` is made
 //!    and placed there;
@@ -28,7 +29,7 @@ use torngat_api::{Name, Scope};
 use torngat_store::{Kv, Precondition, StoreError};
 use uuid::Uuid;
 
-use crate::disks::{changed, delete_volume, new_volume};
+use crate::disks::{changed, create_volume, delete_volume, new_volume};
 use crate::scheduler::{ScheduleError, list_all};
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, unreadable, usable};
 use crate::{Sched, keys};
@@ -328,14 +329,10 @@ async fn step(
                             delete_protection: false,
                         };
                         let v = new_volume(scope, &n, spec, owner);
-                        let key = keys::volume(scope, &n)?;
-                        match kv
-                            .put(key, serde_json::to_vec(&v)?, Precondition::Absent)
-                            .await
-                        {
-                            Ok(_) => count += 1,
-                            Err(StoreError::PreconditionFailed { .. }) => {}
-                            Err(e) => return Err(e.into()),
+                        let ikey = keys::image(scope, &image.metadata.name)?;
+                        // Not made: the image changed since this pass read it.
+                        if create_volume(kv, &v, (ikey, revision)).await? {
+                            count += 1;
                         }
                     }
                     Some(v) if v.status.owner == Some(owner) => {
@@ -922,6 +919,153 @@ mod tests {
                 );
             }
         }
+        store.shutdown().await.unwrap();
+    }
+
+    /// An image that node n1 imports, whose two sizes are reported and whose volumes are not made
+    /// yet, on the store of a controller.
+    async fn importing() -> (tempfile::TempDir, torngat_store::Store, Controller, Image) {
+        use crate::node_index::tests::{n, node_record, node_uid, store};
+        let (dir, store) = store().await;
+        store
+            .put(
+                keys::node(&n("n1")).unwrap(),
+                node_record("n1", node_uid("n1")),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let mut image: Image = obj(
+            "m",
+            json!({"source": {"checksum": {"sha256": "ab".repeat(32)}}, "volume_type": "fast"}),
+            json!({"phase": "importing", "uploaded": true, "node": "n1",
+                   "node_uid": node_uid("n1"), "download_bytes": GIB, "size_bytes": 2 * GIB}),
+        );
+        image.status.progress_time = Some(now());
+        put_image(&store, &image).await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        (dir, store, ctl, image)
+    }
+
+    fn image_key(i: &Image) -> torngat_store::Key {
+        keys::image(&i.metadata.scope, &i.metadata.name).unwrap()
+    }
+
+    /// Writes `i`; returns the revision.
+    async fn put_image(store: &torngat_store::Store, i: &Image) -> u64 {
+        let value = serde_json::to_vec(i).unwrap();
+        store
+            .put(image_key(i), value, Precondition::None)
+            .await
+            .unwrap()
+    }
+
+    /// The pass's step for `image` as read at `revision`, before any volume was made.
+    async fn step_as_read(ctl: &Controller, image: &Image, revision: u64) -> usize {
+        use crate::node_index::tests::{n, node_uid};
+        let read = NodeRead {
+            uid: node_uid("n1"),
+            revision: 0,
+            open: true,
+        };
+        let nodes: NodeReads = [(n("n1"), Ok(read))].into_iter().collect();
+        step(
+            ctl.sched(),
+            image,
+            revision,
+            &BTreeMap::new(),
+            (&nodes, &BTreeMap::new()),
+            &BTreeMap::new(),
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The images that own the volumes stored, by the volumes' names.
+    async fn owners(store: &torngat_store::Store) -> Vec<(String, Uuid)> {
+        all::<Volume>(store, &keys::all_volumes().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|(v, _)| {
+                let owner = v.status.owner.and_then(|o| o.image()).unwrap();
+                (v.metadata.name.to_string(), owner)
+            })
+            .collect()
+    }
+
+    fn both(uid: Uuid) -> Vec<(String, Uuid)> {
+        vec![("m-image".into(), uid), ("m-staging".into(), uid)]
+    }
+
+    /// #145: the image is deleted between the pass's read and its writes: neither of its volumes
+    /// is made. The control: still there, it gets both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_s_volume_is_not_made_for_an_image_that_is_gone() {
+        for gone in [true, false] {
+            let (_dir, store, ctl, image) = importing().await;
+            let read = store.get(&image_key(&image)).await.unwrap().unwrap();
+            if gone {
+                store
+                    .delete(image_key(&image), Precondition::None)
+                    .await
+                    .unwrap();
+            }
+            let count = step_as_read(&ctl, &image, read.revision).await;
+            let made = if gone {
+                vec![]
+            } else {
+                both(image.metadata.uid)
+            };
+            assert_eq!(owners(&store).await, made, "gone: {gone}");
+            assert_eq!(count, made.len(), "gone: {gone}");
+            store.shutdown().await.unwrap();
+        }
+    }
+
+    /// #145: the image is deleted and made again under its name between the pass's read and its
+    /// writes: no volume is made for the old one, and the next pass makes the new one's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_s_volume_is_not_made_for_an_image_made_again_under_its_name() {
+        let (_dir, store, ctl, old) = importing().await;
+        let read = store.get(&image_key(&old)).await.unwrap().unwrap();
+        store
+            .delete(image_key(&old), Precondition::None)
+            .await
+            .unwrap();
+        let mut new = old.clone();
+        new.metadata.uid = Uuid::now_v7();
+        put_image(&store, &new).await;
+
+        assert_eq!(step_as_read(&ctl, &old, read.revision).await, 0);
+        assert_eq!(owners(&store).await, [], "made for the old image");
+        assert_eq!(images_once(ctl.sched()).await.unwrap(), 2);
+        assert_eq!(owners(&store).await, both(new.metadata.uid));
+        store.shutdown().await.unwrap();
+    }
+
+    /// #145: an ordinary write of the image (a report) between the pass's read and its writes
+    /// costs one pass, no more: nothing is made and nothing is written about it, and the next
+    /// pass makes both volumes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_written_since_the_read_gets_its_volumes_at_the_next_pass() {
+        let (_dir, store, ctl, image) = importing().await;
+        let read = store.get(&image_key(&image)).await.unwrap().unwrap();
+        let mut reported = image.clone();
+        reported.status.progress_time = Some(now());
+        let written = put_image(&store, &reported).await;
+
+        assert_eq!(step_as_read(&ctl, &image, read.revision).await, 0);
+        assert_eq!(owners(&store).await, []);
+        let stored = store.get(&image_key(&image)).await.unwrap().unwrap();
+        assert_eq!(stored.revision, written, "written about");
+        assert_eq!(images_once(ctl.sched()).await.unwrap(), 2);
+        assert_eq!(owners(&store).await, both(image.metadata.uid));
         store.shutdown().await.unwrap();
     }
 

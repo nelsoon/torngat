@@ -21,7 +21,7 @@ use torngat_api::storage::{
     Fill, GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus, VolumeType,
 };
 use torngat_api::{Name, Object, ObjectMeta, Scope};
-use torngat_store::{Kv, Precondition, StoreError};
+use torngat_store::{Condition, Key, Kv, Operation, Precondition, StoreError, Transaction};
 use uuid::Uuid;
 
 use crate::scheduler::ScheduleError;
@@ -32,6 +32,9 @@ use crate::{Sched, keys};
 #[derive(Debug)]
 pub struct World {
     pub instances: Vec<Instance>,
+    /// The revision each instance was read at, by uid: its boot disk is made on the condition
+    /// that it is still there ([`create_volume`]).
+    revisions: BTreeMap<Uuid, u64>,
     /// The unique id of each node record, by name (#181): an object is on a node by this id.
     nodes: crate::node_refs::NodeUids,
     volumes: BTreeMap<Scope, BTreeMap<Name, Volume>>,
@@ -68,6 +71,10 @@ impl World {
                 .insert(v.metadata.name.clone(), v);
         }
         Ok(Some(Self {
+            revisions: instances
+                .iter()
+                .map(|(i, v)| (i.metadata.uid, v.revision))
+                .collect(),
             instances: instances.into_iter().map(|(i, _)| i).collect(),
             nodes,
             volumes: by_scope,
@@ -417,7 +424,16 @@ pub async fn disks_once(s: &Sched) -> Result<(Option<World>, usize), ScheduleErr
         tracing::warn!("an object does not decode: instance disks are left as they are");
         return Ok((None, 0));
     };
+    let (w, count) = disks_pass(s, w).await?;
+    Ok((Some(w), count))
+}
+
+/// The pass over `w`, as read. Returns `w` for the scheduler, without the instances whose boot
+/// disk was not made because something changed since: an instance that is not listed waits for
+/// the next `World`, untold.
+async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleError> {
     let mut count = 0;
+    let mut waiting = Vec::new();
     let by_uid: BTreeMap<Uuid, &Instance> =
         w.instances.iter().map(|i| (i.metadata.uid, i)).collect();
 
@@ -429,7 +445,10 @@ pub async fn disks_once(s: &Sched) -> Result<(Option<World>, usize), ScheduleErr
         .filter(|i| i.metadata.delete_time.is_none())
     {
         let r = async {
-            let mut n = boot_disk(s, &w, inst).await?;
+            let Some(mut n) = boot_disk(s, &w, inst).await? else {
+                waiting.push(inst.metadata.uid);
+                return Ok(0);
+            };
             if let Some(node) = w.instance_node(inst) {
                 n += attach_all(s, &w, inst, node).await?;
             } else if let Some(why) = w.instance_off(inst) {
@@ -472,23 +491,25 @@ pub async fn disks_once(s: &Sched) -> Result<(Option<World>, usize), ScheduleErr
             };
         }
     }
-    Ok((Some(w), count))
+    w.instances.retain(|i| !waiting.contains(&i.metadata.uid));
+    Ok((w, count))
 }
 
-/// Makes the boot volume, or keeps it in line with the instance (size, `keep`).
-async fn boot_disk(s: &Sched, w: &World, inst: &Instance) -> Result<usize, String> {
+/// Makes the boot volume, or keeps it in line with the instance (size, `keep`). `None`: it is to
+/// be made, and was not, as the instance or the volume's name changed since `w` was read; the
+/// next pass looks again.
+async fn boot_disk(s: &Sched, w: &World, inst: &Instance) -> Result<Option<usize>, String> {
     let (Some(boot), Some(name)) = (
         &inst.spec.boot_disk,
         inst.spec.boot_volume(&inst.metadata.name).map_err(err)?,
     ) else {
-        return Ok(0);
+        return Ok(Some(0));
     };
     let scope = &inst.metadata.scope;
     let owner = VolumeOwner::Instance {
         instance: inst.metadata.uid,
         delete_with_it: !boot.keep,
     };
-    let key = keys::volume(scope, &name).map_err(err)?;
     match w.volume(scope, &name) {
         None => {
             let fill = match &boot.image {
@@ -502,25 +523,21 @@ async fn boot_disk(s: &Sched, w: &World, inst: &Instance) -> Result<usize, Strin
             };
             let mut v = new_volume(scope, &name, spec, owner);
             v.status.fill = fill;
-            let made = s
-                .seam
-                .put(
-                    key,
-                    serde_json::to_vec(&v).map_err(err)?,
-                    Precondition::Absent,
-                )
-                .await;
-            match made {
-                Ok(_) => Ok(1),
-                Err(StoreError::PreconditionFailed { .. }) => Ok(0),
-                Err(e) => Err(e.to_string()),
-            }
+            let Some(&revision) = w.revisions.get(&inst.metadata.uid) else {
+                return Ok(None);
+            };
+            let ikey = keys::instance(scope, &inst.metadata.name).map_err(err)?;
+            let made = create_volume(&s.seam, &v, (ikey, revision))
+                .await
+                .map_err(err)?;
+            Ok(made.then_some(1))
         }
         Some(v) if v.status.owner.and_then(|o| o.instance()) == Some(inst.metadata.uid) => {
             if v.status.owner == Some(owner) && v.spec.size_gib >= boot.size_gib {
-                return Ok(0);
+                return Ok(Some(0));
             }
             let uid = v.metadata.uid;
+            let key = keys::volume(scope, &name).map_err(err)?;
             modify(&s.seam, &key, |v: &mut Volume| {
                 if v.metadata.uid != uid {
                     return false;
@@ -535,7 +552,7 @@ async fn boot_disk(s: &Sched, w: &World, inst: &Instance) -> Result<usize, Strin
             })
             .await
             .map_err(err)?;
-            Ok(1)
+            Ok(Some(1))
         }
         Some(_) => Err(format!(
             "volume {name} already exists and is not this instance's boot disk"
@@ -568,6 +585,37 @@ pub(crate) fn new_volume(
             owner: Some(owner),
             ..Default::default()
         },
+    }
+}
+
+/// Makes the volume `v` of an instance or an image, in one store transaction: on the condition
+/// that the owner's record (its key and the revision the pass read it at) is as read, and that no
+/// volume has the name. So nothing is made for an owner that was deleted, or deleted and made
+/// again under its name, since. Returns whether it was made; when not, nothing was written and
+/// the next pass looks again.
+pub(crate) async fn create_volume(
+    kv: &impl Kv,
+    v: &Volume,
+    (owner, revision): (Key, u64),
+) -> Result<bool, ScheduleError> {
+    let key = keys::volume(&v.metadata.scope, &v.metadata.name)?;
+    let txn = Transaction::new(
+        vec![
+            Condition::Revision {
+                key: owner,
+                revision,
+            },
+            Condition::Absent { key: key.clone() },
+        ],
+        vec![Operation::Put {
+            key,
+            value: serde_json::to_vec(v)?,
+        }],
+    );
+    match kv.transact(txn).await {
+        Ok(_) => Ok(true),
+        Err(StoreError::ConditionFailed { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -874,6 +922,135 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// A controller, and the instance `web` with a boot disk (`status` as given) on its store.
+    async fn with_boot_disk(
+        status: serde_json::Value,
+    ) -> (
+        tempfile::TempDir,
+        torngat_store::Store,
+        Controller,
+        Instance,
+    ) {
+        let (dir, store) = crate::node_index::tests::store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let inst: Instance = obj(
+            "web",
+            project(),
+            json!({"vcpus": 1, "memory_mib": 64,
+                   "boot_disk": {"volume_type": "fast", "size_gib": 2}}),
+            status,
+        );
+        put_instance(&store, &inst).await;
+        (dir, store, ctl, inst)
+    }
+
+    fn instance_key(i: &Instance) -> Key {
+        keys::instance(&i.metadata.scope, &i.metadata.name).unwrap()
+    }
+
+    /// Writes `i`; returns the revision.
+    async fn put_instance(store: &torngat_store::Store, i: &Instance) -> u64 {
+        let value = serde_json::to_vec(i).unwrap();
+        store
+            .put(instance_key(i), value, Precondition::None)
+            .await
+            .unwrap()
+    }
+
+    /// The owner of the volume `web-boot`, if there is one.
+    async fn boot_owner(store: &torngat_store::Store) -> Option<Uuid> {
+        let scope: Scope = serde_json::from_value(project()).unwrap();
+        let key = keys::volume(&scope, &n("web-boot")).unwrap();
+        let v: Volume = serde_json::from_slice(&store.get(&key).await.unwrap()?.value).unwrap();
+        v.status.owner.and_then(|o| o.instance())
+    }
+
+    /// #145: the instance is deleted between the pass's read and its write: no boot volume is
+    /// made for it. The control: still there, it gets one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_boot_volume_is_not_made_for_an_instance_that_is_gone() {
+        for gone in [true, false] {
+            let (_dir, store, ctl, inst) = with_boot_disk(json!({})).await;
+            let w = World::read(&store).await.unwrap().unwrap();
+            if gone {
+                store
+                    .delete(instance_key(&inst), Precondition::None)
+                    .await
+                    .unwrap();
+            }
+            let (_, count) = disks_pass(ctl.sched(), w).await.unwrap();
+            let owner = (!gone).then_some(inst.metadata.uid);
+            assert_eq!(boot_owner(&store).await, owner, "gone: {gone}");
+            assert_eq!(count, usize::from(!gone), "gone: {gone}");
+            store.shutdown().await.unwrap();
+        }
+    }
+
+    /// #145: the instance is deleted and made again under its name between the pass's read and
+    /// its write: no boot volume is made for the old one, and the next pass makes the new one's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_boot_volume_is_not_made_for_an_instance_made_again_under_its_name() {
+        let (_dir, store, ctl, old) = with_boot_disk(json!({})).await;
+        let w = World::read(&store).await.unwrap().unwrap();
+        store
+            .delete(instance_key(&old), Precondition::None)
+            .await
+            .unwrap();
+        let mut new = old.clone();
+        new.metadata.uid = Uuid::now_v7();
+        put_instance(&store, &new).await;
+
+        let (_, count) = disks_pass(ctl.sched(), w).await.unwrap();
+        assert_eq!(boot_owner(&store).await, None, "made for the old instance");
+        assert_eq!(count, 0);
+        let (_, count) = disks_once(ctl.sched()).await.unwrap();
+        assert_eq!(boot_owner(&store).await, Some(new.metadata.uid));
+        assert_eq!(count, 1);
+        store.shutdown().await.unwrap();
+    }
+
+    /// #145: an ordinary write of the instance between the pass's read and its write costs one
+    /// pass, no more: nothing is made and nothing is written about it, neither by this pass (also
+    /// when the instance is on a node, where its volumes would be attached next) nor by the
+    /// scheduler from the `World` it is handed; the next pass makes the boot volume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_owner_condition_is_tried_again_next_pass() {
+        let n1 = crate::node_index::tests::node_uid("n1");
+        for status in [
+            json!({}),
+            json!({"phase": "running", "node": "n1", "node_uid": n1}),
+        ] {
+            let (_dir, store, ctl, mut inst) = with_boot_disk(status.clone()).await;
+            store
+                .put(
+                    keys::node(&n("n1")).unwrap(),
+                    crate::node_index::tests::node_record("n1", n1),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+            let w = World::read(&store).await.unwrap().unwrap();
+            inst.status.observed_generation = 1;
+            let written = put_instance(&store, &inst).await;
+
+            let (w, count) = disks_pass(ctl.sched(), w).await.unwrap();
+            assert_eq!(boot_owner(&store).await, None, "{status}");
+            assert_eq!(count, 0, "{status}");
+            crate::scheduler::schedule_once(ctl.sched(), Some(&w))
+                .await
+                .unwrap();
+            let now = store.get(&instance_key(&inst)).await.unwrap().unwrap();
+            assert_eq!(now.revision, written, "{status}: written about");
+
+            disks_once(ctl.sched()).await.unwrap();
+            assert_eq!(boot_owner(&store).await, Some(inst.metadata.uid));
+            store.shutdown().await.unwrap();
+        }
+    }
+
     #[test]
     fn needs_and_fits() {
         const GIB: u64 = 1 << 30;
@@ -913,6 +1090,7 @@ mod tests {
         let scope: Scope = serde_json::from_value(project()).unwrap();
         let mut w = World {
             instances: vec![],
+            revisions: BTreeMap::new(),
             by_uid: BTreeMap::new(),
             images: BTreeMap::new(),
             volumes: [(
