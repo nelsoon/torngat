@@ -1,28 +1,63 @@
 //! What a tenant reads: per tenant kind, a view that lists the fields it shows.
 //!
 //! The stored objects also say what is the operator's alone (the node, the storage pool, the
-//! state of a device). A view is made from the stored object, and its status is made by a
-//! conversion that names every field of the stored one, without a rest pattern: a field added to
-//! a stored status does not compile until it is either moved into the view or bound to `_`, which
-//! hides it. What a view shows and hides is also pinned, field by field, in `samples`, so that
-//! showing one more is a change of that list.
+//! state of a device). A view is made from the stored object by conversions that name every field
+//! of the stored metadata, of the status and of the structures in the status, without a rest
+//! pattern: a field added to one of them does not compile until it is either moved into the view
+//! or bound to `_`, which hides it. What the views show and hide is also pinned, field by field, in
+//! `samples`.
 //!
-//! A `spec` is shown whole: a tenant wrote it. A client reads a view as it reads the stored
-//! object: a shown field has the same name, form and rule for being left out.
+//! Three things are shown whole, and for them only the tests ask for a decision on a new field or
+//! variant: a `spec` (a tenant wrote it), the `scope`, and an [`Operation`]. So do they for a new
+//! value of a plain enum (a phase, an image's format).
 //!
-//! Only a [`Shown`] type may be a tenant route's answer; no stored object with a view is one:
+//! A client reads a view as it reads the stored object: a shown field has the same name, form and
+//! rule for being left out.
+//!
+//! Only a [`Shown`] type may be a tenant route's answer. The views are, and no stored object with
+//! a view is one:
 //!
 //! ```
-//! fn answer<T: torngat_api::view::Shown>(_: T) {}
-//! fn get(i: torngat_api::compute::Instance) {
-//!     answer(torngat_api::view::InstanceView::from(i));
+//! use torngat_api::view::{ImageView, InstanceView, NetworkView, Shown, VolumeView};
+//! fn answer<T: Shown>(_: T) {}
+//! fn get(
+//!     i: torngat_api::compute::Instance,
+//!     v: torngat_api::storage::Volume,
+//!     m: torngat_api::image::Image,
+//!     n: torngat_api::network::Network,
+//! ) {
+//!     answer(InstanceView::from(i));
+//!     answer(VolumeView::from(v));
+//!     answer(ImageView::from(m));
+//!     answer(NetworkView::from(n));
 //! }
 //! ```
 //!
 //! ```compile_fail,E0277
 //! fn answer<T: torngat_api::view::Shown>(_: T) {}
-//! fn get(i: torngat_api::compute::Instance) {
-//!     answer(i);
+//! fn get(o: torngat_api::compute::Instance) {
+//!     answer(o);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn answer<T: torngat_api::view::Shown>(_: T) {}
+//! fn get(o: torngat_api::storage::Volume) {
+//!     answer(o);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn answer<T: torngat_api::view::Shown>(_: T) {}
+//! fn get(o: torngat_api::image::Image) {
+//!     answer(o);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn answer<T: torngat_api::view::Shown>(_: T) {}
+//! fn get(o: torngat_api::network::Network) {
+//!     answer(o);
 //! }
 //! ```
 
@@ -117,10 +152,12 @@ impl<S, St, V: From<St>> From<Object<S, St>> for View<S, V> {
 pub struct ViewMeta {
     pub name: Name,
     pub scope: Scope,
+    #[serde(default = "Uuid::nil")]
     pub uid: Uuid,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
     /// Incremented on every change to `spec`.
+    #[serde(default)]
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<Etag>,
@@ -175,14 +212,16 @@ impl From<ObjectMeta> for ViewMeta {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstanceStatusView {
+    #[serde(default)]
     pub phase: InstancePhase,
     /// `metadata.generation` last acted on by the platform.
+    #[serde(default)]
     pub observed_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// What its interfaces got, in the order of `spec.interfaces`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub interfaces: Vec<InterfaceStatus>,
+    pub interfaces: Vec<InterfaceStatusView>,
     /// The operation that is done once the instance first reaches its desired power state or,
     /// while it is being deleted, once it is removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,23 +244,53 @@ impl From<InstanceStatus> for InstanceStatusView {
             phase,
             observed_generation,
             message,
-            interfaces,
+            interfaces: interfaces.into_iter().map(Into::into).collect(),
             pending_operation,
+        }
+    }
+}
+
+/// What an interface got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceStatusView {
+    pub network: Name,
+    /// The network's uid: a network made again with the same name is another one.
+    pub network_uid: Uuid,
+    pub mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<Ipv4Addr>,
+}
+
+impl From<InterfaceStatus> for InterfaceStatusView {
+    fn from(i: InterfaceStatus) -> Self {
+        let InterfaceStatus {
+            network,
+            network_uid,
+            mac,
+            ip,
+        } = i;
+        Self {
+            network,
+            network_uid,
+            mac,
+            ip,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeStatusView {
+    #[serde(default)]
     pub phase: VolumePhase,
     /// Size that the instance sees. Smaller than the spec until a resize is done.
+    #[serde(default)]
     pub size_bytes: u64,
     /// uid of the one instance that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_to: Option<Uuid>,
     /// What the platform made it for, if it made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<VolumeOwner>,
+    pub owner: Option<VolumeOwnerView>,
     /// The image it is filled from at its first use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<FillView>,
@@ -252,17 +321,43 @@ impl From<VolumeStatus> for VolumeStatusView {
             phase,
             size_bytes,
             attached_to,
-            // Named one by one: a new kind of owner is shown once it is added here.
-            owner: owner.map(|o| match o {
-                VolumeOwner::Instance {
-                    instance: _,
-                    delete_with_it: _,
-                }
-                | VolumeOwner::Image { image: _ } => o,
-            }),
+            owner: owner.map(Into::into),
             fill: fill.map(Into::into),
             filled,
             message,
+        }
+    }
+}
+
+/// What a volume was made for, by the platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VolumeOwnerView {
+    /// An instance's boot disk.
+    Instance {
+        /// The instance's uid.
+        instance: Uuid,
+        /// Deleted when the instance is (unless `boot_disk.keep`).
+        delete_with_it: bool,
+    },
+    /// Holds an image, or is where it is downloaded.
+    Image {
+        /// The image's uid.
+        image: Uuid,
+    },
+}
+
+impl From<VolumeOwner> for VolumeOwnerView {
+    fn from(o: VolumeOwner) -> Self {
+        match o {
+            VolumeOwner::Instance {
+                instance,
+                delete_with_it,
+            } => Self::Instance {
+                instance,
+                delete_with_it,
+            },
+            VolumeOwner::Image { image } => Self::Image { image },
         }
     }
 }
@@ -287,6 +382,7 @@ impl From<Fill> for FillView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageStatusView {
+    #[serde(default)]
     pub phase: ImagePhase,
     /// Size of the file to download, from the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +390,7 @@ pub struct ImageStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<ImageFormat>,
     /// Size of the disk that the image holds: boot disks made from it are at least this big.
+    #[serde(default)]
     pub size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,

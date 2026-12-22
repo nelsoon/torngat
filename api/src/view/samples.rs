@@ -3,7 +3,8 @@
 //!
 //! The objects are written out field by field, each with a value that is not left out of the
 //! JSON: a field added to a stored type does not compile here until it is given one, and is then
-//! in neither list until somebody decides. What only the operator may read holds one of
+//! in neither list until somebody decides. Of each kind there is one object, and a list that also
+//! has every variant of every enum its view shows (`every!`). What only the operator may read holds one of
 //! [`MARKERS`] where its type can.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,115 +40,106 @@ pub const MARKERS: [&str; 7] = [
     "cloud_hypervisor",
 ];
 
-/// The [`paths`] that a kind's view shows, and those of the stored object that it hides: together
-/// every path of the stored object. The metadata's, the same for every kind, are in [`META`].
-#[derive(Debug, Clone, Copy)]
-pub struct Fields {
-    pub shown: &'static [&'static str],
-    pub hidden: &'static [&'static str],
-}
+// The pinned lists: per kind, the [`paths`] its view shows, and those of the stored object it
+// hides. Together they are every path of the stored object. The metadata's, the same for every
+// kind, are in `META_SHOWN` and `META_HIDDEN`.
 
-pub const META: Fields = Fields {
-    shown: &[
-        "metadata.create_time",
-        "metadata.delete_time",
-        "metadata.etag",
-        "metadata.generation",
-        "metadata.labels.*",
-        "metadata.name",
-        "metadata.scope.kind",
-        "metadata.scope.org",
-        "metadata.scope.project",
-        "metadata.uid",
-        "metadata.update_time",
-    ],
-    hidden: &["metadata.cell"],
-};
+pub const META_SHOWN: &[&str] = &[
+    "metadata.create_time",
+    "metadata.delete_time",
+    "metadata.etag",
+    "metadata.generation",
+    "metadata.labels.*",
+    "metadata.name",
+    "metadata.scope.kind",
+    "metadata.scope.org",
+    "metadata.scope.project",
+    "metadata.uid",
+    "metadata.update_time",
+];
 
-pub const INSTANCE: Fields = Fields {
-    shown: &[
-        "spec.boot_disk.image.name",
-        "spec.boot_disk.image.platform",
-        "spec.boot_disk.keep",
-        "spec.boot_disk.size_gib",
-        "spec.boot_disk.volume_type",
-        "spec.capabilities[]",
-        "spec.claims[]",
-        "spec.disks[].volume",
-        "spec.interfaces[].network",
-        "spec.memory_mib",
-        "spec.power_state",
-        "spec.ssh_keys[]",
-        "spec.user_data",
-        "spec.vcpus",
-        "status.interfaces[].ip",
-        "status.interfaces[].mac",
-        "status.interfaces[].network",
-        "status.interfaces[].network_uid",
-        "status.message",
-        "status.observed_generation",
-        "status.pending_operation",
-        "status.phase",
-    ],
-    hidden: &["status.node", "status.node_uid", "status.runtime"],
-};
+pub const META_HIDDEN: &[&str] = &["metadata.cell"];
 
-pub const VOLUME: Fields = Fields {
-    shown: &[
-        "spec.delete_protection",
-        "spec.size_gib",
-        "spec.volume_type",
-        "status.attached_to",
-        "status.fill.image",
-        "status.filled",
-        "status.message",
-        "status.owner.delete_with_it",
-        "status.owner.image",
-        "status.owner.instance",
-        "status.phase",
-        "status.size_bytes",
-    ],
-    hidden: &[
-        "status.fill.size_bytes",
-        "status.fill.volume",
-        "status.format_started",
-        "status.formatted",
-        "status.granted_bytes",
-        "status.open",
-        "status.pool.name",
-        "status.pool.uid",
-    ],
-};
+pub const INSTANCE_SHOWN: &[&str] = &[
+    "spec.boot_disk.image.name",
+    "spec.boot_disk.image.platform",
+    "spec.boot_disk.keep",
+    "spec.boot_disk.size_gib",
+    "spec.boot_disk.volume_type",
+    "spec.capabilities[]",
+    "spec.claims[]",
+    "spec.disks[].volume",
+    "spec.interfaces[].network",
+    "spec.memory_mib",
+    "spec.power_state",
+    "spec.ssh_keys[]",
+    "spec.user_data",
+    "spec.vcpus",
+    "status.interfaces[].ip",
+    "status.interfaces[].mac",
+    "status.interfaces[].network",
+    "status.interfaces[].network_uid",
+    "status.message",
+    "status.observed_generation",
+    "status.pending_operation",
+    "status.phase",
+];
 
-pub const IMAGE: Fields = Fields {
-    shown: &[
-        "spec.description",
-        "spec.source.checksum.sha256",
-        "spec.source.checksum.sha512",
-        "spec.source.url",
-        "spec.volume_type",
-        "status.download_bytes",
-        "status.format",
-        "status.message",
-        "status.phase",
-        "status.progress_time",
-        "status.size_bytes",
-        "status.uploaded",
-    ],
-    hidden: &["status.node", "status.node_uid"],
-};
+pub const INSTANCE_HIDDEN: &[&str] = &["status.node", "status.node_uid", "status.runtime"];
 
-pub const NETWORK: Fields = Fields {
-    shown: &[
-        "spec.private.cidr",
-        "spec.provider.network",
-        "status.allocations.*",
-    ],
-    hidden: &["status.message"],
-};
+pub const VOLUME_SHOWN: &[&str] = &[
+    "spec.delete_protection",
+    "spec.size_gib",
+    "spec.volume_type",
+    "status.attached_to",
+    "status.fill.image",
+    "status.filled",
+    "status.message",
+    "status.owner.delete_with_it",
+    "status.owner.image",
+    "status.owner.instance",
+    "status.phase",
+    "status.size_bytes",
+];
+
+pub const VOLUME_HIDDEN: &[&str] = &[
+    "status.fill.size_bytes",
+    "status.fill.volume",
+    "status.format_started",
+    "status.formatted",
+    "status.granted_bytes",
+    "status.open",
+    "status.pool.name",
+    "status.pool.uid",
+];
+
+pub const IMAGE_SHOWN: &[&str] = &[
+    "spec.description",
+    "spec.source.checksum.sha256",
+    "spec.source.checksum.sha512",
+    "spec.source.url",
+    "spec.volume_type",
+    "status.download_bytes",
+    "status.format",
+    "status.message",
+    "status.phase",
+    "status.progress_time",
+    "status.size_bytes",
+    "status.uploaded",
+];
+
+pub const IMAGE_HIDDEN: &[&str] = &["status.node", "status.node_uid"];
+
+pub const NETWORK_SHOWN: &[&str] = &[
+    "spec.private.cidr",
+    "spec.provider.network",
+    "status.allocations.*",
+];
+
+pub const NETWORK_HIDDEN: &[&str] = &["status.message"];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
-pub const OPERATION: &[&str] = &[
+pub const OPERATION_SHOWN: &[&str] = &[
     "done",
     "error.code",
     "error.message",
@@ -187,6 +179,43 @@ fn walk(v: &Value, at: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Every variant of an enum, by name, or as `pattern => value` where a variant has fields. A
+/// variant that is not listed does not compile: the list is also an exhaustive `match`.
+macro_rules! every {
+    ($t:ident: $($v:ident),+) => {
+        every!($t: $($t::$v => $t::$v),+)
+    };
+    ($t:ident: $($p:pat => $v:expr),+) => {{
+        let _ = |v: $t| match v { $($p => ()),+ };
+        [$($v),+]
+    }};
+}
+
+/// Every form of a scope. A tenant's objects are in a project; a view would show any.
+pub fn scopes() -> [Scope; 3] {
+    every!(Scope:
+        Scope::Platform => Scope::Platform,
+        Scope::Organization { org: _ } => Scope::Organization { org: name("acme") },
+        Scope::Project { org: _, project: _ } => project()
+    )
+}
+
+fn project() -> Scope {
+    Scope::Project {
+        org: name("acme"),
+        project: name("web"),
+    }
+}
+
+/// Adds to `all` a copy of its first object for each of `values`, changed by `set`.
+fn vary<O: Clone, V, const N: usize>(all: &mut Vec<O>, values: [V; N], set: impl Fn(&mut O, V)) {
+    for v in values {
+        let mut o = all[0].clone();
+        set(&mut o, v);
+        all.push(o);
+    }
+}
+
 fn name(s: &str) -> Name {
     Name::new(s).unwrap_or_else(|e| unreachable!("{e}"))
 }
@@ -202,10 +231,7 @@ fn time(seconds: i64) -> OffsetDateTime {
 fn meta(n: &str, uid: u128) -> ObjectMeta {
     ObjectMeta {
         name: name(n),
-        scope: Scope::Project {
-            org: name("acme"),
-            project: name("web"),
-        },
+        scope: project(),
         uid: Uuid::from_u128(uid),
         cell: Some(Cell(name("marker-cell"))),
         labels: BTreeMap::from([("env".to_owned(), "prod".to_owned())]),
@@ -264,6 +290,23 @@ pub fn instance() -> Instance {
     }
 }
 
+/// [`instance`], and one with each variant.
+pub fn instances() -> Vec<Instance> {
+    let mut all = vec![instance()];
+    let capabilities = every!(Capability:
+        LiveMigratable, GraphicalConsole, LegacyGuest, Gpu, Vgpu, Sriov, Confidential, Realtime);
+    vary(&mut all, capabilities, |i, c| {
+        i.spec.capabilities = BTreeSet::from([c]);
+    });
+    vary(&mut all, every!(PowerState: Running, Stopped), |i, p| {
+        i.spec.power_state = p;
+    });
+    let phases = every!(InstancePhase:
+        Pending, Scheduled, Starting, Running, Stopping, Stopped, Failed, Deleting);
+    vary(&mut all, phases, |i, p| i.status.phase = p);
+    all
+}
+
 /// The volume of [`instance`]'s boot disk, `vm-boot`.
 pub fn volume() -> Volume {
     Volume {
@@ -300,6 +343,22 @@ pub fn volume() -> Volume {
     }
 }
 
+/// [`volume`], and one with each variant.
+pub fn volumes() -> Vec<Volume> {
+    let mut all = vec![volume()];
+    let phases = every!(VolumePhase: Pending, Placing, Placed, Ready, Deleting, Failed);
+    vary(&mut all, phases, |v, p| v.status.phase = p);
+    let owners = every!(VolumeOwner:
+        VolumeOwner::Instance { instance: _, delete_with_it: _ } => VolumeOwner::Instance {
+            instance: Uuid::from_u128(1),
+            delete_with_it: true,
+        },
+        VolumeOwner::Image { image: _ } => VolumeOwner::Image { image: Uuid::from_u128(3) }
+    );
+    vary(&mut all, owners, |v, o| v.status.owner = Some(o));
+    all
+}
+
 /// An image, `debian`.
 pub fn image() -> Image {
     Image {
@@ -326,6 +385,22 @@ pub fn image() -> Image {
     }
 }
 
+/// [`image`], and one with each variant.
+pub fn images() -> Vec<Image> {
+    let mut all = vec![image()];
+    let checksums = every!(Checksum:
+        Checksum::Sha256(_) => Checksum::Sha256("0".repeat(64)),
+        Checksum::Sha512(_) => Checksum::Sha512("0".repeat(128))
+    );
+    vary(&mut all, checksums, |i, c| i.spec.source.checksum = c);
+    let phases = every!(ImagePhase: Pending, Importing, Ready, Failed, Deleting);
+    vary(&mut all, phases, |i, p| i.status.phase = p);
+    vary(&mut all, every!(ImageFormat: Raw, Qcow2), |i, f| {
+        i.status.format = Some(f);
+    });
+    all
+}
+
 /// A private network, `net`.
 pub fn network() -> Network {
     Network {
@@ -341,4 +416,15 @@ pub fn network() -> Network {
             message: Some("marker-message".to_owned()),
         },
     }
+}
+
+/// [`network`], and one with each variant.
+pub fn networks() -> Vec<Network> {
+    let mut all = vec![network()];
+    let specs = every!(NetworkSpec:
+        NetworkSpec::Private { cidr: _ } => network().spec,
+        NetworkSpec::Provider { network: _ } => NetworkSpec::Provider { network: name("public") }
+    );
+    vary(&mut all, specs, |n, s| n.spec = s);
+    all
 }
