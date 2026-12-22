@@ -196,6 +196,7 @@ async fn complete_due(
         done: true,
         error,
         message: None,
+        project_uid: None,
     };
     let mut inst = inst.clone();
     inst.status.pending_operation = None;
@@ -305,6 +306,7 @@ mod tests {
                     done: stored == "done",
                     error: None,
                     message: None,
+                    project_uid: None,
                 };
                 let value = serde_json::to_vec(&op).unwrap();
                 store
@@ -353,6 +355,7 @@ mod tests {
             done: true,
             error: None,
             message: None,
+            project_uid: None,
         };
         inst.status.pending_operation = None;
         // Written since the reading at `rev`.
