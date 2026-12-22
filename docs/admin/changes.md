@@ -26,6 +26,13 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## `torngat member list` waits before it advises on keys not reported
+
+- While a node becomes a controller, `torngat member list` advised to take the role `controller` away and give it
+  again while the promotion was still going. It now says that the promotion is under way and that nothing has to be
+  done, and gives that advice only once 3 minutes have passed since the keys were sent. The time is compared with the
+  clock of the machine where `torngat` runs. Only `torngat` changes.
+
 ## Operations are kept with their project (breaking)
 
 - An operation now says its own name (`name`), when it began and ended (`create_time`, `end_time`), and the
