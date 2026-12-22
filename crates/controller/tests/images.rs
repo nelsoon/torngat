@@ -250,6 +250,15 @@ async fn a_platform_image_is_imported_and_deleted() {
     alone.size_bytes = 0;
     assert_eq!(send(&mut n1, alone).await, Err(Code::InvalidArgument));
     send(&mut n1, info.clone()).await.unwrap();
+    // Written once, as the download size.
+    for (format, size_bytes) in [("raw", info.size_bytes), ("qcow2", GIB)] {
+        let changed = ImageReport {
+            format: format.into(),
+            size_bytes,
+            ..info.clone()
+        };
+        assert_eq!(send(&mut n1, changed).await, Err(Code::FailedPrecondition));
+    }
     until("image volume placed", || async {
         volume_now(&e, &p, "debian-image")
             .await

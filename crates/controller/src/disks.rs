@@ -1252,12 +1252,11 @@ mod tests {
         fx.store.shutdown().await.unwrap();
     }
 
-    /// A volume is attached only once its instance has a node and the volume is on that node. What
-    /// an instance is told when it cannot have its volumes names no node and no pool.
+    /// A volume is attached only once its instance has a node and the volume is on that node, and a
+    /// boot disk only to its owner. What an instance is told when it cannot have its volumes names no node and no pool.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_volume_is_attached_only_on_its_instance_s_node() {
         let fx = Fx::new().await;
-        let other = json!({"owner": {"instance": Uuid::now_v7(), "delete_with_it": true}});
         for (name, pool, status) in [
             ("here", 0, json!({})),
             ("there", 1, json!({})),
@@ -1276,8 +1275,7 @@ mod tests {
         }
         // Another instance's boot disk; its owner exists, so that it stays.
         let owner = fx.instance("owner", &[], None).await;
-        let mut boot = other;
-        boot["owner"]["instance"] = json!(owner.metadata.uid);
+        let boot = json!({"owner": {"instance": owner.metadata.uid, "delete_with_it": true}});
         fx.volume("boot", &fx.pools[0], boot).await;
         // Never placed: no pool of its type.
         let v: Volume = obj(
@@ -1299,12 +1297,20 @@ mod tests {
                 .await;
         }
         fx.instance("i-gone", &["waits"], Some("node-3")).await;
+        // An ordinary volume that has the name of an instance's boot disk.
+        fx.volume("i-boots-boot", &fx.pools[0], json!({})).await;
+        let mut boots = fx.instance("i-boots", &[], Some("node-1")).await;
+        boots.spec.boot_disk =
+            serde_json::from_value(json!({"volume_type": "fast", "size_gib": 1})).unwrap();
+        fx.put(ikey("i-boots"), serde_json::to_vec(&boots).unwrap())
+            .await;
         fx.pass().await;
 
         assert_eq!(fx.user_of("here").await, Some(here.metadata.uid));
         assert_eq!(fx.user_of("waits").await, None, "its instance has no node");
         assert_eq!(fx.user_of("there").await, None, "on another node");
-        for name in refused.into_iter().chain(["gone"]) {
+        assert_eq!(fx.user_of("i-boots-boot").await, None, "not its own");
+        for name in refused.into_iter().chain(["gone", "boots"]) {
             let i: Instance = fx.read(ikey(&format!("i-{name}"))).await.unwrap();
             let told = i
                 .status

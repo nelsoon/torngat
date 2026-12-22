@@ -1643,17 +1643,28 @@ mod tests {
         let mut s = Storage::new(NoDriver, crypt.clone(), Uuid::now_v7());
         let mut client =
             ControlClient::new(Channel::from_static("http://127.0.0.1:9").connect_lazy());
-        for (view, stays) in [(None, true), (Some(Arc::new(Assigned::default())), false)] {
+        // The third view asked for is that of the walk of the volumes.
+        type View = fn(u32) -> bool;
+        let cases: [(&str, View, bool); 3] = [
+            ("no view", |_| false, true),
+            ("none for a moment of the walk", |asked| asked != 3, true),
+            ("an empty view", |_| true, false),
+        ];
+        for (what, seen, stays) in cases {
+            let asked = std::cell::Cell::new(0);
             s.reconcile(
                 &mut client,
-                || view.clone(),
+                || {
+                    asked.set(asked.get() + 1);
+                    seen(asked.get()).then(Arc::default)
+                },
                 &BTreeSet::new(),
                 |_| None,
                 &mut HeldBack::default(),
             )
             .await
             .unwrap();
-            assert_eq!(open(&crypt), stays);
+            assert_eq!(open(&crypt), stays, "{what}");
         }
     }
 
