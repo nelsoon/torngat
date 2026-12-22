@@ -73,5 +73,5 @@ SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # None of it is this program's: the node's own state (its key and identity), the instances', the
 # boot partition, the controller program's directory (the store, the cluster CA, the platform key)
-# and the agent's socket. It asks the controller program, over the seam's two sockets only.
+# and the agent's socket. It asks the controller program, over the serving socket only.
 InaccessiblePaths=-/var/lib/torngat-controller -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot

@@ -1,8 +1,9 @@
-//! The three programs of a member node as processes, the controller program and its serving
-//! program not the agent's children (`torngatd run --controller-external`: the test starts and
-//! stops them, as systemd does), #144 step 1, S1-6, and S2-6e: what the death or restart of one
-//! does to the others (spec section 8, C1, C2, R-a; the serving program's E1, E4, E9, E11, N3),
-//! and a switch to the controller's role whose restart of the program was cut short (P2).
+//! The four programs of a member node as processes, the controller program, its serving program and
+//! its scheduling program not the agent's children (`torngatd run --controller-external`: the test
+//! starts and stops them, as systemd does), #144 step 1, S1-6, S2-6e and S2-8c: what the death or
+//! restart of one does to the others (spec section 8, C1, C2, R-a; the serving program's E1, E4,
+//! E9, E11, N3; the scheduling program's E11', E12, E21 to E24, K2), and a switch to the
+//! controller's role whose restart of the program was cut short (P2).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -25,6 +26,11 @@ fn free() -> String {
 
 /// A first controller set up by `init` in `dir/a`.
 fn init(dir: &Path) -> PathBuf {
+    init_with(dir, &[])
+}
+
+/// The same, with `extra` arguments.
+fn init_with(dir: &Path, extra: &[&str]) -> PathBuf {
     let a = dir.join("a");
     let out = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
@@ -43,6 +49,7 @@ fn init(dir: &Path) -> PathBuf {
             "--allow-unsealed-root",
         ])
         .args(common::PEER_ADDRESS)
+        .args(extra)
         .arg("--data")
         .arg(&a)
         .output()
@@ -112,7 +119,7 @@ impl Running {
     }
 }
 
-/// The serving program as its unit runs it (`Restart=on-failure`, here after half a second):
+/// The serving or the scheduling program as its unit runs it (`Restart=on-failure`, here after half a second):
 /// started again each time it ends, until dropped.
 struct Serving {
     now: Arc<Mutex<Running>>,
@@ -175,9 +182,10 @@ impl Drop for Serving {
     }
 }
 
-/// The controller program with its serving program: systemd starts the second after the first and
-/// stops it before.
+/// The controller program with its serving and its scheduling program: systemd starts them in that
+/// order and stops them in the reverse one, the fields' order here.
 struct Program {
+    scheduling: Serving,
     serving: Serving,
     controller: Running,
 }
@@ -196,7 +204,7 @@ impl std::ops::DerefMut for Program {
 }
 
 impl Program {
-    /// The controller program killed at once (`SIGKILL`), and its serving program stopped.
+    /// The controller program killed at once (`SIGKILL`), and the other two stopped.
     fn kill(self) {
         self.controller.kill();
     }
@@ -241,11 +249,12 @@ impl Node {
         )
     }
 
-    /// The controller program with its serving program, as its unit starts them.
+    /// The controller program with the other two, as its unit starts them.
     fn program(&self) -> Program {
         let controller = self.controller();
         Program {
             serving: self.serving(),
+            scheduling: self.scheduling(),
             controller,
         }
     }
@@ -296,6 +305,25 @@ impl Node {
         )
     }
 
+    /// The scheduling program, as its unit runs it.
+    fn scheduling(&self) -> Serving {
+        let n = self.clone();
+        Serving::new(move || n.schedule())
+    }
+
+    /// One process of the scheduling program.
+    fn schedule(&self) -> Running {
+        Running::new(
+            Command::new(env!("CARGO_BIN_EXE_torngatd"))
+                .args(["schedule", "--seam-dir"])
+                .arg(self.seam())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
     /// Waits for `agent`'s socket to be there.
     fn wait_socket(&self, agent: &mut Running) {
         let end = Instant::now() + Duration::from_secs(30);
@@ -319,11 +347,31 @@ impl Node {
 
     /// The node `n1` as the API gives it.
     fn record(&self) -> serde_json::Value {
+        self.call("GET", "/v1/platform/nodes/n1", None).1
+    }
+
+    /// The API's answer to the administrator: its status and body.
+    fn call(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
         let ca = std::fs::read(self.a.join("identity/ca.pem")).unwrap();
-        let request = "GET /v1/platform/nodes/n1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let request = format!(
+            "{method} {uri} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
         let got = common::exchange(&self.api, &ca, Some(&KEY.0), request.as_bytes());
-        let body = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-        serde_json::from_slice(&got[body..]).unwrap_or_default()
+        let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&got[..end]);
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (
+            status,
+            serde_json::from_slice(&got[end..]).unwrap_or_default(),
+        )
     }
 
     /// Waits up to a minute until the node's record says `what`.
@@ -453,12 +501,14 @@ fn a_serving_program_without_its_controller_program_opens_nothing() {
     assert!(common::serving(&n.a).join("tls/api.key").exists());
 }
 
-/// The term of the store of `n`, once `program` is stopped as systemd stops both units.
+/// The term of the store of `n`, once `program` is stopped as systemd stops the three units.
 fn term_after(n: &Node, program: Program) -> u64 {
     let Program {
+        scheduling,
         serving,
         mut controller,
     } = program;
+    drop(scheduling);
     drop(serving);
     let pid = i32::try_from(controller.0.id()).unwrap();
     let pid = rustix::process::Pid::from_raw(pid).unwrap();
@@ -1083,5 +1133,422 @@ fn a_leave_cut_after_the_mark_wipes_then_reports() {
     until_said(&mut agent, "membership is cleared");
     for gone in ["store", "member", "keys/platform.key"] {
         assert!(!ctl.join(gone).exists(), "{gone}");
+    }
+}
+
+/// A node that joined the cluster of a test with `torngatd join`, its agent run in the test over a
+/// runtime that starts no guest: a node instances are placed on, and what it was told to run.
+struct Worker {
+    runtime: torngat_agent::FakeRuntime,
+    root: PathBuf,
+    cfg: torngat_agent::AgentConfig,
+    agent: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Worker {
+    /// `name` joined to `n`'s cluster with its state in `dir/<name>`, `active` with the role
+    /// `compute`.
+    fn join(rt: &tokio::runtime::Runtime, dir: &Path, n: &Node, name: &str) -> Self {
+        let b = dir.join(name);
+        let port = |a: &str| a.rsplit(':').next().unwrap().to_owned();
+        let body = serde_json::json!({"node": name});
+        let (s, token) = n.call("POST", "/v1/platform/joinTokens", Some(body));
+        assert_eq!(s, 200, "no join token");
+        let token_file = dir.join(format!("{name}-token"));
+        std::fs::write(&token_file, token["token"].as_str().unwrap()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args(["join", "--controller", "127.0.0.1", "--name", name])
+            .args(["--join-port", &port(&n.join), "--control-port"])
+            .args([&port(&n.control), "--token-file"])
+            .arg(&token_file)
+            .args(["--tpm", "off", "--allow-unsealed-root", "--data"])
+            .arg(&b)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        let file = |f: &str| std::fs::read(b.join("identity").join(f)).unwrap();
+        // Hardware acceleration, whether or not this machine has it.
+        let root = b.join("host");
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        std::fs::write(root.join("dev/kvm"), b"").unwrap();
+        let cfg = torngat_agent::AgentConfig {
+            controller_url: format!("https://{}", n.control),
+            controller_name: "controller.torngat".into(),
+            ca_pem: file("ca.pem"),
+            cert_pem: file("node.pem"),
+            key: torngat_agent::NodeKey::File(file("node.key")),
+            cert_path: None,
+            // Back soon after a restart of the serving program.
+            reconnect: torngat_agent::backoff::Policy {
+                max: Duration::from_secs(1),
+                ..torngat_agent::backoff::Policy::AGENT
+            },
+            member: None,
+            follow: Some(torngat_agent::controllers::Follow {
+                node: name.into(),
+                dir: b.clone(),
+                own: None,
+                loopback: true,
+                member: false,
+                speaks: torngat_agent::controllers::Speaks::THIS_RELEASE,
+            }),
+        };
+        let mut worker = Self {
+            runtime: torngat_agent::FakeRuntime::default(),
+            root,
+            cfg,
+            agent: None,
+        };
+        worker.start(rt);
+        let uri = format!("/v1/platform/nodes/{name}");
+        // Read again when a pass wrote the record since (its `online`).
+        loop {
+            let node = eventually(n, &uri, "active", |r| r["status"]["phase"] == "active");
+            let mut spec = node["spec"].clone();
+            spec["roles"] = serde_json::json!(["compute"]);
+            let body = serde_json::json!({"etag": node["metadata"]["etag"], "spec": spec});
+            let (s, v) = n.call("PATCH", &uri, Some(body));
+            if s != 409 {
+                assert_eq!(s, 200, "{v}");
+                break;
+            }
+        }
+        eventually(n, &uri, "takes instances", |r| {
+            r["status"]["compute"]["state"] == "active"
+        });
+        worker
+    }
+
+    /// Starts its agent.
+    fn start(&mut self, rt: &tokio::runtime::Runtime) {
+        let (root, cfg, runs) = (self.root.clone(), self.cfg.clone(), self.runtime.clone());
+        self.agent = Some(rt.spawn(async move {
+            // Started again when the roles it keeps change, as `torngatd` does.
+            for _ in 0..8 {
+                let stopped = torngat_agent::run_kept(
+                    torngat_agent::Kept::with_host_root(root.clone()),
+                    cfg.clone(),
+                    runs.clone(),
+                    torngat_agent::storage::NoDriver,
+                    torngat_agent::storage::FakeCrypt::default(),
+                    torngat_agent::import::QemuImg::default(),
+                    torngat_agent::net::Off,
+                )
+                .await;
+                assert_eq!(stopped, torngat_agent::Stopped::Roles);
+            }
+        }));
+    }
+
+    /// Stops its agent: the node is silent until it is started again.
+    fn stop(&mut self) {
+        if let Some(agent) = self.agent.take() {
+            agent.abort();
+        }
+    }
+
+    /// The ids of the instances it runs.
+    fn runs(&self, rt: &tokio::runtime::Runtime) -> std::collections::BTreeSet<String> {
+        let running = rt.block_on(torngat_agent::Runtime::running(&self.runtime));
+        running.iter().map(ToString::to_string).collect()
+    }
+}
+
+/// `uri` as the API gives it once it says `what`, within a minute.
+fn eventually(
+    n: &Node,
+    uri: &str,
+    what: &str,
+    says: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, got) = n.call("GET", uri, None);
+        if status == 200 && says(&got) {
+            return got;
+        }
+        assert!(Instant::now() < end, "{uri} never {what}: {status} {got}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+const INSTANCES: &str = "/v1/orgs/acme/projects/web/instances";
+
+/// Asks for the instances `vm-<i>` of `range`.
+fn ask_for(n: &Node, range: std::ops::Range<usize>) {
+    for i in range {
+        let uri = format!("{INSTANCES}?instance_id=vm-{i}");
+        let body = serde_json::json!({"spec": {"vcpus": 1, "memory_mib": 64}});
+        let (s, v) = n.call("POST", &uri, Some(body));
+        assert_eq!(s, 200, "{v}");
+    }
+}
+
+/// The scheduler's state as the API shows it on the node `r`: its state and reason.
+fn scheduler_of(r: &serde_json::Value) -> (&str, &str) {
+    let s = &r["status"]["scheduler"];
+    (
+        s["state"].as_str().unwrap_or_default(),
+        s["reason"].as_str().unwrap_or_default(),
+    )
+}
+
+/// The process of `s` after the one of `pid`.
+fn another(s: &Serving, pid: u32) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while s.pid() == pid {
+        assert!(Instant::now() < end, "never started again: {}", s.stderr());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// E21, E22, E23 (#144 S2-8c): the scheduling program killed several times during a burst of
+/// creates, then during a burst of deletes. The API answers throughout and there is no election
+/// (the store's term is what a run without a kill gives; killed as the serving program's part,
+/// before S2-8c, it took the API down with it). Every instance is placed on one of the two nodes
+/// and no instance on both, by the nodes' own word: what each was told to run. Every delete is
+/// finished: each instance goes, and neither node runs one.
+#[test]
+fn the_scheduling_program_killed_mid_burst_places_nothing_twice() {
+    const BURST: usize = 60;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let served = || {
+        let mut program = n.program();
+        n.wait_api(&mut program);
+        n.until("active", |r| r["status"]["phase"] == "active");
+        program
+    };
+    let first = term_after(&n, served());
+    let second = term_after(&n, served());
+
+    let mut program = served();
+    let workers = ["w1", "w2"].map(|w| Worker::join(&rt, dir.path(), &n, w));
+    n.until("placing", |r| scheduler_of(r).0 == "placing");
+    let kill = |program: &Program| {
+        let pid = program.scheduling.pid();
+        program.scheduling.kill();
+        pid
+    };
+
+    // Killed with placements in flight: a third of the burst is asked for before each kill, and
+    // the next third while it is away.
+    for i in 0..3 {
+        ask_for(&n, i * BURST / 3..(i + 1) * BURST / 3);
+        let pid = kill(&program);
+        assert!(n.api_up(), "the API stopped with the scheduling program");
+        another(&program.scheduling, pid);
+    }
+    let runs = || workers.each_ref().map(|w| w.runs(&rt));
+    let end = Instant::now() + Duration::from_secs(90);
+    while runs().iter().map(|r| r.len()).sum::<usize>() < BURST {
+        assert!(Instant::now() < end, "never all placed: {:?}", runs());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // A second placement would come with the next passes.
+    std::thread::sleep(Duration::from_secs(3));
+    let [one, two] = runs();
+    assert!(one.is_disjoint(&two), "placed twice: {one:?} {two:?}");
+    assert_eq!(one.len() + two.len(), BURST);
+    for i in 0..BURST {
+        let (_, vm) = n.call("GET", &format!("{INSTANCES}/vm-{i}"), None);
+        let uid = vm["metadata"]["uid"].as_str().unwrap();
+        let on = if one.contains(uid) { "w1" } else { "w2" };
+        assert_eq!(vm["status"]["node"], on, "{vm}");
+    }
+
+    // Killed between the steps of the deletes.
+    for i in 0..BURST {
+        let (s, v) = n.call("DELETE", &format!("{INSTANCES}/vm-{i}"), None);
+        assert_eq!(s, 200, "{v}");
+        if i % (BURST / 3) == BURST / 6 {
+            let pid = kill(&program);
+            another(&program.scheduling, pid);
+        }
+    }
+    let end = Instant::now() + Duration::from_secs(90);
+    for i in 0..BURST {
+        while n.call("GET", &format!("{INSTANCES}/vm-{i}"), None).0 != 404 {
+            assert!(Instant::now() < end, "vm-{i} never deleted");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    assert!(runs().iter().all(|r| r.is_empty()), "{:?}", runs());
+    assert!(program.running(), "{}", program.stderr());
+    drop(workers);
+    assert_eq!(
+        term_after(&n, program) - second,
+        second - first,
+        "an election"
+    );
+}
+
+/// E24 (#144 S2-8c, Q310 b, Q525 a; fails first: the reason did not exist): a leader whose
+/// scheduling program never came, then came, then is held down. Its own node, and no other, shows
+/// `scheduler_not_running` after about 5 s, with the `controller` role in `error`; the controller
+/// program leads on, nothing is placed and the API answers. With the program there the state is
+/// its own again and what waited is placed.
+#[test]
+fn a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_api(&mut serving);
+    let away = |r: &serde_json::Value| scheduler_of(r) == ("paused", "scheduler_not_running");
+    let up = Instant::now();
+    assert!(!away(&n.record()), "at once");
+    n.until("not running", away);
+    assert!(up.elapsed() > Duration::from_secs(3), "{:?}", up.elapsed());
+    let shown = n.record()["status"]["scheduler"].clone();
+    assert!(shown["since"].is_string(), "{shown}");
+    n.until("in error", |r| {
+        let of = r["status"]["roles"].as_array();
+        of.is_some_and(|roles| {
+            roles.iter().any(|r| {
+                r["role"] == "controller"
+                    && r["health"]["state"] == "error"
+                    && r["health"]["reason"] == "scheduler_not_running"
+            })
+        })
+    });
+    let worker = Worker::join(&rt, dir.path(), &n, "w1");
+    ask_for(&n, 0..1);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(worker.runs(&rt).is_empty(), "placed by nobody");
+    let (_, w1) = n.call("GET", "/v1/platform/nodes/w1", None);
+    assert!(w1["status"]["scheduler"].is_null(), "{w1}");
+    // One pause: its beginning does not move.
+    assert_eq!(n.record()["status"]["scheduler"], shown);
+    let said = plain(&serving.stderr());
+    let what = "leads and has no scheduling program";
+    assert_eq!(said.matches(what).count(), 1, "{said}");
+
+    let scheduling = n.schedule();
+    n.until("placing", |r| scheduler_of(r).0 == "placing");
+    let end = Instant::now() + Duration::from_secs(60);
+    while worker.runs(&rt).is_empty() {
+        assert!(Instant::now() < end, "{}", scheduling.stderr());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    scheduling.kill();
+    n.until("not running again", away);
+    assert!(controller.running() && serving.running());
+    assert!(!plain(&serving.stderr()).contains("no leader"));
+}
+
+/// E11', S8-N4 (#144 S2-8c): the scheduling program started with no controller program, or beside
+/// one whose socket is there and answers nothing, waits: it calls the liveness socket, though one
+/// listens, only once its controller program answered. Then it schedules, for one run of that
+/// program: killed, it ends with a failure, for its unit to start it again.
+#[test]
+fn a_scheduling_program_without_its_controller_program_opens_nothing() {
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let heard = n.seam().join("heard");
+    std::fs::create_dir_all(&heard).unwrap();
+    let liveness = UnixListener::bind(heard.join("heard.sock")).unwrap();
+    liveness.set_nonblocking(true).unwrap();
+    let mut scheduling = n.schedule();
+    let waits = |scheduling: &mut Running, why: &str| {
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(scheduling.running(), "{why}: {}", scheduling.stderr());
+        let called = liveness.accept();
+        let none = called.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock);
+        assert!(none, "{why}: the liveness socket was called");
+        let said = plain(&scheduling.stderr());
+        let waiting = said.matches("waiting for the controller program").count();
+        assert_eq!(waiting, 1, "{why}: {said}");
+        assert!(!said.contains("torngatd scheduling"), "{why}: {said}");
+    };
+    waits(&mut scheduling, "no socket");
+    let stalled = n.seam().join("schedule");
+    std::fs::create_dir_all(&stalled).unwrap();
+    let silent = UnixListener::bind(stalled.join("seam.sock")).unwrap();
+    waits(&mut scheduling, "a silent socket");
+    drop((silent, liveness));
+    std::fs::remove_dir_all(n.seam()).unwrap();
+
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_api(&mut serving);
+    n.until("the scheduler's state", |r| {
+        ["placing", "paused"].contains(&scheduler_of(r).0)
+            && scheduler_of(r).1 != "scheduler_not_running"
+    });
+    controller.kill();
+    let status = scheduling.exit_within(Duration::from_secs(30));
+    assert!(!status.success(), "a clean exit is not started again");
+}
+
+/// E12, S8-N3 (#144 S2-8c): on a leader that led and heard its nodes for more than a minute, the
+/// serving program killed (its table is then empty), then the scheduling program: no node is
+/// written `offline` because of either, and placements come back.
+#[test]
+fn neither_client_program_killed_shows_a_node_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut program = n.program();
+    n.wait_api(&mut program);
+    let mut worker = Worker::join(&rt, dir.path(), &n, "w1");
+    n.until("placing", |r| scheduler_of(r).0 == "placing");
+    let none_offline = |while_: Duration| {
+        let end = Instant::now() + while_;
+        while Instant::now() < end {
+            if n.api_up() {
+                for node in ["n1", "w1"] {
+                    let (s, r) = n.call("GET", &format!("/v1/platform/nodes/{node}"), None);
+                    let state = r["status"]["reachability"]["state"].as_str();
+                    assert!(s != 200 || state != Some("offline"), "{node}: {r}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    none_offline(torngat_controller::REACHABILITY_OFFLINE_AFTER + Duration::from_secs(6));
+    // The serving program first: the scheduling program has led for the minute then, so only the
+    // stream's later opening keeps from `offline` a node that is not heard again for a while.
+    worker.stop();
+    let (scheduling, pid) = (program.scheduling.pid(), program.serving.pid());
+    program.serving.kill();
+    another(&program.serving, pid);
+    n.wait_api(&mut program);
+    none_offline(Duration::from_secs(8));
+    worker.start(&rt);
+    n.until("placing after the serving program", |r| {
+        scheduler_of(r).0 == "placing"
+    });
+    assert_eq!(program.scheduling.pid(), scheduling, "it ended with it");
+
+    let pid = program.scheduling.pid();
+    program.scheduling.kill();
+    another(&program.scheduling, pid);
+    none_offline(Duration::from_secs(8));
+    n.until("placing again", |r| scheduler_of(r).0 == "placing");
+    ask_for(&n, 0..1);
+    let end = Instant::now() + Duration::from_secs(60);
+    while worker.runs(&rt).is_empty() {
+        assert!(Instant::now() < end, "{}", program.scheduling.stderr());
+        std::thread::sleep(Duration::from_millis(100));
     }
 }

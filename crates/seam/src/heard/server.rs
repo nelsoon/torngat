@@ -25,6 +25,22 @@ use crate::server::{RELEASE, Socket};
 /// heartbeats that may be missed.
 const WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// What a server knows of its calls ([`Server::calls`], #144 S2-8c): whether a scheduling program
+/// is there, apart from whether it is given the table.
+#[derive(Debug, Clone, Default)]
+pub struct Calls {
+    /// The number of the last call: a newer one replaces the older.
+    number: u64,
+    /// A call is open, also one before its `opened`.
+    pub open: bool,
+    /// When the last call came (one ended for a gap at once counts, one refused for its protocol
+    /// number or release does not), or ended.
+    pub last: Option<Instant>,
+    /// Since when no call was given the table, because it may have missed a heartbeat
+    /// ([`Table::since`]): from the first call ended for it until a call's `opened`.
+    pub withheld: Option<Instant>,
+}
+
 /// The serving program's side of the liveness stream: its table, and where the scheduler's state
 /// is shown.
 pub struct Server {
@@ -33,8 +49,9 @@ pub struct Server {
     timing: Timing,
     /// The release the call must name: [`RELEASE`].
     release: &'static str,
-    /// The number of the last call: a newer one replaces the older.
-    calls: tokio::sync::watch::Sender<u64>,
+    calls: tokio::sync::watch::Sender<Calls>,
+    /// When a call last read the whole table ([`Timing::open_every`]).
+    read: Mutex<Option<Instant>>,
     stopping: tokio::sync::watch::Sender<bool>,
     /// When states that failed their checks were last warned of.
     warned: Mutex<Option<Instant>>,
@@ -88,7 +105,8 @@ impl Server {
             shown,
             timing: TIMING,
             release: RELEASE,
-            calls: tokio::sync::watch::Sender::new(0),
+            calls: tokio::sync::watch::Sender::default(),
+            read: Mutex::new(None),
             stopping: tokio::sync::watch::Sender::new(false),
             warned: Mutex::new(None),
             warned_gap: Mutex::new(None),
@@ -107,6 +125,11 @@ impl Server {
     pub(super) fn with_release(mut self, release: &'static str) -> Self {
         self.release = release;
         self
+    }
+
+    /// What it knows of its calls, now and at each change.
+    pub fn calls(&self) -> tokio::sync::watch::Receiver<Calls> {
+        self.calls.subscribe()
     }
 
     /// Serves `socket` (bound with [`Socket::bind_named`] and [`super::SOCKET_NAME`] for the
@@ -166,19 +189,64 @@ impl Server {
     fn attach(&self) -> u64 {
         let mut call = 0;
         self.calls.send_modify(|c| {
-            *c += 1;
-            call = *c;
+            c.number += 1;
+            c.open = true;
+            c.last = Some(Instant::now());
+            call = c.number;
             // Under the calls' lock, as `show` reads it.
             self.shown.set(None);
         });
         call
     }
 
+    /// Call `call` ended, for a gap of the table if `gap`: nothing is shown, unless a newer call
+    /// is open in its place.
+    fn detach(&self, call: u64, gap: bool) {
+        self.calls.send_if_modified(|c| {
+            let mine = c.number == call;
+            if mine {
+                let now = Instant::now();
+                c.open = false;
+                c.last = Some(now);
+                if gap {
+                    c.withheld.get_or_insert(now);
+                }
+                self.shown.set(None);
+            }
+            mine
+        });
+    }
+
+    /// Call `call` was given the whole table.
+    fn gave(&self, call: u64) {
+        self.calls
+            .send_if_modified(|c| c.number == call && c.withheld.take().is_some());
+    }
+
+    /// Waits until the whole table may be read again: one reading each [`Timing::open_every`], for
+    /// however many calls. A call replaced while it waits reads nothing and holds up no other.
+    async fn may_read(&self) {
+        loop {
+            let wait = {
+                let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+                let wait = read.map_or(std::time::Duration::ZERO, |r| {
+                    self.timing.open_every.saturating_sub(r.elapsed())
+                });
+                if wait.is_zero() {
+                    *read = Some(Instant::now());
+                    return;
+                }
+                wait
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// Shows `status` if `call` is still the call open.
     fn show(&self, call: u64, status: Option<torngat_api::node::SchedulerStatus>) {
         // Read under the calls' lock: a newer call cannot attach meanwhile.
         let calls = self.calls.borrow();
-        if *calls == call {
+        if calls.number == call {
             self.shown.set(status);
         }
     }
@@ -289,43 +357,42 @@ async fn send_nodes(
     Ok(())
 }
 
-/// The table's side of a call: `opening`, the whole table, `opened`, then a batch every
-/// [`Timing::batch_every`], each built once the last one was taken. The table is asked since when
-/// it listens before it is read for the opening, and again after each reading and before
-/// `opened`: a gap ends the call before anything read after it is sent as heard without one.
-async fn down(
-    tx: mpsc::Sender<Result<v1::Hears, Status>>,
-    table: Arc<dyn Table>,
-    timing: Timing,
-) -> Down {
-    let marker = |m| v1::Hears { message: Some(m) };
-    let within = timing.take_within;
-    let sent = async {
-        use v1::hears::Message;
-        let since = table.since().ok_or(Down::Gap)?;
-        send(&tx, marker(Message::Opening(v1::Unit {})), within).await?;
-        let (all, mut mark) = table.heard_after(0);
-        send_nodes(&tx, &all, within).await?;
-        unbroken(&*table, since)?;
-        send(&tx, marker(Message::Opened(v1::Unit {})), within).await?;
-        let mut every = tokio::time::interval(timing.batch_every);
-        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        every.tick().await;
-        loop {
-            every.tick().await;
-            let (heard, after) = table.heard_after(mark);
-            mark = after;
-            unbroken(&*table, since)?;
-            send_nodes(&tx, &heard, within).await?;
-        }
-    };
-    match sent.await {
-        Ok(()) => Down::Gone,
-        Err(d) => d,
-    }
-}
-
 impl Server {
+    /// The table's side of call `call`: `opening`, the whole table (no sooner than
+    /// [`Server::may_read`] lets it), `opened`, then a batch every [`Timing::batch_every`], each
+    /// built once the last one was taken. The table is asked since when it listens before it is
+    /// read for the opening, and again after each reading and before `opened`: a gap ends the
+    /// call before anything read after it is sent as heard without one.
+    async fn down(&self, call: u64, tx: mpsc::Sender<Result<v1::Hears, Status>>) -> Down {
+        let marker = |m| v1::Hears { message: Some(m) };
+        let (table, within) = (&*self.table, self.timing.take_within);
+        let sent = async {
+            use v1::hears::Message;
+            let since = table.since().ok_or(Down::Gap)?;
+            send(&tx, marker(Message::Opening(v1::Unit {})), within).await?;
+            self.may_read().await;
+            let (all, mut mark) = table.heard_after(0);
+            send_nodes(&tx, &all, within).await?;
+            unbroken(table, since)?;
+            send(&tx, marker(Message::Opened(v1::Unit {})), within).await?;
+            self.gave(call);
+            let mut every = tokio::time::interval(self.timing.batch_every);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let (heard, after) = table.heard_after(mark);
+                mark = after;
+                unbroken(table, since)?;
+                send_nodes(&tx, &heard, within).await?;
+            }
+        };
+        match sent.await {
+            Ok(()) => Down::Gone,
+            Err(d) => d,
+        }
+    }
+
     /// The scheduling program's side of call `call`: each state, checked and shown; it ends the
     /// call when it ends or fails, or with `RESOURCE_EXHAUSTED` past [`MAX_STATES_A_SECOND`].
     async fn up(&self, call: u64, mut says: Streaming<v1::Says>) -> Option<Status> {
@@ -384,8 +451,9 @@ impl v1::heard_server::Heard for Listens {
         let mut stopping = server.stopping.subscribe();
         tokio::spawn(async move {
             let ended = tx.clone();
+            let mut gap = false;
             let status = tokio::select! {
-                d = down(tx, server.table.clone(), server.timing) => match d {
+                d = server.down(call, tx) => match d {
                     Down::NotTaken => {
                         tracing::warn!("the scheduling program took no message of its liveness \
                             stream in time: the stream is ended");
@@ -393,6 +461,7 @@ impl v1::heard_server::Heard for Listens {
                     }
                     Down::Gone => None,
                     Down::Gap => {
+                        gap = true;
                         if warns(&server.warned_gap) {
                             tracing::warn!("heartbeats may be missed: the scheduling program gets \
                                 no liveness stream until none is (said at most once a minute)");
@@ -401,10 +470,10 @@ impl v1::heard_server::Heard for Listens {
                     }
                 },
                 s = server.up(call, says) => s,
-                _ = calls.wait_for(|c| *c != call) => Some(Status::aborted(REPLACED)),
+                _ = calls.wait_for(|c| c.number != call) => Some(Status::aborted(REPLACED)),
                 _ = stopping.wait_for(|s| *s) => None,
             };
-            server.show(call, None);
+            server.detach(call, gap);
             // Sent, so that a replaced client knows it was (and does not call again), if its
             // reader takes it in time.
             if let Some(s) = status {

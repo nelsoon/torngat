@@ -93,9 +93,9 @@ pub const PLACEMENT_HOLD: Duration = Duration::from_secs(20);
 
 /// Where the scheduling code reads liveness (#144 S2-4c, spec-144-s2-4 5.1, owner's decision
 /// Q311 a): when each node was last heard, and since when the source has listened without a
-/// break. In the controller's process the source is the serving side's table ([`Liveness`]); once
-/// the programs are apart it is fed from the serving program (S2-8). The scheduling code only
-/// reads it, and counts nothing heard before [`Heard::since`]: a source that just opened, or
+/// break. In the scheduling program the source is the liveness stream from the serving
+/// program ([`Streamed`], S2-8); in one process it is the serving side's table ([`Liveness`]).
+/// The scheduling code only reads it, and counts nothing heard before [`Heard::since`]: a source that just opened, or
 /// cannot tell, delays `offline` and placements, with the placement hold, and widens nothing
 /// (`listening_since`).
 pub trait Heard: Send + Sync + std::fmt::Debug {
@@ -195,7 +195,8 @@ impl torngat_seam::heard::Table for Liveness {
 /// The liveness source of a scheduling program apart from the serving program (#144 S2-8a,
 /// spec-144-s2-8 3.4): the client of the liveness stream ([`torngat_seam::heard::Listener`]).
 /// Without a stream, or before its opening is whole, it cannot tell: `since` is `None` and no
-/// node is live or heard; its opening is later after every gap. Nothing runs it until S2-8c.
+/// node is live or heard; its opening is later after every gap. The
+/// scheduling program's (S2-8c).
 #[derive(Debug, Clone)]
 pub struct Streamed(pub torngat_seam::heard::Listener);
 
@@ -349,7 +350,7 @@ impl Controller {
     }
 
     /// [`Sched::with_placement_hold`] on its scheduling code's context (tests: `torngatd`'s
-    /// serving program sets it on its own).
+    /// scheduling program sets it on its own).
     pub fn with_placement_hold(mut self, hold: Duration) -> Self {
         self.sched = self.sched.with_placement_hold(hold);
         self

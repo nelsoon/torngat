@@ -1,8 +1,8 @@
 //! The liveness stream (#144 S2-8a, spec-144-s2-8 3.4 and 3.5; `heard.proto`, owner's decisions
 //! Q311 a and Q524 a): the serving program tells the scheduling program which nodes it heard, and
 //! the scheduling program tells the serving program its scheduler's state, on one call over a
-//! Unix socket the serving program binds (S2-8b). Nothing calls it yet: S2-8c starts its client in
-//! the scheduling program.
+//! Unix socket the serving program binds (S2-8b). The scheduling program (`torngatd schedule`,
+//! S2-8c) runs its client.
 //!
 //! - **The server** ([`Server`]) serves the serving program's table ([`Table`]): at a call's
 //!   opening the whole of it, then every [`Timing::batch_every`] the nodes heard since, also none
@@ -12,8 +12,10 @@
 //!   ([`Table::since`]), and once it tells another time (it may have missed a heartbeat), a call
 //!   is ended (`UNAVAILABLE`), so that the client's next opening is after the gap. It takes
 //!   the scheduler's state from the call, checked as input from another program ([`checked`]), and
-//!   shows it to the API through a [`crate::SchedulerStatusHandle`]; when its call ends, nothing is
-//!   shown.
+//!   puts it in a [`crate::SchedulerStatusHandle`]; when its call ends, nothing is in it. What it
+//!   knows of its calls ([`Calls`]) tells a scheduling program that is away from one that is not
+//!   given the table. The whole table is read at most once each [`Timing::open_every`], for
+//!   however many calls.
 //! - **The client** ([`Listener`]) is the scheduling program's: its table of when each node was
 //!   last heard, and since when it has listened without a break. Before a call's `opened`, and
 //!   from any end of it, **it cannot tell** (`since` is `None`, no node was heard); at each
@@ -26,7 +28,7 @@
 //! - **The clock**: times cross as stamps of the host's monotonic clock ([`stamp`], [`instant`]).
 //! - **Faults**: another protocol number or release, or a socket served by another user than the
 //!   serving program's, end the client for good ([`Fault`]); so does a newer call of another
-//!   client in its place ([`Ended::Replaced`]). Its program ends on either (S2-8c).
+//!   client in its place ([`Ended::Replaced`]). Its program ends on either.
 
 mod client;
 mod server;
@@ -43,7 +45,7 @@ use torngat_proto::heard::v1;
 use uuid::Uuid;
 
 pub use client::{Config, Listener};
-pub use server::Server;
+pub use server::{Calls, Server};
 
 /// The socket's name in its directory (`/run/torngat-controller/heard`, made by a root step of the
 /// serving program's unit).
@@ -69,6 +71,9 @@ pub trait Table: Send + Sync + std::fmt::Debug {
 pub struct Timing {
     /// Between two batches of the server (Q311 a).
     pub batch_every: Duration,
+    /// The least time between two readings of the whole table by the server, one at each call's
+    /// opening: each holds the lock heartbeats are counted under.
+    pub open_every: Duration,
     /// The time the transport has to take a message of the server before the call ends.
     pub take_within: Duration,
     /// A message older than this when read, or no message for this long, ends the call on the
@@ -84,6 +89,7 @@ pub struct Timing {
 /// The stream's times in a running program.
 pub const TIMING: Timing = Timing {
     batch_every: Duration::from_millis(500),
+    open_every: Duration::from_millis(100),
     take_within: Duration::from_secs(5),
     stale_after: Duration::from_secs(2),
     ahead: Duration::from_millis(100),

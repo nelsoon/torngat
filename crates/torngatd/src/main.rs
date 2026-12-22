@@ -64,6 +64,7 @@ mod promotion;
 mod recover;
 mod replaced;
 mod reset;
+mod schedule;
 mod seam_sockets;
 mod serve;
 mod serve_wipe;
@@ -450,7 +451,7 @@ enum Cmd {
         /// Tests only: the seam's two socket directories are DIR/serve and DIR/schedule, made by
         /// this program (mode 2750, its own group), and its sockets admit its own user. Without
         /// it (a node): /run/torngat-controller/serve and /schedule, made by root steps of its
-        /// unit, for the user torngat-serving.
+        /// unit, for the users torngat-serving and torngat-scheduling.
         #[arg(long, value_name = "DIR", hide = true)]
         seam_dir: Option<PathBuf>,
     },
@@ -477,6 +478,19 @@ enum Cmd {
         /// Join endpoint for new nodes.
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], JOIN_PORT)))]
         join: SocketAddr,
+        /// Ends when its standard input closes (the agent that started it as a child is gone).
+        #[arg(long, hide = true)]
+        with_parent: bool,
+        /// Tests only: the controller program's --seam-dir, run by this program's own user.
+        #[arg(long, value_name = "DIR", hide = true)]
+        seam_dir: Option<PathBuf>,
+    },
+    /// The scheduling program (#144 S2-8c): the leader's passes over resources and the scheduler,
+    /// on a controller. Run by `torngat-controller-schedule.service` as the user
+    /// torngat-scheduling, never as root, with no network and no directory; it asks the controller
+    /// program and hears of the nodes from the serving program, over their sockets, and opens
+    /// nothing until the controller program answers.
+    Schedule {
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
@@ -3030,14 +3044,14 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 /// waits (for its files' holders to let go, `torngat_store::RELEASE_TIMEOUT`, then for their
 /// close, `CLOSE_TIMEOUT`: 60 s together), 91 s.
 /// `systemctl stop torngat-controller`, which the agent's own stop may be waiting for, first waits
-/// for the serving program (its unit's `TimeoutStopSec=`, 8 s, #144 S2-6e): 99 s. The rest is the
-/// room for what has no bound of its own: the peer listener's graceful close, Raft's stop (a disk
+/// for the scheduling program (its unit's `TimeoutStopSec=`, 10 s, #144 S2-8c), then for the
+/// serving program (8 s, #144 S2-6e): 109 s. The rest is the room for what has no bound of its own: the peer listener's graceful close, Raft's stop (a disk
 /// frozen in one of its storage calls holds it) and running volume formats (seconds). So the store
 /// reports a slow close itself rather than being cut short by this limit (issue 397). Within the
 /// units' `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds the stop longer still ends
 /// here, before systemd's SIGKILL. The store survives an abrupt end by design (as after a power
-/// loss). 90 s before S2-6d.
-const STOP_LIMIT: Duration = Duration::from_secs(100);
+/// loss). 90 s before S2-6d, 100 s before S2-8c.
+const STOP_LIMIT: Duration = Duration::from_secs(110);
 
 /// How a stop sequence ended ([`race_stop`]).
 #[derive(Debug, PartialEq)]
@@ -3507,6 +3521,16 @@ async fn main_async() -> Res<()> {
             serve::serve(serve::Args {
                 data,
                 at,
+                with_parent,
+                seam_dir,
+            })
+            .await
+        }
+        Cmd::Schedule {
+            with_parent,
+            seam_dir,
+        } => {
+            schedule::schedule(schedule::Args {
                 with_parent,
                 seam_dir,
             })
@@ -4499,6 +4523,13 @@ mod tests {
         assert!(serving + parts < STOP_LIMIT, "{serving:?} and {parts:?}");
         // What the texts say (the constant's, docs/ARCHITECTURE.md, docs/SECURITY-NOTES.md).
         assert_eq!(serving + parts, Duration::from_secs(99));
+        // The scheduling program's, stopped before both (#144 S2-8c).
+        let scheduling = timeout(include_str!(
+            "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-schedule.service"
+        ));
+        let scheduling = scheduling.expect("an explicit TimeoutStopSec in seconds");
+        assert_eq!(scheduling + serving + parts, Duration::from_secs(109));
+        assert!(scheduling + serving + parts < STOP_LIMIT);
         for unit in [
             include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service"),
             include_str!(
@@ -4549,17 +4580,20 @@ mod tests {
             })
             .copied()
             .collect();
-        let (dir, group) = (seam_sockets::SEAM_DIR, seam_sockets::SERVING_USER);
+        let dir = seam_sockets::SEAM_DIR;
         let mode = format!("{:o}", torngat_seam::server::DIRECTORY_MODE);
-        let child = |name: &str| {
+        // Each of the group of the one user its socket admits
+        // (`the_controller_program_admits_the_scheduling_user_on_its_scheduling_socket`), so that
+        // the serving program's user cannot open the scheduling caller's directory (#144 S2-8c).
+        let child = |name: &str, group: &str| {
             format!("+/usr/bin/install -d -m {mode} -o torngat-controller -g {group} {dir}/{name}")
         };
         assert_eq!(
             privileged,
             [
                 format!("+/usr/bin/install -d -m 0755 -o root -g root {dir}"),
-                child(seam_sockets::SERVE),
-                child(seam_sockets::SCHEDULE),
+                child(seam_sockets::SERVE, "torngat-serving"),
+                child(seam_sockets::SCHEDULE, "torngat-scheduling"),
             ],
             "the root steps"
         );
@@ -4586,7 +4620,11 @@ mod tests {
         assert!(settings.contains(&"User=torngat-controller"));
         // The users the steps name, made by the base image.
         let users = include_str!("../../../image/mkosi.extra/usr/lib/sysusers.d/torngat.conf");
-        for user in [group, "torngat-scheduling", "torngat-controller"] {
+        for user in [
+            "torngat-serving",
+            "torngat-scheduling",
+            "torngat-controller",
+        ] {
             assert!(
                 users.lines().any(|l| l.starts_with(&format!("u! {user} "))),
                 "{user} in sysusers.d"
@@ -5294,30 +5332,35 @@ mod tests {
     }
 
     /// #157 PR B2 (owner's decision Q359 a): the hold after a new lead is off in `Sched::new` and
-    /// set here, on the scheduling code's context whose loops run, and that context's state is the
-    /// one the API shows (`status.scheduler`). Since #144 S2-6e all of it is the serving
-    /// program's (Q520 c), and the controller program runs its own loop alone. The loops start
-    /// after the control endpoint listens and serves: a node that is up can be heard before the
-    /// reachability pass counts since when it was not. A scan of the source, so a signal: the
-    /// hold itself is tested in the controller.
+    /// set here, on the scheduling code's context whose loops run: since #144 S2-8c the scheduling
+    /// program's, once, in `schedule.rs`; and the controller program runs its own loop alone. The
+    /// state the API shows (`status.scheduler`) is what the serving program's start hands it: the
+    /// one handle [`serve`]'s `show_scheduler` writes, from what the liveness stream's client says.
+    /// A scan of the source, so a signal: the hold itself is tested in the controller.
     #[test]
     fn start_services_sets_the_hold_and_hands_the_scheduler_state_to_the_api() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = std::fs::read_to_string(src.join("schedule.rs")).unwrap();
+        let schedule = code_of(&text);
+        let runs = item(schedule, "\npub(crate) async fn run(");
+        let at = |s: &str| runs.find(s).expect(s);
+        let made = at("Sched::streamed(Seam::connected(client.clone()), stream);");
+        let hold = at("sched.with_placement_hold(torngat_controller::PLACEMENT_HOLD);");
+        let run = at("sched.run(ROUND)");
+        assert!(made < hold && hold < run);
+        // Once: one context, one hold, one pair of loops.
+        assert_eq!(schedule.matches("with_placement_hold(").count(), 1);
+        assert_eq!(schedule.matches("Sched::streamed(").count(), 1);
+        assert_eq!(schedule.matches("sched.run(").count(), 1);
+        // The API's handle, in the serving program.
         let code = serve_code();
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
-        let made =
-            at("let sched = Sched::new(Seam::connected(scheduling.clone()), Arc::new(heard))");
-        let hold = at(".with_placement_hold(torngat_controller::PLACEMENT_HOLD);");
-        let handed = at("scheduler: sched.status(),");
-        assert!(made < hold && hold < handed);
-        let listens = at("torngat_controller::tls::listen(at.control,");
-        let serves = at("control endpoint stopped");
-        let runs = at("sched.run(ROUND).await;");
-        assert!(handed < listens && listens < serves && serves < runs);
-        // Once: one context, one hold, one pair of loops.
-        assert_eq!(code.matches("with_placement_hold(").count(), 1);
-        assert_eq!(code.matches("Sched::new(").count(), 1);
-        assert_eq!(code.matches("sched.run(").count(), 1);
+        let one = at("let shown = SchedulerStatusHandle::default();");
+        let handed = at("scheduler: shown.clone(),");
+        let written = at("show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER)");
+        assert!(one < handed && handed < written);
+        assert_eq!(services.matches("scheduler: ").count(), 1);
         // The controller program: its own loop, no scheduling loop.
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
@@ -5329,10 +5372,42 @@ mod tests {
         }
     }
 
+    /// #144 S2-8c (S8-N1, S6-N1; fails first: `serve.rs` made the scheduling client, the context and
+    /// its loops): the serving program names no scheduling client, no scheduling context and
+    /// neither of its loops; the scheduling program's file is the one that does. A scan of the
+    /// source, so a signal: the calls its socket refuses it are the boundary
+    /// (`the_controller_program_admits_the_scheduling_user_on_its_scheduling_socket`).
+    #[test]
+    fn the_serving_program_runs_no_scheduling_loop() {
+        let code = serve_code();
+        for no in [
+            "Caller::Scheduling",
+            "SCHEDULE,",
+            "Sched::",
+            "Sched,",
+            "run_scheduler(",
+            "with_placement_hold(",
+            "Seam::scheduling(",
+        ] {
+            assert_eq!(code.matches(no).count(), 0, "{no}");
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let schedule = std::fs::read_to_string(src.join("schedule.rs")).unwrap();
+        for yes in [
+            "Caller::Scheduling",
+            "SCHEDULE,",
+            "Sched::",
+            "with_placement_hold(",
+        ] {
+            assert!(code_of(&schedule).contains(yes), "{yes}");
+        }
+    }
+
     /// #144 S2-8b (S8-N2): the liveness stream's socket is bound once the control endpoint
     /// listens, in mode services only, and its server is given a status value of its own, not the
-    /// scheduling loops', which the API shows: a call's beginning and end clear the one it was
-    /// given. The loops still start last. A scan of the source, so a signal.
+    /// one the API shows: a call's beginning and end clear the one it was given. Since S2-8c the
+    /// API's is written by `show_scheduler` alone, from that value and from what the server knows
+    /// of its calls. A scan of the source, so a signal.
     #[test]
     fn the_liveness_stream_shows_its_state_apart_from_the_loops() {
         let code = serve_code();
@@ -5340,14 +5415,15 @@ mod tests {
         let at = |s: &str| services.find(s).expect(s);
         let listens = at("torngat_controller::tls::listen(at.control,");
         let bound = at("bind_heard(a.seam_dir.as_deref())?;");
-        let own = at("let said = torngat_seam::SchedulerStatusHandle::default();");
-        let made = at("torngat_seam::heard::Server::new(table, said)");
-        let runs = at("sched.run(ROUND).await;");
-        assert!(listens < bound && bound < own && own < made && made < runs);
+        let own = at("let said = SchedulerStatusHandle::default();");
+        let made = at("heard::Server::new(Arc::new(table), said.clone())");
+        let shows = at("show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER)");
+        assert!(listens < bound && bound < own && own < made && made < shows);
         // Among the listeners: the program ends once it is not served.
         at("listeners.spawn(async move { format!(\"liveness stream stopped:");
-        assert!(services.contains("scheduler: sched.status(),"));
-        assert_eq!(code.matches("sched.status()").count(), 1);
+        assert!(services.contains("scheduler: shown.clone(),"));
+        assert_eq!(code.matches("shown.clone()").count(), 1);
+        assert_eq!(code.matches("shown.set(").count(), 1);
         assert_eq!(code.matches("bind_heard(").count(), 1);
         assert_eq!(code.matches("heard::Server::new(").count(), 1);
     }

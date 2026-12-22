@@ -4,8 +4,8 @@
 //! checked against the scheduling program's lists, and hold no store, no key, no CA and no link
 //! (`the_scheduling_side_calls_no_store_but_through_the_seam`,
 //! `the_scheduling_side_names_no_key_no_ca_and_no_link`, `crates/torngatd/tests/store_sides.rs`).
-//! Run by the serving program, on the scheduling socket (#144 S2-6e, owner's decision Q520 c),
-//! until S2-8 gives the scheduling program a process of its own.
+//! Run by the scheduling program (`torngatd schedule`, #144 S2-8c), on the scheduling socket, with
+//! the liveness stream as its source ([`crate::Streamed`]).
 //!
 //! The passes that stay with the keys (the member removals, token expiry, destroyed volume keys,
 //! the keys a controller member needs made `ready`, the cluster level, certificate warnings) are
@@ -31,8 +31,8 @@ pub struct Sched {
     /// `Seam::scheduling`, with the controller program's answer to its one question.
     pub(crate) seam: Seam,
     /// When each node was last heard, and since when that is known without a break (#144 S2-4c,
-    /// [`Heard`]): in this process [`crate::Serving::live`], sharing its table (the serving
-    /// side counts heartbeats there; this side only reads).
+    /// [`Heard`]): in the scheduling program the liveness stream ([`crate::Streamed`]); in one
+    /// process (the crates' tests) [`crate::Serving::live`], sharing its table.
     pub(crate) live: Arc<dyn Heard>,
     /// This scheduler's run: every barrier and placement carries it, with its view's number
     /// (the fence, owner's decision Q402 a). Made once, here, for the controller value: its loops
@@ -68,14 +68,28 @@ impl Sched {
         self
     }
 
+    /// The scheduling program's context (#144 S2-8c): on `seam`, reading the liveness stream whose
+    /// server `heard` names, started here; the stream's client sends the state this scheduler says.
+    /// The client too, whose end is the program's.
+    pub fn streamed(
+        seam: Seam,
+        heard: torngat_seam::heard::Config,
+    ) -> (Self, torngat_seam::heard::Listener) {
+        let told = torngat_seam::SchedulerStatusHandle::default();
+        let listener = torngat_seam::heard::Listener::start(heard, told.clone());
+        let mut sched = Self::new(seam, Arc::new(crate::Streamed(listener.clone())));
+        sched.views = Views::telling(told);
+        (sched, listener)
+    }
+
     /// The scheduler's state as the API shows it (`status.scheduler`, #157 PR B2): told by the
     /// scheduler while its controller leads, empty otherwise.
     pub fn status(&self) -> torngat_seam::SchedulerStatusHandle {
         self.views.shown()
     }
 
-    /// Runs the scheduling code's two loops forever (#144 S2-4b; the serving program's since
-    /// S2-6e, until S2-8): the scheduling round ([`tick`]), one every `every`, and the
+    /// Runs the scheduling code's two loops forever (#144 S2-4b; the scheduling program's
+    /// since S2-8c): the scheduling round ([`tick`]), one every `every`, and the
     /// scheduler's own loop ([`crate::scheduler::run`]). They end when this future is dropped; a
     /// panic of the scheduler's loop ends it too, as a panic of a round does.
     pub async fn run(self, every: Duration) {

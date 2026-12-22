@@ -26,6 +26,17 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The scheduling runs in a program of its own (breaking)
+
+- A controller has a third program: the scheduling program, `torngatd schedule`, unit
+  `torngat-controller-schedule.service`, as the user `torngat-scheduling`. It places instances and does the other
+  periodic work on resources, on the controller that leads; it has no files, no keys and no network. It starts, stops
+  and restarts with the controller program: do not enable or start it yourself. Its log is
+  `journalctl -u torngat-controller-schedule`.
+- When it does not run on the controller that leads, nothing is placed, `torngat node get` of that controller's node
+  shows `status.scheduler` `paused` with the new reason `scheduler_not_running`, and its `controller` role is in
+  `error` ([A paused scheduler](nodes.md#a-paused-scheduler)). The lead does not move for it.
+
 ## The API and the endpoints run in a program of their own (breaking)
 
 - A controller has a second program: the serving program, `torngatd serve`, unit `torngat-controller-serve.service`, as
@@ -57,7 +68,7 @@ node; without them no update can be made.
   ([the programs of a node](nodes.md#the-two-programs-of-a-node)).
 - A host update's trial boot is marked good on a member of the store only when the serving program has also run for 30
   seconds without restarting, as the controller program must.
-- Logs of the API, the endpoints and the scheduling: `journalctl -u torngat-controller-serve`.
+- Logs of the API and the endpoints: `journalctl -u torngat-controller-serve`.
 - Restarting the serving program does not change which controller leads. While it does not run on the controller that
   leads, the API and the endpoints do not answer; another controller does not take over by itself yet.
 
@@ -65,16 +76,16 @@ node; without them no update can be made.
 
 - The base image makes two more users, `torngat-serving` and `torngat-scheduling`. When the controller program's unit
   starts, it makes `/run/torngat-controller` (root's) and in it `serve` and `schedule`, and the controller program
-  listens on a local socket in each (`seam.sock`, mode 0660, for the user `torngat-serving` only) once it can serve.
-  They are for the serving program (above).
+  listens on a local socket in each (`seam.sock`, mode 0660; `serve` for the user `torngat-serving` only, `schedule`
+  for `torngat-scheduling` only) once it can serve. They are for the serving and the scheduling programs (above).
 - The serving program's unit makes a third directory there, `heard`, and on a controller the serving program listens
-  on a local socket in it (`heard.sock`, mode 0660, for the user `torngat-scheduling` only). Nothing uses it yet.
+  on a local socket in it (`heard.sock`, mode 0660, for the user `torngat-scheduling` only).
 - A platform extension of this release needs this release's base image: on an older one the controller program's unit
   fails at its start, for want of the `torngat-serving` group, and is tried again every 2 seconds, so the node's
   controller program does not run. Install the node again from this release's host image: that erases it, so
   [back up first](backup.md#before-you-install-a-controller-again).
-- The controller program's stop may take up to 100 seconds before it ends anyway (90 before): it gives the calls on its
-  local sockets up to 30 seconds to end. The node agent's stop shares this limit, so it too may take up to 100 seconds
+- The controller program's stop may take up to 110 seconds before it ends anyway (90 before): it gives the calls on its
+  local sockets up to 30 seconds to end. The node agent's stop shares this limit, so it too may take up to 110 seconds
   (90 before). Both stay within the units' 120-second stop timeout.
 
 ## A controller whose services wait for a read tries again within seconds
