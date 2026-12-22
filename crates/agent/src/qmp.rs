@@ -163,3 +163,147 @@ impl Qmp {
         }
     }
 }
+#[cfg(test)]
+pub(crate) mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::fs::File;
+    use std::io::{IoSliceMut, Read};
+    use std::os::unix::fs::MetadataExt;
+    use std::thread::JoinHandle;
+
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+
+    /// What the agent sent a [`fake`] QEMU: each command, with the file passed along if any.
+    pub(crate) type Sent = Vec<(Value, Option<File>)>;
+
+    /// This process, which is both ends of the tests' sockets.
+    fn me() -> i32 {
+        std::process::id().try_into().unwrap()
+    }
+
+    /// As root the peer of a test is root, which is refused.
+    pub(crate) fn as_root() -> bool {
+        std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+    }
+
+    /// One command from `s`, with the file passed along; `None` at its end.
+    fn command(s: &UnixStream) -> Option<(Value, Option<File>)> {
+        let (mut line, mut file) = (Vec::new(), None);
+        while line.last() != Some(&b'\n') {
+            let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let mut buf = [0; 4096];
+            let iov = &mut [IoSliceMut::new(&mut buf)];
+            let n = rustix::net::recvmsg(s, iov, &mut control, RecvFlags::empty())
+                .ok()?
+                .bytes;
+            if n == 0 {
+                return None;
+            }
+            for m in control.drain() {
+                if let RecvAncillaryMessage::ScmRights(mut fds) = m {
+                    file = fds.next().map(File::from);
+                }
+            }
+            line.extend_from_slice(&buf[..n]);
+        }
+        Some((serde_json::from_slice(&line).unwrap(), file))
+    }
+
+    /// A session with a QEMU that answers each command with `answer(command)`. The handle gives
+    /// what it was sent (but the negotiation), once the session is dropped.
+    pub(crate) fn fake(answer: impl Fn(&str) -> Value + Send + 'static) -> (Qmp, JoinHandle<Sent>) {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let qemu = std::thread::spawn(move || {
+            theirs.write_all(b"{\"QMP\": {}}\n").unwrap();
+            let mut sent = Sent::new();
+            while let Some((c, file)) = command(&theirs) {
+                let r = json!({ "return": answer(c["execute"].as_str().unwrap()) });
+                // The session may be over.
+                let _ = theirs.write_all(format!("{r}\n").as_bytes());
+                sent.push((c, file));
+            }
+            assert_eq!(sent.remove(0).0["execute"], "qmp_capabilities");
+            sent
+        });
+        let (io, total) = (Duration::from_secs(5), Duration::from_secs(10));
+        (Qmp::new(ours, me(), io, total).unwrap(), qemu)
+    }
+
+    /// Nothing is sent to a peer that is not the process expected, or is root.
+    #[test]
+    fn a_peer_that_is_not_the_unit_s_process_is_sent_nothing() {
+        let second = Duration::from_secs(1);
+        for (pid, refused) in [(me() + 1, true), (0, true), (-1, true), (me(), as_root())] {
+            let (ours, mut theirs) = UnixStream::pair().unwrap();
+            theirs
+                .write_all(b"{\"QMP\": {}}\n{\"return\": {}}\n")
+                .unwrap();
+            let r = Qmp::new(ours, pid, second, second);
+            assert_eq!(r.is_err(), refused, "{pid}");
+            if let Err(e) = r {
+                assert!(e.to_string().contains("not the instance's own"), "{e}");
+                theirs.set_read_timeout(Some(second)).unwrap();
+                // Closed, or reset (the greeting was not read), with nothing sent.
+                assert!(!matches!(theirs.read(&mut [0; 64]), Ok(n) if n > 0));
+            }
+        }
+    }
+
+    /// A QEMU that takes no more commands does not hold the agent.
+    #[test]
+    fn a_command_that_qemu_does_not_take_times_out() {
+        if as_root() {
+            return;
+        }
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs
+            .write_all(b"{\"QMP\": {}}\n{\"return\": {}}\n")
+            .unwrap();
+        let (io, total) = (Duration::from_millis(100), Duration::from_secs(60));
+        let mut q = Qmp::new(ours, me(), io, total).unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        // More than the socket holds.
+        std::thread::spawn(move || {
+            let _ = done.send(q.execute("x", Some(json!("x".repeat(16 << 20)))).is_err());
+        });
+        assert_eq!(ended.recv_timeout(total / 2), Ok(true));
+        drop(theirs);
+    }
+
+    /// A QEMU taken over by its guest neither fills the agent's memory nor holds it: a line has
+    /// a bound, each read a timeout, and the session one that slow answers do not move.
+    #[test]
+    fn qemu_s_answers_are_bounded_in_size_and_time() {
+        if as_root() {
+            return;
+        }
+        let (ms, long) = (Duration::from_millis, Duration::from_secs(60));
+        let refused = |io, total, talk: fn(UnixStream)| {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            std::thread::spawn(move || talk(theirs));
+            let begun = Instant::now();
+            let e = Qmp::new(ours, me(), io, total).unwrap_err();
+            assert!(begun.elapsed() < long / 2, "{e}: {:?}", begun.elapsed());
+            e.to_string()
+        };
+        // Longer than a line may be, then its end: refused for its size, not for what it says.
+        let e = refused(long, long, |mut s| {
+            let _ = s.write_all(&vec![b' '; 1 << 20]);
+            let _ = s.write_all(b"{}\n");
+        });
+        assert!(e.contains("line too long"), "{e}");
+        // Nothing at all: the timeout of one read.
+        refused(ms(100), long, |s| {
+            std::thread::sleep(Duration::from_secs(60));
+            drop(s);
+        });
+        // A byte at a time, each well within a read's timeout: the session's.
+        refused(long, ms(300), |mut s| {
+            while s.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+    }
+}

@@ -44,6 +44,8 @@ struct Seen {
     /// When the last message of the call open was taken, on the real clock.
     taken: Option<Instant>,
     heard: HashMap<Uuid, Instant>,
+    /// The openings so far.
+    openings: u64,
 }
 
 impl Seen {
@@ -74,6 +76,8 @@ impl Shared {
     }
 
     /// A call's table is whole: it is the table, opened at `at` (later than the last opening).
+    /// Logged each time: at each, the scheduler's hold and the minute before a node is offline
+    /// start again.
     fn open(&self, table: HashMap<Uuid, Instant>, at: Instant) {
         let mut seen = self.seen();
         let at = match seen.last {
@@ -85,7 +89,13 @@ impl Shared {
             last: Some(at),
             taken: Some(Instant::now()),
             heard: table,
+            openings: seen.openings + 1,
         };
+        tracing::info!(
+            openings = seen.openings,
+            nodes = seen.heard.len(),
+            "the liveness stream opened: placements and offline marks count from now"
+        );
     }
 
     /// A batch of the call open, merged; `false` if it can no longer tell (the call is stale) or

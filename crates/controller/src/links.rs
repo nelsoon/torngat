@@ -487,6 +487,29 @@ mod tests {
         assert!(opened.pending.lock().unwrap().is_empty());
     }
 
+    /// At most 16 requests wait on a node, each for 10 seconds: one more is refused at once.
+    #[tokio::test(start_paused = true)]
+    async fn at_most_16_requests_wait_on_a_node_for_10_seconds() {
+        let links = Links::default();
+        let (_opened, mut rx) = links.open(&node());
+        let begun = tokio::time::Instant::now();
+        let ask = || {
+            let links = links.clone();
+            async move { links.console_output(node().uid, Uuid::now_v7(), 5).await }
+        };
+        let waiting: Vec<_> = (0..16).map(|_| tokio::spawn(ask())).collect();
+        // Taken by the node: what refuses the 17th is not a full stream.
+        for _ in 0..16 {
+            rx.recv().await.unwrap();
+        }
+        assert_eq!(ask().await, Err(LinkError::Busy));
+        assert_eq!(begun.elapsed(), Duration::ZERO, "refused at once");
+        for w in waiting {
+            assert_eq!(w.await.unwrap(), Err(LinkError::NoAnswer));
+        }
+        assert_eq!(begun.elapsed().as_secs(), 10);
+    }
+
     /// Another node of `old`'s name: the one joined after `old` was removed (#181).
     fn joined_again(old: &Caller) -> Caller {
         Caller {

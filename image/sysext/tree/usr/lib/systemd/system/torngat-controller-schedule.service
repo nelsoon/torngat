@@ -1,0 +1,71 @@
+[Unit]
+# The leader's passes over resources and the scheduler, in a process of their own (#144 S2-8c).
+# Started and stopped by systemd with the controller program (its unit's Wants= starts this one,
+# PartOf= below stops and restarts it): no [Install] section, nothing enables it, and the agent
+# never names it.
+Description=Torngat scheduling program (the leader's passes over resources)
+Documentation=https://github.com/nelsoon/torngat
+# After=: started after the other two, so stopped before them; its writes in progress end in the
+# controller program. No Requires= or BindsTo= (N11), and no PartOf= the serving program: a
+# restart of that one does not restart this one, whose liveness stream opens again.
+After=torngat-controller.service torngat-controller-serve.service systemd-sysext.service
+PartOf=torngat-controller.service
+# It lives as long as one run of the controller program and ends with a failure when that run
+# does: started again every 2 s (RestartSec=), never given up on.
+StartLimitIntervalSec=0
+
+[Service]
+# Never root: the program refuses to start as root. The user is made by sysusers.d; it is neither
+# of the other two programs', whose directories it cannot open.
+User=torngat-scheduling
+Group=torngat-scheduling
+# No directory of its own (StateDirectory=, RuntimeDirectory=, ReadWritePaths=): it keeps nothing.
+ExecStart=/usr/bin/torngatd schedule
+Restart=on-failure
+RestartSec=2s
+# It has nothing to close in order and ends at once. This, the serving program's and the controller
+# program's own stop are waited for by the agent within its limit
+# (the_stop_fits_in_the_units_stop_timeout).
+TimeoutStopSec=10s
+# It holds no key, but reads every project's instances.
+LimitCORE=0
+MemorySwapMax=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateTmp=yes
+# No shared memory nor message queue of the host's: an IPC namespace of its own (System V, POSIX
+# queues), and /dev/shm and /dev/mqueue hidden below, which PrivateDevices= leaves the host's.
+PrivateIPC=yes
+ProtectSystem=strict
+# /run read-only. ProtectSystem=strict alone does not keep it so: ProtectProc=,
+# ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again
+# (systemd 257). Connecting to the two sockets needs no writable mount.
+ReadOnlyPaths=/run
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# No network: a network namespace of its own with a loopback nobody listens on, Unix sockets only,
+# every address denied. A Unix socket is found by its path, whatever the network namespace.
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+# None of it is this program's: the other two programs' directories (the store, the cluster CA, the
+# platform key; the server keys, the uploads), the serving program's socket directory, the agent's
+# socket, the node's own state, the instances', the boot partition. It asks the controller program
+# on its scheduling socket, and hears of the nodes on the serving program's liveness socket.
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

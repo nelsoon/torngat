@@ -154,7 +154,9 @@ ports the system picks), so that the listener's check of source addresses is rea
 the whole `127.0.0.0/8` to loopback. Their bounds that are times, rates or large sizes (handshake and
 request timeouts, snapshot size, wait and rate, connection caps) are shortened in the tests that
 reach them, each passing case kept well apart from its bound for loaded runners; the defaults are
-pinned by `the_bounds_are_pinned`.
+pinned by `the_bounds_are_pinned`. A listener's key can be made to sleep while it signs (`Slow` in
+`crates/peer/src/tests/mod.rs`, in place of a TPM's): the test ends the sleep, so none measures how
+long a signature takes.
 
 The joins through any controller (`crates/controller/tests/join_pass.rs`, and the TPM cases in
 `join_tpm.rs`) run three voters of one store on the in-process Raft network, each with a real join
