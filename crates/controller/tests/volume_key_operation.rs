@@ -539,3 +539,86 @@ async fn a_serving_program_that_clears_formatted_has_a_key_made() {
     assert_eq!(given(ask(&e, "n1", &v).await).0, 2, "a key made");
     e.store.shutdown().await.unwrap();
 }
+
+// Project keys go by the project's uid (#555).
+
+/// The state key of project `scope`: which project has the name now.
+fn state_at(scope: &Scope) -> Key {
+    let mut segs = vec!["state"];
+    segs.extend(scope.segments());
+    Key::new("tenancy", segs).unwrap()
+}
+
+/// Gives the name of `scope` to the project `uid`, as the API's records say it.
+async fn name_project(e: &Env, scope: &Scope, uid: Uuid) {
+    put(&e.store, state_at(scope), &json!({"v": 1, "uid": uid})).await;
+}
+
+async fn key_record(e: &Env, v: &Volume) -> VolumeKeyRecord {
+    let at = keys::volume_key(v.metadata.uid).unwrap();
+    serde_json::from_slice(&get(&e.store, &at).await.unwrap().value).unwrap()
+}
+
+/// A project made under the name of one that is gone is another project: its first volume's key is
+/// wrapped by a key of its own, never by the old project's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_project_of_a_deleted_name_has_another_key() {
+    let e = env_with(Vec::new(), false, false).await;
+    set_phase(&e, "n1", "active").await;
+    let p = pool(&e, "n1-data", "n1", true).await;
+    name_project(&e, &web(), Uuid::now_v7()).await;
+    let old = volume(&e, &web(), "a", &p, true).await;
+    given(ask(&e, "n1", &old).await);
+    let of_the_old = key_record(&e, &old).await.project_key;
+
+    // The project's end: its volume, that volume's key, then its name.
+    let at = keys::volume(&web(), &n("a")).unwrap();
+    e.store.delete(at, Precondition::None).await.unwrap();
+    torngat_controller::destroy_volume_keys_once(&e.store)
+        .await
+        .unwrap();
+    e.store
+        .delete(state_at(&web()), Precondition::None)
+        .await
+        .unwrap();
+
+    name_project(&e, &web(), Uuid::now_v7()).await;
+    let new = volume(&e, &web(), "a", &p, true).await;
+    given(ask(&e, "n1", &new).await);
+    assert_ne!(key_record(&e, &new).await.project_key, of_the_old);
+    e.store.shutdown().await.unwrap();
+}
+
+/// What a disk is told whose project key cannot be found.
+const NO_PROJECT_KEY: &str = "the key that wraps this disk's key is not there: the disk was made \
+                              before project keys went by uid, or its project's key record is \
+                              gone. This version cannot open it.";
+
+/// The serving program writes the state keys, so a taken-over one can give a project's name to
+/// another uid. That opens no volume: neither under a uid that has no key, nor under one whose key
+/// is another project's. Nothing is written, and the volume opens again once the state is right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serving_program_that_rewrites_a_state_key_opens_no_other_project_s_volume() {
+    let e = env_with(Vec::new(), false, false).await;
+    set_phase(&e, "n1", "active").await;
+    let p = pool(&e, "n1-data", "n1", true).await;
+    let (of_web, of_api) = (Uuid::now_v7(), Uuid::now_v7());
+    name_project(&e, &web(), of_web).await;
+    name_project(&e, &api(), of_api).await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let (_, key) = given(ask(&e, "n1", &v).await);
+    given(ask(&e, "n1", &volume(&e, &api(), "b", &p, true).await).await);
+    let before = key_records(&e).await;
+
+    for (uid, text) in [
+        (Uuid::now_v7(), NO_PROJECT_KEY),
+        (of_api, "the project's key is another project's"),
+    ] {
+        name_project(&e, &web(), uid).await;
+        assert_eq!(refusal(ask(&e, "n1", &v).await), refused(text));
+        assert_eq!(key_records(&e).await, before, "nothing written");
+    }
+    name_project(&e, &web(), of_web).await;
+    assert_eq!(given(ask(&e, "n1", &v).await), (0, key));
+    e.store.shutdown().await.unwrap();
+}
