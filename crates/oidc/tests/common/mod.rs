@@ -12,9 +12,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
-use torngat_oidc::{Algorithm, Identity, KeySet, Provider, Refusal, SubjectClaim, Unverified};
+use torngat_oidc::{
+    Algorithm, Identity, KeySet, KeySource, Provider, Refusal, SubjectClaim, Unverified,
+};
+use uuid::Uuid;
 
 pub const NOW: i64 = 1_800_000_000;
+pub const PROVIDER: Uuid = Uuid::from_u128(1);
+pub const SOURCE: KeySource = KeySource::new(PROVIDER, 1);
 pub const ISSUER: &str = "https://login.example.com/acme";
 
 pub fn b64(bytes: impl AsRef<[u8]>) -> String {
@@ -118,6 +123,7 @@ fn merged(mut base: Value, changes: Value) -> String {
 
 pub fn provider() -> Provider {
     Provider {
+        key_source: SOURCE,
         issuer: ISSUER.into(),
         audiences: vec!["torngat".into(), "torngat-web".into()],
         algorithms: Algorithm::ALL.to_vec(),
@@ -130,7 +136,7 @@ pub fn provider() -> Provider {
 }
 
 pub fn key_set(keys: &[Value]) -> KeySet {
-    KeySet::parse(json!({ "keys": keys }).to_string().as_bytes()).unwrap()
+    KeySet::parse(SOURCE, json!({ "keys": keys }).to_string().as_bytes()).unwrap()
 }
 
 /// The whole way of a token, at `now`.

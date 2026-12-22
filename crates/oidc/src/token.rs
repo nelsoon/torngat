@@ -3,6 +3,7 @@
 use std::fmt;
 
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::algorithm::Algorithm;
@@ -10,7 +11,7 @@ use crate::json::{Json, JsonFault, Object};
 use crate::keys::KeySet;
 use crate::provider::Provider;
 use crate::refusal::Refusal;
-use crate::{base64url, fits};
+use crate::{base64url, fits, is_name};
 
 /// Longest token. An ML-DSA-87 signature alone would be 6.2 kB of it.
 pub const MAX_TOKEN_BYTES: usize = 16 << 10;
@@ -162,8 +163,8 @@ impl<'t> Unverified<'t> {
         Ok(())
     }
 
-    /// Checks [`Self::vouched_by`], then the signature by the key the token names among `keys`,
-    /// which must be this provider's. When the provider's record has changed since, call it again
+    /// Checks [`Self::vouched_by`], then that `keys` are of the record's source, then the signature by
+    /// the one the token names. When the provider's record has changed since, call it again
     /// with the new one: what comes back keeps to the record given here.
     pub fn verify<'a>(
         &'a self,
@@ -171,6 +172,9 @@ impl<'t> Unverified<'t> {
         keys: &KeySet,
     ) -> Result<Signed<'a>, Refusal> {
         self.vouched_by(provider)?;
+        if keys.source != provider.key_source {
+            return Err(Refusal::KeysOfAnotherSource);
+        }
         let key = keys.get(&self.kid).ok_or(Refusal::UnknownKey)?;
         if key.algorithm != self.algorithm {
             return Err(Refusal::KeyAlgorithm);
@@ -199,19 +203,26 @@ impl fmt::Debug for Signed<'_> {
 }
 
 impl Signed<'_> {
-    /// The subject, to count this token's failures by. Not who the caller is: the times are not
-    /// checked yet.
-    pub fn subject_to_count(&self) -> Option<&str> {
+    /// What to count this token's failures by.
+    pub fn subject_to_count(&self) -> SubjectKey {
+        SubjectKey {
+            provider: self.provider.key_source.provider,
+            subject: self.subject().map(str::to_owned),
+        }
+    }
+
+    fn subject(&self) -> Option<&str> {
         self.claims
             .text(self.provider.subject_claim.name())
-            .filter(|subject| fits(subject) && !subject.contains(torngat_api::is_hidden))
+            .filter(|subject| is_name(subject))
     }
 
     /// Checks the times at `now`, the subject and the groups.
     pub fn check(&self, now: OffsetDateTime) -> Result<Identity, Refusal> {
         let until = self.until(now)?;
-        let subject = self.subject_to_count().ok_or(Refusal::NoSubject)?;
+        let subject = self.subject().ok_or(Refusal::NoSubject)?;
         Ok(Identity {
+            provider: self.provider.key_source.provider,
             subject: subject.to_owned(),
             groups: self.groups()?,
             until,
@@ -230,8 +241,10 @@ impl Signed<'_> {
             .transpose()
     }
 
-    /// When access by this token ends, once its times hold at `now`. The leeway is for the clocks
-    /// alone: neither the greatest age nor `tokens_not_before` is stretched by it.
+    /// When access by this token ends, once its times hold at `now`. The leeway is added to neither
+    /// the greatest age nor `tokens_not_before`. Both go by the token's `iat`, so by the provider's
+    /// clock: one that is ahead (by [`LEEWAY`] at most) makes a token last longer by as much, and
+    /// lets one issued just before `tokens_not_before` pass.
     fn until(&self, now: OffsetDateTime) -> Result<OffsetDateTime, Refusal> {
         let expires = self.time("exp")?.ok_or(Refusal::BadTimes)?;
         let issued = self.time("iat")?.ok_or(Refusal::BadTimes)?;
@@ -271,36 +284,75 @@ impl Signed<'_> {
         }
         groups
             .iter()
-            .map(|group| group.text().filter(|group| fits(group)).map(str::to_owned))
+            .map(|group| {
+                group
+                    .text()
+                    .filter(|group| is_name(group))
+                    .map(str::to_owned)
+            })
             .collect::<Option<_>>()
             .ok_or(Refusal::BadGroups)
     }
 
     /// Microsoft Entra ID, for a person in more than 200 groups, sends no `groups` but names it in
     /// `_claim_names` (OpenID Connect Core, 5.6.2), or sends `hasgroups`. Read as "no groups", it
-    /// would drop what a rule says of a group.
+    /// would drop what a rule says of a group. Where the record reads another claim, those two marks
+    /// count only when the token lacks that claim; a mark on the claim itself always does.
     fn groups_are_elsewhere(&self, name: &str) -> bool {
-        let named = match self.claims.get("_claim_names") {
-            None => false,
-            Some(Json::Object(names)) => names.get(name).is_some() || names.get("groups").is_some(),
-            Some(_) => true,
+        let (own, groups) = match self.claims.get("_claim_names") {
+            None => (false, false),
+            Some(Json::Object(names)) => (names.get(name).is_some(), names.get("groups").is_some()),
+            Some(_) => (true, true),
         };
         let marked = !matches!(self.claims.get("hasgroups"), None | Some(Json::False));
-        named || marked
+        own || (groups || marked) && (name == "groups" || self.claims.get(name).is_none())
+    }
+}
+
+/// Whose failures to count: a provider's subject, or all its tokens that name none. It is not who
+/// the caller is, for the times are not checked, so it can be compared and nothing else.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SubjectKey {
+    provider: Uuid,
+    subject: Option<String>,
+}
+
+impl fmt::Debug for SubjectKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SubjectKey(..)")
     }
 }
 
 /// Who a token that passed every check is for. Only this crate makes one.
 #[derive(Clone)]
-#[non_exhaustive]
 pub struct Identity {
-    /// The value of the record's `subject_claim`: with the provider's record, who the caller is.
-    pub subject: String,
-    /// As the token lists them.
-    pub groups: Vec<String>,
+    provider: Uuid,
+    subject: String,
+    groups: Vec<String>,
+    until: OffsetDateTime,
+}
+
+impl Identity {
+    /// The uid of the provider's record.
+    pub fn provider(&self) -> Uuid {
+        self.provider
+    }
+
+    /// The value of the record's `subject_claim`: with the provider, who the caller is.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// The groups, as the token lists them.
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+
     /// The earlier of the token's `exp`, and its `iat` plus the record's greatest age. Up to
     /// [`LEEWAY`] in the past when the token has just expired.
-    pub until: OffsetDateTime,
+    pub fn until(&self) -> OffsetDateTime {
+        self.until
+    }
 }
 
 impl fmt::Debug for Identity {

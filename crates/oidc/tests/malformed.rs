@@ -91,7 +91,7 @@ fn random_signed_claims_and_key_sets_do_not_panic() {
     let signer = Signer::ec();
     let provider = provider();
     let keys = json!({"keys": [signer.jwk("k1"), Signer::rsa().jwk("k2")]}).to_string();
-    let held = KeySet::parse(keys.as_bytes()).unwrap();
+    let held = KeySet::parse(SOURCE, keys.as_bytes()).unwrap();
     let (header, claims) = (signer.header().to_string(), claims().to_string());
     let mut rng = Rng(0x5EED_0558);
     let mut change = |text: &str| {
@@ -112,7 +112,7 @@ fn random_signed_claims_and_key_sets_do_not_panic() {
             at(NOW),
         );
         let _ = Unverified::parse(signer.token(&change(&header), &claims).as_bytes());
-        let _ = KeySet::parse(change(&keys).as_bytes());
+        let _ = KeySet::parse(SOURCE, change(&keys).as_bytes());
     }
 }
 
@@ -131,10 +131,10 @@ fn deep_and_wide_json_is_refused_or_bounded() {
     assert_eq!(parse(&deep(100)), Ok(()));
     assert_eq!(parse(&deep(5_000)), Err(Refusal::NotJson));
     assert_eq!(
-        KeySet::parse(deep(100_000).as_bytes()).unwrap_err(),
+        KeySet::parse(SOURCE, deep(100_000).as_bytes()).unwrap_err(),
         KeySetError::Malformed
     );
     let wide = format!("{{\"keys\":[],\"a\":[{}0]}}", "{\"\":0},".repeat(30_000));
     assert!(wide.len() < MAX_KEY_SET_BYTES);
-    assert!(KeySet::parse(wide.as_bytes()).unwrap().is_empty());
+    assert!(KeySet::parse(SOURCE, wide.as_bytes()).unwrap().is_empty());
 }

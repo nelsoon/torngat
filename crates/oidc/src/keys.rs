@@ -8,6 +8,7 @@ use aws_lc_rs::signature::ParsedPublicKey;
 use crate::algorithm::Algorithm;
 use crate::fits;
 use crate::json::{Json, JsonFault, Object};
+use crate::provider::KeySource;
 
 /// Largest key set document.
 pub const MAX_KEY_SET_BYTES: usize = 256 << 10;
@@ -16,10 +17,11 @@ pub const MAX_KEYS: usize = 32;
 
 /// The members that make a key what it is, of every key type used or to come. Two entries of one
 /// key id must agree on them.
-const MATERIAL: [&str; 7] = ["kty", "crv", "x", "y", "n", "e", "pub"];
+const MATERIAL: [&str; 8] = ["kty", "crv", "x", "y", "n", "e", "pub", "k"];
 
 /// The usable public keys of a provider, each with the one algorithm it is used for.
 pub struct KeySet {
+    pub(crate) source: KeySource,
     keys: Vec<Key>,
     unnamed: usize,
 }
@@ -46,9 +48,10 @@ pub enum KeySetError {
 }
 
 impl KeySet {
-    /// Reads a key set. A key that cannot be used (another type, use or algorithm, too weak, its
-    /// private half published, no key id) is skipped, so the set may come out empty.
-    pub fn parse(document: &[u8]) -> Result<Self, KeySetError> {
+    /// Reads the key set that `source` gave. A key that cannot be used (another type, use or
+    /// algorithm, too weak, its private half in any entry, no key id) is skipped, so the set may
+    /// come out empty.
+    pub fn parse(source: KeySource, document: &[u8]) -> Result<Self, KeySetError> {
         if document.len() > MAX_KEY_SET_BYTES {
             return Err(KeySetError::TooLarge);
         }
@@ -62,21 +65,35 @@ impl KeySet {
         if entries.len() > MAX_KEYS {
             return Err(KeySetError::TooManyKeys);
         }
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| match entry {
+                Json::Object(entry) => Ok((entry, MATERIAL.map(|name| entry.get(name)))),
+                _ => Err(KeySetError::Malformed),
+            })
+            .collect::<Result<_, _>>()?;
+        // `d` (EC, RSA) and `priv` (AKP, RFC 9964) are the private half: whoever read the set can
+        // sign, so no entry of that key is used.
+        let published = |key| {
+            entries.iter().any(|(entry, material)| {
+                material == key && (entry.get("d").is_some() || entry.get("priv").is_some())
+            })
+        };
         let mut set = Self {
+            source,
             keys: Vec::new(),
             unnamed: 0,
         };
         let mut seen = BTreeMap::new();
-        for entry in entries {
-            let Json::Object(entry) = entry else {
-                return Err(KeySetError::Malformed);
-            };
+        for (entry, material) in &entries {
             let kid = entry.text("kid").filter(|kid| fits(kid));
-            if let Some(kid) = kid {
-                let material = MATERIAL.map(|name| entry.get(name));
-                if *seen.entry(kid).or_insert(material) != material {
-                    return Err(KeySetError::KeyIdTwice);
-                }
+            if let Some(kid) = kid
+                && *seen.entry(kid).or_insert(material) != material
+            {
+                return Err(KeySetError::KeyIdTwice);
+            }
+            if published(material) {
+                continue;
             }
             let Some((algorithm, public)) = usable(entry) else {
                 continue;
@@ -131,9 +148,7 @@ fn usable(entry: &Object) -> Option<(Algorithm, ParsedPublicKey)> {
     let verifies = entry.get("key_ops").is_none_or(
         |ops| matches!(ops, Json::List(ops) if ops.iter().any(|op| op.text() == Some("verify"))),
     );
-    // `d` (EC, RSA) and `priv` (AKP, RFC 9964) are the private half: whoever read the set can sign.
-    let published = entry.get("d").is_some() || entry.get("priv").is_some();
-    if !for_signatures || !verifies || published {
+    if !for_signatures || !verifies {
         return None;
     }
     Algorithm::of_key(entry)

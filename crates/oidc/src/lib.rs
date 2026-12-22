@@ -14,8 +14,11 @@
 //!
 //! There is no name, key form or code for `none` or for a symmetric algorithm ([`Algorithm`]).
 //!
-//! Stated limit: an access token that carries no mark of its kind (neither the header's `typ` nor
-//! a claim `typ`) and names the same audience is not told apart from an ID token.
+//! Stated limit: a token is known for a person's sign-in by its audience alone. An access token that
+//! carries no mark of its kind (neither the header's `typ` nor a claim `typ`), or the token of a CI
+//! job, whose author may choose its audience, passes when it has the same issuer and names one of the
+//! record's audiences. So [`Provider::audiences`] must hold client ids made for signing in and
+//! nothing else.
 
 #![forbid(unsafe_code)]
 
@@ -28,11 +31,11 @@ mod token;
 
 pub use algorithm::Algorithm;
 pub use keys::{KeySet, KeySetError, MAX_KEY_SET_BYTES, MAX_KEYS};
-pub use provider::{Provider, SubjectClaim};
+pub use provider::{KeySource, Provider, SubjectClaim};
 pub use refusal::Refusal;
 pub use token::{
     Identity, LEEWAY, MAX_AUDIENCES, MAX_GROUPS, MAX_HEADER_BYTES, MAX_TOKEN_BYTES, Signed,
-    Unverified,
+    SubjectKey, Unverified,
 };
 
 /// Longest key id, subject and group name, in bytes.
@@ -40,6 +43,11 @@ pub const MAX_NAME_BYTES: usize = 255;
 
 fn fits(name: &str) -> bool {
     (1..=MAX_NAME_BYTES).contains(&name.len())
+}
+
+/// Whether `name` can stand for a person or a group: of a fit length, and with nothing hidden in it.
+fn is_name(name: &str) -> bool {
+    fits(name) && !name.contains(torngat_api::is_hidden)
 }
 
 /// Base64url without padding, strictly: no padding, no blank, no bit set past the last byte.
