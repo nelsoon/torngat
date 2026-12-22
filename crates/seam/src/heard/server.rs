@@ -21,7 +21,8 @@ use super::{MAX_STATES_A_SECOND, TIMING, Table, Timing, checked, stamp};
 use crate::SchedulerStatusHandle;
 use crate::server::{RELEASE, Socket};
 
-/// The least time between two warnings of states that failed their checks.
+/// The least time between two warnings of states that failed their checks, and of calls ended for
+/// heartbeats that may be missed.
 const WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The serving program's side of the liveness stream: its table, and where the scheduler's state
@@ -37,6 +38,19 @@ pub struct Server {
     stopping: tokio::sync::watch::Sender<bool>,
     /// When states that failed their checks were last warned of.
     warned: Mutex<Option<Instant>>,
+    /// When a call ended at a gap was last warned of.
+    warned_gap: Mutex<Option<Instant>>,
+}
+
+/// Whether to warn again, at most every [`WARN_EVERY`], of what `last` says when it was last warned
+/// of.
+fn warns(last: &Mutex<Option<Instant>>) -> bool {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = last.is_none_or(|w| w.elapsed() >= WARN_EVERY);
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
 }
 
 impl std::fmt::Debug for Server {
@@ -77,6 +91,7 @@ impl Server {
             calls: tokio::sync::watch::Sender::new(0),
             stopping: tokio::sync::watch::Sender::new(false),
             warned: Mutex::new(None),
+            warned_gap: Mutex::new(None),
         }
     }
 
@@ -170,9 +185,7 @@ impl Server {
 
     /// Warns of a state that failed its checks, at most once a minute.
     fn warn(&self, why: super::Unchecked) {
-        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
-        if warned.is_none_or(|w| w.elapsed() >= WARN_EVERY) {
-            *warned = Some(Instant::now());
+        if warns(&self.warned) {
             tracing::warn!(error = %why, "the scheduling program said a state that fails its checks: not shown");
         }
     }
@@ -237,6 +250,15 @@ enum Down {
     NotTaken,
     /// The call is gone.
     Gone,
+    /// The table cannot tell since when it listens, or tells another time than at the opening.
+    Gap,
+}
+
+/// `Ok` while `table` has listened since `opened` without a break ([`Table::since`]).
+fn unbroken(table: &dyn Table, opened: Instant) -> Result<(), Down> {
+    (table.since() == Some(opened))
+        .then_some(())
+        .ok_or(Down::Gap)
 }
 
 /// Sends `message`, if the transport takes it within `within`.
@@ -268,7 +290,9 @@ async fn send_nodes(
 }
 
 /// The table's side of a call: `opening`, the whole table, `opened`, then a batch every
-/// [`Timing::batch_every`], each built once the last one was taken.
+/// [`Timing::batch_every`], each built once the last one was taken. The table is asked since when
+/// it listens before it is read for the opening, and again after each reading and before
+/// `opened`: a gap ends the call before anything read after it is sent as heard without one.
 async fn down(
     tx: mpsc::Sender<Result<v1::Hears, Status>>,
     table: Arc<dyn Table>,
@@ -278,9 +302,11 @@ async fn down(
     let within = timing.take_within;
     let sent = async {
         use v1::hears::Message;
+        let since = table.since().ok_or(Down::Gap)?;
         send(&tx, marker(Message::Opening(v1::Unit {})), within).await?;
         let (all, mut mark) = table.heard_after(0);
         send_nodes(&tx, &all, within).await?;
+        unbroken(&*table, since)?;
         send(&tx, marker(Message::Opened(v1::Unit {})), within).await?;
         let mut every = tokio::time::interval(timing.batch_every);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -289,6 +315,7 @@ async fn down(
             every.tick().await;
             let (heard, after) = table.heard_after(mark);
             mark = after;
+            unbroken(&*table, since)?;
             send_nodes(&tx, &heard, within).await?;
         }
     };
@@ -358,13 +385,21 @@ impl v1::heard_server::Heard for Listens {
         tokio::spawn(async move {
             let ended = tx.clone();
             let status = tokio::select! {
-                d = down(tx, server.table.clone(), server.timing) => {
-                    if matches!(d, Down::NotTaken) {
+                d = down(tx, server.table.clone(), server.timing) => match d {
+                    Down::NotTaken => {
                         tracing::warn!("the scheduling program took no message of its liveness \
                             stream in time: the stream is ended");
+                        None
                     }
-                    None
-                }
+                    Down::Gone => None,
+                    Down::Gap => {
+                        if warns(&server.warned_gap) {
+                            tracing::warn!("heartbeats may be missed: the scheduling program gets \
+                                no liveness stream until none is (said at most once a minute)");
+                        }
+                        Some(Status::unavailable("heartbeats may be missed: call again"))
+                    }
+                },
                 s = server.up(call, says) => s,
                 _ = calls.wait_for(|c| *c != call) => Some(Status::aborted(REPLACED)),
                 _ = stopping.wait_for(|s| *s) => None,
