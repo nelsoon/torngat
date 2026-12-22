@@ -4,12 +4,14 @@ import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // No public/ directory: its files would be shipped as they are, past the lint.
+  publicDir: false,
   build: {
     // Assets stay files: the CSP allows no `data:` URL but for images.
     assetsInlineLimit: 0,
   },
   test: {
-    include: ['src/**/*.test.tsx', 'test/**/*.test.ts'],
+    include: ['**/*.test.{ts,tsx}'],
     environment: 'happy-dom',
   },
 })

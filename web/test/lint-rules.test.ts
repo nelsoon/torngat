@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { readFileSync } from 'node:fs'
+
 import { ESLint } from 'eslint'
 import { expect, test, vi } from 'vitest'
 
@@ -6,8 +8,8 @@ const eslint = new ESLint()
 // The first call loads ESLint and its configuration: seconds on a busy machine.
 vi.setConfig({ testTimeout: 60_000 })
 
-async function errors(code: string) {
-  const [result] = await eslint.lintText(code, { filePath: 'src/probe.tsx' })
+async function errors(code: string, filePath = 'src/probe.tsx') {
+  const [result] = await eslint.lintText(code, { filePath })
   return (result?.messages ?? []).filter((m) => m.severity === 2).map((m) => m.ruleId)
 }
 
@@ -58,6 +60,56 @@ const refused: [string, string, string][] = [
   ['string timer', 'setTimeout("x()", 1)', 'no-implied-eval'],
   ['new Function', 'export const a = new Function("return 1")', 'no-new-func'],
   ['javascript: URL', 'export const a = "javascript:void 0"', 'no-script-url'],
+  [
+    'computed raw HTML prop',
+    'export const a = { ["dangerouslySetInnerHTML"]: { __html: "x" } }',
+    'no-restricted-syntax',
+  ],
+  [
+    'assigned innerHTML',
+    'Object.assign(document.body, { innerHTML: "x" })',
+    'no-restricted-syntax',
+  ],
+  ['innerHTML in a template', 'document.body[`innerHTML`] = "x"', 'no-restricted-syntax'],
+  ['setHTMLUnsafe', 'document.body.setHTMLUnsafe("x")', 'no-restricted-syntax'],
+  ['srcDoc', 'export const a = <iframe title="x" srcDoc="x" />', 'no-restricted-syntax'],
+  ['window.document.write', 'window.document.write("x")', 'no-restricted-syntax'],
+  ['computed document.write', 'document["write"]("x")', 'no-restricted-syntax'],
+  ['computed document', 'window["document"].writeln("x")', 'no-restricted-syntax'],
+  ['document.cookie', 'document.cookie = "a=b"', 'no-restricted-syntax'],
+  ['cookieStore', 'void cookieStore.set("a", "b")', 'no-restricted-syntax'],
+  ['caches', 'void caches.open("a")', 'no-restricted-syntax'],
+  ['storage taken apart', 'export const { localStorage: a } = window', 'no-restricted-syntax'],
+  ['service worker', 'void navigator.serviceWorker.register("/x.js")', 'no-restricted-syntax'],
+  ['origin private file system', 'void navigator.storage.getDirectory()', 'no-restricted-syntax'],
+  ['set event attribute', 'document.body.setAttribute("onclick", "x()")', 'no-restricted-syntax'],
+  ['URL as JSX text', 'export const a = <p>https://example.com</p>', 'no-restricted-syntax'],
+  ['indirect eval', '(0, eval)("1")', 'no-restricted-syntax'],
+  ['eval under another name', 'export const a = eval', 'no-restricted-syntax'],
+  ['globalThis.eval', 'globalThis.eval("1")', 'no-restricted-syntax'],
+  ['window.Function', 'export const a = new window.Function("return 1")', 'no-restricted-syntax'],
+  ['import.meta.glob', 'export const a = import.meta.glob("../test/*")', 'no-restricted-syntax'],
+  ['import of a test file', 'import "./App.test"', 'torngat/shipped-imports'],
+  ['import of a spec file', 'import "./a.spec.ts?raw"', 'torngat/shipped-imports'],
+  [
+    'import from outside src/',
+    'import { securityHeaders } from "../headers.js"\nexport const a = securityHeaders',
+    'torngat/shipped-imports',
+  ],
+  ['export from outside src/', 'export * from "./../test/helper"', 'torngat/shipped-imports'],
+  [
+    'named export from outside src/',
+    'export { a } from "../test/helper"',
+    'torngat/shipped-imports',
+  ],
+  ['import from the root of web/', 'import "/test/helper.ts"', 'torngat/shipped-imports'],
+  ['dynamic import from outside src/', 'void import("../test/helper")', 'torngat/shipped-imports'],
+  [
+    'dynamic import of a variable',
+    'export const a = (p: string) => import(p)',
+    'torngat/shipped-imports',
+  ],
+  ['import of a development dependency', 'import "happy-dom"', 'torngat/shipped-imports'],
   ['a disabling comment', '// eslint-disable-next-line\neval("1")', 'no-eval'],
 ]
 
@@ -67,4 +119,27 @@ test.each(refused)('%s is an error', async (_name, code, rule) => {
 
 test('plain text rendering passes', async () => {
   expect(await errors('export const a = (name: string) => <p className="x">{name}</p>')).toEqual([])
+})
+
+test('imports of src/ and of runtime dependencies pass', async () => {
+  const code =
+    'export * from "./strings"\nexport * from "../App"\nexport { createRoot } from "react-dom/client"'
+  expect(await errors(code, 'src/pages/probe.ts')).toEqual([])
+})
+
+test('a name in a type passes', async () => {
+  expect(await errors('export type A = Omit<{ style: string }, "style">')).toEqual([])
+})
+
+test.each(['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts'])(
+  'the rules bind a .%s file at any depth',
+  async (extension) => {
+    const found = await errors('localStorage.clear()', `src/a/b/probe.${extension}`)
+    expect(found).toContain('no-restricted-syntax')
+  },
+)
+
+test('the page loads one script, of src/', () => {
+  const scripts = readFileSync('index.html', 'utf8').match(/<script[^>]*>/g)
+  expect(scripts).toEqual(['<script type="module" src="/src/main.tsx">'])
 })

@@ -17,6 +17,8 @@ export const contentSecurityPolicy = [
   "base-uri 'none'",
   "form-action 'none'",
   "require-trusted-types-for 'script'",
+  // No code, a dependency's neither, may make a Trusted Types policy to get around the line above.
+  "trusted-types 'none'",
 ].join('; ')
 
 export const securityHeaders = {

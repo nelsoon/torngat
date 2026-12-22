@@ -8,6 +8,9 @@
 # crate does not declare, a new unexpected_cfgs, a new `test`, `harness` or `autotests = false` in
 # a Cargo.toml, deleted test files, changed or deleted known-answer vectors (fixtures, testdata,
 # vectors*/ directories, vectors.rs, long hex strings), or fewer default store-simulation seeds.
+# In web/ (*.test.*, *.spec.*): the name of a test or of a case that is gone, fewer expect(), a new
+# skip, only, todo, fixme or fails, a deleted test file, or a change of the settings that pick the
+# test files that run.
 # Usage: scripts/test-integrity.sh [base-ref]  (default origin/main)
 # CI runs the base branch's copy of this script (.github/workflows/test-integrity.yml), so a PR
 # cannot weaken the checker that checks it; a change here takes effect for the PRs after it.
@@ -387,6 +390,97 @@ lost=$(comm -23 <(printf '%s\n' "$gone") <(printf '%s\n' "$back") | grep -c . ||
 (( lost > 0 )) && fail+=("removes or changes $lost known-answer vector line(s)")
 del=$(git diff --name-only --diff-filter=D "$base" HEAD -- '*/tests/*' 'tests/*')
 [[ -n "$del" ]] && fail+=("deletes test files: $(tr '\n' ' ' <<<"$del")")
+# The tests of web/, by name as above. js_scan reads a whole file at a ref (so the layout does not
+# matter), cuts comments out and strings to `"N"` (S[N] is the text), and prints a line per
+#  - `=NAME`: the title of a test, it or describe (also after a modifier or an `.each(…)`), the
+#    first string of every array (the name of a row in a table of cases), and every string of an
+#    array given to `.each(` or to a `for (… of […])`;
+#  - `+FORM`: a test skipped, focused or expected to fail, by a member (`test.skip`,
+#    `context.skip()`, `test["skip"]`) or an option (`{ skip: true }`);
+#  - `expect`: an `expect(`.
+# Limits: a title that is not a string literal is not seen, nor is a change inside a case (its code,
+# what it expects); a quote in a regular expression or in JSX text reads as a string up to the end
+# of its line; a test file moved to where no runner looks is not seen. A file that ends inside a
+# comment or a template string fails the check.
+js_scan() { # REF FILE
+  git show "$1:$2" | awk '
+    { src = src $0 "\n" }
+    END {
+      n = length(src); code = ""; ns = 0
+      for (i = 1; i <= n; i++) {
+        c = substr(src, i, 1); two = substr(src, i, 2)
+        if (two == "//") { while (substr(src, i, 1) != "\n") i++; code = code " " }
+        else if (two == "/*") {
+          if (!(j = index(substr(src, i + 2), "*/"))) exit 1
+          i += j + 2; code = code " "
+        } else if (c == "\\") i++ # in a regular expression
+        else if (c == "\"" || c == "\047" || c == "`") {
+          text = ""
+          for (i++; i <= n; i++) {
+            d = substr(src, i, 1)
+            if (d == c || (d == "\n" && c != "`")) break
+            if (d == "\\") { text = text d; d = substr(src, ++i, 1) }
+            text = text (d == "\n" ? " " : d)
+          }
+          if (i > n) exit 1
+          S[++ns] = text; code = code "\"" ns "\""
+        } else code = code c
+      }
+      gsub(/[[:space:]]+/, " ", code)
+      str = "\"[0-9]+\""; before = "(^|[^A-Za-z0-9_$.])"
+      words = "(skip|skipIf|runIf|only|todo|fixme|fails)"
+      titles(before "(test|it|describe)( ?\\.[A-Za-z]+)* ?\\( ?" str) # test("title"
+      titles("\\) ?\\( ?" str)                                        # .each(…)("title"
+      titles("\\[ ?" str)                                             # ["first"
+      # The strings after the first of a list of cases.
+      for (s = code; match(s, "(\\.each ?\\(| of ) ?\\[ ?" str "( ?, ?" str ")+");) {
+        t = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+        for (sub(str, "", t); match(t, str); t = substr(t, RSTART + RLENGTH))
+          print "=" S[substr(t, RSTART + 1, RLENGTH - 2)]
+      }
+      marks("\\. ?" words "([^A-Za-z0-9_$]|$)")
+      marks(before "(test|it) ?\\. ?fail ?\\(")
+      marks("[{,] ?" words " ?[:,}]")
+      for (i = 1; i <= ns; i++) if (S[i] ~ "^" words "$" && index(code, "[\"" i "\"]")) print "+" S[i]
+      for (s = code; match(s, before "expect( ?\\.[a-z]+)* ?\\("); s = substr(s, RSTART + RLENGTH)) print "expect"
+    }
+    function titles(re,    s, t) { # the string that ends each match of re
+      for (s = code; match(s, re); s = substr(s, RSTART + RLENGTH)) {
+        t = substr(s, RSTART, RLENGTH - 1); sub(/.*"/, "", t); print "=" S[t]
+      }
+    }
+    function marks(re,    s, t) {
+      for (s = code; match(s, re); s = substr(s, RSTART + RLENGTH)) {
+        t = substr(s, RSTART, RLENGTH); gsub(/[^A-Za-z]/, "", t); print "+" t
+      }
+    }'
+}
+js_tests() { # REF OUT: the scans of the test files of web/ at REF, sorted
+  local f
+  git ls-tree -r -z --name-only "$1" -- web >"$tmp/ls" || return 1
+  : >"$tmp/js"
+  while IFS= read -r -d '' f; do
+    [[ ! ${f##*/} =~ \.(test|spec)\. ]] || js_scan "$1" "$f" >>"$tmp/js" || return 1
+  done <"$tmp/ls"
+  sort "$tmp/js" >"$2"
+}
+if js_tests "$base" "$tmp/b.js" && js_tests HEAD "$tmp/h.js"; then
+  gone_js=$(comm -23 "$tmp/b.js" "$tmp/h.js" | sed -n 's/^=//p' | tr '\n' ';')
+  [[ -n "$gone_js" ]] && fail+=("removes or renames tests or cases in web/: $gone_js")
+  marked=$(comm -13 "$tmp/b.js" "$tmp/h.js" | sed -n 's/^+//p' | tr '\n' ' ')
+  [[ -n "$marked" ]] && fail+=("skips, focuses or expects to fail in web/: $marked")
+  r=$(grep -cx expect "$tmp/b.js" || true); a=$(grep -cx expect "$tmp/h.js" || true)
+  (( r > a )) && fail+=("net $((r - a)) fewer expect() in web/")
+else
+  fail+=("could not list the tests of web/ (git or awk failed, or a file ends inside a comment or a string)")
+fi
+js_del=$(git diff --name-only --diff-filter=D "$base" HEAD -- 'web/*.test.*' 'web/*.spec.*')
+[[ -n "$js_del" ]] && fail+=("deletes test files of web/: $(tr '\n' ' ' <<<"$js_del")")
+picks_diff=$(git diff -U0 "$base" HEAD -- 'web/vite.config.*' 'web/vitest.config.*' 'web/playwright.config.*')
+picks=$(grep -E '^[-+][^-+]' <<<"$picks_diff" \
+  | grep -oE '\<(include|exclude|testDir|testMatch|testIgnore|grep|grepInvert|passWithNoTests|allowOnly|forbidOnly)\>' \
+  | sort -u | tr '\n' ' ' || true)
+[[ -n "$picks" ]] && git cat-file -e "$base:web" 2>/dev/null && fail+=("changes which tests of web/ run: $picks")
 if git cat-file -e "$base:crates/store/tests/sim.rs" 2>/dev/null && ! grep -q '(None, None) => (0\.\.8)' crates/store/tests/sim.rs; then
   fail+=("changes the default store-simulation seeds")
 fi

@@ -1,8 +1,11 @@
 name: web
-# The checks of web/ (scripts/web-check.sh), only for a change to it. Not a required check: a
-# required one that a paths filter skips would never report. ci.yml, whose `check` is required,
-# has no filter, so a pull request that touches only web/ still gets every required check.
+# The checks of web/ (scripts/web-check.sh), for a change to it and once a week. Not a required
+# check: a required one that a paths filter skips would never report. ci.yml, whose `check` is
+# required, has no filter, so a pull request that touches only web/ still gets every required check.
 on:
+  # Weekly, on main: an advisory published since the last change to web/ fails the run.
+  schedule:
+    - cron: "47 4 * * 1"
   pull_request:
     paths:
       - web/**

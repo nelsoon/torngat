@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Every check of web/: what .github/workflows/web.yml runs, and scripts/ci-local.sh when pnpm is
-# there. Needs the Node version web/.nvmrc names, the pnpm that web/package.json names (corepack
-# fetches it), and Playwright's Chromium once, in web/:
+# Every check of web/: what .github/workflows/web.yml runs, and scripts/ci-local.sh when
+# corepack or pnpm is there. Needs the Node version web/.nvmrc names, the pnpm that
+# web/package.json names (corepack fetches it), and Playwright's Chromium once, in web/:
 #   corepack pnpm exec playwright install --only-shell chromium
 set -euo pipefail
 cd "$(dirname "$0")/../web"
