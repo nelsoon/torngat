@@ -138,9 +138,10 @@ pub struct FolderStatus {
     /// In every answer; absent where it was not computed, as in the stored object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
-    /// The folders above it, nearest first. In the answer to a get, not in a list's.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ancestors: Vec<Name>,
+    /// The folders above it, nearest first; empty when it is directly under the organization. In
+    /// the answer to a get; absent where it was not computed, as in a list's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestors: Option<Vec<Name>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,9 +149,10 @@ pub struct ProjectStatus {
     /// In every answer; absent where it was not computed, as in the stored object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
-    /// The folders above it, nearest first. In the answer to a get, not in a list's.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ancestors: Vec<Name>,
+    /// The folders above it, nearest first; empty when it is directly under the organization. In
+    /// the answer to a get; absent where it was not computed, as in a list's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestors: Option<Vec<Name>>,
 }
 
 /// The state key of an organization, a folder or a project: which object has the name now (its
@@ -164,6 +166,14 @@ pub struct ProjectStatus {
 pub struct StateKey {
     pub uid: Uuid,
     pub state: State,
+}
+
+/// The kind of object a [`StateKey`] is of. Its place in the store says it, not its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenancyKind {
+    Organization,
+    Folder,
+    Project,
 }
 
 /// What a [`StateKey`] says of its object.
@@ -212,13 +222,20 @@ impl StateKey {
     /// The format's version.
     pub const VERSION: u32 = 1;
 
-    /// A stored value, if it is of this version and shape.
-    pub fn decode(value: &[u8]) -> Result<Self, Unreadable> {
+    /// The stored value of an object of this `kind`, if it is of this version and shape.
+    pub fn decode(kind: TenancyKind, value: &[u8]) -> Result<Self, Unreadable> {
+        // serde would read an array too, as the fields in their order.
+        if !value.starts_with(b"{") {
+            return Err(Unreadable);
+        }
         let s: Stored = serde_json::from_slice(value).map_err(|_| Unreadable)?;
+        if s.uid.is_nil() {
+            return Err(Unreadable);
+        }
         let state = match (s.v, s.deleting, s.gone) {
             (Self::VERSION, None, None) => State::Active,
             (Self::VERSION, Some(at), None) => State::Deleting(at),
-            (Self::VERSION, None, Some(at)) => State::Gone(at),
+            (Self::VERSION, None, Some(at)) if kind == TenancyKind::Organization => State::Gone(at),
             _ => return Err(Unreadable),
         };
         Ok(Self { uid: s.uid, state })
@@ -341,11 +358,17 @@ mod tests {
         assert_eq!(project.status.phase, None);
         project.status = ProjectStatus {
             phase: Some(TenancyPhase::Deleting),
-            ancestors: vec![Name::new("eng").unwrap(), Name::new("all").unwrap()],
+            ancestors: Some(vec![Name::new("eng").unwrap(), Name::new("all").unwrap()]),
         };
         assert_eq!(
             serde_json::to_value(&project).unwrap()["status"],
             json!({"phase": "deleting", "ancestors": ["eng", "all"]})
+        );
+        // At the top: computed, and none.
+        project.status.ancestors = Some(vec![]);
+        assert_eq!(
+            serde_json::to_value(&project).unwrap()["status"],
+            json!({"phase": "deleting", "ancestors": []})
         );
     }
 
@@ -382,7 +405,8 @@ mod tests {
                 bytes,
                 "{state:?}"
             );
-            assert_eq!(StateKey::decode(bytes.as_bytes()), Ok(key), "{state:?}");
+            let read = StateKey::decode(TenancyKind::Organization, bytes.as_bytes());
+            assert_eq!(read, Ok(key), "{state:?}");
         }
     }
 
@@ -391,6 +415,7 @@ mod tests {
     #[test]
     fn a_state_key_of_another_version_is_not_absent() {
         let at = "2026-12-14T10:00:00Z";
+        let mut accepted = Vec::new();
         for bad in [
             format!(r#"{{"v":2,"uid":"{UID}"}}"#),
             format!(r#"{{"v":0,"uid":"{UID}"}}"#),
@@ -402,10 +427,26 @@ mod tests {
             format!(r#"{{"v":1,"uid":"{UID}","gone":null}}"#),
             format!(r#"{{"v":1,"uid":"{UID}","deleting":"yesterday"}}"#),
             format!(r#"{{"v":1,"uid":"{UID}","deleting":"{at}","gone":"{at}"}}"#),
+            // Only an object: its fields in order in an array are another shape.
+            format!(r#"[1,"{UID}"]"#),
+            format!(r#"[1,"{UID}","{at}"]"#),
+            format!(r#"{{"v":1,"uid":"{UID}","uid":"{UID}"}}"#),
+            r#"{"v":1,"uid":"00000000-0000-0000-0000-000000000000"}"#.to_owned(),
             "null".to_owned(),
             String::new(),
         ] {
-            assert_eq!(StateKey::decode(bad.as_bytes()), Err(Unreadable), "{bad}");
+            let read = StateKey::decode(TenancyKind::Organization, bad.as_bytes());
+            if read != Err(Unreadable) {
+                accepted.push(bad);
+            }
         }
+        // Only an organization is ever gone: the name of the others is free again.
+        let gone = format!(r#"{{"v":1,"uid":"{UID}","gone":"{at}"}}"#);
+        for kind in [TenancyKind::Folder, TenancyKind::Project] {
+            if StateKey::decode(kind, gone.as_bytes()) != Err(Unreadable) {
+                accepted.push(format!("{kind:?} {gone}"));
+            }
+        }
+        assert_eq!(accepted, Vec::<String>::new());
     }
 }

@@ -138,7 +138,10 @@ pub struct Needs {
     pub permission: Permission,
     /// The custom methods that share the route (`POST {node}:<method>` is one path to axum), each
     /// by the suffix its handler tells it by, in the handler's order, and its own permission. A
-    /// request for none of them needs [`Needs::permission`].
+    /// request for none of them needs [`Needs::permission`], and its suffix is taken for part of
+    /// the name. So every method of the route is listed, one that needs [`Needs::permission`]
+    /// too, or its scope would be wrong (`every_route_names_its_permission`). `:renewalToken` and
+    /// `:renew` are not: they are on the platform's routes, whose scope has no name.
     pub methods: &'static [(&'static str, Permission)],
 }
 
@@ -1218,6 +1221,75 @@ mod tests {
         assert_eq!(table.find(&Method::PUT, "/v1/version"), None);
     }
 
+    /// Whether `r` is a `POST` on the very object its scope is read from, so for custom methods
+    /// only, and lists none: their suffix would be part of the scope.
+    fn lacks_methods(r: &Route) -> bool {
+        let Access::Needs(needs) = r.access else {
+            return false;
+        };
+        let object = match needs.scope {
+            ScopeFrom::Platform => return false,
+            ScopeFrom::Organization => "/{org}",
+            ScopeFrom::Folder => "/{folder}",
+            ScopeFrom::Project => "/{project}",
+            ScopeFrom::Operation => "/{id}",
+        };
+        r.verb == Verb::Post && r.path.ends_with(object) && needs.methods.is_empty()
+    }
+
+    /// The table has no `POST` on an organization, a folder, a project or an operation yet: what
+    /// [`lacks_methods`] refuses, on routes made here.
+    #[test]
+    fn a_post_on_a_scope_s_own_object_lists_its_methods() {
+        const MOVE: Permission = Permission::ComputeInstancesUpdate;
+        const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
+        let lacks = |verb, path, access| {
+            lacks_methods(&Route {
+                verb,
+                path,
+                group: Group::Writes,
+                access,
+            })
+        };
+        let organization = Access::needs(ScopeFrom::Organization, MOVE);
+        let folder = Access::needs(ScopeFrom::Folder, MOVE);
+        let project = Access::project(MOVE);
+        assert!(lacks(Verb::Post, "/v1/orgs/{org}", organization));
+        assert!(lacks(Verb::Post, "/v1/orgs/{org}/folders/{folder}", folder));
+        assert!(lacks(Verb::Post, PROJECT, project));
+        assert!(lacks(
+            Verb::Post,
+            "/v1/operations/{id}",
+            Access::operation(MOVE)
+        ));
+        let listed = project.with_methods(&[(":move", MOVE)]);
+        assert!(!lacks(Verb::Post, PROJECT, listed));
+        // Another verb, and a create in one of the object's collections, have no custom method.
+        assert!(!lacks(Verb::Patch, PROJECT, project));
+        assert!(!lacks(Verb::Post, "/v1/orgs/{org}/projects", organization));
+    }
+
+    /// A tenant's token will be taken on a project's routes only: an organization's and a folder's
+    /// take the administrator's key alone until it is decided otherwise.
+    #[test]
+    fn the_credential_of_each_scope_known_answer() {
+        for (scope, want) in [
+            (ScopeFrom::Platform, Credential::Administrator),
+            (ScopeFrom::Organization, Credential::Administrator),
+            (ScopeFrom::Folder, Credential::Administrator),
+            (ScopeFrom::Operation, Credential::Administrator),
+            (ScopeFrom::Project, Credential::TenantOrAdministrator),
+        ] {
+            let route = Route {
+                verb: Verb::Get,
+                path: "/v1/x",
+                group: Group::Reads,
+                access: Access::needs(scope, Permission::ComputeInstancesGet),
+            };
+            assert_eq!(route.credential(), want, "{scope:?}");
+        }
+    }
+
     /// N1 (#554): every route says what it asks of its caller. The routes that ask for no
     /// permission are named here, one by one. The scope each other one declares is the one its path
     /// is under, its path has the parameters that scope is read from, and the custom methods of a
@@ -1265,6 +1337,7 @@ mod tests {
             }
             // A path without the parameters its scope is read from gives no scope.
             assert_eq!(needs.of(&[]).is_none(), want != Scope::Platform, "{r:?}");
+            assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
         let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();

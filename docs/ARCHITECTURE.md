@@ -621,7 +621,7 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
   wildcard) and the evaluator, and does no I/O. Its one evaluator, `AllowEvery`, allows the
   administrator's key everything; roles come behind the same trait. A custom method that shares a
-  path (`POST {node}:<method>`) has a permission of its own; its suffix is not part of the scope.
+  path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
