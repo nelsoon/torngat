@@ -78,43 +78,37 @@ pub async fn write_admin_key(store: &Store) {
     .await;
 }
 
-/// Makes the project `project` in the organization `org`, and `org` too where there is none, as the
-/// API does: nothing is made in a project that does not exist. One that is there stays as it is.
+/// Makes the project `project` in the organization `org`, and `org` too where there is none, by the
+/// API's own creates: nothing is made in a project that does not exist. One that is there stays as
+/// it is; any other refusal fails the test.
 pub async fn write_project(store: &Store, org: &str, project: &str) {
-    use torngat_api::tenancy::{OrganizationSpec, OrganizationStatus, ProjectSpec, ProjectStatus};
     use torngat_api::{Name, Scope};
-    use torngat_store::{StoreError, Transaction};
-    use uuid::Uuid;
 
-    use crate::crud::{Input, new_object};
-    use crate::tenancy::write_of_new;
+    use crate::ApiError;
+    use crate::crud::Input;
+    use crate::tenancy::{create_organization_as, create_project_in, resolve};
 
-    fn input<S>(spec: S) -> Input<S> {
-        let labels = BTreeMap::new();
-        Input { labels, spec }
+    fn input<S: Default>() -> Input<S> {
+        Input {
+            labels: BTreeMap::new(),
+            spec: S::default(),
+        }
     }
+    // These creates keep no upload: the directory is not used.
+    let (st, by) = (state(store, Path::new("")), principal());
     let (org, project) = (Name::new(org).unwrap(), Name::new(project).unwrap());
+    let made = create_organization_as(&st, &by, org.clone(), input(), None).await;
+    assert!(
+        matches!(made, Ok(_) | Err(ApiError::AlreadyExists(_))),
+        "{made:?}"
+    );
     let in_org = Scope::Organization { org: org.clone() };
-    let in_project = Scope::Project {
-        org: org.clone(),
-        project: project.clone(),
-    };
-    let object = (Scope::Platform, org, Uuid::now_v7());
-    let spec = input(OrganizationSpec::default());
-    let new_org = new_object(object, spec, OrganizationStatus::default()).unwrap();
-    let object = (in_org.clone(), project, Uuid::now_v7());
-    let spec = input(ProjectSpec::default());
-    let new_project = new_object(object, spec, ProjectStatus::default()).unwrap();
-    for (conditions, writes) in [
-        write_of_new(&in_org, &new_org).unwrap(),
-        write_of_new(&in_project, &new_project).unwrap(),
-    ] {
-        let made = store.transact(Transaction::new(conditions, writes)).await;
-        assert!(
-            matches!(made, Ok(_) | Err(StoreError::ConditionFailed { .. })),
-            "{made:?}"
-        );
-    }
+    let within = resolve(&st, &in_org).await.unwrap();
+    let made = create_project_in(&st, &by, within, (org, project), input()).await;
+    assert!(
+        matches!(made, Ok(_) | Err(ApiError::AlreadyExists(_))),
+        "{made:?}"
+    );
 }
 
 /// Writes `keys` as the administrator keys, whatever was there.

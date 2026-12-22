@@ -334,7 +334,7 @@ where
 }
 
 /// The write of the new object `of`: its record and its state key, where neither is.
-pub(crate) fn write_of_new<S: Serialize, So: Serialize>(
+fn write_of_new<S: Serialize, So: Serialize>(
     of: &Scope,
     obj: &Object<S, So>,
 ) -> Result<(Vec<Condition>, Vec<Operation>), ApiError> {
@@ -561,7 +561,7 @@ pub async fn create_organization(
 
 /// The rest of [`create_organization`], in a task of its own: a write is logged also when its
 /// client goes away meanwhile. As the three other writes here.
-async fn create_organization_as(
+pub(crate) async fn create_organization_as(
     st: &AppState,
     by: &Principal,
     n: Name,
@@ -674,7 +674,7 @@ pub async fn create_project(
 }
 
 /// The rest of [`create_project`], in its organization as resolved.
-async fn create_project_in(
+pub(crate) async fn create_project_in(
     st: &AppState,
     by: &Principal,
     within: Resolved,
