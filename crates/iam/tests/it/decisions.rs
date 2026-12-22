@@ -354,6 +354,13 @@ fn a_grant_that_gives_nothing_says_why() {
         of(|b| b.spec.role = role("platform.viewer"), known),
         Some(NotApplied::MisplacedRole)
     );
+    // One that gives nothing in the ordinary course is not damaged.
+    w.providers[0].1.disabled = true;
+    let facts = w.facts(&web);
+    let on = facts.chain.last().unwrap();
+    let why = standing(&catalogue, on, &facts.providers, &on.bindings[0]);
+    assert_eq!(why, Some(NotApplied::ProviderDisabled));
+    assert_eq!(damaged(&catalogue, &facts).count(), 0);
 }
 
 /// I6: a refusal is the same whatever is stored: whether the project exists, is being deleted or

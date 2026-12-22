@@ -1210,7 +1210,9 @@ mod tests {
     use serde_json::json;
     use torngat_api::iam::RoleName;
     use torngat_api::tenancy::{State, StateKey};
-    use torngat_iam::{Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, User, Who, decide};
+    use torngat_iam::{
+        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, User, Who, decide,
+    };
 
     use super::*;
 
@@ -1690,7 +1692,10 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
                         },
                     },
                 });
-                on.bindings.push(serde_json::from_value(binding).unwrap());
+                on.bindings.push(StoredBinding {
+                    id: own.to_string(),
+                    binding: Some(serde_json::from_value(binding).unwrap()),
+                });
             }
             let providers = vec![Provider {
                 uid: own,
