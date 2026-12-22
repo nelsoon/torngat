@@ -120,6 +120,8 @@ async fn instances_are_units_of_their_own() {
         // Seccomp filters (systemd's, then QEMU's own).
         assert_eq!(status(&pid, "Seccomp"), "2");
         assert_eq!(show(u, "CPUQuotaPerSecUSec"), "1.500000s");
+        assert_eq!(show(u, "LogRateLimitBurst"), "100");
+        assert_eq!(show(u, "LogRateLimitIntervalUSec"), "30s");
         // What it sees of the host: no configuration, no other state, no node data.
         let root = format!("/proc/{pid}/root");
         let etc: BTreeSet<_> = std::fs::read_dir(format!("{root}/etc"))
@@ -674,7 +676,8 @@ async fn a_deleted_instance_s_state_is_removed_under_the_agent_s_bound() {
     let made = c
         .args(["--", "/bin/sh", "-c"])
         .arg(format!(
-            "cd /var/lib/torngat-vm/{gone} && : >uefi-vars.fd && : >console.log && chmod 0606 console.log && mkdir sub && : >sub/deep"
+            // The host's /etc is not seen, and the state is writable.
+            "test ! -e /etc/passwd && cd /var/lib/private/torngat-vm/{gone} && : >uefi-vars.fd && : >console.log && chmod 0606 console.log && mkdir sub && : >sub/deep"
         ))
         .status()
         .unwrap();

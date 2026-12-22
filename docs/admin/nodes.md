@@ -1404,7 +1404,8 @@ Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torn
   guest sees only its own interfaces.
 - It sees little of the node: `/usr`, `/dev/kvm` and its own state. `/etc`, `/var` and `/run` are empty but for that
   state, and it cannot make any file. Its state is read-only for it but for its two files (console log, UEFI
-  variables), which a short unit `torngat-vm-init-<uid>.service` makes at its first start. Only the system calls of
+  variables), which a short unit `torngat-vm-init-<uid>.service` makes at its first start (it sees no more of the
+  node than QEMU does). Only the system calls of
   a service are allowed, none of the privileged ones; QEMU adds its own filter.
 - Its memory is limited to the instance's plus 256 MiB and 1/16 for QEMU itself; its CPU to its vCPUs plus half a
   CPU, and its files to 256 MiB (a guest that writes that much to its console while `torngatd` is not running to
@@ -1415,7 +1416,9 @@ Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torn
 - Restarting or updating `torngatd` does not touch it. When the node shuts down or reboots, `torngatd` is stopped
   first, then `torngat-guests.service` asks every guest to shut down (ACPI power button) and waits up to 90 s for
   them, then what is still running is stopped. After the boot, `torngatd` starts the instances again.
-- `systemctl status torngat-vm-<uid>` and `journalctl -u torngat-vm-<uid>` show QEMU's state and messages. The
+- `systemctl status torngat-vm-<uid>` and `journalctl -u torngat-vm-<uid>` show QEMU's state and messages. A QEMU
+  that writes more than 100 messages in 30 seconds (some times more on a disk with much free space) has the rest
+  dropped; the journal says how many. The
   serial console is written to `/var/lib/torngat-vm/<uid>/console.log`, which stays after the instance stops: what
   the guest writes there is the tenant's. The directory is mode 0711 and the log 0606 (the UEFI variables 0600), so
   that `torngatd`, which runs without the capability to read other users' files, reaches the log; no other user gets
