@@ -130,25 +130,26 @@ impl KeyCache {
         Ok(name_in(&read(kv).await?.0, fingerprint))
     }
 
-    /// Whether `fingerprint` is one of the keys as this replica has applied them, without asking
-    /// the leader (`Store::local_get`): for a controller that does not lead, and only to send the
+    /// The name `fingerprint` is kept under in the keys as this replica has applied them (the name
+    /// in the very list that shows it there; `None`: no key of it), without asking the leader
+    /// (`Store::local_get`): for a controller that does not lead, and only to send the
     /// administrator to the leader, answer that no leader is known, or answer its own version
-    /// ([`crate::auth::gate`]), never anything the keys guard. As [`KeyCache::name_of`]
-    /// but from this copy: `false` from the copy read at most [`CACHE_MAX_AGE`] ago if the key is
-    /// not there (an unknown key, however many requests carry it, costs at most one blocking read
-    /// per [`CACHE_MAX_AGE`]), else from a read of the copy now. The copy may be behind: a key
-    /// removed may still pass here, and the leader then refuses it, but only while the copy
-    /// follows the leader closely (the caller has checked it: at most 3 s after the removal's
-    /// commit; a copy that cannot catch up checks no key); a key added lately may
-    /// be refused here, `401`, until it is applied (and up to [`CACHE_MAX_AGE`] after). `503` with
-    /// `Retry-After` ([`ApiError::NotCaughtUp`]) when this replica holds no keys yet (it has not
-    /// applied them: nothing was done), `503` when it cannot read its copy, `500` when they cannot
-    /// be read as keys.
+    /// ([`crate::auth::gate`]), never anything the keys guard. As [`KeyCache::name_of`] but from
+    /// this copy: `None` from the copy read at most [`CACHE_MAX_AGE`] ago if the key is not there
+    /// (an unknown key, however many requests carry it, costs at most one blocking read per
+    /// [`CACHE_MAX_AGE`]), else from a read of the copy now. The copy may be behind: a key removed
+    /// may still pass here, and the leader then refuses it, but only while the copy follows the
+    /// leader closely (the caller has checked it: at most 3 s after the removal's commit; a copy
+    /// that cannot catch up checks no key); a key added lately may be refused here, `401`, until it
+    /// is applied (and up to [`CACHE_MAX_AGE`] after). `503` with `Retry-After`
+    /// ([`ApiError::NotCaughtUp`]) when this replica holds no keys yet (it has not applied them:
+    /// nothing was done), `503` when it cannot read its copy, `500` when they cannot be read as
+    /// keys.
     pub(crate) async fn held_here(
         &self,
         seam: &Seam,
         fingerprint: &AdminFingerprint,
-    ) -> Result<bool, ApiError> {
+    ) -> Result<Option<Name>, ApiError> {
         let (keys, fresh) = {
             let mut slot = self.local.lock().await;
             match slot.as_ref() {
@@ -166,24 +167,8 @@ impl KeyCache {
             Some(k) if k.holds(fingerprint) && !fresh => local_keys(seam).await?,
             k => k,
         };
-        keys.map(|k| k.holds(fingerprint))
+        keys.map(|k| name_in(&k, fingerprint))
             .ok_or(ApiError::NotCaughtUp)
-    }
-
-    /// The name `fingerprint` is kept under in this replica's copy, if [`KeyCache::held_here`]
-    /// finds it there, from the copy that call read or was answered from. (`None` too in the
-    /// moment when another request has read the copy again since and the key is gone from it.)
-    pub(crate) async fn name_here(
-        &self,
-        seam: &Seam,
-        fingerprint: &AdminFingerprint,
-    ) -> Result<Option<Name>, ApiError> {
-        if !self.held_here(seam, fingerprint).await? {
-            return Ok(None);
-        }
-        let slot = self.local.lock().await;
-        let keys = slot.as_ref().and_then(|(_, keys)| keys.as_ref());
-        Ok(keys.and_then(|k| name_in(k, fingerprint)))
     }
 
     /// Drops the list kept, after a change of the keys committed here: a key added is taken by
@@ -571,6 +556,7 @@ mod tests {
                     .held_here(&Seam::serving(store, None), &fp)
                     .await
                     .unwrap_or_else(|e| unreachable!("{e:?}"))
+                    .is_some()
             }
         };
         write(vec![a.clone()]).await;
@@ -602,5 +588,28 @@ mod tests {
         for s in [store, bare] {
             s.shutdown().await.unwrap_or_else(|e| unreachable!("{e}"));
         }
+    }
+
+    /// Off the leader, a caller's name is the one in the list that confirmed its key: not the one
+    /// it had in the copy kept from before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn this_copy_names_a_key_from_the_list_that_confirmed_it() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let store = crate::testing::open_store(dir.path()).await;
+        let cache = KeyCache::with_max_age(Duration::from_secs(3600))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let seam = Seam::serving(store.clone(), None);
+        for (n, what) in [("old", "read now"), ("new", "kept, then confirmed")] {
+            let k = key(n, 1);
+            let keys = AdminKeys::one(k.name.clone(), k.fingerprint);
+            crate::testing::write_keys(&store, &keys).await;
+            let held = cache.held_here(&seam, &k.fingerprint).await;
+            let held = held.unwrap_or_else(|e| unreachable!("{e:?}"));
+            assert_eq!(held, Some(k.name), "{what}");
+        }
+        store
+            .shutdown()
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
     }
 }

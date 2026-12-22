@@ -1260,6 +1260,124 @@ mod tests {
         assert_eq!(used, all, "a permission that no route needs");
     }
 
+    /// The routes and what each asks, all of them: the method, the path (a custom method's own
+    /// suffix after it) and the permission. A route added, taken away, or given another permission
+    /// changes this list.
+    #[test]
+    fn the_routes_permissions_known_answer() {
+        const KNOWN: &str = "\
+GET /v1/orgs/{org}/projects/{project}/instances compute.instances.list
+POST /v1/orgs/{org}/projects/{project}/instances compute.instances.create
+GET /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.get
+PATCH /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.update
+DELETE /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.delete
+GET /v1/orgs/{org}/projects/{project}/instances/{instance}/console compute.instances.openConsole
+GET /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput compute.instances.readConsoleOutput
+GET /v1/orgs/{org}/projects/{project}/images compute.images.list
+POST /v1/orgs/{org}/projects/{project}/images compute.images.create
+GET /v1/orgs/{org}/projects/{project}/images/{image} compute.images.get
+PATCH /v1/orgs/{org}/projects/{project}/images/{image} compute.images.update
+DELETE /v1/orgs/{org}/projects/{project}/images/{image} compute.images.delete
+GET /v1/orgs/{org}/projects/{project}/images/{image}/upload compute.images.upload
+PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part} compute.images.upload
+POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.images.upload
+GET /v1/orgs/{org}/projects/{project}/volumes storage.volumes.list
+POST /v1/orgs/{org}/projects/{project}/volumes storage.volumes.create
+GET /v1/orgs/{org}/projects/{project}/volumes/{volume} storage.volumes.get
+PATCH /v1/orgs/{org}/projects/{project}/volumes/{volume} storage.volumes.update
+DELETE /v1/orgs/{org}/projects/{project}/volumes/{volume} storage.volumes.delete
+GET /v1/orgs/{org}/projects/{project}/networks network.networks.list
+POST /v1/orgs/{org}/projects/{project}/networks network.networks.create
+GET /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.get
+PATCH /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.update
+DELETE /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.delete
+GET /v1/version any-caller
+GET /v1/operations/{id} ops.operations.get
+GET /v1/platform/nodes platform.nodes.list
+GET /v1/platform/nodes/{node} platform.nodes.get
+PATCH /v1/platform/nodes/{node} platform.nodes.update
+DELETE /v1/platform/nodes/{node} platform.nodes.delete
+POST /v1/platform/nodes/{node} platform.nodes.createRenewalToken
+POST /v1/platform/nodes/{node}:withdrawForce platform.nodes.withdrawForce
+POST /v1/platform/nodes/{node}:forceRemoveRole platform.nodes.forceRemoveRole
+GET /v1/platform/members platform.members.list
+POST /v1/platform/members/{node} platform.members.renew
+POST /v1/platform/members/{node}:forget platform.members.forget
+GET /v1/platform/roleRemovals platform.roleRemovals.list
+GET /v1/platform/joinTokens platform.joinTokens.list
+POST /v1/platform/joinTokens platform.joinTokens.create
+GET /v1/platform/joinTokens/{id} platform.joinTokens.get
+DELETE /v1/platform/joinTokens/{id} platform.joinTokens.delete
+GET /v1/platform/nodeRegistrations platform.nodeRegistrations.list
+POST /v1/platform/nodeRegistrations platform.nodeRegistrations.create
+GET /v1/platform/nodeRegistrations/{node} platform.nodeRegistrations.get
+DELETE /v1/platform/nodeRegistrations/{node} platform.nodeRegistrations.delete
+GET /v1/platform/settings/tpm platform.tpmSettings.get
+PUT /v1/platform/settings/tpm platform.tpmSettings.update
+GET /v1/platform/settings/level platform.levelSettings.get
+PUT /v1/platform/settings/level platform.levelSettings.update
+GET /v1/platform/settings/boot platform.bootSettings.get
+PUT /v1/platform/settings/boot platform.bootSettings.update
+GET /v1/platform/settings/nodestreams platform.nodeStreamsSettings.get
+PUT /v1/platform/settings/nodestreams platform.nodeStreamsSettings.update
+GET /v1/platform/settings/newnodes platform.newNodesSettings.get
+PUT /v1/platform/settings/newnodes platform.newNodesSettings.update
+GET /v1/platform/settings/nodewrites platform.nodeWritesSettings.get
+PUT /v1/platform/settings/nodewrites platform.nodeWritesSettings.update
+GET /v1/platform/settings/images platform.imageSettings.get
+PUT /v1/platform/settings/images platform.imageSettings.update
+GET /v1/platform/backup platform.backup.download
+GET /v1/platform/adminKeys platform.adminKeys.list
+POST /v1/platform/adminKeys platform.adminKeys.create
+DELETE /v1/platform/adminKeys/{name} platform.adminKeys.delete
+GET /v1/platform/storagePools platform.storagePools.list
+POST /v1/platform/storagePools platform.storagePools.create
+GET /v1/platform/storagePools/{pool} platform.storagePools.get
+PATCH /v1/platform/storagePools/{pool} platform.storagePools.update
+DELETE /v1/platform/storagePools/{pool} platform.storagePools.delete
+GET /v1/platform/volumeTypes platform.volumeTypes.list
+POST /v1/platform/volumeTypes platform.volumeTypes.create
+GET /v1/platform/volumeTypes/{type} platform.volumeTypes.get
+PATCH /v1/platform/volumeTypes/{type} platform.volumeTypes.update
+DELETE /v1/platform/volumeTypes/{type} platform.volumeTypes.delete
+GET /v1/platform/hostNetworks platform.hostNetworks.list
+POST /v1/platform/hostNetworks platform.hostNetworks.create
+GET /v1/platform/hostNetworks/{network} platform.hostNetworks.get
+PATCH /v1/platform/hostNetworks/{network} platform.hostNetworks.update
+DELETE /v1/platform/hostNetworks/{network} platform.hostNetworks.delete
+GET /v1/platform/providerNetworks platform.providerNetworks.list
+POST /v1/platform/providerNetworks platform.providerNetworks.create
+GET /v1/platform/providerNetworks/{network} platform.providerNetworks.get
+PATCH /v1/platform/providerNetworks/{network} platform.providerNetworks.update
+DELETE /v1/platform/providerNetworks/{network} platform.providerNetworks.delete
+GET /v1/platform/images platform.images.list
+POST /v1/platform/images platform.images.create
+GET /v1/platform/images/{image} platform.images.get
+PATCH /v1/platform/images/{image} platform.images.update
+DELETE /v1/platform/images/{image} platform.images.delete
+GET /v1/platform/images/{image}/upload platform.images.upload
+PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.upload
+POST /v1/platform/images/{image}/upload:finish platform.images.upload
+";
+        let mut found = Vec::new();
+        for r in table().routes() {
+            let (verb, path) = (r.verb.method(), r.path);
+            match r.access {
+                Access::AnyCaller => found.push(format!("{verb} {path} any-caller")),
+                Access::Needs(needs) => {
+                    found.push(format!("{verb} {path} {}", needs.permission));
+                    for (suffix, permission) in needs.methods {
+                        found.push(format!("{verb} {path}{suffix} {permission}"));
+                    }
+                }
+            }
+        }
+        found.sort();
+        let mut known: Vec<_> = KNOWN.lines().collect();
+        known.sort_unstable();
+        assert_eq!(found, known);
+    }
+
     /// Where a request is served: here when this controller leads or the route is the version;
     /// else sent to the leader's API when its address is known, or "no leader" (also for a
     /// request that matched no route).

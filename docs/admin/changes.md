@@ -28,10 +28,13 @@ node; without them no update can be made.
 
 ## The log names the administrator key that changed a node
 
-- The API's log lines for a change of a node's target host version, for its role `compute` taken away or given back,
-  and for a role removal forced, withdrawn or forgotten say which administrator key made the change: `by_name=`, the
-  key's name in `torngat admin-key list`. Read them with `journalctl -u torngat-controller-serve` on the controller
-  that led at the time.
+- These log lines of the API say which administrator key made the change, `by_name=`, the key's name in
+  `torngat admin-key list`: a node's target host version, its roles (`roles changed`, with the roles before and after)
+  or its placement changed; its role `compute` taken away or given back; a role removal forced, withdrawn or
+  forgotten; and a node update that the server undid, whole or in part (`node update undone`, `node update partly
+  undone`). Read them with `journalctl -u torngat-controller-serve` on the controller that led at the time.
+- When the server undoes an update that changed `compute`, its line for `compute` put back has no `by_name=`; the
+  `node update undone` line after it has.
 
 ## The API and the endpoints run in a program of their own (breaking)
 

@@ -1,6 +1,6 @@
 //! Request handlers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
 
 use axum::Json;
@@ -832,24 +832,38 @@ pub async fn update_node(
         tracing::info!(node = %n, old = %text(old), new = %text(new),
             by_name = %by.name(), "host target changed");
     }
+    let before = before.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some(before) = &before
+        && before.roles != node.spec.roles
+    {
+        tracing::info!(node = %n, old = %role_names(&before.roles),
+            new = %role_names(&node.spec.roles), by_name = %by.name(), "roles changed");
+    }
     if let Some((node_placement, compute)) =
         placed.into_inner().unwrap_or_else(PoisonError::into_inner)
     {
         tracing::info!(node = %n, placement = node_placement.name(),
             compute = compute.map(Placement::name), by = %by.fingerprint(),
-            "placement changed");
+            by_name = %by.name(), "placement changed");
     }
     // The member record follows the roles written (and any written since).
-    let undo = before
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-        .map(|before| crate::members::Undo {
-            before,
-            generation: node.metadata.generation,
-        });
+    let undo = before.map(|before| crate::members::Undo {
+        before,
+        generation: node.metadata.generation,
+        by: by.name().clone(),
+    });
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     with_server_status(&st, &mut node, &members, &mut None).await?;
     Ok(Json(node))
+}
+
+/// `roles` for a log line: their names, `none` for no role.
+fn role_names(roles: &BTreeSet<Role>) -> String {
+    if roles.is_empty() {
+        return "none".into();
+    }
+    let names: Vec<_> = roles.iter().map(|r| r.name()).collect();
+    names.join(",")
 }
 
 /// The body of a node update, read as every update's (strict reader) once the forms of
@@ -922,7 +936,7 @@ pub(crate) struct ComputeChange {
     number: Option<u64>,
     away: bool,
     /// The administrator key whose request it is, for the log. `None`: the server undoes an update
-    /// it could not follow (`members::follow_roles`), whose own line named it.
+    /// it could not follow (`members::follow_roles`), and the line that says so names it.
     by: Option<Name>,
 }
 

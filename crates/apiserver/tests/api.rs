@@ -7175,48 +7175,187 @@ async fn host_target_and_role_changes_log_the_administrator_key_s_name() {
     tpm_required(&e.store, false).await;
     add_node(&e.store, "n1").await;
     member_candidate(&e.store, "n2", "file", "active", Some("10.0.0.5")).await;
+    member_candidate(&e.store, "n3", "file", "active", Some("10.0.0.6")).await;
     let gone = removed_standby(&e, "n2").await;
-    let node = "/v1/platform/nodes/n1";
-    let set = async |spec: Value| {
-        let (_, cur) = call(&e.app, "GET", node, None, true).await;
-        let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
-        call(&e.app, "PATCH", node, Some(body), true).await
-    };
     let post = async |uri: &str, body: Value| call(&e.app, "POST", uri, Some(body), true).await;
     const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
     const WITHDRAW: &str = "/v1/platform/nodes/n1:withdrawForce";
     let removal = json!({"role": "compute", "number": 1});
     let logs = LogCapture::start();
     for (s, v) in [
-        set(json!({"roles": ["compute"], "host_version": "2026.2.0"})).await,
-        set(json!({"roles": [], "host_version": "2026.2.0"})).await,
+        set_spec(
+            &e,
+            "n1",
+            json!({"roles": ["compute"], "host_version": "2026.2.0"}),
+        )
+        .await,
+        set_spec(&e, "n1", json!({"roles": [], "host_version": "2026.2.0"})).await,
         post(FORCE, removal.clone()).await,
         post(WITHDRAW, removal).await,
-        set(json!({"roles": ["compute"], "host_version": "2026.2.0"})).await,
+        set_spec(
+            &e,
+            "n1",
+            json!({"roles": ["compute"], "host_version": "2026.2.0"}),
+        )
+        .await,
         post("/v1/platform/members/n2:forget", json!({"member": gone})).await,
+        set_spec(
+            &e,
+            "n3",
+            json!({"roles": ["compute"], "placement": "ineligible"}),
+        )
+        .await,
+        set_spec(
+            &e,
+            "n3",
+            json!({"roles": ["compute", "standby-controller"], "placement": "ineligible"}),
+        )
+        .await,
     ] {
         assert_eq!(s, StatusCode::OK, "{v}");
     }
     let text = logs.text();
-    let mut unnamed = Vec::new();
-    for what in [
-        "host target changed",
-        "compute taken away",
-        "a force of the removal of compute was asked",
-        "the force of a removal of compute was withdrawn",
-        "compute given back",
-        "the wait for a removed member was ended",
+    assert_named(
+        &text,
+        &[
+            ("host target changed", 1),
+            ("compute taken away", 1),
+            ("a force of the removal of compute was asked", 1),
+            ("the force of a removal of compute was withdrawn", 1),
+            ("compute given back", 1),
+            ("the wait for a removed member was ended", 1),
+            ("placement changed", 1),
+            // `compute` taken away and given back, and the standby controller's role: not the
+            // updates that leave the roles as they are.
+            ("roles changed", 3),
+        ],
+    );
+    for (old, new) in [
+        ("compute", "none"),
+        ("none", "compute"),
+        ("compute", "compute,standby-controller"),
     ] {
-        let lines: Vec<_> = text.lines().filter(|l| l.contains(what)).collect();
-        assert_eq!(lines.len(), 1, "{what}: {text}");
-        if !lines[0].contains("by_name=test") {
-            unnamed.push(lines[0]);
-        }
-        if what == "host target changed" {
-            assert!(!lines[0].contains("sha256"), "{}", lines[0]);
-        }
+        let roles = format!("old={old} new={new} by_name=test");
+        assert_eq!(text.matches(&roles).count(), 1, "{roles}: {text}");
     }
-    assert!(unnamed.is_empty(), "no name: {unnamed:#?}");
+    let target = text.lines().find(|l| l.contains("host target changed"));
+    assert!(!target.unwrap().contains("sha256"), "{target:?}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// The log `text` holds each of `lines` as many times as given, each time with the name of the
+/// administrator key ([`testing::admin_key`]'s, `test`).
+fn assert_named(text: &str, lines: &[(&str, usize)]) {
+    let mut wrong = Vec::new();
+    for (what, times) in lines {
+        let found: Vec<_> = text.lines().filter(|l| l.contains(what)).collect();
+        if found.len() != *times {
+            wrong.push(format!("{what}: {} lines, not {times}", found.len()));
+        }
+        let unnamed = found.iter().filter(|l| !l.contains("by_name=test"));
+        wrong.extend(unnamed.map(|l| format!("no name: {l}")));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}\n{text}");
+}
+
+/// Updates node `n2` to `spec` and runs `meanwhile` once the update is written, before its member
+/// record follows the roles: at the request's second read of the node.
+async fn set_spec_and_meanwhile(
+    e: &Env,
+    spec: Value,
+    meanwhile: impl AsyncFnOnce(),
+) -> (StatusCode, Value) {
+    let uri = "/v1/platform/nodes/n2";
+    let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+    let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+    let key = torngat_store::Key::new("platform", ["nodes", "n2"]).unwrap();
+    let (first, go) = e.store.pause_next_get(key.clone());
+    let between = async {
+        first.await.unwrap();
+        let (second, go_on) = e.store.pause_next_get(key);
+        go.send(()).unwrap();
+        second.await.unwrap();
+        meanwhile().await;
+        go_on.send(()).unwrap();
+    };
+    // On this task, so that this thread's capture holds what the handler logs.
+    tokio::join!(call(&e.app, "PATCH", uri, Some(body), true), between).0
+}
+
+/// #174, first half: an update of a node that is undone, whole or in part, names the
+/// administrator key in the line that says so, as in the line of the change it undoes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undone_node_update_logs_the_administrator_key_s_name() {
+    use torngat_api::node::{MemberState, Role};
+    use torngat_members::removal;
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n2", "tpm", "active", Some("10.0.0.5")).await;
+    let boot = async |signers: Vec<String>| {
+        let v = json!({"version": 1, "required": false,
+            "pk": signers, "kek": signers, "db": signers, "boot": signers});
+        let (ns, path) = torngat_pki::BOOT_POLICY_KEY;
+        let key = torngat_store::Key::new(ns, path).unwrap();
+        let v = serde_json::to_vec(&v).unwrap();
+        let any = torngat_store::Precondition::None;
+        e.store.put(key, v, any).await.unwrap();
+    };
+    boot(vec!["ab".repeat(32)]).await;
+    let both = ["compute", "standby-controller"];
+    let (s, v) = set_spec(&e, "n2", json!({"roles": both})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, _) = record_of(&e.store, "n2").await.unwrap();
+    let to = async |from, to| {
+        let now = time::OffsetDateTime::now_utc();
+        torngat_members::set_state(&e.store, id, &[from], to, now)
+            .await
+            .unwrap();
+    };
+    let (adding, learner) = (MemberState::Adding, MemberState::Learner);
+    let logs = LogCapture::start();
+    let refused = |(s, v): (StatusCode, Value), why: &str| {
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{s} {v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why), "{message}");
+    };
+
+    // The record leaves `adding` before it takes the address asked for.
+    let spec = json!({"roles": both, "peer_address": "10.0.0.6:7445"});
+    let answer = set_spec_and_meanwhile(&e, spec, async || to(adding, learner).await).await;
+    refused(answer, "nothing of this update");
+
+    // A controller's checks no longer pass when the record is to become a controller's.
+    let spec = json!({"roles": ["compute", "controller"]});
+    let answer = set_spec_and_meanwhile(&e, spec, async || boot(vec![]).await).await;
+    refused(answer, "cannot be made a controller now");
+
+    // The address again, and `compute` taken away in the same update, its removal forced since.
+    to(learner, adding).await;
+    let spec = json!({"roles": ["standby-controller"], "peer_address": "10.0.0.6:7445"});
+    let answer = set_spec_and_meanwhile(&e, spec, async || {
+        let n2 = torngat_api::Name::new("n2").unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        removal::change(&e.store, &n2, Role::Compute, |l| {
+            l?.with_force(now, None, time::Duration::hours(1))
+        })
+        .await
+        .unwrap();
+        to(adding, learner).await;
+    })
+    .await;
+    refused(answer, "withdraw the force first");
+    assert_named(
+        &logs.text(),
+        &[
+            ("node update undone: its peer address was not applied", 1),
+            (
+                "node update undone: the node cannot be made a controller now",
+                1,
+            ),
+            ("node update partly undone", 1),
+        ],
+    );
     e.store.shutdown().await.unwrap();
 }
 

@@ -299,7 +299,7 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    that the leader's address is not known or that there is none (a leader known whose address
 ///    this replica does not hold, or a member without the services that takes itself for the
 ///    leader), or answered its version, against this replica's own copy
-///    ([`crate::admin_keys::KeyCache::name_here`]). A member without the controller's services
+///    ([`crate::admin_keys::KeyCache::held_here`]). A member without the controller's services
 ///    ([`crate::Runs::NoServices`]) serves nothing but its version and checks every key from its
 ///    own copy, whatever it takes itself for ([`routes::place_on`], [`key_check_on`]). A copy
 ///    checks a key only while it follows the leader closely (the follower half of
@@ -437,7 +437,7 @@ async fn authenticate(
         Some(fingerprint) => {
             let named = match check {
                 KeyCheck::Current => state.admin_keys.name_of(&state.seam, &fingerprint).await,
-                KeyCheck::ThisCopy => state.admin_keys.name_here(&state.seam, &fingerprint).await,
+                KeyCheck::ThisCopy => state.admin_keys.held_here(&state.seam, &fingerprint).await,
             };
             match named.map_err(unchecked) {
                 Ok(Some(name)) => return Ok(Principal::AdminKey { name, fingerprint }),
@@ -597,7 +597,7 @@ fn drain(body: axum::body::Body) {
 enum KeyCheck {
     /// Against the store now ([`crate::admin_keys::KeyCache::name_of`]).
     Current,
-    /// Against this replica's applied copy ([`crate::admin_keys::KeyCache::name_here`]).
+    /// Against this replica's applied copy ([`crate::admin_keys::KeyCache::held_here`]).
     ThisCopy,
 }
 
