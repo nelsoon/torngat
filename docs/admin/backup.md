@@ -187,6 +187,8 @@ The cluster is then as it was at the backup:
   Use the latest backup.
 - Volumes made since then are unknown, and their keys are gone: their data is lost. So is that of a volume which was made
   before the backup and first used after it: it is still listed, but with an error, as its disk does not open.
+  If an instance that uses such a volume still runs after the restore, copy its data off before the instance stops: the
+  disk is open until then, and never again.
 - A node that joined since then must join again: on it, stop `torngatd`, remove `node.json` and `identity` from
   `/var/lib/torngat`, and use a new token. One that was removed since then is accepted again. A node that was
   [registered in advance](nodes.md#register-a-node-in-advance) and joined since then comes back as a registration, so
