@@ -1,5 +1,6 @@
 //! The API boundary (`docs/SECURITY-NOTES.md`, **apiserver**): what a client may not set is
-//! ignored, and every `validate()` runs, for every kind a client creates or changes.
+//! ignored, and every `validate()` runs, for every kind of object with a spec that a client creates
+//! or changes; and for the requests that carry no such object.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -90,7 +91,7 @@ macro_rules! refusal {
     };
 }
 
-/// One kind of object a client creates or changes.
+/// One kind of object, with metadata, a spec and a status, that a client creates or changes.
 struct Kind {
     /// Its collection, and the query parameter that names a new object. `None`: not created
     /// through the API (a node).
@@ -302,7 +303,8 @@ fn refused(what: &str, (s, v): &(StatusCode, Value)) -> String {
 }
 
 /// A spec that deserializes and that its `validate()` refuses, and labels the metadata's refuses,
-/// are refused at the create and at the update, for every kind, and nothing is written.
+/// are refused at the create and at the update, for every kind, and nothing is written. (A
+/// network's update is refused because its spec never changes.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_validate_runs_at_the_create_and_at_the_update() {
     let e = env().await;
@@ -326,9 +328,16 @@ async fn every_validate_runs_at_the_create_and_at_the_update() {
         }
         let before = call(&e.app, Method::GET, &k.one, None).await;
         assert_eq!(before.0, StatusCode::OK, "{}: {}", k.one, before.1);
-        for b in [json!({"spec": k.bad}), json!({"labels": bad_labels})] {
-            refused(&k.one, &call(&e.app, Method::PATCH, &k.one, Some(&b)).await);
-        }
+        let update = async |b: Value| call(&e.app, Method::PATCH, &k.one, Some(&b)).await;
+        let said = refused(&k.one, &update(json!({"spec": k.bad})).await);
+        // A network's spec never changes: any other one is refused for that, `validate()` not run.
+        let why = if k.one == format!("{PROJECT}/networks/lan") {
+            network::NetworkError::Immutable.to_string()
+        } else {
+            why
+        };
+        assert!(said.contains(&why), "{}: {said:?}, not {why:?}", k.one);
+        refused(&k.one, &update(json!({"labels": bad_labels})).await);
         let after = call(&e.app, Method::GET, &k.one, None).await;
         assert_eq!(after, before, "a refused update changed it");
     }
@@ -400,7 +409,10 @@ async fn every_validate_runs_on_the_other_requests() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The kinds above are all of them: every route that creates or changes an object.
+/// The kinds above are all of them: every route that changes an object (`PATCH`), and every
+/// collection a client creates one in. Not among them, as they take no object with metadata, a spec
+/// and a status: node registrations, administrator keys, join tokens and the settings (`PUT`);
+/// those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
 #[test]
 fn the_kinds_checked_are_every_kind_a_client_writes() {
     let kinds = kinds();
@@ -433,6 +445,49 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
     }
 }
 
+/// The lines of `text` but those of its test modules: from a `mod` marked `#[cfg(test)]` to the `}`
+/// at column 0 that closes it, under rustfmt. A test item of another form is kept, so that no code
+/// is ever left out with it.
+fn without_test_modules(text: &str) -> Vec<&str> {
+    let (mut kept, mut marked, mut skipped) = (Vec::new(), false, false);
+    for line in text.lines() {
+        if skipped {
+            skipped = line != "}";
+            continue;
+        }
+        let module = line.starts_with("mod ") || line.starts_with("pub(crate) mod ");
+        skipped = marked && module && line.ends_with('{');
+        if !skipped {
+            kept.push(line);
+        }
+        marked = line == "#[cfg(test)]";
+    }
+    kept
+}
+
+#[test]
+fn the_scan_leaves_out_test_modules_only() {
+    let text = "a\n#[cfg(test)]\nmod testdisk;\nb {\n    #[cfg(test)]\n    c: D,\n}\n\
+                #[cfg(test)]\nmod tests {\n    fn t() {\n    }\n}\ne\n";
+    let kept: Vec<&str> = without_test_modules(text)
+        .into_iter()
+        .map(str::trim)
+        .collect();
+    let mark = "#[cfg(test)]";
+    let want = [
+        "a",
+        mark,
+        "mod testdisk;",
+        "b {",
+        mark,
+        "c: D,",
+        "}",
+        mark,
+        "e",
+    ];
+    assert_eq!(kept, want);
+}
+
 /// A source check: the router is served over TLS streams alone. In the code of every crate it is
 /// mounted only by the API crate's two serving functions, which take nothing but TLS streams, and
 /// HTTP is served in two files: theirs, and the node's metadata service, which is not the API.
@@ -460,9 +515,8 @@ fn the_api_is_served_only_over_tls() {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let code = &text[..text.find("#[cfg(test)]\nmod ").unwrap_or(text.len())];
             let file = path.strip_prefix(crates).unwrap().display().to_string();
-            for line in code.lines().map(str::trim) {
+            for line in without_test_modules(&text).into_iter().map(str::trim) {
                 let has = |what: &str| line.contains(what) && !line.starts_with("//");
                 if has("router(") && !line.starts_with("pub fn router(") {
                     mounts.push(format!("{file}: {line}"));

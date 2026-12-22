@@ -20,6 +20,7 @@ use torngat_api::node::NodeStatus;
 use torngat_api::storage::{StoragePool, Volume};
 use torngat_controller::keys;
 use torngat_proto::API_VERSION;
+use torngat_proto::storage::v1::{PoolHealth, Scan, pool_health, scan};
 use torngat_proto::v1::{ImageReport, InstanceReport, PoolReport, RegisterRequest, VolumeReport};
 use torngat_store::{Key, Precondition, Prefix};
 use uuid::Uuid;
@@ -30,6 +31,10 @@ const VOLUME: Uuid = Uuid::from_u128(2);
 const INSTANCE: Uuid = Uuid::from_u128(3);
 const IMAGE: Uuid = Uuid::from_u128(4);
 const NETWORK: Uuid = Uuid::from_u128(5);
+/// A volume no report names: its space in the pool is not another volume's to give back.
+const OTHER: Uuid = Uuid::from_u128(6);
+/// A pool that holds nothing.
+const IDLE: Uuid = Uuid::from_u128(7);
 const LIE: Uuid = Uuid::from_u128(0xf0f0);
 const LIE_TIME: &str = "2001-02-03T04:05:06Z";
 
@@ -45,6 +50,15 @@ async fn put<T: Serialize + DeserializeOwned>(e: &Env, key: Key, v: Value) {
     let object: T = serde_json::from_value(v).unwrap();
     let bytes = serde_json::to_vec(&object).unwrap();
     e.store.put(key, bytes, Precondition::None).await.unwrap();
+}
+
+/// The object of kind `T` at `key`, marked deleted as the API does, and changed by `f`.
+async fn delete<T: Serialize + DeserializeOwned>(e: &Env, key: Key, f: impl FnOnce(&mut Value)) {
+    let stored = e.store.get(&key).await.unwrap().unwrap();
+    let mut v: Value = serde_json::from_slice(&stored.value).unwrap();
+    v["metadata"]["delete_time"] = json!(LIE_TIME);
+    f(&mut v);
+    put::<T>(e, key, v).await;
 }
 
 /// Every value of the store's object keyspaces, one entry a leaf: `<key>:<path in the value>`.
@@ -177,7 +191,9 @@ async fn a_registration_changes_only_what_a_node_reports_of_itself() {
 /// The four reports on objects, every field of each set (a field added does not compile here until
 /// it is given a value, and what it changes a place in the list): what a node was given (its
 /// instances, a pool's reservations, a volume's pool and size, a network's addresses) stays as the
-/// controller wrote it. And a text or a word no node may send refuses the report whole.
+/// controller wrote it. A text or a word no node may send refuses the report whole. What ends
+/// something (a pool released, a volume deleted, an image done) is refused while the controller
+/// did not order it or does not see it; a volume it deletes gives back its own space and no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
     let e = env_with(Vec::new(), false, false).await;
@@ -190,7 +206,15 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
         keys::storage_pool(&n("data")).unwrap(),
         json!({"metadata": meta("data", &Scope::Platform, POOL),
                "spec": {"node": "n1", "driver": "lvm", "source": "data"},
-               "status": {"claimed": true, "node_uid": on, "reservations": {VOLUME.to_string(): 10 * GIB}}}),
+               "status": {"claimed": true, "node_uid": on, "reservations": {VOLUME.to_string(): 10 * GIB, OTHER.to_string(): GIB}}}),
+    )
+    .await;
+    put::<StoragePool>(
+        &e,
+        keys::storage_pool(&n("idle")).unwrap(),
+        json!({"metadata": meta("idle", &Scope::Platform, IDLE),
+               "spec": {"node": "n1", "driver": "lvm", "source": "idle"},
+               "status": {"claimed": true, "node_uid": on}}),
     )
     .await;
     put::<Volume>(
@@ -249,7 +273,19 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
         checksums: true,
         message: "said".into(),
         released: false,
-        health: None,
+        health: Some(PoolHealth {
+            state: pool_health::State::Degraded.into(),
+            read_errors: 3,
+            write_errors: 4,
+            checksum_errors: 5,
+            scan: Some(Scan {
+                kind: scan::Kind::Scrub.into(),
+                percent: 50,
+            }),
+            last_scrub_end: 1_000_000_000,
+            last_scrub_errors: 6,
+            message: "said".into(),
+        }),
     };
     let volume = VolumeReport {
         org: "acme".into(),
@@ -326,9 +362,9 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
     assert_eq!(changed(&before, &leaves(&e).await), BTreeSet::new());
 
     c.report_instance(instance).await.unwrap();
-    c.report_pool(pool).await.unwrap();
-    c.report_volume(volume).await.unwrap();
-    c.report_image(image).await.unwrap();
+    c.report_pool(pool.clone()).await.unwrap();
+    c.report_volume(volume.clone()).await.unwrap();
+    c.report_image(image.clone()).await.unwrap();
     let after = leaves(&e).await;
     assert_eq!(
         changed(&before, &after),
@@ -346,6 +382,15 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
             "platform/data:.status.capabilities.checksums",
             "platform/data:.status.capabilities.snapshots",
             "platform/data:.status.capacity_bytes",
+            "platform/data:.status.health.checksum_errors",
+            "platform/data:.status.health.last_scrub_errors",
+            "platform/data:.status.health.last_scrub_time",
+            "platform/data:.status.health.message",
+            "platform/data:.status.health.read_errors",
+            "platform/data:.status.health.scan.kind",
+            "platform/data:.status.health.scan.percent",
+            "platform/data:.status.health.state",
+            "platform/data:.status.health.write_errors",
             "platform/data:.status.message",
             "platform/data:.status.ready",
             "storage/vol:.status.format_started",
@@ -359,5 +404,68 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
     // Never past what the controller gave.
     assert_eq!(after["compute/vm:.status.observed_generation"], json!(1));
     assert_eq!(after["storage/vol:.status.size_bytes"], json!(10 * GIB));
+
+    // Nothing is being deleted, and the image's volume is not there.
+    let released = PoolReport {
+        released: true,
+        ..pool
+    };
+    let deleted = VolumeReport {
+        deleted: true,
+        ..volume
+    };
+    let done = ImageReport {
+        done: true,
+        ..image.clone()
+    };
+    let failed = ImageReport {
+        failed: true,
+        ..image
+    };
+    let both = ImageReport {
+        failed: true,
+        ..done.clone()
+    };
+    let code = |r: Result<_, tonic::Status>| r.map(|_| ()).unwrap_err().code();
+    let not_now = tonic::Code::FailedPrecondition;
+    let idle = PoolReport {
+        name: "idle".into(),
+        uid: IDLE.to_string(),
+        ..released.clone()
+    };
+    assert_eq!(code(c.report_pool(idle).await), not_now);
+    assert_eq!(code(c.report_volume(deleted.clone()).await), not_now);
+    assert_eq!(code(c.report_image(done).await), not_now);
+    let invalid = tonic::Code::InvalidArgument;
+    assert_eq!(code(c.report_image(both).await), invalid);
+    assert_eq!(leaves(&e).await, after);
+    // An import that failed is the node's to say: its phase, and nothing else.
+    c.report_image(failed).await.unwrap();
+    assert_eq!(
+        changed(&after, &leaves(&e).await),
+        paths(&[
+            "images/img:.status.phase",
+            "images/img:.status.progress_time"
+        ])
+    );
+
+    // Both deleted by the controller: the pool is not released while it holds something, and the
+    // volume gives back its own reservation, not the other.
+    delete::<StoragePool>(&e, keys::storage_pool(&n("data")).unwrap(), |_| {}).await;
+    delete::<Volume>(&e, keys::volume(&p, &n("vol")).unwrap(), |v| {
+        v["status"]["phase"] = json!("deleting");
+    })
+    .await;
+    let before = leaves(&e).await;
+    assert_eq!(code(c.report_pool(released.clone()).await), not_now);
+    assert_eq!(leaves(&e).await, before);
+    c.report_volume(deleted).await.unwrap();
+    let elsewhere: BTreeSet<String> = changed(&before, &leaves(&e).await)
+        .into_iter()
+        .filter(|l| !l.starts_with("storage/vol:"))
+        .collect();
+    let its_own = format!("platform/data:.status.reservations.{VOLUME}");
+    assert_eq!(elsewhere, paths(&[&its_own]));
+    assert_eq!(code(c.report_pool(released).await), not_now);
     e.store.shutdown().await.unwrap();
 }
