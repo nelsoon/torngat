@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
-use torngat_api::{compute, image, network, node, storage};
+use torngat_api::{compute, image, network, node, storage, tenancy};
 use torngat_apiserver::{router, routes, testing};
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
@@ -128,6 +128,26 @@ fn kinds() -> Vec<Kind> {
                                   "checksum": {"sha256": "a".repeat(64)}},
                        "volume_type": "fast"});
     vec![
+        Kind {
+            // Created in the platform's collection, read and changed at its own path.
+            one: "/v1/orgs/acme".into(),
+            ..kind(
+                "/v1/platform/organizations".into(),
+                "organization_id",
+                "acme",
+                json!({"display_name": "Acme"}),
+                ("description", json!("a\nb")),
+                refusal!(tenancy::OrganizationSpec),
+            )
+        },
+        kind(
+            "/v1/orgs/acme/projects".into(),
+            "project_id",
+            "web",
+            json!({"display_name": "Web"}),
+            ("description", json!("a\nb")),
+            refusal!(tenancy::ProjectSpec),
+        ),
         kind(
             "/v1/platform/nodes".into(),
             "",
@@ -521,7 +541,8 @@ fn the_api_is_served_only_over_tls() {
             let file = path.strip_prefix(crates).unwrap().display().to_string();
             for line in without_test_modules(&text).into_iter().map(str::trim) {
                 let has = |what: &str| line.contains(what) && !line.starts_with("//");
-                if has("router(") && !line.starts_with("pub fn router(") {
+                let mounted = has("router(") || has("router_with(");
+                if mounted && !line.contains("fn router") {
                     mounts.push(format!("{file}: {line}"));
                 }
                 if has("serve_connection") || has("axum::serve") {
@@ -534,6 +555,7 @@ fn the_api_is_served_only_over_tls() {
     assert_eq!(
         mounts,
         [
+            "apiserver/src/lib.rs: router_with(state, Arc::new(AllowEvery))",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, (stop, grace)).await",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, never).await",
         ]
