@@ -147,6 +147,10 @@ pub struct Needs {
 pub enum ScopeFrom {
     /// Nowhere: the platform.
     Platform,
+    /// `{org}`.
+    Organization,
+    /// `{org}` and `{folder}`.
+    Folder,
     /// `{org}` and `{project}`.
     Project,
     /// In the record of the operation `{id}`, not in the path ([`Scope::Operation`]).
@@ -188,26 +192,33 @@ impl Needs {
     /// handler gets them) needs, and on what. `None`: the path lacks a parameter its scope is read
     /// from, which no route of the table does (`every_route_names_its_permission`).
     pub(crate) fn of<'a>(&self, params: &'a [(String, String)]) -> Option<(Permission, Scope<'a>)> {
+        // A custom method's suffix is in the last parameter, and no part of the name before it.
+        let method = params.last().and_then(|(_, last)| {
+            let mut methods = self.methods.iter();
+            methods.find_map(|(suffix, p)| Some((last.strip_suffix(suffix)?, *p)))
+        });
         let param = |name: &str| {
-            let found = params.iter().find(|(n, _)| n == name);
-            found.map(|(_, value)| value.as_str())
+            let mut named = params.iter().enumerate();
+            let (at, (_, value)) = named.find(|(_, (n, _))| n == name)?;
+            match method {
+                Some((cut, _)) if at + 1 == params.len() => Some(cut),
+                _ => Some(value.as_str()),
+            }
         };
         let scope = match self.scope {
             ScopeFrom::Platform => Scope::Platform,
+            ScopeFrom::Organization => Scope::Organization { org: param("org")? },
+            ScopeFrom::Folder => Scope::Folder {
+                org: param("org")?,
+                folder: param("folder")?,
+            },
             ScopeFrom::Project => Scope::Project {
                 org: param("org")?,
                 project: param("project")?,
             },
             ScopeFrom::Operation => Scope::Operation { id: param("id")? },
         };
-        let method = params.last().and_then(|(_, last)| {
-            let found = self
-                .methods
-                .iter()
-                .find(|(suffix, _)| last.ends_with(suffix));
-            found.map(|(_, permission)| *permission)
-        });
-        Some((method.unwrap_or(self.permission), scope))
+        Some((method.map_or(self.permission, |(_, p)| p), scope))
     }
 }
 
@@ -222,8 +233,8 @@ pub struct Route {
 }
 
 impl Route {
-    /// Who may call it: a project's routes take a tenant's token too (from R3), the platform's
-    /// and the version the administrator's key only.
+    /// Who may call it: a project's routes take a tenant's token too (from R3), every other (an
+    /// organization's and a folder's too, for now) the administrator's key only.
     pub fn credential(&self) -> Credential {
         match self.access {
             Access::Needs(Needs {
@@ -1258,6 +1269,83 @@ mod tests {
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
         let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
+    }
+
+    /// A custom method's suffix is in the path's last parameter, which can be the one its scope is
+    /// read from: the scope is the object's, never one named with the suffix, and the permission is
+    /// the method's. Only the last parameter is cut, once, and only a method of the route: anything
+    /// else stays in the name, for the handler to refuse.
+    #[test]
+    fn a_custom_method_is_not_part_of_its_scope() {
+        const GET: Permission = Permission::ComputeInstancesGet;
+        const MOVE: Permission = Permission::ComputeInstancesUpdate;
+        let of = |scope, path: &[(&str, &str)]| {
+            let needs = Needs {
+                scope,
+                permission: GET,
+                methods: &[(":move", MOVE)],
+            };
+            let params: Vec<_> = path
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            needs.of(&params).map(|(p, s)| (p, s.to_string()))
+        };
+        use ScopeFrom::{Folder, Operation, Organization, Project};
+        for (scope, last, permission, want) in [
+            (Organization, ("org", "acme"), GET, "orgs/acme"),
+            (Organization, ("org", "acme:move"), MOVE, "orgs/acme"),
+            (
+                Folder,
+                ("folder", "eng:move"),
+                MOVE,
+                "orgs/acme/folders/eng",
+            ),
+            (Project, ("project", "web"), GET, "orgs/acme/projects/web"),
+            (
+                Project,
+                ("project", "web:move"),
+                MOVE,
+                "orgs/acme/projects/web",
+            ),
+            (
+                Project,
+                ("project", "web:other"),
+                GET,
+                "orgs/acme/projects/web:other",
+            ),
+            (
+                Project,
+                ("project", "web:move:move"),
+                MOVE,
+                "orgs/acme/projects/web:move",
+            ),
+            (Operation, ("id", "7:move"), MOVE, "operations/7"),
+        ] {
+            let path = [("org", "acme"), last];
+            let path = if last.0 == "org" {
+                &path[1..]
+            } else {
+                &path[..]
+            };
+            assert_eq!(
+                of(scope, path),
+                Some((permission, want.to_owned())),
+                "{path:?}"
+            );
+        }
+        // The scope is read from a parameter before the last: it is not cut.
+        let path = [
+            ("org", "acme"),
+            ("project", "web:move"),
+            ("instance", "vm:move"),
+        ];
+        let want = "orgs/acme/projects/web:move".to_owned();
+        assert_eq!(of(Project, &path), Some((MOVE, want)));
+        // A path without the parameters its scope is read from gives no scope.
+        assert_eq!(of(Organization, &[("folder", "eng")]), None);
+        assert_eq!(of(Folder, &[("org", "acme")]), None);
+        assert_eq!(of(Folder, &[("folder", "eng")]), None);
     }
 
     /// The routes and what each asks, all of them: the method, the path (a custom method's own

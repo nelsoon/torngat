@@ -176,6 +176,7 @@ async fn create(
         done: false,
         error: None,
         message: None,
+        project_uid: None,
     };
 
     // Idempotency (AIP-155): claim the request_id *before* creating anything, so concurrent or
@@ -584,6 +585,7 @@ pub async fn delete_instance(
                 done: true,
                 error: None,
                 message: None,
+                project_uid: None,
             };
             put_op_if_absent(&st, &op).await?;
             return Ok(Json(op));
@@ -612,6 +614,7 @@ async fn deleting(st: &AppState, inst: &Instance, target: String) -> Result<Oper
         done: false,
         error: None,
         message: inst.status.node.as_ref().map(|_| WAITING.to_owned()),
+        project_uid: None,
     };
     put_op_if_absent(st, &op).await?;
     get_op(st, id).await
@@ -628,6 +631,7 @@ async fn cancel(st: &AppState, id: Uuid, target: &str) -> Result<(), ApiError> {
             message: "the instance was deleted".into(),
         }),
         message: None,
+        project_uid: None,
     };
     let k = op_key(id)?;
     // Never overwrite an operation that already finished.

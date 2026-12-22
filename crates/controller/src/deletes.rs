@@ -122,6 +122,7 @@ async fn finish_one(
             done: true,
             error: None,
             message: None,
+            project_uid: None,
         };
         if !ops::finish(seam, op).await? {
             return Ok(false);
@@ -449,6 +450,7 @@ mod tests {
             done,
             error: None,
             message: None,
+            project_uid: None,
         };
         store
             .put(
