@@ -22,6 +22,29 @@ use super::*;
 pub(crate) mod members;
 mod scheduling;
 
+/// Where an operation is stored, a format at rest: under its project's names, or the platform. Its
+/// key is `ops/operations/` and its resource name without the kind.
+#[test]
+fn the_operation_keys_known_answer() {
+    let id: Uuid = "0193B2A4-5C6D-7E8F-9A0B-1C2D3E4F5A6B".parse().unwrap();
+    let web = Scope::Project {
+        org: Name::new("acme").unwrap(),
+        project: Name::new("web").unwrap(),
+    };
+    for (scope, key) in [
+        (
+            web,
+            "ops/operations/orgs/acme/projects/web/0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b",
+        ),
+        (
+            Scope::Platform,
+            "ops/operations/platform/0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b",
+        ),
+    ] {
+        assert_eq!(operation_key(&scope, id).unwrap().as_str(), key);
+    }
+}
+
 /// Whether `text` names `word` as a whole word (not a part of a longer name).
 pub(crate) fn names(text: &str, word: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_';

@@ -2,17 +2,15 @@
 //!
 //! The API marks an instance it deletes (`metadata.delete_time`, and a new generation); the
 //! instance stays in its node's wanted set, with its addresses and volumes, and its node stops it
-//! and reports it `stopped` at that generation. This pass removes it then, and only then: its
-//! operation done first, then the object, with a compare-and-swap on the revision whose status it
-//! read. A done operation is the decision: a pass that stopped between the two writes (a crash, a
-//! lost race, a store error) leaves the object to a later pass, which removes it whatever its
-//! status says by then, so a done operation ends with the object gone. An instance whose boot
-//! volume does not decode stays, its operation not done: that volume is read before both writes
-//! (#602). Only one that stops decoding between them leaves a done operation with its object,
-//! until it can be read again. Once the object is gone, the interface pass releases its addresses
-//! and the disks pass its volumes (its boot disk as the write that removed the object settled it,
-//! from the instance's `boot_disk.keep`: `torngat_seam::remove_instance`), as for any instance that
-//! is gone, and the node gets the instance's `Remove` (`crate::node_index`).
+//! and reports it `stopped` at that generation. This pass removes it then, and only then: the
+//! object gone and its operation done are one write, on the condition that both are as read. As
+//! a safeguard, an operation found done counts as a decision too, and the object goes whatever its
+//! status says: no known version leaves one with its object. An instance whose boot volume does not decode stays, its
+//! operation not done (#602); an operation that does not decode is made again, done, and holds up
+//! nothing. Once the object is gone, the interface pass releases its addresses and the disks pass
+//! its volumes (its boot disk as the write that removed the object settled it, from the instance's
+//! `boot_disk.keep`: `torngat_seam::remove_instance`), as for any instance that is gone, and the
+//! node gets the instance's `Remove` (`crate::node_index`).
 //!
 //! What finishes a delete is the instance's own status, which only its node writes
 //! (`ReportInstance`, refused from any other node): a report from before the delete is at an older
@@ -23,7 +21,6 @@
 //! finishes what the last one did not.
 
 use torngat_api::compute::{Instance, InstancePhase};
-use torngat_api::operation::Operation;
 use torngat_seam::Seam;
 use torngat_store::StoreError;
 
@@ -49,7 +46,7 @@ fn confirmed(i: &Instance, nodes: &NodeUids) -> bool {
 }
 
 /// One pass. Returns how many instances it removed. Each instance on its own: one whose step
-/// fails (its operation record does not decode, a store error) is tried again at the next pass,
+/// fails (its boot volume does not decode, a store error) is tried again at the next pass,
 /// and does not hold back the others' deletes; the failures are logged once per pass.
 pub async fn finish_deletes_once(s: &Sched) -> Result<usize, ScheduleError> {
     finish_deletes_then(&s.seam, async {}).await
@@ -98,10 +95,9 @@ async fn finish_deletes_then(
     Ok(removed)
 }
 
-/// Removes `inst` (read at `revision`) if its delete is decided: confirmed by its
-/// node, or its operation already done, which only this pass writes, after a confirmation (a
-/// pass that wrote it may have stopped before the removal). The operation is done first: once the
-/// object is gone, it is done; until then, a later pass removes the object. Whether it removed it.
+/// Removes `inst` (read at `revision`) if its delete is decided: confirmed by its node, or, a
+/// safeguard, its operation found done, which only the write of the removal makes so. The operation
+/// is done in the same write. Whether it removed it.
 async fn finish_one(
     seam: &Seam,
     revision: u64,
@@ -111,29 +107,20 @@ async fn finish_one(
     let op = inst.status.pending_operation;
     let decided = confirmed(inst, nodes)
         || match op {
-            Some(id) => ops::is_done(seam, id).await?,
+            Some(id) => ops::is_done(seam, &inst.metadata.scope, id).await?,
             None => false,
         };
     if !decided {
         return Ok(false);
     }
-    let finish = async {
-        let Some(id) = op else { return Ok(()) };
-        let op = Operation {
-            id,
-            target: ops::target(inst),
-            done: true,
-            error: None,
-            message: None,
-            project_uid: None,
+    let with = async {
+        let done = match op {
+            Some(id) => ops::finish(seam, inst, id).await?,
+            None => None,
         };
-        if ops::finish(seam, op).await? {
-            Ok(())
-        } else {
-            Err(StoreError::PreconditionFailed { current: None }.into())
-        }
+        Ok(done.into_iter().unzip())
     };
-    match torngat_seam::remove_instance(seam, inst, revision, finish).await {
+    match torngat_seam::remove_instance(seam, inst, revision, with).await {
         Ok(_) => Ok(true),
         // It, its boot volume or its operation changed since it was read: the next pass looks
         // again.
@@ -150,13 +137,16 @@ mod tests {
 
     use serde_json::{Value, json};
     use tempfile::TempDir;
+    use time::OffsetDateTime;
+    use torngat_api::Name;
+    use torngat_api::operation::Operation;
     use torngat_store::testnet::TestNet;
     use torngat_store::{Precondition, Store, default_config};
     use uuid::Uuid;
 
     use super::*;
     use crate::Controller;
-    use crate::node_index::tests::{ikey, instance, store};
+    use crate::node_index::tests::{ikey, instance, okey, projects, store};
 
     fn ctl(store: &Store) -> Controller {
         Controller::new(
@@ -194,7 +184,7 @@ mod tests {
     }
 
     async fn op_done(store: &Store, op: Uuid) -> bool {
-        match store.get(&keys::operation(op).unwrap()).await.unwrap() {
+        match store.get(&okey(op)).await.unwrap() {
             Some(v) => serde_json::from_slice::<Operation>(&v.value).unwrap().done,
             None => false,
         }
@@ -398,27 +388,28 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
-    /// One delete that cannot be finished (its operation record does not decode) does not hold
-    /// back another's: the pass goes on, and tries it again later.
+    /// One delete that cannot be finished (its boot volume does not decode) does not hold back
+    /// another's: the pass goes on, and tries it again later.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_that_fails_does_not_hold_back_the_others() {
         let (_dir, store) = store().await;
         let ctl = ctl(&store);
         let (bad, good) = (Uuid::now_v7(), Uuid::now_v7());
+        let boot = Name::new("a-boot").unwrap();
+        let boot = keys::volume(&projects()[0], &boot).unwrap();
         store
-            .put(
-                keys::operation(bad).unwrap(),
-                b"not an operation".to_vec(),
-                Precondition::None,
-            )
+            .put(boot, b"not a volume".to_vec(), Precondition::None)
             .await
             .unwrap();
         // `a` is read before `b`.
         for (name, op) in [("a", bad), ("b", good)] {
+            let inst = deleting(name, Some("n1"), "stopped", 2, op);
+            let mut inst: Value = serde_json::from_slice(&inst).unwrap();
+            inst["spec"]["boot_disk"] = json!({"volume_type": "fast", "size_gib": 1});
             store
                 .put(
                     ikey(name),
-                    deleting(name, Some("n1"), "stopped", 2, op),
+                    serde_json::to_vec(&inst).unwrap(),
                     Precondition::None,
                 )
                 .await
@@ -431,8 +422,41 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
-    /// A pass that wrote the operation done and stopped before the removal (a crash, a lost race):
-    /// the next pass removes the object, also if its status no longer says `stopped` by then, so
+    /// The object gone and its operation done are one write, whatever the operation's record is:
+    /// pending, missing, or one that does not decode, which is made again and does not keep its
+    /// instance `deleting`. While the delete is not confirmed, none of them is taken for done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_and_its_operation_are_one_write() {
+        for record in ["pending", "missing", "corrupt"] {
+            let (_dir, store) = store().await;
+            n1(&store).await;
+            let ctl = ctl(&store);
+            let op = Uuid::now_v7();
+            let target = "orgs/acme/projects/web/instances/a".into();
+            let now = OffsetDateTime::now_utc();
+            let pending = Operation::in_project(&projects()[0], None, op, target, now);
+            let put = async |k, v: Vec<u8>| store.put(k, v, Precondition::None).await.unwrap();
+            match record {
+                "pending" => _ = put(okey(op), serde_json::to_vec(&pending).unwrap()).await,
+                "corrupt" => _ = put(okey(op), b"not an operation".to_vec()).await,
+                _ => {}
+            }
+            let marked = |phase, observed| deleting("a", Some("n1"), phase, observed, op);
+            put(ikey("a"), marked("running", 1)).await;
+            assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
+            assert!(store.get(&ikey("a")).await.unwrap().is_some(), "{record}");
+            put(ikey("a"), marked("stopped", 2)).await;
+            let writes = store.op_counts().1;
+            assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
+            assert_eq!(store.op_counts().1 - writes, 1, "{record}");
+            assert!(store.get(&ikey("a")).await.unwrap().is_none(), "{record}");
+            assert!(op_done(&store, op).await, "{record}");
+            store.shutdown().await.unwrap();
+        }
+    }
+
+    /// The safeguard: an operation found done with its object still there (no known version leaves
+    /// that): the next pass removes the object, also if its status no longer says `stopped` by then, so
     /// the operation never says done while the instance stays. An operation not done is never
     /// taken for a decision.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -450,18 +474,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let pending = |done: bool| Operation {
-            id: op,
-            target: "orgs/acme/projects/web/instances/a".into(),
-            done,
-            error: None,
-            message: None,
-            project_uid: None,
-        };
+        let target = "orgs/acme/projects/web/instances/a".into();
+        let now = OffsetDateTime::now_utc();
+        let pending = Operation::in_project(&projects()[0], None, op, target, now);
         store
             .put(
-                keys::operation(op).unwrap(),
-                serde_json::to_vec(&pending(false)).unwrap(),
+                okey(op),
+                serde_json::to_vec(&pending).unwrap(),
                 Precondition::None,
             )
             .await
@@ -473,8 +492,8 @@ mod tests {
         );
         store
             .put(
-                keys::operation(op).unwrap(),
-                serde_json::to_vec(&pending(true)).unwrap(),
+                okey(op),
+                serde_json::to_vec(&pending.ended(None, now)).unwrap(),
                 Precondition::None,
             )
             .await
