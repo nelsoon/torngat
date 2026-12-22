@@ -595,6 +595,89 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
     assert!(!serving.stderr().contains("the stop took too long"));
 }
 
+/// S8-N2 (#144 S2-8b, fails first: no such socket): the serving program of a controller serves the
+/// liveness stream on a socket of its own, `heard.sock` (0660) in its own directory (2750), there
+/// only once the control endpoint listens. A client, as the scheduling program's will be (here
+/// this test's own user), hears the node whose agent sends its heartbeats. A second serving
+/// program's life takes the place of a socket its killed one left. The stop ends the client's
+/// call and removes the socket, within the servers' grace. (A member without the services has
+/// none: `a_standby_serves_the_api_with_a_certificate_the_leader_issued`.)
+#[test]
+fn the_serving_program_serves_the_liveness_socket_in_mode_services_only() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let heard = n.seam().join("heard");
+    let socket = heard.join("heard.sock");
+    // No controller program answers yet: nothing.
+    let mut serving = n.serve();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!heard.exists() && serving.running());
+    let _controller = n.controller();
+    let bound = |serving: &mut Running| {
+        let end = Instant::now() + Duration::from_secs(60);
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+            assert!(serving.running(), "{}", serving.stderr());
+            assert!(Instant::now() < end, "never bound: {}", serving.stderr());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(TcpStream::connect(&n.control).is_ok(), "before the control");
+    };
+    bound(&mut serving);
+    let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+    assert!(
+        std::fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    assert_eq!((mode(&heard), mode(&socket)), (0o2750, 0o660));
+    // Killed, its socket's file stays; the next one takes its place.
+    serving.kill();
+    assert!(socket.exists());
+    let mut serving = n.serve();
+    bound(&mut serving);
+
+    let node: uuid::Uuid = {
+        n.wait_api(&mut serving);
+        let record = n.record();
+        let uid = record["metadata"]["uid"].as_str().expect("the node's uid");
+        uid.parse().unwrap()
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    let l = torngat_seam::heard::Listener::start(
+        torngat_seam::heard::Config {
+            path: socket.clone(),
+            server_uid: rustix::process::geteuid().as_raw(),
+        },
+        torngat_seam::SchedulerStatusHandle::default(),
+    );
+    let end = Instant::now() + Duration::from_secs(60);
+    while l.last_heard(node).is_none() {
+        assert!(Instant::now() < end, "not heard: {}", serving.stderr());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Two programs, one clock: heard lately, and not in the future.
+    let ago = l.last_heard(node).unwrap().elapsed();
+    assert!(ago < Duration::from_secs(10), "{ago:?}");
+    assert!(l.since().is_some());
+
+    let pid = rustix::process::Pid::from_raw(i32::try_from(serving.0.id()).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let status = serving.exit_within(Duration::from_secs(20));
+    assert!(status.success(), "{}", serving.stderr());
+    assert!(!serving.stderr().contains("the stop took too long"));
+    assert!(!socket.exists(), "left after the stop");
+    let end = Instant::now() + Duration::from_secs(10);
+    while l.since().is_some() {
+        assert!(Instant::now() < end, "it can still tell");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Q521 a (#144 S2-6e): a controller whose serving program is away does not report that it runs
 /// the controller's services, and reports it once the serving program serves.
 #[test]

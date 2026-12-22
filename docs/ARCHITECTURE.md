@@ -1343,7 +1343,8 @@ socket. A member without the services binds the serving socket alone, for its AP
 The serving program (`crates/torngatd/src/serve.rs`) waits for the socket and its first `Describe`
 with no port and no file of its own open, then does what the mode says. With the services: uploads,
 its two server certificates asked on the handle, the API's listeners, the control and join
-endpoints, the renewer, the clean-up of uploads, the relay, `Serving.State`, and last, once the
+endpoints, the liveness stream's socket (S2-8b, below; bound once the control endpoint listens),
+the renewer, the clean-up of uploads, the relay, `Serving.State`, and last, once the
 control endpoint listens, the scheduling code on the scheduling socket. Without: the API of a member
 that does not run them. It lives as long as one run of its controller program (Q519 a): it ends with
 a failure on any `Fault` (another run, release, protocol, store or user, or no server once
@@ -1394,9 +1395,11 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   program that cannot start does not keep the store from starting), and nothing else starts it
   (`only_the_controller_program_s_unit_starts_the_serving_program`). The serving program's unit
   (S2-6e) has no `[Install]`, names the controller program's under `After=` and `PartOf=` only, so
-  that a stop or a restart of that unit takes it along and stops it first, and has no root step; its
-  sandbox is the controller program's, with `/run` read-only and that program's directory hidden
-  (`the_serving_unit_runs_it_as_its_own_user_without_the_controller_s_state`).
+  that a stop or a restart of that unit takes it along and stops it first; its one root step makes
+  the liveness stream's socket directory (S2-8b, below); its sandbox is the controller program's,
+  with `/run` read-only but for that directory and that program's directory hidden
+  (`the_serving_unit_runs_it_as_its_own_user_without_the_controller_s_state`,
+  `the_liveness_directory_is_made_by_root`).
   It offers reads and watches, writes under the caller's list of key prefixes, and, to the serving
   program only, named operations. The scheduling program has no operation that uses a key or signs:
   it may ask one question, whether a volume's key was destroyed, and is answered yes or no (Q459 a);
@@ -1686,8 +1689,9 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   key record is missing by clearing `formatted` and `format_started` in the volume's record; it
   cannot write a key record or a tombstone. The operation has no limit of its own on calls.
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
-  heard, every 500 ms, on a socket of its own (Q311 a). The contract is built (S2-8a; nothing
-  runs it before S2-8b and S2-8c): `heard.proto` (package `torngat.heard.v1`, its own protocol
+  heard, every 500 ms, on a socket of its own (Q311 a). The contract is built (S2-8a), and the
+  serving program serves it (S2-8b; nothing calls it before S2-8c, and the leader's passes still
+  read the table in the serving program): `heard.proto` (package `torngat.heard.v1`, its own protocol
   number 1, `heard.proto.hashes`, known answers), one call both ways, `Heard.Listen`. The
   serving program binds `heard.sock` with the seam's own socket code (`Socket::bind_named`, the
   accept loop `Socket::admit`: the directory's owner, group and mode checked, the scheduling
@@ -1713,6 +1717,19 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   message is more than 2 s old it cannot tell, also before its reader runs. The reachability
   pass counts from the later of its caller's time and the source's opening when it starts, reads
   each node's time before the source's opening, and ends once that opening is later.
+  Since S2-8b the serving program serves it in mode services only, on
+  `/run/torngat-controller/heard/heard.sock`: the directory (`torngat-serving`, group
+  `torngat-scheduling`, 2750) is made by the one root step of its unit, the program binds the
+  socket in it once the control endpoint listens (`seam_sockets::bind_heard`; in the test form in
+  `heard` of the `--seam-dir`, made by itself) and removes it at its stop. It is one of the
+  program's tasks: a start that cannot bind it fails, and the program ends once it is not served.
+  The server's status value is its own, shown nowhere yet: the API shows the loops'. The stream
+  says nothing of a time that may lack heartbeats (`Table::since`): a call is ended
+  (`UNAVAILABLE`), or not opened, while the serving program has no connection to its controller
+  program, once that connection is a later one, or while this controller takes itself for the
+  leader and none of its confirmations over the serving socket was answered for 10 s
+  (`CONFIRM_GRACE`: that socket's calls fail, the scheduling socket's may not). The client calls
+  again, so its opening is after the gap.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
   scheduling program: systemd restarts it, and the node's status and the log show the fault

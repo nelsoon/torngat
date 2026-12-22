@@ -79,6 +79,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   connection the client closed holds its place until the server sees it closed: a test makes
   its calls on one connection it keeps (`call_by_path` in `crates/seam/src/server/tests.rs`), not
   a new one per call, which can be closed before its call is read (a transport error, `Unknown`).
+  The liveness stream's socket is the same (`raw_on` in `crates/seam/src/heard/tests.rs`). A client
+  whose connection was cut connects again by itself: it is dropped before two others are made.
 - A test that needs two answers of one connection to reach the node in an order waits until the
   first is on the connection before it sends the second (`sync_cut_sent` in
   `crates/controller/tests/refused_reports.rs`): the server sends each stream's answer from a

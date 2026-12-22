@@ -2172,6 +2172,8 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     for closed in [at.control, at.join] {
         assert!(tokio::net::TcpStream::connect(closed).await.is_err());
     }
+    // #144 S2-8b: nor the liveness stream's socket, whose directory it does not even make.
+    assert!(!d.join("seam").join(crate::seam_sockets::HEARD).exists());
     standby.stop().await.unwrap();
     let why = tokio::time::timeout(Duration::from_secs(20), serving.ended())
         .await

@@ -1,6 +1,7 @@
 //! The serving program (#144 S2-6e): `torngatd serve`, run by `torngat-controller-serve.service`
 //! as the user `torngat-serving`, never as root. It is what clients and nodes reach of a
-//! controller: the API's two listeners, the control endpoint and the join endpoint. It holds the
+//! controller: the API's two listeners, the control endpoint and the join endpoint (and, for the
+//! scheduling program on its node, the liveness stream's local socket). It holds the
 //! private keys of its two server certificates and image uploads, in a directory of its own, and
 //! reaches the store, and the operations that need the cluster's keys, only through its controller
 //! program's sockets (`crate::seam_sockets`, `torngat_seam::client`), which check each call. It
@@ -14,12 +15,17 @@
 //!   connection cut and made again) does not end it.
 //! - **In mode services** ([`services`]): its two server certificates, asked through
 //!   `Server.Certificate` for keys it makes and keeps ([`crate::certs`]); the clean-up of
-//!   uploads; the four listeners; the boot proof's relay over its links; then it says that it
+//!   uploads; the four TCP listeners; the boot proof's relay over its links; then it says that it
 //!   serves (`Serving.State`), on which its controller program opens the desk of the keys and
 //!   reports that this node runs the controller's services (Q521 a).
 //! - **The leader's passes** run here on the scheduling socket until S2-8 (Q520 c): started only
 //!   once the control endpoint accepts, and reading liveness through [`HeardThrough`], so that
 //!   no node is called offline for heartbeats this program could not take.
+//! - **The liveness stream** (#144 S2-8b, [`torngat_seam::heard::Server`]) is served in mode
+//!   services on a socket this program binds itself ([`bind_heard`]) once the control endpoint
+//!   listens, from the same table through [`HeardThrough`]. Nothing calls it until S2-8c. It is
+//!   one of this program's tasks: a start that cannot bind it fails, and once it ends the
+//!   program ends.
 //! - **In mode no services** ([`without_services`]): the API of a member without the controller's
 //!   services ([`crate::standby_api`]), nothing else.
 //!
@@ -34,20 +40,21 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use torngat_apiserver::{AppState, Listener, Runs, serve_tls_until};
 use torngat_controller::{CertSlot, Heard, Liveness, STOP_GRACE, Sched, Serving, Stop};
-use torngat_members::leader::{Current, Leader};
+use torngat_members::leader::{Current, Lead, Leader};
 use torngat_pki::ServerRole;
 use torngat_seam::client::{Client, Config, ConnectError, Ended, Fault};
 use torngat_seam::{Caller, Mode, Seam};
 use torngat_store::{NodeId, StoreError};
 use uuid::Uuid;
 
-use crate::seam_sockets::{SCHEDULE, SEAM_DIR, SERVE, SERVING_USER};
+use crate::seam_sockets::{SCHEDULE, SEAM_DIR, SERVE, SERVING_USER, bind_heard, node_user};
 use crate::standby_api::{At, Certs, Failure, Files, LISTEN_RETRY};
 use crate::{Addresses, Res, certs, standby_api};
 
-/// How long its stop may take before it ends anyway: the API's listeners and the control and join
-/// endpoints give their requests in progress `STOP_GRACE` (1 s), at the same time. Its unit's `TimeoutStopSec=` is past it and, with the
-/// controller program's own stop, within the agent's (`the_stop_fits_in_the_units_stop_timeout`).
+/// How long its stop may take before it ends anyway: the API's listeners, the control and join
+/// endpoints and the liveness stream's server give what is in progress `STOP_GRACE` (1 s), at the
+/// same time. Its unit's `TimeoutStopSec=` is past it and, with the controller program's own stop,
+/// within the agent's (`the_stop_fits_in_the_units_stop_timeout`).
 pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 /// The least and the most time between two attempts to reach the controller program's socket.
@@ -81,7 +88,7 @@ pub(crate) struct Args {
     /// gone.
     pub with_parent: bool,
     /// Child form: the directory its controller program binds its sockets in (`--seam-dir`), run
-    /// by its own user. `None`: a node.
+    /// by its own user; the liveness stream's is made beside them. `None`: a node.
     pub seam_dir: Option<PathBuf>,
 }
 
@@ -101,10 +108,7 @@ impl Sockets {
                 server_uid: rustix::process::geteuid().as_raw(),
             });
         }
-        let user = crate::agent_side::CONTROLLER_USER;
-        let passwd = std::fs::read_to_string("/etc/passwd")?;
-        let (server_uid, _) = crate::agent_side::user_ids(&passwd, user)
-            .ok_or_else(|| format!("the user {user} is missing (the base image makes it)"))?;
+        let (server_uid, _) = node_user(crate::agent_side::CONTROLLER_USER)?;
         Ok(Self {
             dir: SEAM_DIR.into(),
             server_uid,
@@ -171,11 +175,11 @@ pub(crate) async fn serve(a: Args) -> Res<()> {
 
 /// Waits for its controller program, then starts what that program's run is for.
 pub(crate) async fn start(a: Args) -> Res<Running> {
-    let sockets = Sockets::of(a.seam_dir)?;
+    let sockets = Sockets::of(a.seam_dir.clone())?;
     let client = connect(&sockets).await?;
     let mode = client.mode();
     let running = match mode {
-        Mode::Services => services(&a.data, a.at, &sockets, client).await?,
+        Mode::Services => services(&a, &sockets, client).await?,
         Mode::NoServices => without_services(&a.data, a.at, client)?,
     };
     tracing::info!(?mode, api = %a.at.api, api_tls = %a.at.api_tls, "torngatd serving");
@@ -256,7 +260,8 @@ where
 
 /// Mode services: everything a controller serves, on `client`'s store. An error is why it could
 /// not start.
-async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client) -> Res<Running> {
+async fn services(a: &Args, sockets: &Sockets, client: Client) -> Res<Running> {
+    let (data, at) = (a.data.as_path(), a.at);
     let ca_pem = client.ca_certificate_pem().to_owned();
     let ca_der = certs::leaf(ca_pem.as_bytes())?;
     let seam = Seam::connected(client.clone());
@@ -306,7 +311,9 @@ async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client)
     let heard = HeardThrough {
         live: serving.live.clone(),
         client: client.clone(),
+        current: serving.current.clone(),
     };
+    let table = Arc::new(heard.clone());
     let sched = Sched::new(Seam::connected(scheduling.clone()), Arc::new(heard))
         .with_placement_hold(torngat_controller::PLACEMENT_HOLD);
 
@@ -328,6 +335,9 @@ async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client)
     let control = torngat_controller::tls::listen(at.control, torngat_controller::CONTROL_BACKLOG)?;
     let join =
         torngat_controller::tls::listen(at.join, torngat_controller::join_service::JOIN_BACKLOG)?;
+    // The liveness stream, once the control endpoint listens: a node that is up can be heard from
+    // its opening on. The last step that can fail, so that a start that failed leaves no socket.
+    let heard_socket = bind_heard(a.seam_dir.as_deref())?;
 
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
@@ -352,8 +362,16 @@ async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client)
     )
     .from(move || ours.own_address(&asked).map(|a| a.ip()));
     let joins = torngat_controller::JoinService::new(seam);
-    let endpoint = torngat_controller::serve_join(joins, join, slot.clone(), Some(pass), stopped);
+    let endpoint =
+        torngat_controller::serve_join(joins, join, slot.clone(), Some(pass), stopped.clone());
     listeners.spawn(async move { format!("join endpoint stopped: {:?}", endpoint.await) });
+    // The state its client says is shown nowhere until the scheduling program is the one that
+    // schedules (S2-8c): a handle of its own, since a call that begins or ends clears it, and the
+    // loops below write theirs.
+    let said = torngat_seam::SchedulerStatusHandle::default();
+    let stream =
+        torngat_seam::heard::Server::new(table, said).serve(heard_socket, stopped.requested());
+    listeners.spawn(async move { format!("liveness stream stopped: {:?}", stream.await) });
 
     tasks.spawn(fault(client.clone()));
     tasks.spawn(fault(scheduling));
@@ -383,7 +401,7 @@ async fn services(data: &Path, at: Addresses, sockets: &Sockets, client: Client)
         })
         .await
     });
-    // Only now, with the four listeners open.
+    // Only now, with the four TCP listeners open.
     let (serves, said) = tokio::sync::watch::channel(true);
     tasks.spawn(async move {
         let _serves = serves;
@@ -509,10 +527,30 @@ async fn follow(client: Client, current: Current, members: Members) -> String {
 /// connection to its controller program, since it can then admit no heartbeat. After such a gap
 /// it has listened since the connection made after it ([`Client::connected_since`]), so a lead
 /// that stood through the gap finds a later opening and calls no node offline for it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct HeardThrough {
     live: Liveness,
     client: Client,
+    /// Whether this controller is current as the leader, for the stream.
+    current: Current,
+}
+
+/// What the liveness stream sends (#144 S2-8b): the table, since when it has listened through the
+/// connection ([`Heard::since`]). Not while this controller takes itself for the leader and its
+/// confirmations over the serving socket have not been answered for
+/// [`torngat_members::leader::CONFIRM_GRACE`]: that side's calls fail then, a heartbeat's with
+/// them, while the scheduling socket's may be answered, so the scheduling program would take
+/// nodes that live for silent. The stream ends, and its next opening is after that gap.
+impl torngat_seam::heard::Table for HeardThrough {
+    fn heard_after(&self, mark: u64) -> (Vec<(Uuid, Instant)>, u64) {
+        torngat_seam::heard::Table::heard_after(&self.live, mark)
+    }
+
+    fn since(&self) -> Option<Instant> {
+        use torngat_store::Leadership as _;
+        let refuses = self.client.believes_leader() && self.current.lead() == Lead::Lost;
+        (!refuses).then(|| Heard::since(self)).flatten()
+    }
 }
 
 impl Heard for HeardThrough {
@@ -751,6 +789,140 @@ mod tests {
         assert_eq!(code.matches(of).count(), 1);
     }
 
+    /// A store of one replica that leads.
+    async fn leads(dir: &Path) -> torngat_store::Store {
+        let net = torngat_store::testnet::TestNet::default();
+        let config = torngat_store::default_config();
+        let store = torngat_store::Store::open(dir, 1, config, net.factory(1))
+            .await
+            .unwrap();
+        net.register(1, store.raft().clone());
+        let voters = std::collections::BTreeMap::from([(1, torngat_store::Node::default())]);
+        store.initialize(voters).await.unwrap();
+        let leads = store.raft().wait(Some(Duration::from_secs(10)));
+        leads.current_leader(1, "leader").await.unwrap();
+        store
+    }
+
+    /// The leader's read indexes, not answered while the test holds them.
+    #[derive(Debug)]
+    struct Held(
+        torngat_seam::testing::LeaderReads,
+        tokio::sync::watch::Receiver<bool>,
+    );
+
+    impl torngat_members::leader::ReadIndexed for Held {
+        fn apply_read_index(
+            &self,
+            by: tokio::time::Instant,
+        ) -> torngat_members::leader::Answer<'_, u64> {
+            Box::pin(async move {
+                let _ = self.1.clone().wait_for(|held| !held).await;
+                self.0.apply_read_index(by).await
+            })
+        }
+
+        fn read_prefixes(
+            &self,
+            prefixes: Vec<torngat_store::Prefix>,
+            by: tokio::time::Instant,
+        ) -> torngat_members::leader::Answer<'_, torngat_members::leader::Read> {
+            self.0.read_prefixes(prefixes, by)
+        }
+    }
+
+    /// Waits, at most 30 s, until `done` holds.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "not in time: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// S6-N3, S8-N3 (#144 S2-8b): the liveness stream over this program's table and its real
+    /// client of the serving socket, while the scheduling socket of the same leader answers
+    /// throughout, as it would a scheduling program that judges the nodes. A gap of the serving
+    /// socket alone ends the stream, and its next opening is after the gap: its connection lost
+    /// (fails first with the table's own opening, S2-8a's: the stream lived through it); and its
+    /// connection standing but every place of its calls taken, so that no heartbeat is admitted
+    /// (fails first without the leader's confirmations counted: the connection never broke).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_gap_of_the_serving_socket_alone_opens_the_liveness_stream_again() {
+        use torngat_members::leader::ReadIndexed as _;
+        use torngat_seam::testing::{HeardOverSocket, LeaderReads, over_socket};
+        let dir = tempfile::tempdir().unwrap();
+        let store = leads(dir.path()).await;
+        let (hold, held) = tokio::sync::watch::channel(false);
+        let over = async |here: Seam| {
+            over_socket(
+                here,
+                Arc::new(Held(LeaderReads(store.clone()), held.clone())),
+                Arc::new(|_| None),
+                torngat_store::ClusterUid::from_bytes([7; 16]),
+                "the CA's certificate".into(),
+            )
+            .await
+        };
+        let mut serves = over(Seam::serving(store.clone(), None)).await;
+        let schedules = over(Seam::scheduling(store.clone())).await;
+        // The control service, whose node index confirms the lead over the serving socket.
+        let serving = Serving::new(serves.seam.clone());
+        let _service = torngat_controller::ControlService::new(serving.clone());
+        let client = serves.seam.client().unwrap().clone();
+        let table = HeardThrough {
+            live: serving.live.clone(),
+            client: client.clone(),
+            current: serving.current.clone(),
+        };
+        let shown = torngat_seam::SchedulerStatusHandle::default();
+        let mut server =
+            HeardOverSocket::new(Arc::new(table), shown.clone(), torngat_seam::heard::TIMING);
+        server.start();
+        let l = torngat_seam::heard::Listener::start(server.config(), shown);
+        until("opened", || l.since().is_some()).await;
+        let node = Uuid::new_v4();
+        let at = Instant::now();
+        serving.live.touch_at(node, at);
+        until("heard", || l.last_heard(node) == Some(at)).await;
+
+        // Its connection lost.
+        serves.stop_server().await;
+        until("ended with the connection", || l.since().is_none()).await;
+        schedules.seam.confirm_leader().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(l.since(), None, "opened without a connection");
+        let gap = Instant::now();
+        serves.start_server();
+        until("opened after the gap", || l.since().is_some()).await;
+        assert!(l.since().unwrap() > gap);
+        assert_eq!(l.last_heard(node), Some(at));
+
+        // Its connection stands, its calls find no place.
+        hold.send(true).unwrap();
+        let by = tokio::time::Instant::now() + Duration::from_secs(60);
+        let taken: Vec<_> = (0..torngat_seam::bounds::CALLS_IN_FLIGHT)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move { client.apply_read_index(by).await.is_ok() })
+            })
+            .collect();
+        let connected = client.connected_since();
+        assert!(connected.is_some());
+        until("ended while starved", || l.since().is_none()).await;
+        assert_eq!(client.connected_since(), connected, "the connection broke");
+        schedules.seam.confirm_leader().await.unwrap();
+        let gap = Instant::now();
+        hold.send(false).unwrap();
+        for t in taken {
+            assert!(t.await.unwrap());
+        }
+        until("opened once served again", || l.since().is_some()).await;
+        assert!(l.since().unwrap() > gap);
+        drop((l, server, serves, schedules));
+        store.shutdown().await.unwrap();
+    }
+
     /// The settings of a unit, comments left out.
     fn settings(unit: &str) -> Vec<(&str, &str)> {
         unit.lines()
@@ -765,11 +937,16 @@ mod tests {
         found.map(|(_, v)| v).collect()
     }
 
-    /// S6-N1 (#144 S2-6e): its unit runs it as its own user, with no capability and no root step,
-    /// a directory of its own, and no access to the controller program's directory nor to the
-    /// node's state; `/run` is read-only to it, the agent's socket hidden. Nothing enables it. Its
-    /// sandbox is the controller program's, line by line, but for the two socket directories that
-    /// program binds in and for what each hides.
+    /// The one root step of the serving program's unit (#144 S2-8b).
+    const ROOT_STEP: &str = "+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-scheduling \
+                             /run/torngat-controller/heard";
+
+    /// S6-N1 (#144 S2-6e): its unit runs it as its own user, with no capability, one root step
+    /// (since #144 S2-8b: the liveness stream's directory), a directory of its own, and no access
+    /// to the controller program's directory nor to the node's state; `/run` is read-only to it
+    /// but for that socket directory, the agent's socket hidden. Nothing enables it. Its sandbox
+    /// is the controller program's, line by line, but for the socket directories each program
+    /// binds in and for what each hides.
     #[test]
     fn the_serving_unit_runs_it_as_its_own_user_without_the_controller_s_state() {
         let unit = include_str!(
@@ -794,8 +971,11 @@ mod tests {
             ("LimitCORE", "0"),
             ("ProtectSystem", "strict"),
             ("ReadOnlyPaths", "/run"),
-            // Its one command: no root step.
+            // Its one command, and its one root step, the liveness stream's directory (#144 S2-8b;
+            // `the_liveness_directory_is_made_by_root`), the one place it may write in `/run`.
             ("ExecStart", "/usr/bin/torngatd serve"),
+            ("ExecStartPre", ROOT_STEP),
+            ("ReadWritePaths", "-/run/torngat-controller/heard"),
             // Restarted after each failure, never given up on.
             ("Restart", "on-failure"),
             ("RestartSec", "2s"),
@@ -804,8 +984,8 @@ mod tests {
             assert_eq!(values(unit, key), [want], "{key}");
         }
         for (key, _) in settings(unit) {
-            let other = key.starts_with("Exec") && key != "ExecStart";
-            let widens = ["ReadWritePaths", "SupplementaryGroups", "EnvironmentFile"];
+            let other = key.starts_with("Exec") && !["ExecStart", "ExecStartPre"].contains(&key);
+            let widens = ["SupplementaryGroups", "EnvironmentFile"];
             assert!(!other && !widens.contains(&key), "{key}");
         }
         let hidden = |unit| -> std::collections::BTreeSet<&str> {
@@ -827,6 +1007,47 @@ mod tests {
         };
         assert!(sandbox(unit).len() > 20);
         assert_eq!(sandbox(unit), sandbox(controller));
+    }
+
+    /// S8-N2 (#144 S2-8b, fails first: no such step): the liveness stream's directory is made by
+    /// the one root step of the serving program's unit, with the owner, group and mode the program
+    /// checks before it binds, where it binds on a node ([`bind_heard`]), in a directory of root's
+    /// that the controller program's unit makes first (GNU `install -d` follows a link: with the
+    /// parent root's only root can put one there). The sandbox opens that directory only, marked
+    /// `-`: systemd sets up the namespace for the root step too, before the directory is there
+    /// (status 226 otherwise, measured on systemd 257 for the controller program's).
+    #[test]
+    fn the_liveness_directory_is_made_by_root() {
+        use crate::seam_sockets::{HEARD, SCHEDULING_USER};
+        let unit = include_str!(
+            "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-serve.service"
+        );
+        let controller = include_str!(
+            "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller.service"
+        );
+        let mode = format!("{:o}", torngat_seam::server::DIRECTORY_MODE);
+        let dir = format!("{SEAM_DIR}/{HEARD}");
+        let step =
+            format!("+/usr/bin/install -d -m {mode} -o {SERVING_USER} -g {SCHEDULING_USER} {dir}");
+        assert_eq!(values(unit, "ExecStartPre"), [step.as_str()]);
+        assert_eq!(step, ROOT_STEP);
+        assert_eq!(values(unit, "User"), [SERVING_USER]);
+        assert_eq!(values(unit, "ReadWritePaths"), [format!("-{dir}")]);
+        assert_eq!(values(unit, "ReadOnlyPaths"), ["/run"]);
+        // The parent: root's, made by the unit this one starts after.
+        let parent = format!("+/usr/bin/install -d -m 0755 -o root -g root {SEAM_DIR}");
+        assert_eq!(values(controller, "ExecStartPre")[0], parent);
+        let after = values(unit, "After");
+        assert!(
+            after[0]
+                .split(' ')
+                .any(|u| u == "torngat-controller.service")
+        );
+        let users = include_str!("../../../image/mkosi.extra/usr/lib/sysusers.d/torngat.conf");
+        for user in [SERVING_USER, SCHEDULING_USER] {
+            let made = format!("u! {user} ");
+            assert!(users.lines().any(|l| l.starts_with(&made)), "{user}");
+        }
     }
 
     /// S6-N2 (#144 S2-6e): of this program's files, those of the controller program open a TCP

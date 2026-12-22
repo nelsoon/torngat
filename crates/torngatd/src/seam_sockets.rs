@@ -6,6 +6,9 @@
 //! itself, of its own user and group, and admits its own user. Nothing here holds a store or a
 //! key: the servers on these sockets are made by the keys' half (`start_keys_side`), or by the
 //! member that serves the first one only ([`ServingSocket`]).
+//!
+//! And the liveness stream's socket, which the serving program binds beside them ([`bind_heard`],
+//! #144 S2-8b), in a directory a root step of its own unit makes.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -27,6 +30,35 @@ pub(crate) const SCHEDULE: &str = "schedule";
 /// scheduling program is its own (S2-8), which gives its directory the group
 /// `torngat-scheduling`.
 pub(crate) const SERVING_USER: &str = "torngat-serving";
+/// The liveness stream's socket directory, beside [`SERVE`]: the serving program's own user's, of
+/// the group [`SCHEDULING_USER`], made by the root step of its unit (#144 S2-8b).
+pub(crate) const HEARD: &str = "heard";
+/// The user the liveness stream's socket admits on a node: the scheduling program's (made by
+/// `sysusers.d`; nothing runs as it until S2-8c).
+pub(crate) const SCHEDULING_USER: &str = "torngat-scheduling";
+
+/// The uid and gid of `user` on a node, one the base image makes.
+pub(crate) fn node_user(user: &str) -> Res<(u32, u32)> {
+    let passwd = std::fs::read_to_string("/etc/passwd")?;
+    crate::agent_side::user_ids(&passwd, user).ok_or_else(|| {
+        format!("the user {user} is missing (the base image's sysusers.d makes it)").into()
+    })
+}
+
+/// Binds the liveness stream's socket ([`torngat_seam::heard`], #144 S2-8b): on a node in
+/// [`SEAM_DIR`]'s [`HEARD`], made by the root step of the serving program's unit, for
+/// [`SCHEDULING_USER`]; in the test form in the `HEARD` of `test` (the controller program's
+/// `--seam-dir`), made here, for this process's own user. The directory is checked and the socket
+/// made as the seam's are ([`Socket::bind_named`]).
+pub(crate) fn bind_heard(test: Option<&Path>) -> Res<Socket> {
+    let dir = test.unwrap_or(Path::new(SEAM_DIR)).join(HEARD);
+    let (uid, gid) = match test {
+        None => node_user(SCHEDULING_USER)?,
+        Some(_) => own_client_dir(&dir)?,
+    };
+    Socket::bind_named(&dir, torngat_seam::heard::SOCKET_NAME, gid, uid)
+        .map_err(|e| format!("{}: {e}", dir.display()).into())
+}
 
 /// Where the controller program binds its two sockets, and for whom.
 #[derive(Debug, Clone)]
@@ -45,24 +77,12 @@ impl SeamAt {
     /// the test's user is the client.
     fn place(&self) -> Res<(PathBuf, (u32, u32))> {
         match self {
-            Self::Node => {
-                let passwd = std::fs::read_to_string("/etc/passwd")?;
-                let client =
-                    crate::agent_side::user_ids(&passwd, SERVING_USER).ok_or_else(|| {
-                        format!(
-                            "the user {SERVING_USER} is missing (the base image's sysusers.d \
-                             makes it): the seam's sockets are not bound"
-                        )
-                    })?;
-                Ok((SEAM_DIR.into(), client))
-            }
+            Self::Node => Ok((SEAM_DIR.into(), node_user(SERVING_USER)?)),
             Self::Test(dir) => {
                 crate::private_dir(dir)?;
-                for d in [SERVE, SCHEDULE] {
-                    client_dir(&dir.join(d))?;
-                }
-                let group = std::fs::symlink_metadata(dir.join(SERVE))?.gid();
-                Ok((dir.clone(), (rustix::process::geteuid().as_raw(), group)))
+                own_client_dir(&dir.join(SCHEDULE))?;
+                let client = own_client_dir(&dir.join(SERVE))?;
+                Ok((dir.clone(), client))
             }
         }
     }
@@ -94,16 +114,17 @@ fn bind_both(dir: &Path, client: (u32, u32)) -> Res<Sockets> {
     })
 }
 
-/// The test form's socket directory `dir`: made if missing, given mode 2750. Its group is the
-/// one it was made with (this process's, or its parent's if that is set-group-id), which the test
-/// form takes as the client's.
-fn client_dir(dir: &Path) -> Res<()> {
+/// The test form's socket directory `dir`: made if missing, given mode 2750. Its client: this
+/// process's user, and the group the directory was made with (this process's, or its parent's if
+/// that is set-group-id).
+fn own_client_dir(dir: &Path) -> Res<(u32, u32)> {
     match std::fs::create_dir(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(DIRECTORY_MODE))?;
-    Ok(())
+    let group = std::fs::symlink_metadata(dir)?.gid();
+    Ok((rustix::process::geteuid().as_raw(), group))
 }
 
 /// The two sockets, bound and not served yet.

@@ -5310,6 +5310,27 @@ mod tests {
         }
     }
 
+    /// #144 S2-8b (S8-N2): the liveness stream's socket is bound once the control endpoint
+    /// listens, in mode services only, and its server is given a status value of its own, not the
+    /// scheduling loops', which the API shows: a call's beginning and end clear the one it was
+    /// given. The loops still start last. A scan of the source, so a signal.
+    #[test]
+    fn the_liveness_stream_shows_its_state_apart_from_the_loops() {
+        let code = serve_code();
+        let services = item(&code, "\nasync fn services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let listens = at("torngat_controller::tls::listen(at.control,");
+        let bound = at("bind_heard(a.seam_dir.as_deref())?;");
+        let own = at("let said = torngat_seam::SchedulerStatusHandle::default();");
+        let made = at("torngat_seam::heard::Server::new(table, said)");
+        let runs = at("sched.run(ROUND).await;");
+        assert!(listens < bound && bound < own && own < made && made < runs);
+        assert!(services.contains("scheduler: sched.status(),"));
+        assert_eq!(code.matches("sched.status()").count(), 1);
+        assert_eq!(code.matches("bind_heard(").count(), 1);
+        assert_eq!(code.matches("heard::Server::new(").count(), 1);
+    }
+
     /// #144 S2-3a-2: the join endpoint asks the join's operations on the controller's own handle
     /// (which `with_ca` gave them), so that one table of open TPM challenges serves the
     /// controller. Since #144 S2-6e the serving program builds the one join service on its

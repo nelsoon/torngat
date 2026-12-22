@@ -56,6 +56,8 @@ node; without them no update can be made.
   starts, it makes `/run/torngat-controller` (root's) and in it `serve` and `schedule`, and the controller program
   listens on a local socket in each (`seam.sock`, mode 0660, for the user `torngat-serving` only) once it can serve.
   They are for the serving program (above).
+- The serving program's unit makes a third directory there, `heard`, and on a controller the serving program listens
+  on a local socket in it (`heard.sock`, mode 0660, for the user `torngat-scheduling` only). Nothing uses it yet.
 - A platform extension of this release needs this release's base image: on an older one the controller program's unit
   fails at its start, for want of the `torngat-serving` group, and is tried again every 2 seconds, so the node's
   controller program does not run. Install the node again from this release's host image.
