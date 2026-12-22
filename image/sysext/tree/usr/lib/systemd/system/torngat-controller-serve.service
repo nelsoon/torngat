@@ -1,0 +1,67 @@
+[Unit]
+# What clients and nodes reach of a controller, in a process of its own (#144 S2-6e). Started and
+# stopped by systemd with the controller program (its unit's Wants= starts this one, PartOf= below
+# stops and restarts it): no [Install] section, nothing enables it, and the agent never names it.
+Description=Torngat serving program (API, control and join endpoints)
+Documentation=https://github.com/nelsoon/torngat
+# After=: started after the controller program, so stopped before it; its writes in progress end
+# there. No Requires= or BindsTo= on it (N11): this program never starts the controller program.
+After=torngat-controller.service network-online.target systemd-sysext.service
+PartOf=torngat-controller.service
+# It lives as long as one run of the controller program and ends with a failure when that run
+# does: started again every 2 s (RestartSec=), never given up on.
+StartLimitIntervalSec=0
+
+[Service]
+# Never root: the program refuses to start as root. The user is made by sysusers.d; it is not the
+# controller program's, whose directory it cannot open.
+User=torngat-serving
+Group=torngat-serving
+# Its directory, its own: the keys and certificates of the API and of the control and join
+# endpoints (tls/), and image uploads (uploads/).
+StateDirectory=torngat-controller-serve
+StateDirectoryMode=0700
+ExecStart=/usr/bin/torngatd serve
+Restart=on-failure
+RestartSec=2s
+# It closes its listeners and ends within 5 s. This and the controller program's own stop are
+# waited for by the agent within its limit (the_stop_fits_in_the_units_stop_timeout).
+TimeoutStopSec=8s
+# It holds the private keys of its two server certificates.
+LimitCORE=0
+# Open files (soft and hard): the bounds on TLS handshakes in progress (1024 control + 256 join +
+# 256 on each of the API's two listeners) and on open API connections (1024 on each), so that
+# silent connections cannot use up the descriptors the rest needs.
+LimitNOFILE=65536
+MemorySwapMax=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+# /run read-only, all of it. ProtectSystem=strict alone does not keep it so: ProtectProc=,
+# ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again
+# (systemd 257). Connecting to the controller program's sockets needs no writable mount.
+ReadOnlyPaths=/run
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# None of it is this program's: the node's own state (its key and identity), the instances', the
+# boot partition, the controller program's directory (the store, the cluster CA, the platform key)
+# and the agent's socket. It asks the controller program, over the seam's two sockets only.
+InaccessiblePaths=-/var/lib/torngat-controller -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot

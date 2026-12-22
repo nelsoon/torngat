@@ -344,11 +344,18 @@ impl Controller {
         self
     }
 
-    /// After each new lead, places nothing until every `active` node that takes instances was
-    /// heard in that lead, or for `hold` at most ([`PLACEMENT_HOLD`]; #157 PR B2, owner's
-    /// decisions Q299 b, Q359 a). Off unless set: `torngatd` sets it.
+    /// [`Sched::with_placement_hold`] on its scheduling code's context (tests: `torngatd`'s
+    /// serving program sets it on its own).
     pub fn with_placement_hold(mut self, hold: Duration) -> Self {
-        self.sched.placement_hold = Some(hold);
+        self.sched = self.sched.with_placement_hold(hold);
+        self
+    }
+
+    /// Carries its boot proofs on `relay` in place of its own links: the controller program's,
+    /// whose nodes are connected to the serving program
+    /// ([`torngat_seam::relay::RelayOverSeam`], #144 S2-6e).
+    pub fn with_boot_relay(mut self, relay: Arc<dyn boot::BootRelay>) -> Self {
+        self.boot_relay = relay;
         self
     }
 
@@ -358,10 +365,9 @@ impl Controller {
         self.sched.seam.clone()
     }
 
-    /// The scheduler's state as the API shows it on this controller's node (`status.scheduler`,
-    /// #157 PR B2): told by the scheduler while this controller leads, empty otherwise.
+    /// [`Sched::status`] of its scheduling code's context.
     pub fn scheduler_status(&self) -> torngat_seam::SchedulerStatusHandle {
-        self.sched.views.shown()
+        self.sched.status()
     }
 
     /// The scheduling code's context: what the passes over resources and the scheduler are
@@ -394,36 +400,22 @@ impl Controller {
     ///
     /// The loops end when this future is dropped (its task aborted); a panic of the scheduler's
     /// loop or of the controller's own ends it too, as a panic of a round does.
+    ///
+    /// The three together, in one process: the crates' tests. `torngatd` runs them apart, each in
+    /// its program ([`Sched::run`], [`Controller::run_own_loop`], #144 S2-6e).
     pub async fn run_scheduler(self, every: Duration) {
-        /// A loop's task, aborted when `run_scheduler` is dropped.
-        struct Loop(tokio::task::JoinHandle<()>);
-        impl Drop for Loop {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
-        /// A loop that ended: its panic goes on.
-        fn ended(e: Result<(), tokio::task::JoinError>) {
-            if let Err(e) = e
-                && e.is_panic()
-            {
-                std::panic::resume_unwind(e.into_panic());
-            }
-        }
-        let mut placer = Loop(tokio::spawn(scheduler::run(self.sched.clone(), every)));
-        let mut own = Loop(tokio::spawn(housekeeping::run(self.clone(), every)));
-        let rounds = async {
-            let mut rounds = sched::Rounds::default();
-            loop {
-                sched::tick(&self.sched, &mut rounds, &Instant::now).await;
-                tokio::time::sleep(every).await;
-            }
-        };
+        let sched = self.sched.clone();
+        let mut own = Loop::spawn(self.run_own_loop(every));
         tokio::select! {
-            e = &mut placer.0 => ended(e),
-            e = &mut own.0 => ended(e),
-            () = rounds => {}
+            () = own.ended() => {}
+            () = sched.run(every) => {}
         }
+    }
+
+    /// The controller's own loop alone ([`housekeeping::run`]), a round every `every`, forever:
+    /// what the controller program runs (#144 S2-6e).
+    pub async fn run_own_loop(self, every: Duration) {
+        housekeeping::run(self, every).await;
     }
 
     /// The scheduler's state on this controller: none unless it is the confirmed leader's
@@ -431,6 +423,30 @@ impl Controller {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn scheduler_state(&self) -> Option<scheduler::SchedulerState> {
         self.sched.views.state()
+    }
+}
+
+/// A loop's task, aborted when dropped.
+pub(crate) struct Loop(tokio::task::JoinHandle<()>);
+
+impl Loop {
+    pub(crate) fn spawn(run: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(tokio::spawn(run))
+    }
+
+    /// Once it ended: its panic goes on.
+    pub(crate) async fn ended(&mut self) {
+        if let Err(e) = (&mut self.0).await
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+}
+
+impl Drop for Loop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -616,7 +632,7 @@ async fn until(done: impl Fn() -> bool) {
 /// liveness source ([`Heard::since`]); `None` while either cannot tell. The reachability pass
 /// counts its minute from it, and the placement hold its time: a source that opened after the lead
 /// only delays both.
-pub(crate) fn listening_since(led: Option<Instant>, heard: Option<Instant>) -> Option<Instant> {
+pub fn listening_since(led: Option<Instant>, heard: Option<Instant>) -> Option<Instant> {
     Some(led?.max(heard?))
 }
 
@@ -1139,7 +1155,7 @@ impl Stop {
     }
 
     /// Returns once the stop is requested.
-    async fn requested(mut self) {
+    pub async fn requested(mut self) {
         if self.0.wait_for(|stop| *stop).await.is_err() {
             std::future::pending::<()>().await;
         }

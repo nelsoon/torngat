@@ -26,13 +26,36 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The API and the endpoints run in a program of their own (breaking)
+
+- A controller has a second program: the serving program, `torngatd serve`, unit `torngat-controller-serve.service`, as
+  the user `torngat-serving`. It serves the API, the control and the join endpoints; the controller program
+  (`torngat-controller.service`) keeps the store and the cluster's keys and serves none of them. It starts, stops and
+  restarts with the controller program: do not enable or start it yourself.
+- `--api`, `--api-tls` and `--join` are options of `torngatd serve` now, and the controller program refuses them: **a
+  drop-in of `torngat-controller.service` that gives one keeps the controller program from starting.** Before the
+  update, move it to a drop-in of `torngat-controller-serve.service` ([the API](install.md#the-api)). `--control` is an
+  option of both: give the same one to both.
+- Its files are in `/var/lib/torngat-controller-serve`: `tls/` (the certificates of the API and the endpoints, with their
+  keys) and `uploads/`. At its first start it makes both certificates anew, for new keys, signed by the same cluster CA:
+  clients and nodes notice nothing. `torngatd init` and `torngatd restore` make none any more: a restore in place
+  keeps the ones of the machine ([how to replace them](backup.md)).
+- On a node updated in place, the old files stay where they were and nothing reads them: `pki/api.pem`, `pki/api.key`,
+  `pki/controller.pem`, `pki/controller.key` and `uploads/` in `/var/lib/torngat-controller`. Remove them by hand if you
+  want, **but no other file of `pki/`, which holds the cluster's CA key**; leave `pki/controller.*` on a
+  controller whose vote a recovery took away. An image upload that was not imported before the update must be sent again.
+- When a node leaves the cluster, and at `torngatd member reset`, `/var/lib/torngat-controller-serve` is not emptied yet
+  ([the programs of a node](nodes.md#the-two-programs-of-a-node)).
+- Logs of the API, the endpoints and the scheduling: `journalctl -u torngat-controller-serve`.
+- Restarting the serving program does not change which controller leads. While it does not run on the controller that
+  leads, the API and the endpoints do not answer; another controller does not take over by itself yet.
+
 ## The controller program opens its local sockets for the serving program (breaking)
 
 - The base image makes two more users, `torngat-serving` and `torngat-scheduling`. When the controller program's unit
   starts, it makes `/run/torngat-controller` (root's) and in it `serve` and `schedule`, and the controller program
   listens on a local socket in each (`seam.sock`, mode 0660, for the user `torngat-serving` only) once it can serve.
-  They are for the serving program a later update adds: nothing connects to them yet, and the API and the endpoints
-  work as before.
+  They are for the serving program (above).
 - A platform extension of this release needs this release's base image: on an older one the controller program's unit
   fails at its start, for want of the `torngat-serving` group, and is tried again every 2 seconds, so the node's
   controller program does not run. Install the node again from this release's host image.

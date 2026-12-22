@@ -189,6 +189,16 @@ const WIDER: &[&str] = &[
     "platform/settings",
 ];
 
+/// S6-N6 (#144 S2-6e): every key the scheduling program may write, the serving program may too, so
+/// until S2-8, while the scheduling loops run in it on a socket of their own, its user can write
+/// nothing more for it.
+#[test]
+fn the_scheduling_caller_writes_nothing_the_serving_one_may_not() {
+    for w in SCHEDULING_WRITES.allowed {
+        assert!(SERVING_WRITES.holds_prefix(w), "{w}");
+    }
+}
+
 /// The lists by whole segments: a key next to a listed one with a longer last segment is not on
 /// it; a key under an exception is not either.
 #[test]
@@ -1623,6 +1633,58 @@ async fn a_handle_over_the_socket_takes_no_operations_of_its_own() {
     store.shutdown().await.unwrap();
 }
 
+/// #144 S2-6e, review round 1: describing itself to the scheduling program, whose list holds no
+/// certificate operation, is no refusal and logs none (it says that it does not sign); the
+/// operation asked for by that caller is refused, and logged.
+#[tokio::test]
+async fn a_description_is_no_refusal_and_a_refusal_is_logged() {
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Logged {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logged = Logged::default();
+    let writer = logged.clone();
+    // This test's runtime runs on this thread alone, its server included.
+    let _on = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let refusals = || {
+        let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        text.matches("a call outside the caller's list was refused")
+            .count()
+    };
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let here = Seam::scheduling(store.clone()).with_operations(std::sync::Arc::new(Signs));
+    let over = crate::testing::over_socket(
+        here.clone(),
+        std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),
+        std::sync::Arc::new(|_| None),
+        torngat_store::ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await;
+    assert!(!over.seam.client().unwrap().signs());
+    assert_eq!(refusals(), 0, "a description logged as a refusal");
+    assert!(matches!(
+        here.renews_certificates(),
+        Err(OpError::Store(StoreError::Refused(_)))
+    ));
+    assert_eq!(refusals(), 1);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
 /// S2-5d S4: `Debug` of the handle shows its caller only, in both forms; a local read shows no
 /// value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1746,6 +1808,108 @@ async fn a_reconnect_to_the_same_run_goes_on() {
     over.start_server();
     assert!(after_cut(&over).await.is_ok());
     assert_eq!(client.fault(), None);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// The fault `client` meets, within 20 s, with no call made: its view's stream meets it.
+async fn fault_met(client: &crate::client::Client) -> crate::client::Fault {
+    let mut faulted = client.faulted();
+    let met = tokio::time::timeout(Duration::from_secs(20), faulted.wait_for(Option::is_some));
+    met.await.expect("no fault met").unwrap().clone().unwrap()
+}
+
+/// #144 S2-6e, S6-N3, Q519 a (fails first: the client tried again for ever): once `Describe`
+/// answered, nobody listening on the socket is a fault its program ends on: the controller
+/// program ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_listening_once_connected_is_a_fault() {
+    use crate::client::Fault;
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, mut over) = two_forms(&store).await;
+    let client = over.seam.client().unwrap().clone();
+    assert_eq!(client.fault(), None);
+    over.end_server().await;
+    assert_eq!(fault_met(&client).await, Fault::NoServer);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// #144 S2-6e: a socket bound and dropped before it was served (a controller program started
+/// again whose start failed) resets the connections waiting on it; the client then finds nobody
+/// listening, a fault, and does not wait on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_socket_dropped_unserved_is_a_fault() {
+    use crate::client::Fault;
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, mut over) = two_forms(&store).await;
+    let client = over.seam.client().unwrap().clone();
+    // Bound over the server's, so that the client never finds the path empty before it.
+    let next = over.socket().with_extension("next");
+    let unserved = std::os::unix::net::UnixListener::bind(&next).unwrap();
+    std::fs::rename(&next, over.socket()).unwrap();
+    over.end_server().await;
+    // The client's connection, taken from the queue here to know that it came.
+    let taken = tokio::task::spawn_blocking(move || {
+        let (c, _) = unserved.accept().unwrap();
+        (c, unserved)
+    });
+    let taken = tokio::time::timeout(Duration::from_secs(20), taken).await;
+    assert_eq!(client.fault(), None);
+    std::fs::remove_file(over.socket()).unwrap();
+    drop(taken);
+    assert_eq!(fault_met(&client).await, Fault::NoServer);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// #144 S2-6e: before `Describe` answered, nobody listening is no fault: the serving program
+/// waits for its controller program and tries again.
+#[tokio::test]
+async fn nobody_listening_before_the_first_answer_is_no_fault() {
+    use crate::client::{Client, Config, ConnectError};
+    let dir = TempDir::new().unwrap();
+    let r = Client::connect(Config {
+        path: dir.path().join("seam.sock"),
+        server_uid: rustix::process::geteuid().as_raw(),
+        caller: Caller::Serving,
+    })
+    .await;
+    assert!(matches!(r, Err(ConnectError::Unavailable(_))), "{r:?}");
+}
+
+/// #144 S2-6e: since when a client is connected without a break: nothing while it is not, and a
+/// later instant once it is again, so that what listens through it counts nothing it missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_is_connected_since_its_last_break() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, mut over) = two_forms(&store).await;
+    let client = over.seam.client().unwrap().clone();
+    let first = client.connected_since().unwrap();
+    // A new view of the same stream keeps it.
+    over.seam
+        .put(key("compute/since"), b"v".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    assert_eq!(client.connected_since(), Some(first));
+    over.stop_server().await;
+    let until = async |there: bool| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while client.connected_since().is_some() != there {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    until(false).await;
+    let broken = std::time::Instant::now();
+    over.start_server();
+    until(true).await;
+    assert!(client.connected_since().unwrap() > broken);
     drop(over);
     store.shutdown().await.unwrap();
 }
