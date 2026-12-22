@@ -21,7 +21,8 @@ use super::{MAX_STATES_A_SECOND, TIMING, Table, Timing, checked, stamp};
 use crate::SchedulerStatusHandle;
 use crate::server::{RELEASE, Socket};
 
-/// The least time between two warnings of states that failed their checks.
+/// The least time between two warnings of states that failed their checks, and of calls ended for
+/// heartbeats that may be missed.
 const WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The serving program's side of the liveness stream: its table, and where the scheduler's state
@@ -37,6 +38,19 @@ pub struct Server {
     stopping: tokio::sync::watch::Sender<bool>,
     /// When states that failed their checks were last warned of.
     warned: Mutex<Option<Instant>>,
+    /// When a call ended at a gap was last warned of.
+    warned_gap: Mutex<Option<Instant>>,
+}
+
+/// Whether to warn again, at most every [`WARN_EVERY`], of what `last` says when it was last warned
+/// of.
+fn warns(last: &Mutex<Option<Instant>>) -> bool {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = last.is_none_or(|w| w.elapsed() >= WARN_EVERY);
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
 }
 
 impl std::fmt::Debug for Server {
@@ -77,6 +91,7 @@ impl Server {
             calls: tokio::sync::watch::Sender::new(0),
             stopping: tokio::sync::watch::Sender::new(false),
             warned: Mutex::new(None),
+            warned_gap: Mutex::new(None),
         }
     }
 
@@ -170,9 +185,7 @@ impl Server {
 
     /// Warns of a state that failed its checks, at most once a minute.
     fn warn(&self, why: super::Unchecked) {
-        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
-        if warned.is_none_or(|w| w.elapsed() >= WARN_EVERY) {
-            *warned = Some(Instant::now());
+        if warns(&self.warned) {
             tracing::warn!(error = %why, "the scheduling program said a state that fails its checks: not shown");
         }
     }
@@ -380,7 +393,10 @@ impl v1::heard_server::Heard for Listens {
                     }
                     Down::Gone => None,
                     Down::Gap => {
-                        tracing::debug!("heartbeats may be missed: no liveness stream until none is");
+                        if warns(&server.warned_gap) {
+                            tracing::warn!("heartbeats may be missed: the scheduling program gets \
+                                no liveness stream until none is (said at most once a minute)");
+                        }
                         Some(Status::unavailable("heartbeats may be missed: call again"))
                     }
                 },

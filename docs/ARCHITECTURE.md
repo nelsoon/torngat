@@ -1726,10 +1726,11 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   The server's status value is its own, shown nowhere yet: the API shows the loops'. The stream
   says nothing of a time that may lack heartbeats (`Table::since`): a call is ended
   (`UNAVAILABLE`), or not opened, while the serving program has no connection to its controller
-  program, once that connection is a later one, or while this controller takes itself for the
-  leader and none of its confirmations over the serving socket was answered for 10 s
-  (`CONFIRM_GRACE`: that socket's calls fail, the scheduling socket's may not). The client calls
-  again, so its opening is after the gap.
+  program, once that connection is a later one, or, on a controller that takes itself for the
+  leader, while no confirmation over the serving socket started in the last 10 s
+  (`CONFIRM_GRACE`) and was answered within 3 s (`CONFIRMED_FOR`), and once the run of such
+  confirmations is a later one (`Current::unbroken_since`): that socket's calls fail or wait then,
+  the scheduling socket's may not. The client calls again, so its opening is after the gap.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
   scheduling program: systemd restarts it, and the node's status and the log show the fault

@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use torngat_apiserver::{AppState, Listener, Runs, serve_tls_until};
 use torngat_controller::{CertSlot, Heard, Liveness, STOP_GRACE, Sched, Serving, Stop};
-use torngat_members::leader::{Current, Lead, Leader};
+use torngat_members::leader::{Current, Leader};
 use torngat_pki::ServerRole;
 use torngat_seam::client::{Client, Config, ConnectError, Ended, Fault};
 use torngat_seam::{Caller, Mode, Seam};
@@ -531,25 +531,25 @@ async fn follow(client: Client, current: Current, members: Members) -> String {
 struct HeardThrough {
     live: Liveness,
     client: Client,
-    /// Whether this controller is current as the leader, for the stream.
+    /// This controller's confirmations over the serving socket, for the stream.
     current: Current,
 }
 
 /// What the liveness stream sends (#144 S2-8b): the table, since when it has listened through the
-/// connection ([`Heard::since`]). Not while this controller takes itself for the leader and its
-/// confirmations over the serving socket have not been answered for
-/// [`torngat_members::leader::CONFIRM_GRACE`]: that side's calls fail then, a heartbeat's with
-/// them, while the scheduling socket's may be answered, so the scheduling program would take
-/// nodes that live for silent. The stream ends, and its next opening is after that gap.
+/// connection ([`Heard::since`]), and, on a controller that takes itself for the leader, since its
+/// confirmations over the serving socket were last answered in time without a break
+/// ([`Current::unbroken_since`]). While they are not answered, or each only after 3 s or more
+/// ([`torngat_members::leader::CONFIRMED_FOR`]; the controller program answers one within 3 s, so
+/// the calls wait), a heartbeat's checks fail with them, though the scheduling socket's calls may
+/// be answered: the scheduling program would take nodes that live for silent. The stream ends
+/// after [`torngat_members::leader::CONFIRM_GRACE`] of it, and its next opening is after that gap.
 impl torngat_seam::heard::Table for HeardThrough {
     fn heard_after(&self, mark: u64) -> (Vec<(Uuid, Instant)>, u64) {
         torngat_seam::heard::Table::heard_after(&self.live, mark)
     }
 
     fn since(&self) -> Option<Instant> {
-        use torngat_store::Leadership as _;
-        let refuses = self.client.believes_leader() && self.current.lead() == Lead::Lost;
-        (!refuses).then(|| Heard::since(self)).flatten()
+        self.current.unbroken_since(Heard::since(self)?)
     }
 }
 
@@ -804,11 +804,12 @@ mod tests {
         store
     }
 
-    /// The leader's read indexes, not answered while the test holds them.
+    /// The leader's read indexes, each answered only after the time the test holds them for, or
+    /// once it holds them no more.
     #[derive(Debug)]
     struct Held(
         torngat_seam::testing::LeaderReads,
-        tokio::sync::watch::Receiver<bool>,
+        tokio::sync::watch::Receiver<Option<Duration>>,
     );
 
     impl torngat_members::leader::ReadIndexed for Held {
@@ -817,7 +818,12 @@ mod tests {
             by: tokio::time::Instant,
         ) -> torngat_members::leader::Answer<'_, u64> {
             Box::pin(async move {
-                let _ = self.1.clone().wait_for(|held| !held).await;
+                let mut held = self.1.clone();
+                let hold = *held.borrow_and_update();
+                if let Some(hold) = hold {
+                    let let_go = held.wait_for(Option::is_none);
+                    let _ = tokio::time::timeout(hold, let_go).await;
+                }
                 self.0.apply_read_index(by).await
             })
         }
@@ -846,14 +852,20 @@ mod tests {
     /// socket alone ends the stream, and its next opening is after the gap: its connection lost
     /// (fails first with the table's own opening, S2-8a's: the stream lived through it); and its
     /// connection standing but every place of its calls taken, so that no heartbeat is admitted
-    /// (fails first without the leader's confirmations counted: the connection never broke).
+    /// (fails first without the leader's confirmations counted: the connection never broke); and
+    /// each call waiting about 3.5 s for a place, so that the confirmations do come, too late for
+    /// a heartbeat's checks (review round 1; fails first with [`Lead::Lost`] as the condition: the
+    /// lead only waits). Before them, a normal leader's stream stays open over a run of
+    /// confirmations longer than the grace.
+    ///
+    /// [`Lead::Lost`]: torngat_members::leader::Lead::Lost
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_gap_of_the_serving_socket_alone_opens_the_liveness_stream_again() {
         use torngat_members::leader::ReadIndexed as _;
         use torngat_seam::testing::{HeardOverSocket, LeaderReads, over_socket};
         let dir = tempfile::tempdir().unwrap();
         let store = leads(dir.path()).await;
-        let (hold, held) = tokio::sync::watch::channel(false);
+        let (hold, held) = tokio::sync::watch::channel(None);
         let over = async |here: Seam| {
             over_socket(
                 here,
@@ -885,6 +897,12 @@ mod tests {
         let at = Instant::now();
         serving.live.touch_at(node, at);
         until("heard", || l.last_heard(node) == Some(at)).await;
+        let opening = l.since();
+        let end = Instant::now() + torngat_members::leader::CONFIRM_GRACE + Duration::from_secs(2);
+        while Instant::now() < end {
+            assert_eq!(l.since(), opening, "a normal leader's stream ended");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         // Its connection lost.
         serves.stop_server().await;
@@ -899,7 +917,7 @@ mod tests {
         assert_eq!(l.last_heard(node), Some(at));
 
         // Its connection stands, its calls find no place.
-        hold.send(true).unwrap();
+        hold.send(Some(Duration::from_secs(600))).unwrap();
         let by = tokio::time::Instant::now() + Duration::from_secs(60);
         let taken: Vec<_> = (0..torngat_seam::bounds::CALLS_IN_FLIGHT)
             .map(|_| {
@@ -913,14 +931,113 @@ mod tests {
         assert_eq!(client.connected_since(), connected, "the connection broke");
         schedules.seam.confirm_leader().await.unwrap();
         let gap = Instant::now();
-        hold.send(false).unwrap();
+        hold.send(None).unwrap();
         for t in taken {
             assert!(t.await.unwrap());
         }
         until("opened once served again", || l.since().is_some()).await;
         assert!(l.since().unwrap() > gap);
+
+        // Twice as many callers as places, their calls spread over the 3.5 s each takes: every
+        // call waits about that long for its place.
+        let each = Duration::from_millis(3500);
+        hold.send(Some(each)).unwrap();
+        let places = u32::try_from(torngat_seam::bounds::CALLS_IN_FLIGHT).unwrap();
+        let mut callers = JoinSet::new();
+        for i in 0..2 * places {
+            let client = client.clone();
+            callers.spawn(async move {
+                tokio::time::sleep(each / places * (i % places)).await;
+                loop {
+                    let by = tokio::time::Instant::now() + Duration::from_secs(60);
+                    let _ = client.apply_read_index(by).await;
+                }
+            });
+        }
+        until("ended while every call waits", || l.since().is_none()).await;
+        assert_eq!(client.connected_since(), connected, "the connection broke");
+        schedules.seam.confirm_leader().await.unwrap();
+        let gap = Instant::now();
+        callers.shutdown().await;
+        hold.send(None).unwrap();
+        until("opened once in time again", || l.since().is_some()).await;
+        assert!(l.since().unwrap() > gap);
         drop((l, server, serves, schedules));
         store.shutdown().await.unwrap();
+    }
+
+    /// #144 S2-8b, review round 1: what the stream is told of a break. A loss of the confirmations
+    /// that began and ended between two looks at the table gives it a later time (fails first: the
+    /// same one before and after); a controller that does not take itself for the leader keeps its
+    /// stream, though nothing confirms it (fails without that half of the condition).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_stream_s_table_tells_each_break_and_keeps_a_follower_s_stream() {
+        use torngat_seam::testing::{LeaderReads, over_socket};
+        let through = async |store: &torngat_store::Store| {
+            let reads = Arc::new(LeaderReads(store.clone()));
+            let cluster = torngat_store::ClusterUid::from_bytes([7; 16]);
+            let here = Seam::serving(store.clone(), None);
+            over_socket(here, reads, Arc::new(|_| None), cluster, "the CA's".into()).await
+        };
+        let table = |client: &Client, current: &Current| HeardThrough {
+            live: Liveness::default(),
+            client: client.clone(),
+            current: current.clone(),
+        };
+        let told = torngat_seam::heard::Table::since;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = leads(dir.path()).await;
+        let serves = through(&store).await;
+        let client = serves.seam.client().unwrap();
+        let grace = Duration::from_millis(400);
+        let current = Current::with_bounds(client.clone(), Duration::from_millis(200), grace);
+        let t = table(client, &current);
+        assert_eq!(told(&t), None, "leads, never confirmed");
+        current.record(Instant::now(), &Ok(()));
+        let before = told(&t).unwrap();
+        tokio::time::sleep(grace + Duration::from_millis(50)).await;
+        current.record(Instant::now(), &Ok(()));
+        assert!(told(&t).unwrap() > before, "a loss between two looks");
+        drop(serves);
+        store.shutdown().await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let net = torngat_store::testnet::TestNet::default();
+        let config = torngat_store::default_config();
+        let store = torngat_store::Store::open(dir.path(), 1, config, net.factory(1))
+            .await
+            .unwrap();
+        let serves = through(&store).await;
+        let client = serves.seam.client().unwrap();
+        let t = table(client, &Current::new(client.clone()));
+        assert!(Heard::since(&t).is_some());
+        assert_eq!(told(&t), Heard::since(&t), "it does not lead");
+        drop(serves);
+        store.shutdown().await.unwrap();
+    }
+
+    /// The serving program ends when any of its tasks does (S6-N3), a listener's as the liveness
+    /// stream's or another: what [`serve`] then exits with is why it ended.
+    #[tokio::test]
+    async fn the_serving_program_ends_when_one_of_its_tasks_ends() {
+        for listener in [true, false] {
+            let mut running = Running {
+                listeners: JoinSet::new(),
+                tasks: JoinSet::new(),
+                stop: tokio::sync::watch::Sender::new(false),
+            };
+            running.listeners.spawn(std::future::pending());
+            running.tasks.spawn(std::future::pending());
+            let of = if listener {
+                &mut running.listeners
+            } else {
+                &mut running.tasks
+            };
+            of.spawn(async { "one stopped".into() });
+            let why = tokio::time::timeout(Duration::from_secs(10), running.ended()).await;
+            assert_eq!(why.unwrap(), "one stopped");
+        }
     }
 
     /// The settings of a unit, comments left out.

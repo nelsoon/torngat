@@ -678,6 +678,30 @@ fn the_serving_program_serves_the_liveness_socket_in_mode_services_only() {
     }
 }
 
+/// #144 S2-8b, review round 1: a start that cannot bind the liveness stream's socket fails, also
+/// when all else would be served: the program ends with a failure, for its unit to start it again.
+#[test]
+fn a_serving_program_that_cannot_bind_the_liveness_socket_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let end = Instant::now() + Duration::from_secs(60);
+    while !n.seam().is_dir() {
+        assert!(Instant::now() < end, "no seam");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let heard = n.seam().join("heard");
+    std::fs::write(&heard, b"not a directory").unwrap();
+    let mut serving = n.serve();
+    let status = serving.exit_within(Duration::from_secs(60));
+    assert!(!status.success());
+    let said = serving.stderr();
+    assert!(said.contains(heard.to_str().unwrap()), "{said}");
+    assert!(TcpStream::connect(&n.control).is_err());
+}
+
 /// Q521 a (#144 S2-6e): a controller whose serving program is away does not report that it runs
 /// the controller's services, and reports it once the serving program serves.
 #[test]

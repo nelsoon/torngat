@@ -189,6 +189,26 @@ struct Confirmation {
     /// When the read index of the leader this replica last applied was asked: taken before the
     /// request left, so the copy holds every write acknowledged before then.
     followed: Option<Instant>,
+    /// The last run of confirmations answered in time ([`Current::unbroken_since`]).
+    run: Option<Run>,
+}
+
+/// A run of confirmations that each left this replica [`Lead::Serving`] when recorded, none
+/// started `grace` or more after the one before: a time in which what it asks its store, or its
+/// controller program, is answered.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    /// When its first confirmation was recorded.
+    began: Instant,
+    /// When its last one started; `None` once a definite answer that this replica does not lead
+    /// ended it.
+    last: Option<Instant>,
+}
+
+impl Run {
+    fn goes_on(&self, grace: Duration) -> bool {
+        self.last.is_some_and(|at| at.elapsed() < grace)
+    }
 }
 
 /// What a member that does not lead may do from its own copy, from the last read index of the
@@ -479,16 +499,45 @@ impl Current {
                 if held.followed.is_some_and(|f| f <= at) {
                     held.followed = None;
                 }
+                // One that took too long to leave it serving counts for no run.
+                if self.lead_of(&held) == Lead::Serving {
+                    let run = held.run.filter(|r| r.goes_on(self.0.grace));
+                    held.run = Some(Run {
+                        began: run.map_or_else(Instant::now, |r| r.began),
+                        last: held.at,
+                    });
+                }
             }
             Err(e) if e.is_definite() => {
                 if held.at.is_none_or(|confirmed| confirmed <= at) {
                     held.lost = Some(held.lost.map_or(at, |t| t.max(at)));
+                    if let Some(run) = &mut held.run {
+                        run.last = None;
+                    }
                 }
             }
             // Late: the last confirmation ages.
             Err(_) => {}
         }
         (before, self.lead_of(&held))
+    }
+
+    /// Since when what listens since `opened`, and needs this member's calls answered to hear (a
+    /// heartbeat is checked with them), has listened without a break that its confirmations show:
+    /// the later of `opened` and the beginning of the last run of confirmations answered in time.
+    /// `None` while this replica takes itself for the leader and that run is over, or none began:
+    /// no confirmation that left it [`Lead::Serving`] when recorded started within the grace, or
+    /// one said definitely that it does not lead. So [`Lead::Lost`] is always `None` here, and so
+    /// are confirmations that do come but take `confirmed_for` or longer each, which keep it
+    /// [`Lead::Waiting`]. The next one in time begins a new run, so what is told after a break is
+    /// later than what was told before it, also when nobody asked in between. A member that does
+    /// not take itself for the leader is never `None`: its confirmations tell nothing.
+    pub fn unbroken_since(&self, opened: Instant) -> Option<Instant> {
+        let held = self.held();
+        if self.0.view.believes_leader() && !held.run.is_some_and(|r| r.goes_on(self.0.grace)) {
+            return None;
+        }
+        Some(held.run.map_or(opened, |r| r.began.max(opened)))
     }
 
     /// What this member may do from its own copy now, as a member that does not lead.
@@ -827,6 +876,66 @@ mod tests {
                 if fail { Err("no leader".into()) } else { Ok(1) }
             })
         }
+    }
+
+    /// #144 S2-8b: what listens through this member's calls has done so without a break since the
+    /// later of its opening and the run of confirmations in time. The run goes on over late ones
+    /// within the grace; a loss that began and ended while nobody asked gives a later time, and so
+    /// does a definite answer; confirmations that come but each took too long to leave it
+    /// serving (never [`Lead::Lost`]) end it.
+    #[tokio::test]
+    async fn a_break_of_the_confirmations_is_told_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let (prompt, grace) = (Duration::from_millis(300), Duration::from_secs(1));
+        let current = Current::with_bounds(store.clone(), prompt, grace);
+        let ago = |d: Duration| Instant::now().checked_sub(d).unwrap();
+        let opened = Instant::now();
+        assert_eq!(current.unbroken_since(opened), None, "never confirmed");
+        current.record(Instant::now(), &Ok(()));
+        let first = current.unbroken_since(opened).unwrap();
+        assert!(first >= opened);
+        let later = Instant::now() + Duration::from_secs(60);
+        assert_eq!(current.unbroken_since(later), Some(later));
+        // A run of confirmations, slow ones and a late one among them: one time throughout.
+        for i in 0..12 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match i % 3 {
+                0 => current.record(Instant::now(), &Ok(())),
+                1 => current.record(ago(Duration::from_millis(80)), &Ok(())),
+                _ => current.record(Instant::now(), &Err(Unconfirmed::QuorumLate)),
+            };
+            assert_eq!(current.unbroken_since(opened), Some(first), "{i}");
+        }
+        // A loss nobody saw.
+        tokio::time::sleep(grace + Duration::from_millis(50)).await;
+        current.record(Instant::now(), &Ok(()));
+        let second = current.unbroken_since(opened).unwrap();
+        assert!(second > first, "a loss between two looks");
+        // Each took too long: waiting, never lost, and yet no heartbeat is checked in time.
+        let end = Instant::now() + grace + Duration::from_millis(100);
+        while Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            current.record(ago(prompt + Duration::from_millis(50)), &Ok(()));
+            assert_ne!(current.lead(), Lead::Lost);
+        }
+        assert_eq!(current.unbroken_since(opened), None, "each took too long");
+        current.record(Instant::now(), &Ok(()));
+        let third = current.unbroken_since(opened).unwrap();
+        assert!(third > second);
+        // Told that it does not lead, and confirmed again at once.
+        let not_leader = Err(Unconfirmed::NotLeader { leader: Some(2) });
+        current.record(Instant::now(), &not_leader);
+        assert_eq!(current.unbroken_since(opened), None, "told definitely");
+        current.record(Instant::now(), &Ok(()));
+        assert!(current.unbroken_since(opened).unwrap() > third);
+        store.shutdown().await.unwrap();
+        // A member that does not take itself for the leader: nothing is confirmed.
+        let dir = tempfile::tempdir().unwrap();
+        let store = no_leader(dir.path()).await;
+        let current = Current::new(store.clone());
+        assert_eq!(current.unbroken_since(opened), Some(opened));
+        store.shutdown().await.unwrap();
     }
 
     /// The follower half (3.2 of the spec): fresh while a read index of the leader was applied,

@@ -5325,6 +5325,8 @@ mod tests {
         let made = at("torngat_seam::heard::Server::new(table, said)");
         let runs = at("sched.run(ROUND).await;");
         assert!(listens < bound && bound < own && own < made && made < runs);
+        // Among the listeners: the program ends once it is not served.
+        at("listeners.spawn(async move { format!(\"liveness stream stopped:");
         assert!(services.contains("scheduler: sched.status(),"));
         assert_eq!(code.matches("sched.status()").count(), 1);
         assert_eq!(code.matches("bind_heard(").count(), 1);
