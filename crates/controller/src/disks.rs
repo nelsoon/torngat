@@ -430,7 +430,8 @@ pub async fn disks_once(s: &Sched) -> Result<(Option<World>, usize), ScheduleErr
 
 /// The pass over `w`, as read. Returns `w` for the scheduler, without the instances whose boot
 /// disk was not made because something changed since: an instance that is not listed waits for
-/// the next `World`, untold.
+/// the next `World`, untold, unless the pass changed something else, when the round reads a fresh
+/// one.
 async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleError> {
     let mut count = 0;
     let mut waiting = Vec::new();
@@ -1049,6 +1050,37 @@ mod tests {
             assert_eq!(boot_owner(&store).await, Some(inst.metadata.uid));
             store.shutdown().await.unwrap();
         }
+    }
+
+    /// #145: a volume of the boot volume's name made between the pass's read and its write, the
+    /// instance as read, is never written over: it stays as it is, with no owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_boot_volume_is_not_made_over_a_volume_of_its_name() {
+        let (_dir, store, ctl, inst) = with_boot_disk(json!({})).await;
+        let w = World::read(&store).await.unwrap().unwrap();
+        let other: Volume = obj(
+            "web-boot",
+            project(),
+            json!({"volume_type": "fast", "size_gib": 1}),
+            json!({}),
+        );
+        let key = keys::volume(&inst.metadata.scope, &other.metadata.name).unwrap();
+        let value = serde_json::to_vec(&other).unwrap();
+        let revision = store
+            .put(key.clone(), value, Precondition::None)
+            .await
+            .unwrap();
+
+        let (_, count) = disks_pass(ctl.sched(), w).await.unwrap();
+        let stored = store.get(&key).await.unwrap().unwrap();
+        let v: Volume = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(
+            (stored.revision, v.metadata.uid),
+            (revision, other.metadata.uid),
+            "written over"
+        );
+        assert_eq!(count, 0);
+        store.shutdown().await.unwrap();
     }
 
     #[test]

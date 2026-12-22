@@ -1069,6 +1069,42 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// #145: volumes of the names of the image's two, made between the pass's read and its writes,
+    /// the image as read, are never written over: they stay as they are, with no owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_s_volume_is_not_made_over_a_volume_of_its_name() {
+        let (_dir, store, ctl, image) = importing().await;
+        let read = store.get(&image_key(&image)).await.unwrap().unwrap();
+        let mut others = Vec::new();
+        for name in ["m-staging", "m-image"] {
+            let other: Volume = obj(
+                name,
+                json!({"volume_type": "fast", "size_gib": 1}),
+                json!({}),
+            );
+            let key = keys::volume(&image.metadata.scope, &other.metadata.name).unwrap();
+            let value = serde_json::to_vec(&other).unwrap();
+            let revision = store
+                .put(key.clone(), value, Precondition::None)
+                .await
+                .unwrap();
+            others.push((key, revision, other.metadata.uid));
+        }
+
+        let count = step_as_read(&ctl, &image, read.revision).await;
+        for (key, revision, uid) in others {
+            let stored = store.get(&key).await.unwrap().unwrap();
+            let v: Volume = serde_json::from_slice(&stored.value).unwrap();
+            assert_eq!(
+                (stored.revision, v.metadata.uid),
+                (revision, uid),
+                "{key:?} written over"
+            );
+        }
+        assert_eq!(count, 0);
+        store.shutdown().await.unwrap();
+    }
+
     #[test]
     fn node_with_most_room() {
         let pool = |name: &str, node: &str, cap: u64, ready: bool| -> StoragePool {
