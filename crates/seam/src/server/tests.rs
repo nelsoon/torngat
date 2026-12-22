@@ -110,14 +110,24 @@ struct Served {
 }
 
 impl Served {
+    /// A new client, once the server takes its connection, within 10 s: one that was closed or
+    /// cut may still hold its place among [`crate::bounds::CONNECTIONS`] for a moment, and a
+    /// program tries again then too.
     async fn client(&self) -> Client {
-        Client::connect(Config {
+        let config = Config {
             path: self.path.clone(),
             server_uid: me().0,
             caller: self.here.caller(),
-        })
-        .await
-        .unwrap()
+        };
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match Client::connect(config.clone()).await {
+                Err(ConnectError::Unavailable(_)) if tokio::time::Instant::now() < end => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                connected => return connected.unwrap(),
+            }
+        }
     }
 
     fn entered(&self) -> usize {
@@ -3952,10 +3962,19 @@ async fn a_client_for_one_caller_stops_on_the_other_s_socket() {
             "{client:?}: {wrong:?}"
         );
         assert_ne!(s.client().await.caller(), client);
-        let status = raw(&s.path)
-            .describe(v1::DescribeRequest { caller: 0 })
-            .await
-            .unwrap_err();
+        // A third connection: the two before may still hold the socket's places for a moment.
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let no_caller = v1::DescribeRequest { caller: 0 };
+                let status = raw(&s.path).describe(no_caller).await.unwrap_err();
+                if !closed(&status) {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
         s.stop().await;
     }
