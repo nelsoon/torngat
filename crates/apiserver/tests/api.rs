@@ -3976,8 +3976,8 @@ async fn an_instance_whose_boot_volume_does_not_decode_is_not_removed() {
     let spec = json!({"vcpus": 1, "memory_mib": 512,
                       "boot_disk": {"volume_type": "fast", "size_gib": 10, "keep": true}});
     let uri = format!("{BASE}?instance_id=vm-1");
-    let (s, v) = call(&e.app, "POST", &uri, Some(json!({"spec": spec})), true).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, create) = call(&e.app, "POST", &uri, Some(json!({"spec": spec})), true).await;
+    assert_eq!(s, StatusCode::OK, "{create}");
     let vkey = vm_1_boot();
     let none = torngat_store::Precondition::None;
     e.store
@@ -3989,6 +3989,10 @@ async fn an_instance_whose_boot_volume_does_not_decode_is_not_removed() {
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
     let (s, _) = call(&e.app, "GET", &one, None, true).await;
     assert_eq!(s, StatusCode::OK);
+    // Nothing was done: its create still runs.
+    let create = format!("/v1/operations/{}", create["id"].as_str().unwrap());
+    let (_, c) = call(&e.app, "GET", &create, None, true).await;
+    assert_eq!(c["done"], false, "{c}");
     e.store.delete(vkey, none).await.unwrap();
     let (s, v) = call(&e.app, "DELETE", &one, None, true).await;
     assert_eq!((s, &v["done"]), (StatusCode::OK, &json!(true)), "{v}");

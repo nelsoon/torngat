@@ -6,11 +6,13 @@
 //! operation done first, then the object, with a compare-and-swap on the revision whose status it
 //! read. A done operation is the decision: a pass that stopped between the two writes (a crash, a
 //! lost race, a store error) leaves the object to a later pass, which removes it whatever its
-//! status says by then, so a done operation always ends with the object gone. Once the object is
-//! gone, the interface pass releases its addresses and the disks pass its
-//! volumes (its boot disk as the write that removed the object settled it, from the instance's
-//! `boot_disk.keep`: `torngat_seam::remove_instance`), as for any instance that is gone, and the
-//! node gets the instance's `Remove` (`crate::node_index`).
+//! status says by then, so a done operation ends with the object gone. An instance whose boot
+//! volume does not decode stays, its operation not done: that volume is read before both writes
+//! (#602). Only one that stops decoding between them leaves a done operation with its object,
+//! until it can be read again. Once the object is gone, the interface pass releases its addresses
+//! and the disks pass its volumes (its boot disk as the write that removed the object settled it,
+//! from the instance's `boot_disk.keep`: `torngat_seam::remove_instance`), as for any instance that
+//! is gone, and the node gets the instance's `Remove` (`crate::node_index`).
 //!
 //! What finishes a delete is the instance's own status, which only its node writes
 //! (`ReportInstance`, refused from any other node): a report from before the delete is at an older
@@ -115,7 +117,8 @@ async fn finish_one(
     if !decided {
         return Ok(false);
     }
-    if let Some(id) = op {
+    let finish = async {
+        let Some(id) = op else { return Ok(()) };
         let op = Operation {
             id,
             target: ops::target(inst),
@@ -123,15 +126,18 @@ async fn finish_one(
             error: None,
             message: None,
         };
-        if !ops::finish(seam, op).await? {
-            return Ok(false);
+        if ops::finish(seam, op).await? {
+            Ok(())
+        } else {
+            Err(StoreError::PreconditionFailed { current: None }.into())
         }
-    }
-    match torngat_seam::remove_instance(seam, inst, revision).await {
+    };
+    match torngat_seam::remove_instance(seam, inst, revision, finish).await {
         Ok(_) => Ok(true),
-        // It or its boot volume changed since it was read: the next pass looks again.
-        Err(StoreError::PreconditionFailed { .. }) => Ok(false),
-        Err(e) => Err(e.into()),
+        // It, its boot volume or its operation changed since it was read: the next pass looks
+        // again.
+        Err(ScheduleError::Store(StoreError::PreconditionFailed { .. })) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -630,6 +636,36 @@ mod tests {
                 assert_eq!((status.owner, status.size_bytes), (None, 7), "{what}");
             }
         }
+        store.shutdown().await.unwrap();
+    }
+
+    /// #602: while the boot volume of an instance its node reported stopped does not decode, the
+    /// instance stays and its operation is not done; readable again, both end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_is_not_done_while_its_boot_volume_does_not_decode() {
+        let (_dir, store) = store().await;
+        n1(&store).await;
+        let ctl = ctl(&store);
+        let op = Uuid::now_v7();
+        let mut a: Value =
+            serde_json::from_slice(&deleting("a", Some("n1"), "stopped", 2, op)).unwrap();
+        a["spec"]["boot_disk"] = json!({"volume_type": "fast", "size_gib": 1});
+        let scope = serde_json::from_value(a["metadata"]["scope"].clone()).unwrap();
+        let vkey = keys::volume(&scope, &crate::node_index::tests::n("a-boot")).unwrap();
+        for (k, v) in [
+            (vkey.clone(), b"not a volume".to_vec()),
+            (ikey("a"), serde_json::to_vec(&a).unwrap()),
+        ] {
+            store.put(k, v, Precondition::None).await.unwrap();
+        }
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
+        assert!(store.get(&ikey("a")).await.unwrap().is_some());
+        assert!(!op_done(&store, op).await, "done while the instance stays");
+
+        store.delete(vkey, Precondition::None).await.unwrap();
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
+        assert!(store.get(&ikey("a")).await.unwrap().is_none());
+        assert!(op_done(&store, op).await);
         store.shutdown().await.unwrap();
     }
 }

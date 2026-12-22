@@ -17,25 +17,19 @@ use crate::allocations::as_read;
 /// is as read here (or still absent). The mark it had before (`delete_with_it`) follows `keep`
 /// only once a disks pass has run, so it decides nothing here.
 ///
+/// `first` is what the caller does before the instance is gone (its operation done, its create
+/// cancelled). It runs after the volume's read, so not at all when that volume does not decode,
+/// and before the write, which is not made if it fails.
+///
 /// Fails as a conditional delete of the instance: `PreconditionFailed` when the instance (`None`:
 /// it is gone) or the volume changed meanwhile; nothing was written, read again. A volume that
 /// does not decode is an error, and the instance stays: whose it is cannot be told.
-pub async fn remove_instance(
+pub async fn remove_instance<E: From<StoreError>>(
     kv: &impl Kv,
     inst: &Instance,
     revision: u64,
-) -> Result<u64, StoreError> {
-    remove_then(kv, inst, revision, async {}).await
-}
-
-/// [`remove_instance`], with `between` run after the volume's read and before the write (a
-/// test's seam for what changes there).
-async fn remove_then(
-    kv: &impl Kv,
-    inst: &Instance,
-    revision: u64,
-    between: impl Future<Output = ()>,
-) -> Result<u64, StoreError> {
+    first: impl Future<Output = Result<(), E>>,
+) -> Result<u64, E> {
     let (scope, name) = (&inst.metadata.scope, &inst.metadata.name);
     let ikey = key("compute", scope, "instances", name)?;
     let mut conditions = vec![Condition::Revision {
@@ -63,17 +57,18 @@ async fn remove_then(
             }
         }
     }
-    between.await;
-    match kv.transact(Transaction::new(conditions, operations)).await {
+    first.await?;
+    let written = kv.transact(Transaction::new(conditions, operations)).await;
+    written.map_err(|e| match e {
         // The instance's condition is the first; where it held, only the volume changed.
-        Err(StoreError::ConditionFailed { failed }) => Err(StoreError::PreconditionFailed {
+        StoreError::ConditionFailed { failed } => E::from(StoreError::PreconditionFailed {
             current: failed
                 .iter()
                 .find(|f| f.position == 0)
                 .map_or(Some(revision), |f| f.current),
         }),
-        r => r,
-    }
+        e => e.into(),
+    })
 }
 
 fn key(keyspace: &str, scope: &Scope, kind: &str, name: &Name) -> Result<Key, StoreError> {
@@ -152,8 +147,11 @@ mod tests {
         put(&store, VOLUME, &volume(0)).await;
         let rev = put(&store, INSTANCE, &instance(false)).await;
         let mut kept = 0;
-        let patch = async { kept = put(&store, INSTANCE, &instance(true)).await };
-        let r = remove_then(&store, &inst(false), rev, patch).await;
+        let patch = async {
+            kept = put(&store, INSTANCE, &instance(true)).await;
+            Ok(())
+        };
+        let r = remove_instance(&store, &inst(false), rev, patch).await;
         assert_eq!(failed(r), Some(kept));
         assert!(read(&store, INSTANCE).await.is_some());
         assert_eq!(read(&store, VOLUME).await, Some(volume(0)));
@@ -166,14 +164,24 @@ mod tests {
             }
             let report = async {
                 put(&store, VOLUME, &volume(7)).await;
+                Ok(())
             };
-            let r = remove_then(&store, &inst(true), kept, report).await;
+            let r = remove_instance(&store, &inst(true), kept, report).await;
             assert_eq!(failed(r), Some(kept), "made: {made}");
             assert!(read(&store, INSTANCE).await.is_some());
             assert_eq!(read(&store, VOLUME).await, Some(volume(7)));
         }
 
-        remove_instance(&store, &inst(true), kept).await.unwrap();
+        // What the caller does first fails: nothing is written.
+        let fails = async { Err(StoreError::Closed) };
+        let r = remove_instance(&store, &inst(true), kept, fails).await;
+        assert!(matches!(r, Err(StoreError::Closed)), "{r:?}");
+        assert!(read(&store, INSTANCE).await.is_some());
+
+        let nothing = async { Ok::<_, StoreError>(()) };
+        remove_instance(&store, &inst(true), kept, nothing)
+            .await
+            .unwrap();
         assert!(read(&store, INSTANCE).await.is_none());
         let left = read(&store, VOLUME).await.unwrap();
         assert_eq!(left["status"].get("owner"), None, "{left}");
@@ -184,8 +192,9 @@ mod tests {
         let gone = async {
             let at = key(INSTANCE);
             store.delete(at, Precondition::None).await.unwrap();
+            Ok(())
         };
-        let r = remove_then(&store, &inst(true), rev, gone).await;
+        let r = remove_instance(&store, &inst(true), rev, gone).await;
         assert_eq!(failed(r), None);
         store.shutdown().await.unwrap();
     }
