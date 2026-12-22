@@ -1805,6 +1805,10 @@ async fn a_stream_ended_by_a_leader_that_knew_no_successor_names_it_once_known()
     }
     let new = (1..=3).find(|id| *id != OLD).unwrap();
     three.net.cut_after_next_vote(new, OLD);
+    // The third member is cut too: `hand_to` waits out its 10 s, as the old leader never sees `new`
+    // lead, and a `new` starved meanwhile loses the lead to the third, which told the old one (#139).
+    let third = (1..=3).find(|id| ![OLD, new].contains(id)).unwrap();
+    three.net.cut(third, OLD);
     hand_to(&three, new).await;
     until(
         "the old leader steps down knowing no leader",

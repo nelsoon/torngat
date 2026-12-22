@@ -136,6 +136,10 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A look at a state a test has a time to reach (`until` in `crates/controller/tests/storage.rs`)
   reads with that time as its bound (`read`), not the store's 5 s: a disk stalled for longer than
   that failed seven tests at once, `Unavailable`, each with most of its time left.
+- A test that keeps a former leader from learning who leads cuts every other member's messages to
+  it, not only those of the member it hands leadership to
+  (`a_stream_ended_by_a_leader_that_knew_no_successor_names_it_once_known`): on a loaded machine
+  that member lost the lead to the third within the hand-over's wait, and the third told it.
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
