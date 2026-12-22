@@ -32,7 +32,9 @@ use crate::codec::BoundedDecoder;
 /// 6: `Describe` gives the mode, the controller program's run and its release; every call names
 /// the run; the boot proof's relay (`Relay.ProveBoot` on the wire; `Node.ProveBoot` in the operations list) and the serving program's state, asked the
 /// other way, on the serving socket only (#144 S2-6b).
-pub const SEAM_PROTOCOL: u32 = 6;
+/// 7: the serving caller's `ReadSet`, several keys and prefixes from one view, within bounds of
+/// rows and bytes, and the failure that says which was passed (#556 R3-5b).
+pub const SEAM_PROTOCOL: u32 = 7;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
@@ -80,6 +82,18 @@ pub fn store_header(cluster: &[u8], id: u64) -> String {
 
 /// Most prefixes in one read or one watch.
 pub const MAX_PREFIXES: usize = 64;
+
+/// Most keys of one `ReadSet`, most prefixes, most rows under each prefix, and most bytes of keys
+/// and values in its answer (protocol 7; the store's `torngat_store::read_set`: equal, tested in
+/// `torngat_seam`).
+pub const MAX_SET_KEYS: usize = 16;
+pub const MAX_SET_PREFIXES: usize = 8;
+pub const MAX_SET_ROWS: usize = 256;
+pub const MAX_SET_BYTES: usize = 2 << 20;
+
+/// `ReadSet`'s answer at its bounds: the keys and values, 32 bytes at most of numbers, tags and
+/// lengths for each row or key, and the rest of the message.
+const SET: usize = MAX_SET_BYTES + (MAX_SET_KEYS + MAX_SET_PREFIXES * MAX_SET_ROWS) * 32 + FRAME;
 
 /// Most bytes of the rows of one page of a listing or a read (`RowsPage`), encoded: the sum of
 /// each row's encoded length with its field's tag and length. With the rest of the page it stays
@@ -153,6 +167,7 @@ bounds! {
     ViewRequest => FRAME,
     ApplyReadIndexRequest => FRAME,
     ReadBehindLeaderRequest => PREFIXES,
+    ReadSetRequest => FRAME,
     VolumeRequest => FRAME,
     RenewalTokenRequest => FRAME,
     NodeRequest => FRAME,
@@ -190,6 +205,7 @@ bounds! {
     ViewState => FRAME,
     LocalGetAnswer => MAX_STORED_BYTES + FRAME,
     ApplyReadIndexAnswer => FRAME,
+    ReadSetAnswer => SET,
     OpAnswer => FRAME,
     RenewalTokenAnswer => FRAME,
     CertificateAnswer => FRAME,
@@ -445,6 +461,23 @@ mod tests {
                     key: "a/b".into(),
                     value: s(),
                     precondition: None
+                }
+            ),
+            format!(
+                "{:?}",
+                ReadSetAnswer {
+                    answer: Some(read_set_answer::Answer::Read(SetRead {
+                        index: 1,
+                        keys: vec![KeyState {
+                            state: Some(key_state::State::Found(versioned()))
+                        }],
+                        prefixes: vec![PrefixRows {
+                            rows: vec![Row {
+                                key: "a/b".into(),
+                                value: Some(versioned())
+                            }]
+                        }],
+                    }))
                 }
             ),
             format!("{:?}", operation::Kind::Put(s())),

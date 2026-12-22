@@ -45,8 +45,8 @@
 // Zero and long. A count or a time means what it means to the store in one process, never
 // something of its own: a zero `ListRequest.limit` lists nothing (and one above the store's
 // `MAX_LIST` lists that many); a zero time (`ConfirmWithin`'s `quorum_ms` and `apply_ms`, the
-// `within_ms` of `WaitAppliedRequest`, `ApplyReadIndexRequest` and `ReadBehindLeaderRequest`) is a
-// deadline already passed, taken as the store and the read index source take one in one process:
+// `within_ms` of `WaitAppliedRequest`, `ApplyReadIndexRequest`, `ReadBehindLeaderRequest` and
+// `ReadSetRequest`) is a deadline already passed, taken as the store and the read index source take one in one process:
 // what holds already is answered, what must be waited for is late at once (`quorum_late`,
 // `apply_late`, `applied = false`, `failed`, `unavailable`). Every call is answered within 30 s
 // (`torngat_seam::bounds::CALL_WITHIN`): a longer time is cut to it.
@@ -141,6 +141,16 @@ service Store {
   // The serving caller only: a read behind a read index of the leader, in pages. Its failure is
   // always `unavailable` (why it failed is for the server's log only).
   rpc ReadBehindLeader(ReadBehindLeaderRequest) returns (stream RowsPage);
+  // The serving caller only (protocol 7, #556 R3-5b): several keys and every key under several
+  // prefixes, from one view of this replica behind a read index of the leader asked after the
+  // call. Every key and prefix is checked against the caller's lists before anything is read: one
+  // refused refuses the call. Bounded: `torngat_proto::seam::MAX_SET_KEYS` keys and
+  // `MAX_SET_PREFIXES` prefixes (more is a request refused, `INVALID_ARGUMENT`), and of what is
+  // found `MAX_SET_ROWS` rows under each prefix and `MAX_SET_BYTES` of keys and values in all
+  // (`failed { set_too_large }`). One message, whole or a failure: never a part. A call among the
+  // calls in flight, not a full reading. A read index or a read that failed is `unavailable` (why
+  // is for the server's log only).
+  rpc ReadSet(ReadSetRequest) returns (ReadSetAnswer);
   // The scheduling caller only: the lead this replica holds now (`Lead`), `failed { not_leader }`
   // on one that does not lead. Take it right after a confirmation.
   rpc LeadToken(LeadTokenRequest) returns (LeadAnswer);
@@ -521,6 +531,52 @@ message ReadBehindLeaderRequest {
   uint64 within_ms = 2;
 }
 
+// ---- A read of a set (protocol 7, #556 R3-5b) ----
+
+message ReadSetRequest {
+  repeated string keys = 1;
+  repeated string prefixes = 2;
+  uint64 within_ms = 3;
+}
+
+// One key of a set: its value, or that there is no such key.
+message KeyState {
+  oneof state {
+    Versioned found = 1;
+    Unit absent = 2;
+  }
+}
+
+// The rows under one prefix of a set, in key order.
+message PrefixRows {
+  repeated Row rows = 1;
+}
+
+message SetRead {
+  // The last entry applied in the one view everything below was read from.
+  uint64 index = 1;
+  // One for each key asked, in the order asked; and so the prefixes. Another number of either is
+  // not an answer to the request.
+  repeated KeyState keys = 2;
+  repeated PrefixRows prefixes = 3;
+}
+
+message ReadSetAnswer {
+  oneof answer {
+    SetRead read = 1;
+    StoreFailure failed = 2;
+  }
+}
+
+// The bound a set, or what was found of it, passed.
+enum SetBound {
+  SET_BOUND_UNSTATED = 0;
+  SET_BOUND_KEYS = 1;
+  SET_BOUND_PREFIXES = 2;
+  SET_BOUND_ROWS = 3;
+  SET_BOUND_BYTES = 4;
+}
+
 // ---- The scheduling caller's own calls (protocol 5, #144 S2-5d-3) ----
 
 message LeadTokenRequest {}
@@ -602,6 +658,8 @@ message StoreFailure {
     // Its text only.
     string io = 11;
     string refused = 12;
+    // `ReadSet` only (protocol 7): nothing of what was read is given.
+    SetBound set_too_large = 13;
   }
 }
 

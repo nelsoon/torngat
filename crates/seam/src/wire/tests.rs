@@ -7,8 +7,8 @@ use torngat_proto::seam::{self, v1};
 use torngat_store::key::MAX_KEY_LEN;
 use torngat_store::{
     Condition, Event, FailedCondition, Key, MAX_CONDITIONS, MAX_OPERATIONS, MAX_TRANSACTION_BYTES,
-    MAX_VALUE_LEN, Operation, Precondition, Prefix, StoreError, TRANSACTION_VERSION, Transaction,
-    Unconfirmed, Versioned,
+    MAX_VALUE_LEN, Operation, Precondition, Prefix, ReadSet, SetBound, SetRead, StoreError,
+    TRANSACTION_VERSION, Transaction, Unconfirmed, Versioned,
 };
 
 use super::{Wire, WireError, prefixes};
@@ -55,6 +55,10 @@ fn store_errors() -> Vec<StoreError> {
         StoreError::Raft("raft stopped".into()),
         StoreError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)),
         StoreError::Refused("Serving may not write keys/x".into()),
+        StoreError::SetTooLarge(SetBound::Keys),
+        StoreError::SetTooLarge(SetBound::Prefixes),
+        StoreError::SetTooLarge(SetBound::Rows),
+        StoreError::SetTooLarge(SetBound::Bytes),
     ];
     for e in &all {
         match e {
@@ -69,7 +73,8 @@ fn store_errors() -> Vec<StoreError> {
             | StoreError::Unavailable
             | StoreError::Raft(_)
             | StoreError::Io(_)
-            | StoreError::Refused(_) => {}
+            | StoreError::Refused(_)
+            | StoreError::SetTooLarge(_) => {}
         }
     }
     all
@@ -737,6 +742,93 @@ fn the_most_prefixes_of_the_longest_key_fit_their_bounds() {
     assert!(
         behind.encoded_len() <= seam::max_bytes::<v1::ReadBehindLeaderRequest>().expect("bound")
     );
+}
+
+/// `ReadSet` at its bounds (#556 R3-5b): the bounds are the store's; the largest request and an
+/// answer of the most rows, the most bytes and the longest numbers fit theirs, so that no set the
+/// store reads is lost to a message's bound.
+#[test]
+fn the_largest_set_fits_its_bounds() {
+    use torngat_store::{MAX_SET_BYTES, MAX_SET_KEYS, MAX_SET_PREFIXES, MAX_SET_ROWS};
+    assert_eq!(
+        (
+            seam::MAX_SET_KEYS,
+            seam::MAX_SET_PREFIXES,
+            seam::MAX_SET_ROWS,
+            seam::MAX_SET_BYTES
+        ),
+        (MAX_SET_KEYS, MAX_SET_PREFIXES, MAX_SET_ROWS, MAX_SET_BYTES)
+    );
+    let request = v1::ReadSetRequest {
+        keys: vec!["k".repeat(MAX_KEY_LEN); MAX_SET_KEYS],
+        prefixes: vec!["p".repeat(MAX_KEY_LEN); MAX_SET_PREFIXES],
+        within_ms: u64::MAX,
+    };
+    assert!(request.encoded_len() <= seam::max_bytes::<v1::ReadSetRequest>().expect("bound"));
+
+    let rows = MAX_SET_KEYS + MAX_SET_PREFIXES * MAX_SET_ROWS;
+    let path = "compute/a";
+    let each = MAX_SET_BYTES / rows - path.len();
+    let found = |len: usize| Versioned {
+        revision: u64::MAX,
+        value: vec![1; len],
+    };
+    let mut read = SetRead {
+        keys: vec![Some(found(each)); MAX_SET_KEYS],
+        prefixes: vec![vec![(key(path), found(each)); MAX_SET_ROWS]; MAX_SET_PREFIXES],
+        index: u64::MAX,
+    };
+    // What the division left, so that the bytes are the bound's exactly.
+    read.keys[0] = Some(found(each + MAX_SET_BYTES % rows));
+    let answer = v1::ReadSetAnswer {
+        answer: Some(v1::read_set_answer::Answer::Read(super::set_read_to_wire(
+            read,
+        ))),
+    };
+    assert!(answer.encoded_len() > MAX_SET_BYTES);
+    assert!(answer.encoded_len() <= seam::max_bytes::<v1::ReadSetAnswer>().expect("bound"));
+}
+
+/// A set's answer comes back whole and in order, an absent key as absent; one with another number
+/// of keys or prefixes than were asked, a key whose state is not said, or a bound this version
+/// does not know is refused, never read as absent or empty.
+#[test]
+fn a_set_s_answer_is_whole_or_refused() {
+    let asked = ReadSet::new(
+        vec![key("compute/a"), key("compute/b")],
+        vec![Prefix::from(&key("compute/p"))],
+    )
+    .expect("set");
+    let found = Versioned {
+        revision: 4,
+        value: vec![1],
+    };
+    let read = SetRead {
+        keys: vec![None, Some(found.clone())],
+        prefixes: vec![vec![(key("compute/p/1"), found)]],
+        index: 9,
+    };
+    let sent = super::set_read_to_wire(read.clone());
+    let back = |m: v1::SetRead| super::set_read_from_wire(m, &asked);
+    assert_eq!(back(sent.clone()).expect("whole"), read);
+    let mut fewer = sent.clone();
+    fewer.keys.truncate(1);
+    assert!(back(fewer).is_err());
+    let mut without = sent.clone();
+    without.prefixes.clear();
+    assert!(back(without).is_err());
+    let mut more = sent.clone();
+    more.prefixes.extend([v1::PrefixRows::default()]);
+    assert!(back(more).is_err());
+    let mut unsaid = sent;
+    unsaid.keys[0] = v1::KeyState { state: None };
+    assert!(back(unsaid).is_err());
+    for bound in [0, 5] {
+        let failed = v1::StoreFailure {
+            kind: Some(v1::store_failure::Kind::SetTooLarge(bound)),
+        };
+        assert!(StoreError::from_wire(failed).is_err(), "{bound}");
+    }
 }
 
 /// The operations' arguments and answers on the wire (#144 S2-5c).
