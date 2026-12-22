@@ -565,7 +565,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `Store::confirm_leader` has confirmed, just before, that
   this controller leads (a quorum acknowledged it after the call); a round also stops before its
   next pass once the replica no longer takes itself for the leader. Since #144 S2-4b
-  `run_scheduler` runs three loops, each with its own confirmation: the scheduling round
+  there are three loops, each with its own confirmation (since S2-6e the serving program runs the
+  first two, `Sched::run`, and the controller program its own, `run_own_loop`): the scheduling round
   (`sched::tick`: deletes, the removal of compute, disks, storage, interfaces, images,
   reachability), the scheduler's placement loop (`scheduler::run`), both through the scheduling
   caller's handle, and the controller's own loop (`housekeeping::run`: the membership
