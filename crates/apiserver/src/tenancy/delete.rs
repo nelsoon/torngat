@@ -74,13 +74,15 @@ const LEFT: [(&str, &str); 3] = [
 const OPERATIONS: &str = "operations";
 
 /// What `iam` holds of `of`, each with what is there before the object's path. Of a project the
-/// role bindings on it; of an organization everything: its identity providers, the role bindings on
+/// role bindings on it and its tags; of an organization everything: its identity providers, the role bindings on
 /// it and in it, and the names of its deleted providers. It keeps no object from being deleted, and
 /// goes after it, before the rows of [`LEFT`]. Written out for the scan of what the serving program
 /// touches (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Scope) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let Scope::Organization { org } = of else {
-        return Ok(vec![(given_on(of, "bindings")?, "")]);
+        // The tags are one record, whose key is the prefix itself.
+        let own = [given_on(of, "bindings"), given_on(of, "tags")];
+        return own.into_iter().map(|p| Ok((p?, ""))).collect();
     };
     let org = org.as_str();
     let kept = Prefix::new("iam", ["orgs", org]).map(|p| (p, ""));

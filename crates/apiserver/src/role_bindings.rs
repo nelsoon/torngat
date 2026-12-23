@@ -38,7 +38,7 @@ use crate::handlers::{
     DEFAULT_PAGE, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query, store_key,
 };
 use crate::identity_providers::whole_record;
-use crate::load::{NodeRead, custom_roles, decoded, given_on, node};
+use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
 use crate::revision::etag;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
@@ -401,10 +401,11 @@ pub(crate) fn role_as(role: &RoleName, owner: Option<RoleOwner>) -> String {
     }
 }
 
-/// How many role bindings a refused delete of a provider or a custom role names.
-const NAMED: usize = 10;
+/// How many role bindings a refused delete of a provider or a custom role names, and how many
+/// tagged nodes that of a tag.
+pub(crate) const NAMED: usize = 10;
 /// How many rows one read of the search for them has.
-const SEARCH: usize = 500;
+pub(crate) const SEARCH: usize = 500;
 
 /// The role bindings, on `root` and in it, that `rests` on what is being deleted: their paths, one
 /// more than [`NAMED`] at most. Of the platform's, only those on the platform itself: an
@@ -527,14 +528,17 @@ async fn searched(
     root: &Scope,
     rests: impl Fn(&BindingRecord) -> bool,
 ) -> Result<Vec<String>, ApiError> {
-    let Some(_turn) = st.loads.search(root) else {
-        return Err(ApiError::TooSoon {
-            why: "another delete is looking for the role bindings that rest on what it deletes"
-                .into(),
-            wait: 1,
-        });
-    };
-    resting(st, root, rests).await
+    let _turn = turn(st, org)?;
+    resting(st, org, rests).await
+}
+
+/// The turn to search `org` for what rests on what is being deleted ([`crate::load::Loads::search`]).
+pub(crate) fn turn(st: &AppState, org: &Name) -> Result<SearchTurn, ApiError> {
+    let turn = st.loads.search(org);
+    turn.ok_or_else(|| ApiError::TooSoon {
+        why: "another delete is looking for what rests on what it deletes".into(),
+        wait: 1,
+    })
 }
 
 fn some_of(mut found: Vec<String>) -> String {
@@ -568,22 +572,33 @@ pub(crate) async fn none_gives(
     if found.is_empty() {
         return Ok(());
     }
-    let list = Permission::IamRoleBindingsList;
-    let mut may_list = by.also(list, &root).await;
-    // Not in one view with the decision, which a role binding found may have come after: both again,
-    // or the refusal would leave them out by chance.
-    if let Err(ApiError::PermissionUnchecked) = may_list {
-        by.decide_again().await?;
-        may_list = by.also(list, &root).await;
-    }
-    let these = match may_list {
-        Ok(()) => format!(": {}", some_of(found)),
-        Err(ApiError::PermissionDenied { .. }) => String::new(),
-        Err(e) => return Err(e),
-    };
+    let these = named_to(by, Permission::IamRoleBindingsList, org, found).await?;
     Err(ApiError::FailedPrecondition(format!(
         "{what} is given to someone, remove the role bindings that give it first{these}"
     )))
+}
+
+/// What was `found` to rest on what is therefore not deleted, for the end of the refusal: named to a
+/// caller who has `permission` on `org`, and nothing to another.
+pub(crate) async fn named_to(
+    by: &Authorized,
+    permission: Permission,
+    org: &Name,
+    found: Vec<String>,
+) -> Result<String, ApiError> {
+    let root = Scope::Organization { org: org.clone() };
+    let mut may_list = by.also(permission, &root).await;
+    // Not in one view with the decision, which what was found may have come after: both again, or the
+    // refusal would leave it out by chance.
+    if let Err(ApiError::PermissionUnchecked) = may_list {
+        by.decide_again().await?;
+        may_list = by.also(permission, &root).await;
+    }
+    match may_list {
+        Ok(()) => Ok(format!(": {}", some_of(found))),
+        Err(ApiError::PermissionDenied { .. }) => Ok(String::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// A user, a group or an account, for messages and the log: an identifier in quotes, and escaped.

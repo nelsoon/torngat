@@ -41,7 +41,7 @@ pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,
-    Tags, decode_tags, encode_tags,
+    Tags, decode_node_tags, decode_tags, encode_tags,
 };
 
 /// Who makes a request, once authenticated. A new kind of caller is a new variant: every `match`

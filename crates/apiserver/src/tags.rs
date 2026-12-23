@@ -9,14 +9,19 @@
 //! A key whose record cannot be read is listed as that; it can be deleted by its name, and is never
 //! changed, as nobody can say which values it has.
 
+use std::collections::BTreeSet;
+
 use axum::extract::{Extension, Path, State};
 use torngat_api::tag::{
     CreateTagKeyRequest, MAX_TAG_KEYS_PER_ORGANIZATION, MAX_TAG_VALUES_PER_KEY, NewTagValue,
     TagError, TagKey, TagValue,
 };
+use torngat_api::tenancy::State as Life;
 use torngat_api::view::Empty;
-use torngat_api::{Etag, Name};
-use torngat_iam::{Format, Principal, StoredTagKey, StoredTagValue, TagDamage};
+use torngat_api::{Etag, Name, Scope};
+use torngat_iam::{
+    Format, Permission, Principal, StoredTagKey, StoredTagValue, TagDamage, Tags, decode_node_tags,
+};
 use torngat_store::{Condition, Key, Operation, Prefix, Versioned};
 use uuid::Uuid;
 
@@ -29,8 +34,8 @@ use crate::handlers::{
 };
 use crate::load::NodeRead;
 use crate::revision::{check_etag, etag};
-use crate::role_bindings::{still_there, write_on};
-use crate::tenancy::{Body, changed, log_change, path, resolved};
+use crate::role_bindings::{NAMED, SEARCH, named_to, still_there, turn, write_on};
+use crate::tenancy::{Body, changed, log_change, path, resolved, state_now};
 use crate::{ApiError, AppState};
 
 impl From<TagError> for ApiError {
@@ -64,11 +69,40 @@ impl Named {
         format!("orgs/{}/tagKeys/{}", self.org, self.key)
     }
 
-    // This and the next written out from the keyspace on, for the scan of what a program may touch
+    fn value_path(&self, value: &Name) -> String {
+        format!("{}/values/{value}", self.path())
+    }
+
+    // This and the next three written out from the keyspace on, for the scan of what a program may touch
     // (`crates/torngatd/tests/store_sides.rs`).
     fn stored_at(&self) -> Result<Key, ApiError> {
         let (org, key) = (self.org.as_str(), self.key.as_str());
         store_key("iam", &["orgs", org, "tag-keys", key])
+    }
+}
+
+/// The record of the tags attached to an organization or a project.
+fn tags_at(of: &Scope) -> Result<Key, ApiError> {
+    match of {
+        Scope::Platform => Err(ApiError::Internal("the platform has no tags".into())),
+        Scope::Organization { org } => store_key("iam", &["orgs", org.as_str(), "tags"]),
+        Scope::Project { org, project } => {
+            let (org, project) = (org.as_str(), project.as_str());
+            store_key("iam", &["orgs", org, "projects", project, "tags"])
+        }
+    }
+}
+
+/// The node, in the organization `org`, whose tags are at `key`; `None`: they are no node's.
+fn node_of(org: &Name, key: &Key) -> Option<Scope> {
+    let org = org.clone();
+    match key.as_str().split('/').collect::<Vec<_>>()[..] {
+        ["iam", "orgs", _, "tags"] => Some(Scope::Organization { org }),
+        ["iam", "orgs", _, "projects", project, "tags"] => {
+            let project = Name::new(project).ok()?;
+            Some(Scope::Project { org, project })
+        }
+        _ => None,
     }
 }
 
@@ -285,11 +319,10 @@ pub async fn delete_tag_value(
 /// Makes `edit` of the key `named`, or deletes it (`None`), if its etag is the one given; answers
 /// the key as it is from then on, `None` once it is deleted.
 ///
-/// Nothing looks for who has the key or the value attached, as no route attaches one yet
-/// (`a_tag_that_is_attached_is_not_deleted`). The search that comes with it is safe only after
-/// [`still_there`] and if every attach, a project's too, puts the organization's state key again:
-/// one made after the search then fails this write, and it looks again. Not as a role binding on a
-/// project does, which puts the project's key alone.
+/// What is attached is not deleted ([`none_has`]). That search is safe only after [`still_there`],
+/// and if every attach, a project's too, puts the organization's state key again: one made after the
+/// search then fails this write, and it looks again. Not as a role binding on a project does, which
+/// puts the project's key alone.
 async fn change(
     st: &AppState,
     by: Principal,
@@ -309,13 +342,20 @@ async fn change(
             resolved(&on.of, Some(at.0))?;
             let old = stored(&st, &named).await?;
             check_etag(st.cluster, etag.as_ref(), &old)?;
-            let read = StoredTagKey::decode(named.key.as_str(), &old.value);
+            let read = StoredTagKey::decode(named.key.as_str(), &old.value).ok();
             let uid = read.as_ref().map(|k| k.uid).unwrap_or_default();
-            let left = edit.as_ref().map(|edit| edited(&named, read.ok(), edit));
+            let left = edit.as_ref().map(|edit| edited(&named, read.clone(), edit));
             let (value, change) = match left.transpose()? {
                 Some((left, change)) => (Some(left.encode()?), change),
                 None => (None, "deleted".to_owned()),
             };
+            if let Some(gone) = Gone::by(&st, &named, read.as_ref(), edit.as_ref()).await? {
+                let what = match &edit {
+                    Some(Edit::Remove(value)) => named.value_path(value),
+                    _ => named.path(),
+                };
+                none_has(&st, &within.by, &named.org, &gone, &what).await?;
+            }
             let key = named.stored_at()?;
             let was = vec![Condition::Revision {
                 key: key.clone(),
@@ -335,6 +375,117 @@ async fn change(
     .await
 }
 
+/// What a request takes away, by the uids that a node's tags name it by.
+enum Gone {
+    Key(Uuid),
+    Value(Uuid, Uuid),
+    /// A key that cannot be read. Any tag of a key that is none of these, the organization's that can
+    /// be, may be of it.
+    NoneOf(BTreeSet<Uuid>),
+}
+
+impl Gone {
+    /// What `edit` takes away of the key that was `read` (`None`: it cannot be).
+    async fn by(
+        st: &AppState,
+        named: &Named,
+        read: Option<&StoredTagKey>,
+        edit: Option<&Edit>,
+    ) -> Result<Option<Self>, ApiError> {
+        Ok(match (read, edit) {
+            (_, Some(Edit::Add(_))) => None,
+            (Some(key), Some(Edit::Remove(name))) => {
+                let value = key.values.iter().find(|v| v.name == *name);
+                value.map(|v| Self::Value(key.uid, v.uid))
+            }
+            (Some(key), None) => Some(Self::Key(key.uid)),
+            (None, _) => {
+                let most = MAX_TAG_KEYS_PER_ORGANIZATION;
+                let rows = st.seam.list(&keys_of(&named.org)?, None, most).await?;
+                let read = |(key, v): &(Key, Versioned)| {
+                    StoredTagKey::decode(last_segment(key), &v.value).ok()
+                };
+                Some(Self::NoneOf(
+                    rows.iter().filter_map(read).map(|k| k.uid).collect(),
+                ))
+            }
+        })
+    }
+
+    fn is_in(&self, tags: &Tags) -> bool {
+        match self {
+            Self::Key(key) => tags.contains_key(key),
+            Self::Value(key, value) => tags.get(key) == Some(value),
+            Self::NoneOf(others) => tags.keys().any(|key| !others.contains(key)),
+        }
+    }
+}
+
+/// Refuses to delete `what`, of `org`, while an organization or a project has a tag of it: a rule
+/// that reads the tag would change with it. One whose tags cannot be read may have it. What an
+/// earlier object of the name had does not count, nor what one that is gone left. Which they are is
+/// said to who may read the tags.
+async fn none_has(
+    st: &AppState,
+    by: &Authorized,
+    org: &Name,
+    gone: &Gone,
+    what: &str,
+) -> Result<(), ApiError> {
+    let found = {
+        let _turn = turn(st, org)?;
+        attached(st, org, gone).await?
+    };
+    if found.is_empty() {
+        return Ok(());
+    }
+    let these = named_to(by, Permission::IamTagKeysList, org, found).await?;
+    Err(ApiError::FailedPrecondition(format!(
+        "{what} is attached to something, take it off first{these}"
+    )))
+}
+
+/// Who has a tag of `gone`, or may have it: one more than [`NAMED`] at least, if there are.
+async fn attached(st: &AppState, org: &Name, gone: &Gone) -> Result<Vec<String>, ApiError> {
+    let projects = Prefix::new("iam", ["orgs", org.as_str(), "projects"])
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let own = tags_at(&Scope::Organization { org: org.clone() })?;
+    let mut rows: Vec<_> = st
+        .seam
+        .get(&own)
+        .await?
+        .map(|v| (own, v))
+        .into_iter()
+        .collect();
+    let (mut found, mut after, mut more) = (Vec::new(), None, true);
+    loop {
+        for (key, v) in &rows {
+            let Some(of) = node_of(org, key) else {
+                continue;
+            };
+            let tags = decode_node_tags(&v.value);
+            if tags.as_ref().is_ok_and(|(_, tags)| !gone.is_in(tags)) {
+                continue;
+            }
+            let state = state_now(st, &of).await?.map(|(state, _)| state);
+            let there = state.filter(|s| !matches!(s.state, Life::Gone(_)));
+            match (there, tags) {
+                (Some(there), Ok((uid, _))) if there.uid == uid => found.push(path(&of)),
+                (Some(_), Err(_)) => {
+                    found.push(format!("{} (its tags cannot be read)", path(&of)));
+                }
+                _ => {}
+            }
+        }
+        if !more || found.len() > NAMED {
+            return Ok(found);
+        }
+        rows = st.seam.list(&projects, after.as_ref(), SEARCH).await?;
+        more = rows.len() == SEARCH;
+        after = rows.last().map(|(key, _)| key.clone());
+    }
+}
+
 /// The key that was `read` (`None`: it cannot be) once `edit` is made of it, and what the log says.
 fn edited(
     named: &Named,
@@ -347,11 +498,10 @@ fn edited(
             named.path()
         ))
     })?;
-    let value_path = |name: &Name| format!("{}/values/{name}", named.path());
     let at = |name: &Name| key.values.iter().position(|v| v.name == *name);
     let change = match edit {
         Edit::Add(new) if at(&new.name).is_some() => {
-            return Err(ApiError::AlreadyExists(value_path(&new.name)));
+            return Err(ApiError::AlreadyExists(named.value_path(&new.name)));
         }
         Edit::Add(_) if key.values.len() >= MAX_TAG_VALUES_PER_KEY => {
             return Err(ApiError::FailedPrecondition(format!(
@@ -364,7 +514,7 @@ fn edited(
             format!("changed: added the value {}", new.name)
         }
         Edit::Remove(gone) => {
-            let at = at(gone).ok_or_else(|| ApiError::NotFound(value_path(gone)))?;
+            let at = at(gone).ok_or_else(|| ApiError::NotFound(named.value_path(gone)))?;
             key.values.remove(at);
             format!("changed: removed the value {gone}")
         }

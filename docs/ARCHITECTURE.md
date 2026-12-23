@@ -809,7 +809,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `.../tagKeys/{key}/values` and deleted at `.../values/{value}`. A key and its values are one record
   (`iam/orgs/<org>/tag-keys/<name>`), so the etag is the key's and changes with its values. Each write is made on the
   revisions of the record and of the organization's state key, read before it, and puts that key again: the bounds of
-  16 keys and of 16 values a key are exact.
+  16 keys and of 16 values a key are exact. A node's tags are one record beside its role bindings
+  (`iam/orgs/<org>/tags`, `iam/orgs/<org>/projects/<project>/tags`). A delete of a key or a value looks through them
+  first, in the turn that it shares with the deletes of providers and custom roles, and is refused while one has it.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the

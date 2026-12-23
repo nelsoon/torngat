@@ -1703,6 +1703,26 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The tags of a project are one record, and go with it, whether they can be read or not: a project
+/// made again under the name has none. Its organization's stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_project_leaves_no_tags() {
+    let e = Env::with_project().await;
+    let kept = ["orgs", "acme", "tags"];
+    let gone = ["orgs", "acme", "projects", "web", "tags"];
+    for at in [&kept[..], &gone] {
+        e.put("iam", at, &json!({"v": 9})).await;
+    }
+    e.ok("DELETE", &delete_of(e.web_uid().await)).await;
+    let tags = async |at: &[&str]| {
+        let key = Key::new("iam", at.iter().copied()).unwrap();
+        e.store.get(&key).await.unwrap()
+    };
+    assert!(tags(&gone).await.is_none());
+    assert!(tags(&kept).await.is_some());
+    e.store.shutdown().await.unwrap();
+}
+
 /// The name of a deleted organization is never given again, whatever is sent: its `gone` state
 /// stays as its delete wrote it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
