@@ -144,6 +144,7 @@ pub enum NewSessionError {
 }
 
 /// What a session is made from: a person, and what was checked when their provider's token was.
+#[derive(Debug, Clone, Copy)]
 pub struct SignIn<'a> {
     pub person: &'a Person,
     /// When the provider issued the token.
