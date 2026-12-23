@@ -652,7 +652,6 @@ pub async fn create_organization(
 ) -> Result<Json<Organization>, ApiError> {
     let q = query(q)?;
     let n = name("organization", &q.organization_id)?;
-    validate_organization_name(&n)?;
     let input = body(b)?;
     input.spec.validate()?;
     in_own_task(async move { create_organization_as(&st, &by, n, input, q.request_id).await }).await
@@ -667,6 +666,8 @@ pub(crate) async fn create_organization_as(
     input: Input<OrganizationSpec>,
     request_id: Option<Uuid>,
 ) -> Result<Json<Organization>, ApiError> {
+    // Here and not in the route: whatever makes an organization comes through here (#553).
+    validate_organization_name(&n)?;
     let of = Scope::Organization { org: n.clone() };
     let uid = Uuid::now_v7();
     let status = OrganizationStatus::default();
@@ -969,6 +970,28 @@ pub(crate) mod race_tests {
 
     fn input(display_name: &str) -> Input<ProjectSpec> {
         serde_json::from_value(json!({"spec": {"display_name": display_name}})).unwrap()
+    }
+
+    /// The function that writes an organization refuses the reserved names itself, so no caller of
+    /// it can make one, whatever it checked (#553).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_way_of_making_an_organization_skips_the_reserved_names() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let by = crate::testing::principal();
+        let before = store.export().await.unwrap();
+        for name in torngat_api::tenancy::RESERVED_ORGANIZATION_NAMES {
+            let input = serde_json::from_value(json!({"spec": {}})).unwrap();
+            let (org, id) = (Name::new(name).unwrap(), Some(Uuid::now_v7()));
+            let made = create_organization_as(&st, &by, org, input, id).await;
+            assert!(
+                matches!(&made, Err(ApiError::InvalidArgument(m)) if m.contains("reserved")),
+                "{name}: {made:?}"
+            );
+        }
+        assert_eq!(store.export().await.unwrap(), before);
+        store.shutdown().await.unwrap();
     }
 
     /// A project created in an organization, and a project changed, on a state key read before a
