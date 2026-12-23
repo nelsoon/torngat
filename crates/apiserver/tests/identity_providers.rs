@@ -12,7 +12,9 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use torngat_api::tenancy::{State, StateKey};
 use torngat_apiserver::{router, testing};
-use torngat_store::{Key, Precondition, Prefix, Store};
+use torngat_store::{
+    Condition, Key, Operation, Precondition, Prefix, Store, StoreError, Transaction,
+};
 use tower::ServiceExt;
 
 const ACME: &str = "/v1/orgs/acme/identityProviders";
@@ -106,9 +108,10 @@ impl Env {
 
     /// Changes `corp`'s spec, all of it as read but `field`.
     async fn set(&self, field: &str, value: Value) -> (u16, String, Value) {
-        let mut spec = self.ok("GET", CORP, None).await["spec"].take();
-        spec[field] = value;
-        self.call("PATCH", CORP, Some(json!({"spec": spec}))).await
+        let mut read = self.ok("GET", CORP, None).await;
+        read["spec"][field] = value;
+        let body = json!({"spec": read["spec"], "etag": read["metadata"]["etag"]});
+        self.call("PATCH", CORP, Some(body)).await
     }
 
     /// The generation of `corp`'s keys.
@@ -359,10 +362,11 @@ async fn a_change_that_throws_the_keys_away_is_a_new_generation() {
     e.ok("PATCH", CORP, Some(body)).await;
     assert_eq!(e.generation().await, want);
     // Several at once.
-    let mut spec = e.ok("GET", CORP, None).await["spec"].take();
-    spec["ca"] = json!(ca());
-    spec["keys_generation"] = json!(9);
-    e.ok("PATCH", CORP, Some(json!({"spec": spec}))).await;
+    let mut read = e.ok("GET", CORP, None).await;
+    read["spec"]["ca"] = json!(ca());
+    read["spec"]["keys_generation"] = json!(9);
+    let body = json!({"spec": read["spec"], "etag": read["metadata"]["etag"]});
+    e.ok("PATCH", CORP, Some(body)).await;
     assert_eq!(e.generation().await, want + 1);
     e.store.shutdown().await.unwrap();
 }
@@ -494,10 +498,9 @@ async fn a_provider_needs_its_organization() {
     e.store.shutdown().await.unwrap();
 }
 
-/// What cannot be read is `503`, never "none": not a free place, a free issuer or a past minute. And
-/// a `ca` that is no certificate is refused, by the API's own check too.
+/// A `ca` that is no certificate is refused, by the API's own check too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_damaged_provider_record_is_never_none() {
+async fn a_provider_s_ca_is_a_certificate() {
     let e = Env::with_corp().await;
     // DER, and no certificate.
     let not_one = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
@@ -507,26 +510,184 @@ async fn a_damaged_provider_record_is_never_none() {
     let mut with_it = spec("https://b.example");
     with_it["ca"] = json!(not_one);
     assert_eq!(e.try_create("acme", "b", with_it).await.0, 400);
+    e.store.shutdown().await.unwrap();
+}
 
+/// A record that cannot be read is never "none": reading or changing it is `503`, a list too, and no
+/// other provider is recorded until it is deleted. Its delete needs the etag, which the refusal of
+/// one without gives, and leaves the name taken. So does a record that is another one's, or whose
+/// spec could not be recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_provider_record_is_never_none() {
+    let e = Env::with_corp().await;
     let good = e.store.get(&iam(RECORD)).await.unwrap().unwrap().value;
-    e.put(RECORD, r#"{"spec": "Secret"}"#).await;
+    let good: Value = serde_json::from_slice(&good).unwrap();
+    let with = |pointer: &str, value: Value| {
+        let mut record = good.clone();
+        *record.pointer_mut(pointer).unwrap() = value;
+        record
+    };
     let create = async || e.try_create("acme", "b", spec("https://b.example")).await;
-    for (method, uri) in [
-        ("GET", ACME),
-        ("GET", CORP),
-        ("PATCH", CORP),
-        ("DELETE", CORP),
+    for bad in [
+        json!({"spec": "Secret"}),
+        with("/metadata/name", json!("other")),
+        with("/metadata/scope/org", json!("other")),
+        with("/spec/issuer", json!("https://idp.example:8443")),
+        with("/spec/audiences", json!([])),
     ] {
-        let body = (method == "PATCH").then(|| json!({"labels": {}}));
-        let (code, _, v) = e.call(method, uri, body).await;
-        assert_eq!(code, 503, "{method} {uri}: {v}");
+        e.put(RECORD, bad.to_string()).await;
+        for (method, uri) in [("GET", ACME), ("GET", CORP), ("PATCH", CORP)] {
+            let body = (method == "PATCH").then(|| json!({"labels": {}}));
+            let (code, _, v) = e.call(method, uri, body).await;
+            assert_eq!(code, 503, "{bad} {method} {uri}: {v}");
+        }
+        let (code, text) = refusal(&create().await);
+        assert_eq!(code, 400, "{bad}: {text}");
+        let why = "FAILED_PRECONDITION: the record of orgs/acme/identityProviders/corp cannot be \
+                   read: delete it first";
+        assert_eq!(text, why);
     }
-    assert_eq!(create().await.0, 503);
-    e.put(RECORD, good).await;
-    e.put(LAST, r#"{"v":2}"#).await;
-    assert_eq!(create().await.0, 503);
-    e.edit(LAST, |v| *v = json!({"v": 1, "time": ago(60)}))
-        .await;
+
+    let (code, text) = refusal(&e.call("DELETE", CORP, None).await);
+    assert_eq!(code, 400, "{text}");
+    let etag = text.split_once("etag ").expect("the etag").1.to_owned();
+    let delete = |etag: &str| format!("{CORP}?etag={}", etag.replace('"', "%22"));
+    e.put(RECORD, "damaged again").await;
+    assert_eq!(e.call("DELETE", &delete(&etag), None).await.0, 409);
+    let (_, text) = refusal(&e.call("DELETE", CORP, None).await);
+    let etag = text.split_once("etag ").expect("the etag").1.to_owned();
+    assert_eq!(e.ok("DELETE", &delete(&etag), None).await, json!({}));
+    let left = e.stored().await;
+    assert_eq!(left[0].0, "iam/gone/orgs/acme/providers/corp");
+    assert_eq!(left[0].1.get("uid"), None);
+    assert_eq!(e.ok("GET", ACME, None).await, json!({"items": []}));
+    e.a_minute_later().await;
+    let again = e.try_create("acme", "corp", spec("https://b.example"));
+    assert_eq!(again.await.0, 409);
     assert_eq!(create().await.0, 200);
+    e.store.shutdown().await.unwrap();
+}
+
+/// When an organization last recorded or deleted a provider cannot be read: it counts as now, and is
+/// written so, once. So it holds back for a minute, not for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_time_of_the_last_change_is_now() {
+    let e = Env::with_corp().await;
+    e.put(LAST, r#"{"v":2}"#).await;
+    let create = async || e.try_create("acme", "b", spec("https://b.example")).await;
+    assert_waits(&create().await, 60);
+    let written = e.store.get(&iam(LAST)).await.unwrap().unwrap();
+    assert_waits(&create().await, 60);
+    let now = e.store.get(&iam(LAST)).await.unwrap().unwrap();
+    assert_eq!(now.revision, written.revision);
+    e.a_minute_later().await;
+    assert_eq!(create().await.0, 200);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change of the spec names the version it was made from, or an older copy sent late would enable a
+/// provider that was stopped since. The stop itself needs none, but takes back no sign-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_copy_never_undoes_the_emergency_stop() {
+    let e = Env::with_corp().await;
+    let blind = async |spec: &Value| e.call("PATCH", CORP, Some(json!({"spec": spec}))).await;
+    let older = e.ok("GET", CORP, None).await["spec"].take();
+    let refused = |answer: (u16, String, Value)| {
+        let (code, text) = refusal(&answer);
+        assert_eq!(code, 400, "{text}");
+        assert!(text.starts_with("FAILED_PRECONDITION"), "{text}");
+        assert!(text.contains("metadata.etag"), "{text}");
+    };
+    let time = |h: u32| json!(format!("2026-12-22T{h:02}:00:00Z"));
+    let mut stop = older.clone();
+    stop["disabled"] = json!(true);
+    stop["tokens_not_before"] = time(10);
+    assert_eq!(blind(&stop).await.0, 200);
+    e.a_minute_later().await;
+    let stopped = e.stored().await;
+    refused(blind(&older).await);
+    for back in [json!(null), time(9)] {
+        let mut spec = stop.clone();
+        spec["tokens_not_before"] = back;
+        refused(blind(&spec).await);
+    }
+    assert_eq!(e.stored().await, stopped);
+    stop["tokens_not_before"] = time(11);
+    assert_eq!(blind(&stop).await.0, 200);
+    // The labels alone, and a spec that changes nothing.
+    e.ok("PATCH", CORP, Some(json!({"labels": {"a": "b"}})))
+        .await;
+    assert_eq!(blind(&stop).await.0, 200);
+    // With the etag, any change.
+    assert_eq!(e.set("tokens_not_before", json!(null)).await.0, 200);
+    e.a_minute_later().await;
+    assert_eq!(e.set("disabled", json!(false)).await.0, 200);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Each create, change, disable, enable and delete of a provider moves the organization's state key,
+/// what it says unchanged: a write decided on the state as read before one of them is not made
+/// after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_decided_before_a_provider_changed_is_not_made() {
+    let e = Env::new().await;
+    let state = Key::new("tenancy", ["state", "organizations", "acme"]).unwrap();
+    let new = format!("{ACME}?identity_provider_id=corp");
+    for step in ["create", "change", "disable", "enable", "delete"] {
+        let read = e.store.get(&state).await.unwrap().unwrap();
+        let done = match step {
+            "create" => {
+                let body = json!({"spec": spec("https://idp.example")});
+                e.call("POST", &new, Some(body)).await
+            }
+            "change" => e.set("max_token_age_seconds", json!(600)).await,
+            "disable" => e.set("disabled", json!(true)).await,
+            "enable" => {
+                let done = e.set("disabled", json!(false)).await;
+                e.a_minute_later().await;
+                e.set("disabled", json!(true)).await;
+                done
+            }
+            _ => e.call("DELETE", CORP, None).await,
+        };
+        assert_eq!(done.0, 200, "{step}: {}", done.2);
+        let decided = Transaction::new(
+            vec![Condition::Revision {
+                key: state.clone(),
+                revision: read.revision,
+            }],
+            vec![Operation::Put {
+                key: Key::new("compute", ["orgs", "acme", "x"]).unwrap(),
+                value: vec![],
+            }],
+        );
+        let refused = e.store.transact(decided).await;
+        let failed = matches!(refused, Err(StoreError::ConditionFailed { .. }));
+        assert!(failed, "{step}: {refused:?}");
+        let now = e.store.get(&state).await.unwrap().unwrap();
+        assert_eq!(now.value, read.value, "{step}");
+        e.a_minute_later().await;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The providers a page at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn providers_are_listed_in_pages() {
+    let e = Env::with_corp().await;
+    e.create("acme", "second", spec("https://b.example")).await;
+    let page = async |rest: &str| {
+        e.ok("GET", &format!("{ACME}?page_size=1{rest}"), None)
+            .await
+    };
+    let first = page("").await;
+    assert_eq!(first["items"][0]["metadata"]["name"], "corp");
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    let token = first["next_page_token"].as_str().unwrap();
+    let second = page(&format!("&page_token={token}")).await;
+    assert_eq!(second["items"][0]["metadata"]["name"], "second");
+    let token = second["next_page_token"].as_str().unwrap();
+    let last = page(&format!("&page_token={token}")).await;
+    assert_eq!(last, json!({"items": []}));
     e.store.shutdown().await.unwrap();
 }

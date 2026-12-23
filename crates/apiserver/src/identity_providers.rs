@@ -101,11 +101,13 @@ impl From<IdentityProviderError> for ApiError {
 /// What is left of a deleted provider. Its key is what counts: the name is taken for ever, also when
 /// the value does not decode.
 ///
-/// At-rest format, version 1: `{"v":1,"uid":"<uuid>","gone":"<RFC 3339>"}`.
+/// At-rest format, version 1: `{"v":1,"uid":"<uuid>","gone":"<RFC 3339>"}`, without `uid` when the
+/// record could not be read.
 #[derive(Debug, Serialize)]
 struct Gone {
     v: u32,
-    uid: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uid: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     gone: OffsetDateTime,
 }
@@ -147,19 +149,31 @@ fn wait(last: OffsetDateTime, now: OffsetDateTime) -> Option<u64> {
     (since.abs() < BETWEEN_CHANGES).then_some(left.as_seconds_f64().ceil() as u64)
 }
 
-/// The turn of a create or a delete of a provider of `org`: the condition that no other was made
-/// since this read, and the write that says it was made now. Refused while the last one is less than
-/// [`BETWEEN_CHANGES`] ago.
-async fn turn(st: &AppState, org: &Name) -> Result<(Condition, Operation), ApiError> {
+/// The turn of a create or a delete of a provider of `org`, resolved as `within`: the condition that
+/// no other was made since this read, and the write that says it was made now. Refused while the last
+/// one is less than [`BETWEEN_CHANGES`] ago. When it was cannot be read: it counts as now, and is
+/// written so, so that it is over in a minute.
+async fn turn(
+    st: &AppState,
+    within: &Resolved,
+    org: &Name,
+) -> Result<(Condition, Operation), ApiError> {
     let key = last_change_key(org)?;
     let time = now();
     let condition = match st.seam.get(&key).await? {
         None => Condition::Absent { key: key.clone() },
         Some(v) => {
-            let last = LastChange::decode(&v.value).ok_or_else(|| {
-                unreadable(key.as_str(), "another version, or it does not decode")
-            })?;
-            if let Some(wait) = wait(last.time, time) {
+            let last = match LastChange::decode(&v.value) {
+                Some(last) => last.time,
+                None => {
+                    // It logs it.
+                    let _ = unreadable(key.as_str(), "another version, or it does not decode");
+                    let now = serde_json::to_vec(&LastChange { v: VERSION, time })?;
+                    put_within(st, within.clone(), key.clone(), now, v.revision).await??;
+                    time
+                }
+            };
+            if let Some(wait) = wait(last, time) {
                 let why = format!(
                     "orgs/{org} recorded or deleted an identity provider less than a minute ago"
                 );
@@ -198,17 +212,60 @@ fn status_after(
         );
         return Err(ApiError::TooSoon { why, wait });
     }
+    let next = old.status.keys_generation.checked_add(1).ok_or_else(|| {
+        ApiError::FailedPrecondition(format!("{what}: its keys have no next generation"))
+    })?;
     Ok(IdentityProviderStatus {
-        keys_generation: old.status.keys_generation + 1,
+        keys_generation: next,
         keys_time: Some(now),
     })
 }
 
+/// Refuses a change of the spec from `old` to `new` that names no version (`metadata.etag`) and
+/// would undo what stops sign-ins: an older copy, sent late, enables a provider disabled since, or
+/// takes back a sign-out. The emergency stop itself needs no etag.
+fn needs_no_etag(
+    what: &str,
+    old: &IdentityProviderSpec,
+    new: &IdentityProviderSpec,
+) -> Result<(), ApiError> {
+    // `None` is before any time.
+    if new.disabled && new.tokens_not_before >= old.tokens_not_before {
+        return Ok(());
+    }
+    Err(ApiError::FailedPrecondition(format!(
+        "{what}: a change of the spec needs the metadata.etag that it was read with, unless it \
+         leaves the provider disabled and does not move tokens_not_before back"
+    )))
+}
+
 // ---------- the routes ----------
 
-/// The provider's record at `v`. One that cannot be read is `503`, why in the log, never "none".
-fn record(st: &AppState, what: &str, v: Versioned) -> Result<IdentityProvider, ApiError> {
-    decode(st, v).map_err(|_| unreadable(what, "its record does not decode"))
+/// The record of the provider `p`. One that cannot be read, is another one's or has a spec that no
+/// provider can have is `503`, in the log, never "none".
+fn record(st: &AppState, p: &ProviderName, v: Versioned) -> Result<IdentityProvider, ApiError> {
+    let its_own = |o: &IdentityProvider| {
+        o.metadata.scope == p.scope() && o.metadata.name == p.name && o.spec.validate().is_ok()
+    };
+    let read = decode(st, v).ok().filter(its_own);
+    let why = "it does not decode, is another provider's, or its spec is not valid";
+    read.ok_or_else(|| unreadable(&p.path(), why))
+}
+
+/// Where the record of the provider `p` is.
+fn at(p: &ProviderName) -> Result<At, ApiError> {
+    Ok(At {
+        key: provider_key(&p.org, &p.name)?,
+        path: p.path(),
+    })
+}
+
+/// The provider of `org` whose record is at `key`.
+fn at_key(org: &Name, key: &Key) -> Result<ProviderName, ApiError> {
+    Ok(ProviderName {
+        org: org.clone(),
+        name: name("identity provider", last_segment(key))?,
+    })
 }
 
 /// A spec that a provider can be given: `validate()`, and a `ca` that is a certificate.
@@ -246,7 +303,7 @@ pub async fn list_identity_providers(
     let (rows, next_page_token) = page(&st, q, &providers(&org)?, key).await?;
     let items = rows
         .into_iter()
-        .map(|(key, v)| record(&st, key.as_str(), v))
+        .map(|(key, v)| record(&st, &at_key(&org, &key)?, v))
         .collect::<Result<_, _>>()?;
     Ok(Json(ListResponse {
         items,
@@ -260,11 +317,8 @@ pub async fn get_identity_provider(
 ) -> Result<Json<IdentityProvider>, ApiError> {
     let p = ProviderName::parse(&org, &provider)?;
     readable(&st, &p.org).await?;
-    let at = At {
-        key: provider_key(&p.org, &p.name)?,
-        path: p.path(),
-    };
-    record(&st, &at.path, at.find(&st).await?).map(Json)
+    let at = at(&p)?;
+    record(&st, &p, at.find(&st).await?).map(Json)
 }
 
 #[derive(Debug, Deserialize)]
@@ -308,7 +362,7 @@ async fn create_in(
 
     // The turn is read before the other providers: none is made or deleted between the two that its
     // condition does not see. Its refusal comes last: waiting does not help against the others.
-    let turn = turn(st, &p.org).await;
+    let turn = turn(st, &within, &p.org).await;
     has_room(st, &p, issuer).await?;
     let (turn, take_turn) = turn?;
     let (key, gone) = (provider_key(&p.org, &p.name)?, gone_key(&p)?);
@@ -319,7 +373,7 @@ async fn create_in(
     ];
     let value = serde_json::to_vec(&obj)?;
     let writes = vec![Operation::Put { key, value }, take_turn];
-    let done = transact_within(st, within, conditions, writes).await?;
+    let done = transact_within(st, within.put_again(), conditions, writes).await?;
     log_change(by, KIND, &what, obj.metadata.uid, "created", &done);
     match done {
         Ok(revision) => {
@@ -361,12 +415,15 @@ async fn has_room(st: &AppState, p: &ProviderName, issuer: &str) -> Result<(), A
     }
     let count = rows.len();
     for (key, v) in rows {
-        let other = record(st, key.as_str(), v)?;
-        if other.spec.issuer == issuer {
-            return Err(ApiError::NameTaken(format!(
-                "{} has this issuer already",
-                resource_path(&p.scope(), "identityProviders", &other.metadata.name)
-            )));
+        let other = at_key(&p.org, &key)?;
+        let what = other.path();
+        let Ok(read) = record(st, &other, v) else {
+            let why = format!("the record of {what} cannot be read: delete it first");
+            return Err(ApiError::FailedPrecondition(why));
+        };
+        if read.spec.issuer == issuer {
+            let why = format!("{what} has this issuer already");
+            return Err(ApiError::NameTaken(why));
         }
     }
     if count >= MAX_PROVIDERS_PER_ORGANIZATION {
@@ -398,33 +455,37 @@ async fn update_in(
     by: &Principal,
     within: Resolved,
     p: ProviderName,
-    mut upd: Update<IdentityProviderSpec>,
+    upd: Update<IdentityProviderSpec>,
 ) -> Result<Json<IdentityProvider>, ApiError> {
-    let at = At {
-        key: provider_key(&p.org, &p.name)?,
-        path: p.path(),
-    };
+    let at = at(&p)?;
     let what = at.path.clone();
-    let change = match upd.spec_mut().map(|spec| spec.disabled) {
-        Some(true) => "changed, disabled",
-        Some(false) => "changed, enabled",
-        None => "changed",
-    };
-    // Every attempt is on the same object ([`update_object`]).
-    let uid = OnceLock::new();
+    let has_etag = upd.has_etag();
+    // Every attempt is on the same object with the same spec ([`update_object`]).
+    let (uid, change) = (OnceLock::new(), OnceLock::new());
     let read = |v| {
-        let old = record(st, &what, v)?;
+        let old = record(st, &p, v)?;
         uid.get_or_init(|| old.metadata.uid);
         Ok(old)
     };
     let check = async |old: IdentityProvider, new: IdentityProviderSpec| {
         old.spec.validate_change(&new)?;
         usable(&new)?;
+        if !has_etag {
+            needs_no_etag(&what, &old.spec, &new)?;
+        }
+        change.get_or_init(|| match (old.spec.disabled, new.disabled) {
+            (false, true) => "changed, disabled",
+            (true, false) => "changed, enabled",
+            _ => "changed",
+        });
         status_after(&what, &old, &new, now()).map(NewStatus)
     };
     let write = async |key: Key, value: Vec<u8>, revision: u64| {
-        let done = put_within(st, within.clone(), key, value, revision).await?;
+        let within = within.clone().put_again();
+        let done = put_within(st, within, key, value, revision).await?;
         let uid = uid.get().copied().unwrap_or_default();
+        // No check: the labels alone.
+        let change = change.get().copied().unwrap_or("changed");
         log_change(by, KIND, &what, uid, change, &done);
         Ok(done)
     };
@@ -441,54 +502,90 @@ pub async fn delete_identity_provider(
     let q = query(q)?;
     in_own_task(async move {
         let within = resolve(&st, &p.scope()).await?;
-        delete_in(&st, &by, within, p, q).await
+        let found = to_delete(&st, &within, &p, q).await?;
+        delete_in(&st, &by, within, p, found).await
     })
     .await
 }
 
-/// The rest of [`delete_identity_provider`], in its organization as resolved. Only a disabled
-/// provider is deleted: nobody signs in with it any more, and nothing new can come to depend on it.
+/// A provider as a delete read it.
+struct Found {
+    revision: u64,
+    /// `None`: its record cannot be read.
+    uid: Option<Uuid>,
+    turn: (Condition, Operation),
+}
+
+/// Reads the provider `p` to delete. Only a disabled one is deleted: nobody signs in with it any
+/// more, and nothing new can come to depend on it. One whose record cannot be read is deleted when
+/// the request names that very record by its etag, which the refusal of one without gives: nothing
+/// else shows it.
+async fn to_delete(
+    st: &AppState,
+    within: &Resolved,
+    p: &ProviderName,
+    q: DeleteQuery,
+) -> Result<Found, ApiError> {
+    let at = at(p)?;
+    let named = q.etag.is_some();
+    let cur = at.find_for_delete(st, q).await?;
+    let (revision, what) = (cur.revision, at.path);
+    let uid = match record(st, p, cur) {
+        Ok(old) if old.spec.disabled => Some(old.metadata.uid),
+        Ok(_) => {
+            return Err(ApiError::FailedPrecondition(format!(
+                "{what} is not disabled: disable it first, then delete it"
+            )));
+        }
+        Err(_) if named => None,
+        Err(_) => {
+            return Err(ApiError::FailedPrecondition(format!(
+                "the record of {what} cannot be read: to delete it all the same, send the etag {}",
+                etag(st.cluster, revision).0
+            )));
+        }
+    };
+    let turn = turn(st, within, &p.org).await?;
+    Ok(Found {
+        revision,
+        uid,
+        turn,
+    })
+}
+
+/// Deletes the provider `p` as it was `found`, in its organization as resolved.
 async fn delete_in(
     st: &AppState,
     by: &Principal,
     within: Resolved,
     p: ProviderName,
-    q: DeleteQuery,
+    found: Found,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let at = At {
-        key: provider_key(&p.org, &p.name)?,
-        path: p.path(),
-    };
-    let cur = at.find_for_delete(st, q).await?;
-    let At { key, path: what } = at;
-    let revision = cur.revision;
-    let old = record(st, &what, cur)?;
-    if !old.spec.disabled {
-        return Err(ApiError::FailedPrecondition(format!(
-            "{what} is not disabled: disable it first, then delete it"
-        )));
-    }
-    let (turn, take_turn) = turn(st, &p.org).await?;
-    let uid = old.metadata.uid;
-    let gone = serde_json::to_vec(&Gone {
+    let key = provider_key(&p.org, &p.name)?;
+    let (turn, take_turn) = found.turn;
+    let gone = Gone {
         v: VERSION,
-        uid,
+        uid: found.uid,
         gone: now(),
-    })?;
+    };
     let as_read = Condition::Revision {
         key: key.clone(),
-        revision,
+        revision: found.revision,
     };
     let writes = vec![
         Operation::Delete { key },
         Operation::Put {
             key: gone_key(&p)?,
-            value: gone,
+            value: serde_json::to_vec(&gone)?,
         },
         take_turn,
     ];
-    let done = transact_within(st, within, vec![as_read, turn], writes).await?;
-    log_change(by, KIND, &what, uid, "deleted", &done);
+    let done = transact_within(st, within.put_again(), vec![as_read, turn], writes).await?;
+    let (uid, change) = match found.uid {
+        Some(uid) => (uid, "deleted"),
+        None => (Uuid::nil(), "with an unreadable record deleted"),
+    };
+    log_change(by, KIND, &p.path(), uid, change, &done);
     match done {
         Ok(_) => Ok(Json(serde_json::json!({}))),
         Err(StoreError::ConditionFailed { .. }) => Err(changed_meanwhile(&p.org)),
@@ -511,12 +608,17 @@ mod tests {
     fn the_identity_provider_small_formats_known_answer() {
         let gone = Gone {
             v: VERSION,
-            uid: "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b".parse().unwrap(),
+            uid: "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b".parse().ok(),
             gone: at(),
         };
         assert_eq!(
             serde_json::to_string(&gone).unwrap(),
             r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","gone":"2026-12-14T10:00:00Z"}"#
+        );
+        let unread = Gone { uid: None, ..gone };
+        assert_eq!(
+            serde_json::to_string(&unread).unwrap(),
+            r#"{"v":1,"gone":"2026-12-14T10:00:00Z"}"#
         );
         let bytes = r#"{"v":1,"time":"2026-12-14T10:00:00Z"}"#;
         let last = LastChange {
@@ -607,6 +709,11 @@ mod race_tests {
                     let last = last_change_key(&idp(&org).org).unwrap();
                     store.delete(last, Precondition::None).await.unwrap();
                 }
+                let q = DeleteQuery { etag: None };
+                let found = match call {
+                    "delete" => to_delete(&st, &within, &idp(&org), q).await.ok(),
+                    _ => None,
+                };
                 let before = stored().await;
                 change_state(&st, &of, within.uid, change).await;
                 let done = match call {
@@ -618,8 +725,9 @@ mod race_tests {
                         update_in(&st, &by, within, idp(&org), upd).await.map(drop)
                     }
                     _ => {
-                        let q = DeleteQuery { etag: None };
-                        delete_in(&st, &by, within, idp(&org), q).await.map(drop)
+                        let found = found.unwrap();
+                        let done = delete_in(&st, &by, within, idp(&org), found).await;
+                        done.map(drop)
                     }
                 };
                 let as_wanted = matches!(
@@ -633,6 +741,52 @@ mod race_tests {
                 assert!(as_wanted, "{call} {change:?}: {done:?}");
                 assert_eq!(stored().await != before, done.is_ok(), "{call} {change:?}");
             }
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// A provider written, or another one recorded or deleted, between a delete's reading and its
+    /// write: the delete is refused and nothing is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_is_of_what_it_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let by = crate::testing::principal();
+        crate::testing::write_project(&store, "acme", "web").await;
+        let p = ProviderName::parse("acme", "idp").unwrap();
+        let within = resolve(&st, &p.scope()).await.unwrap();
+        let input = json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"],
+                                    "disabled": true}});
+        let input = serde_json::from_value(input).unwrap();
+        let made = create_in(&st, &by, within, p.clone(), input).await;
+        let _made = made.unwrap();
+        let last = last_change_key(&p.org).unwrap();
+        let long_ago = serde_json::to_vec(&LastChange {
+            v: VERSION,
+            time: now() - BETWEEN_CHANGES,
+        });
+        let long_ago = long_ago.unwrap();
+        let put = async |key: &Key, value: &[u8]| {
+            let put = store.put(key.clone(), value.to_vec(), Precondition::None);
+            put.await.unwrap();
+        };
+        put(&last, &long_ago).await;
+        let key = provider_key(&p.org, &p.name).unwrap();
+        for meanwhile in [Some(&key), Some(&last), None] {
+            let within = resolve(&st, &p.scope()).await.unwrap();
+            let q = DeleteQuery { etag: None };
+            let found = to_delete(&st, &within, &p, q).await.unwrap();
+            if let Some(key) = meanwhile {
+                let same = store.get(key).await.unwrap().unwrap().value;
+                put(key, &same).await;
+            }
+            let done = delete_in(&st, &by, within, p.clone(), found).await;
+            let left = store.get(&key).await.unwrap();
+            let gone = store.get(&gone_key(&p).unwrap()).await.unwrap();
+            let refused = meanwhile.is_some();
+            assert_eq!(matches!(done, Err(ApiError::Aborted(_))), refused);
+            assert_eq!((left.is_some(), gone.is_none()), (refused, refused));
         }
         store.shutdown().await.unwrap();
     }

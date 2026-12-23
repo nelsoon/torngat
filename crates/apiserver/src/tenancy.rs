@@ -120,6 +120,20 @@ pub(crate) struct Resolved {
     pub(crate) uid: Uuid,
     /// The state key's, for this request only.
     revision: u64,
+    /// [`Resolved::put_again`].
+    again: bool,
+}
+
+impl Resolved {
+    /// The write made in it puts the state key again, as it is: so a write decided on the state as
+    /// read before this one is not made after it. For a write that changes who may do what in the
+    /// object (#556).
+    pub(crate) fn put_again(self) -> Self {
+        Self {
+            again: true,
+            ..self
+        }
+    }
 }
 
 /// The organization or project `of`, to write in it or on it: refused when there is none
@@ -133,6 +147,7 @@ pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiEr
             of: of.clone(),
             uid: state.uid,
             revision: v.revision,
+            again: false,
         }),
         Life::Deleting(_) => Err(ApiError::FailedPrecondition(format!(
             "{} is being deleted",
@@ -176,14 +191,23 @@ pub(crate) async fn transact_within(
             if now.uid != within.uid {
                 return Err(changed(&within.of));
             }
-            within = now;
+            within = Resolved {
+                again: within.again,
+                ..now
+            };
         }
-        let mut all = conditions.clone();
+        let key = state_key(&within.of)?;
+        let (mut all, mut writes) = (conditions.clone(), operations.clone());
         all.push(Condition::Revision {
-            key: state_key(&within.of)?,
+            key: key.clone(),
             revision: within.revision,
         });
-        let txn = Transaction::new(all, operations.clone());
+        if within.again {
+            let (uid, state) = (within.uid, Life::Active);
+            let value = StateKey { uid, state }.encode()?;
+            writes.push(Operation::Put { key, value });
+        }
+        let txn = Transaction::new(all, writes);
         match st.seam.transact(txn).await {
             Err(StoreError::ConditionFailed { failed })
                 if failed.iter().any(|f| f.position == guard) => {}

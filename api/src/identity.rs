@@ -341,6 +341,17 @@ mod tests {
             "https://a.example#x",
             "https://a.example/a b",
             "https://é.example",
+            "https://[abc",
+            "https://[abc]",
+            "https://[zzz]",
+            "https://[a]:8443]",
+            "https://[::1]:8443]",
+            "https://[::1]x",
+            "https://[]",
+            "https://::1",
+            "https://a<b",
+            "https://a,b.example",
+            "https://a.example\\@b.example",
             &long(256),
         ] {
             assert!(!valid_issuer(bad), "{bad}");

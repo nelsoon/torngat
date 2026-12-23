@@ -3,6 +3,8 @@
 //! An image is imported once, into a read-only, encrypted volume of the image's volume type. The
 //! operator publishes *platform* images that every project can use; a project can import its own.
 
+use std::net::Ipv6Addr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::Name;
@@ -90,19 +92,26 @@ pub fn valid_url(url: &str) -> bool {
         return false;
     }
     let number = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-    !host.is_empty() && !host.contains(['@', '%']) && port.is_none_or(number)
+    is_host(host) && port.is_none_or(number)
+}
+
+/// Whether `host` is an IPv6 address in brackets, or has only the characters of a name or an IPv4
+/// address: another parser cannot take another part of the URL for the host.
+fn is_host(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix('[') {
+        let address = rest.strip_suffix(']').map(str::parse::<Ipv6Addr>);
+        return matches!(address, Some(Ok(_)));
+    }
+    let of_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
+    !host.is_empty() && host.bytes().all(of_name)
 }
 
 /// Whether `url` can be the address of an identity provider's document: a [`valid_url`] whose host
 /// is alone or with port 443, so that no fetch is aimed at another service (the platform's own API
 /// among them).
 pub fn valid_provider_url(url: &str) -> bool {
-    let of_provider = |(host, port): (&str, Option<&str>)| {
-        // Of two ports, another parser could take the first.
-        let one = !host.contains(':') || (host.starts_with('[') && host.ends_with(']'));
-        one && matches!(port, None | Some("443"))
-    };
-    valid_url(url) && host_and_port(url).is_some_and(of_provider)
+    let port = host_and_port(url).map(|(_, port)| port);
+    valid_url(url) && matches!(port, Some(None | Some("443")))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +286,10 @@ mod tests {
             "https://[2001:db8::1]/x",
             "https://[2001:db8::1]:443/x",
             "https://h",
+            "https://a_bucket.s3.example/x",
+            "https://CLOUD.example./x",
+            "https://[::ffff:192.0.2.1]/x",
+            "https://cloud.example/a:b@c/[x]?u=https://d:1",
         ] {
             assert_eq!(spec(ok).validate(), Ok(()), "{ok}");
         }
@@ -292,6 +305,10 @@ mod tests {
             "https://cloud.example/a b",
             "https://cloud.example:/x",
             "https://cloud.example:ab/x",
+            "https://[2001:db8::1/x",
+            "https://[zzz]/x",
+            "https://2001:db8::1/x",
+            "https://a<b/x",
             "https://[fe80::1%25eth0]/x",
             "https://cloud.example/\u{e9}",
             "HTTPS://cloud.example/x",
