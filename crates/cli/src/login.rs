@@ -30,6 +30,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -39,9 +40,10 @@ use zeroize::Zeroizing;
 
 use crate::Cli;
 use crate::common::{ca_file, config_file, parse_name, print};
-use crate::http::Client;
+use crate::http::{Client, ClusterCa};
 use crate::input::path_arg;
 use crate::issuer::{Issuer, known_error};
+use crate::login_file;
 use crate::output::sanitize;
 use crate::provider::read_ca;
 use crate::session::{Place, Refresh, Secret, SignedIn};
@@ -58,25 +60,35 @@ const MAX_CONNECTIONS: usize = 16;
 const MAX_SECRET: usize = 4 << 10;
 
 /// Where the browser is sent back to: names of this machine alone.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(clap::ValueEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum RedirectHost {
     #[value(name = "127.0.0.1")]
+    #[serde(rename = "127.0.0.1")]
     Address,
     Localhost,
 }
 
 #[derive(Args, Debug)]
 pub(crate) struct LoginArgs {
+    /// The login file your administrator gave you, in place of --organization, --issuer and
+    /// --client-id. What it names is shown, and you are asked before anything is contacted
+    #[arg(long, value_parser = path_arg())]
+    file: Option<PathBuf>,
+    /// The fingerprint of the cluster's CA, as your operator told you. Given with --file,
+    /// --issuer and --organization, all as in the file: you are not asked
+    #[arg(long, requires = "file")]
+    pub ca_fingerprint: Option<String>,
     /// The organization to sign in to
-    #[arg(long, value_parser = parse_name)]
-    organization: Name,
+    #[arg(long, value_parser = parse_name, required_unless_present = "file")]
+    pub organization: Option<Name>,
     /// The identity provider's address, exactly as the organization recorded it
-    #[arg(long)]
-    issuer: String,
+    #[arg(long, required_unless_present = "file")]
+    pub issuer: Option<String>,
     /// The client id made at the provider for signing in to Torngat
-    #[arg(long)]
-    client_id: String,
-    /// Another scope to ask for besides `openid`; again for more. Many providers let a session be
+    #[arg(long, required_unless_present = "file")]
+    pub client_id: Option<String>,
+    /// Another scope to ask for besides `openid` and the login file's; again for more. Many providers let a session be
     /// renewed only with `offline_access`
     #[arg(long = "scope")]
     scopes: Vec<String>,
@@ -86,11 +98,12 @@ pub(crate) struct LoginArgs {
     /// Do not open a browser: only show the address to open
     #[arg(long)]
     no_browser: bool,
-    /// The name of this machine in the redirect address registered at the provider
-    #[arg(long, value_enum, default_value = "127.0.0.1")]
-    redirect_host: RedirectHost,
+    /// The name of this machine in the redirect address registered at the provider. Default: the
+    /// login file's, else 127.0.0.1
+    #[arg(long, value_enum)]
+    redirect_host: Option<RedirectHost>,
     /// The port of the redirect address, for a provider that wants it registered; again for more:
-    /// the first that is free. Default: any free one
+    /// the first that is free. Default: the login file's, else any free one
     #[arg(long, value_parser = clap::value_parser!(u16).range(1024..))]
     redirect_port: Vec<u16>,
     /// A file with one certificate (PEM), the only authority trusted for the provider, in place of
@@ -104,30 +117,63 @@ pub(crate) struct LoginArgs {
 
 /// `torngat login`.
 pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
-    let name = cli.session.as_ref().unwrap_or(&a.organization);
+    let (file, cluster_ca, replaced) = match &a.file {
+        Some(path) => {
+            let (file, ca, replaced) = login_file::confirmed(cli, a, path).await?;
+            (Some(file), ca, replaced)
+        }
+        None => (None, ClusterCa::read(&ca_file(cli))?, None),
+    };
+    let replaced = replaced.as_deref();
+    let (organization, issuer_url, client_id, apis) = match (&file, a) {
+        (Some(f), _) => (&f.organization, &f.issuer, &f.client_id, &f.apis),
+        (
+            None,
+            LoginArgs {
+                organization: Some(organization),
+                issuer: Some(issuer),
+                client_id: Some(client_id),
+                ..
+            },
+        ) => (organization, issuer, client_id, &cli.api),
+        _ => return Err("give --file, or --organization, --issuer and --client-id".into()),
+    };
+    let name = cli.session.as_ref().unwrap_or(organization);
     let place = Place::new(config_file("sessions")?, name.clone());
     // What can be refused is refused before the person is sent to a browser.
-    let api = Client::anonymous(&cli.api, &ca_file(cli))?;
-    place.is_free_for(&api, &a.organization)?;
+    let api = Client::anonymous(apis, cluster_ca)?;
+    place.is_free_for(&api, organization, replaced)?;
     let there = api.is_there().await;
     there.map_err(|e| format!("the API cannot be used, so nobody was asked to sign in: {e}"))?;
     let secret = a.client_secret_file.as_deref().map(read_secret);
     let secret = secret.transpose()?;
     let ca = a.issuer_ca_file.as_deref();
     let ca = ca.map(|f| read_ca(f, "--issuer-ca-file")).transpose()?;
-    let mut scopes = a.scopes.clone();
-    if !scopes.iter().any(|s| s == "openid") {
-        scopes.insert(0, "openid".into());
+    // `--scope` adds to the file's scopes; the other options go before the file.
+    let mut scopes = vec!["openid".to_owned()];
+    let of_file = file.iter().flat_map(|f| &f.scopes);
+    for scope in of_file.chain(&a.scopes) {
+        if !scopes.contains(scope) {
+            scopes.push(scope.clone());
+        }
+    }
+    let mut ports = a.redirect_port.clone();
+    let mut host = a.redirect_host;
+    if let Some(file) = &file {
+        if ports.is_empty() {
+            ports.clone_from(&file.redirect_ports);
+        }
+        host = host.or(Some(file.redirect_host));
     }
 
-    let issuer = Issuer::discover(&a.issuer, &a.client_id, ca.as_deref()).await?;
-    let listener = Listener::bind(a.redirect_host, &a.redirect_port).await?;
+    let issuer = Issuer::discover(issuer_url, client_id, ca.as_deref()).await?;
+    let listener = Listener::bind(host.unwrap_or(RedirectHost::Address), &ports).await?;
     let (state, nonce, verifier) = (random()?, random()?, random()?);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose()));
     let redirect = format!("http://{}", listener.authority);
     let url = issuer.sign_in_address(&[
         ("response_type", "code"),
-        ("client_id", &a.client_id),
+        ("client_id", client_id),
         ("redirect_uri", &redirect),
         ("scope", &scopes.join(" ")),
         ("state", state.expose()),
@@ -136,9 +182,8 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         ("code_challenge_method", "S256"),
     ]);
     let text = format!(
-        "Sign in to {} at {}, in a browser on this machine:\n{url}\nThe tokens are then asked of {}\n",
-        a.organization,
-        a.issuer,
+        "Sign in to {organization} at {issuer_url}, in a browser on this machine:\n{url}\nThe \
+         tokens are then asked of {}\n",
         issuer.token_endpoint()
     );
     eprint!("{}", sanitize(text.as_bytes()));
@@ -148,7 +193,7 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     let expected = Expected {
         authority: listener.authority.clone(),
         state,
-        issuer: a.issuer.clone(),
+        issuer: issuer_url.clone(),
         always_named: issuer.names_itself(),
     };
     let code = listener.answer(expected, WAIT).await?;
@@ -167,21 +212,20 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         issuer_ca: ca,
     });
     let new = SignedIn {
-        organization: a.organization.clone(),
-        issuer: a.issuer.clone(),
-        client_id: a.client_id.clone(),
+        organization: organization.clone(),
+        issuer: issuer_url.clone(),
+        client_id: client_id.clone(),
         token: tokens.id,
         refresh,
     };
-    let (subject, until) = place.keep(&api, new).await?;
+    let (subject, until) = place.keep(&api, new, replaced).await?;
     let end = if renewable { ", then renewed" } else { "" };
     let called = tokens
         .name
         .map(|n| format!(" (your provider calls this person {n:?})"));
     let called = called.unwrap_or_default();
     let text = format!(
-        "signed in to {} as {subject}{called}, session {name}, until {until}{end}\n",
-        a.organization
+        "signed in to {organization} as {subject}{called}, session {name}, until {until}{end}\n"
     );
     print(&sanitize(text.as_bytes()));
     if !renewable && !a.no_refresh {

@@ -316,7 +316,7 @@ fn form(fields: &[(&str, &str)]) -> Zeroizing<String> {
 
 /// `url` as an `https://` address without credentials, in printable ASCII. A `#` would cut off what
 /// is added to it, and is not in any address of a provider (RFC 6749, 3.1 and 3.2).
-fn https(url: &str) -> Result<(Uri, Authority), String> {
+pub fn https(url: &str) -> Result<(Uri, Authority), String> {
     let bad = "the identity provider's address is not an https:// one, without a user name or a #";
     if !url.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
         return Err(bad.into());

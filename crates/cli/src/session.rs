@@ -10,7 +10,7 @@
 //! file again first. A provider may take each refresh token only once, so a new one is stored
 //! before anything else is asked.
 //!
-//! A session is of one cluster, named by its CA's fingerprint: with another cluster's address and CA,
+//! A session is of one cluster, whose CA certificate it holds: with another cluster's address and CA,
 //! nothing is sent, neither to its API nor to the provider.
 
 use std::fs::{File, TryLockError};
@@ -31,8 +31,9 @@ use zeroize::Zeroizing;
 
 use crate::Cli;
 use crate::common::{config_file, make_folder_of, parse, print, print_json, write_new_private};
-use crate::http::{ApiError, Client, TIMEOUT, local};
+use crate::http::{ApiError, Client, ClusterCa, TIMEOUT, local};
 use crate::issuer::{self, NotRenewed};
+use crate::login_file::LoginFile;
 use crate::output::FileArg;
 
 /// The file's format.
@@ -82,8 +83,13 @@ impl Serialize for Secret {
 #[serde(deny_unknown_fields)]
 pub struct Session {
     version: u32,
-    /// The fingerprint of the cluster's CA.
-    cluster: String,
+    /// The certificate (PEM) of the cluster's CA, which the API is verified against.
+    ca: String,
+    /// Its fingerprint, which names the cluster.
+    #[serde(skip)]
+    pub cluster: String,
+    /// The API's addresses at the sign-in: used when none is given.
+    pub apis: Vec<String>,
     organization: Name,
     pub issuer: String,
     pub client_id: String,
@@ -126,14 +132,27 @@ impl Session {
         struct Format {
             version: u32,
         }
-        let bad = |_| "is not a session file: sign in again";
+        const BAD: &str = "is not a session file: sign in again";
+        let bad = |_| BAD;
         let Format { version } = serde_json::from_slice(bytes).map_err(bad)?;
         if version != VERSION {
             return Err(format!(
                 "has format {version}, and this torngat reads {VERSION}: sign in again"
             ));
         }
-        Ok(serde_json::from_slice(bytes).map_err(bad)?)
+        let mut read: Self = serde_json::from_slice(bytes).map_err(bad)?;
+        let ca = ClusterCa::of(read.ca.as_bytes(), FileArg::default(PathBuf::new()));
+        read.cluster = ca.map_err(|_| BAD)?.cluster().to_string();
+        Ok(read)
+    }
+
+    /// Whether it was made with all that a person is shown of `file`.
+    pub fn was_made_with(&self, file: &LoginFile) -> bool {
+        self.cluster == file.ca_fingerprint
+            && self.apis == file.apis
+            && self.organization == file.organization
+            && self.issuer == file.issuer
+            && self.client_id == file.client_id
     }
 
     /// Whether the API takes the token for longer than `ahead`, and has not `refused` it.
@@ -340,12 +359,12 @@ impl Place {
     /// The session, if it may be used for `path` at the API of `c`.
     fn read_for(&self, c: &Client, path: &str) -> Result<Session, String> {
         let s = self.read()?;
-        if s.cluster != c.cluster().to_string() {
+        if s.cluster != c.ca().cluster().to_string() {
             return Err(format!(
                 "the session {} is of another cluster: its CA is not the one given. Nothing was \
-                 sent. Give the --api and --ca-file of its cluster. If this is its cluster with a \
-                 new CA certificate, run `torngat --session {} logout` and sign in again",
-                self.name, self.name
+                 sent. Leave --ca-file out, and unset TORNGAT_CA_FILE if it is set: the session \
+                 has the certificate of its own cluster",
+                self.name
             ));
         }
         if !is_below(&s.organization, path) {
@@ -449,9 +468,15 @@ impl Place {
     /// Refuses a sign-in to `organization` at the API of `c` where a session of another one, or of
     /// another cluster, is kept. A file that cannot be used is no reason: the sign-in replaces it.
     /// A folder that others can open is one: nothing is kept there.
-    pub fn is_free_for(&self, c: &Client, organization: &Name) -> Result<(), String> {
+    /// A session of the cluster `replaced` is one that the person agreed to replace.
+    pub fn is_free_for(
+        &self,
+        c: &Client,
+        organization: &Name,
+        replaced: Option<&str>,
+    ) -> Result<(), String> {
         self.has_folder()?;
-        self.is_free(c, organization, None)
+        self.is_free(c, organization, replaced, None)
     }
 
     /// With the sign-in to keep, also where the session kept is another person's.
@@ -459,10 +484,16 @@ impl Place {
         &self,
         c: &Client,
         organization: &Name,
+        replaced: Option<&str>,
         new: Option<&SignedIn>,
     ) -> Result<(), String> {
         let other = match self.read() {
-            Ok(s) if s.cluster != c.cluster().to_string() => "of another cluster".into(),
+            Ok(s)
+                if s.cluster != c.ca().cluster().to_string()
+                    && replaced != Some(s.cluster.as_str()) =>
+            {
+                "of another cluster".to_owned()
+            }
             Ok(s) if s.organization != *organization => {
                 format!("of the organization {}", s.organization)
             }
@@ -471,16 +502,48 @@ impl Place {
             }
             _ => return Ok(()),
         };
-        Err(format!(
+        Err(self.taken(&other))
+    }
+
+    /// Where the session was made: the API's addresses and the cluster's CA.
+    pub fn api(&self) -> Result<(Vec<String>, ClusterCa), String> {
+        let s = self.read()?;
+        let ca = ClusterCa::of(s.ca.as_bytes(), self.file("json"))?;
+        Ok((s.apis, ca))
+    }
+
+    /// The session kept, if it can be used. Refused where a sign-in with `file` could never take its
+    /// place, so that the person is not sent to the file's provider for nothing, or for a forger.
+    pub fn kept_for(&self, file: &LoginFile) -> Result<Option<Session>, String> {
+        let Ok(s) = self.read() else {
+            return Ok(None);
+        };
+        if s.organization != file.organization {
+            return Err(self.taken(&format!("of the organization {}", s.organization)));
+        }
+        if s.issuer != file.issuer {
+            return Err(self.taken("of another identity provider"));
+        }
+        Ok(Some(s))
+    }
+
+    /// Why a sign-in cannot have this name.
+    fn taken(&self, other: &str) -> String {
+        format!(
             "there is a session {} {other}: give this one another name with --session, or remove \
              that one first with `torngat --session {} logout`",
             self.name, self.name
-        ))
+        )
     }
 
-    /// Keeps `new`, in place of the session there was, if the API takes its token: for whom (its
+    /// Keeps `new`, in place of the session there was ([`Place::is_free_for`]), if the API takes its token: for whom (its
     /// `subject`) and until when. Else nothing is kept, and the API's reason is the error.
-    pub async fn keep(&self, c: &Client, new: SignedIn) -> Result<(String, String), String> {
+    pub async fn keep(
+        &self,
+        c: &Client,
+        new: SignedIn,
+        replaced: Option<&str>,
+    ) -> Result<(String, String), String> {
         let (who, until) = ask_api(c, &new.organization, &new.token)
             .await
             .map_err(|e| match e.status {
@@ -490,10 +553,12 @@ impl Place {
         make_folder_of(&self.file("json"))?;
         self.has_folder()?;
         let lock = self.lock().await?;
-        self.is_free(c, &new.organization, Some(&new))?;
+        self.is_free(c, &new.organization, replaced, Some(&new))?;
         let s = Session {
             version: VERSION,
-            cluster: c.cluster().to_string(),
+            ca: c.ca().pem().to_owned(),
+            cluster: c.ca().cluster().to_string(),
+            apis: c.addresses(),
             organization: new.organization,
             issuer: new.issuer,
             client_id: new.client_id,

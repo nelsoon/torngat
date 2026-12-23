@@ -208,6 +208,12 @@ pub(crate) fn admin_keys_rows(keys: &[AdminKeyEntry]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// `sha256:<64 lowercase hex>`, as [`torngat_pki::CaHash`] is shown.
+pub(crate) fn parse_fingerprint(text: &str) -> Option<torngat_pki::CaHash> {
+    let hex = text.strip_prefix("sha256:")?;
+    torngat_pki::unhex::<32>(hex).map(torngat_pki::CaHash)
+}
+
 /// `trust`: the CA certificate of the chain the API at the first of `apis` that presents it
 /// presents, written to `out` only if its SHA-256 is `fingerprint`. A file `out` that holds
 /// something else (another cluster's CA, or what cannot be read as one certificate) is replaced
@@ -220,13 +226,9 @@ pub(crate) async fn trust(
 ) -> Result<(), String> {
     // Where the client looks first without --ca-file ([`ca_file`]).
     let default_out = config_file("ca.pem").is_ok_and(|d| d == out.path());
-    let want = fingerprint
-        .strip_prefix("sha256:")
-        .and_then(torngat_pki::unhex::<32>)
-        .map(torngat_pki::CaHash)
-        .ok_or(
-            "--ca-fingerprint: expected sha256:<64 lowercase hex>, the CA line of torngatd init",
-        )?;
+    let want = parse_fingerprint(fingerprint).ok_or(
+        "--ca-fingerprint: expected sha256:<64 lowercase hex>, the CA line of torngatd init",
+    )?;
     let check = || -> Result<(), String> {
         let Ok(held) = std::fs::read(out.path()) else {
             return Ok(());
@@ -247,18 +249,7 @@ pub(crate) async fn trust(
         }
     };
     check()?;
-    let mut failed = Vec::new();
-    let mut found = None;
-    for api in apis {
-        match http::fetch_ca(api, &want).await {
-            Ok(ca) => {
-                found = Some(ca);
-                break;
-            }
-            Err(e) => failed.push(e),
-        }
-    }
-    let ca = found.ok_or_else(|| failed.join("; "))?;
+    let ca = http::fetch_ca(apis, &want).await?;
     check()?;
     let pem = torngat_pki::cert_pem(&ca);
     let tmp = out.with_path(out.path().with_extension("pem.new"));
