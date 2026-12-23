@@ -7,7 +7,8 @@
 //! unless they signed in with the same before, or repeat the fingerprint, the issuer and the
 //! organization themselves. The organization counts as much as the others: another customer of the
 //! same cluster can record this person's provider and client in an organization of their own.
-//! It never replaces a cluster CA held.
+//! The cluster's CA certificate goes into the session alone; the file that `torngat trust` keeps for
+//! the whole computer is neither read nor written.
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::Path;
@@ -17,9 +18,9 @@ use torngat_api::Name;
 use torngat_pki::CaHash;
 
 use crate::Cli;
-use crate::admin::{parse_fingerprint, trust};
+use crate::admin::parse_fingerprint;
 use crate::common::{ca_file, config_file};
-use crate::http::{address, tls_config};
+use crate::http::{ClusterCa, address, fetch_ca};
 use crate::issuer::https;
 use crate::login::{LoginArgs, RedirectHost};
 use crate::output::FileArg;
@@ -194,43 +195,66 @@ impl LoginFile {
     }
 }
 
-/// The login file `path`, after the person agreed to what it names; the cluster's CA is held then.
-pub(crate) async fn confirmed(cli: &Cli, a: &LoginArgs, path: &Path) -> Result<LoginFile, String> {
-    let file = LoginFile::read(&FileArg::given(path.to_owned(), "--file"))?;
+/// The login file `path`, after the person agreed to what it names; its cluster's CA; and the
+/// cluster of the session kept, if it is another one and they agreed to replace that session.
+pub(crate) async fn confirmed(
+    cli: &Cli,
+    a: &LoginArgs,
+    path: &Path,
+) -> Result<(LoginFile, ClusterCa, Option<String>), String> {
+    let from = FileArg::given(path.to_owned(), "--file");
+    let file = LoginFile::read(&from)?;
     file.agrees_with(cli, a)?;
     file.show();
 
-    let at = ca_file(cli);
-    let held = at.path().exists();
-    if held && tls_config(&at, None)?.1.to_string() != file.ca_fingerprint {
-        return Err(format!(
-            "{at} holds the CA of another cluster, and a login file never replaces it: nothing was \
-             contacted. If you use both clusters, give --ca-file with a new file for this one"
-        ));
+    let want = parse_fingerprint(&file.ca_fingerprint).ok_or("the login file cannot be used")?;
+    let given = match &cli.ca_file {
+        Some(_) => Some(ClusterCa::read(&ca_file(cli))?),
+        None => None,
+    };
+    if given.as_ref().is_some_and(|ca| *ca.cluster() != want) {
+        return Err(
+            "the CA certificate given is not the one that the login file names: nothing was \
+             contacted. Leave --ca-file out, and unset TORNGAT_CA_FILE if it is set"
+                .into(),
+        );
     }
+
     let name = cli.session.as_ref().unwrap_or(&file.organization);
-    let known = Place::new(config_file("sessions")?, name.clone()).was_made_with(&file);
+    let kept = Place::new(config_file("sessions")?, name.clone()).kept();
+    let known = kept.as_ref().is_some_and(|s| s.was_made_with(&file));
     let repeated = a.ca_fingerprint.is_some() && a.issuer.is_some() && a.organization.is_some();
+    let mut replaced = None;
     if !known && !repeated {
-        ask()?;
+        replaced = kept.map(|s| s.cluster);
+        replaced = replaced.filter(|cluster| *cluster != file.ca_fingerprint);
+        ask(name, replaced.as_deref())?;
     }
-    if !held {
-        let out = match &cli.ca_file {
-            Some(_) => at,
-            None => FileArg::default(config_file("ca.pem")?),
-        };
-        trust(&file.apis, &file.ca_fingerprint, &out, false).await?;
-    }
-    Ok(file)
+    let ca = match given {
+        Some(ca) => ca,
+        None => {
+            let ca = fetch_ca(&file.apis, &want).await?;
+            ClusterCa::of(torngat_pki::cert_pem(&ca).as_bytes(), from)?
+        }
+    };
+    Ok((file, ca, replaced))
 }
 
-/// The person's yes, at a terminal.
-fn ask() -> Result<(), String> {
+/// The person's yes, at a terminal; also to replace the session `name` of the cluster `replaced`.
+fn ask(name: &Name, replaced: Option<&str>) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Err(
             "nobody can be asked without a terminal: repeat what your operator told you with \
              --ca-fingerprint, --issuer and --organization. Nothing was contacted"
                 .into(),
+        );
+    }
+    if let Some(cluster) = replaced {
+        eprintln!(
+            "This sign-in takes the place of the session {name}, whose cluster CA is another one:\n  \
+             {cluster}\n\
+             That is right if your operator told you of a new CA certificate. If these are two \
+             clusters, stop, and give this one another name with --session."
         );
     }
     eprint!(

@@ -40,7 +40,7 @@ use zeroize::Zeroizing;
 
 use crate::Cli;
 use crate::common::{ca_file, config_file, parse_name, print};
-use crate::http::Client;
+use crate::http::{Client, ClusterCa};
 use crate::input::path_arg;
 use crate::issuer::{Issuer, known_error};
 use crate::login_file;
@@ -117,10 +117,14 @@ pub(crate) struct LoginArgs {
 
 /// `torngat login`.
 pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
-    let file = match &a.file {
-        Some(path) => Some(login_file::confirmed(cli, a, path).await?),
-        None => None,
+    let (file, cluster_ca, replaced) = match &a.file {
+        Some(path) => {
+            let (file, ca, replaced) = login_file::confirmed(cli, a, path).await?;
+            (Some(file), ca, replaced)
+        }
+        None => (None, ClusterCa::read(&ca_file(cli))?, None),
     };
+    let replaced = replaced.as_deref();
     let (organization, issuer_url, client_id, apis) = match (&file, a) {
         (Some(f), _) => (&f.organization, &f.issuer, &f.client_id, &f.apis),
         (
@@ -137,8 +141,8 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     let name = cli.session.as_ref().unwrap_or(organization);
     let place = Place::new(config_file("sessions")?, name.clone());
     // What can be refused is refused before the person is sent to a browser.
-    let api = Client::anonymous(apis, &ca_file(cli))?;
-    place.is_free_for(&api, organization)?;
+    let api = Client::anonymous(apis, cluster_ca)?;
+    place.is_free_for(&api, organization, replaced)?;
     let there = api.is_there().await;
     there.map_err(|e| format!("the API cannot be used, so nobody was asked to sign in: {e}"))?;
     let secret = a.client_secret_file.as_deref().map(read_secret);
@@ -214,7 +218,7 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         token: tokens.id,
         refresh,
     };
-    let (subject, until) = place.keep(&api, new).await?;
+    let (subject, until) = place.keep(&api, new, replaced).await?;
     let end = if renewable { ", then renewed" } else { "" };
     let called = tokens
         .name

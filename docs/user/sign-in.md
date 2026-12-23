@@ -20,10 +20,12 @@ sign-in to somebody else**, so before you do:
   organization of theirs: you would then work there, and what you put there would be theirs to read;
 - the issuer must be the address of the identity provider where you always sign in.
 
-The client then keeps the cluster's CA certificate and the API's address: you give neither again. It asks no more when the
-file names what your session was made with. It never replaces a CA certificate that it holds: if the file is of another
-cluster, it stops. If you use both clusters, give `--ca-file` with a file of its own for each. If your cluster has a new CA
-certificate, ask your operator, then use `torngat trust` with `--force`.
+The cluster's CA certificate and the API's address are kept with the session: you give neither again. The client asks no more
+when the file names what your session was made with.
+
+- **Two clusters**: sign in to each with its own login file and its own name, `--session NAME`. The sessions work side by side.
+- **Your cluster has a new CA certificate**: your operator tells you its fingerprint, and gives you a new login file. Sign in
+  with it, `torngat login --file NEW-FILE`: that is the one step. The client says which session the new one replaces.
 
 In a script, where nobody can be asked, repeat all three: `--ca-fingerprint sha256:... --issuer https://...
 --organization acme`. **Write them yourself, from what you know**: do not run a whole command that somebody sent you.
@@ -86,9 +88,9 @@ None of these was tried with a real provider yet. What an administrator register
 - Without `--session`, the client uses a key file if there is one (`--key-file`, or `~/.config/torngat/admin.pem`), else
   the one session there is. If you give both a session and a key file, an option goes before a variable; two options, or
   two variables, are refused.
-- A session is of one cluster, the one whose CA certificate you signed in with. With another cluster's certificate the
-  client stops and sends nothing. If your cluster gets a new CA certificate, remove the session
-  first (`torngat --session NAME logout`), then sign in again.
+- A session is of one cluster, whose CA certificate it holds. If the server at its address is not of that cluster, or you give
+  another cluster's certificate (`--ca-file`, `TORNGAT_CA_FILE`), the client stops and sends nothing. For a new CA
+  certificate of your cluster, see [Sign in](#sign-in).
 - A session is of one organization, and works only for what is in it. For anything else the client stops and sends
   nothing.
 - Give the address of each controller to `--api`, not one name for all of them: only the one that leads takes a

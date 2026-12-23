@@ -1,6 +1,6 @@
 //! `torngat login`: the real binary, with the test as the person's browser.
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::process::{Child, Stdio};
 
 use base64::Engine as _;
@@ -15,7 +15,7 @@ const CLIENT_SECRET: &str = "client-secret+1/=";
 /// A sign-in under way: the command waits for the browser.
 struct Login {
     child: Child,
-    stderr: BufReader<std::process::ChildStderr>,
+    stderr: Box<dyn BufRead>,
     /// What it said until the address, which is the last line of it.
     said: String,
 }
@@ -120,7 +120,7 @@ impl Signed {
     fn begin(&self, mut cmd: Command) -> Login {
         let cmd = cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().unwrap();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut stderr = Box::new(BufReader::new(child.stderr.take().unwrap()));
         let mut said = String::new();
         while !said.contains("\nhttps://") {
             assert_ne!(stderr.read_line(&mut said).unwrap(), 0, "{said}");
@@ -155,11 +155,10 @@ impl Signed {
 
 const FILE: &str = "login.json";
 
-/// Signing in with a login file, on a machine that holds no cluster CA.
+/// Signing in with a login file.
 impl Signed {
     fn login_file(&self) -> Value {
-        let session = self.session("", None);
-        json!({"version": 1, "apis": session["apis"], "ca_fingerprint": session["cluster"],
+        json!({"version": 1, "apis": [self.api], "ca_fingerprint": fingerprint(&self.e.ca),
             "organization": "acme", "issuer": self.issuer(), "client_id": "torngat-cli",
             "scopes": ["offline_access"], "redirect_host": "localhost", "redirect_ports": []})
     }
@@ -181,9 +180,9 @@ impl Signed {
         self.path("../ca.pem")
     }
 
-    /// What the login file `file` says on a terminal where the person types `answer`, up to the
-    /// address to sign in at or its end.
-    fn answered(&self, file: &Value, answer: &str) -> String {
+    /// A sign-in with `file` on a terminal where the person types `answer`, up to the address to
+    /// sign in at or the command's end.
+    fn answered(&self, file: &Value, answer: &str) -> Login {
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         grantpt(&master).unwrap();
@@ -194,35 +193,43 @@ impl Signed {
             .write(true)
             .open(name.to_str().unwrap())
             .unwrap();
-        let mut master = std::fs::File::from(master);
+        let master = std::fs::File::from(master);
         let mut typed = master.try_clone().unwrap();
         let mut cmd = self.file_command(file, &[]);
         cmd.stdin(terminal.try_clone().unwrap())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(terminal);
-        let mut child = cmd.spawn().unwrap();
+        let child = cmd.spawn().unwrap();
         // The command keeps the terminal's other side: only the child has it now.
         drop(cmd);
-        let mut said = String::new();
-        let mut read = |until: &str| {
-            let mut some = [0; 1024];
-            while !said.contains(until) {
-                // An error: the child has ended.
-                let Ok(n @ 1..) = master.read(&mut some) else {
-                    break;
-                };
-                said.push_str(&String::from_utf8_lossy(&some[..n]));
-            }
-            assert!(!said.contains("eyJ"), "{said}");
-            said.clone()
-        };
-        read("to go on: ");
+        let mut stderr = Box::new(BufReader::new(Terminal(master)));
+        let mut said = Vec::new();
+        while !said.ends_with(b"to go on:") {
+            assert_ne!(stderr.read_until(b':', &mut said).unwrap(), 0);
+        }
         writeln!(typed, "{answer}").unwrap();
-        let said = read("code_challenge_method");
-        let _ = child.kill();
-        child.wait().unwrap();
-        said
+        let mut said = String::from_utf8(said).unwrap();
+        while !said.contains("\nhttps://") && stderr.read_line(&mut said).unwrap() != 0 {}
+        Login {
+            child,
+            stderr,
+            said,
+        }
     }
+}
+
+/// A terminal's other side: reading it fails once the command has ended.
+struct Terminal(std::fs::File);
+
+impl std::io::Read for Terminal {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf).or(Ok(0))
+    }
+}
+
+fn fingerprint(ca: &torngat_pki::Ca) -> String {
+    let ca = torngat_pki::pem_certs(ca.cert_pem().as_bytes()).unwrap();
+    torngat_pki::CaHash::of(&ca[0]).to_string()
 }
 
 /// The options that repeat what `file` names, so that nobody is asked.
@@ -640,12 +647,13 @@ async fn login_stops_at_a_document_or_a_session_that_is_not_ours() {
     }
     s.serves(path, s.document());
 
-    for (field, why) in [
-        ("organization", "of the organization other"),
-        ("cluster", "of another cluster"),
+    let other = kept_ca(&torngat_pki::Ca::generate().unwrap());
+    for (field, value, why) in [
+        ("organization", "other", "of the organization other"),
+        ("ca", &other, "of another cluster"),
     ] {
         let mut session = s.session("eyJ", None);
-        session[field] = json!("other");
+        session[field] = json!(value);
         s.keep(&session);
         refused(why).await;
         assert_eq!(s.kept(), session);
@@ -760,7 +768,9 @@ async fn a_login_file_is_confirmed_by_the_person() {
     let mut file = s.login_file();
     file["apis"] = json!([address(&api)]);
     file["issuer"] = json!(address(&idp));
-    let said = s.answered(&file, "no");
+    let o = s.answered(&file, "no").end();
+    assert_eq!(o.code, 1);
+    let said = o.stderr;
     for listener in [&api, &idp] {
         listener.set_nonblocking(true).unwrap();
         let none = listener.accept().unwrap_err();
@@ -780,17 +790,21 @@ async fn a_login_file_is_confirmed_by_the_person() {
     assert!(said.contains("gave you another way"), "{said}");
     assert!(said.contains("must be your own"), "{said}");
     assert!(said.contains("nothing was contacted"), "{said}");
-    assert!(!s.default_ca().exists() && !said.contains("Sign in to"));
+    assert!(!said.contains("Sign in to"));
 
     // With a yes the same address is connected to.
     api.set_nonblocking(false).unwrap();
     let connected = std::thread::spawn(move || api.accept().is_ok());
-    s.answered(&file, "yes");
+    assert_eq!(s.answered(&file, "yes").end().code, 1);
     assert!(connected.join().unwrap());
 
-    let said = s.answered(&s.login_file(), "yes");
-    assert!(said.contains("Sign in to acme"), "{said}");
-    assert!(s.default_ca().exists());
+    let l = s.answered(&s.login_file(), "yes");
+    s.signs_in(&l, &json!({}));
+    l.succeed();
+    let o = l.end();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(s.kept()["ca"], kept_ca(&s.e.ca));
+    assert!(!s.default_ca().exists());
 }
 
 /// Without a terminal: the person repeats the fingerprint, the issuer and the organization. After that the session
@@ -871,24 +885,105 @@ async fn a_login_file_is_repeated_or_known_where_nobody_can_be_asked() {
     }
 }
 
-/// Not even by a person who repeats what it says.
+/// The certificate for the whole computer stays as it is, and is not used; one given must be the
+/// file's; and the session of another cluster is not replaced by a person who only repeats what the
+/// file says.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_file_cannot_replace_the_ca() {
     let s = Signed::unsigned().await;
     let other = torngat_pki::Ca::generate().unwrap();
     std::fs::write(s.default_ca(), other.cert_pem()).unwrap();
     let file = s.login_file();
-    for more in [&[][..], &repeats(&file)] {
-        let o = checked_output(output(s.file_command(&file, more)).await);
-        assert_eq!(o.code, 1);
-        assert!(o.stderr.contains("never replaces it"), "{}", o.stderr);
-        s.keeps_nothing();
-    }
+    let all = repeats(&file);
+
+    let mut cmd = s.file_command(&file, &all);
+    cmd.env("TORNGAT_CA_FILE", s.default_ca());
+    let o = checked_output(output(cmd).await);
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("not the one that the login file names"),
+        "{}",
+        o.stderr
+    );
+    s.keeps_nothing();
+
+    let mut session = s.session(&s.token("1", &s.issuer()), Some(ahead(3600)));
+    session["issuer"] = json!(s.issuer());
+    session["ca"] = json!(kept_ca(&other));
+    s.keep(&session);
+    let o = checked_output(output(s.file_command(&file, &all)).await);
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("of another cluster"), "{}", o.stderr);
+    assert_eq!(s.kept(), session);
+
+    let l = s.begin(s.file_command(&file, &[&all[..], &["--session", "two"]].concat()));
+    s.signs_in(&l, &json!({}));
+    l.succeed();
+    let o = l.end();
+    assert_eq!(o.code, 0, "{}", o.stderr);
     let held = std::fs::read_to_string(s.default_ca()).unwrap();
     assert_eq!(held, other.cert_pem());
 }
 
-/// None was held: what the API presents is another certificate than the file names.
+/// The cluster has a new CA: the person signs in with its new login file, and that is all. A session
+/// of another person stays, as it does without a new CA.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_ca_takes_one_confirmed_sign_in() {
+    let s = Signed::unsigned().await;
+    let old = torngat_pki::Ca::generate().unwrap();
+    for (subject, code) in [("bob", 1), ("ada", 0)] {
+        let mut session = s.session(&s.token_of(subject, "1", &s.issuer()), Some(ahead(3600)));
+        session["issuer"] = json!(s.issuer());
+        session["ca"] = json!(kept_ca(&old));
+        s.keep(&session);
+        let l = s.answered(&s.login_file(), "yes");
+        let shown = l.said.contains("takes the place of the session acme");
+        assert!(shown && l.said.contains(&fingerprint(&old)), "{}", l.said);
+        s.signs_in(&l, &json!({}));
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, code, "{subject}: {}", o.stderr);
+        assert_eq!(s.kept() == session, code == 1, "{subject}");
+    }
+    assert_eq!(s.kept()["ca"], kept_ca(&s.e.ca));
+    let o = checked_output(output(s.bare_command(&["whoami"])).await);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+}
+
+/// Each session has its own address and certificate: nothing is given for either.
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_of_two_clusters_are_used_side_by_side() {
+    let s = Signed::unsigned().await;
+    let other = Env::new().await;
+    let asked = Arc::new(Mutex::new(State::default()));
+    let api = serve_double(&other, api_double(asked.clone())).await;
+    let mut second = s.login_file();
+    second["apis"] = json!([api]);
+    second["ca_fingerprint"] = json!(fingerprint(&other.ca));
+    for (file, name) in [(s.login_file(), "one"), (second, "two")] {
+        let l =
+            s.begin(s.file_command(&file, &[&repeats(&file)[..], &["--session", name]].concat()));
+        let token = s.signs_in(&l, &json!({}));
+        asked.lock().unwrap().takes.insert(token, ahead(3600));
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+    }
+    let seen = || {
+        (
+            s.sent().len(),
+            std::mem::take(&mut asked.lock().unwrap().api).len(),
+        )
+    };
+    assert_eq!(seen(), (1, 1));
+    for (name, reached) in [("one", (1, 0)), ("two", (0, 1)), ("one", (1, 0))] {
+        let o = checked_output(output(s.bare_command(&["--session", name, "whoami"])).await);
+        assert_eq!(o.code, 0, "{name}: {}", o.stderr);
+        assert_eq!(seen(), reached, "{name}");
+    }
+}
+
+/// What the API presents is another certificate than the file names.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ca_that_is_not_the_login_file_s_is_not_kept() {
     let s = Signed::unsigned().await;

@@ -75,7 +75,7 @@ no option to skip the check.
   again, and sends the request there (its body too). Your machine must reach port 8443 of every controller: if the
   one that leads cannot be reached, the error names its address. After 3 redirects, when no address is left, the
   error says that the cluster has no leader: try again a moment later. `torngat trust` uses the first address that presents the CA.
-- `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: `~/.config/torngat/ca.pem` if that
+- `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: with a session, the one kept in it; else `~/.config/torngat/ca.pem` if that
   file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
   readable by root only). If it cannot be read, or the server cannot be verified against it,
   the client stops before it sends any request.
@@ -86,8 +86,8 @@ no option to skip the check.
   administrator's key. Without it, the key file is used if there is one (given, or at its default place), else the one
   session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
   variables, are refused. `torngat login` makes one, once the API takes sign-ins:
-  **not in this version**. A session keeps the API's addresses it was made with: they are used when neither `--api` nor
-  `TORNGAT_API` is given. `torngat whoami` says who the API takes you for (with a key, give
+  **not in this version**. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
+  `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.

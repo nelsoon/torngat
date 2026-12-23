@@ -249,18 +249,7 @@ pub(crate) async fn trust(
         }
     };
     check()?;
-    let mut failed = Vec::new();
-    let mut found = None;
-    for api in apis {
-        match http::fetch_ca(api, &want).await {
-            Ok(ca) => {
-                found = Some(ca);
-                break;
-            }
-            Err(e) => failed.push(e),
-        }
-    }
-    let ca = found.ok_or_else(|| failed.join("; "))?;
+    let ca = http::fetch_ca(apis, &want).await?;
     check()?;
     let pem = torngat_pki::cert_pem(&ca);
     let tmp = out.with_path(out.path().with_extension("pem.new"));

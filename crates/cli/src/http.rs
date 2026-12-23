@@ -80,11 +80,9 @@ pub struct Client {
     /// The API addresses given, tried in this order.
     apis: Vec<Api>,
     /// TLS that trusts only the cluster CA and presents the administrator's key, or nothing with a
-    /// session, and the CA's file.
+    /// session.
     tls: Arc<rustls::ClientConfig>,
-    ca_file: FileArg,
-    /// The fingerprint of that CA.
-    cluster: torngat_pki::CaHash,
+    ca: ClusterCa,
     /// The session whose token is sent.
     session: Option<Place>,
 }
@@ -369,32 +367,63 @@ impl KeyFile {
     }
 }
 
-/// TLS that trusts only the CA certificate in `ca_file` (exactly one PEM certificate, nothing
-/// else in it: the operator checks the fingerprint of one certificate, so a second one added to
-/// the file would be trusted unchecked) and takes only a server certificate for the API's name
+/// A cluster's CA certificate: exactly one, as the operator checks the fingerprint of one, and a
+/// second one beside it would be trusted unchecked.
+#[derive(Debug)]
+pub struct ClusterCa {
+    pem: String,
+    roots: rustls::RootCertStore,
+    /// Its fingerprint, which names the cluster.
+    cluster: torngat_pki::CaHash,
+    /// Where it was read, for messages.
+    from: FileArg,
+}
+
+impl ClusterCa {
+    /// The one in the file `from`.
+    pub fn read(from: &FileArg) -> Result<Self, String> {
+        let pem = std::fs::read(from.path()).map_err(|e| read_error(from, &e))?;
+        Self::of(&pem, from.clone())
+    }
+
+    /// `pem`, which came `from` there.
+    pub fn of(pem: &[u8], from: FileArg) -> Result<Self, String> {
+        let bad = || format!("{from}: expected the cluster CA certificate (PEM)");
+        let certs = torngat_pki::pem_certs(pem).map_err(|_| bad())?;
+        let [ca] = <[Vec<u8>; 1]>::try_from(certs).map_err(|certs| {
+            format!(
+                "{from}: holds {} certificates; it must hold only the cluster CA's",
+                certs.len()
+            )
+        })?;
+        let (pem, cluster) = (torngat_pki::cert_pem(&ca), torngat_pki::CaHash::of(&ca));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(ca)).map_err(|_| bad())?;
+        Ok(Self {
+            pem,
+            roots,
+            cluster,
+            from,
+        })
+    }
+
+    pub fn pem(&self) -> &str {
+        &self.pem
+    }
+
+    pub fn cluster(&self) -> &torngat_pki::CaHash {
+        &self.cluster
+    }
+}
+
+/// TLS that trusts only `ca` and takes only a server certificate for the API's name
 /// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
-/// With `key`, it presents the administrator's certificate and proves its key. Also the CA's
-/// fingerprint, which names the cluster.
-pub fn tls_config(
-    ca_file: &FileArg,
-    key: Option<KeyFile>,
-) -> Result<(rustls::ClientConfig, torngat_pki::CaHash), String> {
-    let pem = std::fs::read(ca_file.path()).map_err(|e| read_error(ca_file, &e))?;
-    let bad = || format!("{ca_file}: expected the cluster CA certificate (PEM)");
-    let certs = torngat_pki::pem_certs(&pem).map_err(|_| bad())?;
-    let [ca] = <[Vec<u8>; 1]>::try_from(certs).map_err(|certs| {
-        format!(
-            "{ca_file}: holds {} certificates; it must hold only the cluster CA's",
-            certs.len()
-        )
-    })?;
-    let cluster = torngat_pki::CaHash::of(&ca);
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(CertificateDer::from(ca)).map_err(|_| bad())?;
+/// With `key`, it presents the administrator's certificate and proves its key.
+fn tls_config(ca: &ClusterCa, key: Option<KeyFile>) -> Result<rustls::ClientConfig, String> {
     let builder = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS: {e}"))?
-        .with_root_certificates(roots);
+        .with_root_certificates(ca.roots.clone());
     let mut config = match key {
         Some(k) => {
             builder.with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(k.0)))
@@ -402,7 +431,7 @@ pub fn tls_config(
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok((config, cluster))
+    Ok(config)
 }
 
 impl Client {
@@ -414,19 +443,19 @@ impl Client {
 
     /// [`Client::new`] with a key file already read.
     pub fn with_key(apis: &[String], key: KeyFile, ca_file: &FileArg) -> Result<Self, String> {
-        Self::with(apis, Some(key), None, ca_file)
+        Self::with(apis, Some(key), None, ClusterCa::read(ca_file)?)
     }
 
     /// For the API at `apis`, as the person signed in with `session`: its token is sent, and no
     /// certificate.
-    pub fn signed_in(apis: &[String], session: Place, ca_file: &FileArg) -> Result<Self, String> {
-        Self::with(apis, None, Some(session), ca_file)
+    pub fn signed_in(apis: &[String], session: Place, ca: ClusterCa) -> Result<Self, String> {
+        Self::with(apis, None, Some(session), ca)
     }
 
     /// For the API at `apis`, with neither a key nor a session: to be given a token
     /// ([`Client::rounds`]).
-    pub fn anonymous(apis: &[String], ca_file: &FileArg) -> Result<Self, String> {
-        Self::with(apis, None, None, ca_file)
+    pub fn anonymous(apis: &[String], ca: ClusterCa) -> Result<Self, String> {
+        Self::with(apis, None, None, ca)
     }
 
     pub fn session(&self) -> Option<&Place> {
@@ -438,16 +467,16 @@ impl Client {
         self.apis.iter().map(Api::url).collect()
     }
 
-    /// The cluster the API is verified to be of, by its CA.
-    pub fn cluster(&self) -> &torngat_pki::CaHash {
-        &self.cluster
+    /// The CA of the cluster that the API is verified to be of.
+    pub fn ca(&self) -> &ClusterCa {
+        &self.ca
     }
 
     fn with(
         apis: &[String],
         key: Option<KeyFile>,
         session: Option<Place>,
-        ca_file: &FileArg,
+        ca: ClusterCa,
     ) -> Result<Self, String> {
         let apis = apis
             .iter()
@@ -456,12 +485,11 @@ impl Client {
         if apis.is_empty() {
             return Err("no API address: give one with --api or TORNGAT_API".into());
         }
-        let (tls, cluster) = tls_config(ca_file, key)?;
+        let tls = tls_config(&ca, key)?;
         Ok(Self {
             apis,
             tls: Arc::new(tls),
-            cluster,
-            ca_file: ca_file.clone(),
+            ca,
             session,
         })
     }
@@ -578,12 +606,18 @@ impl Client {
                 .connect(name, tcp)
                 .await
                 .map_err(|e| {
+                    let hint = if self.session.is_some() {
+                        ". If the cluster has a new CA certificate, sign in again with its new \
+                         login file"
+                    } else {
+                        ""
+                    };
                     format!(
                         "TLS with {} failed, verified as {} against the CA in {} (no request was \
-                         sent): {e}",
+                         sent): {e}{hint}",
                         api,
                         torngat_pki::API_NAME,
-                        self.ca_file
+                        self.ca.from
                     )
                 })
         };
@@ -826,7 +860,18 @@ impl rustls::client::danger::ServerCertVerifier for Presented {
 /// The CA certificate (DER) of the API at `api`: the certificate whose SHA-256 is `want` among
 /// those the server presents in its handshake, which is stopped once they are read. Nothing else
 /// from that connection is used, and nothing is sent on it.
-pub async fn fetch_ca(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
+pub async fn fetch_ca(apis: &[String], want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
+    let mut failed = Vec::new();
+    for api in apis {
+        match fetch_ca_at(api, want).await {
+            Ok(ca) => return Ok(ca),
+            Err(e) => failed.push(e),
+        }
+    }
+    Err(failed.join("; "))
+}
+
+async fn fetch_ca_at(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
     let api = Api::parse(api)?;
     let provider = torngat_pki::tls::provider();
     let presented = Arc::new(Presented {
@@ -917,7 +962,7 @@ mod tests {
         );
     }
 
-    /// A real file that cannot be read gives the error through `tls_config`, naming the file by its
+    /// A real file that cannot be read gives the error through `ClusterCa::read`, naming the file by its
     /// path if it is a default, by its option if the user gave it (never by the path given).
     #[test]
     fn an_unreadable_ca_file_is_an_error_naming_it() {
@@ -930,9 +975,9 @@ mod tests {
         if std::fs::read(&f).is_ok() {
             return;
         }
-        let e = tls_config(&FileArg::default(f.clone()), None).unwrap_err();
+        let e = ClusterCa::read(&FileArg::default(f.clone())).unwrap_err();
         assert!(e.contains("ca.pem") && e.contains("TORNGAT_CA_FILE"), "{e}");
-        let e = tls_config(&FileArg::given(f, "--ca-file"), None).unwrap_err();
+        let e = ClusterCa::read(&FileArg::given(f, "--ca-file")).unwrap_err();
         assert!(e.contains("the file given to --ca-file"), "{e}");
         assert!(
             !e.contains("ca.pem") && !e.contains(&*dir.path().to_string_lossy()),

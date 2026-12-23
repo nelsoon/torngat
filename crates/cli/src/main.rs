@@ -43,7 +43,7 @@ use compute::{
     ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, instance_delete_text,
     parse_ssh_keys, power,
 };
-use http::Client;
+use http::{Client, ClusterCa};
 use input::{
     ARMOUR_REFUSED, PRIVATE_KEY_REFUSED, api_body, armoured, holds_private_key, path_arg,
     without_input,
@@ -88,8 +88,9 @@ struct Cli {
     )]
     api: Vec<String>,
     /// The cluster CA certificate (PEM, that one alone) that the API is verified against, as
-    /// api.torngat whatever its address. Default: ~/.config/torngat/ca.pem if it exists (`torngat
-    /// trust` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
+    /// api.torngat whatever its address. Default: with a session, the one kept in it; else
+    /// ~/.config/torngat/ca.pem if it exists (`torngat trust` writes it), else the node's own copy,
+    /// /var/lib/torngat/identity/ca.pem
     #[arg(long, global = true, env = "TORNGAT_CA_FILE", value_parser = path_arg())]
     ca_file: Option<PathBuf>,
     /// The administrator's key file (certificate and private key, PEM), made with `torngat
@@ -280,12 +281,14 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, cla
 fn client(cli: &Cli) -> Result<Client, String> {
     match session::chosen(cli)? {
         Some(session) => {
-            let apis = if cli.api_given {
-                cli.api.clone()
-            } else {
-                session.apis()?
-            };
-            Client::signed_in(&apis, session, &ca_file(cli))
+            let (mut apis, mut ca) = session.api()?;
+            if cli.api_given {
+                apis.clone_from(&cli.api);
+            }
+            if cli.ca_file.is_some() {
+                ca = ClusterCa::read(&ca_file(cli))?;
+            }
+            Client::signed_in(&apis, session, ca)
         }
         None => Client::new(&cli.api, &key_file(cli)?, &ca_file(cli)),
     }
