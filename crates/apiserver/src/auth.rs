@@ -740,11 +740,6 @@ impl Authorized {
         &self.caller.principal
     }
 
-    /// Whether what the request is about is the platform's own.
-    pub(crate) fn on_platform(&self) -> bool {
-        self.proof.on_platform()
-    }
-
     fn node(&self) -> Result<&NodeRead, ApiError> {
         let node = self.nodes.last();
         node.ok_or_else(|| ApiError::Internal("no organization or project was read".into()))

@@ -209,7 +209,7 @@ pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiEr
 }
 
 /// The uid of the organization or project that has the name `of` now, also while it is being
-/// deleted; `None`: there is none. For a write that makes nothing in it, which [`resolve`]'s
+/// deleted; `None`: there is none. For a write that makes nothing in it, which [`resolved`]'s
 /// refusals are not for. A state key that cannot be read is an error, never "none".
 pub(crate) async fn uid_now(st: &AppState, of: &Scope) -> Result<Option<Uuid>, ApiError> {
     let now = state_now(st, of).await?;

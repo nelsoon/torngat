@@ -96,10 +96,6 @@ struct Now {
 }
 
 impl Proof {
-    pub(super) fn on_platform(&self) -> bool {
-        matches!(self.asked.1, On::Node(Scope::Platform))
-    }
-
     fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -149,6 +145,11 @@ impl Authorized {
                 now: Arc::new(Mutex::new(now)),
             },
         }
+    }
+
+    /// Whether what the request is about is the platform's own.
+    pub(crate) fn on_platform(&self) -> bool {
+        matches!(self.proof.asked.1, On::Node(Scope::Platform))
     }
 
     fn needing(&self, needs: Needs) -> Self {
