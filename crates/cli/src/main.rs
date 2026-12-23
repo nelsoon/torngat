@@ -11,6 +11,7 @@ mod network;
 mod nodes;
 mod output;
 mod placement;
+mod provider;
 mod settings;
 mod storage;
 mod tenancy;
@@ -52,6 +53,7 @@ use nodes::{
 };
 use output::FileArg;
 use placement::PlacementCmd;
+use provider::ProviderCmd;
 use settings::{
     BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
     change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
@@ -125,6 +127,9 @@ enum Command {
     /// Projects of an organization
     #[command(subcommand)]
     Project(ProjectCmd),
+    /// Identity providers of an organization, for signing in
+    #[command(subcommand)]
+    Provider(ProviderCmd),
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
@@ -269,6 +274,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
     match &cli.command {
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
+        Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
         Command::Member(MemberCmd::List { removed: true }) => {
             show_removals(c, cli, None, true, |r| {
