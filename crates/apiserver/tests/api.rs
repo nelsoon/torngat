@@ -3655,6 +3655,46 @@ async fn volume_types() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A type that an instance names for its boot disk stays while the disk's volume is not made: here
+/// its image is still imported (#623). It goes once the instance is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_type_an_instance_waits_for_is_not_deleted() {
+    let e = storage_env().await;
+    let fast = format!("{TYPES}/fast");
+    let uri = format!("{TYPES}?volume_type_id=other");
+    let other = json!({"spec": {"pools": ["n1-data"]}});
+    let (s, v) = call(&e.app, "POST", &uri, Some(other), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // The image is in another type: only the instance names `fast`.
+    let image = json!({"spec": {"volume_type": "other", "source": {
+        "url": "https://cloud.example/a.raw", "checksum": {"sha256": "0".repeat(64)}}}});
+    let web = "/v1/orgs/acme/projects/web";
+    let uri = format!("{web}/images?image_id=debian");
+    let (s, v) = call(&e.app, "POST", &uri, Some(image), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let vm = json!({"spec": {"vcpus": 1, "memory_mib": 512, "boot_disk": {
+        "volume_type": "fast", "size_gib": 1, "image": {"name": "debian"}}}});
+    let uri = format!("{web}/instances?instance_id=vm-1");
+    let (s, v) = call(&e.app, "POST", &uri, Some(vm), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let (s, v) = call(&e.app, "DELETE", &fast, None, true).await;
+    let want = json!({"code": 400, "status": "FAILED_PRECONDITION",
+        "message": "fast is used by the boot disk of orgs/acme/projects/web/instances/vm-1"});
+    assert_eq!((s, &v["error"]), (StatusCode::BAD_REQUEST, &want));
+    assert_eq!(
+        call(&e.app, "GET", &fast, None, true).await.0,
+        StatusCode::OK
+    );
+
+    let vm = format!("{web}/instances/vm-1");
+    let (s, v) = call(&e.app, "DELETE", &vm, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(&e.app, "DELETE", &fast, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volumes() {
     let e = storage_env().await;
@@ -4584,6 +4624,49 @@ async fn image_uploads() {
     // Nor one that is not there.
     let (s, _) = put_bytes(&e.app, &format!("{base}/nope/upload/parts/1"), vec![1]).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A part whose data is cut is the client's error, `400`, and not logged as an internal one; it
+/// leaves no part. An error of the disk stays internal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_cut_on_its_way_is_the_client_s_error() {
+    let e = storage_env().await;
+    let base = "/v1/orgs/acme/projects/web/images";
+    let source = json!({"checksum": {"sha256": "0".repeat(64)}});
+    let spec = json!({"spec": {"source": source, "volume_type": "fast"}});
+    let new = format!("{base}?image_id=up");
+    let (s, v) = call(&e.app, "POST", &new, Some(spec), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let logs = LogCapture::start();
+    let cut = [
+        Ok("some of it"),
+        Err(std::io::Error::other("connection reset")),
+    ];
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("{base}/up/upload/parts/1"))
+        .extension(testing::admin())
+        .body(Body::from_stream(futures_util::stream::iter(cut)))
+        .unwrap();
+    let resp = e.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{v}");
+    let text = logs.text();
+    assert!(!text.contains("internal error"), "{text}");
+    let (_, v) = call(&e.app, "GET", &format!("{base}/up/upload"), None, true).await;
+    assert_eq!(v["parts"], json!([]), "{v}");
+
+    let disk = torngat_uploads::UploadError::Io(std::io::Error::other("no space left"));
+    let disk = torngat_apiserver::ApiError::from(disk);
+    assert!(
+        matches!(disk, torngat_apiserver::ApiError::Internal(_)),
+        "{disk:?}"
+    );
     e.store.shutdown().await.unwrap();
 }
 

@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
 use torngat_api::node::{SchedulerRunState, SchedulerStatus};
+use torngat_apiserver::places::Places;
 use torngat_apiserver::{AppState, Listener, Runs, ServeError, serve_tls_until};
 use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop};
 use torngat_members::leader::{Current, Leader, Leading};
@@ -250,6 +251,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
 
     // What the API shows of the scheduler, written by `show_scheduler` alone.
     let shown = SchedulerStatusHandle::default();
+    let places = Places::default();
     let state = AppState {
         consoles: consoles(serving.links.clone()),
         leader: serving.leader.clone(),
@@ -262,6 +264,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         cluster: client.cluster(),
         backup: torngat_apiserver::Backup::through(seam.clone()),
         runs: Runs::Services,
+        places: places.clone(),
     };
     let (stop, stopped) = Stop::new();
     let api = api_listeners((at.api, at.api_tls), &api_slot, &state, &stopped)?;
@@ -315,6 +318,10 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER).await
     });
 
+    tasks.spawn(async move {
+        places.log_every_minute().await;
+        "the log of the API's requests at once stopped".into()
+    });
     tasks.spawn(fault(client.clone()));
     tasks.spawn(follow(client.clone(), serving.current.clone(), members));
     let renewer = certs::Renewer {
@@ -402,6 +409,8 @@ fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> 
         leader: Leader::new(client.clone(), client.records()),
         current: current.clone(),
         runs: Runs::NoServices,
+        // It serves its version alone, which takes no place.
+        places: Places::default(),
         // No scheduler runs on a standby: `status.scheduler` is never shown here.
         scheduler: SchedulerStatusHandle::default(),
     };
@@ -826,6 +835,21 @@ mod tests {
         let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
         let of = "listening_since(self.live.since(), self.client.connected_since())";
         assert_eq!(code.matches(of).count(), 1);
+    }
+
+    /// The serving program logs what its API held back (`a_minute_with_refusals_is_logged_once`,
+    /// `crates/apiserver`): of the places its requests take, by one of the program's own tasks.
+    #[test]
+    fn the_api_s_places_are_logged_by_a_task_of_the_program() {
+        let code = include_str!("serve.rs");
+        let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for once in [
+            "let places = Places::default();",
+            "places: places.clone(),",
+            "tasks.spawn(async move \u{7b}\n        places.log_every_minute().await;",
+        ] {
+            assert_eq!(code.matches(once).count(), 1, "{once}");
+        }
     }
 
     /// A store of one replica that leads.
