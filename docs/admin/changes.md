@@ -66,8 +66,7 @@ a project made later under the same name never gets the key of an earlier one. K
   is frozen: update the controllers`. It starts within seconds once an updated controller leads.
 - **A node that is a controller and also has `compute`** gets both at once, so it waits in the same way until an updated
   controller leads. Update one such node; when it is back, restart `torngat-controller` on the one that leads
-  (`torngat member list` shows it), and again if another one that is not updated leads after it, until an updated one
-  leads. Then update the others.
+  (`torngat member list` shows it), and again as long as one that is not updated leads. Then update the others.
 - Leave `torngat streams` at `leader` until every controller is updated.
 - **Going back to the previous version: the nodes first, then the controllers.** Where a node is both, the controller
   that leads goes back last. A node left at this version under controllers of the previous one keeps the last freezes it
