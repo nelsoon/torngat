@@ -232,7 +232,7 @@ fn a_permission_closed_since_is_set_aside_alone() {
         assert_eq!(give(&Who::Key), Give::Yes, "{p}");
         seen += 1;
     }
-    assert!(seen >= 5, "{seen}");
+    assert!(seen >= 8, "{seen}");
 }
 
 /// A stored role keeps its holders whatever its title and description are: a release can come to

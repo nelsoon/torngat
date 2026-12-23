@@ -9,7 +9,9 @@ pub enum Class {
     KeyOnly,
     /// In predefined roles, and in no custom one: who holds it can become somebody else, let
     /// somebody else in with more than they hold themselves, or change how what comes in is
-    /// checked. That nobody gives more than they hold does not catch any of the three.
+    /// checked. Who adds a platform image, or changes where images may come from, is one of them:
+    /// customers start instances from platform images, so that person gets into the instances.
+    /// That nobody gives more than they hold does not catch any of these.
     PredefinedOnly,
     /// In any role.
     Open,
@@ -29,7 +31,10 @@ impl Permission {
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
             | Self::PlatformBootSettingsUpdate
-            | Self::PlatformNewNodesSettingsUpdate => Class::PredefinedOnly,
+            | Self::PlatformNewNodesSettingsUpdate
+            | Self::PlatformImageSettingsUpdate
+            | Self::PlatformImagesCreate
+            | Self::PlatformImagesUpload => Class::PredefinedOnly,
             Self::ComputeInstancesList
             | Self::ComputeInstancesCreate
             | Self::ComputeInstancesGet
@@ -89,7 +94,6 @@ impl Permission {
             | Self::PlatformNodeWritesSettingsGet
             | Self::PlatformNodeWritesSettingsUpdate
             | Self::PlatformImageSettingsGet
-            | Self::PlatformImageSettingsUpdate
             | Self::PlatformStoragePoolsList
             | Self::PlatformStoragePoolsCreate
             | Self::PlatformStoragePoolsGet
@@ -111,11 +115,9 @@ impl Permission {
             | Self::PlatformProviderNetworksUpdate
             | Self::PlatformProviderNetworksDelete
             | Self::PlatformImagesList
-            | Self::PlatformImagesCreate
             | Self::PlatformImagesGet
             | Self::PlatformImagesUpdate
-            | Self::PlatformImagesDelete
-            | Self::PlatformImagesUpload => Class::Open,
+            | Self::PlatformImagesDelete => Class::Open,
         }
     }
 }
@@ -199,7 +201,7 @@ platform.newNodesSettings.update: PredefinedOnly
 platform.nodeWritesSettings.get: Open
 platform.nodeWritesSettings.update: Open
 platform.imageSettings.get: Open
-platform.imageSettings.update: Open
+platform.imageSettings.update: PredefinedOnly
 platform.storagePools.list: Open
 platform.storagePools.create: Open
 platform.storagePools.get: Open
@@ -221,11 +223,11 @@ platform.providerNetworks.get: Open
 platform.providerNetworks.update: Open
 platform.providerNetworks.delete: Open
 platform.images.list: Open
-platform.images.create: Open
+platform.images.create: PredefinedOnly
 platform.images.get: Open
 platform.images.update: Open
 platform.images.delete: Open
-platform.images.upload: Open
+platform.images.upload: PredefinedOnly
 ";
         let found: String = Permission::ALL
             .iter()
