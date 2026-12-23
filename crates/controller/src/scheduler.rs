@@ -23,6 +23,7 @@ use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase};
 use torngat_api::node::Node;
 use torngat_seam::Fence;
+use torngat_seam::holds::Frozen;
 use torngat_store::{LeadToken, MAX_LIST, StoreError};
 use uuid::Uuid;
 
@@ -1013,6 +1014,16 @@ fn tally(
     nodes: &[(Node, u64)],
     instances: Vec<(torngat_store::Key, torngat_store::Versioned)>,
 ) -> Tally {
+    tally_frozen(nodes, instances, &Frozen::default())
+}
+
+/// [`tally`] under the freezes `frozen`.
+#[cfg(test)]
+fn tally_frozen(
+    nodes: &[(Node, u64)],
+    instances: Vec<(torngat_store::Key, torngat_store::Versioned)>,
+    frozen: &Frozen,
+) -> Tally {
     let uids: HashMap<Name, Uuid> = nodes
         .iter()
         .map(|(n, _)| (n.metadata.name.clone(), n.metadata.uid))
@@ -1021,13 +1032,14 @@ fn tally(
         .into_iter()
         .filter_map(|(k, v)| Some((k, Slot::of(v.revision, &v.value)?)))
         .collect();
-    tally_slots(&uids, slots.iter().map(|(k, s)| (k, s)))
+    tally_slots(&uids, slots.iter().map(|(k, s)| (k, s)), frozen)
 }
 
 /// [`tally`] of instances already read ([`Slot`]), with the id of each node record by name.
 fn tally_slots<'a>(
     uids: &HashMap<Name, Uuid>,
     slots: impl Iterator<Item = (&'a torngat_store::Key, &'a Slot)>,
+    frozen: &Frozen,
 ) -> Tally {
     let mut t = Tally {
         used: HashMap::new(),
@@ -1042,6 +1054,8 @@ fn tally_slots<'a>(
                     *t.count.entry(u).or_default() += 1;
                 }
             }
+            // Not placed while it is frozen (#552); it stays in the view, for the lift.
+            Slot::Pending { .. } if frozen.covers(k) => {}
             Slot::Pending { revision, inst } => {
                 t.pending.push((k.clone(), *revision, inst.clone()))
             }

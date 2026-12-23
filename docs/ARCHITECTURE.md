@@ -303,6 +303,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`node_offline`) with its health under `last` and `last_seen` as `last_time`, except a role being removed, which
   stays `removing` with the node's last report under `last`. `Node::health_of` and `Node::takes_instances` do not read
   it, and a source check pins its readers (`reachability_decides_nothing`). `node list` shows it as `REACHABLE`.
+- A freeze of an organization or a project (#552 R3-12) is one record under `holds/orgs/`
+  (`crates/seam/src/holds.rs`); nothing writes one yet (g1b's route will). The scheduler's view
+  and the node index each keep the frozen scopes from their watch: the scheduler places and
+  starts nothing under one, and each node is told the frozen scopes of what is on it (`Sync` kind
+  `HOLDS`, `torngat_api::node::NodeHolds`, `World::holds_of`), always, also when there is none,
+  and before any instance that comes with them. The agent (`crates/agent/src/holds.rs`) asks at
+  each start: it stops what is frozen, reports it `stopped` with a fixed message, and starts
+  nothing before it was told. The instance's record is not touched, so a lift alone gives back
+  what the customer wants.
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the
@@ -1942,6 +1951,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
+| `holds/` (the operator's freezes, #552) | read, write | read (`holds/orgs`; g1b's route will write) | read | read |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |

@@ -22,6 +22,8 @@ use crate::node_index::tests::{
 };
 use crate::node_index::{Faults, NodeIndex, shown};
 
+mod freeze;
+
 struct Fx {
     _dir: TempDir,
     store: Store,

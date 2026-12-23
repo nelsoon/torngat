@@ -1,0 +1,162 @@
+//! What the node was told of the operator's freezes (#552 R3-12): the `HOLDS` object of its `Sync`
+//! stream ([`torngat_api::node::NodeHolds`]), and whether an instance may run by it.
+//!
+//! The controller sends it before every instance of the same change, and first in a comparison. The
+//! reader takes it as it comes, also during a comparison, so that a pass in flight sees it at its
+//! next instance. In memory only: an agent starts nothing before its first complete comparison, and
+//! that comparison brings the object.
+//!
+//! - **An instance starts only while the node holds the object, can read it, and it does not cover
+//!   the instance.** None sent (a controller of an earlier release), or one that does not decode:
+//!   nothing starts, and nothing is stopped for it either (one bad object would stop every
+//!   customer of the node); what the last one taken froze stays frozen.
+//! - **A start is decided on the object the instance's view came with, and only while it is still
+//!   the newest.** A newer one may have dropped a frozen project because its instance left the
+//!   node, while the pass still works on a view that has the instance.
+
+use std::sync::Arc;
+
+use torngat_api::Scope;
+use torngat_api::node::NodeHolds;
+
+/// What the instances of a frozen organization or project are reported with. Fixed: no reason, no
+/// name; a customer reads it.
+pub const FROZEN: &str =
+    "stopped by the platform's operator: the project or organization is frozen";
+
+/// What an instance that waits for the node to be told of the freezes is reported with.
+pub const NOT_TOLD: &str = "waiting for the platform's controllers";
+
+/// The freezes the node was last told of. Cloned with each view.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Holds {
+    /// The last object that could be read.
+    last: Option<Arc<NodeHolds>>,
+    /// The object it holds now does not decode: `last` is of an earlier one.
+    unreadable: bool,
+    /// Changes of the object taken: two of the same number are the same.
+    number: u64,
+}
+
+/// Whether an instance may run, by the freezes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// It must not run.
+    Frozen,
+    /// It may start.
+    Free,
+    /// The node does not know: it is not started, and not stopped.
+    Unknown,
+    /// The node was told more since the view of the instance: the next view, which follows,
+    /// decides whether it starts.
+    Superseded,
+}
+
+impl Holds {
+    /// Takes the object as the node holds it from now on (`None`: none).
+    pub(crate) fn take(&mut self, json: Option<&[u8]>) {
+        self.number += 1;
+        self.unreadable = false;
+        let Some(json) = json else {
+            self.last = None;
+            return;
+        };
+        match serde_json::from_slice::<NodeHolds>(json) {
+            Ok(h) if h.validate().is_ok() => self.last = Some(Arc::new(h)),
+            _ => {
+                self.unreadable = true;
+                tracing::error!(
+                    changes = self.number,
+                    "what the controller sent of the operator's freezes cannot be read: no \
+                     instance is started, and none is stopped, until it sends another"
+                );
+            }
+        }
+    }
+
+    fn covers(&self, scope: &Scope) -> bool {
+        self.last.as_ref().is_some_and(|h| h.covers(scope))
+    }
+
+    /// Whether an instance of `scope`, in a view that came with `self`, may run while the node
+    /// was last told `now`.
+    pub(crate) fn standing(&self, now: &Holds, scope: &Scope) -> Standing {
+        if self.covers(scope) || now.covers(scope) {
+            Standing::Frozen
+        } else if self.number != now.number {
+            Standing::Superseded
+        } else if self.last.is_none() || self.unreadable {
+            Standing::Unknown
+        } else {
+            Standing::Free
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn scope(org: &str) -> Scope {
+        let name = |s: &str| torngat_api::Name::new(s).unwrap();
+        Scope::Project {
+            org: name(org),
+            project: name("web"),
+        }
+    }
+
+    fn of(org: &str) -> Vec<u8> {
+        format!(r#"{{"v":1,"orgs":[{{"org":"{org}","level":"stopped"}}],"projects":[]}}"#).into()
+    }
+
+    const NONE: &[u8] = br#"{"v":1,"orgs":[],"projects":[]}"#;
+
+    /// Nothing starts before the node was told, nor once what it was told is gone.
+    #[test]
+    fn a_node_that_was_told_nothing_does_not_know() {
+        let mut h = Holds::default();
+        assert_eq!(h.standing(&h, &scope("acme")), Standing::Unknown);
+        h.take(Some(NONE));
+        assert_eq!(h.standing(&h, &scope("acme")), Standing::Free);
+        h.take(None);
+        assert_eq!(h.standing(&h, &scope("acme")), Standing::Unknown);
+    }
+
+    /// An object that cannot be read, or is of another version, frees nothing: what was frozen
+    /// stays so, and the rest is neither started nor stopped; the next one that reads decides.
+    #[test]
+    fn an_object_that_cannot_be_read_frees_and_freezes_nothing() {
+        let v2 = br#"{"v":2,"orgs":[],"projects":[]}"#.as_slice();
+        for bad in [b"not json".as_slice(), b"{}", v2] {
+            let mut h = Holds::default();
+            h.take(Some(bad));
+            assert_eq!(h.standing(&h, &scope("acme")), Standing::Unknown);
+            h.take(Some(&of("acme")));
+            h.take(Some(bad));
+            assert_eq!(h.standing(&h, &scope("acme")), Standing::Frozen);
+            assert_eq!(h.standing(&h, &scope("globex")), Standing::Unknown);
+            h.take(Some(NONE));
+            assert_eq!(h.standing(&h, &scope("acme")), Standing::Free);
+        }
+    }
+
+    /// A view older than what the node was last told starts nothing, whatever both say; what
+    /// either freezes is frozen.
+    #[test]
+    fn a_view_older_than_what_the_node_was_told_starts_nothing() {
+        let mut now = Holds::default();
+        now.take(Some(NONE));
+        let view = now.clone();
+        now.take(Some(&of("acme")));
+        assert_eq!(view.standing(&now, &scope("acme")), Standing::Frozen);
+        assert_eq!(view.standing(&now, &scope("globex")), Standing::Superseded);
+        // The project's instance left the node: it is told nothing of the freeze any more.
+        let frozen = now.clone();
+        now.take(Some(NONE));
+        assert_eq!(view.standing(&now, &scope("acme")), Standing::Superseded);
+        assert_eq!(frozen.standing(&now, &scope("acme")), Standing::Frozen);
+        assert_eq!(now.standing(&now, &scope("acme")), Standing::Free);
+    }
+}

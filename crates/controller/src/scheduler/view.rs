@@ -8,16 +8,20 @@
 //! [`super::Placing`]), a barrier answered ([`Seam::barrier`], with the view's fence: the run and
 //! the view's number, so that the handle lets in no placement of an older view from then on and
 //! waits for those it let in, #144 S2-4b, owner's decision Q402 a), then one linearizable read of
-//! the nodes and the instances; the lead token is compared after the read. A barrier's success
-//! does not prove the lead: the read (a read index) and the token comparison do. Every call goes
-//! through the scheduling caller's handle.
+//! the nodes, the instances and the freezes; the lead token is compared after the read. A
+//! barrier's success does not prove the lead: the read (a read index) and the token comparison do.
+//! Every call goes through the scheduling caller's handle.
 //!
 //! It stops being settled when its feed lags or ends, when a placement's answer was unknown, when
 //! a pass was dropped with writes in flight, or when it did not reach a pass's confirmation in
 //! time; and it is dropped when the lead it was built in is over. Its feed makes no store call.
 //!
-//! It also keeps the instances whose pending operation is finished (#157 PR B2, owner's decision
-//! Q357 b): the scheduler's pass completes them from it, beside its placements. And what the
+//! It also keeps the operator's freezes ([`torngat_seam::holds`], #552), read and watched with the
+//! rest: a frozen instance is kept as any other and left out where a pass takes its copy
+//! ([`Views::snapshot`]), so that a lift, which writes no instance, has it placed at the next pass.
+//!
+//! It also keeps the instances with a pending operation (#157 PR B2, owner's decision Q357 b): the
+//! scheduler's pass completes the finished ones from it, beside its placements. And what the
 //! scheduler says of itself is told to the API through [`torngat_seam::SchedulerStatusHandle`]
 //! (`status.scheduler`).
 //!
@@ -31,6 +35,7 @@ use std::time::{Duration, Instant};
 use torngat_api::Name;
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::node::{Node, NodePhase, SchedulerRunState, SchedulerStatus};
+use torngat_seam::holds::{self, Frozen};
 use torngat_seam::{Fence, Watch};
 use torngat_store::{Event, Key, LeadToken, Prefix, StoreError};
 use uuid::Uuid;
@@ -76,20 +81,20 @@ impl Slot {
     }
 }
 
-/// An instance whose pending operation is finished ([`crate::ops::is_due`]), at its revision,
-/// kept whole for its completion's write.
-type Due = (u64, Arc<Instance>);
+/// An instance with a pending operation ([`crate::ops::is_pending`]), at its revision, kept whole
+/// for its completion's write.
+type Op = (u64, Arc<Instance>);
 
 /// What the view keeps of the instance record `value`, written at `revision`, from one decode:
-/// what the scheduler counts or places, and whether its operation is due. An instance can be
-/// both. Nothing for a record that does not decode.
-fn read_instance(revision: u64, value: &[u8]) -> (Option<Slot>, Option<Due>) {
+/// what the scheduler counts or places, and its pending operation. An instance can be both.
+/// Nothing for a record that does not decode.
+fn read_instance(revision: u64, value: &[u8]) -> (Option<Slot>, Option<Op>) {
     let Ok(i) = serde_json::from_slice::<Instance>(value) else {
         return (None, None);
     };
     let i = Arc::new(i);
-    let due = crate::ops::is_due(&i).then(|| (revision, i.clone()));
-    (Slot::of_instance(revision, i), due)
+    let op = crate::ops::is_pending(&i).then(|| (revision, i.clone()));
+    (Slot::of_instance(revision, i), op)
 }
 
 /// Why a view was built (again): counted, and in the scheduler's log lines.
@@ -148,9 +153,13 @@ struct View {
     /// Every node record that decodes, by key, with its revision.
     nodes: BTreeMap<Key, (Node, u64)>,
     instances: BTreeMap<Key, Slot>,
-    /// The instances whose operation is due, each gone at its completion's change.
-    due: BTreeMap<Key, Due>,
+    /// The instances with a pending operation, each gone at its completion's change. Whether one is
+    /// due is asked when a pass takes them ([`Views::due`]): it depends on the freezes.
+    ops: BTreeMap<Key, Op>,
+    /// The organizations and projects frozen (#552), by their records' keys.
+    frozen: Frozen,
     nodes_prefix: Prefix,
+    holds_prefix: Prefix,
     /// What a pass asks its feed to hold: every change up to this index, by this instant.
     sync: tokio::sync::watch::Sender<(u64, tokio::time::Instant)>,
     /// Aborted when the view is dropped.
@@ -173,6 +182,8 @@ impl View {
                     Some(n) => self.nodes.insert(e.key.clone(), n),
                     None => self.nodes.remove(&e.key),
                 };
+            } else if e.key.has_prefix(&self.holds_prefix) {
+                self.frozen.apply(&e.key, value);
             } else {
                 self.put_instance(&e.key, e.revision, value);
             }
@@ -182,14 +193,14 @@ impl View {
 
     /// The instance record `value` (none: deleted) under `key`, written at `revision`.
     fn put_instance(&mut self, key: &Key, revision: u64, value: Option<&[u8]>) {
-        let (slot, due) = value.map_or((None, None), |v| read_instance(revision, v));
+        let (slot, op) = value.map_or((None, None), |v| read_instance(revision, v));
         match slot {
             Some(s) => self.instances.insert(key.clone(), s),
             None => self.instances.remove(key),
         };
-        match due {
-            Some(d) => self.due.insert(key.clone(), d),
-            None => self.due.remove(key),
+        match op {
+            Some(o) => self.ops.insert(key.clone(), o),
+            None => self.ops.remove(key),
         };
     }
 }
@@ -679,7 +690,8 @@ impl Views {
     }
 
     /// From the view `number`, if it is still settled, as one copy: the nodes (`given`, or the
-    /// view's) and the tally. The nodes are copied only if something is to be placed.
+    /// view's) and the tally, nothing frozen among what is to be placed (#552). The nodes are
+    /// copied only if something is to be placed.
     pub(super) fn snapshot(
         &self,
         number: u64,
@@ -698,7 +710,7 @@ impl Views {
             Some(g) => (uids(&mut g.iter().map(|(n, _)| n)), Some(g)),
             None => (uids(&mut v.nodes.values().map(|(n, _)| n)), None),
         };
-        let tally = tally_slots(&uids, v.instances.iter());
+        let tally = tally_slots(&uids, v.instances.iter(), &v.frozen);
         let nodes = match given {
             Some(g) => g,
             None if tally.pending.is_empty() => Vec::new(),
@@ -720,8 +732,9 @@ impl Views {
             .as_ref()
             .filter(|v| v.number == number && v.lead == *lead && v.unsettled.is_none())?;
         Some(
-            v.due
+            v.ops
                 .iter()
+                .filter(|(k, (_, inst))| crate::ops::is_due(inst, v.frozen.covers(k)))
                 .take(cap)
                 .map(|(k, (rev, inst))| (k.clone(), *rev, inst.clone()))
                 .collect(),
@@ -800,10 +813,9 @@ impl Views {
 pub(super) async fn build(s: &Sched, lead: &LeadToken) -> Result<u64, ScheduleError> {
     let nodes = keys::nodes()?;
     let instances = keys::all_instances()?;
-    let watch = s
-        .seam
-        .watch_any(vec![nodes.clone(), instances.clone()])
-        .await?;
+    let holds = holds::prefix()?;
+    let read = [nodes.clone(), instances, holds.clone()];
+    let watch = s.seam.watch_any(read.to_vec()).await?;
     #[cfg(test)]
     if let Some(h) = s.placing.hook() {
         h.subscribed().await;
@@ -816,7 +828,7 @@ pub(super) async fn build(s: &Sched, lead: &LeadToken) -> Result<u64, ScheduleEr
         view: number,
     };
     s.seam.barrier(fence).await?;
-    let (rows, index) = s.seam.read_prefixes(&[nodes.clone(), instances]).await?;
+    let (rows, index) = s.seam.read_prefixes(&read).await?;
     if s.seam.lead_token().await? != *lead {
         return Err(StoreError::NotLeader {
             leader: s.seam.view().known_leader(),
@@ -832,8 +844,10 @@ pub(super) async fn build(s: &Sched, lead: &LeadToken) -> Result<u64, ScheduleEr
         unsettled: None,
         nodes: BTreeMap::new(),
         instances: BTreeMap::new(),
-        due: BTreeMap::new(),
+        ops: BTreeMap::new(),
+        frozen: Frozen::default(),
         nodes_prefix: nodes,
+        holds_prefix: holds,
         sync,
         feed: None,
     };
@@ -842,6 +856,8 @@ pub(super) async fn build(s: &Sched, lead: &LeadToken) -> Result<u64, ScheduleEr
             if let Some(n) = node_of(&k, &v.value, v.revision) {
                 view.nodes.insert(k, n);
             }
+        } else if k.has_prefix(&view.holds_prefix) {
+            view.frozen.apply(&k, Some(&v.value));
         } else {
             view.put_instance(&k, v.revision, Some(&v.value));
         }

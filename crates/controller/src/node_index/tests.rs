@@ -18,26 +18,30 @@ use super::*;
 
 /// #144 7d: the index of a voting member that does not lead.
 mod follower;
+mod freeze;
 
 /// Histories run, each from its own seed (as the store simulation's default).
 const SEEDS: u64 = 8;
 /// Steps of each history.
 const STEPS: usize = 120;
 
-/// SplitMix64: a seed fixes the whole history. Three streams from it: the history's, the node
+/// SplitMix64: a seed fixes the whole history. Four streams from it: the history's, the node
 /// ids' (#181, [`maybe_node_uid`]) alone, and the provider networks' allocation records' (#144
-/// S2-4n, [`write_record`]) alone, so that the history makes the same choices as it did before
-/// node ids and records.
+/// S2-4n, [`write_record`]) alone, and the freezes' (#552, [`write_freeze`]) alone, so that the history makes the same choices as it did before
+/// node ids, records and freezes.
 struct Rng {
     state: u64,
     ids: u64,
     records: u64,
+    freezes: u64,
 }
 
 /// What the seed is mixed with for the node ids' stream (any constant other than 0).
 const NODE_IDS: u64 = 0x6E6F_6465_5F69_6473;
 /// What the seed is mixed with for the records' stream (any other constant).
 const RECORDS: u64 = 0x7265_636F_7264_7321;
+/// What the seed is mixed with for the freezes' stream (any other constant).
+const FREEZES: u64 = 0x6672_6565_7A65_7321;
 
 impl Rng {
     fn new(seed: u64) -> Self {
@@ -45,6 +49,7 @@ impl Rng {
             state: seed,
             ids: seed ^ NODE_IDS,
             records: seed ^ RECORDS,
+            freezes: seed ^ FREEZES,
         }
     }
 
@@ -72,6 +77,11 @@ impl Rng {
     /// [`Rng::below`] from the records' stream.
     fn record_below(&mut self, n: usize) -> usize {
         (Self::step(&mut self.records) % n as u64) as usize
+    }
+
+    /// [`Rng::below`] from the freezes' stream.
+    fn freeze_below(&mut self, n: usize) -> usize {
+        (Self::step(&mut self.freezes) % n as u64) as usize
     }
 
     /// True with probability `percent` in 100.
@@ -154,6 +164,51 @@ pub(crate) fn projects() -> Vec<Scope> {
             project: n("db"),
         },
     ]
+}
+
+/// The key of the operator's freeze of `scope` (#552), an organization or a project.
+pub(crate) fn freeze_key(scope: &Scope) -> Key {
+    Key::new("holds", scope.segments()).unwrap()
+}
+
+/// Freezes `scope`, with a record as the API writes it; the revision.
+pub(crate) async fn freeze(store: &Store, scope: &Scope) -> u64 {
+    let record = json!({
+        "v": 1, "uid": Uuid::now_v7(), "node_uid": Uuid::now_v7(), "level": "stopped",
+        "deletes": "refused", "reason": "a test", "by": "admin:test",
+        "time": "2026-12-22T10:00:00Z", "changes": [],
+    });
+    let record = serde_json::to_vec(&record).unwrap();
+    assert!(torngat_seam::holds::Hold::decode(&record).is_ok());
+    freeze_with(store, scope, record).await
+}
+
+/// Freezes `scope` with the record `value`, whatever it is; the revision.
+pub(crate) async fn freeze_with(store: &Store, scope: &Scope, value: Vec<u8>) -> u64 {
+    store
+        .put(freeze_key(scope), value, Precondition::None)
+        .await
+        .unwrap()
+}
+
+/// Lifts the freeze of `scope`; the revision.
+pub(crate) async fn lift(store: &Store, scope: &Scope) -> u64 {
+    store
+        .delete(freeze_key(scope), Precondition::None)
+        .await
+        .unwrap()
+}
+
+/// Instance `name` placed on `node` as a freeze of `scope` lands: one change of the store.
+pub(crate) async fn place_and_freeze(store: &Store, name: &str, node: &str, scope: &Scope) {
+    use torngat_store::{Operation, Transaction};
+    let put = |key, value| Operation::Put { key, value };
+    let writes = vec![
+        put(ikey(name), instance(name, Some(node), &[])),
+        put(freeze_key(scope), b"any".to_vec()),
+    ];
+    let both = Transaction::new(vec![], writes);
+    store.transact(both).await.unwrap();
 }
 
 /// A few fixed uids, so that objects share them (pools especially).
@@ -536,9 +591,28 @@ async fn write_record(r: &mut Rng, store: &Store) {
         .unwrap();
 }
 
-/// One random write: a put (mostly) or a delete; and now and then a record's ([`write_record`]).
+/// Now and then, a freeze of an organization or a project comes (a record that decodes or not) or
+/// goes (#552).
+async fn write_freeze(r: &mut Rng, store: &Store) {
+    let scopes = [
+        Scope::Organization { org: n("acme") },
+        projects()[0].clone(),
+        projects()[1].clone(),
+    ];
+    let scope = &scopes[r.freeze_below(3)];
+    match r.freeze_below(12) {
+        0 => freeze(store, scope).await,
+        1 => freeze_with(store, scope, b"no record".to_vec()).await,
+        2 | 3 => lift(store, scope).await,
+        _ => return,
+    };
+}
+
+/// One random write: a put (mostly) or a delete; and now and then a record's ([`write_record`])
+/// and a freeze's ([`write_freeze`]).
 async fn write(r: &mut Rng, store: &Store, universe: &[(Key, Gen, String, Scope)]) {
     write_record(r, store).await;
+    write_freeze(r, store).await;
     let (key, what, name, scope) = r.pick(universe).clone();
     // Now and then only the addresses of a network change (what instance creations do), or those
     // a provider network's object holds (where they were kept before #144 S2-4n, no longer read):
@@ -595,6 +669,8 @@ struct Seen {
     /// Sets compared while a provider network's allocation record was of another uid than the
     /// provider network of its name (one deleted since), or of none.
     other_uid_record: usize,
+    /// Sets of a node told of a freeze (#552).
+    frozen: usize,
 }
 
 impl Seen {
@@ -679,6 +755,10 @@ impl Seen {
                 self.egress += usize::from(n.egress.is_some());
             }
             None => self.networks_unavailable += 1,
+        }
+        if let Some(h) = &s.holds {
+            let h: torngat_api::node::NodeHolds = serde_json::from_slice(h).unwrap();
+            self.frozen += usize::from(h != Default::default());
         }
     }
 }
@@ -878,9 +958,10 @@ async fn the_index_equals_a_full_read_after_every_step() {
         uid_changed,
         unreadable_record,
         other_uid_record,
+        frozen,
     } = seen;
     eprintln!(
-        "compared sets with: instances {instances}, held {held}, pools {pools}, volumes {volumes}, volume types {volume_types}, images {images}, storage unavailable {storage_unavailable}, networks {networks}, egress {egress}, networks unavailable {networks_unavailable}, named with another node id {named_off}, node id changed {uid_changed}, an unreadable allocation record {unreadable_record}, a record of another uid {other_uid_record}"
+        "compared sets with: instances {instances}, held {held}, pools {pools}, volumes {volumes}, volume types {volume_types}, images {images}, storage unavailable {storage_unavailable}, networks {networks}, egress {egress}, networks unavailable {networks_unavailable}, named with another node id {named_off}, node id changed {uid_changed}, an unreadable allocation record {unreadable_record}, a record of another uid {other_uid_record}, a freeze {frozen}"
     );
     for (what, count) in [
         ("instances", instances),
@@ -897,6 +978,7 @@ async fn the_index_equals_a_full_read_after_every_step() {
         ("a node id changed", uid_changed),
         ("an unreadable allocation record", unreadable_record),
         ("a record of another uid", other_uid_record),
+        ("a freeze", frozen),
     ] {
         assert!(
             count >= least,
@@ -2576,6 +2658,7 @@ fn same_objects(want: &NodeSet, got: &sync::WantedObjects, what: &str) {
     };
     single(K::ImageSettings, storage.map(|s| &s.2));
     single(K::Networks, want.networks.as_ref());
+    single(K::Holds, want.holds.as_ref());
 }
 
 /// A node is wanted only what is its own, kind by kind: not the volume on another node's pool,

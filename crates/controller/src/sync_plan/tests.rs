@@ -57,6 +57,33 @@ fn run(w: &WantedSet, inv: &[Held], rebase: bool) -> Plan {
     plan(w, inv, &Declared::all_kinds(rebase), AT).unwrap()
 }
 
+/// The node's freezes (#552) are the first message, though their kind is the last of the wanted
+/// map's order: new to the node, older there, or sent again in a rebase; and before a `Remove`.
+#[test]
+fn the_freezes_are_the_first_message_of_a_comparison() {
+    let w = wanted(&[
+        (Kind::Instance, "a", 5),
+        (Kind::Roles, "", 6),
+        (Kind::Holds, "", 7),
+    ]);
+    assert_eq!(w.keys().next_back(), Some(&key(Kind::Holds, "")));
+    let gone = held(Kind::Instance, "gone", 1);
+    let older = held(Kind::Holds, "", 3);
+    let same = held(Kind::Holds, "", 7);
+    for (inventory, rebase) in [
+        (vec![], false),
+        (vec![gone.clone()], false),
+        (vec![gone.clone(), older], false),
+        (vec![gone.clone(), same.clone()], true),
+    ] {
+        let p = run(&w, &inventory, rebase);
+        assert_eq!(p.messages[0], put(Kind::Holds, "", 7), "{inventory:?}");
+        assert_eq!(p.messages.len(), 3 + usize::from(!inventory.is_empty()));
+    }
+    let p = run(&w, &[gone, same], false);
+    assert!(p.messages.iter().all(|m| m.key().0 != Kind::Holds));
+}
+
 #[test]
 fn a_node_with_nothing_gets_everything_wanted() {
     let w = wanted(&[(Kind::Instance, "a", 5), (Kind::Networks, "", 7)]);

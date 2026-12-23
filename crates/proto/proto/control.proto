@@ -186,6 +186,14 @@ enum Kind {
   // and runs its guest paths only with `compute`; it takes them only from a complete comparison
   // and the changes after it. A node that does not declare the kind is sent none.
   ROLES = 10;
+  // One object per node, id "", sent also when it names nothing: the organizations and projects
+  // frozen by the operator that have an instance on the node, JSON of
+  // torngat_api::node::NodeHolds. It is the first message of a comparison's answer, and goes
+  // before every Put of the same change, so that a node never starts an instance it was not told
+  // is frozen. The node runs no instance under one, and starts none before it has the object. Its
+  // revision is the controller's alone: one the node lists above it is not kept, the object is
+  // sent again. A node that does not declare the kind is sent none, and runs what is frozen.
+  HOLDS = 11;
 }
 
 // Node to controller, at the start of a stream only: the inventory, in pages.

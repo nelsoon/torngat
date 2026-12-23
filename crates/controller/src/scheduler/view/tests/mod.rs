@@ -24,6 +24,8 @@ use super::*;
 use crate::node_index::tests::{caller, ikey, instance, n, node_uid, okey, store};
 use crate::{Controller, keys};
 
+mod freeze;
+
 /// `ctl`'s store with the store's own bounds, for the test's own writes and reads: a test gives
 /// the controller's handle short ones (300 ms, 1 s) only for the passes it stalls (#139: through
 /// them, a setup write on a loaded machine failed `Unavailable`). Counts are shared with it.
@@ -186,6 +188,13 @@ impl hooks::Placement for Answers {
             None => real,
         }
     }
+}
+
+/// The instances the view `number` holds as due.
+fn held_due(ctl: &Controller, number: u64) -> Vec<torngat_store::Key> {
+    let lead = ctl.store.lead_token().unwrap();
+    let due = ctl.sched.views.due(number, &lead, usize::MAX).unwrap();
+    due.into_iter().map(|(k, ..)| k).collect()
 }
 
 /// #157 PR B1 (spec case 1, 4.2): after a pass whose write answered `Unavailable` (the apply held
@@ -809,7 +818,7 @@ async fn the_view_equals_a_full_read() {
                         .map(|(k, r, _)| (k.as_str().to_owned(), *r))
                         .collect()
                 };
-            let scanned = due_keys(crate::ops::scan_due(rows.clone()));
+            let scanned = due_keys(crate::ops::scan_due(rows.clone(), &Frozen::default()));
             let lead = ctl.store.lead_token().unwrap();
             let held = due_keys(ctl.sched.views.due(number, &lead, usize::MAX).unwrap());
             assert_eq!(held, scanned, "seed {seed} step {step}: due");

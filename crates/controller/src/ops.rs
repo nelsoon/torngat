@@ -34,28 +34,36 @@ pub(crate) const COMPLETE_WINDOW: usize = torngat_seam::bounds::COMPLETE_WINDOW;
 /// at once, takes the rest.
 pub(crate) const COMPLETE_CAP: usize = 4 * COMPLETE_WINDOW;
 
-/// What the pending operation's outcome is, if it is finished.
-fn outcome(i: &Instance) -> Option<Option<OperationError>> {
-    let s = &i.status;
-    match (i.spec.power_state, s.phase, &s.node) {
-        (_, InstancePhase::Failed, _) => Some(Some(OperationError {
-            code: "INTERNAL".into(),
-            message: s
-                .message
-                .clone()
-                .unwrap_or_else(|| "instance failed".into()),
-        })),
-        (PowerState::Running, InstancePhase::Running, Some(_))
-        | (PowerState::Stopped, InstancePhase::Stopped, _)
-        | (PowerState::Stopped, _, None) => Some(None),
-        _ => None,
-    }
+/// The error `i`'s pending operation ends with, once it is finished ([`is_due`]).
+fn failure(i: &Instance) -> Option<OperationError> {
+    (i.status.phase == InstancePhase::Failed).then(|| OperationError {
+        code: "INTERNAL".into(),
+        message: i
+            .status
+            .message
+            .clone()
+            .unwrap_or_else(|| "instance failed".into()),
+    })
 }
 
 /// Whether `i`'s pending operation is due: it has one, it is not being deleted (its operation is
-/// the delete's, finished by [`crate::deletes`]), and it is finished.
-pub(crate) fn is_due(i: &Instance) -> bool {
-    i.metadata.delete_time.is_none() && i.status.pending_operation.is_some() && outcome(i).is_some()
+/// the delete's, finished by [`crate::deletes`]), and it is finished: the instance failed or is as
+/// wanted. One that is `frozen` (#552) is as wanted once stopped, whatever its customer asked for:
+/// a create under a freeze would otherwise wait without end for an instance nothing starts.
+pub(crate) fn is_due(i: &Instance, frozen: bool) -> bool {
+    let s = &i.status;
+    let running = i.spec.power_state == PowerState::Running && !frozen;
+    let as_wanted = if running {
+        s.phase == InstancePhase::Running && s.node.is_some()
+    } else {
+        s.phase == InstancePhase::Stopped || s.node.is_none()
+    };
+    is_pending(i) && (as_wanted || s.phase == InstancePhase::Failed)
+}
+
+/// Whether `i` has a pending operation that is not its delete's.
+pub(crate) fn is_pending(i: &Instance) -> bool {
+    i.metadata.delete_time.is_none() && i.status.pending_operation.is_some()
 }
 
 /// The resource path that an instance's operations name.
@@ -118,16 +126,17 @@ pub(crate) async fn is_done(kv: &impl Kv, scope: &Scope, id: Uuid) -> Result<boo
     Ok(read.as_ref().and_then(decoded).is_some_and(|op| op.done))
 }
 
-/// The instances among `rows` (as read) whose operation is due, at their revision. Tests only:
-/// what the scheduler's view must hold as due.
+/// The instances among `rows` (as read) whose operation is due under the freezes `frozen`, at
+/// their revision. Tests only: what the scheduler's view must hold as due.
 #[cfg(test)]
 pub(crate) fn scan_due(
     rows: Vec<(Key, torngat_store::Versioned)>,
+    frozen: &torngat_seam::holds::Frozen,
 ) -> Vec<(Key, u64, Arc<Instance>)> {
     rows.into_iter()
         .filter_map(|(key, v)| {
             let inst = serde_json::from_slice::<Instance>(&v.value).ok()?;
-            is_due(&inst).then(|| (key, v.revision, Arc::new(inst)))
+            is_due(&inst, frozen.covers(&key)).then(|| (key, v.revision, Arc::new(inst)))
         })
         .collect()
 }
@@ -139,7 +148,10 @@ pub(crate) fn scan_due(
 #[cfg(test)]
 pub(crate) async fn complete_operations_once(s: &Sched) -> Result<usize, ScheduleError> {
     let rows = crate::scheduler::list_all(&s.seam, &keys::all_instances()?).await?;
-    match Completions::start(s, scan_due(rows)).end().await {
+    match Completions::start(s, scan_due(rows, &Default::default()))
+        .end()
+        .await
+    {
         (_, Some(e)) => Err(e),
         (n, None) => Ok(n),
     }
@@ -206,9 +218,10 @@ async fn complete(
     (key, rev): (Key, u64),
     inst: &Instance,
 ) -> Result<bool, ScheduleError> {
-    let (Some(id), Some(error)) = (inst.status.pending_operation, outcome(inst)) else {
+    let Some(id) = inst.status.pending_operation else {
         return Ok(false);
     };
+    let error = failure(inst);
     let op_key = keys::operation(&inst.metadata.scope, id)?;
     let mut cleared = inst.clone();
     cleared.status.pending_operation = None;

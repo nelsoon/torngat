@@ -187,6 +187,9 @@ pub(crate) struct SyncSide {
     networks: HashMap<Name, (Bytes, u64)>,
     /// Each node's roles object as last computed, with its revision (as the networks').
     roles: HashMap<Name, (Bytes, u64)>,
+    /// What each node is told of the freezes as last computed, with its revision: its own, as the
+    /// networks', and never one a node lists ([`NodeIndex::open_stream`]).
+    holds: HashMap<Name, (Bytes, u64)>,
     /// The cluster uid and this controller's Raft id, for what nodes are told of their membership
     /// of the store ([`World::member_of`]); `None`: nothing is (a controller started without them).
     pub(crate) member: Option<(torngat_store::ClusterUid, torngat_store::NodeId)>,
@@ -210,6 +213,7 @@ impl Default for SyncSide {
             placed: HashMap::new(),
             networks: HashMap::new(),
             roles: HashMap::new(),
+            holds: HashMap::new(),
             member: None,
             controllers: None,
             controller_list: None,
@@ -226,6 +230,9 @@ pub(crate) struct NodeWanted {
     objects: BTreeMap<ObjectKey, (u64, Bytes)>,
     unavailable: BTreeSet<PKind>,
 }
+
+/// The key of a node's freezes among its objects.
+const HOLDS: ObjectKey = (PKind::Holds, String::new());
 
 const STORAGE_KINDS: [PKind; 5] = [
     PKind::Pool,
@@ -414,6 +421,16 @@ impl State {
                 wanted.unavailable.insert(PKind::Roles);
             }
         }
+        // The freezes of what is on it: likewise, always.
+        match self.world.holds_of(node) {
+            Ok(b) => {
+                let object = own_revision(&mut self.sync.holds, node, b, top);
+                wanted.objects.insert(HOLDS, object);
+            }
+            Err(()) => {
+                wanted.unavailable.insert(PKind::Holds);
+            }
+        }
         // What it is told of its membership of the store: at its records' revisions.
         if let Some((uid, own)) = self.sync.member {
             match self.world.member_of(node, own, uid) {
@@ -475,6 +492,10 @@ impl State {
             }
             placed.insert(key.clone(), p);
         }
+        // The freezes go before every other object, so that a node is told an instance is frozen
+        // before it is told of the instance; and after what leaves it, so that it is not told that
+        // nothing of a frozen project is there while it still holds the instance that left.
+        changed.sort_by_key(|(key, ..)| key.0 != PKind::Holds);
         if let Some(slot) = self.sync.slots.get_mut(node) {
             // What left: removed from the node, at the revision of the change that took it away.
             for (kind, id) in old.keys().filter(|k| !placed.contains_key(*k)) {
@@ -516,9 +537,31 @@ impl State {
         self.sync.placed.remove(node);
         self.sync.networks.remove(node);
         self.sync.roles.remove(node);
+        self.sync.holds.remove(node);
         self.sync.spacing.remove(node);
         if let Some(slot) = self.sync.slots.get_mut(node) {
             slot.ended(compare_again());
+        }
+    }
+
+    /// The node lists its freezes at a revision above the one it would be sent: they are at the
+    /// index's from now on, whatever the node holds (see [`NodeIndex::open_stream`]).
+    fn holds_above(&mut self, node: &Name, inventory: &[Held]) {
+        let top = self.world.top;
+        let placed = self.sync.placed.get_mut(node);
+        let (Some(p), Some((_, own))) = (
+            placed.and_then(|p| p.get_mut(&HOLDS)),
+            self.sync.holds.get_mut(node),
+        ) else {
+            return;
+        };
+        let above = |h: &Held| h.kind == PKind::Holds as i32 && h.revision > p.sent;
+        if inventory.iter().any(above) {
+            *own = top;
+            *p = Placed {
+                row: top,
+                sent: top,
+            };
         }
     }
 
@@ -649,7 +692,10 @@ impl NodeIndex {
     ///
     /// In the same history, an object the node lists above the revision it would be sent at, but
     /// not above the index's revision nor below the object's own (as an earlier process sent it,
-    /// see the module docs), is kept at the node's revision.
+    /// see the module docs), is kept at the node's revision. Never the freezes: their revision is
+    /// each controller's own count of their changes, so one above this controller's may be of a
+    /// freeze, or a lift, that came and went while the index was rebuilt. They move to the index's
+    /// revision, and are sent again.
     pub(crate) fn open_stream(
         &self,
         node: &crate::identity::Caller,
@@ -684,6 +730,9 @@ impl NodeIndex {
         } = st.track(node, counters);
         let top = st.world.top;
         let mut adopted = 0u64;
+        if !rebase {
+            st.holds_above(node, inventory);
+        }
         if !rebase && let Some(placed) = st.sync.placed.get_mut(node) {
             for h in inventory {
                 let Some(kind) = torngat_proto::sync::known_kind(h.kind) else {
@@ -1018,6 +1067,7 @@ impl NodeIndex {
                     PKind::Member,
                     PKind::Controllers,
                     PKind::Roles,
+                    PKind::Holds,
                 ]
                 .contains(&k.0)
                     && !w.unavailable.contains(&k.0)
@@ -1041,8 +1091,8 @@ impl NodeIndex {
     }
 
     /// What `node` is wanted to hold, object by object, as production selects it (JSON by kind
-    /// and id, the networks included), and the kinds that cannot be read for it; `None` while the
-    /// index is not ready (tests: the oracle).
+    /// and id, the networks and the freezes included), and the kinds that cannot be read for it;
+    /// `None` while the index is not ready (tests: the oracle).
     #[cfg(test)]
     pub(crate) fn wanted_objects(&self, node: &Name) -> Option<WantedObjects> {
         let st = self.shared.read();
@@ -1057,6 +1107,14 @@ impl NodeIndex {
             }
             None => {
                 w.unavailable.insert(PKind::Networks);
+            }
+        }
+        match st.world.holds_of(node) {
+            Ok(b) => {
+                w.objects.insert(HOLDS, (0, b.into()));
+            }
+            Err(()) => {
+                w.unavailable.insert(PKind::Holds);
             }
         }
         let objects = w
@@ -1329,5 +1387,52 @@ mod tests {
         // A record that does not decode: the kind cannot be read for it.
         st.world.apply(&layout, &key, Some(b"not json"), 40);
         assert_eq!(told(&mut st), (None, true));
+    }
+
+    /// A node is always told of the freezes of what is on it, also when there is none, at a
+    /// revision of their own: the index's when they change, kept while they are the same, however
+    /// often what is on the node changes. While its record does not decode, what is on it is not
+    /// known: the kind cannot be read for it, never "nothing is frozen".
+    #[test]
+    fn holds_always_go_also_empty_and_keep_their_revision_while_unchanged() {
+        use crate::node_index::tests::{freeze_key, ikey, instance, node_record, node_uid};
+        let layout = super::super::Layout::new().unwrap();
+        let node = Name::new("n1").unwrap();
+        let key = keys::node(&node).unwrap();
+        let project = crate::node_index::tests::projects()[0].clone();
+        let mut st = State {
+            status: Status::Ready,
+            world: World::build(&layout, Vec::new(), HashMap::new(), 5),
+            sync: SyncSide::default(),
+            announced: Lead::Serving,
+            decided: Serves::Serve(As::Leader),
+            identities_read: None,
+        };
+        let mut told = |k: &Key, v: Option<&[u8]>, revision: u64| {
+            st.world.apply(&layout, k, v, revision);
+            let w = st.track(&node, &Counters::default());
+            assert_eq!(
+                w.objects.contains_key(&HOLDS),
+                !w.unavailable.contains(&PKind::Holds)
+            );
+            w.objects
+                .get(&HOLDS)
+                .map(|(rev, json)| (*rev, String::from_utf8(json.to_vec()).unwrap()))
+        };
+        let none = r#"{"v":1,"orgs":[],"projects":[]}"#.to_owned();
+        let web =
+            r#"{"v":1,"orgs":[],"projects":[{"org":"acme","project":"web","level":"stopped"}]}"#
+                .to_owned();
+        let record = node_record("n1", node_uid("n1"));
+        assert_eq!(told(&key, Some(&record), 10), Some((10, none.clone())));
+        let on = instance("a", Some("n1"), &[]);
+        assert_eq!(told(&ikey("a"), Some(&on), 20), Some((10, none.clone())));
+        let freeze = freeze_key(&project);
+        assert_eq!(told(&freeze, Some(b"any"), 30), Some((30, web.clone())));
+        let on = instance("b", Some("n1"), &[]);
+        assert_eq!(told(&ikey("b"), Some(&on), 40), Some((30, web.clone())));
+        assert_eq!(told(&key, Some(b"not json"), 50), None);
+        assert_eq!(told(&key, Some(&record), 60), Some((30, web)));
+        assert_eq!(told(&freeze, None, 70), Some((70, none)));
     }
 }

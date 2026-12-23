@@ -4,9 +4,9 @@
 //! [`torngat_agent::HEARTBEAT_EVERY`] from a random phase (with its stream's numbering and
 //! digest), opens the `Sync` and request streams (listing what it holds,
 //! [`torngat_agent::Synced`], kept across its sessions as the agent keeps it), reports each
-//! instance it is wanted to hold as running (or stopped) once per generation and session, and
-//! honours the controller's refusal of a report for its write budget as the agent does
-//! ([`torngat_agent::budget`], counted as `report_instance.refused`).
+//! instance it is wanted to hold as running (or stopped; also one its freezes cover, #552) once
+//! per generation and session, and honours the controller's refusal of a report for its write
+//! budget as the agent does ([`torngat_agent::budget`], counted as `report_instance.refused`).
 //!
 //! As the agent since #503, it reads its stream beside its reports: a reader takes every message
 //! as it comes and publishes the newest set, a worker reports on it, so a report the controller is
@@ -35,6 +35,7 @@ use torngat_agent::controllers::{
     AfterSession, BeatHint, QuickWait, Round, asked, refusal, take_list,
 };
 use torngat_api::compute::{Instance, PowerState};
+use torngat_api::node::NodeHolds;
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::{
@@ -51,6 +52,14 @@ pub enum FlapKind {
     Report,
     /// `Register` with a new agent version each time (one node write each).
     Register,
+}
+
+/// What the node is wanted to hold, for its worker.
+#[derive(Default)]
+struct Set {
+    instances: Vec<Instance>,
+    /// The operator's freezes; `None`: not told, or not readable, and nothing starts.
+    holds: Option<NodeHolds>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -410,7 +419,7 @@ impl FakeNode {
             Err(e) => return e,
         };
         // The newest set, for the worker; `None` until the first comparison is complete.
-        let (views, mut view) = watch::channel(None::<Arc<Vec<Instance>>>);
+        let (views, mut view) = watch::channel(None::<Arc<Set>>);
         // A report pass is in flight: messages read meanwhile are counted.
         let reporting = std::sync::atomic::AtomicBool::new(false);
         let reader = async {
@@ -456,10 +465,17 @@ impl FakeNode {
                                 Err(_) => stats.count("controllers.list_refused"),
                             }
                         }
-                        let Some(taken) = self.take(&lists) else {
+                        let Some(instances) = self.take(&lists) else {
                             return End::Undecodable;
                         };
-                        views.send_replace(Some(Arc::new(taken)));
+                        let holds = kept.synced.holds().and_then(|j| {
+                            let h: NodeHolds = serde_json::from_slice(j).ok()?;
+                            h.validate().is_ok().then_some(h)
+                        });
+                        if holds.is_none() {
+                            stats.count("sync.no_holds");
+                        }
+                        views.send_replace(Some(Arc::new(Set { instances, holds })));
                     }
                     r = requests.message() => match r {
                         // Nothing runs here: every request is answered as failed.
@@ -479,8 +495,8 @@ impl FakeNode {
         let worker = async {
             let mut reported = std::collections::HashMap::new();
             let mut holdback = HeldBack::default();
-            // The latest set's instances, reported again once reports held back may go.
-            let mut instances = Arc::new(Vec::new());
+            // The latest set, reported again once reports held back may go.
+            let mut set = Arc::new(Set::default());
             let mut flapping = None;
             loop {
                 let held_until = holdback.until();
@@ -498,9 +514,9 @@ impl FakeNode {
                 }
                 let latest = view.borrow_and_update().clone();
                 if let Some(latest) = latest {
-                    instances = latest;
+                    set = latest;
                 }
-                if let (Some(flap), None, Some(i)) = (self.flap, &flapping, instances.first()) {
+                if let (Some(flap), None, Some(i)) = (self.flap, &flapping, set.instances.first()) {
                     flapping = Some(flap_tasks(
                         flap,
                         &client,
@@ -510,7 +526,7 @@ impl FakeNode {
                     ));
                 }
                 reporting.store(true, std::sync::atomic::Ordering::Relaxed);
-                let r = report(&client, &instances, &mut reported, &mut holdback, stats).await;
+                let r = report(&client, &set, &mut reported, &mut holdback, stats).await;
                 reporting.store(false, std::sync::atomic::Ordering::Relaxed);
                 if let Err(e) = r {
                     return Some(e);
@@ -588,7 +604,7 @@ impl FakeNode {
 /// a delete never is) and counted; another error ends the session.
 async fn report(
     client: &ControlClient<Channel>,
-    instances: &[Instance],
+    set: &Set,
     reported: &mut std::collections::HashMap<uuid::Uuid, (u64, &'static str)>,
     holdback: &mut HeldBack,
     stats: &Stats,
@@ -597,12 +613,12 @@ async fn report(
         let mut c = client.clone();
         async move { c.report_instance(r).await }
     };
-    report_with(instances, reported, holdback, stats, send).await
+    report_with(set, reported, holdback, stats, send).await
 }
 
 /// [`report`], each report sent with `send`.
 async fn report_with<F>(
-    instances: &[Instance],
+    set: &Set,
     reported: &mut std::collections::HashMap<uuid::Uuid, (u64, &'static str)>,
     holdback: &mut HeldBack,
     stats: &Stats,
@@ -611,8 +627,8 @@ async fn report_with<F>(
 where
     F: std::future::Future<Output = Result<tonic::Response<ReportResponse>, tonic::Status>>,
 {
-    for i in instances {
-        let phase = phase(i);
+    for i in &set.instances {
+        let (phase, message) = state(i, set.holds.as_ref());
         let now = (i.metadata.generation, phase);
         let last = reported.get(&i.metadata.uid);
         // As the agent: only the report that newly confirms a delete gives back.
@@ -623,7 +639,7 @@ where
         let r = timed_status(
             stats,
             "report_instance",
-            send(instance_report(i, phase, String::new())),
+            send(instance_report(i, phase, message.into())),
         )
         .await;
         match r {
@@ -654,6 +670,19 @@ fn phase(i: &Instance) -> &'static str {
         _ if i.metadata.delete_time.is_some() => "stopped",
         PowerState::Running => "running",
         PowerState::Stopped => "stopped",
+    }
+}
+
+/// [`phase`] under the operator's freezes `holds`, with the message the agent reports it with
+/// ([`torngat_agent::holds`]): a frozen instance is stopped, and none starts while the node was not
+/// told what is frozen.
+fn state(i: &Instance, holds: Option<&NodeHolds>) -> (&'static str, &'static str) {
+    use torngat_agent::holds::{FROZEN, NOT_TOLD};
+    match (phase(i), holds) {
+        (phase, _) if i.metadata.delete_time.is_some() => (phase, ""),
+        (_, Some(h)) if h.covers(&i.metadata.scope) => ("stopped", FROZEN),
+        ("running", None) => ("starting", NOT_TOLD),
+        (phase, _) => (phase, ""),
     }
 }
 
@@ -819,6 +848,31 @@ mod tests {
         assert_eq!((r.phase.as_str(), r.observed_generation), ("stopped", 2));
     }
 
+    /// As the agent (#552): an instance of a frozen project is reported stopped with the fixed
+    /// message, at its generation; one being deleted as without a freeze; and without a word on
+    /// the freezes, none runs.
+    #[test]
+    fn a_frozen_instance_is_reported_stopped() {
+        use torngat_agent::holds::{FROZEN, NOT_TOLD};
+        let mut i: Instance = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "a", "scope": {"kind": "project", "org": "acme", "project": "web"},
+                         "uid": uuid::Uuid::now_v7(), "generation": 2},
+            "spec": {"vcpus": 1, "memory_mib": 64},
+        }))
+        .unwrap();
+        let holds = |org: &str| -> NodeHolds {
+            serde_json::from_value(serde_json::json!({
+                "v": 1, "orgs": [{"org": org, "level": "stopped"}], "projects": []}))
+            .unwrap()
+        };
+        assert_eq!(state(&i, Some(&holds("globex"))), ("running", ""));
+        assert_eq!(state(&i, Some(&holds("acme"))), ("stopped", FROZEN));
+        assert_eq!(state(&i, None), ("starting", NOT_TOLD));
+        i.metadata.delete_time = Some(OffsetDateTime::now_utc());
+        assert_eq!(state(&i, Some(&holds("acme"))), ("stopped", ""));
+        assert_eq!(state(&i, None), ("stopped", ""));
+    }
+
     /// A report refused for the write budget does not end the session; it is counted, not marked
     /// as sent, and held back with the others until the hint is over, except the report that newly
     /// confirms a delete.
@@ -857,7 +911,10 @@ mod tests {
         };
         let uids = || sent.lock().unwrap().clone();
         let (a, b) = (one.metadata.uid.to_string(), two.metadata.uid.to_string());
-        let both = [one.clone(), two.clone()];
+        let both = Set {
+            instances: vec![one.clone(), two.clone()],
+            holds: Some(NodeHolds::default()),
+        };
         report_with(&both, &mut reported, &mut holdback, &stats, send)
             .await
             .unwrap();
