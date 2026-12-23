@@ -10,10 +10,13 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::iam::{MAX_ROLE_RECORD_LEN, RoleName, RoleOwner};
+use torngat_api::iam::{
+    MAX_ROLE_RECORD_LEN, RoleError, RoleName, RoleOwner, validate_role_permissions,
+    validate_role_texts,
+};
 use uuid::Uuid;
 
-use crate::{CatalogueError, Permission, Role, Scope};
+use crate::{CatalogueError, Class, Permission, Role, Scope};
 
 /// What each permission that was split gives beside itself: a permission's meaning never narrows,
 /// so a role stored before the split goes on giving what it gave. In the order of the splits.
@@ -71,8 +74,9 @@ pub struct Custom {
     pub owner: CustomOwner,
     /// A role made again under its name has another uid.
     pub uid: Uuid,
-    /// The permissions it was stored with that this version does not know, and that were never
-    /// retired. They give nothing here.
+    /// The permissions it was stored with that are set aside: those this version does not know,
+    /// unless they were retired, and those that only predefined roles hold, which a release can
+    /// come to say of one that was open. They give nothing here.
     pub unknown: BTreeSet<String>,
 }
 
@@ -110,7 +114,8 @@ pub struct StoredRole {
     pub name: RoleName,
     pub title: String,
     pub description: String,
-    /// The names of its permissions, as text: one that this version does not know stays.
+    /// The names of its permissions, as text: one that this version does not know stays. One that
+    /// is there twice is read once.
     pub permissions: BTreeSet<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
@@ -132,9 +137,10 @@ pub enum RoleDamage {
     NoUid,
     #[error("it states another name than its key's")]
     AnotherName,
-    #[error("it has no permission")]
-    NoPermission,
-    /// It says what no custom role is made with.
+    #[error(transparent)]
+    OutOfBounds(#[from] RoleError),
+    /// It holds a permission of the key's alone or of the other side, or is named as a role of the
+    /// platform.
     #[error(transparent)]
     Refused(#[from] CatalogueError),
 }
@@ -156,9 +162,8 @@ impl StoredRole {
         if role.name.as_str() != name {
             return Err(RoleDamage::AnotherName);
         }
-        if role.permissions.is_empty() {
-            return Err(RoleDamage::NoPermission);
-        }
+        validate_role_texts(&role.title, &role.description)?;
+        validate_role_permissions(role.permissions.iter())?;
         Ok(role)
     }
 
@@ -171,8 +176,13 @@ impl StoredRole {
     /// As a decision reads it.
     fn role(self, owner: CustomOwner, retired: &[&str]) -> Role {
         let (mut permissions, mut unknown) = (BTreeSet::new(), BTreeSet::new());
+        let on_platform = owner == CustomOwner::Platform;
         for name in self.permissions {
             match Permission::from_name(&name) {
+                // One of the other side was never open to this owner: the role is refused for it.
+                Some(p) if p.class() == Class::PredefinedOnly && p.is_platform() == on_platform => {
+                    unknown.insert(name);
+                }
                 Some(p) => {
                     permissions.insert(p);
                 }
@@ -253,6 +263,7 @@ mod tests {
     use torngat_api::tenancy::{State, StateKey};
 
     use super::*;
+    use crate::decide::first_lacking_implied;
     use crate::{
         Catalogue, Class, Facts, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, User,
         Who, decide, may_give_role,
@@ -327,8 +338,14 @@ mod tests {
             assert_eq!(named.len(), usize::from(holds));
         }
 
-        // Who holds the split one alone, by a role that was read without the table, lacks the part.
+        // Who holds the split one alone, by a role that was read without the table, lacks the part:
+        // to make a role of the split one, and to give a role that has it.
         let narrow = Catalogue::default().with(stored()).unwrap();
+        for (implies, lacking) in [(TEST_IMPLIES, Some(PART)), (IMPLIES, None)] {
+            let split = [SPLIT].into();
+            let got = first_lacking_implied(&narrow, &facts, &who, &split, ACME, implies);
+            assert_eq!(got, Ok(lacking));
+        }
         let mut other = stored().remove(0);
         other.name = RoleName::new("other").unwrap();
         let catalogue = narrow.with_implied([other.clone()], TEST_IMPLIES).unwrap();

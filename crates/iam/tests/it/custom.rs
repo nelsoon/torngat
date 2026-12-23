@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use torngat_api::iam::{
     MAX_PRINCIPAL_ID_LEN, MAX_ROLE_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS, MAX_ROLE_RECORD_LEN,
-    MAX_ROLE_TITLE_LEN, Node, NodeKind, NotApplied, Principal, RoleBindingSpec, RoleOwner,
+    MAX_ROLE_TITLE_LEN, Node, NodeKind, NotApplied, Principal, RoleBindingSpec, RoleError,
+    RoleOwner,
 };
 use torngat_iam::{
     Catalogue, CatalogueError, Class, Custom, CustomOwner, Facts, Format, Give, Outcome, Owner,
@@ -381,7 +382,7 @@ fn a_damaged_role_gives_nothing_and_stops_no_other() {
         ),
         (
             change("[\"compute.instances.get\"]", "[]"),
-            RoleDamage::NoPermission,
+            RoleDamage::OutOfBounds(RoleError::PermissionCount),
         ),
         (
             change("Billing", &"a".repeat(MAX_ROLE_RECORD_LEN)),

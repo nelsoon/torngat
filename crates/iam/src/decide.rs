@@ -22,7 +22,7 @@ use torngat_api::iam::{
 use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
 use uuid::Uuid;
 
-use crate::custom::{IMPLIES, imply};
+use crate::custom::{IMPLIES, Implies, imply};
 use crate::{Catalogue, Permission, Principal, Scope};
 
 /// Who asks, as a decision sees it.
@@ -166,8 +166,8 @@ pub enum Give {
     /// The caller lacks this permission of the role there; `None` for a role that holds nothing
     /// yet, which nobody can show they hold.
     NotHeld(Option<Permission>),
-    /// The role holds a permission this version does not know, so whether the caller holds all of
-    /// it cannot be said: another controller may know that permission and give it.
+    /// The role holds a permission that is set aside ([`crate::Custom::unknown`]), so whether the
+    /// caller holds all of it cannot be said: another controller may give that permission.
     UnknownPermission,
 }
 
@@ -217,8 +217,19 @@ pub fn first_lacking(
     permissions: &BTreeSet<Permission>,
     scope: Scope<'_>,
 ) -> Result<Option<Permission>, Undecided> {
+    first_lacking_implied(catalogue, facts, who, permissions, scope, IMPLIES)
+}
+
+pub(crate) fn first_lacking_implied(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permissions: &BTreeSet<Permission>,
+    scope: Scope<'_>,
+    implies: Implies,
+) -> Result<Option<Permission>, Undecided> {
     let mut permissions = permissions.clone();
-    imply(&mut permissions, IMPLIES);
+    imply(&mut permissions, implies);
     for p in permissions {
         if let Outcome::Deny { .. } = decide(catalogue, facts, who, p, scope)? {
             return Ok(Some(p));
@@ -307,7 +318,8 @@ pub fn standing(
 }
 
 /// The role bindings a decision passes over because of what is stored, each with its node, the id
-/// in its key and the reason. No decision tells of them, so the server's log must.
+/// in its key and the reason. No decision tells of them, so the server's log must. One whose custom
+/// role is not there is not among them: the role was deleted, in the ordinary course of things.
 pub fn damaged<'a>(
     catalogue: &Catalogue,
     facts: &'a Facts,
@@ -318,10 +330,12 @@ pub fn damaged<'a>(
         .flat_map(|on| on.bindings.iter().map(move |b| (on, b)));
     read.filter_map(|(on, b)| {
         let why = standing(catalogue, on, &facts.providers, b)?;
-        let told = matches!(
-            why,
-            NotApplied::Unreadable | NotApplied::UnknownRole | NotApplied::RoleUnreadable
-        );
+        let owner = b.binding.as_ref().and_then(|b| b.spec.role_owner);
+        let told = match why {
+            NotApplied::Unreadable | NotApplied::RoleUnreadable => true,
+            NotApplied::UnknownRole => matches!(owner, None | Some(RoleOwner::Other)),
+            _ => false,
+        };
         told.then_some((&on.node, b.id.as_str(), why))
     })
 }

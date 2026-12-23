@@ -116,6 +116,9 @@ pub enum RoleOwner {
     /// Any word this version does not know, one of a later release. There is no such role here: it
     /// gives nothing and is never granted. Never read as no owner, which would name the predefined
     /// role of that name.
+    ///
+    /// The word itself is not kept: written again it would be `other`. So a record that holds it
+    /// is never written again.
     Other,
 }
 
@@ -405,11 +408,8 @@ pub struct CreateRoleRequest {
 impl CreateRoleRequest {
     /// Whether there are such permissions, and whether the name is free, only the server knows.
     pub fn validate(&self) -> Result<(), RoleError> {
-        validate_role(
-            Some(&self.title),
-            Some(&self.description),
-            Some(&self.permissions),
-        )
+        validate_role_texts(&self.title, &self.description)?;
+        validate_role_permissions(self.permissions.iter())
     }
 }
 
@@ -432,36 +432,36 @@ pub struct UpdateRoleRequest {
 impl UpdateRoleRequest {
     /// Whether there are such permissions, only the server knows.
     pub fn validate(&self) -> Result<(), RoleError> {
-        validate_role(
-            self.title.as_deref(),
-            self.description.as_deref(),
-            self.permissions.as_deref(),
-        )
+        // An empty text is within its bounds, as one left out is.
+        let (title, description) = (self.title.as_deref(), self.description.as_deref());
+        validate_role_texts(title.unwrap_or_default(), description.unwrap_or_default())?;
+        let permissions = self.permissions.as_ref();
+        permissions.map_or(Ok(()), |p| validate_role_permissions(p.iter()))
     }
 }
 
-fn validate_role(
-    title: Option<&str>,
-    description: Option<&str>,
-    permissions: Option<&[String]>,
-) -> Result<(), RoleError> {
-    let shows = |s: &str| !s.chars().any(crate::is_hidden);
-    let ok = |s: Option<&str>, max| s.is_none_or(|s| s.len() <= max && shows(s));
+/// Checks a custom role's title and description.
+pub fn validate_role_texts(title: &str, description: &str) -> Result<(), RoleError> {
+    let ok = |s: &str, max| s.len() <= max && !s.chars().any(crate::is_hidden);
     if !ok(title, MAX_ROLE_TITLE_LEN) {
         return Err(RoleError::Title);
     }
     if !ok(description, MAX_ROLE_DESCRIPTION_LEN) {
         return Err(RoleError::Description);
     }
-    let Some(permissions) = permissions else {
-        return Ok(());
-    };
+    Ok(())
+}
+
+/// Checks the list of a custom role's permissions, but not whether there are such permissions.
+pub fn validate_role_permissions<'a>(
+    permissions: impl ExactSizeIterator<Item = &'a String>,
+) -> Result<(), RoleError> {
     if !(1..=MAX_ROLE_PERMISSIONS).contains(&permissions.len()) {
         return Err(RoleError::PermissionCount);
     }
     let mut seen = BTreeSet::new();
     for p in permissions {
-        if !shows(p) {
+        if p.chars().any(crate::is_hidden) {
             return Err(RoleError::PermissionName);
         }
         if !seen.insert(p) {
@@ -489,7 +489,8 @@ pub struct Role {
     pub granted_on: Vec<NodeKind>,
     /// The names of the permissions it holds (`compute.instances.get`), sorted.
     pub permissions: Vec<String>,
-    /// Permissions it was stored with that this server does not know: they give nothing here.
+    /// Permissions it was stored with that this server does not know, or no longer lets a custom
+    /// role hold: they give nothing here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown_permissions: Vec<String>,
     #[serde(
