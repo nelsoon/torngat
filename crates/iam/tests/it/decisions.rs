@@ -872,3 +872,27 @@ fn a_role_is_not_given_when_nothing_can_be_decided() {
     let got = may_give(&catalogue, &facts, &Who::Key, &viewer, operation);
     assert_eq!(got, Ok(Give::NoSuchRole));
 }
+
+/// Q728 a: tags are the organization's administrator's. An editor of the organization defines and
+/// removes none, nor does the administrator of a project where the routes ask it, on the
+/// organization.
+#[test]
+fn an_editor_cannot_tag() {
+    let writes = [Permission::IamTagKeysCreate, Permission::IamTagKeysDelete];
+    let acme = org("acme");
+    for (on, r, may) in [
+        (acme.clone(), "admin", true),
+        (acme.clone(), "editor", false),
+        (acme.clone(), "viewer", false),
+        (acme.clone(), "auditor", false),
+        (project("acme", "web"), "admin", false),
+    ] {
+        let mut w = world();
+        w.grant(100, &on, r, principal(CORP, "ann"));
+        for p in writes {
+            assert_eq!(w.allows(&ann(), p, &acme), may, "{p}: {r} on {on}");
+        }
+        let reads = w.allows(&ann(), Permission::IamTagKeysList, &acme);
+        assert_eq!(reads, on == acme, "{r} on {on}");
+    }
+}

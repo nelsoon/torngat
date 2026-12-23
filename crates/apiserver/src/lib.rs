@@ -51,6 +51,7 @@ mod role_bindings;
 mod roles;
 pub mod routes;
 mod storage;
+mod tags;
 mod tenancy;
 #[cfg(feature = "test-util")]
 pub mod testing;

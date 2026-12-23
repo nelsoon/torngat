@@ -189,11 +189,12 @@ impl Catalogue {
 /// says what the role holds now: it grows with the permissions.
 fn predefined_roles() -> [Role; 6] {
     use Permission as P;
-    // What there is and its settings, for each tenant role.
+    // What there is, its settings and the tags there are, for each tenant role.
     let structure = [
         P::TenancyOrganizationsGet,
         P::TenancyProjectsList,
         P::TenancyProjectsGet,
+        P::IamTagKeysList,
     ];
     let viewer_adds = [
         P::ComputeInstancesList,
@@ -245,6 +246,8 @@ fn predefined_roles() -> [Role; 6] {
         P::IamRolesCreate,
         P::IamRolesUpdate,
         P::IamRolesDelete,
+        P::IamTagKeysCreate,
+        P::IamTagKeysDelete,
     ];
     let platform_viewer = [
         P::PlatformOrganizationsList,
@@ -343,7 +346,7 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "admin",
             "Administrator",
-            "Editor, and deletes projects, changes the settings of the organization and its projects, and its identity providers, and gives and takes away roles.",
+            "Editor, and deletes projects, changes the settings of the organization and its projects, and its identity providers and tags, and gives and takes away roles.",
             &[
                 &structure,
                 &viewer_adds,

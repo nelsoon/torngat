@@ -114,6 +114,7 @@ use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
+use crate::tag::TagKey;
 use crate::tenancy::{
     FolderSpec, FolderStatus, OrganizationSpec, OrganizationStatus, ProjectSpec, ProjectStatus,
     TenancyPhase,
@@ -155,6 +156,7 @@ shown!(
     RoleBinding,
     Policy,
     Role,
+    TagKey,
     Operation,
     Upload,
     UploadPart,

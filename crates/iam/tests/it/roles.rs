@@ -78,6 +78,9 @@ iam.policy.get: admin, auditor
 iam.roles.create: admin
 iam.roles.update: admin
 iam.roles.delete: admin
+iam.tagKeys.list: viewer, editor, admin, auditor
+iam.tagKeys.create: admin
+iam.tagKeys.delete: admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin

@@ -26,7 +26,7 @@ fn of(permissions: &[&str]) -> Value {
 
 impl Env {
     /// The answer to `who`, parsed.
-    async fn says(
+    pub(super) async fn says(
         &self,
         who: impl Evaluator + 'static,
         (method, uri, body): (&str, &str, Value),
@@ -50,12 +50,12 @@ impl Env {
         rows.iter().map(|(k, _)| last_segment(k).into()).collect()
     }
 
-    async fn raw(&self, key: &str) -> Versioned {
+    pub(super) async fn raw(&self, key: &str) -> Versioned {
         self.store.get(&at(key)).await.unwrap().unwrap()
     }
 }
 
-fn refused((code, v): (StatusCode, Value), status: u16, why: &str) {
+pub(super) fn refused((code, v): (StatusCode, Value), status: u16, why: &str) {
     assert_eq!(code, status, "{v}");
     let said = v["error"]["message"].as_str().unwrap();
     assert!(said.contains(why), "{why}: {v}");

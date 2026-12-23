@@ -9,15 +9,18 @@
 //! Not the labels of an object ([`crate::ObjectMeta::labels`]), which whoever may change the object
 //! may change: no rule reads those.
 //!
-//! This module has the requests and their bounds; no route takes one yet (#559).
+//! This module has the requests, their bounds, and a key as it is answered; no route attaches a
+//! value yet (#559).
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
 
-use crate::Name;
 use crate::iam::{Node, NodeKind};
 use crate::tenancy::{MAX_DESCRIPTION_LEN, validate_texts};
+use crate::{Etag, Name};
 
 /// Most tag keys of an organization.
 pub const MAX_TAG_KEYS_PER_ORGANIZATION: usize = 16;
@@ -77,6 +80,40 @@ impl CreateTagKeyRequest {
             values.map(|v| (&v.name, v.description.as_str())),
         )
     }
+}
+
+/// A tag key as it is answered, with its values in the order in which they were added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagKey {
+    pub name: Name,
+    /// Absent of one that is `unreadable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<Uuid>,
+    /// Of the key with all its values: it changes when one is added or deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<TagValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub create_time: Option<OffsetDateTime>,
+    /// What is stored of it cannot be read: it can only be deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
+/// A value of a tag key as it is answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagValue {
+    pub name: Name,
+    pub uid: Uuid,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 /// Body of a request that attaches a value to a node, in place of the one it has of that key.

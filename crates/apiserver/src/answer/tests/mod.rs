@@ -15,12 +15,13 @@ use torngat_api::compute::Instance;
 use torngat_api::iam::{Node, RoleBinding, RoleName};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
-use torngat_api::network::{Network, ProviderNetwork};
-use torngat_api::storage::{Volume, VolumeType};
+use torngat_api::network::Network;
+use torngat_api::storage::Volume;
+use torngat_api::tag::TagValue;
 use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
-use torngat_iam::{BindingRecord, Format, StoredRole};
+use torngat_iam::{BindingRecord, Format, StoredRole, StoredTagKey, StoredTagValue};
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -41,7 +42,7 @@ const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 12] = [
+const NAMES: [(&str, &str); 13] = [
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),
@@ -53,6 +54,8 @@ const NAMES: [(&str, &str); 12] = [
     ("{part}", "1"),
     ("{binding}", BINDING),
     ("{role}", "viewer"),
+    ("{key}", "env"),
+    ("{value}", "prod"),
     // `Operation::sample`'s.
     ("{id}", "00000000-0000-0000-0000-000000000005"),
 ];
@@ -258,6 +261,26 @@ impl Stored {
         };
         let role = role.encode().unwrap().unwrap();
         put("iam", &["orgs", "acme", "roles", "viewer"], role);
+        let tag = samples::tag_key();
+        let value = |v: TagValue| StoredTagValue {
+            uid: v.uid,
+            name: v.name,
+            description: v.description,
+        };
+        let tag = StoredTagKey {
+            v: Format,
+            uid: tag.uid.unwrap(),
+            name: tag.name,
+            description: tag.description,
+            values: tag.values.into_iter().map(value).collect(),
+            create_time: time,
+            created_by: MARKERS[0].to_owned(),
+        };
+        put(
+            "iam",
+            &["orgs", "acme", "tag-keys", "env"],
+            tag.encode().unwrap(),
+        );
         let acme = Node::Organization {
             org: Name::new("acme").unwrap(),
         };
@@ -564,6 +587,31 @@ fn row(route: &Route) -> Option<Row> {
             Verb::Patch => row(ask(live(), "", &asked))
                 .refuses(400, ask(live(), "", "{"))
                 .refuses(409, ask(live(), "", stale_too)),
+            Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
+            _ => return None,
+        });
+    }
+
+    if route.path.starts_with("/v1/orgs/{org}/tagKeys") {
+        let row = |ok| Row::new(&[samples::TAG_KEY_SHOWN], ok);
+        let (there, new) = if route.path.ends_with("/values") {
+            ("prod", "dev")
+        } else {
+            ("env", "tier")
+        };
+        return Some(match route.verb {
+            Verb::Get => {
+                // It can be read.
+                let mut all = set(samples::TAG_KEY_SHOWN);
+                assert!(all.remove("unreadable"));
+                Row {
+                    all: Some(all),
+                    ..row(ask(live(), "", ""))
+                }
+            }
+            Verb::Post => row(ask(live(), "", json!({ "name": new })))
+                .refuses(400, ask(live(), "", "{"))
+                .refuses(409, ask(live(), "", json!({ "name": there }))),
             Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
             _ => return None,
         });

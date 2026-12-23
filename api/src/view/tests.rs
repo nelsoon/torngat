@@ -317,6 +317,15 @@ fn role_shown_fields() {
     assert!(seen.iter().eq(samples::ROLE_SHOWN), "{seen:?}");
 }
 
+#[test]
+fn tag_key_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let key = samples::tag_key();
+    is_shown(&key);
+    let seen = paths(&to_json(&key));
+    assert!(seen.iter().eq(samples::TAG_KEY_SHOWN), "{seen:?}");
+}
+
 /// The answers of an upload and of a delete are made for their readers, with no stored object
 /// behind them.
 #[test]
