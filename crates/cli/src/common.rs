@@ -137,7 +137,7 @@ impl Kind {
 
 /// A `PATCH` body from an object that was read: its etag, and its spec after `change`. The spec
 /// stays a plain value, so that fields this client does not know are sent back unchanged.
-fn update_body(obj: &Value, change: impl FnOnce(&mut Value)) -> Result<Value, String> {
+pub(crate) fn update_body(obj: &Value, change: impl FnOnce(&mut Value)) -> Result<Value, String> {
     let etag = obj
         .pointer("/metadata/etag")
         .and_then(Value::as_str)
@@ -165,6 +165,12 @@ pub(crate) fn print_json(v: &Value) {
 /// Percent-encodes a query value.
 fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    encode_to(&mut out, s);
+    out
+}
+
+/// [`encode`], added to `out`.
+pub(crate) fn encode_to(out: &mut String, s: &str) {
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
             out.push(char::from(b));
@@ -172,7 +178,6 @@ fn encode(s: &str) -> String {
             let _ = write!(out, "%{b:02X}");
         }
     }
-    out
 }
 
 pub(crate) async fn list_all(c: &Client, path: &str) -> Result<Vec<Value>, String> {

@@ -229,6 +229,7 @@ async fn a_set_past_its_deadline_is_logged() {
     .await;
     let path = s._root.path().join("log");
     // This test's runtime runs on this thread alone.
+    let _second = crate::tests::second_subscriber();
     let _on = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
@@ -240,6 +241,19 @@ async fn a_set_past_its_deadline_is_logged() {
             .count()
     };
     let behind = s.here.clone().with_read_index(s.source.clone());
+    // Another test's deadline, on a thread without a subscriber, reaches the log line first.
+    let elsewhere = behind.clone();
+    let late = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        runtime.unwrap().block_on(async {
+            let by = tokio::time::Instant::now();
+            elsewhere.read_set(set(&["compute/a"], &[]), by).await
+        })
+    });
+    assert!(late.join().unwrap().is_err());
+    assert_eq!(logged(), 0);
     let by = tokio::time::Instant::now() + Duration::from_millis(50);
     assert!(behind.read_set(set(&["compute/a"], &[]), by).await.is_err());
     assert_eq!(logged(), 1);

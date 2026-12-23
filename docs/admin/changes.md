@@ -221,10 +221,18 @@ of its reads, lists, creates and changes:
 
 ## An organization's identity providers can be recorded
 
-- The API records the OpenID Connect providers of an organization, at `/v1/orgs/{org}/identityProviders`.
+- `torngat provider` records the OpenID Connect providers of an organization ([Identity providers](identity-providers.md)),
+  and so does the API, at `/v1/orgs/{org}/identityProviders`.
   **Nobody can sign in with one yet**: the administrator's key is still the only way in.
 - An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
   one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
+
+## The command-line client can keep a person's sign-in
+
+- `torngat --session NAME`, `torngat whoami` and `torngat logout` use a sign-in kept in `~/.config/torngat/sessions`
+  ([Signing in](../user/sign-in.md)). **No command makes one yet**, and the API takes none yet.
+- Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
+  named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 
 ## The log names the administrator key that changed a node
 

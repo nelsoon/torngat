@@ -231,6 +231,9 @@ pub(crate) fn logged(f: impl FnOnce()) -> String {
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
+    // With one subscriber in the process, `tracing` asks only the thread that first reaches a log line
+    // whether the line is wanted, and keeps the answer for all. With two it asks both (#139).
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     tracing::subscriber::with_default(subscriber, f);
     String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
 }

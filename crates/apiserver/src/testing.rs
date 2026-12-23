@@ -46,6 +46,35 @@ pub fn principal() -> torngat_iam::Principal {
     }
 }
 
+/// A service account of the platform with this uid, named as [`admin_key`] is, its key too.
+pub fn service_account(uid: u128) -> torngat_iam::Principal {
+    let test = || torngat_api::Name::new("test").unwrap();
+    torngat_iam::Principal::ServiceAccount {
+        account: torngat_iam::Account {
+            owner: torngat_api::iam::AccountOwner::Platform {},
+            owner_uid: None,
+            name: test(),
+            uid: uuid::Uuid::from_u128(uid),
+        },
+        key: test(),
+    }
+}
+
+/// The person `subject` of the provider of this uid of an organization, with no group. No request
+/// can come from one yet.
+pub fn person(provider: u128, subject: &str) -> torngat_iam::Principal {
+    let name = |s: &str| torngat_api::Name::new(s).unwrap();
+    torngat_iam::Principal::User(torngat_iam::Person {
+        organization: name("acme"),
+        organization_uid: uuid::Uuid::from_u128(1),
+        provider: name("idp"),
+        provider_uid: uuid::Uuid::from_u128(provider),
+        subject: torngat_iam::Subject::new(subject).unwrap(),
+        groups: torngat_api::identity::Groups::NotStated,
+        until: time::OffsetDateTime::UNIX_EPOCH,
+    })
+}
+
 /// A store of one node, in `dir`, with itself as leader, holding [`admin_key`] as the one
 /// administrator key (named `test`), as `torngatd init` writes it.
 pub async fn open_store(dir: &Path) -> Store {

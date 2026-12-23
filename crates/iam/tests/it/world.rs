@@ -3,13 +3,14 @@
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::iam::{
-    Node, NotApplied, Origin, Principal, PrincipalKind, RoleBinding, RoleBindingMeta,
-    RoleBindingSpec, RoleName,
+    Identity, Node, NotApplied, Origin, Principal, RoleBinding, RoleBindingMeta, RoleBindingSpec,
+    RoleName,
 };
+use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Catalogue, Facts, NodeFacts, Outcome, Permission, Provider, Scope, StoredBinding, Undecided,
-    Who, decide,
+    Catalogue, Facts, NodeFacts, Outcome, Permission, Person, Principal as Caller, Provider, Scope,
+    StoredBinding, Subject, Undecided, Who, decide,
 };
 use uuid::Uuid;
 
@@ -43,6 +44,19 @@ pub fn project(o: &str, p: &str) -> Node {
     }
 }
 
+/// `subject` of the provider `provider` of `acme`, whose uid is 1, as who makes a request.
+pub fn person(provider: u128, subject: &str, groups: Groups) -> Caller {
+    Caller::User(Person {
+        organization: name("acme"),
+        organization_uid: uid(1),
+        provider: name("corp"),
+        provider_uid: uid(provider),
+        subject: Subject::new(subject).unwrap(),
+        groups,
+        until: OffsetDateTime::UNIX_EPOCH,
+    })
+}
+
 pub fn scope(node: &Node) -> Scope<'_> {
     match node {
         Node::Platform {} => Scope::Platform,
@@ -67,16 +81,15 @@ pub fn active(id: u128) -> Option<StateKey> {
 
 /// A user, or a group (`group:<id>`), of the provider of this uid.
 pub fn principal(provider: u128, who: &str) -> Principal {
-    let (kind, id) = match who.strip_prefix("group:") {
-        Some(group) => (PrincipalKind::Group, group),
-        None => (PrincipalKind::User, who),
+    let (kind, id): (fn(Identity) -> Principal, _) = match who.strip_prefix("group:") {
+        Some(group) => (Principal::Group, group),
+        None => (Principal::User, who),
     };
-    Principal {
-        kind,
+    kind(Identity {
         provider: name("corp"),
         provider_uid: Some(uid(provider)),
         id: id.to_owned(),
-    }
+    })
 }
 
 /// A binding as it is read back.
@@ -91,6 +104,13 @@ pub type Damage = fn(&mut StoredBinding);
 
 fn of(stored: &mut StoredBinding) -> &mut RoleBinding {
     stored.binding.as_mut().unwrap()
+}
+
+fn identity(stored: &mut StoredBinding) -> &mut Identity {
+    match &mut of(stored).spec.principal {
+        Principal::User(who) | Principal::Group(who) => who,
+        Principal::ServiceAccount(_) => unreachable!(),
+    }
 }
 
 /// What can be wrong with a stored binding, on any node, and what is said of it.
@@ -125,15 +145,12 @@ pub const DAMAGES: [(Damage, NotApplied); 11] = [
         },
         NotApplied::Unreadable,
     ),
+    (|s| identity(s).provider_uid = None, NotApplied::Unreadable),
     (
-        |s| of(s).spec.principal.provider_uid = None,
+        |s| identity(s).provider_uid = Some(uid(0)),
         NotApplied::Unreadable,
     ),
-    (
-        |s| of(s).spec.principal.provider_uid = Some(uid(0)),
-        NotApplied::Unreadable,
-    ),
-    (|s| of(s).spec.principal.id.clear(), NotApplied::Unreadable),
+    (|s| identity(s).id.clear(), NotApplied::Unreadable),
     (
         |s| {
             s.id = uid(0).to_string();
@@ -166,6 +183,8 @@ impl World {
             },
             spec: RoleBindingSpec {
                 role: role(r),
+                role_owner: None,
+                role_uid: None,
                 principal: to,
             },
             status: Default::default(),
