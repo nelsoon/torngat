@@ -310,10 +310,8 @@ async fn an_empty_project_without_a_key_gets_a_tombstone() {
     let w = World::new().await;
     let (uid, marked) = w.marked("web").await;
     w.end("web", uid, marked).await;
-    match w.record(uid).await {
-        Some(ProjectKeyRecord::Destroyed { id: None, .. }) => {}
-        r => panic!("{r:?}"),
-    }
+    let r = w.record(uid).await.unwrap();
+    assert!(matches!(r, ProjectKeyRecord::Destroyed { id: None, .. }));
     w.close().await;
 }
 
@@ -497,11 +495,9 @@ async fn the_end_names_no_key_in_its_refusal() {
     keep_the_log();
     let w = World::new().await;
     let (uid, marked) = w.marked("web").await;
-    let id = w.project_key(uid, "web").await.to_string();
-    let volume = w
-        .volume_key("web", id.parse().unwrap(), true)
-        .await
-        .to_string();
+    let id = w.project_key(uid, "web").await;
+    let volume = w.volume_key("web", id, true).await.to_string();
+    let id = id.to_string();
     let why = text(w.refused("web", uid, marked).await);
     let said = logged(&uid.to_string());
     assert_eq!(said.len(), 1, "{said:?}");

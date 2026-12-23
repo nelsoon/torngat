@@ -90,7 +90,6 @@ enum Op {
 enum At {
     BeforeState,
     AfterState,
-    BeforeKey,
     AfterKey,
     KeyMade,
     /// Of an end: between its reads and its write. A `Volume.Key` is not held there.
@@ -177,7 +176,11 @@ impl World {
     }
 
     async fn drop_volume(&self, p: usize, v: usize) {
-        let at = keys::volume(&path(p), &Self::volume(v)).unwrap();
+        self.drop(keys::volume(&path(p), &Self::volume(v)).unwrap())
+            .await;
+    }
+
+    async fn drop(&self, at: Key) {
         self.seam.delete(at, Precondition::None).await.unwrap();
     }
 
@@ -225,10 +228,7 @@ impl World {
                     .unwrap();
             }
             Op::Forge { p, uid, deleting } => self.set_state(p, uid, deleting).await,
-            Op::DropState(p) => {
-                let at = tenancy_state_key(&path(p)).unwrap();
-                self.seam.delete(at, Precondition::None).await.unwrap();
-            }
+            Op::DropState(p) => self.drop(tenancy_state_key(&path(p)).unwrap()).await,
             Op::Hide(p) => {
                 for v in 0..VOLUMES {
                     self.drop_volume(p, v).await;
@@ -305,12 +305,25 @@ impl Model {
         use At::*;
         let places = match op {
             Op::End { .. } => [BeforeState, AfterState, AfterKey, BeforeWrite, BeforeWrite],
-            _ => [BeforeState, AfterState, BeforeKey, AfterKey, KeyMade],
+            _ => [BeforeState, AfterState, AfterState, AfterKey, KeyMade],
         };
         places[self.rng.below(places.len())]
     }
 
-    /// Runs one operation, and most ends and keys held somewhere while up to three others run.
+    /// What runs while `held` is: up to three operations of any kind, or, as often, those that would
+    /// break the rules if `held` wrote on what it read before them.
+    fn beside(&mut self, held: &Op) -> Vec<Op> {
+        match *held {
+            Op::End { p, .. } if self.rng.one_in(2) => {
+                let v = self.rng.below(VOLUMES);
+                vec![Op::PutBack(p), Op::Key(p, v, self.volumes[p][v])]
+            }
+            Op::Key(p, ..) if self.rng.one_in(2) => vec![Op::Mark(p), Op::End { p, stale: false }],
+            _ => (0..self.rng.below(4)).map(|_| self.op()).collect(),
+        }
+    }
+
+    /// Runs one operation, and most ends and keys held somewhere while others run.
     async fn step(&mut self) {
         let op = self.op();
         let project = match op {
@@ -337,7 +350,6 @@ impl Model {
             }
             At::BeforeState => w.store.pause_next_get(state_at),
             At::AfterState => w.store.pause_after_next_get(state_at),
-            At::BeforeKey => w.store.pause_next_get(key_at),
             At::AfterKey => w.store.pause_after_next_get(key_at),
             At::KeyMade => w.store.pause_after_next_put(key_at),
         };
@@ -359,9 +371,8 @@ impl Model {
                 r = reached => r.is_ok(),
                 () = finished.notified() => false,
             };
-            let beside = if held { self.rng.below(4) } else { 0 };
-            for _ in 0..beside {
-                let op = self.op();
+            let beside = if held { self.beside(&op) } else { vec![] };
+            for op in beside {
                 println!("{}:     {op:?}", self.seed);
                 let done = self.w.clone().run(&op, async || {}).await;
                 self.after(&op, done).await;

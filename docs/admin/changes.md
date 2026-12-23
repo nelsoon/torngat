@@ -87,8 +87,6 @@ API that sends `{"spec": {"claims": []}}`. It can be deleted as it is.
   project again; the controller log says `project key destroyed`. Backups made before still hold it. A project is only
   deleted once the keys of all its volumes are destroyed, so a delete sent while a volume is still being deleted is
   refused, and the project is as it was: send it again.
-- Projects deleted with a test build from before this change keep their key in the cluster's store. Nothing uses it, and
-  nothing removes it.
 - The create of a volume sent again after the volume was deleted always answers `404 NOT_FOUND`. Before, it could make the
   volume again, empty and never usable, if the first create had been cut short.
 

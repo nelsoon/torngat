@@ -1920,10 +1920,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   transaction, on the state key and the project's key record as read, puts a tombstone in the key
   record's place and deletes the project's record and its state key. A volume's key record is made
   only on the revision of an *active* state key, so none can appear while the end reads. A key
-  record made for another path is another project's: it stays, and only the asked path ends (Q665
-  b). It needs no platform key; the serving program alone may ask it, one at a time on a socket (a
-  second is answered `conflict`). Its limits, the reading without an index and one damaged record
-  that blocks every project's delete, are in docs/SECURITY-NOTES.md, **storage**.
+  record made for another path stays, and only the asked path ends (Q665 b). The serving program
+  alone may ask it, one at a time on a socket. Limits: docs/SECURITY-NOTES.md, **storage**.
 - **The operations of S2-3c** (owner's decisions Q363 a, Q368 a, Q398 b, Q399 a; built,
   in `crates/seam/src/operations/`, plain functions like those of S2-2, asked through methods of
   `Seam` that take and answer plain data): the six on member records (`members.rs`),
