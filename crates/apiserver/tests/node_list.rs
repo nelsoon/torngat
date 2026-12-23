@@ -289,6 +289,31 @@ async fn a_page_shows_each_node_as_its_own_read_does() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The instances that hold a removal are read after the page's records: one placed while the last
+/// kind of them, the identities, is read is among the holders of its node's open removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_placed_while_a_page_s_records_are_read_holds_its_removal() {
+    let e = env().await;
+    for (i, n) in ["a", "b"].into_iter().enumerate() {
+        node(&e, n, "active").await;
+        identity(&e, n, 2126).await;
+        removal(&e, n, 1 + i, false).await;
+    }
+    let at = Key::new("platform", ["nodeidentities", "a"]).unwrap();
+    let (reached, release) = e.store.pause_next_get(at);
+    let app = e.app.clone();
+    let listing = tokio::spawn(async move { get(&app, NODES).await });
+    reached.await.unwrap();
+    instance_on(&e, "vm", "b").await;
+    release.send(()).unwrap();
+    let v = listing.await.unwrap();
+    let b = &v["items"][1];
+    assert_eq!(b["metadata"]["name"], "b", "{v}");
+    let holders = &b["status"]["role_removals"][0]["compute"]["holders"];
+    assert_eq!(holders[0]["instance"], "acme/web/vm", "{b}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// The ends of the paging: no node at all, one node, a page that ends at the last node (an empty
 /// page follows it, as for every list), and a token past every node or of a node that is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
