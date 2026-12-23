@@ -57,7 +57,8 @@ torngat org delete acme
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
   that were sent) and its operations. With an organization goes the record of its own request id. Backups made before
   still hold them.
-- There is no way back, but for a [restore](backup.md).
+- There is no way back, but for a [restore](backup.md). `torngat org delete` therefore asks you to type the organization's
+  name again: that name can never be used again. In a script, give `--yes`.
 - A delete that was cut short (a controller that stopped, no answer, `503`) can leave the object `deleting`: nothing can be
   made in it, and what is in it can still be deleted. Send the delete again: it goes on, or makes the object active again
   if something is in it.

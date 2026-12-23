@@ -35,7 +35,8 @@ node; without them no update can be made.
 - `torngat project delete ORG/PROJECT` and `torngat org delete ORG`, and `DELETE` in the API, delete a project or an
   organization in which there is nothing any more; otherwise they are refused and say what is left. See
   [Delete](organizations.md#delete).
-- The name of a deleted project can be used again; the name of a deleted organization never.
+- The name of a deleted project can be used again; the name of a deleted organization never:
+  `torngat org delete` asks you to type it, unless `--yes` is given.
 - What the platform kept of the creates made in a project (request ids with what was sent) and its operations go with
   the project. Backups made before still hold them.
 - The create of a volume sent again after the volume was deleted always answers `404 NOT_FOUND`. Before, it could make the

@@ -9,6 +9,7 @@ use crate::common::{
     NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
 use crate::http::Client;
+use crate::members::confirm;
 use crate::output;
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
@@ -88,8 +89,14 @@ pub(crate) enum OrgCmd {
         texts: Texts,
     },
     /// Delete an organization in which there is no project any more. Its name is never given to
-    /// another one
-    Delete(NameArg),
+    /// another one. Asks you to type the organization's name
+    Delete {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// Do not ask: needed without a terminal
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// `ORG/PROJECT`.
@@ -173,7 +180,14 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             Ok(())
         }
         OrgCmd::Update { name, texts } => texts.update(c, &format!("/v1/orgs/{name}")).await,
-        OrgCmd::Delete(a) => delete(c, &format!("{ORGS_PATH}/{}", a.name)).await,
+        OrgCmd::Delete { name, yes } => {
+            eprintln!(
+                "Deleting organization {name} cannot be undone, and its name can never be used \
+                 again."
+            );
+            confirm(("organization", name), yes.then_some(name), "--yes")?;
+            delete(c, &format!("{ORGS_PATH}/{name}")).await
+        }
     }
 }
 
