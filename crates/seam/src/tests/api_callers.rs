@@ -131,7 +131,7 @@ fn the_node_facing_caller_holds_no_administrator_operation() {
 }
 
 /// A handle of `caller` on `store` in both forms, each given every operation's fake.
-async fn forms(
+pub(super) async fn forms(
     store: &Store,
     caller: Caller,
     given: &Arc<Counted>,

@@ -58,7 +58,7 @@ pub mod heard;
 pub mod holds;
 mod on_node;
 pub mod operations;
-mod platform_images;
+mod organization_state;
 pub mod project_key;
 pub mod relay;
 mod remove_instance;
@@ -932,15 +932,28 @@ impl Seam {
         self.check(self.caller.reads().holds_prefix(p), "read the prefix", p)
     }
 
+    /// A put of `key` by itself: on the write list, and not one that is only put again
+    /// ([`organization_state`]).
     fn may_write(&self, key: &Key) -> Result<(), StoreError> {
+        self.is_on_the_write_list(key)?;
+        self.may_change(key, "write")
+    }
+
+    fn is_on_the_write_list(&self, key: &Key) -> Result<(), StoreError> {
         let k = key.as_str();
         self.check(self.caller.writes().holds_key(k), "write", k)
+    }
+
+    fn may_change(&self, key: &Key, what: &str) -> Result<(), StoreError> {
+        let only_again = organization_state::only_again(self.caller, key);
+        self.check(!only_again, what, key.as_str())
     }
 
     fn may_delete(&self, key: &Key) -> Result<(), StoreError> {
         let k = key.as_str();
         let may = self.caller.writes().holds_key(k) || self.caller.deletes_only().holds_key(k);
-        self.check(may, "delete", k)
+        self.check(may, "delete", k)?;
+        self.may_change(key, "delete")
     }
 
     /// Each condition of `txn` on the read list, each put on the write list, each delete on that
@@ -951,7 +964,7 @@ impl Seam {
         }
         for o in &txn.operations {
             match o {
-                Operation::Put { key, .. } => self.may_write(key)?,
+                Operation::Put { key, .. } => self.is_on_the_write_list(key)?,
                 Operation::Delete { key } => self.may_delete(key)?,
             }
         }
@@ -1198,11 +1211,13 @@ impl Seam {
 
     /// `Transact`: as [`Store::transact`]. Each condition's key must be on the read list and each
     /// operation's on the write list (a delete's: that or the deletes'); one that is not refuses the
-    /// whole of it, before it is sent.
+    /// whole of it, before it is sent. The customers' caller puts an organization's state key again
+    /// as it is, on its revision, and nothing else ([`organization_state`]).
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
         match &self.form {
             Form::Here(h) => {
                 self.may_transact(&txn)?;
+                self.may_put_again(&h.store, &txn).await?;
                 h.store.transact(txn).await
             }
             Form::There(c) => c.transact(txn).await,
