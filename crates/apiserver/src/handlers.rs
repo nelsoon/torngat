@@ -734,6 +734,7 @@ pub async fn update_node(
     b: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
+    let by_name = by.name();
     let mut upd = node_update(body(b)?)?;
     // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
     // strict reader): it is read here, once, and the spec checked and stored has no target.
@@ -841,7 +842,7 @@ pub async fn update_node(
         let joining = old.status.phase == NodePhase::Joining;
         if had != new.roles.contains(&Role::Compute) && !(had && joining) {
             let mut change = compute_change(&st, &old.metadata.name, had).await?;
-            change.by = Some(by.name().clone());
+            change.by = Some(by_name.to_string());
             if let Ok(mut c) = compute.lock() {
                 *c = Some(change);
             }
@@ -884,27 +885,28 @@ pub async fn update_node(
     if let Some((old, new)) = change {
         let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
         tracing::info!(node = %n, old = %text(old), new = %text(new),
-            by_name = %by.name(), "host target changed");
+            %by_name, "host target changed");
     }
     let before = before.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some(before) = &before
         && before.roles != node.spec.roles
     {
         let names = |s: &NodeSpec| s.roles.iter().map(|r| r.name()).collect::<Vec<_>>();
-        tracing::info!(node = %n, old = ?names(before), new = ?names(&node.spec), by_name = %by.name(), "roles changed");
+        tracing::info!(node = %n, old = ?names(before), new = ?names(&node.spec), %by_name, "roles changed");
     }
     if let Some((node_placement, compute)) =
         placed.into_inner().unwrap_or_else(PoisonError::into_inner)
     {
+        let by = by.admin_key().map(|(_, key)| tracing::field::display(key));
         tracing::info!(node = %n, placement = node_placement.name(),
-            compute = compute.map(Placement::name), by = %by.fingerprint(),
-            by_name = %by.name(), "placement changed");
+            compute = compute.map(Placement::name), by,
+            %by_name, "placement changed");
     }
     // The member record follows the roles written (and any written since).
     let undo = before.map(|before| crate::members::Undo {
         before,
         generation: node.metadata.generation,
-        by: by.name().clone(),
+        by: by_name.to_string(),
     });
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
@@ -981,9 +983,9 @@ pub(crate) struct ComputeChange {
     /// The removal opened (taken away) or cancelled (given back), for the log.
     number: Option<u64>,
     away: bool,
-    /// The administrator key whose request it is, for the log. `None`: the server undoes an update
+    /// Who asked for it, for the log. `None`: the server undoes an update
     /// it could not follow (`members::follow_roles`), and the line that says so names it.
-    by: Option<Name>,
+    by: Option<String>,
 }
 
 /// Decides what the change of `compute` on node `n` writes with its record, from its removal
@@ -1585,6 +1587,33 @@ mod tests {
         let mut v = serde_json::from_slice::<serde_json::Value>(value).unwrap();
         v["spec"]["roles"] = roles;
         serde_json::to_vec(&v).unwrap()
+    }
+
+    /// A node update refuses nobody for not being an administrator key: its author is only logged.
+    /// Whether the caller may make it is their permission's to say; to make the node a controller
+    /// is asked apart, and is an administrator key's alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_account_can_change_a_node_s_roles() {
+        let (held, st, key, _, _) = node(json!(["compute"])).await;
+        let app = crate::testing::service_account(1);
+        let update = async |roles: serde_json::Value| {
+            let authorized = Extension(Authorized::of(app.clone()));
+            let (path, by) = (Path("n1".into()), Extension(app.clone()));
+            let body = Ok(Json(json!({"spec": {"roles": roles}})));
+            update_node(State(st.clone()), path, by, authorized, body).await
+        };
+        let made = update(json!(["compute", "controller"])).await;
+        assert!(
+            matches!(made, Err(ApiError::PermissionDenied { permission, .. })
+                if permission == Permission::PlatformNodesMakeController),
+            "{made:?}"
+        );
+        let Json(answer) = update(json!([])).await.unwrap();
+        assert!(answer.spec.roles.is_empty(), "{:?}", answer.spec);
+        let stored = st.seam.get(&key).await.unwrap().unwrap();
+        let stored: Node = decode(&st, stored).unwrap();
+        assert!(stored.spec.roles.is_empty(), "{:?}", stored.spec);
+        held.store.shutdown().await.unwrap();
     }
 
     /// A force that lands between the give-back's read of the removal record and its write

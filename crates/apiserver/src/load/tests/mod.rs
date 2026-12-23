@@ -711,7 +711,10 @@ fn the_load_s_worst_case_fits_its_bound() {
     let who = "\"".repeat(torngat_api::iam::MAX_PRINCIPAL_ID_LEN);
     let mut binding = grant(id, &on, Some(id), &long, &who);
     binding["spec"]["principal"]["provider"] = json!(long);
-    binding["metadata"]["created_by"] = json!("x".repeat(512));
+    // The longest author is a person: their identifier again, its escapes escaped.
+    let author = testing::person(7, &who).author() + &"x".repeat(2 * long.len());
+    assert!(json!(author).to_string().len() > 4 * who.len());
+    binding["metadata"]["created_by"] = json!(author);
     let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
     let row = key.len() + binding.to_string().len();
     let user = As::of(id, "u").0;
@@ -928,6 +931,54 @@ async fn a_path_part_that_is_no_name_is_refused_before_the_read() {
         let status = e.status(e.user("vera"), "GET", uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// Decides by the roles, and takes the caller, whoever it is, for a service account.
+#[derive(Debug)]
+struct AsAccount;
+
+impl Evaluator for AsAccount {
+    fn who(&self, _: &Principal) -> Who {
+        (&testing::service_account(1)).into()
+    }
+
+    fn decide(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<Outcome, Undecided> {
+        Roles::default().decide(facts, who, permission, scope)
+    }
+}
+
+/// Until its grants are read (#558), a service account is refused `403` whatever it asks, also
+/// where the store cannot be read: never `503`, which would have it try again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_account_is_refused_and_not_told_to_retry() {
+    let e = Env::new().await;
+    let asked = async || {
+        for uri in [
+            "/v1/platform/nodes",
+            PROVIDERS,
+            NETWORKS,
+            "/v1/operations/1",
+        ] {
+            let (status, _, body) = e.call(AsAccount, "GET", uri, json!({})).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        }
+    };
+    asked().await;
+    for state in [
+        "iam/platform/state",
+        state_key(&org()).unwrap().as_str(),
+        state_key(&web()).unwrap().as_str(),
+    ] {
+        e.put(state, json!({"v": 9})).await;
+    }
+    asked().await;
     e.store.shutdown().await.unwrap();
 }
 

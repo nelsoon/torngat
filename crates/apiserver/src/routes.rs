@@ -147,6 +147,9 @@ pub enum Access {
     /// Nothing more: any authenticated caller, with no permission to hold. No route takes a caller
     /// that is not authenticated.
     AnyCaller,
+    /// No permission: any caller who belongs to what the path names, so that people without a role
+    /// can ask who they are. No route asks it yet, and the gate refuses everyone (#557).
+    SignedIn { scope: ScopeFrom },
     /// A permission, on the scope the path names.
     Needs(Needs),
 }
@@ -208,7 +211,7 @@ impl Access {
     /// The same, for a path that `methods` share ([`Needs::methods`]).
     const fn with_methods(self, methods: &'static [(&'static str, Permission)]) -> Self {
         match self {
-            Self::AnyCaller => self,
+            Self::AnyCaller | Self::SignedIn { .. } => self,
             Self::Needs(needs) => Self::Needs(Needs { methods, ..needs }),
         }
     }
@@ -267,7 +270,8 @@ impl Route {
             Access::Needs(Needs {
                 scope: ScopeFrom::Project,
                 ..
-            }) => Credential::TenantOrAdministrator,
+            })
+            | Access::SignedIn { .. } => Credential::TenantOrAdministrator,
             Access::Needs(_) | Access::AnyCaller => Credential::Administrator,
         }
     }
@@ -1492,6 +1496,7 @@ mod tests {
                     any_caller.push((r.verb, r.path));
                     continue;
                 }
+                Access::SignedIn { .. } => panic!("{} is refused to everyone", r.path),
                 Access::Needs(needs) => needs,
             };
             used.insert(needs.permission);
@@ -1749,6 +1754,7 @@ GET /v1/platform/placement/images platform.placement.list
             let (verb, path) = (r.verb.method(), r.path);
             match r.access {
                 Access::AnyCaller => found.push(format!("{verb} {path} any-caller")),
+                Access::SignedIn { .. } => found.push(format!("{verb} {path} signed-in")),
                 Access::Needs(needs) => {
                     found.push(format!("{verb} {path} {}", needs.permission));
                     for (suffix, permission) in needs.methods {
@@ -1982,6 +1988,7 @@ GET /v1/platform/placement/images: platform.admin
             let (verb, path) = (r.verb.method(), r.path);
             match r.access {
                 Access::AnyCaller => found.push(format!("{verb} {path}: any authenticated caller")),
+                Access::SignedIn { .. } => found.push(format!("{verb} {path}: who belongs")),
                 Access::Needs(needs) => {
                     let may = who_may(needs.scope, needs.permission);
                     found.push(format!("{verb} {path}: {may}"));

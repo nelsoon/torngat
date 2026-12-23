@@ -246,6 +246,17 @@ pub struct IdentityProviderStatus {
     pub keys_time: Option<OffsetDateTime>,
 }
 
+/// The groups that a person's token states, by their identifiers at the provider. Not stated is
+/// never the same as none: a rule about a group cannot tell whether the person is in it. In JSON
+/// `null`, or the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Groups {
+    /// The provider's record names no claim to read them from, or the token has no such claim.
+    NotStated,
+    Stated(Vec<String>),
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
