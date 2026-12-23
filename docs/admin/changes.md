@@ -321,7 +321,9 @@ of its reads, lists, creates and changes:
   `description` and a list of `permissions`; `GET` lists them, and `GET`, `PATCH` and `DELETE` on
   `/v1/orgs/{org}/roles/{role}` read, change and delete one. Whoever makes one, or adds to one, holds each of its
   permissions on the organization. Some permissions are only in the roles above: the answer names the one that is.
-  Everyone of the organization can read them; the list has the four roles above too, with no `owner`. To give one, add `"role_owner": "organization"` to the role's name.
+  Everyone of the organization can read them; the list has the four roles above too, with no `owner`. `admin` holds the
+  permissions for this: `iam.roles.create`, `iam.roles.update` and `iam.roles.delete`. To give one, send
+  `"role_owner": "organization"` beside `role` in the `spec` of the role binding.
 - A role of your own that is given to someone cannot be deleted: remove its role bindings first. One that is shown as
   `unreadable` gives nothing: remove the role bindings that name it, delete it, make it again and give it again.
 - A permission of your own role that this version does not let such a role hold is in `inactive_permissions` and gives

@@ -22,10 +22,10 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-use torngat_api::Scope;
 use torngat_api::iam::{MAX_CUSTOM_ROLES_PER_OWNER, Node, NotApplied};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
+use torngat_api::{Name, Scope};
 use torngat_iam::{
     CustomOwner, Facts, NodeFacts, Owner, Provider, StoredBinding, StoredRoles, Who, decode_roles,
 };
@@ -46,6 +46,8 @@ pub const SETS: usize = 32;
 pub const KEY_SETS: usize = 32;
 /// Reads at once of what the routes of role bindings answer and change ([`Loads::given`]).
 const GIVEN: usize = 16;
+/// Organizations searched at once for the role bindings that name something ([`Loads::search`]).
+const SEARCHES: usize = 4;
 /// How long a decision waits for its read, the wait for its turn included.
 pub const LOAD_WITHIN: Duration = Duration::from_secs(3);
 /// How often one damaged role binding or custom role is logged, at most, and how many of each kind
@@ -61,8 +63,8 @@ pub struct Loads {
     sets: Arc<Semaphore>,
     key_sets: Arc<Semaphore>,
     given: Arc<Semaphore>,
-    search: Arc<Semaphore>,
-    platform_search: Arc<Semaphore>,
+    /// The organizations being searched, [`SEARCHES`] at most.
+    search: Arc<Mutex<BTreeSet<Name>>>,
     within: Duration,
     /// The damaged role bindings and roles logged since the time beside them.
     damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,
@@ -71,6 +73,17 @@ pub struct Loads {
 impl Default for Loads {
     fn default() -> Self {
         Self::with(SETS, KEY_SETS, LOAD_WITHIN)
+    }
+}
+
+/// A search of the organization `1`, until it is dropped.
+#[derive(Debug)]
+pub(crate) struct SearchTurn(Arc<Mutex<BTreeSet<Name>>>, Name);
+
+impl Drop for SearchTurn {
+    fn drop(&mut self) {
+        let mut searched = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        searched.remove(&self.1);
     }
 }
 
@@ -133,8 +146,7 @@ impl Loads {
             sets: Arc::new(Semaphore::new(sets)),
             key_sets: Arc::new(Semaphore::new(key_sets)),
             given: Arc::new(Semaphore::new(GIVEN)),
-            search: Arc::new(Semaphore::new(1)),
-            platform_search: Arc::new(Semaphore::new(1)),
+            search: Arc::default(),
             within,
             damaged: Arc::new(Mutex::new((Instant::now(), BTreeSet::new()))),
         }
@@ -203,15 +215,13 @@ impl Loads {
         }
     }
 
-    /// The turn to search `root` for the role bindings that name a provider of it, a read of all of
-    /// them; `None` while another search has it. There is one for all organizations, and one for the
-    /// platform, which no organization holds up.
-    pub(crate) fn search(&self, root: &Scope) -> Option<OwnedSemaphorePermit> {
-        let turn = match root {
-            Scope::Platform => &self.platform_search,
-            _ => &self.search,
-        };
-        turn.clone().try_acquire_owned().ok()
+    /// The one turn there is to search `org` for the role bindings that name a provider or a custom
+    /// role, a read of all of them; `None` while another search there has it, or [`SEARCHES`] others
+    /// run.
+    pub(crate) fn search(&self, org: &Name) -> Option<SearchTurn> {
+        let mut searched = self.search.lock().unwrap_or_else(PoisonError::into_inner);
+        let free = searched.len() < SEARCHES && searched.insert(org.clone());
+        free.then(|| SearchTurn(self.search.clone(), org.clone()))
     }
 
     /// Logs the role bindings a decision passed over, each at most once every [`DAMAGED_EVERY`],

@@ -8273,6 +8273,50 @@ async fn a_role_given_and_taken_away_is_logged() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Each role that an organization makes for itself, changes or deletes is logged once, with who did it
+/// and the permissions added and removed, and never with its title or its description, which are
+/// texts of a tenant. What is refused is not logged.
+#[tokio::test]
+async fn a_change_of_a_custom_role_is_logged_without_its_texts() {
+    let e = env().await;
+    let logs = LogCapture::start();
+    let one = "/v1/orgs/acme/roles/ops";
+    let new = "/v1/orgs/acme/roles?role_id=ops";
+    let (list, get) = ("network.networks.list", "network.networks.get");
+    let made = json!({"title": "Secret A", "description": "Secret B", "permissions": [list]});
+    let changed = json!({"title": "Secret C", "permissions": [get]});
+    let mut uid = String::new();
+    for (method, uri, body, want) in [
+        ("POST", new, Some(made.clone()), 200),
+        ("POST", new, Some(made), 409),
+        ("PATCH", one, Some(changed), 200),
+        ("PATCH", one, Some(json!({"description": "Secret D"})), 200),
+        ("DELETE", one, None, 200),
+        ("DELETE", one, None, 404),
+    ] {
+        let (s, v) = call(&e.app, method, uri, body, true).await;
+        assert_eq!(s, want, "{method} {uri}: {v}");
+        if let Some(made) = v["uid"].as_str() {
+            uid = made.to_owned();
+        }
+    }
+    let log = logs.text();
+    let at = |l: &str| l.find("custom role").map(|at| l[at..].to_owned());
+    let lines: Vec<String> = log.lines().filter_map(at).collect();
+    let object = format!("object=orgs/acme/roles/ops uid={uid} by_name=test");
+    assert_eq!(
+        lines,
+        [
+            format!("custom role made: {list} {object}"),
+            format!("custom role changed: added [{get}], removed [{list}] {object}"),
+            format!("custom role changed {object}"),
+            format!("custom role deleted {object}"),
+        ]
+    );
+    assert!(!log.contains("Secret"), "{log}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// #174, first half: the log lines of a change of a node's target host version, of its role
 /// `compute`, and of the end of a role removal's wait name the administrator key that made it
 /// (`by_name`, its label in the store). The host target's line, which named no key before, gets the

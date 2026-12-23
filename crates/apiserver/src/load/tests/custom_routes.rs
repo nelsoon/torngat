@@ -150,6 +150,102 @@ async fn a_role_is_not_made_on_an_old_decision() {
     }
 }
 
+/// What a change adds is counted on the role as it is when it is written: a permission taken out
+/// meanwhile is not put back by who does not hold it, though the role had it when they asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_taken_out_meanwhile_is_not_put_back() {
+    let e = Env::new().await;
+    let (kept, taken) = ("network.networks.get", "network.networks.list");
+    e.makes(NEW_OPS, &[kept, taken]).await;
+    e.makes(NEW_MAKER, &["iam.roles.update", kept]).await;
+    e.give_own(ACME, "maker", "bob").await;
+    let (reached, go) = e.store.pause_after_next_get(at(OPS_KEY));
+    let narrowed = async {
+        reached.await.unwrap();
+        let less = ("PATCH", OPS, of(&[kept]));
+        assert_eq!(e.says(Roles::default(), less).await.0, 200);
+        drop(go);
+    };
+    let asked = ("PATCH", OPS, of(&[kept, taken]));
+    let (status, body) = e.call_beside(e.user("bob"), asked, narrowed).await;
+    let lacks = "network.networks.list is not granted on";
+    refused((status, parsed(&body)), 403, lacks);
+    let (_, v) = e.says(Roles::default(), ("GET", OPS, json!({}))).await;
+    assert_eq!(v["permissions"], json!([kept]));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A role given once its delete has looked for who has it. On the organization the delete looks
+/// again, as the state key moved, and is refused. On a project it goes through: the role binding
+/// left there gives nothing, then and once a role of the name is made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_made_while_its_role_is_deleted_gives_nothing() {
+    for (on, uri, want) in [(org(), ACME, 400), (web(), WEB, 200)] {
+        let e = Env::new().await;
+        let ops = e.makes(NEW_OPS, READS).await;
+        // One of a project that is gone, for which the search reads the state of `web` once it has
+        // read all the role bindings.
+        let id = Uuid::from_u128(79);
+        let mut old = grant(id, &web(), Some(Uuid::from_u128(80)), "ops", "x");
+        old["role_owner"] = json!("organization");
+        old["role_uid"] = ops;
+        let key = format!("iam/orgs/acme/projects/web/bindings/{id}");
+        e.put(&key, old).await;
+        let (reached, go) = e.store.pause_after_next_get(at(super::grants::WEB_STATE));
+        let given = async {
+            reached.await.unwrap();
+            let id = e.give_own(uri, "ops", "ann").await;
+            assert_eq!(e.status(e.user("ann"), "GET", NETWORKS).await, 200);
+            drop(go);
+            id
+        };
+        let deleted = e.says(Roles::default(), ("DELETE", OPS, json!({})));
+        let ((status, v), id) = tokio::join!(deleted, given);
+        assert_eq!(status, want, "{on:?}: {v}");
+        let reads = async || e.status(e.user("ann"), "GET", NETWORKS).await;
+        if want == 400 {
+            refused((status, v), 400, &format!("roleBindings/{id}"));
+            assert_eq!(e.stored_roles().await, ["ops"]);
+            assert_eq!(reads().await, 200);
+        } else {
+            assert_eq!(reads().await, 403);
+            e.makes(NEW_OPS, READS).await;
+            assert_eq!(reads().await, 403);
+            let one = format!("{uri}/{id}");
+            let (_, left) = e.says(Roles::default(), ("GET", &one, json!({}))).await;
+            assert_eq!(left["status"]["applies"], json!(false), "{left}");
+        }
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// One search at a time for who has a role, in each organization: one of another does not wait for
+/// it, but for four of others together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_organization_s_search_holds_up_no_other() {
+    let e = Env::new().await;
+    testing::write_project(&e.store, "globex", "web").await;
+    e.makes(NEW_OPS, READS).await;
+    let theirs = "/v1/orgs/globex/roles";
+    let new = format!("{theirs}?role_id=ops");
+    e.makes(&new, READS).await;
+    let theirs = format!("{theirs}/ops");
+    let delete = async |uri: &str| e.says(Roles::default(), ("DELETE", uri, json!({}))).await;
+    let turn = |org: &str| e.st.loads.search(&Name::new(org).unwrap());
+    let ours = turn("acme").unwrap();
+    assert!(turn("acme").is_none());
+    refused(delete(OPS).await, 429, "another delete");
+    assert_eq!(delete(&theirs).await.0, 200);
+    e.makes(&new, READS).await;
+    let others = ["a", "b", "c"].map(|org| turn(org).unwrap());
+    refused(delete(&theirs).await, 429, "another delete");
+    drop(others);
+    assert_eq!(delete(&theirs).await.0, 200);
+    drop(ours);
+    assert_eq!(delete(OPS).await.0, 200);
+    e.store.shutdown().await.unwrap();
+}
+
 /// X4, X5, X16: what no custom role holds, what is no permission, and what is out of bounds is
 /// refused at a create and at a change, to the administrator's key too. A name that is none is not
 /// repeated.
@@ -574,12 +670,22 @@ async fn every_write_of_a_role_puts_the_state_key_again() {
     for other in ["write_at(", ".put(", ".delete("] {
         assert_eq!(count(other), 0, "{other}");
     }
-    // The other files that name them read them only.
-    let named = sources()
-        .into_iter()
-        .filter(|(_, s)| s.contains("\"roles\""));
-    let named: Vec<_> = named.map(|(name, _)| name).collect();
-    assert_eq!(named, ["custom_roles.rs", "load.rs", "role_bindings.rs"]);
+    // The other files that name them read them only: these lines are all that do.
+    let named = sources().into_iter().flat_map(|(file, code)| {
+        let lines = code.lines().filter(|l| l.contains("\"roles\""));
+        let lines = lines.map(|l| format!("{file}: {}", l.trim()));
+        lines.collect::<Vec<_>>()
+    });
+    let named: Vec<_> = named.collect();
+    assert_eq!(
+        named,
+        [
+            r#"custom_roles.rs: store_key("iam", &["orgs", org.as_str(), "roles", role])"#,
+            r#"custom_roles.rs: Prefix::new("iam", ["orgs", org.as_str(), "roles"])"#,
+            r#"load.rs: let of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);"#,
+            r#"role_bindings.rs: let of_roles = given_on(&root, "roles")?;"#,
+        ]
+    );
 }
 
 /// X22: the code decides by permissions. The one role that it asks for by its name is the predefined

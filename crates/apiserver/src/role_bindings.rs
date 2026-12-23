@@ -523,7 +523,7 @@ async fn searched(
     org: &Name,
     rests: impl Fn(&BindingRecord) -> bool,
 ) -> Result<Vec<String>, ApiError> {
-    let Some(_turn) = st.loads.search() else {
+    let Some(_turn) = st.loads.search(org) else {
         return Err(ApiError::TooSoon {
             why: "another delete is looking for the role bindings that rest on what it deletes"
                 .into(),
