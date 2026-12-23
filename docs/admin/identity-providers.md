@@ -4,8 +4,8 @@ An **identity provider** is the service where an organization's people already h
 Entra ID, Google, Okta, Zitadel, Kanidm. An organization can record its own (OpenID Connect), so that its people sign in
 to Torngat with that account.
 
-**Nobody can sign in this way yet.** A provider can be recorded, changed and deleted; until sign-in works, an
-administrator's key is still the only way in, for these commands too.
+**Nobody can sign in this way yet.** A provider can be recorded, changed and deleted, and `torngat login` can ask it for
+a sign-in, which the API does not take yet; an administrator's key is still the only way in, for these commands too.
 
 ## Before you record one
 
@@ -16,7 +16,8 @@ administrator's key is still the only way in, for these commands too.
   it is compared byte for byte, and it can never be changed.
 - **A client registration of its own.** Register a new application at the provider, for signing in to Torngat and nothing
   else, and give its client id with `--client-id`. Never give the client id of another application, nor one that programs
-  use: every token made for it would be accepted. Torngat needs no client secret: do not give it one.
+  use: every token made for it would be accepted. Torngat needs no client secret: do not give it one. (Some providers want one from the
+  command-line client: [below](#for-the-command-line-client).)
 - If the same provider also gives tokens to CI jobs (GitLab does), the author of a job can have a token made for any
   client id. Such a token counts as an identity of its own: never grant it, or a group it is in, any access.
 
@@ -58,6 +59,42 @@ again in that organization.
 | Keycloak | the one the client's settings give | `sub` | what the client's mapper sends: often names, then add `--groups-are-names true` |
 | Zitadel | the one your application signs with | `sub` | what you set up there. Its tokens last 12 hours; Torngat refuses them after `--max-token-age` all the same |
 | Kanidm | `ES256` | `sub` | each group by its UUID and by its name: grant access to the UUID, as a name can be used again |
+
+## For the command-line client
+
+People sign in with [`torngat login`](../user/sign-in.md): the authorization code flow with PKCE (`S256`), as a native
+application. The browser comes back to a port of the person's own machine. In the client registration:
+
+- Make it a **native** (desktop, public) client, without a secret where the provider allows it.
+- Register the redirect address `http://127.0.0.1` or `http://localhost`, **without a path**. `torngat login` uses the
+  first, or the second with `--redirect-host localhost`, and any free port. Where the provider compares the port, register
+  a few, as `http://127.0.0.1:8250`, and tell people to give them with `--redirect-port`.
+- To let sessions be renewed, allow refresh tokens. Many providers give one only for the scope `offline_access`.
+
+| | At the provider |
+|---|---|
+| Microsoft Entra ID | platform "Mobile and desktop applications", redirect address `http://localhost`: its port is not compared, its path is. The port of `http://127.0.0.1` is compared, and the portal does not take that address |
+| Google | client type "Desktop app": no redirect address to register. It comes with a secret, which people give with `--client-secret-file`; Google itself does not take it for confidential |
+| Okta | a native application, with the exact addresses; refresh tokens are given for `offline_access` only |
+| Kanidm | a public client, and `kanidm system oauth2 enable-localhost-redirects NAME` |
+
+Then make the **login file** that people sign in with, and give it to them:
+
+```sh
+torngat --api https://api-1.example.com:8443,https://api-2.example.com:8443 \
+  provider login-file acme/corp --redirect-host localhost > acme-login.json
+```
+
+- Give `--api` with the addresses that people reach: the file names them. It also names the cluster CA's fingerprint, the
+  organization, the issuer, the client id (`--client-id` if the provider has several), the provider's scopes and the redirect
+  address (`--redirect-host`, `--redirect-port`). It holds no secret.
+- **Tell people the fingerprint another way than with the file**: the command shows it. The client asks them to compare, and
+  somebody who can change the file on its way can change a message beside it.
+- Give a client secret, or the certificate of a provider's own authority, apart from the file: people name them with
+  `--client-secret-file` and `--issuer-ca-file`.
+
+Without the file, tell people the issuer and the client id, exactly as recorded, and the options they need. A provider that takes the client's
+secret only in an `Authorization` header (`client_secret_basic`) is not supported.
 
 ## When something is wrong
 

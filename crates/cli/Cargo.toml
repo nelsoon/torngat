@@ -17,7 +17,7 @@ base64 = "0.23"
 clap = { version = "4.5", features = ["derive", "env"] }
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rustix = { version = "1.1", features = ["process"] }
@@ -26,7 +26,7 @@ serde_json.workspace = true
 sha2 = "0.11"
 tempfile = "3.4"
 time.workspace = true
-tokio = { version = "1.35", features = ["rt", "macros", "net", "signal", "time"] }
+tokio = { version = "1.35", features = ["rt", "macros", "net", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 torngat-api = { path = "../../api" }
 torngat-fetch = { path = "../fetch" }
@@ -44,6 +44,7 @@ torngat-keys = { path = "../keys" }
 torngat-members = { path = "../members" }
 torngat-oidc = { path = "../oidc", features = ["test-util"] }
 rcgen = "0.14"
+rustix = { version = "1.1", features = ["pty"] }
 tokio-stream = "0.1"
 torngat-store = { path = "../store" }
 
