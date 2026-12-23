@@ -17,10 +17,11 @@ use super::{OpError, Proof};
 /// identity, and for a record that is not one the API makes (a hash that is not SHA-256 in
 /// lowercase hex, an expiry not after its creation or beyond the longest time a token is given).
 /// It changes the token field only, on the condition that the identity is as read and that `proof`
-/// holds ([`OpError::ProofMoved`] when it does not).
+/// holds ([`OpError::ProofMoved`] when it does not). The refusals above come first, without a look
+/// at `proof`: they write nothing.
 ///
-/// Not covered: the write is conditioned on the identity alone, not on the node record it read, so
-/// a node decommissioned between the two reads and the write still gets the token (its identity
+/// Not covered: the write is conditioned on the identity and the proof, not on the node record it
+/// read, so a node decommissioned between the two reads and the write still gets the token (its identity
 /// goes with the node's removal).
 pub async fn set_renewal_token(
     store: &Store,

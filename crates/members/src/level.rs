@@ -180,7 +180,8 @@ pub async fn raise(
 }
 
 /// Sets or clears the hold, keeping the level, by compare-and-swap on what was read and while
-/// `proof`, what the request was decided from, holds. Returns what is stored after.
+/// `proof`, what the request was decided from, holds. Returns what is stored after. A hold that is
+/// already as asked is answered without a write, and without a look at `proof`.
 pub async fn set_hold(
     store: &Store,
     hold: bool,
@@ -193,7 +194,10 @@ pub async fn set_hold(
         }
         let now = Stored { hold, ..stored };
         match proved::put(store, key()?, encode(&now)?, revision, proof).await {
-            Ok(()) => return Ok(now),
+            Ok(()) => {
+                tracing::info!(level = %now.level, hold, "cluster level hold changed");
+                return Ok(now);
+            }
             Err(PutError::Changed) => {}
             Err(PutError::ProofMoved) => return Err(LevelError::ProofMoved),
             Err(PutError::Store(e)) => return Err(e.into()),

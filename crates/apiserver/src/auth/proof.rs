@@ -439,7 +439,8 @@ impl Authorized {
 
     /// Asks the controller program an operation that writes only while the proof it is given holds.
     /// When it does not, nothing was written: the request is decided again, and `ask` called with
-    /// the new proof. Any other answer, a lost one too, is the request's.
+    /// the new proof. Any other answer, a lost one too, is the request's. A decision that gives no
+    /// condition is a fault of this program: without one the operation would write whatever changed.
     pub(crate) async fn operate<T, F>(
         &self,
         ask: impl Fn(torngat_seam::Proof) -> F,
@@ -449,8 +450,13 @@ impl Authorized {
     {
         let mut failures = 0;
         loop {
-            let proof = torngat_seam::Proof::new(self.proof.conditions());
-            match ask(proof).await {
+            let conditions = self.proof.conditions();
+            if conditions.is_empty() {
+                return Err(ApiError::Internal(
+                    "an operation asked without a proof".into(),
+                ));
+            }
+            match ask(torngat_seam::Proof::new(conditions)).await {
                 Err(OpError::ProofMoved) => {}
                 done => return Ok(done?),
             }

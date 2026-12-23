@@ -970,7 +970,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   level's hold, which the controller program writes (`Node.RenewalToken`, `Level.Hold`), are asked with these
   conditions (`Authorized::operate`, `torngat_seam::Proof`; `seam.proto` protocol 13): the operation adds them to
   its write, and when one fails it answers `ProofMoved`, nothing written, and the request is decided again as
-  above. Each key must be on the serving program's read list. The other named operations
+  above. Each key must be on the serving program's read list. An answer that writes nothing does not look at
+  the proof: a hold already as asked, a refusal of a renewal token. The other named operations
   (members, a node's removal) take no such condition yet (#556), and the
   end of a project (`Project.End`) takes none for good: it ends what a proved mark began. A change
   of the list of administrator keys is made on the revision at which the caller's key was still on it. A

@@ -383,7 +383,5 @@ pub async fn put_level(
 ) -> Result<Json<LevelSettings>, ApiError> {
     let req = body(b)?;
     let ask = |proof| st.seam.set_level_hold(req.hold, proof);
-    let stored = by.operate(ask).await?;
-    tracing::info!(level = %stored.level, hold = stored.hold, "cluster level hold changed");
-    Ok(level_answer(stored))
+    Ok(level_answer(by.operate(ask).await?))
 }

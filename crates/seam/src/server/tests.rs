@@ -2122,9 +2122,10 @@ async fn the_operations_of_s2_2_cross_the_socket_as_the_handle_gives_them() {
     s.stop().await;
 }
 
-/// An operation's proof crosses the socket: one that does not hold, and one that names a key off the
-/// caller's read list (whether the key is there is not told), is refused as the handle refuses it, and
-/// one that holds lets the write be made (#556).
+/// An operation's proof crosses the socket and is taken as the handle takes it, by each of the two
+/// that have one (#556): refused when it does not hold, when it names a key off the caller's read
+/// list (whether the key is there is not told), and when it has more conditions than the write has
+/// room for beside the operation's own. With as many as there is room for, all holding, it is made.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_proof_crosses_the_socket_as_the_handle_takes_it() {
     let s = serve(With::default()).await;
@@ -2134,28 +2135,42 @@ async fn a_proof_crosses_the_socket_as_the_handle_takes_it() {
     torngat_members::level::write_first(&s.store, level)
         .await
         .unwrap();
-    let absent =
-        |at: &str| crate::Proof::new(vec![torngat_store::Condition::Absent { key: key(at) }]);
-    let node = s
-        .store
-        .put(key("platform/nodes/n1"), vec![1], Precondition::None);
-    node.await.unwrap();
-    let moved = || absent("platform/nodes/n1");
-    let secret = || absent("keys/platform");
-    for (proof, want) in [
-        (moved(), "Err(ProofMoved)"),
-        (secret(), "Err(Store(Refused("),
+    crate::tests::members::standby(&s.store, "n2", "file").await;
+    let now = time::OffsetDateTime::now_utc();
+    let record = || torngat_pki::RenewalTokenRecord {
+        secret_sha256: "ab".repeat(32),
+        create_time: now,
+        expire_time: now + time::Duration::days(1),
+    };
+    let absent = |keys: &[String]| {
+        let absent = |k: &String| torngat_store::Condition::Absent { key: key(k) };
+        crate::Proof::new(keys.iter().map(absent).collect())
+    };
+    let many = |count| -> Vec<_> { (0..count).map(|i| format!("iam/platform/{i}")).collect() };
+    let n2 = n("n2");
+    for (keys, want) in [
+        (vec!["platform/nodes/n2".to_owned()], "Err(ProofMoved)"),
+        (vec!["keys/platform".into()], "Err(Store(Refused("),
+        (many(16), "Err(Internal(\"a proof of 16 conditions"),
     ] {
-        let shown = alike(
+        let hold = alike(
             None,
-            c.set_level_hold(true, proof.clone()),
-            h.set_level_hold(true, proof),
-        )
-        .await;
-        assert!(shown.starts_with(want), "{shown}");
+            c.set_level_hold(true, absent(&keys)),
+            h.set_level_hold(true, absent(&keys)),
+        );
+        let token = alike(
+            None,
+            c.renewal_token(&n2, record(), absent(&keys)),
+            h.renewal_token(&n2, record(), absent(&keys)),
+        );
+        for shown in [hold.await, token.await] {
+            assert!(shown.starts_with(want), "{shown}");
+        }
     }
-    let holds = absent("iam/platform/state");
-    assert!(c.set_level_hold(true, holds).await.unwrap().hold);
+    let most = absent(&many(15));
+    let held = c.set_level_hold(true, most.clone()).await;
+    assert!(held.unwrap().hold);
+    assert!(!c.renewal_token(&n2, record(), most).await.unwrap());
     assert_eq!(c.fault(), None);
     s.stop().await;
 }

@@ -146,10 +146,11 @@ const KNOWN: &[&str] = &[
 ];
 
 /// The proof that a named operation of the controller program is given is the request's own: no
-/// handler makes one, which could be empty.
+/// handler makes one, which could be empty, and each call passes on the one `operate` gives it.
 #[test]
 fn a_proof_for_an_operation_is_made_from_the_decision_only() {
     let mut found = Vec::new();
+    let mut asked = 0;
     each_file(|file, code| {
         for (at, _) in code.match_indices("Proof::") {
             found.push(format!("{file} {}", function(code, at)));
@@ -157,8 +158,18 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
         // By another name.
         let mut taken = code.split(';').filter(|s| s.contains("use torngat_seam"));
         assert!(!taken.any(|s| s.contains("Proof")), "{file}");
+        for call in ["seam.renewal_token(", "seam.set_level_hold("] {
+            for (at, _) in code.match_indices(call) {
+                let before = code[..at].trim_end_matches("st.").trim_end();
+                let given = code[at..].split(';').next().unwrap();
+                assert!(before.ends_with("|proof|"), "{file}: {given}");
+                assert!(given.ends_with(", proof)"), "{file}: {given}");
+                asked += 1;
+            }
+        }
     });
     assert_eq!(found, ["auth/proof.rs operate"]);
+    assert_eq!(asked, 2);
 }
 
 /// What a request writes without the proof follows its first commit: in each function that goes on
@@ -442,6 +453,39 @@ mod stored {
         let last = again(&by, moved).await.unwrap();
         assert_eq!(by.proof.now().times, 2);
         assert_eq!(failed_at(again(&by, moved).await), Some(last));
+        store.shutdown().await.unwrap();
+    }
+
+    /// An operation is asked once when its outcome is not known or its own condition failed, and that
+    /// is the answer: only a proof that moved asks again. It is not asked at all without a proof.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operation_is_asked_again_only_when_its_proof_moved() {
+        use torngat_seam::OpError;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let by = let_in(&st, &Scope::Platform).await.unwrap();
+        let ask = async |by: &Authorized, answers: Vec<Result<(), OpError>>| {
+            let count = answers.len();
+            let left = std::sync::Mutex::new(answers.into_iter());
+            let next = |_| std::future::ready(left.lock().unwrap().next().unwrap());
+            let done = by.operate(next).await;
+            (done, count - left.into_inner().unwrap().len())
+        };
+        let lost = Err(OpError::Store(StoreError::Unavailable));
+        let (done, times) = ask(&by, vec![lost, Ok(())]).await;
+        assert!(matches!(done, Err(ApiError::Unavailable)), "{done:?}");
+        assert_eq!(times, 1);
+        let conflict = Err(OpError::Conflict("changed".into()));
+        let (done, times) = ask(&by, vec![conflict, Ok(())]).await;
+        assert!(matches!(done, Err(ApiError::Aborted(m)) if m == "changed"));
+        assert_eq!(times, 1);
+        let (done, times) = ask(&by, vec![Err(OpError::ProofMoved), Ok(())]).await;
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(times, 2);
+        let (done, times) = ask(&by.finishing(), vec![Ok(())]).await;
+        assert!(matches!(done, Err(ApiError::Internal(_))), "{done:?}");
+        assert_eq!(times, 0);
         store.shutdown().await.unwrap();
     }
 

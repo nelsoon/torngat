@@ -101,6 +101,9 @@ pub use operations::{
 pub use remove_instance::remove_instance;
 pub use watch::Watch;
 
+/// Most conditions of a [`Proof`]: those of a write but one, the operation's own.
+const MOST_PROOF: usize = torngat_store::MAX_CONDITIONS - 1;
+
 /// Where the operation `id` ([`torngat_api::Operation`]) is stored: under its owner `scope`, a
 /// project or the platform. The API and the controller both take the key from here.
 pub fn operation_key(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
@@ -1035,9 +1038,16 @@ impl Seam {
             .map_err(OpError::Store)
     }
 
-    /// `Ok` when each key of `proof` is on the caller's read list, as those of its transactions are:
-    /// an operation's answer tells whether they are as the caller says.
+    /// `Ok` when `proof` leaves room in one write for the operation's own condition
+    /// ([`MOST_PROOF`]), and each of its keys is on the caller's read list, as those of its
+    /// transactions are: an operation's answer tells whether they are as the caller says.
     fn may_rest_on(&self, proof: &Proof) -> Result<(), OpError> {
+        let count = proof.conditions().len();
+        if count > MOST_PROOF {
+            return Err(OpError::Internal(format!(
+                "a proof of {count} conditions: an operation takes {MOST_PROOF} at most"
+            )));
+        }
         let mut keys = proof.conditions().iter().map(Condition::key);
         keys.try_for_each(|key| self.may_read_key(key))
             .map_err(OpError::Store)
