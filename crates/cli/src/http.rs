@@ -21,10 +21,10 @@
 //! makes one more round. A controller that does not lead sends the
 //! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times (past them,
 //! nothing was done: the next address), only to `https://` at an IP address and the same path
-//! and query, under the same checks as any address of its side (the cluster CA, the side's name,
-//! the same key proved again). A request with a token is never sent on after a `307`, and one that
-//! only reads goes to the next address also when its connection ends before an answer: a controller
-//! that does not lead refuses a token without reading the request.
+//! and query, under the same checks as any address (the cluster CA, `api.torngat`, the same key
+//! proved again). A request with a token is never sent on after a `307`, and one that can
+//! be repeated goes to the next address also when its connection ends before an answer: a
+//! controller that does not lead refuses a token without reading the request.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -333,7 +333,7 @@ pub struct Answer {
     body: Incoming,
     /// Until when [`Answer::bytes`] reads.
     deadline: Instant,
-    /// Whether the request only read: its answer lost, nothing was changed.
+    /// Whether the request can be repeated ([`can_repeat`]): its answer lost is no harm.
     read: bool,
 }
 
@@ -716,56 +716,43 @@ impl Client {
         within: Duration,
         token: Option<&Secret>,
     ) -> Result<Answer, ApiError> {
-        let apis = match Side::of(path) {
-            Side::Customers => &self.customers,
-            Side::Operators => &self.operators,
-        };
-        self.rounds_at(apis, method, path, body, within, token)
-            .await
+        match self.round(method, path, body, within, token).await {
+            Err((_, Some(wait))) => tokio::time::sleep(wait.min(MAX_RETRY_WAIT)).await,
+            answer => return answer.map_err(|(e, _)| e),
+        }
+        let answer = self.round(method, path, body, within, token).await;
+        answer.map_err(|(e, _)| e)
     }
 
-    /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address of
-    /// `apis`, one side's, in turn while nothing was done at one, following its redirects to the
-    /// leader; one more round, after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was
-    /// done anywhere and a controller said to come back (see the module's documentation).
-    async fn rounds_at(
+    /// One round of [`Client::rounds`]. With the error, how long to wait before the next one, when
+    /// nothing was done anywhere and a controller said to come back.
+    pub(crate) async fn round(
         &self,
-        apis: &[Api],
         method: &Method,
         path: &str,
         body: Option<&Bytes>,
         within: Duration,
         token: Option<&Secret>,
-    ) -> Result<Answer, ApiError> {
-        // A read changes nothing: any `503` of one is passed over.
-        let read = is_read(method);
+    ) -> Result<Answer, (ApiError, Option<Duration>)> {
+        // Any `503` to one that can be repeated is passed over.
+        let read = can_repeat(method, path);
         let mut failed = Vec::new();
-        for round in 0..2 {
-            failed.clear();
-            // The longest `Retry-After` heard in this round, and whether every failure was one
-            // where nothing was done: one more round only with both.
-            let mut wait: Option<Duration> = None;
-            let mut nothing_done = true;
-            for api in apis {
-                match self.follow(api, method, path, body, within, token).await {
-                    Ok(answer) => return Ok(answer),
-                    Err(Failed::NothingDone(e)) => failed.push(e),
-                    Err(Failed::ComeBack(e, after)) => {
-                        failed.push(e);
-                        wait = wait.max(Some(after));
-                    }
-                    Err(Failed::Sent(e)) if read && e.status == 503 => {
-                        failed.push(e);
-                        nothing_done = false;
-                    }
-                    Err(Failed::Sent(e)) => return Err(e),
+        // The longest `Retry-After` heard, and whether every failure was one where nothing was done.
+        let mut wait: Option<Duration> = None;
+        let mut nothing_done = true;
+        for api in &self.apis {
+            match self.follow(api, method, path, body, within, token).await {
+                Ok(answer) => return Ok(answer),
+                Err(Failed::NothingDone(e)) => failed.push(e),
+                Err(Failed::ComeBack(e, after)) => {
+                    failed.push(e);
+                    wait = wait.max(Some(after));
                 }
-            }
-            match wait {
-                Some(w) if nothing_done && round == 0 => {
-                    tokio::time::sleep(w.min(MAX_RETRY_WAIT)).await;
+                Err(Failed::Sent(e)) if read && e.status == 503 => {
+                    failed.push(e);
+                    nothing_done = false;
                 }
-                _ => break,
+                Err(Failed::Sent(e)) => return Err((e, None)),
             }
         }
         // Each address's failure, with the last one's status.
@@ -775,7 +762,7 @@ impl Client {
             .map(|e| e.text.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        Err(ApiError { status, text })
+        Err((ApiError { status, text }, wait.filter(|_| nothing_done)))
     }
 
     /// A verified connection to `api`: nothing is sent on it yet.
@@ -867,12 +854,12 @@ impl Client {
                     Ok(body) => (error_text(status, &body), says_nothing_done(&body)),
                     // A controller that does not lead may close before its refusal is read whole:
                     // the status says enough for a read to go on.
-                    Err(e) if is_read(method) => (format!("{status}: {e}"), false),
+                    Err(e) if can_repeat(method, path) => format!("{status}: {e}"),
                     Err(e) => return Err(Failed::Sent(e)),
                 };
                 return Err(match (status, after) {
                     (503 | 429, Some(after)) => Failed::ComeBack(ApiError { status, text }, after),
-                    (503, None) if !is_read(method) && !nothing_done => Failed::Sent(ApiError {
+                    (503, None) if !can_repeat(method, path) => Failed::Sent(ApiError {
                         status,
                         text: text + UNKNOWN_OUTCOME,
                     }),
@@ -918,7 +905,7 @@ impl Client {
         token: Option<&Secret>,
     ) -> Result<Answer, Failed> {
         let not_sent = |text: String| Failed::NothingDone(local(text));
-        let read = is_read(method);
+        let read = can_repeat(method, path);
         let sent = |text: String| Failed::Sent(unanswered(read, text));
         let mut req = Request::builder()
             .method(method.clone())
@@ -982,9 +969,16 @@ const METHODS: [Method; 6] = [
     Method::DELETE,
 ];
 
-/// Whether `method` only reads: any `503` to it is passed over to the next address.
-fn is_read(method: &Method) -> bool {
-    *method == Method::GET || *method == Method::HEAD
+/// Whether the request does no harm when it is made twice: any `503` to it is passed over to the
+/// next address. A read; a sign-in handed in for a session (one whose answer was lost is nobody's,
+/// and ends by itself); and the end of a session.
+fn can_repeat(method: &Method, path: &str) -> bool {
+    let path: Vec<_> = path.split('/').collect();
+    match path[..] {
+        ["", "v1", "orgs", _, "sessions"] if *method == Method::POST => true,
+        ["", "v1", "orgs", _, "sessions", "current"] if *method == Method::DELETE => true,
+        _ => *method == Method::GET || *method == Method::HEAD,
+    }
 }
 
 /// Added to the error of a write answered `503` without `Retry-After`, or sent and not answered
