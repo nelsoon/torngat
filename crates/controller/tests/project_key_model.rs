@@ -329,17 +329,37 @@ impl Model {
         }
     }
 
+    /// Runs `op` with nothing beside it but what is held.
+    async fn whole(&mut self, op: Op) {
+        println!("{}: {op:?}", self.seed);
+        let done = self.w.clone().run(&op, async || {}).await;
+        self.after(&op, done).await;
+    }
+
+    /// The end of a project that has a key, and no volume key that is alive.
+    async fn emptied(&mut self) -> Op {
+        let p = self.rng.below(PATHS);
+        let [a, b] = self.volumes[p];
+        let (made, gone) = (Op::Key(p, 0, a), [Op::Delete(p, 0, a), Op::Delete(p, 1, b)]);
+        for op in [Op::PutBack(p), made].into_iter().chain(gone) {
+            self.whole(op).await;
+        }
+        self.whole(Op::Mark(p)).await;
+        Op::End { p, stale: false }
+    }
+
     /// Runs one operation, and most ends and keys held somewhere while others run.
     async fn step(&mut self) {
-        let op = self.op();
+        let op = match self.rng.one_in(8) {
+            true => self.emptied().await,
+            false => self.op(),
+        };
         let project = match op {
             Op::End { p, .. } | Op::Key(p, ..) if !self.rng.one_in(4) => self.w.state(p).await,
             _ => None,
         };
         let (Some((state, _)), Op::End { p, .. } | Op::Key(p, ..)) = (project, &op) else {
-            println!("{}: {op:?}", self.seed);
-            let done = self.w.clone().run(&op, async || {}).await;
-            return self.after(&op, done).await;
+            return self.whole(op).await;
         };
         let at = self.at(&op);
         println!("{}: {op:?} held {at:?}, meanwhile:", self.seed);
@@ -383,9 +403,7 @@ impl Model {
                 vec![]
             };
             for op in beside {
-                println!("{}:     {op:?}", self.seed);
-                let done = self.w.clone().run(&op, async || {}).await;
-                self.after(&op, done).await;
+                self.whole(op).await;
             }
             // A pause not reached lets the next one through, as nobody holds this end any more.
             drop(release);
