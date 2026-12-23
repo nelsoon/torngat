@@ -3657,6 +3657,46 @@ async fn volume_types() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A type that an instance names for its boot disk stays while the disk's volume is not made: here
+/// its image is still imported (#623). It goes once the instance is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_type_an_instance_waits_for_is_not_deleted() {
+    let e = storage_env().await;
+    let fast = format!("{TYPES}/fast");
+    let uri = format!("{TYPES}?volume_type_id=other");
+    let other = json!({"spec": {"pools": ["n1-data"]}});
+    let (s, v) = call(&e.app, "POST", &uri, Some(other), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // The image is in another type: only the instance names `fast`.
+    let image = json!({"spec": {"volume_type": "other", "source": {
+        "url": "https://cloud.example/a.raw", "checksum": {"sha256": "0".repeat(64)}}}});
+    let web = "/v1/orgs/acme/projects/web";
+    let uri = format!("{web}/images?image_id=debian");
+    let (s, v) = call(&e.app, "POST", &uri, Some(image), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let vm = json!({"spec": {"vcpus": 1, "memory_mib": 512, "boot_disk": {
+        "volume_type": "fast", "size_gib": 1, "image": {"name": "debian"}}}});
+    let uri = format!("{web}/instances?instance_id=vm-1");
+    let (s, v) = call(&e.app, "POST", &uri, Some(vm), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let (s, v) = call(&e.app, "DELETE", &fast, None, true).await;
+    let want = json!({"code": 400, "status": "FAILED_PRECONDITION",
+        "message": "fast is used by the boot disk of orgs/acme/projects/web/instances/vm-1"});
+    assert_eq!((s, &v["error"]), (StatusCode::BAD_REQUEST, &want));
+    assert_eq!(
+        call(&e.app, "GET", &fast, None, true).await.0,
+        StatusCode::OK
+    );
+
+    let vm = format!("{web}/instances/vm-1");
+    let (s, v) = call(&e.app, "DELETE", &vm, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(&e.app, "DELETE", &fast, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volumes() {
     let e = storage_env().await;
@@ -7954,6 +7994,77 @@ async fn a_tenancy_change_is_logged_with_its_uid() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(tenancy_lines(&logs), want);
     assert!(!logs.text().contains("Secret"), "{}", logs.text());
+    e.store.shutdown().await.unwrap();
+}
+
+/// Every write of an identity provider logs its path with its uid and the administrator key's name,
+/// and of a change that it disabled or enabled the provider, if it did; never a text of the request. A refused
+/// one logs no such line. On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_change_of_an_identity_provider_is_logged() {
+    let e = env().await;
+    let logs = LogCapture::start();
+    let corp = "/v1/orgs/acme/identityProviders/corp";
+    let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
+    let spec = |disabled: bool| {
+        json!({"spec": {"issuer": "https://secret.example", "audiences": ["Secret"],
+                        "disabled": disabled}})
+    };
+    let mut uid = String::new();
+    let mut longer = spec(true)["spec"].take();
+    longer["max_token_age_seconds"] = json!(7200);
+    for (method, uri, body, want) in [
+        ("POST", new, Some(spec(false)), StatusCode::OK),
+        ("POST", new, Some(spec(false)), StatusCode::CONFLICT),
+        ("DELETE", corp, None, StatusCode::BAD_REQUEST),
+        (
+            "PATCH",
+            corp,
+            Some(json!({"labels": {"a": "secret"}})),
+            StatusCode::OK,
+        ),
+        ("PATCH", corp, Some(spec(true)), StatusCode::OK),
+        ("PATCH", corp, Some(json!({"spec": longer})), StatusCode::OK),
+        ("PATCH", corp, Some(spec(false)), StatusCode::BAD_REQUEST),
+        ("DELETE", corp, None, StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let (s, v) = call(&e.app, method, uri, body, true).await;
+        assert_eq!(s, want, "{method} {uri}: {v}");
+        if let Some(made) = v["metadata"]["uid"].as_str() {
+            uid = made.to_owned();
+        }
+    }
+    // Its record damaged, and the minute since its create over.
+    let iam = |path: &str| torngat_store::Key::new("iam", path.split('/')).unwrap();
+    let put = async |path: &str, value: &[u8]| {
+        let any = torngat_store::Precondition::None;
+        e.store.put(iam(path), value.to_vec(), any).await.unwrap()
+    };
+    let long_ago = br#"{"v":1,"time":"2026-01-01T00:00:00Z"}"#;
+    put("orgs/acme/providerchange", long_ago).await;
+    put("orgs/acme/providers/corp", b"Secret").await;
+    let (s, v) = call(&e.app, "DELETE", corp, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let said = v["error"]["message"].as_str().unwrap();
+    let etag = said.split_once("etag ").unwrap().1.replace('"', "%22");
+    let named = format!("{corp}?etag={etag}");
+    let (s, v) = call(&e.app, "DELETE", &named, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let log = logs.text();
+    let at = |l: &str| l.find("identity provider").map(|at| l[at..].to_owned());
+    let lines: Vec<String> = log.lines().filter_map(at).collect();
+    let object = format!("object=orgs/acme/identityProviders/corp uid={uid} by_name=test");
+    // The last leaves it disabled, as it was.
+    let want = ["created", "changed", "changed, disabled", "changed"];
+    let mut want = want
+        .map(|w| format!("identity provider {w} {object}"))
+        .to_vec();
+    let object = object.replace(&uid, &uuid::Uuid::nil().to_string());
+    want.push(format!(
+        "identity provider with an unreadable record deleted {object}"
+    ));
+    assert_eq!(lines, want);
+    assert!(!log.to_lowercase().contains("secret"), "{log}");
     e.store.shutdown().await.unwrap();
 }
 

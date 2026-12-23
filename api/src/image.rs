@@ -3,6 +3,8 @@
 //! An image is imported once, into a read-only, encrypted volume of the image's volume type. The
 //! operator publishes *platform* images that every project can use; a project can import its own.
 
+use std::net::Ipv6Addr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::Name;
@@ -68,28 +70,48 @@ pub struct ImageSource {
     pub checksum: Checksum,
 }
 
+/// The host of `url`, an https one, and the port if it names one: what follows the last colon that is
+/// not an IPv6 literal's own.
+fn host_and_port(url: &str) -> Option<(&str, Option<&str>)> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    Some(match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, Some(port)),
+        _ => (authority, None),
+    })
+}
+
 /// Whether `url` is an absolute https URL with a host, and nothing that would be a secret
 /// (credentials) or that a server never sees (a fragment). The node parses it again and checks
 /// where it leads.
 pub fn valid_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    let Some((host, port)) = host_and_port(url) else {
         return false;
     };
     if url.len() > MAX_URL_LEN || !url.bytes().all(|b| b.is_ascii_graphic()) || url.contains('#') {
         return false;
     }
-    let authority = rest.split(['/', '?']).next().unwrap_or_default();
-    let host = match authority.rsplit_once(':') {
-        // An IPv6 literal has colons of its own.
-        Some((h, port)) if !port.contains(']') => {
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-            h
-        }
-        _ => authority,
-    };
-    !host.is_empty() && !authority.contains('@') && !host.contains('%')
+    let number = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    is_host(host) && port.is_none_or(number)
+}
+
+/// Whether `host` is an IPv6 address in brackets, or has only the characters of a name or an IPv4
+/// address: another parser cannot take another part of the URL for the host.
+fn is_host(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix('[') {
+        let address = rest.strip_suffix(']').map(str::parse::<Ipv6Addr>);
+        return matches!(address, Some(Ok(_)));
+    }
+    let of_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
+    !host.is_empty() && host.bytes().all(of_name)
+}
+
+/// Whether `url` can be the address of an identity provider's document: a [`valid_url`] whose host
+/// is alone or with port 443, so that no fetch is aimed at another service (the platform's own API
+/// among them).
+pub fn valid_provider_url(url: &str) -> bool {
+    let port = host_and_port(url).map(|(_, port)| port);
+    valid_url(url) && matches!(port, Some(None | Some("443")))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +286,10 @@ mod tests {
             "https://[2001:db8::1]/x",
             "https://[2001:db8::1]:443/x",
             "https://h",
+            "https://a_bucket.s3.example/x",
+            "https://CLOUD.example./x",
+            "https://[::ffff:192.0.2.1]/x",
+            "https://cloud.example/a:b@c/[x]?u=https://d:1",
         ] {
             assert_eq!(spec(ok).validate(), Ok(()), "{ok}");
         }
@@ -279,6 +305,10 @@ mod tests {
             "https://cloud.example/a b",
             "https://cloud.example:/x",
             "https://cloud.example:ab/x",
+            "https://[2001:db8::1/x",
+            "https://[zzz]/x",
+            "https://2001:db8::1/x",
+            "https://a<b/x",
             "https://[fe80::1%25eth0]/x",
             "https://cloud.example/\u{e9}",
             "HTTPS://cloud.example/x",

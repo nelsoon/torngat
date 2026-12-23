@@ -47,9 +47,9 @@ list beside it; the `spec` is shown whole. Every route that does not ask for a p
 platform answers such a type, or a guest's console (`crates/apiserver/src/answer.rs`; the version has
 nothing to hide): what a route answers is read from its handler's type, so a handler that is not
 declared with one does not compile into the route table, and one that answers a stored object there
-fails a test. A handler makes the view from the stored object at its end (`Show`). A test sends a request to every one of these
-routes, on stored objects with every field set, and holds the answers, the pages and the errors
-against the pinned lists (`answer/tests/mod.rs`): a new route needs its request there.
+fails a test. A handler makes the view from the stored object at its end (`Show`). A test sends a
+request to every one of these routes, on stored objects with every field set, and holds the answers,
+the pages and the errors against the pinned lists (`answer/tests/mod.rs`): a new route needs its request there.
 
 The operator reads where every project's objects are with
 `GET /v1/platform/placement/{instances,volumes,images}` (`crates/apiserver/src/placement.rs`; permission
@@ -86,6 +86,14 @@ only by a create that made something. What `creates::parts` makes stays at least
 store's limits, room for quotas. An operation holds its project's uid: a create's from the project it was made in; a
 delete's read after the instance, whose revision then proves it. The scheduler makes volumes in a project on the
 condition of their owner's record, not of the project.
+
+**What names a volume type** (an instance's boot disk, a volume, an image, also one of the platform). The create reads the
+type and is made on the condition that its record is still at that revision; when only the record changed, it reads the type
+again (`creates::make`). The delete of a type (`delete_type_then`, `crates/apiserver/src/storage.rs`) marks it with
+`metadata.delete_time`, reads the instances, the images and then the volumes, and deletes it, or takes the mark off when
+one names it. A create made before the mark is so found, and one after it is refused. A delete that finds a mark, left by
+one cut short or set by one that still runs, goes on from it: each ends on the marked revision, so one of them decides.
+Only the API writes a type's record; the controller's passes read it, whether it is marked or not.
 
 ## Components
 
@@ -278,7 +286,11 @@ condition of their owner's record, not of the project.
   (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only in the last health of an offline node's role), a
   pinned lowercase `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each
   read (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
-  `status.role_removals`, never stores it and never takes it from input. `compute` is `removing` while its removal
+  `status.role_removals`, never stores it and never takes it from input. A page of nodes reads what the server keeps
+  apart from their records (the removals of `compute`, the boot checks, the identities) together (#160,
+  `crates/apiserver/src/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
+  to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
+  it); each record is linearizable, the kinds and the nodes are not one view. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
   is `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while
   its kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held`
@@ -923,6 +935,22 @@ instance's link cleared (one transaction).
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
+- An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
+  recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`; nobody signs in with one yet. In the
+  keyspace `iam`:
+
+  | Key | Holds |
+  |---|---|
+  | `orgs/<org>/providers/<name>` | the provider |
+  | `gone/orgs/<org>/providers/<name>` | that a provider of this name was deleted (its uid if its record could be read, when): the name is never used again |
+  | `orgs/<org>/providerchange` | when the organization last recorded or deleted a provider |
+
+  A create or a delete writes the last one on the condition that it is as read, in one transaction with the
+  record: they come one after the other, at most one a minute. A create takes no request id, as a project's
+  does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is,
+  which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
+  `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
+  (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
@@ -1967,6 +1995,8 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
+| `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
+| `iam/platform/` | read, write | read, for the gate's decisions (#556) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |

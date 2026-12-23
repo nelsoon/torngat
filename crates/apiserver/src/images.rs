@@ -48,7 +48,6 @@ async fn create(
     input.spec.validate()?;
     image_volume(&n)?;
     staging_volume(&n)?;
-    crate::storage::require_type(st, &input.spec.volume_type).await?;
     let within = project.map(Authorized::within).transpose()?;
     IMAGES.create(st, within, n, Uuid::now_v7(), input).await
 }

@@ -23,14 +23,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use torngat_api::Scope;
 use torngat_api::iam::{Node, NotApplied};
+use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
 use torngat_iam::{Facts, NodeFacts, Owner, Provider, StoredBinding, Who};
 use torngat_seam::Seam;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
-use uuid::Uuid;
 
 use crate::ApiError;
 use crate::handlers::{last_segment, store_key};
+use crate::identity_providers::whole_record;
 use crate::tenancy::{read_state, record_key, state_key};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
@@ -299,13 +300,13 @@ impl Plan {
             });
         }
         for (key, v) in rows.next().unwrap_or_default() {
-            match object(&v.value) {
-                Some(ProviderRecord { metadata, spec }) if !metadata.uid.is_nil() => {
-                    let (uid, disabled) = (metadata.uid, spec.disabled);
-                    found.facts.providers.push(Provider { uid, disabled });
-                }
-                _ => return Err(key),
-            }
+            let root = found.nodes.first();
+            let read = root.and_then(|n| whole_record(&n.of, last_segment(&key), &v.value));
+            let Some(IdentityProvider { metadata, spec, .. }) = read else {
+                return Err(key);
+            };
+            let (uid, disabled) = (metadata.uid, spec.disabled);
+            found.facts.providers.push(Provider { uid, disabled });
         }
         Ok(found)
     }
@@ -331,24 +332,6 @@ fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
 #[serde(deny_unknown_fields)]
 struct PlatformState {
     v: u32,
-}
-
-/// What a decision needs of an identity provider's record: a record that does not say both refuses.
-/// The type of the whole record comes with the routes that write it (#557).
-#[derive(Deserialize)]
-struct ProviderRecord {
-    metadata: ProviderMeta,
-    spec: ProviderSpec,
-}
-
-#[derive(Deserialize)]
-struct ProviderMeta {
-    uid: Uuid,
-}
-
-#[derive(Deserialize)]
-struct ProviderSpec {
-    disabled: bool,
 }
 
 /// A stored value that is a JSON object: serde alone reads an array too, as the fields in order.

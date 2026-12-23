@@ -89,6 +89,21 @@ of its reads, lists, creates and changes:
   Otherwise it is ended with `408 DEADLINE_EXCEEDED`, and nothing was done. Before, there was no limit.
 - **Scripts that send more than 128 requests at once with one key** must send fewer, or try again after a `429`.
 
+## A volume type that an instance waits for is not deleted
+
+- Deleting a volume type is refused with `400 FAILED_PRECONDITION` while an instance names it for its boot disk, also one
+  whose volume is not made yet because its image is still being imported. The message names one such instance. Before, the
+  type could be deleted then, and the instance stayed without a boot disk.
+- An instance, a volume or an image created while its volume type is being deleted is either found by the delete, which is
+  then refused, or refused itself. If creates answer `volume type ... is being deleted` and that does not end, the delete
+  was cut short: [send it again](storage.md#pools-and-volume-types). `torngat volume-type list` shows such a type as
+  `deleting`. A create sent again with its `request_id` still answers what the first one made.
+- A create can answer `409 ABORTED` with `the volume type kept changing: retry` when its volume type is changed again and
+  again meanwhile. Nothing was made.
+- Creating something in a project that does not exist, with a volume type that does not exist either, now answers
+  `404 NOT_FOUND` for the project; before, `400 INVALID_ARGUMENT` for the type.
+- Update all controllers before you delete a volume type: a controller of the earlier version does not look at this.
+
 ## Nothing is created in a project that does not exist (breaking)
 
 - Listing the instances, volumes, images or networks of a project that does not exist answers `404 NOT_FOUND`, naming
@@ -171,6 +186,13 @@ of its reads, lists, creates and changes:
 - **An `ORG` named `default`, `platform`, `system` or `torngat` cannot be made**: these names are reserved. If you use one,
   move to another name: see [After an update](organizations.md#after-an-update).
 - Nothing can be deleted yet, and there are no folders yet.
+
+## An organization's identity providers can be recorded
+
+- The API records the OpenID Connect providers of an organization, at `/v1/orgs/{org}/identityProviders`.
+  **Nobody can sign in with one yet**: the administrator's key is still the only way in.
+- An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
+  one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
 
 ## The log names the administrator key that changed a node
 

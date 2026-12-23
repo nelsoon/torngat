@@ -844,11 +844,13 @@ pub const DRAIN_IDLE: Duration = Duration::from_secs(2);
 pub const DRAIN_TIME: Duration = Duration::from_secs(30);
 
 /// Reads and drops the body of a request answered without it (sent to the leader, told that there
-/// is none, or held back for want of a place), after the answer: the answer was given before the
+/// is none, held back for want of a place, or refused by the permission step), after the answer: the answer was given before the
 /// body was read, and a client that is still sending it would otherwise have its connection reset
 /// under it (the unread bytes make the close a reset), and lose the answer with it. Bounded: [`DRAIN_MAX`] bytes, a pause of
 /// [`DRAIN_IDLE`], [`DRAIN_TIME`] in all; past any bound the connection is closed as before.
-/// Only for a caller whose key matched: a caller refused gets its connection closed at once.
+/// Only for a caller whose key matched when the request came: one refused by that first check gets
+/// its connection closed at once. A key removed between it and the decision is refused `401` by the
+/// second check, and the body is dropped here all the same.
 fn drain(body: axum::body::Body) {
     use futures_util::StreamExt;
     tokio::spawn(async move {
