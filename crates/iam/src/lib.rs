@@ -2,19 +2,27 @@
 //! [`Scope`]), and who decides ([`Evaluator`]). No I/O: the API's gate gives everything a decision
 //! is made from.
 //!
-//! In this version there is one kind of principal, the administrator's key, and one evaluator,
-//! [`AllowEvery`]. Roles and bindings come with their own evaluator, behind the same trait.
+//! In this version there is one kind of principal, the administrator's key, and the gate's one
+//! evaluator is [`AllowEvery`]. The roles ([`Catalogue`]) and what decides with them ([`decide`])
+//! are here, and nothing calls them yet.
 
 #![forbid(unsafe_code)]
 
+mod decide;
 mod permission;
+mod role;
 
 use std::fmt;
 
 use torngat_api::Name;
 use torngat_pki::admin::AdminFingerprint;
 
+pub use decide::{
+    By, Facts, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, Undecided, User, Who,
+    damaged, decide, may_give, standing,
+};
 pub use permission::Permission;
+pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 
 /// Who makes a request, once authenticated. A new kind of caller is a new variant: every `match`
 /// on it then has to say what that caller may be.

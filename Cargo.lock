@@ -3529,8 +3529,10 @@ name = "torngat-iam"
 version = "2026.1.0"
 dependencies = [
  "thiserror 2.0.21",
+ "time",
  "torngat-api",
  "torngat-pki",
+ "uuid",
 ]
 
 [[package]]

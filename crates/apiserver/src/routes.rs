@@ -1207,6 +1207,13 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use std::collections::BTreeMap;
 
+    use serde_json::json;
+    use torngat_api::iam::RoleName;
+    use torngat_api::tenancy::{State, StateKey};
+    use torngat_iam::{
+        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, User, Who, decide,
+    };
+
     use super::*;
 
     /// Every route is added with its group, and so has a credential and a place where it is
@@ -1623,6 +1630,254 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
         let mut known: Vec<_> = KNOWN.lines().collect();
         known.sort_unstable();
         assert_eq!(found, known);
+    }
+
+    /// Who is allowed `permission` on a node of `scope`, by one grant of each role on that very
+    /// node: the names of the roles, or that only the administrator's key is.
+    fn who_may(scope: ScopeFrom, permission: Permission) -> String {
+        let (home, own) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let organization = json!({"kind": "organization", "org": "o"});
+        let folder = json!({"kind": "folder", "org": "o", "folder": "f"});
+        let project = json!({"kind": "project", "org": "o", "project": "p"});
+        let (on, chain) = match scope {
+            ScopeFrom::Platform => (Scope::Platform, vec![(json!({"kind": "platform"}), None)]),
+            ScopeFrom::Organization => (
+                Scope::Organization { org: "o" },
+                vec![(organization, Some(home))],
+            ),
+            ScopeFrom::Folder => (
+                Scope::Folder {
+                    org: "o",
+                    folder: "f",
+                },
+                vec![(organization, Some(home)), (folder, Some(own))],
+            ),
+            ScopeFrom::Project => (
+                Scope::Project {
+                    org: "o",
+                    project: "p",
+                },
+                vec![(organization, Some(home)), (project, Some(own))],
+            ),
+            // It says nothing of where the operation is: nothing can be read for it.
+            ScopeFrom::Operation => (Scope::Operation { id: "1" }, vec![]),
+        };
+        let facts = |role: &RoleName| {
+            let mut chain: Vec<_> = chain
+                .iter()
+                .map(|(node, uid)| NodeFacts {
+                    node: serde_json::from_value(node.clone()).unwrap(),
+                    parent: None,
+                    state: uid.map(|uid| StateKey {
+                        uid,
+                        state: State::Active,
+                    }),
+                    bindings: Vec::new(),
+                })
+                .collect();
+            if let Some(on) = chain.last_mut() {
+                let binding = json!({
+                    "metadata": {
+                        "uid": own,
+                        "node": on.node,
+                        "node_uid": on.state.map(|s| s.uid),
+                        "create_time": "2026-12-14T10:00:00Z",
+                        "created_by": "laptop",
+                        "origin": "direct",
+                    },
+                    "spec": {
+                        "role": role,
+                        "principal": {
+                            "kind": "user", "provider": "corp", "provider_uid": own, "id": "ann",
+                        },
+                    },
+                });
+                on.bindings.push(StoredBinding {
+                    id: own.to_string(),
+                    binding: Some(serde_json::from_value(binding).unwrap()),
+                });
+            }
+            let providers = vec![Provider {
+                uid: own,
+                disabled: false,
+            }];
+            Facts { chain, providers }
+        };
+        let ann = Who::User(User {
+            owner: match scope {
+                ScopeFrom::Platform => Owner::Platform,
+                _ => Owner::Organization(home),
+            },
+            provider_uid: own,
+            id: "ann".to_owned(),
+            groups: Vec::new(),
+        });
+        let catalogue = Catalogue::predefined();
+        let mut may = Vec::new();
+        for role in catalogue.roles() {
+            let decided = decide(&catalogue, &facts(&role.name), &ann, permission, on);
+            if let Outcome::Allow { .. } = decided.unwrap() {
+                may.push(role.name.as_str());
+            }
+        }
+        if may.is_empty() {
+            return "the administrator's key only".to_owned();
+        }
+        may.join(", ")
+    }
+
+    /// Who may call each route, one line a route, a custom method's with its suffix. The roles
+    /// decide nothing yet: until the gate asks them, the administrator's key alone calls every
+    /// route, and it always may. A route added has no line until someone has decided who may call
+    /// it.
+    ///
+    /// An operation is the key's alone until its path says which project it is of.
+    #[test]
+    fn the_route_role_matrix_known_answer() {
+        const KNOWN: &str = "\
+GET /v1/platform/organizations: platform.viewer, platform.admin
+POST /v1/platform/organizations: platform.admin
+GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
+GET /v1/orgs/{org}: viewer, editor, admin, auditor
+PATCH /v1/orgs/{org}: admin
+GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
+POST /v1/orgs/{org}/projects: editor, admin
+GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
+PATCH /v1/orgs/{org}/projects/{project}: admin
+GET /v1/orgs/{org}/projects/{project}/instances: viewer, editor, admin
+POST /v1/orgs/{org}/projects/{project}/instances: editor, admin
+GET /v1/orgs/{org}/projects/{project}/instances/{instance}: viewer, editor, admin
+PATCH /v1/orgs/{org}/projects/{project}/instances/{instance}: editor, admin
+DELETE /v1/orgs/{org}/projects/{project}/instances/{instance}: editor, admin
+GET /v1/orgs/{org}/projects/{project}/instances/{instance}/console: editor, admin
+GET /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput: editor, admin
+GET /v1/orgs/{org}/projects/{project}/images: viewer, editor, admin
+POST /v1/orgs/{org}/projects/{project}/images: editor, admin
+GET /v1/orgs/{org}/projects/{project}/images/{image}: viewer, editor, admin
+PATCH /v1/orgs/{org}/projects/{project}/images/{image}: editor, admin
+DELETE /v1/orgs/{org}/projects/{project}/images/{image}: editor, admin
+GET /v1/orgs/{org}/projects/{project}/images/{image}/upload: editor, admin
+PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}: editor, admin
+POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish: editor, admin
+GET /v1/orgs/{org}/projects/{project}/volumes: viewer, editor, admin
+POST /v1/orgs/{org}/projects/{project}/volumes: editor, admin
+GET /v1/orgs/{org}/projects/{project}/volumes/{volume}: viewer, editor, admin
+PATCH /v1/orgs/{org}/projects/{project}/volumes/{volume}: editor, admin
+DELETE /v1/orgs/{org}/projects/{project}/volumes/{volume}: editor, admin
+GET /v1/orgs/{org}/projects/{project}/networks: viewer, editor, admin
+POST /v1/orgs/{org}/projects/{project}/networks: editor, admin
+GET /v1/orgs/{org}/projects/{project}/networks/{network}: viewer, editor, admin
+PATCH /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
+DELETE /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
+GET /v1/version: any authenticated caller
+GET /v1/operations/{id}: the administrator's key only
+GET /v1/platform/nodes: platform.viewer, platform.admin
+GET /v1/platform/nodes/{node}: platform.viewer, platform.admin
+PATCH /v1/platform/nodes/{node}: platform.admin
+DELETE /v1/platform/nodes/{node}: platform.admin
+POST /v1/platform/nodes/{node}: platform.admin
+POST /v1/platform/nodes/{node}:withdrawForce: platform.admin
+POST /v1/platform/nodes/{node}:forceRemoveRole: platform.admin
+GET /v1/platform/members: platform.viewer, platform.admin
+POST /v1/platform/members/{node}: platform.admin
+POST /v1/platform/members/{node}:forget: the administrator's key only
+GET /v1/platform/roleRemovals: platform.viewer, platform.admin
+GET /v1/platform/joinTokens: platform.admin
+POST /v1/platform/joinTokens: platform.admin
+GET /v1/platform/joinTokens/{id}: platform.admin
+DELETE /v1/platform/joinTokens/{id}: platform.admin
+GET /v1/platform/nodeRegistrations: platform.admin
+POST /v1/platform/nodeRegistrations: platform.admin
+GET /v1/platform/nodeRegistrations/{node}: platform.admin
+DELETE /v1/platform/nodeRegistrations/{node}: platform.admin
+GET /v1/platform/settings/tpm: platform.admin
+PUT /v1/platform/settings/tpm: platform.admin
+GET /v1/platform/settings/level: platform.admin
+PUT /v1/platform/settings/level: platform.admin
+GET /v1/platform/settings/boot: platform.admin
+PUT /v1/platform/settings/boot: platform.admin
+GET /v1/platform/settings/nodestreams: platform.admin
+PUT /v1/platform/settings/nodestreams: platform.admin
+GET /v1/platform/settings/newnodes: platform.admin
+PUT /v1/platform/settings/newnodes: platform.admin
+GET /v1/platform/settings/nodewrites: platform.admin
+PUT /v1/platform/settings/nodewrites: platform.admin
+GET /v1/platform/settings/images: platform.admin
+PUT /v1/platform/settings/images: platform.admin
+GET /v1/platform/backup: the administrator's key only
+GET /v1/platform/adminKeys: the administrator's key only
+POST /v1/platform/adminKeys: the administrator's key only
+DELETE /v1/platform/adminKeys/{name}: the administrator's key only
+GET /v1/platform/storagePools: platform.viewer, platform.admin
+POST /v1/platform/storagePools: platform.admin
+GET /v1/platform/storagePools/{pool}: platform.viewer, platform.admin
+PATCH /v1/platform/storagePools/{pool}: platform.admin
+DELETE /v1/platform/storagePools/{pool}: platform.admin
+GET /v1/platform/volumeTypes: platform.viewer, platform.admin
+POST /v1/platform/volumeTypes: platform.admin
+GET /v1/platform/volumeTypes/{type}: platform.viewer, platform.admin
+PATCH /v1/platform/volumeTypes/{type}: platform.admin
+DELETE /v1/platform/volumeTypes/{type}: platform.admin
+GET /v1/platform/hostNetworks: platform.viewer, platform.admin
+POST /v1/platform/hostNetworks: platform.admin
+GET /v1/platform/hostNetworks/{network}: platform.viewer, platform.admin
+PATCH /v1/platform/hostNetworks/{network}: platform.admin
+DELETE /v1/platform/hostNetworks/{network}: platform.admin
+GET /v1/platform/providerNetworks: platform.viewer, platform.admin
+POST /v1/platform/providerNetworks: platform.admin
+GET /v1/platform/providerNetworks/{network}: platform.viewer, platform.admin
+PATCH /v1/platform/providerNetworks/{network}: platform.admin
+DELETE /v1/platform/providerNetworks/{network}: platform.admin
+GET /v1/platform/images: platform.viewer, platform.admin
+POST /v1/platform/images: platform.admin
+GET /v1/platform/images/{image}: platform.viewer, platform.admin
+PATCH /v1/platform/images/{image}: platform.admin
+DELETE /v1/platform/images/{image}: platform.admin
+GET /v1/platform/images/{image}/upload: platform.admin
+PUT /v1/platform/images/{image}/upload/parts/{part}: platform.admin
+POST /v1/platform/images/{image}/upload:finish: platform.admin
+";
+        let mut found = Vec::new();
+        for r in table().routes() {
+            let (verb, path) = (r.verb.method(), r.path);
+            match r.access {
+                Access::AnyCaller => found.push(format!("{verb} {path}: any authenticated caller")),
+                Access::Needs(needs) => {
+                    let may = who_may(needs.scope, needs.permission);
+                    found.push(format!("{verb} {path}: {may}"));
+                    for (suffix, permission) in needs.methods {
+                        let may = who_may(needs.scope, *permission);
+                        found.push(format!("{verb} {path}{suffix}: {may}"));
+                    }
+                }
+            }
+        }
+        found.sort();
+        let mut known: Vec<_> = KNOWN.lines().collect();
+        known.sort_unstable();
+        assert_eq!(found, known);
+    }
+
+    /// `platform.viewer` holds what lists or gets on the platform outside the security settings,
+    /// keys and tokens and the backup: all of it, and nothing else.
+    #[test]
+    fn the_platform_viewer_rule_holds_both_ways() {
+        let catalogue = Catalogue::predefined();
+        let viewer = RoleName::new("platform.viewer").unwrap();
+        let held = &catalogue.role(&viewer).unwrap().permissions;
+        let mut by_rule = std::collections::BTreeSet::new();
+        for r in table().routes() {
+            let Access::Needs(needs) = r.access else {
+                continue;
+            };
+            let name = needs.permission.name();
+            let reads = name.ends_with(".get") || name.ends_with(".list");
+            let guarded = matches!(r.group, Group::Security | Group::Backup);
+            if needs.scope == ScopeFrom::Platform && reads && !guarded {
+                by_rule.insert(needs.permission);
+            }
+        }
+        assert_eq!(*held, by_rule);
     }
 
     /// Where a request is served: here when this controller leads or the route is the version;
