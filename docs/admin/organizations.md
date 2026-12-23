@@ -62,8 +62,8 @@ torngat org delete acme
   first, from the inside out. A project's delete never deletes a volume.
 - A refused delete changes nothing, and does not disturb what runs in the project.
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
-  that were sent) and its operations. With an organization goes the record of its own request id. Backups made before
-  still hold them.
+  that were sent) and its operations. With an organization go the record of its own request id and its identity providers,
+  which do not hold its delete back. Backups made before still hold them.
 - There is no way back, but for a [restore](backup.md). `torngat org delete` therefore asks you to type the organization's
   name again: that name can never be used again. In a script, give it with
   `--confirm acme`.

@@ -66,7 +66,8 @@ object. Else it ends the object first and cleans up after, each step one write o
 the state key's revision: *mark* (`deleting`); read again what is in the object, which can only get less while the mark
 stands; *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
 state key with it (a project) or `gone` for ever (an organization). Only then what it left is removed: an
-organization's own request record, then the rows of `LEFT` (request records, operations) in pages of one transaction,
+organization's own request record, all that `iam` holds of it (its identity providers, which do not keep it from being
+deleted, and role bindings), then the rows of `LEFT` (request records, operations), in pages of one transaction,
 each on the condition that its owner is gone (no project has the name; the organization's state key is `gone` as read). A delete cut short is sent again by its caller and goes on; a create of a
 project clears first what a cut delete left, so a new project starts with nothing. What is in a project is what is
 under its path in `compute`, `images`, `storage` and `network`: a new keyspace must be listed there, or a test fails.

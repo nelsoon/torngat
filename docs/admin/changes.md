@@ -38,7 +38,7 @@ node; without them no update can be made.
 - The name of a deleted project can be used again; the name of a deleted organization never:
   `torngat org delete` asks you to type it, or takes it with `--confirm`.
 - What the platform kept of the creates made in a project (request ids with what was sent) and its operations go with
-  the project. Backups made before still hold them.
+  the project, and an organization's identity providers with it. Backups made before still hold them.
 - The create of a volume sent again after the volume was deleted always answers `404 NOT_FOUND`. Before, it could make the
   volume again, empty and never usable, if the first create had been cut short.
 

@@ -1368,6 +1368,69 @@ async fn an_organization_with_a_project_is_not_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Identity providers do not keep an organization from being deleted. All that `iam` holds of it
+/// goes with it, whether it decodes or not: its providers, the names of deleted ones, the role
+/// bindings on it and on its projects; nothing of another one, and nothing before it is gone. An
+/// organization made next, under another name, has none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_organization_leaves_nothing_in_iam() {
+    let e = Env::with_project().await;
+    let in_iam = async || {
+        let all = Prefix::new("iam", []).unwrap();
+        let rows = e.store.list(&all, None, 1000).await.unwrap();
+        let row = |(k, v): (Key, torngat_store::Versioned)| (k.as_str().to_owned(), v.revision);
+        rows.into_iter().map(row).collect::<Vec<_>>()
+    };
+    let keys = async || {
+        let rows = in_iam().await.into_iter();
+        rows.map(|(k, _)| k).collect::<Vec<_>>()
+    };
+    let put = async |path: &str| {
+        let segs: Vec<_> = path.split('/').collect();
+        e.put("iam", &segs, &json!([])).await;
+    };
+    let others = [
+        "gone/orgs/acme-2/providers/corp",
+        "orgs/acme-2/providers/corp",
+        "platform/state",
+    ];
+    for other in others {
+        put(other).await;
+    }
+    let others = others.map(|k| format!("iam/{k}"));
+    let new_in = |org: &str| format!("/v1/orgs/{org}/identityProviders?identity_provider_id=corp");
+    let corp = json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"]}});
+    let (s, v) = e.call("POST", &new_in("acme"), Some(corp.clone())).await;
+    assert_eq!(s, 200, "{v}");
+    put("orgs/acme/bindings/x").await;
+    put("orgs/acme/projects/web/bindings/x").await;
+    // More than one page.
+    for i in 0..20 {
+        put(&format!("gone/orgs/acme/providers/old-{i}")).await;
+    }
+    let before = in_iam().await;
+    // The others', the provider and when it was made, the role bindings, the names.
+    assert_eq!(before.len(), 3 + 2 + 2 + 20, "{before:?}");
+    assert_eq!(e.answer("DELETE", ORG).await.0, 400);
+    e.ok("DELETE", &delete_of(e.web_uid().await)).await;
+    assert_eq!(in_iam().await, before);
+
+    assert_eq!(e.call("DELETE", ORG, None).await, (200, json!({})));
+    assert_eq!(keys().await, others);
+    // Left by a clean-up that was cut.
+    put("orgs/acme/providers/corp").await;
+    put("gone/orgs/acme/providers/old").await;
+    assert_eq!(e.answer("DELETE", ORG).await.0, 404);
+    assert_eq!(keys().await, others);
+
+    e.ok("POST", &NEW_ORG.replace("=acme", "=next")).await;
+    let list = e.call("GET", "/v1/orgs/next/identityProviders", None);
+    assert_eq!(list.await, (200, json!({"items": []})));
+    let (s, v) = e.call("POST", &new_in("next"), Some(corp)).await;
+    assert_eq!(s, 200, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// The name of a deleted organization is never given again, whatever is sent: its `gone` state
 /// stays as its delete wrote it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

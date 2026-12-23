@@ -9,8 +9,9 @@
 //! 3. **put back** when something came between: the object is active again, and the answer names
 //!    what remains; or **end**, on the mark's revision: the object is gone, and a project's name free. An
 //!    organization's state key says `gone` for ever, so its name never is;
-//! 4. **clear**: what no longer belongs to anyone (request records, operations) is removed, in
-//!    pages. Nothing is removed before the end, so an object put back has everything it had.
+//! 4. **clear**: what no longer belongs to anyone (request records, operations, an organization's
+//!    identity providers and role bindings) is removed, in pages. Nothing is removed before the
+//!    end, so an object put back has everything it had.
 //!
 //! A delete cut between two steps is sent again: one left `deleting` goes on from step 2; where the
 //! object is gone, the clear goes on. A create of a project clears first too
@@ -24,7 +25,7 @@ use serde::Deserialize;
 use tokio::time::Instant;
 use torngat_api::operation::Operation as LongRunning;
 use torngat_api::tenancy::{State as Life, StateKey};
-use torngat_api::{Etag, Scope};
+use torngat_api::{Etag, Name, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
@@ -52,6 +53,19 @@ const LEFT: [(&str, &str); 3] = [
     ("ops", OPERATIONS),
 ];
 const OPERATIONS: &str = "operations";
+
+/// All that `iam` holds of the organization `org`, each with what is there before the object's
+/// path: its identity providers, the role bindings on it and in it, and the names of its deleted
+/// providers. It keeps no organization from being deleted, and goes after it as the rows of
+/// [`LEFT`] do. Written out for the scan of what the serving program touches
+/// (`crates/torngatd/tests/store_sides.rs`).
+fn access_of(org: &Name) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
+    let org = org.as_str();
+    let kept = Prefix::new("iam", ["orgs", org]).map(|p| (p, ""));
+    let gone = Prefix::new("iam", ["gone", "orgs", org]).map(|p| (p, "gone"));
+    let both = [kept, gone].into_iter().collect::<Result<_, _>>();
+    both.map_err(|e| ApiError::Internal(e.to_string()))
+}
 
 /// How long a delete clears, looked at between pages. What is left then goes with the next delete
 /// or create of the name.
@@ -327,11 +341,11 @@ pub(super) async fn clear_before_create(st: &AppState, of: &Scope) -> Result<(),
 
 /// Removes what `of` left, now that it is gone: `gone` is an organization's uid and the revision of
 /// its `gone` state key, `None` for a project. The record with an organization's texts goes first,
-/// then the rows of [`LEFT`]: by key, whether it decodes or not, in pages of one transaction,
-/// before each of which `more` is asked. Each page is of one object ([`owner_of`]), on the
-/// condition that it is gone: a project, that there is none of the name (once there is one, the
-/// page removes nothing), and an organization, that its state key is at `gone`'s revision.
-/// Whether nothing is left to remove.
+/// then the rest of an organization ([`access_of`]), then the rows of [`LEFT`]: by key, whether it
+/// decodes or not, in pages of one transaction, before each of which `more` is asked. Each page is
+/// of one object ([`owner_of`]), on the condition that it is gone: a project, that there is none of
+/// the name (once there is one, the page removes nothing), and an organization, that its state key
+/// is at `gone`'s revision. Whether nothing is left to remove.
 async fn clear(
     st: &AppState,
     of: &Scope,
@@ -341,8 +355,15 @@ async fn clear(
     if let Some((uid, at)) = gone {
         clear_request(st, of, uid, at).await?;
     }
+    let mut left = match of {
+        Scope::Organization { org } => access_of(org)?,
+        _ => Vec::new(),
+    };
     for (keyspace, family) in LEFT {
         let prefix = under(keyspace, [vec![family], of.segments()].concat())?;
+        left.push((prefix, family));
+    }
+    for (prefix, family) in left {
         let mut after = None;
         loop {
             let rows = st
@@ -383,8 +404,9 @@ async fn clear(
     Ok(true)
 }
 
-/// Whose what is stored at `key` is, a row's key: `<keyspace>/<family>/<the object's path>/...`,
-/// with the path of a project, or of an organization for what is directly under it.
+/// Whose what is stored at `key` is, a row's key: `<keyspace>/<family>/<the object's path>/...`
+/// (without the family when it is empty), with the path of a project, or of an organization for
+/// what is directly under it.
 fn owner_of(key: &Key, family: &str) -> Result<Scope, ApiError> {
     let segs: Vec<&str> = key.as_str().split('/').skip(1).collect();
     let segs = segs.strip_prefix(&[family]).unwrap_or(&segs);
@@ -441,12 +463,15 @@ mod tests {
 
     /// Every keyspace that the serving program writes, but the platform's, says what a project's
     /// delete does with it: what is there keeps the project from being deleted, or goes with it
-    /// (`ops`: [`LEFT`]), or is the project itself (`tenancy`). A new one fails here.
+    /// (`ops`: [`LEFT`]), or is the project itself (`tenancy`). What is in `iam` goes with the
+    /// organization ([`access_of`]): a role binding on a project names its uid, so it gives nothing
+    /// in a later one of the name. A new one fails here.
     #[test]
     fn every_serving_keyspace_says_whether_it_holds_project_content() {
         let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();
         let written: BTreeSet<_> = written.filter(|k| !k.starts_with("platform/")).collect();
-        let known = PROJECT_KEYSPACES.into_iter().chain(["ops", "tenancy"]);
+        let others = ["iam/gone/orgs", "iam/orgs", "ops", "tenancy"];
+        let known = PROJECT_KEYSPACES.into_iter().chain(others);
         assert_eq!(written, known.collect());
     }
 }
