@@ -27,7 +27,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use torngat_api::Scope;
 use torngat_api::tenancy::State as Life;
-use torngat_iam::{Evaluator, Outcome, Permission, Principal};
+use torngat_iam::{Evaluator, Outcome, Permission, Principal, Who};
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
@@ -664,6 +664,19 @@ async fn decide(
     later: bool,
 ) -> Result<Option<Authorized>, ApiError> {
     let who = evaluator.who(&caller.principal);
+    let denied = |roles| {
+        state.places.denied(&caller.principal);
+        ApiError::PermissionDenied {
+            permission,
+            resource: on.scope().to_string(),
+            roles,
+        }
+    };
+    // What a decision about a service account needs is not read yet (#558): it is refused, not told
+    // to try again.
+    if matches!(who, Who::Account(_)) {
+        return Err(denied(Vec::new()));
+    }
     let checked = caller.checked.as_ref();
     let read = match on {
         On::Node(on) => {
@@ -690,14 +703,7 @@ async fn decide(
                 evaluator: evaluator.clone(),
             }))
         }
-        Ok(Outcome::Deny { held_by }) => {
-            state.places.denied(&caller.principal);
-            Err(ApiError::PermissionDenied {
-                permission,
-                resource: scope.to_string(),
-                roles: held_by,
-            })
-        }
+        Ok(Outcome::Deny { held_by }) => Err(denied(held_by)),
         Err(e) => {
             tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
             Err(ApiError::PermissionUnchecked)
@@ -716,6 +722,19 @@ pub struct Authorized {
 }
 
 impl Authorized {
+    /// What the handler of a request of `principal` gets, no node read, the roles to decide.
+    #[cfg(test)]
+    pub(crate) fn of(principal: Principal) -> Self {
+        Self {
+            caller: Caller {
+                principal,
+                checked: None,
+            },
+            nodes: Vec::new(),
+            evaluator: Arc::new(torngat_iam::Roles::default()),
+        }
+    }
+
     fn node(&self) -> Result<&NodeRead, ApiError> {
         let node = self.nodes.last();
         node.ok_or_else(|| ApiError::Internal("no organization or project was read".into()))

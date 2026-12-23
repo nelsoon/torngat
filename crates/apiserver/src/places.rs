@@ -20,12 +20,13 @@
 //! [`crate::AppState`], nothing is stored, a new leader starts at zero.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use torngat_api::Name;
 use torngat_iam::Principal;
 use torngat_pki::admin::AdminFingerprint;
+use uuid::Uuid;
 
 use crate::{ApiError, Listener};
 
@@ -63,6 +64,32 @@ impl Default for Bounds {
     }
 }
 
+/// Whose requests are counted together. Two accounts of one name are two, as are two keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Caller {
+    Key(AdminFingerprint),
+    /// A service account, whichever of its keys it came with.
+    Account(Uuid),
+}
+
+impl From<&Principal> for Caller {
+    fn from(principal: &Principal) -> Self {
+        match principal {
+            Principal::AdminKey { fingerprint, .. } => Self::Key(*fingerprint),
+            Principal::ServiceAccount { account, .. } => Self::Account(account.uid),
+        }
+    }
+}
+
+impl fmt::Display for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key(fingerprint) => fingerprint.fmt(f),
+            Self::Account(uid) => uid.fmt(f),
+        }
+    }
+}
+
 /// The part of the places one is taken from, and goes back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -89,7 +116,7 @@ struct State {
     platform: u32,
     /// Requests from the network being served, per principal: none at zero, so never more entries
     /// than places.
-    by_key: HashMap<AdminFingerprint, u32>,
+    by_key: HashMap<Caller, u32>,
     minute: Minute,
     /// The requests refused since the last line for want of a permission: not one line each.
     denied: Refused,
@@ -129,23 +156,23 @@ struct Refused {
     in_all: u64,
     /// Those of each principal: at most as many principals as there are places, further ones are in
     /// the count above alone.
-    of_each: HashMap<AdminFingerprint, (Name, u64)>,
+    of_each: HashMap<Caller, (String, u64)>,
 }
 
 impl Refused {
     /// One more refusal of `principal`.
     fn add(&mut self, bounds: &Bounds, principal: &Principal) {
         self.in_all += 1;
-        let key = principal.fingerprint();
+        let key = Caller::from(principal);
         if let Some((_, n)) = self.of_each.get_mut(&key) {
             *n += 1;
         } else if self.of_each.len() < bounds.total as usize {
-            self.of_each.insert(key, (principal.name().clone(), 1));
+            self.of_each.insert(key, (principal.name().to_string(), 1));
         }
     }
 
-    /// The three principals refused most, the most first: label, fingerprint, refusals.
-    fn most(self) -> Vec<(Name, AdminFingerprint, u64)> {
+    /// The three principals refused most, the most first: label, who, refusals.
+    fn most(self) -> Vec<(String, Caller, u64)> {
         let each = self.of_each.into_iter();
         let mut most: Vec<_> = each.map(|(key, (name, n))| (name, key, n)).collect();
         most.sort_by_key(|(_, key, n)| (std::cmp::Reverse(*n), *key));
@@ -155,7 +182,7 @@ impl Refused {
 }
 
 /// [`Refused::most`] for the log.
-fn in_words(most: &[(Name, AdminFingerprint, u64)]) -> String {
+fn in_words(most: &[(String, Caller, u64)]) -> String {
     let each = most
         .iter()
         .map(|(name, key, n)| format!("{name} ({key}): {n}"));
@@ -169,14 +196,16 @@ struct Summary {
     peak_of_one: u32,
     busy: u64,
     over_own: u64,
-    /// The three principals refused most, the most first: label, fingerprint, refusals.
-    most_refused: Vec<(Name, AdminFingerprint, u64)>,
+    /// The three principals refused most, the most first: label, who, refusals.
+    most_refused: Vec<(String, Caller, u64)>,
 }
 
 /// Whether `principal` runs the platform, and so may take the places of [`PLATFORM_RESERVE`].
 fn runs_the_platform(principal: &Principal) -> bool {
     match principal {
         Principal::AdminKey { .. } => true,
+        // The platform's own too, until it has any (#558).
+        Principal::ServiceAccount { .. } => false,
     }
 }
 
@@ -221,7 +250,7 @@ impl Places {
         principal: &Principal,
         platform: bool,
     ) -> Result<Held, ApiError> {
-        let key = principal.fingerprint();
+        let key = Caller::from(principal);
         let bounds = &self.0.bounds;
         let mut st = self.lock();
         let counted = (from == Listener::Network).then_some(key);
@@ -329,7 +358,7 @@ pub struct Held {
     places: Places,
     part: Part,
     /// The principal it is counted for, if it came from the network.
-    counted: Option<AdminFingerprint>,
+    counted: Option<Caller>,
 }
 
 impl Drop for Held {
