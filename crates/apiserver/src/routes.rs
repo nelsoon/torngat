@@ -535,6 +535,7 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     const NETWORKS: &str = "/v1/orgs/{org}/projects/{project}/networks";
     const NETWORK: &str = "/v1/orgs/{org}/projects/{project}/networks/{network}";
     const ORGANIZATIONS: &str = "/v1/platform/organizations";
+    const PLATFORM_ORGANIZATION: &str = "/v1/platform/organizations/{org}";
     const ORGANIZATION: &str = "/v1/orgs/{org}";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
@@ -1169,10 +1170,17 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        "/v1/platform/organizations/{org}",
+        PLATFORM_ORGANIZATION,
         Reads,
         platform(PlatformOrganizationsGet),
         tenancy::get_organization,
+    )
+    .add(
+        Delete,
+        PLATFORM_ORGANIZATION,
+        Writes,
+        platform(PlatformOrganizationsDelete),
+        tenancy::delete_organization,
     )
     .add(
         Get,
@@ -1250,6 +1258,13 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         Writes,
         project(TenancyProjectsUpdate),
         tenancy::update_project,
+    )
+    .add(
+        Delete,
+        PROJECT,
+        Writes,
+        project(TenancyProjectsDelete),
+        tenancy::delete_project,
     )
     .add(
         Get,
@@ -1645,6 +1660,7 @@ DELETE /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.del
 GET /v1/platform/organizations platform.organizations.list
 POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
+DELETE /v1/platform/organizations/{org} platform.organizations.delete
 GET /v1/orgs/{org} tenancy.organizations.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
 GET /v1/orgs/{org}/identityProviders iam.providers.list
@@ -1656,6 +1672,7 @@ GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
+DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 GET /v1/version any-caller
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
@@ -1851,6 +1868,7 @@ GET /v1/platform/placement/images platform.placement.list
 GET /v1/platform/organizations: platform.viewer, platform.admin
 POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
+DELETE /v1/platform/organizations/{org}: platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
 GET /v1/orgs/{org}/identityProviders: admin, auditor
@@ -1862,6 +1880,7 @@ GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/projects/{project}: admin
+DELETE /v1/orgs/{org}/projects/{project}: admin
 GET /v1/orgs/{org}/projects/{project}/instances: viewer, editor, admin
 POST /v1/orgs/{org}/projects/{project}/instances: editor, admin
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}: viewer, editor, admin
