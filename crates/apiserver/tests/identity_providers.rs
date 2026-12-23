@@ -614,8 +614,9 @@ async fn a_damaged_time_of_the_last_change_is_now() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A change of the spec names the version it was made from, or an older copy sent late would enable a
-/// provider that was stopped since. The stop itself needs none, but takes back no sign-out.
+/// A change of the spec names the version it was made from, or an older copy sent late would take back
+/// a sign-out, or put an older certificate or client id on a provider that was stopped since, for the
+/// next enable to take. The stop itself needs none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_copy_never_undoes_the_emergency_stop() {
     let e = Env::with_corp().await;
@@ -632,18 +633,24 @@ async fn an_older_copy_never_undoes_the_emergency_stop() {
     stop["disabled"] = json!(true);
     stop["tokens_not_before"] = time(10);
     assert_eq!(e.disable(CORP).await.0, 200);
-    assert_eq!(blind(&stop).await.0, 200);
+    refused(blind(&stop).await);
+    assert_eq!(e.set("tokens_not_before", time(10)).await.0, 200);
     e.a_minute_later().await;
     let stopped = e.stored().await;
     refused(blind(&older).await);
-    for back in [json!(null), time(9)] {
+    for (field, value) in [
+        ("tokens_not_before", json!(null)),
+        ("tokens_not_before", time(9)),
+        ("tokens_not_before", time(11)),
+        ("ca", json!(ca())),
+        ("audiences", json!(["older"])),
+        ("max_token_age_seconds", json!(600)),
+    ] {
         let mut spec = stop.clone();
-        spec["tokens_not_before"] = back;
+        spec[field] = value;
         refused(blind(&spec).await);
     }
     assert_eq!(e.stored().await, stopped);
-    stop["tokens_not_before"] = time(11);
-    assert_eq!(blind(&stop).await.0, 200);
     // The labels alone, and a spec that changes nothing.
     e.ok("PATCH", CORP, Some(json!({"labels": {"a": "b"}})))
         .await;
@@ -757,12 +764,7 @@ async fn a_stop_is_never_held_back() {
     e.put(LAST, "damaged").await;
     let mut want = e.ok("GET", CORP, None).await["spec"].take();
     want["disabled"] = json!(true);
-    // Changes that all write, one of them at the same moment as the stop.
-    let label = async |n: u32| {
-        let body = json!({"labels": {"n": n.to_string()}});
-        e.call("PATCH", CORP, Some(body)).await
-    };
-    let (stop, ..) = tokio::join!(e.disable(CORP), label(1), label(2), label(3), label(4));
+    let stop = e.disable(CORP).await;
     assert_eq!((stop.0, &stop.2["spec"]), (200, &want), "{}", stop.2);
     assert_eq!(e.ok("GET", CORP, None).await["spec"], want);
     let known = json!({"acknowledge_lock_out": true});
@@ -770,6 +772,92 @@ async fn a_stop_is_never_held_back() {
     let etag = json!({"etag": "a"});
     let (code, ..) = e.call("POST", &format!("{CORP}:disable"), Some(etag)).await;
     assert_eq!(code, 400, "a stop names no version");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change made between a stop's reading and its write does not refuse it, and is kept; an enable
+/// in the same place is refused. Nor does somebody who changes the provider again just before each
+/// later look at the organization: a new try takes both as they are then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_during_a_stop_does_not_refuse_it() {
+    let e = Env::with_corp().await;
+    let label = async |n: u32| {
+        let body = json!({"labels": {"n": n.to_string()}});
+        e.ok("PATCH", CORP, Some(body)).await
+    };
+    let organization = Key::new("tenancy", ["state", "organizations", "acme"]).unwrap();
+
+    // Once, after its reading; then again whenever it looks at the organization.
+    let made = std::sync::atomic::AtomicU32::new(0);
+    let changes = async {
+        let (read, go) = e.store.pause_after_next_get(iam(RECORD));
+        read.await.unwrap();
+        let mut held = go;
+        loop {
+            label(1 + made.fetch_add(1, std::sync::atomic::Ordering::SeqCst)).await;
+            let (looks, go) = e.store.pause_next_get(organization.clone());
+            drop(std::mem::replace(&mut held, go));
+            looks.await.unwrap();
+        }
+    };
+    let (code, _, stopped) = tokio::select! {
+        biased;
+        () = changes => unreachable!("they do not end"),
+        stop = e.disable(CORP) => stop,
+    };
+    assert_eq!(code, 200, "{stopped}");
+    assert_eq!(stopped["spec"]["disabled"], json!(true));
+    let made = made.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(made >= 1);
+    assert_eq!(stopped["metadata"]["labels"]["n"], json!(made.to_string()));
+    assert_eq!(
+        e.ok("GET", CORP, None).await["metadata"],
+        stopped["metadata"]
+    );
+
+    e.a_minute_later().await;
+    let etag = e.ok("GET", CORP, None).await["metadata"]["etag"].take();
+    let (read, go) = e.store.pause_after_next_get(iam(RECORD));
+    let (enable, ()) = tokio::join!(e.enable(&etag), async {
+        read.await.unwrap();
+        label(100).await;
+        drop(go);
+    });
+    assert_eq!(enable.0, 409, "{}", enable.2);
+    let now = e.ok("GET", CORP, None).await;
+    assert_eq!(now["spec"]["disabled"], json!(true));
+    assert_eq!(now["metadata"]["labels"]["n"], json!("100"));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A stop with an empty body is one: with a content type, with none, with another. An enable is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_needs_no_body() {
+    let e = Env::with_corp().await;
+    let post = async |action: &str, content_type: Option<&str>, body: &'static str| {
+        let mut req = Request::post(format!("{CORP}:{action}")).extension(testing::admin());
+        if let Some(content_type) = content_type {
+            req = req.header("content-type", content_type);
+        }
+        let resp = e.app.clone().oneshot(req.body(Body::from(body)).unwrap());
+        resp.await.unwrap().status().as_u16()
+    };
+    let disabled = async || e.ok("GET", CORP, None).await["spec"]["disabled"] == true;
+    let form = Some("application/x-www-form-urlencoded");
+    let as_json = Some("application/json");
+    for content_type in [None, as_json, form] {
+        assert!(!disabled().await);
+        assert_eq!(post("disable", content_type, "").await, 200);
+        assert!(disabled().await);
+        assert_eq!(post("enable", content_type, "").await, 400);
+        e.a_minute_later().await;
+        assert_eq!(e.set("disabled", json!(false)).await.0, 200);
+    }
+    // One that says something is read as any other.
+    for (content_type, body) in [(None, "{}"), (form, "{}"), (as_json, "["), (as_json, " ")] {
+        assert_eq!(post("disable", content_type, body).await, 400, "{body}");
+    }
+    assert!(!disabled().await);
     e.store.shutdown().await.unwrap();
 }
 
@@ -788,10 +876,12 @@ async fn a_change_of_the_spec_does_not_change_disabled() {
         for body in [json!({"spec": spec, "etag": etag}), json!({"spec": spec})] {
             let (code, text) = refusal(&e.call("PATCH", CORP, Some(body.clone())).await);
             assert_eq!(code, 400, "{text}");
-            // Without the etag, an enable is refused for that first.
-            if body.get("etag").is_some() || !now {
-                assert!(text.contains(":disable or "), "{text}");
-            }
+            // Without the etag, it is refused for that first.
+            let why = match body.get("etag") {
+                Some(_) => ":disable or ",
+                None => "metadata.etag",
+            };
+            assert!(text.contains(why), "{text}");
         }
         assert_eq!(e.stored().await, before);
         assert_eq!(

@@ -235,8 +235,11 @@ impl IdentityProviderSpec {
     }
 }
 
-/// The body of `POST .../identityProviders/{provider}:disable`, the emergency stop: it changes
-/// `disabled` and nothing else, and names no version, as nothing may hold it back.
+/// The body of `POST .../identityProviders/{provider}:disable`, the emergency stop; none is `{}`. It
+/// changes `disabled` and nothing else, and names no version, so that no other change holds it back:
+/// the server tries it again when one comes between, a bounded number of times, then answers
+/// `ABORTED`. While no controller leads, or the store does not answer, it is not made, or not known to
+/// be: send it again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisableIdentityProvider {

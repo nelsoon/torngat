@@ -769,6 +769,14 @@ async fn a_failed_emergency_stop_says_whether_the_provider_is_stopped() {
         let want = json!({"acknowledge_lock_out": false});
         assert_eq!(*sent.lock().unwrap(), [want], "{status}");
     }
+    // Sent, and the connection closed with no answer.
+    let got = counter();
+    let mute = unanswering(&e, got.clone()).await;
+    let o = e.exec(&["provider", "disable", "acme/corp"], "key", &mute);
+    let o = o.await;
+    assert_eq!((o.code, count(&got)), (1, 1), "{}", o.stdout);
+    let said = "acme/corp is not known to be stopped";
+    assert!(o.stderr.contains(said), "{}", o.stderr);
     let nowhere = nowhere().await;
     let o = e.exec(&["provider", "disable", "acme/corp"], "key", &nowhere);
     let o = o.await;

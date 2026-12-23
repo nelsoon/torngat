@@ -15,6 +15,7 @@
 use std::sync::OnceLock;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Extension, FromRequest, Path, Request, State};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
@@ -221,24 +222,6 @@ fn status_after(
         keys_generation: next,
         keys_time: Some(now),
     })
-}
-
-/// Refuses a change of the spec from `old` to `new` that names no version (`metadata.etag`) and
-/// would undo what stops sign-ins: an older copy, sent late, would enable a provider disabled since,
-/// or take back a sign-out. The emergency stop is no change of the spec ([`set_disabled`]).
-fn needs_no_etag(
-    what: &str,
-    old: &IdentityProviderSpec,
-    new: &IdentityProviderSpec,
-) -> Result<(), ApiError> {
-    // `None` is before any time.
-    if new.disabled && new.tokens_not_before >= old.tokens_not_before {
-        return Ok(());
-    }
-    Err(ApiError::FailedPrecondition(format!(
-        "{what}: a change of the spec needs the metadata.etag that it was read with, unless it \
-         leaves the provider disabled and does not move tokens_not_before back"
-    )))
 }
 
 /// How far ahead of this server's clock a request may set `tokens_not_before`: twice
@@ -505,8 +488,11 @@ async fn update_in(
         if new.tokens_not_before != old.spec.tokens_not_before {
             not_ahead(new.tokens_not_before, now())?;
         }
+        // An older copy, sent late, would take back a sign-out or bring back an older `ca`.
         if !has_etag {
-            needs_no_etag(&what, &old.spec, &new)?;
+            return Err(ApiError::FailedPrecondition(format!(
+                "{what}: a change of the spec needs the metadata.etag that it was read with"
+            )));
         }
         if new.disabled != old.spec.disabled {
             return Err(invalid(format!(
@@ -544,7 +530,7 @@ pub(crate) async fn post_identity_provider(
         // Not asked for until somebody can sign in through a provider (#557 R3-8d2).
         let DisableIdentityProvider {
             acknowledge_lock_out: _,
-        } = body(Json::from_request(req, &st).await)?;
+        } = stop_body(&st, req).await?;
         (provider, None)
     } else if let Some(provider) = path.strip_suffix(ENABLE) {
         let sent: EnableIdentityProvider = body(Json::from_request(req, &st).await)?;
@@ -563,10 +549,22 @@ pub(crate) async fn post_identity_provider(
     in_own_task(async move { set_disabled(&st, &by, within, p, start).await }).await
 }
 
+/// The body of a stop. An empty one, whatever its content type, is `{}`: a stop needs to say nothing.
+async fn stop_body(st: &AppState, req: Request) -> Result<DisableIdentityProvider, ApiError> {
+    let (head, sent) = req.into_parts();
+    let sent = Bytes::from_request(Request::new(sent), st).await;
+    let sent = body(sent.map(Json).map_err(Into::into))?;
+    if sent.is_empty() {
+        return Ok(DisableIdentityProvider::default());
+    }
+    body(Json::from_request(Request::from_parts(head, sent.into()), st).await)
+}
+
 /// Changes `disabled` of the provider `p` and nothing else: enabled if it is still as `start` names
-/// it, else disabled, whatever it is by now. Nothing but its own record is read, and no other field
-/// of it is checked for a stop. A stop always writes, also on a provider that is disabled already:
-/// the new version refuses an enable whose etag was read before it.
+/// it, else disabled, whatever it is by now. Beside the organization's state key, nothing but its own
+/// record is read, and no other field of it is checked for a stop, beyond what makes the record
+/// readable ([`whole_record`]). A stop always writes, also on a provider that is disabled already: the
+/// new version refuses an enable whose etag was read before it.
 async fn set_disabled(
     st: &AppState,
     by: &Principal,
@@ -575,6 +573,7 @@ async fn set_disabled(
     start: Option<Etag>,
 ) -> Result<Json<IdentityProvider>, ApiError> {
     let at = at(&p)?;
+    let mut within = within.put_again();
     let (disabled, change) = match start {
         None => (true, "changed, disabled"),
         Some(_) => (false, "changed, enabled"),
@@ -582,6 +581,9 @@ async fn set_disabled(
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
+            // Each change of a provider moves the organization's state key too: with both as they are
+            // now, only a change made between here and the write fails this try.
+            within = within.afresh(st).await?;
         }
         let cur = at.find(st).await?;
         check_etag(st.cluster, start.as_ref(), &cur)?;
@@ -598,8 +600,7 @@ async fn set_disabled(
         new.metadata.update_time = Some(now());
         new.metadata.etag = None;
         let (key, value) = (at.key.clone(), serde_json::to_vec(&new)?);
-        let within = within.clone().put_again();
-        let done = put_within(st, within, key, value, revision).await?;
+        let done = put_within(st, within.clone(), key, value, revision).await?;
         log_change(by, KIND, &at.path, new.metadata.uid, change, &done);
         match done {
             Ok(revision) => {
@@ -840,8 +841,10 @@ mod race_tests {
                     let input = serde_json::from_value(spec(true)).unwrap();
                     create_in(&st, &by, within, idp(&org), input).await
                 };
+                let mut read = None;
                 if call != "create" {
-                    let _made = create(within.clone()).await.unwrap();
+                    let made = create(within.clone()).await.unwrap();
+                    read = made.0.metadata.etag;
                     // The minute after it is over.
                     let last = last_change_key(&idp(&org).org).unwrap();
                     store.delete(last, Precondition::None).await.unwrap();
@@ -858,6 +861,7 @@ mod race_tests {
                     "update" => {
                         let mut upd = spec(true);
                         upd["spec"]["max_token_age_seconds"] = json!(600);
+                        upd["etag"] = json!(read);
                         let upd = serde_json::from_value(upd).unwrap();
                         update_in(&st, &by, within, idp(&org), upd).await.map(drop)
                     }

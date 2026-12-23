@@ -177,7 +177,9 @@ a project made later under the same name never gets the key of an earlier one. K
   the provider first, which is never refused for this.
 - A provider is stopped with `POST .../identityProviders/{name}:disable` and started again with `:enable`, which must
   carry the `metadata.etag` you read; `torngat provider disable` and `enable` use them. **A `PATCH` that changes `disabled`
-  is refused** (`400`): change scripts that sent one.
+  is refused** (`400`): change scripts that sent one. So is any change of the `spec` without the etag, also while the
+  provider is disabled. Update all controllers before you use the new `torngat`: it cannot stop a provider on an older
+  controller.
 
 ## The log names the administrator key that changed a node
 
