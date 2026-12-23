@@ -191,6 +191,9 @@ A session already open runs on until it closes, even if the key it was opened wi
   and becomes a volume like any other (another instance can use it in `disks`). `keep` can be changed at any time before
   the delete, which follows the last change that was answered. The instance's name must then be at most
   58 characters, and no other volume may have that name.
+- Creating an instance, a volume or an image is refused with `400 FAILED_PRECONDITION` and `volume type ... is being
+  deleted` while your operator removes its volume type: use another type, or ask your operator if it stays so. `409
+  ABORTED` with `the volume type kept changing: retry` means that nothing was made: send the create again.
 - A disk's speed (IOPS, bytes per second) may be limited by its volume type, by the volume's size for some types: ask
   your operator what each type gives.
 - `disks` are volumes of the same project, made before. They are never deleted with the instance. At most 16, each used by

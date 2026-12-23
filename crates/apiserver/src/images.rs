@@ -45,7 +45,6 @@ async fn create(
     input.spec.validate()?;
     image_volume(&n)?;
     staging_volume(&n)?;
-    crate::storage::require_type(st, &input.spec.volume_type).await?;
     IMAGES.create(st, scope, n, Uuid::now_v7(), input).await
 }
 

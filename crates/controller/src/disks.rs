@@ -978,6 +978,17 @@ mod tests {
         v.status.owner.and_then(|o| o.instance())
     }
 
+    /// A volume type marked for deletion does not stop the volume of an owner that exists: the
+    /// delete that marked it finds the owner, and is refused (#623).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_boot_volume_is_made_while_its_type_is_being_deleted() {
+        let (_dir, store, ctl, inst) = with_boot_disk(json!({})).await;
+        crate::node_index::tests::put_marked_type(&store, "fast", &[]).await;
+        disks_once(ctl.sched()).await.unwrap();
+        assert_eq!(boot_owner(&store).await, Some(inst.metadata.uid));
+        store.shutdown().await.unwrap();
+    }
+
     /// #145: the instance is deleted between the pass's read and its write: no boot volume is
     /// made for it. The control: still there, it gets one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

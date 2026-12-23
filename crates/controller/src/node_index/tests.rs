@@ -1217,6 +1217,18 @@ pub(crate) fn node_record(name: &str, uid: Uuid) -> Vec<u8> {
     .unwrap()
 }
 
+/// Writes the volume type `name` with `pools`, marked by a delete that is not over (#623).
+pub(crate) async fn put_marked_type(store: &torngat_store::Store, name: &str, pools: &[&str]) {
+    let t = json!({
+        "metadata": {"name": name, "scope": Scope::Platform, "uid": Uuid::now_v7(),
+                     "generation": 1, "delete_time": "2026-12-22T10:00:00Z"},
+        "spec": {"pools": pools},
+    });
+    let key = keys::volume_type(&n(name)).unwrap();
+    let put = store.put(key, t.to_string().into_bytes(), Precondition::None);
+    put.await.unwrap();
+}
+
 fn address_map(allocations: &[(&str, Uuid)]) -> serde_json::Map<String, Value> {
     allocations
         .iter()
