@@ -661,11 +661,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   1. *Limits and placement* (`admit`): whether the caller's address is held back, and where the
      request is served; the caller's key is not looked at.
   2. *Authentication* (`authenticate`): the key the connection proved gives a
-     `torngat_iam::Principal`, today only `AdminKey` (its name in the store and its
-     fingerprint). Handlers read the principal; the raw key is taken off the request. The types of a
-     service account (`ServiceAccount`) and of a person who signed in (`User`, a `Person`) are there,
-     and no credential gives one yet: the gate refuses a person whatever the route, and an account
-     whatever permission it asks.
+     `torngat_iam::Principal`: an `AdminKey` (its name in the store and its fingerprint). A
+     `ServiceAccount` (#558) and a `User`, a person who signed in (`Person`, #557), are there too,
+     and nothing authenticates either yet: the gate refuses a person whatever the route, and an
+     account whatever permission it asks. Handlers read the principal; the raw key is taken off the
+     request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
      in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in there

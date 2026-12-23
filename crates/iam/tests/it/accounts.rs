@@ -2,10 +2,11 @@
 
 use torngat_api::iam::{
     AccountOwner, AccountRef, MAX_ROLE_BINDINGS_PER_NODE, Node, NotApplied, Principal, RoleBinding,
+    RoleOwner,
 };
 use torngat_iam::{
-    Account, Catalogue, Custom, CustomOwner, Give, Outcome, Owner, Permission, Provider, Role,
-    Undecided, User, Who, custom_roles_for, damaged, decide, is_last_administrator, may_give,
+    Account, Catalogue, Custom, CustomOwner, Give, KEY_ONLY, Outcome, Owner, Permission, Provider,
+    Role, Undecided, User, Who, custom_roles_for, damaged, decide, is_last_administrator, may_give,
     standing,
 };
 use uuid::Uuid;
@@ -80,6 +81,21 @@ fn ann() -> Who {
         id: "ann".to_owned(),
         groups: Vec::new(),
     })
+}
+
+/// The custom role of uid 70 that holds `permission` alone.
+fn custom(r: &str, owner: CustomOwner, permission: Permission) -> Role {
+    Role {
+        name: role(r),
+        title: String::new(),
+        description: String::new(),
+        permissions: [permission].into(),
+        custom: Some(Custom {
+            owner,
+            uid: uid(70),
+            inactive: Default::default(),
+        }),
+    }
 }
 
 /// The role that holds the most on a node.
@@ -323,17 +339,7 @@ fn a_project_admin_gives_an_account_no_more_than_they_hold() {
 /// names custom roles to a person of the organization only.
 #[test]
 fn a_refusal_tells_an_account_nothing_of_another() {
-    let maker = Role {
-        name: role("maker"),
-        title: String::new(),
-        description: String::new(),
-        permissions: [WRITE].into(),
-        custom: Some(Custom {
-            owner: CustomOwner::Organization(name("acme")),
-            uid: uid(70),
-            inactive: Default::default(),
-        }),
-    };
+    let maker = custom("maker", CustomOwner::Organization(name("acme")), WRITE);
     let catalogue = Catalogue::predefined().with([maker]).unwrap();
     let dev = project("acme", "dev");
     let mut w = world();
@@ -347,6 +353,26 @@ fn a_refusal_tells_an_account_nothing_of_another() {
         let app = who(&account(&owner, 50));
         assert_eq!(w.ask(&app, WRITE, &dev), refusal, "{owner}");
         assert_eq!(named(&app), [], "{owner}");
+    }
+}
+
+/// An account is given a custom role as a person is: what the role holds, and none of what is an
+/// administrator key's alone.
+#[test]
+fn an_account_holds_what_its_custom_role_does_and_nothing_of_the_key_s() {
+    let nodes = Permission::PlatformNodesGet;
+    let reader = custom("node-reader", CustomOwner::Platform, nodes);
+    let catalogue = Catalogue::predefined().with([reader]).unwrap();
+    let on = Node::Platform {};
+    let app = account(&on, 50);
+    let mut w = world();
+    w.grant(100, &on, "node-reader", to(&app));
+    let spec = &mut w.bindings[0].spec;
+    (spec.role_owner, spec.role_uid) = (Some(RoleOwner::Platform), Some(uid(70)));
+    let ask = |p| decide(&catalogue, &w.facts(&on), &who(&app), p, scope(&on)).unwrap();
+    assert!(matches!(ask(nodes), Outcome::Allow { .. }));
+    for p in KEY_ONLY {
+        assert!(matches!(ask(p), Outcome::Deny { .. }), "{p}");
     }
 }
 
