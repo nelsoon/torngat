@@ -451,6 +451,73 @@ async fn a_damaged_role_binding_is_passed_over_and_told() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The gate loads no custom role yet: a role binding that names one, by its owner and uid, gives
+/// nothing, also when a predefined role has its name, and changes nothing else: the other role
+/// bindings go on, a refusal is the one of somebody with none, and the log is not told, as nothing
+/// is damaged. One of an owner this version does not know gives nothing either, and is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_binding_of_a_custom_role_gives_nothing_and_stops_no_other() {
+    let e = Env::new().await;
+    let platform = Scope::Platform;
+    let own = async |on: &Scope, id: &str, role: &str, owner: &str, who: &str| {
+        let of = match on {
+            Scope::Platform => None,
+            on => Some(uid(&e.store, on).await),
+        };
+        let mut binding = grant(id.parse().unwrap(), on, of, role, who);
+        binding["spec"]["role_owner"] = json!(owner);
+        binding["spec"]["role_uid"] = json!(Uuid::from_u128(9));
+        let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
+        e.put(&key, binding).await;
+    };
+    let ids: Vec<_> = (1..=5).map(|n| Uuid::from_u128(n).to_string()).collect();
+    own(&web(), &ids[0], "editor", "organization", "cora").await;
+    own(&org(), &ids[1], "admin", "organization", "cora").await;
+    own(&org(), &ids[2], "net-ops", "organization", "cora").await;
+    own(&platform, &ids[3], "node-reader", "platform", "olga").await;
+
+    let nodes = "/v1/platform/nodes";
+    let (cora, olga) = (e.user("cora"), As::operator("olga"));
+    for (who, nobody, method, uri) in [
+        (&cora, e.user("nobody"), "GET", NETWORKS),
+        (&cora, e.user("nobody"), "POST", NEW_NETWORK),
+        (&cora, e.user("nobody"), "GET", "/v1/orgs/acme"),
+        (&olga, As::operator("nobody"), "GET", nodes),
+    ] {
+        let (status, _, body) = e.call(who.clone(), method, uri, network()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        let refused = e.call(nobody, method, uri, network()).await;
+        assert_eq!(body, refused.2, "{method} {uri}");
+    }
+    e.grant(&web(), "viewer", "cora").await;
+    e.grant(&platform, "platform.viewer", "olga").await;
+    assert_eq!(
+        e.status(cora.clone(), "GET", NETWORKS).await,
+        StatusCode::OK
+    );
+    let write = e.status(cora.clone(), "POST", NEW_NETWORK).await;
+    assert_eq!(write, StatusCode::FORBIDDEN);
+    assert_eq!(e.status(olga.clone(), "GET", nodes).await, StatusCode::OK);
+
+    let told = async |who: &As, on: &Scope| {
+        let user = Who::User(who.0.clone());
+        let read = e.st.loads.read(&e.st.seam, &user, on, None, false).await;
+        let read = read.unwrap();
+        let damaged = who.damaged(&read.facts).into_iter();
+        damaged
+            .map(|(_, id, why)| (id.to_owned(), why))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(told(&cora, &web()).await, []);
+    assert_eq!(told(&olga, &platform).await, []);
+    own(&web(), &ids[4], "viewer", "folder", "dora").await;
+    let later = [(ids[4].clone(), NotApplied::UnknownRole)];
+    assert_eq!(told(&cora, &web()).await, later);
+    let dora = e.status(e.user("dora"), "GET", NETWORKS).await;
+    assert_eq!(dora, StatusCode::FORBIDDEN);
+    e.store.shutdown().await.unwrap();
+}
+
 /// The log has each damaged role binding once in a while, and a bounded number of them, however
 /// many there are and however often they are read.
 #[tokio::test(start_paused = true)]

@@ -704,6 +704,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
 
+  A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
+  operators, for itself; no route makes one yet. It is told from a predefined role by its owner, a
+  field beside the name in a grant (`role_owner`, with the role's uid), as the two can have the
+  same name. A catalogue is the predefined roles, shared, and beside them the custom ones of the one
+  owner the request is about, decoded from their records. The gate loads none yet, so a grant that
+  names one gives nothing. `Permission::class` says which permissions a custom role may hold.
+
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role
