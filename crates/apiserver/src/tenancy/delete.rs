@@ -521,8 +521,10 @@ mod tests {
     fn every_serving_keyspace_says_whether_it_holds_project_content() {
         let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();
         let written: BTreeSet<_> = written.filter(|k| !k.starts_with("platform/")).collect();
+        // The operators' own (#557).
+        let platform = ["iam/gone/platform", "iam/platform"];
         let others = ["iam/gone/orgs", "iam/orgs", "ops", "tenancy"];
-        let known = PROJECT_KEYSPACES.into_iter().chain(others);
+        let known = PROJECT_KEYSPACES.into_iter().chain(others).chain(platform);
         assert_eq!(written, known.collect());
     }
 }

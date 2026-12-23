@@ -155,6 +155,14 @@ fn kinds() -> Vec<Kind> {
             refusal!(identity::IdentityProviderSpec),
         ),
         kind(
+            "/v1/platform/identityProviders".into(),
+            "identity_provider_id",
+            "corp",
+            json!({"issuer": "https://idp.example", "audiences": ["torngat"]}),
+            ("issuer", json!("https://idp.example:8443")),
+            refusal!(identity::IdentityProviderSpec),
+        ),
+        kind(
             "/v1/platform/nodes".into(),
             "",
             "n1",
