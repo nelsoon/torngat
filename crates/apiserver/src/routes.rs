@@ -1786,6 +1786,11 @@ POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
+GET /v1/orgs/{org}/identityProviders: admin, auditor
+POST /v1/orgs/{org}/identityProviders: admin
+GET /v1/orgs/{org}/identityProviders/{provider}: admin, auditor
+PATCH /v1/orgs/{org}/identityProviders/{provider}: admin
+DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
