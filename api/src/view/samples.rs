@@ -142,8 +142,8 @@ pub const NETWORK_SHOWN: &[&str] = &[
 
 pub const NETWORK_HIDDEN: &[&str] = &["status.message"];
 
-/// The operator writes the description and the labels, and the tenant reads them (owner's
-/// decision Q663 a).
+/// The description and the labels too, which the operator writes at the create (owner's decision
+/// Q663 a).
 pub const ORGANIZATION_SHOWN: &[&str] = &["spec.description", "spec.display_name", "status.phase"];
 
 // An organization, a folder and a project hide only what `META_HIDDEN` has.

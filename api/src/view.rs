@@ -168,7 +168,8 @@ pub type InstanceView = View<InstanceSpec, InstanceStatusView>;
 pub type VolumeView = View<VolumeSpec, VolumeStatusView>;
 pub type ImageView = View<ImageSpec, ImageStatusView>;
 pub type NetworkView = View<NetworkSpec, NetworkStatusView>;
-/// The operator writes an organization's description and labels, and its tenant reads them.
+/// The operator writes an organization's description and labels at the create; the organization's
+/// administrators can read and change them.
 pub type OrganizationView = View<OrganizationSpec, OrganizationStatusView>;
 pub type FolderView = View<FolderSpec, FolderStatusView>;
 pub type ProjectView = View<ProjectSpec, ProjectStatusView>;
@@ -508,8 +509,8 @@ impl From<OrganizationStatus> for OrganizationStatusView {
 pub struct FolderStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
-    /// The folders above it, nearest first; empty when it is directly under the organization. In
-    /// the answer to a get, absent from a list's.
+    /// The folders above it, nearest first; empty when it is directly under the organization. Only
+    /// in the answer to a get.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ancestors: Option<Vec<Name>>,
 }
@@ -525,8 +526,8 @@ impl From<FolderStatus> for FolderStatusView {
 pub struct ProjectStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
-    /// The folders above it, nearest first; empty when it is directly under the organization. In
-    /// the answer to a get, absent from a list's.
+    /// The folders above it, nearest first; empty when it is directly under the organization. Only
+    /// in the answer to a get.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ancestors: Option<Vec<Name>>,
 }

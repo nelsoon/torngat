@@ -124,6 +124,21 @@ fn project_view_shown_fields() {
     check::<ProjectStatusView, _, _>(samples::projects(), PROJECT_SHOWN, PROJECT_HIDDEN);
 }
 
+/// Directly under the organization is said, not left out: absent means not computed.
+#[test]
+fn no_ancestors_is_an_empty_list() {
+    let mut folder = samples::folder();
+    folder.status.ancestors = Some(vec![]);
+    let mut project = samples::project();
+    project.status.ancestors = Some(vec![]);
+    for view in [
+        to_json(&FolderView::from(folder)),
+        to_json(&ProjectView::from(project)),
+    ] {
+        assert_eq!(view["status"].get("ancestors"), Some(&json!([])));
+    }
+}
+
 /// A view reads what the stored object reads, with the same values for what is not there.
 #[test]
 fn a_view_reads_with_the_stored_defaults() {

@@ -72,7 +72,8 @@ pub struct OrganizationSpec {
     /// For people: may be empty, may change, is not unique and proves nothing.
     #[serde(default)]
     pub display_name: String,
-    /// The operator writes it, and the organization's own people read it.
+    /// The operator writes it at the create; the organization's administrators can read and change
+    /// it.
     #[serde(default)]
     pub description: String,
 }

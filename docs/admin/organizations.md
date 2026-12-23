@@ -27,9 +27,12 @@ Each organization and each project has three things that say which one it is:
 
 There is also a description, at most 256 bytes, which can change, and labels (`metadata.labels`), which a program can set.
 
-**The customer can read its organization's description and labels**, once there are accounts for tenants, as it can the
-display name. Write nothing there that it should not see: keep contract numbers, prices and notes about the customer in
-your own system.
+**The customer can read and change the description and labels of its organization and its projects**, once there are
+accounts for customers, as it can the display names.
+
+- Write nothing there that the customer should not see: keep contract numbers, prices and notes about it in your own
+  system.
+- Do not rely on them, in a billing program for example: use the `uid`, which never changes.
 
 ## By hand
 
