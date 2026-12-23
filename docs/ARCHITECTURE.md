@@ -715,7 +715,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
      request is served; the caller's key is not looked at.
   2. *Authentication* (`authenticate`): the key the connection proved gives a
      `torngat_iam::Principal`: an `AdminKey` (its name in the store and its fingerprint). A
-     `ServiceAccount` (#558) and a `User`, a person who signed in (`Person`, #557), are there too,
+     `ServiceAccount` (#558) and a `User`, a person who signed in (`Person`, #557: of an organization
+     or of the platform, by whose provider vouched for them), are there too,
      and nothing authenticates either yet: the gate refuses a person whatever the route, and an
      account whatever permission it asks. Handlers read the principal; the raw key is taken off the
      request.

@@ -4,11 +4,14 @@
 mod custom;
 
 use torngat_api::iam::Node;
+use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
-use torngat_iam::{By, Catalogue, Facts, Outcome, Owner, Permission, Provider, User, Who, decide};
+use torngat_iam::{By, Catalogue, Facts, Outcome, Permission, PersonOwner, Provider, Who, decide};
 
 use crate::roles::net_ops;
-use crate::world::{DAMAGES, World, folder, name, org, principal, project, scope, stored, uid};
+use crate::world::{
+    DAMAGES, World, folder, name, of_org, org, person_of, principal, project, scope, stored, uid,
+};
 
 /// splitmix64: a failure is found again by its seed.
 struct Rng(u64);
@@ -285,16 +288,15 @@ impl Plan {
         world
     }
 
+    /// The caller as the principal of a request, of an organization or of the platform.
     fn who(&self) -> Who {
-        Who::User(User {
-            owner: match self.providers[self.provider].0 {
-                Spot::Org(o) => Owner::Organization(uid(100 + o as u128)),
-                _ => Owner::Platform,
-            },
-            provider_uid: uid(300 + self.provider as u128),
-            id: format!("p{}", self.user),
-            groups: self.groups.iter().map(|g| format!("p{g}")).collect(),
-        })
+        let owner = match self.providers[self.provider].0 {
+            Spot::Org(o) => of_org(["acme", "umbrella"][o], 100 + o as u128),
+            _ => PersonOwner::Platform,
+        };
+        let groups = self.groups.iter().map(|g| format!("p{g}")).collect();
+        let (provider, id) = (300 + self.provider as u128, format!("p{}", self.user));
+        Who::from(&person_of(owner, provider, &id, Groups::Stated(groups)))
     }
 }
 
@@ -374,7 +376,7 @@ fn catalogue() -> Catalogue {
 #[test]
 fn the_evaluator_agrees_with_an_independent_model() {
     let catalogue = catalogue();
-    let (mut allowed, mut refused) = (0, 0);
+    let (mut allowed, mut refused, mut to_operators) = (0, 0, 0);
     each_case(|_, plan, facts, who, p, spot| {
         let node = plan.node(spot);
         let gives: Vec<_> = (0..plan.grants.len())
@@ -387,6 +389,7 @@ fn the_evaluator_agrees_with_an_independent_model() {
             } => {
                 assert!(gives.contains(&id), "{p} on {node}: {plan:?}");
                 allowed += 1;
+                to_operators += usize::from(spot == Spot::Platform);
             }
             Outcome::Allow { by } => panic!("a user allowed by {by:?}"),
             Outcome::Deny { held_by } => {
@@ -403,6 +406,7 @@ fn the_evaluator_agrees_with_an_independent_model() {
     // Enough of both for the comparison to mean something.
     assert!(allowed > 500, "{allowed} allowed");
     assert!(refused > 5_000, "{refused} refused");
+    assert!(to_operators > 100, "{to_operators} allowed on the platform");
 }
 
 /// One more grant, whatever it is, never takes away what the others give.

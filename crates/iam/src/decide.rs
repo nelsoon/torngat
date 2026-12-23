@@ -24,7 +24,7 @@ use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
 use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
-use crate::{Account, Catalogue, Permission, Principal, Scope};
+use crate::{Account, Catalogue, Permission, PersonOwner, Principal, Scope};
 
 /// Who asks, as a decision sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +62,10 @@ impl From<&Principal> for Who {
             Principal::AdminKey { .. } => Self::Key,
             Principal::ServiceAccount { account, .. } => Self::Account(account.clone()),
             Principal::User(person) => Self::User(User {
-                owner: Owner::Organization(person.organization_uid),
+                owner: match person.owner {
+                    PersonOwner::Platform => Owner::Platform,
+                    PersonOwner::Organization { uid, .. } => Owner::Organization(uid),
+                },
                 provider_uid: person.provider_uid,
                 id: person.subject.as_str().to_owned(),
                 // Not stated gives what no group gives: nothing. Only a rule that takes away has

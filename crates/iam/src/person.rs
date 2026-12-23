@@ -1,4 +1,4 @@
-//! A person who signed in with an organization's identity provider.
+//! A person who signed in with an identity provider, an organization's or the platform's.
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -9,16 +9,17 @@ use torngat_api::iam::valid_principal_id;
 use torngat_api::identity::Groups;
 use uuid::Uuid;
 
-/// A person that an identity provider of an organization vouched for. Who they are is the
-/// organization's uid, the provider's uid and the subject; the names are for people.
+/// A person that an identity provider vouched for. Who they are is whose provider it is (the
+/// platform, or an organization's uid), the provider's uid and the subject; the names are for
+/// people.
 ///
-/// Shown, in `Debug` too, as `user:orgs/<organization>/<provider>/"<subject>"`: never the groups
-/// nor the end. No administrator key's name has a `:`, so no person passes for a key.
+/// Shown, in `Debug` too, as `user:orgs/<organization>/<provider>/"<subject>"` or
+/// `user:platform/<provider>/"<subject>"`: never the groups nor the end. No administrator key's
+/// name has a `:`, so no person passes for a key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Person {
-    /// The organization whose provider it is: the person is nobody anywhere else.
-    pub organization: Name,
-    pub organization_uid: Uuid,
+    /// Whose provider it is: the person is nobody anywhere else.
+    pub owner: PersonOwner,
     pub provider: Name,
     /// The uid of the provider's record.
     pub provider_uid: Uuid,
@@ -28,10 +29,25 @@ pub struct Person {
     pub until: OffsetDateTime,
 }
 
+/// Whose identity provider vouched for a person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonOwner {
+    /// The platform's: an operator.
+    Platform,
+    Organization {
+        name: Name,
+        uid: Uuid,
+    },
+}
+
 impl fmt::Display for Person {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (organization, provider) = (&self.organization, &self.provider);
-        write!(f, "user:orgs/{organization}/{provider}/{}", self.subject)
+        f.write_str("user:")?;
+        match &self.owner {
+            PersonOwner::Platform => f.write_str("platform")?,
+            PersonOwner::Organization { name, .. } => write!(f, "orgs/{name}")?,
+        }
+        write!(f, "/{}/{}", self.provider, self.subject)
     }
 }
 

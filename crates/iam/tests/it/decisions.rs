@@ -4,14 +4,15 @@ use torngat_api::iam::{MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, R
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    By, Catalogue, Evaluator, Facts, Give, Outcome, Owner, Permission, Principal, Provider, Roles,
-    Scope, Undecided, User, Who, damaged, decide, may_give, standing,
+    By, Catalogue, Evaluator, Facts, Give, Outcome, Owner, Permission, PersonOwner, Principal,
+    Provider, Roles, Scope, Undecided, User, Who, damaged, decide, may_give, standing,
 };
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::roles::{TENANT_ROLES, net_ops};
 use crate::world::{
-    DAMAGES, World, active, folder, name, org, person, principal, project, role, scope, uid,
+    DAMAGES, World, active, folder, name, of_org, org, person, person_of, principal, project, role,
+    scope, uid,
 };
 
 const READ: Permission = Permission::ComputeInstancesGet;
@@ -249,6 +250,66 @@ fn no_platform_role_reaches_into_an_organization() {
         for on in everywhere().iter().filter(|n| **n != Node::Platform {}) {
             assert!(!w.allows(&operator, *p, on), "{p} on {on}");
         }
+    }
+}
+
+/// Ann with one identifier and one set of groups, as a person of `owner`.
+fn ann_of(owner: PersonOwner, provider: u128) -> Who {
+    let groups = Groups::Stated(vec!["staff".to_owned(), "ops".to_owned()]);
+    Who::from(&person_of(owner, provider, "ann", groups))
+}
+
+/// I4 (Q493 a, Q652 a), from the principal of a request: an operator who signed in has on the
+/// platform what is granted there, and nothing in any organization, whatever is stored in it, to
+/// them or to their group, and although their provider is also recorded there.
+#[test]
+fn an_operator_holds_nothing_in_an_organization() {
+    let operator = ann_of(PersonOwner::Platform, OPERATORS);
+    let catalogue = Catalogue::predefined();
+    for to in ["ann", "group:ops"] {
+        for r in catalogue.roles() {
+            let mut w = world();
+            for (i, on) in everywhere().iter().enumerate() {
+                let to = principal(OPERATORS, to);
+                w.grant(100 + i as u128, on, r.name.as_str(), to);
+            }
+            let operators = w.providers[2].1;
+            for o in ["acme", "umbrella"] {
+                w.providers.push((org(o), operators));
+            }
+            for p in Permission::ALL {
+                for on in everywhere() {
+                    let on_platform = on == Node::Platform {};
+                    let want = on_platform && r.name.is_platform() && r.permissions.contains(p);
+                    assert_eq!(
+                        w.allows(&operator, *p, &on),
+                        want,
+                        "{}: {p} on {on}",
+                        r.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// I3: a person of the platform and one of an organization are two, with one provider uid, one
+/// identifier and the same groups: what one is given, the other has not.
+#[test]
+fn a_platform_person_is_not_an_organization_s() {
+    let customer = ann_of(of_org("acme", 1), CORP);
+    let operator = ann_of(PersonOwner::Platform, CORP);
+    assert_ne!(customer, operator);
+    let mut w = world();
+    let corp = w.providers[0].1;
+    w.providers.push((Node::Platform {}, corp));
+    let to = || principal(CORP, "ann");
+    w.grant(100, &org("acme"), "admin", to());
+    w.grant(101, &Node::Platform {}, "platform.admin", to());
+    let node = Permission::PlatformNodesUpdate;
+    for (who, in_acme, on_platform) in [(&customer, true, false), (&operator, false, true)] {
+        assert_eq!(w.allows(who, WRITE, &project("acme", "web")), in_acme);
+        assert_eq!(w.allows(who, node, &Node::Platform {}), on_platform);
     }
 }
 

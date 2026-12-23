@@ -292,6 +292,19 @@ fn two_people_never_share_a_place_count() {
     assert!(take(&crate::testing::principal()).is_ok(), "the reserve");
 }
 
+/// A person of the platform runs it: they take a place of its reserve when no other is free, a
+/// person of an organization does not.
+#[test]
+fn a_platform_person_runs_the_platform() {
+    let p = Places::with(SMALL);
+    let take = |who: &Principal| p.take(Listener::Network, who);
+    let customers = (1..).map(|n| crate::testing::person(n, "ann"));
+    let held: Vec<_> = customers.map_while(|who| take(&who).ok()).collect();
+    assert!(held.iter().all(|h| h.part == Part::Shared));
+    let last = take(&crate::testing::operator(1, "ann")).unwrap();
+    assert_eq!(last.part, Part::Platform);
+}
+
 /// The refusals kept by name are bounded, whoever is refused; the counts have all.
 #[test]
 fn the_refusals_named_are_bounded() {

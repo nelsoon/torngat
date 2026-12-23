@@ -2175,10 +2175,11 @@ mod tests {
             let table = routes::table();
             let routes = table.routes().iter().map(Some);
             for route in routes.chain([None]) {
-                let ann = crate::testing::person(7, "ann");
-                let told = permitted(&e, ann, route, "/v1/x").await;
-                let refused = matches!(told, Err(ApiError::Unauthenticated));
-                assert!(refused, "{route:?}: {told:?}");
+                for ann in [crate::testing::person, crate::testing::operator] {
+                    let told = permitted(&e, ann(7, "ann"), route, "/v1/x").await;
+                    let refused = matches!(told, Err(ApiError::Unauthenticated));
+                    assert!(refused, "{route:?}: {told:?}");
+                }
             }
             e.store.shutdown().await.unwrap();
         }
@@ -2204,6 +2205,7 @@ mod tests {
                 crate::testing::principal(),
                 crate::testing::service_account(1),
                 crate::testing::person(7, "ann"),
+                crate::testing::operator(7, "ann"),
             ] {
                 let told = permitted(&e, who, Some(&whoami), "/v1/orgs/acme/whoami").await;
                 assert!(matches!(told, Err(ApiError::Unauthenticated)), "{told:?}");

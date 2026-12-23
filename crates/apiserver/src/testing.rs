@@ -63,11 +63,26 @@ pub fn service_account(uid: u128) -> torngat_iam::Principal {
 /// The person `subject` of the provider of this uid of an organization, with no group. No request
 /// can come from one yet.
 pub fn person(provider: u128, subject: &str) -> torngat_iam::Principal {
-    let name = |s: &str| torngat_api::Name::new(s).unwrap();
+    let owner = torngat_iam::PersonOwner::Organization {
+        name: torngat_api::Name::new("acme").unwrap(),
+        uid: uuid::Uuid::from_u128(1),
+    };
+    person_of(owner, provider, subject)
+}
+
+/// The same of a provider of the platform: an operator.
+pub fn operator(provider: u128, subject: &str) -> torngat_iam::Principal {
+    person_of(torngat_iam::PersonOwner::Platform, provider, subject)
+}
+
+fn person_of(
+    owner: torngat_iam::PersonOwner,
+    provider: u128,
+    subject: &str,
+) -> torngat_iam::Principal {
     torngat_iam::Principal::User(torngat_iam::Person {
-        organization: name("acme"),
-        organization_uid: uuid::Uuid::from_u128(1),
-        provider: name("idp"),
+        owner,
+        provider: torngat_api::Name::new("idp").unwrap(),
         provider_uid: uuid::Uuid::from_u128(provider),
         subject: torngat_iam::Subject::new(subject).unwrap(),
         groups: torngat_api::identity::Groups::NotStated,

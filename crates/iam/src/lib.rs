@@ -32,7 +32,7 @@ pub use decide::{
     may_give_role, standing,
 };
 pub use permission::Permission;
-pub use person::{BadSubject, Person, Subject};
+pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 
 /// Who makes a request, once authenticated. A new kind of caller is a new variant: every `match`
@@ -348,10 +348,15 @@ mod tests {
 
     /// `subject` of the provider number `provider` of `acme`, in the group `secret-group`.
     fn person(provider: u128, subject: &str) -> Principal {
+        let name = Name::new("acme").unwrap_or_else(|e| unreachable!("{e}"));
+        let uid = Uuid::from_u128(1);
+        person_of(PersonOwner::Organization { name, uid }, provider, subject)
+    }
+
+    fn person_of(owner: PersonOwner, provider: u128, subject: &str) -> Principal {
         let name = |s| Name::new(s).unwrap_or_else(|e| unreachable!("{e}"));
         Principal::User(Person {
-            organization: name("acme"),
-            organization_uid: Uuid::from_u128(1),
+            owner,
             provider: name("corp"),
             provider_uid: Uuid::from_u128(provider),
             subject: Subject::new(subject).unwrap_or_else(|e| unreachable!("{e}")),
@@ -393,6 +398,30 @@ mod tests {
             assert_eq!(who.author(), format!("{label} ({uid})"));
             assert_ne!(who.author(), person(8, subject).author());
         }
+    }
+
+    /// A person of the platform is told from one of an organization by the label too, whatever the
+    /// provider and the organization are called.
+    #[test]
+    fn a_platform_person_s_label_names_the_platform() {
+        let operator = person_of(PersonOwner::Platform, 7, "ann");
+        let label = r#"user:platform/corp/"ann""#;
+        assert_eq!(operator.name().to_string(), label);
+        assert_eq!(format!("{operator:?}"), format!("User({label})"));
+        let author = format!("{label} (00000000-0000-0000-0000-000000000007)");
+        assert_eq!(operator.author(), author);
+        assert_eq!(operator.admin_key(), None);
+        let platform = Name::new("platform").unwrap_or_else(|e| unreachable!("{e}"));
+        let of_that_name = PersonOwner::Organization {
+            name: platform,
+            uid: Uuid::from_u128(1),
+        };
+        let customer = person_of(of_that_name, 7, "ann");
+        assert_eq!(
+            customer.name().to_string(),
+            r#"user:orgs/platform/corp/"ann""#
+        );
+        assert_ne!(customer, operator);
     }
 
     #[test]

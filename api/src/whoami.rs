@@ -13,9 +13,12 @@ use crate::identity::Groups;
 pub enum WhoAmI {
     /// An administrator key.
     AdminKey { name: Name },
-    /// A person who signed in with an identity provider of an organization.
+    /// A person who signed in with an identity provider of an organization, or of the platform.
     User {
-        organization: Name,
+        /// `null` for a person of the platform, an operator. Never left out:
+        /// an answer without it is refused, which `Option` alone would read as `null`.
+        #[serde(deserialize_with = "Option::deserialize")]
+        organization: Option<Name>,
         /// The provider's name.
         provider: Name,
         provider_uid: Uuid,
@@ -48,7 +51,7 @@ mod tests {
     fn the_whoami_answer_known_answer() {
         let name = |s| Name::new(s).unwrap();
         let user = |groups| WhoAmI::User {
-            organization: name("acme"),
+            organization: Some(name("acme")),
             provider: name("corp"),
             provider_uid: Uuid::from_u128(7),
             subject: "a \"b\"".into(),
@@ -89,6 +92,30 @@ mod tests {
             assert_eq!(serde_json::from_str::<WhoAmI>(&known).unwrap(), answer);
         }
         let silent = known_user("null").replace(r#""groups":null,"#, "");
+        assert!(serde_json::from_str::<WhoAmI>(&silent).is_err());
+    }
+
+    /// An operator who signed in is of no organization, and the answer says so: one that does not
+    /// say is refused, not taken for an operator's.
+    #[test]
+    fn a_platform_person_has_no_organization() {
+        let answer = WhoAmI::User {
+            organization: None,
+            provider: Name::new("staff").unwrap(),
+            provider_uid: Uuid::from_u128(7),
+            subject: "ann".into(),
+            groups: Groups::NotStated,
+            groups_are_names: false,
+            until: OffsetDateTime::UNIX_EPOCH,
+        };
+        let known = concat!(
+            r#"{"kind":"user","organization":null,"provider":"staff","#,
+            r#""provider_uid":"00000000-0000-0000-0000-000000000007","subject":"ann","#,
+            r#""groups":null,"groups_are_names":false,"until":"1970-01-01T00:00:00Z"}"#
+        );
+        assert_eq!(serde_json::to_string(&answer).unwrap(), known);
+        assert_eq!(serde_json::from_str::<WhoAmI>(known).unwrap(), answer);
+        let silent = known.replace(r#""organization":null,"#, "");
         assert!(serde_json::from_str::<WhoAmI>(&silent).is_err());
     }
 }

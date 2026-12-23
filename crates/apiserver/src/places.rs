@@ -24,7 +24,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use torngat_iam::{Principal, Subject};
+use torngat_iam::{PersonOwner, Principal, Subject};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -211,8 +211,8 @@ fn runs_the_platform(principal: &Principal) -> bool {
         Principal::AdminKey { .. } => true,
         // The platform's own too, until it has any (#558).
         Principal::ServiceAccount { .. } => false,
-        // An organization's, never the platform's.
-        Principal::User(_) => false,
+        // Whatever they are granted: that is read after the place is taken.
+        Principal::User(person) => person.owner == PersonOwner::Platform,
     }
 }
 
