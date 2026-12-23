@@ -505,11 +505,14 @@ async fn organizations_and_projects_against_the_api() {
     }
     let by_name = ["project", "delete", "acme/web"];
     let o = e.ok(&by_name).await;
-    assert!(o.stderr.contains(uid), "{}", o.stderr);
-    for again in [&by_name[..], &by_uid(uid)] {
-        let o = e.run(again).await;
-        assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
-    }
+    let again = "torngat project delete acme/web --uid";
+    assert!(o.stderr.contains(&format!("{again} {uid}")), "{}", o.stderr);
+    // Sent again by its name, it cannot say whose clean-up to go on with: it says how to.
+    let o = e.run(&by_name).await;
+    assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
+    assert!(o.stderr.contains(&format!("{again} UID")), "{}", o.stderr);
+    let o = e.run(&by_uid(uid)).await;
+    assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
     e.ok(&["org", "delete", "acme"]).await;
     let o = e.run(&["org", "create", "acme"]).await;
     assert!(o.stderr.contains("cannot be used again"), "{}", o.stderr);

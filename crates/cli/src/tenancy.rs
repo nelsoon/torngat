@@ -194,13 +194,23 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
         ProjectCmd::Update { name, texts } => texts.update(c, &path(name)).await,
         ProjectCmd::Delete { name, uid } => {
             let path = path(name);
+            let ProjectName { org, project } = name;
+            let again = format!("torngat project delete {org}/{project} --uid");
             let uid = match uid {
                 Some(uid) => uid.clone(),
                 None => {
-                    let found = parse(&c.request("GET", &path, None).await?)?;
+                    // What it left may still be there: only a delete that names the uid goes on.
+                    let found = c.request("GET", &path, None).await.map_err(|e| match e {
+                        e if e.status == 404 => format!(
+                            "{e}\nIf it was deleted and its clean-up was cut short, send the \
+                             delete again with the uid it printed: {again} UID"
+                        ),
+                        e => e.into(),
+                    })?;
+                    let found = parse(&found)?;
                     let uid = found["metadata"]["uid"].as_str().unwrap_or_default();
                     let uid = parse_uuid(uid).map_err(|e| format!("the project's uid is {e}"))?;
-                    eprintln!("deleting {}/{}, uid {uid}", name.org, name.project);
+                    eprintln!("deleting it; to send this delete again: {again} {uid}");
                     uid
                 }
             };
