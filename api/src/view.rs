@@ -12,6 +12,8 @@
 //! variant: a `spec` (a tenant wrote it), the `scope`, and an [`Operation`]. So do they for a new
 //! value of a plain enum (a phase, an image's format).
 //!
+//! What the platform has for every tenant is read as [`catalog`] items.
+//!
 //! A client reads a view as it reads the stored object: a shown field has the same name, form and
 //! rule for being left out.
 //!
@@ -135,6 +137,8 @@ macro_rules! shown {
         )+
     };
 }
+
+pub mod catalog;
 
 // Each type here has a pinned list in `samples`, except the empty answer, which has no field. An
 // operation is its own view: it has no field that is the operator's.

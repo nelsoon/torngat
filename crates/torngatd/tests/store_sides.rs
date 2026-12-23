@@ -560,24 +560,9 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
     (
-        "crates/apiserver/src/auth/proof.rs",
-        "get",
-        "the key of its caller: the handle that a request writes with, on the proof of its decision",
-    ),
-    (
-        "crates/apiserver/src/auth/proof.rs",
+        "crates/apiserver/src/catalog.rs",
         "list",
-        "the key of its caller: the handle that a request writes with, on the proof of its decision",
-    ),
-    (
-        "crates/apiserver/src/auth/proof.rs",
-        "read_prefixes",
-        "the key of its caller: the handle that a request writes with, on the proof of its decision",
-    ),
-    (
-        "crates/apiserver/src/auth/proof.rs",
-        "transact",
-        "the key of its caller: the handle that a request writes with, on the proof of its decision",
+        "the prefix of the platform's objects of the `Kind` it is given (`IMAGES`, `TYPES`, `PROVIDER_NETWORKS`)",
     ),
     (
         "crates/apiserver/src/platform/placement.rs",

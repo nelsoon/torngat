@@ -33,6 +33,8 @@ POST /v1/platform/providerNetworks?provider_network_id=public
 
 - `pool.scope`: `external` (reaches outside your networks) or `internal`; not guessed from the addresses. Instances get
   addresses from `first` to `last`; the gateway is outside that range.
+- Every customer reads the name and the `pool.scope` of a provider network with `tenants`, in the
+  [catalog](../user/README.md#what-the-platform-offers), and nothing else of it. They know nothing of one without.
 - `tenants`: projects may put instances on it (with a network of theirs naming it). **There is no inbound firewall yet**:
   instances on it are reachable, and filter themselves.
 - `egress`: the nodes' NAT for private networks goes out by it.

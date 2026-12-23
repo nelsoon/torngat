@@ -1,7 +1,7 @@
 # The command-line client
 
 `torngat` is a small client for the API. It does the main operations on nodes, organizations, projects, pools,
-volume types, volumes, instances, images and networks. Anything else is one `torngat api` call away.
+volume types, volumes, instances, images, networks and the catalog. Anything else is one `torngat api` call away.
 
 ## Install
 
@@ -571,6 +571,20 @@ torngat instance delete vm-1
   changed it in between, they try again, up to 3 more times.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
   drive your terminal.
+
+## What the platform offers
+
+```sh
+torngat catalog images
+torngat catalog images debian-13
+torngat catalog volume-types
+torngat catalog networks
+```
+
+`catalog` lists what every project can use, as its users read it: the platform's images that are ready, the volume types,
+and the provider networks open to projects. With a name it prints that one whole. It needs no project and no role. What
+only you read (an image's import, a type's pools, a network's VLAN and addresses) is in `image --platform`, `volume-type`
+and `network --kind provider`. See the [user guide](../user/README.md#what-the-platform-offers).
 
 ## Where instances, volumes and images are
 

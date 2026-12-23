@@ -51,6 +51,12 @@ fails a test. A handler makes the view from the stored object at its end (`Show`
 request to every one of these routes, on stored objects with every field set, and holds the answers,
 the pages and the errors against the pinned lists (`answer/tests/mod.rs`): a new route needs its request there.
 
+What the platform has for every tenant is read in the catalog, `GET /v1/catalog/{images,volumeTypes,networks}`
+(`crates/apiserver/src/catalog.rs`): a tenant's routes, for any authenticated caller, without a permission, the same for each.
+Its items are types of their own (`api/src/view/catalog.rs`) with less than a view: what a tenant chooses by. What a tenant
+could not use now (an image that is not ready, a provider network not open to projects, anything being deleted) is
+answered as if it did not exist, and a list reads on over it, so no page or token tells of it.
+
 The operator reads where every project's objects are with
 `GET /v1/platform/placement/{instances,volumes,images}` (`crates/apiserver/src/platform/placement.rs`; permission
 `platform.placement.list`, in `platform.admin` only): one list for each kind, by `org`, `project`,
