@@ -289,6 +289,9 @@ pub struct Store {
     /// [`Store::pause_next_get`]: the key whose next `get` waits, and its two channels.
     #[cfg(feature = "test-util")]
     get_pause: PauseSlot,
+    /// [`Store::pause_after_next_get`]: the key whose next `get` waits once it has read.
+    #[cfg(feature = "test-util")]
+    got_pause: PauseSlot,
     /// [`Store::pause_after_next_put`]: the key whose next write waits once written.
     #[cfg(feature = "test-util")]
     put_pause: PauseSlot,
@@ -517,6 +520,8 @@ impl Store {
             #[cfg(feature = "test-util")]
             get_pause: Arc::default(),
             #[cfg(feature = "test-util")]
+            got_pause: Arc::default(),
+            #[cfg(feature = "test-util")]
             put_pause: Arc::default(),
         })
     }
@@ -534,6 +539,19 @@ impl Store {
         tokio::sync::oneshot::Sender<()>,
     ) {
         Pause::arm(&self.get_pause, key)
+    }
+
+    /// As [`Store::pause_next_get`], but the `get` waits once it has read, before it answers: for
+    /// what another writer does between a read and the write that rests on it.
+    #[cfg(feature = "test-util")]
+    pub fn pause_after_next_get(
+        &self,
+        key: Key,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Pause::arm(&self.got_pause, key)
     }
 
     /// Makes the next [`Store::put`] of `key`, or [`Store::transact`] that puts or deletes it, on
@@ -1232,7 +1250,10 @@ impl Store {
     pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
         #[cfg(feature = "test-util")]
         Pause::hold(&self.get_pause, key).await;
-        self.linearize().await?.get(key)
+        let got = self.linearize().await?.get(key);
+        #[cfg(feature = "test-util")]
+        Pause::hold(&self.got_pause, key).await;
+        got
     }
 
     /// Linearizable list of up to `limit` (capped at [`MAX_LIST`]; 0 returns nothing) keys under

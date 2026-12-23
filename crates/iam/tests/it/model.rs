@@ -1,6 +1,8 @@
 //! The evaluator against a small model written another way: it knows no chain, no facts and no
 //! catalogue, only a plan of who was given what where, and what the roles mean in words.
 
+mod custom;
+
 use torngat_api::iam::Node;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{By, Catalogue, Facts, Outcome, Owner, Permission, Provider, User, Who, decide};
@@ -308,11 +310,12 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
     let access = permission.starts_with("iam.");
     match role {
         "viewer" => !platform && !access && reads,
-        // What an organization or a project says of itself is its administrator's to change.
+        // An organization or a project itself is its administrator's to change and to delete.
         "editor" => {
-            !platform
-                && !access
-                && !(permission.starts_with("tenancy.") && permission.ends_with(".update"))
+            let itself = [".update", ".delete"]
+                .iter()
+                .any(|v| permission.ends_with(v));
+            !platform && !access && !(permission.starts_with("tenancy.") && itself)
         }
         "admin" => !platform,
         "auditor" => (access || permission.starts_with("tenancy.")) && reads,
@@ -326,7 +329,15 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
             ];
             platform && reads && !any(&secret)
         }
-        "platform.admin" => platform && !any(&["adminKeys.", "backup.", "members.forget"]),
+        "platform.admin" => {
+            platform
+                && !any(&[
+                    "adminKeys.",
+                    "backup.",
+                    "members.forget",
+                    "nodes.makeController",
+                ])
+        }
         _ => false,
     }
 }

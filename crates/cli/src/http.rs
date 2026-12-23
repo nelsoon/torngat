@@ -170,7 +170,10 @@ enum Failed {
     NothingDone(ApiError),
     /// `503` with `Retry-After` (no leader known, or a controller that has not caught up) or `429`
     /// with it (too many key checks in flight, or requests served, at once): said before any
-    /// handler, so nothing was done. Its wait, in seconds as the server said it.
+    /// handler, so nothing was done. Or `503` with it from the create or the delete of a project or
+    /// an organization, while what a deleted one left is still being removed: a part of that was
+    /// removed, nothing else was done, and the request sent again goes on. Its wait, in seconds as
+    /// the server said it.
     ComeBack(ApiError, Duration),
     /// The request was sent and refused, or its outcome is not known: never sent again, but a
     /// read answered `503` to the next address.
