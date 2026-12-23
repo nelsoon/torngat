@@ -1170,7 +1170,8 @@ instance's link cleared (one transaction).
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. The API's gate makes a
   `torngat_iam::Person` of an `Identity` (`crates/apiserver/src/tokens.rs`; no program has it do so
   yet), and `api/src/whoami.rs` is what a caller is told of itself.
-  The providers of an organization are read once a second at most before a token's signature is checked;
+  The providers of an organization are read once a second at most before a token's signature is checked
+  (while too many others are being read, the list as last read is used, which refuses nobody);
   the decision's own read then has the provider's record in it, and at another revision the token is
   checked again against the record of that moment. The record's revision is a condition of the write.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):

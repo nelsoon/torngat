@@ -14,6 +14,7 @@ key's certificate in the TLS handshake, from a file that holds the certificate a
 `--cert key.pem`; ask your administrator how your key is let in). The private key itself is never sent. Any other
 caller is refused with `401 UNAUTHENTICATED`, which always means that nothing was done; an `Authorization` header is not read. The command-line client does
 this from its key file ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
+`GET /v1/orgs/{org}/whoami` answers who your request is made as (`404 NOT_FOUND` if there is no such organization).
 
 Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds: try
 again a little later. With a `Retry-After` header, nothing was done: try again after that many seconds. A create,

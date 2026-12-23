@@ -1052,6 +1052,8 @@ async fn no_tenant_route_shows_an_operator_field() {
             let (status, headers, body) = e.send(route, &at, &of_acme, false).await;
             let (v, found) = fields(&what, &headers, &body);
             assert_eq!((status, found), (200, set(&["kind", "name"])), "{v}");
+            let nowhere = route.path.replace("{org}", "none");
+            is_refused(&what, 404, e.send(route, &nowhere, &of_acme, false).await);
             walked += 1;
             continue;
         }

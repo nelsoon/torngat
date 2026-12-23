@@ -89,7 +89,31 @@ struct Inner {
 }
 
 /// The providers of one organization, locked while they are read: the others who ask wait for it.
-pub(crate) type Slot = tokio::sync::Mutex<Option<(Instant, Arc<Providers>)>>;
+pub(crate) type Slot = tokio::sync::Mutex<Kept>;
+
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    /// When the last read began, and whether it was answered.
+    read: Option<(Instant, bool)>,
+    /// What the last read that was answered found.
+    providers: Option<Arc<Providers>>,
+}
+
+impl Kept {
+    /// Whether the last read began less than [`KEPT`] ago, and so none begins now.
+    fn is_recent(&self) -> bool {
+        self.read.is_some_and(|(at, _)| at.elapsed() < KEPT)
+    }
+}
+
+/// The providers of an organization, as [`SignIn::providers_of`] has them.
+#[derive(Debug)]
+pub(crate) struct Known {
+    pub(crate) providers: Arc<Providers>,
+    /// Of longer than [`KEPT`] ago, as no read of them can begin now. They let somebody on, whose
+    /// decision reads the record again, and refuse nobody.
+    pub(crate) old: bool,
+}
 
 /// The identity providers of an organization, as read.
 #[derive(Debug)]
@@ -141,12 +165,30 @@ impl Presented {
         let org = &self.organization;
         // Before anything is read for it.
         let token = Unverified::parse(&self.token.0).map_err(|_| ApiError::Unauthenticated)?;
-        let read = if again {
-            Arc::new(read(seam, org).await?)
+        let known = if again {
+            Known {
+                providers: Arc::new(read(seam, org).await?),
+                old: false,
+            }
         } else {
             self.by.providers_of(seam, org).await?
         };
-        let (organization, providers) = match &*read {
+        let checked = self.check_against(&known, &token);
+        checked.map_err(|e| match e {
+            ApiError::Unauthenticated | ApiError::TokenRefused(_) if known.old => {
+                ApiError::SignInUnchecked
+            }
+            e => e,
+        })
+    }
+
+    fn check_against(
+        &self,
+        known: &Known,
+        token: &Unverified<'_>,
+    ) -> Result<(Person, Stamp), ApiError> {
+        let org = &self.organization;
+        let (organization, providers) = match &*known.providers {
             Providers::None => return Err(ApiError::Unauthenticated),
             Providers::Unreadable => return Err(ApiError::SignInUnchecked),
             Providers::Of {
@@ -158,6 +200,10 @@ impl Presented {
         let vouches = |v: &&Vouches| token.vouched_by(&v.provider).is_ok();
         let by = providers.iter().find(vouches);
         let by = by.ok_or(ApiError::Unauthenticated)?;
+        // Before the keys are asked for: those of a provider started again since would be dropped.
+        if known.old && by.provider.disabled {
+            return Err(ApiError::SignInUnchecked);
+        }
         let record = Record {
             provider: &by.provider,
             organization,
@@ -217,31 +263,45 @@ impl SignIn {
         }
     }
 
-    /// The providers of `org` as they were [`KEPT`] ago at most. `503` when [`READS`] others are being
-    /// read, and when they cannot be read in time.
-    pub(crate) async fn providers_of(
-        &self,
-        seam: &Seam,
-        org: &Name,
-    ) -> Result<Arc<Providers>, ApiError> {
+    /// The providers of `org` as they were [`KEPT`] ago at most; while [`READS`] others are being
+    /// read, as they were when last read, however long ago. `503` when they never were, and when the
+    /// read of the last [`KEPT`] was not answered.
+    pub(crate) async fn providers_of(&self, seam: &Seam, org: &Name) -> Result<Known, ApiError> {
         let slot = self.slot(org)?;
-        let within = tokio::time::timeout(LOAD_WITHIN, slot.lock()).await;
+        let within = tokio::time::timeout(LOAD_WITHIN, slot.lock_owned()).await;
         let mut kept = within.map_err(|_| ApiError::SignInUnchecked)?;
-        if let Some((_, providers)) = kept.as_ref().filter(|(at, _)| at.elapsed() < KEPT) {
-            return Ok(providers.clone());
+        let last = |kept: &Kept, old| {
+            let providers = kept.providers.clone().ok_or(ApiError::SignInUnchecked)?;
+            Ok(Known { providers, old })
+        };
+        if kept.is_recent() {
+            return match kept.read {
+                Some((_, true)) => last(&kept, false),
+                _ => Err(ApiError::SignInUnchecked),
+            };
         }
-        let place = self.0.reads.clone().try_acquire_owned();
-        let place = place.map_err(|_| ApiError::SignInUnchecked)?;
-        let at = Instant::now();
-        // In a task of its own, with its place: a caller that goes away does not end the read.
+        let Ok(place) = self.0.reads.clone().try_acquire_owned() else {
+            return last(&kept, true);
+        };
+        // In a task of its own, with its place and the organization's: a caller that goes away ends
+        // neither the read nor the others' wait for it, and what it finds is kept.
         let (seam, of) = (seam.clone(), org.clone());
         let reading = tokio::spawn(async move {
             let _place = place;
-            read(&seam, &of).await
+            let at = Instant::now();
+            kept.read = Some((at, false));
+            let providers = Arc::new(read(&seam, &of).await?);
+            *kept = Kept {
+                read: Some((at, true)),
+                providers: Some(providers.clone()),
+            };
+            Ok::<_, ApiError>(providers)
         });
-        let providers = Arc::new(reading.await.map_err(|e| not_read(org, e))??);
-        *kept = Some((at, providers.clone()));
-        Ok(providers)
+        let providers = reading.await.map_err(|e| not_read(org, e))??;
+        Ok(Known {
+            providers,
+            old: false,
+        })
     }
 
     #[cfg(all(test, feature = "test-util"))]
@@ -266,9 +326,7 @@ impl SignIn {
         }
         if kept.len() >= MAX_KEPT {
             kept.retain(|_, slot| {
-                let used = Arc::strong_count(slot) > 1;
-                let kept = slot.try_lock();
-                used || kept.is_ok_and(|k| k.as_ref().is_some_and(|(at, _)| at.elapsed() < KEPT))
+                Arc::strong_count(slot) > 1 || slot.try_lock().is_ok_and(|kept| kept.is_recent())
             });
         }
         if kept.len() >= MAX_KEPT {
@@ -360,7 +418,8 @@ fn checks(record: &IdentityProvider) -> torngat_oidc::Provider {
     }
 }
 
-/// `GET /v1/orgs/{org}/whoami`: who the request is made as. It needs no role.
+/// `GET /v1/orgs/{org}/whoami`: who the request is made as. It needs no role; `404` for an
+/// administrator's key where there is no such organization.
 pub(crate) async fn whoami(Extension(by): Extension<Principal>) -> Show<WhoAmI> {
     Show(match by {
         Principal::AdminKey { name, .. } => WhoAmI::AdminKey { name },

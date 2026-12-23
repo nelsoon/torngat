@@ -9,7 +9,7 @@ use super::*;
 use crate::Listener;
 use crate::auth::{Limited, RefusalLimit, Source};
 use crate::handlers::now;
-use crate::tokens::{MAX_KEPT, READS, SignIn, take_token};
+use crate::tokens::{MAX_KEPT, READS, SignIn, Token, take_token};
 
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
@@ -101,12 +101,14 @@ impl SignedIn {
     async fn patch(&self, token: &str, meanwhile: impl AsyncFnOnce()) -> (u16, Value) {
         let (reached, go) = self.e.store.pause_next_get(at(NETWORK_KEY));
         let body = json!({"labels": {"at": Uuid::now_v7()}});
-        let sent = self.send(request("PATCH", NETWORK, token, body));
-        let ((status, _, v), ()) = tokio::join!(sent, async {
-            reached.await.unwrap();
-            meanwhile().await;
-            drop(go);
-        });
+        let mut sent = std::pin::pin!(self.send(request("PATCH", NETWORK, token, body)));
+        tokio::select! {
+            (status, _, v) = &mut sent => panic!("answered before its write: {status} {v}"),
+            reached = reached => reached.unwrap(),
+        }
+        meanwhile().await;
+        drop(go);
+        let (status, _, v) = sent.await;
         (status.as_u16(), v)
     }
 
@@ -126,6 +128,18 @@ fn request(method: &str, uri: &str, token: &str, body: Value) -> Request<Body> {
         .extension(Listener::Network)
         .body(Body::from(body.to_string()))
         .unwrap()
+}
+
+/// `token` as a request brings it.
+fn taken(token: &str) -> Token {
+    let mut headers = HeaderMap::new();
+    let value = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+    headers.insert(header::AUTHORIZATION, value);
+    take_token(&mut headers).unwrap()
+}
+
+fn acme() -> Name {
+    Name::new("acme").unwrap()
 }
 
 fn reason(v: &Value) -> &Value {
@@ -279,8 +293,13 @@ async fn a_token_s_refusal_has_a_reason_only_after_its_signature() {
     assert_eq!(status, 401);
     let ann = s.token("ann");
     let mut forged = ann.clone();
-    let last = if forged.ends_with('A') { "Q" } else { "A" };
-    forged.replace_range(forged.len() - 40..forged.len() - 39, last);
+    let within = forged.len() - 40..forged.len() - 39;
+    let other = if &forged[within.clone()] == "A" {
+        "Q"
+    } else {
+        "A"
+    };
+    forged.replace_range(within, other);
     let mut unsigned = ann.rsplit_once('.').unwrap().0.to_owned();
     unsigned.push('.');
     for token in [
@@ -382,9 +401,14 @@ async fn a_sign_in_that_ended_before_the_commit_writes_nothing() {
     };
 
     // Over by its own time while the request waits, though nothing changed in the store.
-    let ends = now().unix_timestamp() - 57;
+    let ends = now().unix_timestamp() - 45;
     let ending = s.token_with(json!({"iat": ends - 60, "exp": ends}));
-    let wait = async || tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    let refused_from = ends + torngat_oidc::LEEWAY.whole_seconds();
+    let wait = async || {
+        while now().unix_timestamp() < refused_from {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
     let (status, v) = s.patch(&ending, wait).await;
     assert_eq!((status, reason(&v)), (401, &json!("TOKEN_EXPIRED")), "{v}");
     assert_eq!(network().await, was);
@@ -475,14 +499,9 @@ async fn a_person_s_owner_is_whose_providers_were_read() {
         "organization": "beta", "org": "beta", "owner": "platform", "kind": "platform",
         "organization_uid": Uuid::from_u128(9), "uid": Uuid::from_u128(9),
     }));
-    let mut headers = HeaderMap::new();
-    let value = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
-    headers.insert(header::AUTHORIZATION, value);
-    let token = take_token(&mut headers).unwrap();
-    let acme = Name::new("acme").unwrap();
-    let presented = SignIn::new(s.keys.clone()).presented(token, acme.clone());
+    let presented = SignIn::new(s.keys.clone()).presented(taken(&token), acme());
     let owner = torngat_iam::PersonOwner::Organization {
-        name: acme,
+        name: acme(),
         uid: uid(&s.e.store, &org()).await,
     };
     for again in [false, true] {
@@ -558,8 +577,12 @@ async fn made_up_organizations_cost_a_bounded_number_of_reads() {
     let s = SignedIn::without_keys().await;
     let by = SignIn::new(s.keys.clone());
     let name = |n: usize| Name::new(format!("made-up-{n}")).unwrap();
-    let acme = Name::new("acme").unwrap();
-    let providers = async |org: &Name| by.providers_of(&s.e.st.seam, org).await;
+    let acme = acme();
+    let providers = async |org: &Name| {
+        let known = by.providers_of(&s.e.st.seam, org).await?;
+        assert!(!known.old);
+        Ok::<_, ApiError>(known.providers)
+    };
     let (first, again) = tokio::join!(providers(&acme), providers(&acme));
     let first = first.unwrap();
     assert!(Arc::ptr_eq(&first, &again.unwrap()), "one read for both");
@@ -581,6 +604,163 @@ async fn made_up_organizations_cost_a_bounded_number_of_reads() {
     assert!(by.kept() <= MAX_KEPT, "{}", by.kept());
     s.end().await;
 }
+
+/// F14: a caller that goes away does not end the read it began, nor give its organization's turn to
+/// another: sending and going away begins no second read, and what the first finds is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_given_up_begins_no_second_read() {
+    let s = SignedIn::without_keys().await;
+    let held = Held::new(&s.e.store);
+    let seam = s.e.st.seam.clone().with_read_index(held.clone());
+    let (by, acme) = (SignIn::new(s.keys.clone()), acme());
+    for _ in 0..3 {
+        let asked = by.providers_of(&seam, &acme);
+        let given_up = tokio::time::timeout(Duration::from_millis(100), asked).await;
+        assert!(given_up.is_err());
+        held.until_entered(1).await;
+    }
+    assert_eq!(held.entered.load(Ordering::SeqCst), 1);
+    assert_eq!(by.reads().available_permits(), READS - 1);
+    held.go.add_permits(READS);
+    // Once it ended, with no place for another.
+    let _places = by.reads().acquire_many(READS as u32).await.unwrap();
+    assert!(by.providers_of(&seam, &acme).await.is_ok());
+    assert_eq!(held.entered.load(Ordering::SeqCst), 1);
+    s.end().await;
+}
+
+/// A source of read indexes that answers nothing, and counts what it is asked.
+struct Fails(AtomicUsize);
+
+impl ReadIndexed for Fails {
+    fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
+        Box::pin(async { Err("not asked here".into()) })
+    }
+
+    fn read_set(&self, _: ReadSet, _: Instant) -> Answer<'_, SetRead> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err("no answer".into()) })
+    }
+}
+
+/// A read that is not answered is not begun again within the second either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_fails_is_made_once_a_second() {
+    let s = SignedIn::without_keys().await;
+    let fails = Arc::new(Fails(AtomicUsize::new(0)));
+    let seam = s.e.st.seam.clone().with_read_index(fails.clone());
+    let by = SignIn::new(s.keys.clone());
+    let from = Instant::now();
+    for _ in 0..50 {
+        let told = by.providers_of(&seam, &acme()).await;
+        assert!(matches!(told, Err(ApiError::SignInUnchecked)));
+    }
+    let seconds = from.elapsed().as_secs() as usize;
+    let reads = fails.0.load(Ordering::SeqCst);
+    assert!((1..=seconds + 1).contains(&reads), "{reads} in {seconds} s");
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    assert!(by.providers_of(&seam, &acme()).await.is_err());
+    assert_eq!(fails.0.load(Ordering::SeqCst), reads + 1);
+    s.end().await;
+}
+
+/// While no read can begin, an organization's providers as last read let a person on, whose decision
+/// reads the record again, and refuse nobody: a provider may have been added or started since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_list_lets_on_and_refuses_nobody() {
+    let s = SignedIn::new().await;
+    let by = SignIn::new(s.keys.clone());
+    let check = async |token: &str| {
+        let presented = by.presented(taken(token), acme());
+        presented.check(&s.e.st.seam, false).await.map(|_| ())
+    };
+    let ann = s.token("ann");
+    let other = s.token_with(json!({"iss": "https://other.example"}));
+    let expired = s.token_with(json!({"exp": now().unix_timestamp() - 61}));
+    let later = async || tokio::time::sleep(crate::tokens::KEPT).await;
+    assert!(check(&ann).await.is_ok());
+
+    let full = by.reads().try_acquire_many(READS as u32).unwrap();
+    later().await;
+    assert!(check(&ann).await.is_ok());
+    for token in [&other, &expired] {
+        let told = check(token).await;
+        assert!(matches!(told, Err(ApiError::SignInUnchecked)), "{told:?}");
+    }
+    drop(full);
+    let told = check(&other).await;
+    assert!(matches!(told, Err(ApiError::Unauthenticated)), "{told:?}");
+    let told = check(&expired).await;
+    assert!(matches!(told, Err(ApiError::TokenRefused(_))), "{told:?}");
+
+    // One that was stopped then and is started now: its keys are not thrown away for the old list.
+    s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+    later().await;
+    assert!(matches!(
+        check(&ann).await,
+        Err(ApiError::Unauthenticated | ApiError::SignInUnchecked)
+    ));
+    s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+    let _full = by.reads().try_acquire_many(READS as u32).unwrap();
+    let _ = s.get(WHOAMI, &ann).await;
+    s.keys.settled().await;
+    later().await;
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 200);
+    let told = check(&ann).await;
+    assert!(matches!(told, Err(ApiError::SignInUnchecked)), "{told:?}");
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 200, "the keys are held still");
+    s.end().await;
+}
+
+/// Somebody who signed in and was granted nothing: `403` on every route of an organization and of
+/// what is in it, and `whoami` alone answers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
+    let s = SignedIn::new().await;
+    let ann = s.token("ann");
+    let table = crate::routes::table();
+    let of_people = |r: &&crate::routes::Route| r.path.starts_with("/v1/orgs/");
+    let mut denied = 0;
+    for route in table.routes().iter().filter(of_people) {
+        let named = route.path.replace("{org}", "acme");
+        let named = named.replace("{project}", "web").replace("{part}", "1");
+        let uri = named.replace(['{', '}'], "");
+        let method = format!("{:?}", route.verb).to_uppercase();
+        let (status, _, v) = s.send(request(&method, &uri, &ann, json!({}))).await;
+        let want = if route.path.ends_with("/whoami") {
+            200
+        } else {
+            403
+        };
+        assert_eq!(status, want, "{method} {uri}: {v}");
+        denied += usize::from(want == 403);
+    }
+    assert!(denied > 20, "{denied}");
+    s.end().await;
+}
+
+/// What is wrong with the rest of a path is told to somebody who signed in as it is to a key, and
+/// does not count against their address; without a good token it is `401`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
+    let s = SignedIn::new().await;
+    let ann = s.token("ann");
+    for uri in [
+        "/v1/orgs/acme/projects/Not%20A%20Name/networks",
+        "/v1/orgs/acme/projects/%FF/networks",
+        "/v1/orgs/acme:nothing",
+    ] {
+        let mut by_key = request("GET", uri, "", json!(null));
+        by_key.extensions_mut().insert(testing::admin());
+        let (status, _, told) = s.send(by_key).await;
+        assert_eq!(status, 400, "{uri}: {told}");
+        let (status, _, v) = s.get(uri, &ann).await;
+        assert_eq!((status.as_u16(), v), (400, told), "{uri}");
+        assert_eq!(s.get(uri, "x.y.z").await.0, 401, "{uri}");
+    }
+    s.end().await;
+}
+
 /// N1: no program takes a token yet. The first that does is the customers' side of the API server,
 /// together with what the notes say of it (`docs/SECURITY-NOTES.md`, IAM).
 #[test]
