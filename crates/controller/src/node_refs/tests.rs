@@ -229,6 +229,7 @@ async fn a_record_and_an_identity_of_two_uids_serve_no_one() {
         }),
     )
     .await;
+    torngat_apiserver::testing::write_project(&store, "acme", "web").await;
     let volume_uid = Uuid::now_v7();
     put(
         &store,

@@ -4627,6 +4627,49 @@ async fn image_uploads() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A part whose data is cut is the client's error, `400`, and not logged as an internal one; it
+/// leaves no part. An error of the disk stays internal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_cut_on_its_way_is_the_client_s_error() {
+    let e = storage_env().await;
+    let base = "/v1/orgs/acme/projects/web/images";
+    let source = json!({"checksum": {"sha256": "0".repeat(64)}});
+    let spec = json!({"spec": {"source": source, "volume_type": "fast"}});
+    let new = format!("{base}?image_id=up");
+    let (s, v) = call(&e.app, "POST", &new, Some(spec), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let logs = LogCapture::start();
+    let cut = [
+        Ok("some of it"),
+        Err(std::io::Error::other("connection reset")),
+    ];
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("{base}/up/upload/parts/1"))
+        .extension(testing::admin())
+        .body(Body::from_stream(futures_util::stream::iter(cut)))
+        .unwrap();
+    let resp = e.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{v}");
+    let text = logs.text();
+    assert!(!text.contains("internal error"), "{text}");
+    let (_, v) = call(&e.app, "GET", &format!("{base}/up/upload"), None, true).await;
+    assert_eq!(v["parts"], json!([]), "{v}");
+
+    let disk = torngat_uploads::UploadError::Io(std::io::Error::other("no space left"));
+    let disk = torngat_apiserver::ApiError::from(disk);
+    assert!(
+        matches!(disk, torngat_apiserver::ApiError::Internal(_)),
+        "{disk:?}"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 /// #181: `node_uid` is server-set. A client that sends one, on the create or the update of a pool
 /// or a host network, or on the create of an instance, has it ignored: a pool and a host network
 /// take the id of their node's record when they are made, and keep it through an update; an

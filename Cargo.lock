@@ -3310,7 +3310,6 @@ dependencies = [
  "rcgen",
  "rustix",
  "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3325,6 +3324,7 @@ dependencies = [
  "torngat-api",
  "torngat-attest",
  "torngat-boottrust",
+ "torngat-fetch",
  "torngat-hostupdate",
  "torngat-pki",
  "torngat-proto",
@@ -3496,6 +3496,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-fetch"
+version = "2026.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "torngat-pki",
+]
+
+[[package]]
 name = "torngat-hostupdate"
 version = "2026.1.0"
 dependencies = [
@@ -3513,8 +3529,10 @@ name = "torngat-iam"
 version = "2026.1.0"
 dependencies = [
  "thiserror 2.0.21",
+ "time",
  "torngat-api",
  "torngat-pki",
+ "uuid",
 ]
 
 [[package]]
@@ -3597,11 +3615,21 @@ version = "2026.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
+ "http-body-util",
+ "hyper",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "time",
+ "tokio",
+ "tokio-rustls",
  "torngat-api",
+ "torngat-fetch",
+ "torngat-pki",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
  "zeroize",
 ]

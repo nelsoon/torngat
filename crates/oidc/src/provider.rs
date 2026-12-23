@@ -32,7 +32,7 @@ pub struct Provider {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeySource {
     pub(crate) provider: Uuid,
-    generation: u64,
+    pub(crate) generation: u64,
 }
 
 impl KeySource {

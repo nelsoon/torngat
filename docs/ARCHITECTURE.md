@@ -666,9 +666,29 @@ Only the API writes a type's record; the controller's passes read it, whether it
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
-  wildcard) and the evaluator, and does no I/O. Its one evaluator, `AllowEvery`, allows the
-  administrator's key everything; roles come behind the same trait. A custom method that shares a
+  wildcard) and the evaluator, and does no I/O. The gate's one evaluator, `AllowEvery`, allows the
+  administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
+
+  **Roles** are in the same crate, and nothing calls them yet. A role is a named list of
+  permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
+  organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
+  value given to each decision, so that customers' own roles are more entries of it. A role
+  binding (`api/src/iam.rs`; people say *grant*) gives one role to one user or group on one node,
+  and reaches everything below that node. `decide` is given the catalogue, the facts the gate read
+  (the node, those above it up to the organization, their grants, the identity providers), who
+  asks, the permission and the scope. It answers what allowed the request, for the log, or which
+  roles would have, for the caller; or that it cannot decide, which is never an allow. A stored
+  binding that is damaged, or names a role not known, gives nothing and is passed over (`damaged`
+  names it for the log), as a binding only ever gives. The order is
+  fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
+  key, grants, else refused. `may_give` says whether someone holds all of a role they want to
+  give, and `standing` why a stored grant gives nothing.
+- An authenticated request that is served here takes a place, or is answered `429` at once
+  (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
+  listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the
+  permission; it is given back when the request, or the task that finishes its work, ends. The version takes none.
+  Such a request's body has 30 s, an image part's 30 s without a byte (`body_time.rs`), then `408`.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
@@ -694,8 +714,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing
   sent, a `503` with `Retry-After`, a `429`, a `503` to a read, 3 redirects, each a `307` before
-  any handler), with one more round after `Retry-After` (at most 2 s) when no address had a
-  leader; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
+  any handler), with one more round after `Retry-After` (at most 2 s) when nothing was done at any
+  address; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
   same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd run`
   warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
   controller from its own copy come later, group by group, from the same table. A console session
@@ -873,10 +893,13 @@ instance's link cleared (one transaction).
 - Organization → folder → project hierarchy with inherited role bindings, deny policies and
   resource tags. Policy decisions use Cedar; organization constraints use CEL.
 - Sign-in with an organization's OpenID Connect provider (#557, being built): `crates/oidc` checks a
-  provider's key set and its ID tokens, with no I/O and the time as an argument. A token goes through
+  provider's key set and its ID tokens, with no I/O and the time as an argument, and fetches and holds
+  the key sets (`ProviderKeys`): in memory, in the background, each program for itself. A token goes through
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
+- `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
+  checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
@@ -1797,17 +1820,29 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   key and not the release rule. The operation checks on its own reads, in the order the endpoint
   did (the volume on the caller's pool by its id, the node in service, the volume in use and
   attached or being imported or filled, a formatted volume without a key record, a tombstone),
-  makes the project's key record and the volume's with `Absent` (a tombstone written meanwhile
-  wins), confirms its leadership, unwraps the key, logs it given or refused, and answers the key
-  (erased when dropped, never shown) or the refusal, with the number of writes it proposed (0 to
-  2, a lost race and a refused call included). Every code and message a node gets is the one it
-  got before. Limit (S2-N7): the controller program takes the serving program's word for the
-  caller, and every fact it checks is in a record the serving program writes; a taken-over
-  serving program can obtain the key of any volume whose key record is not a tombstone, one call
-  at a time, each logged, by rewriting first the volume's record (its phase, deletion, attachment
-  and pool) and its pool's `node` and `node_uid`, and can have a key made for a volume whose
-  key record is missing by clearing `formatted` and `format_started` in the volume's record; it
-  cannot write a key record or a tombstone. The operation has no limit of its own on calls.
+  finds the project's key by the project's uid (below), makes its record and the volume's with
+  `Absent` (a tombstone written meanwhile wins), confirms its leadership, unwraps the key, logs
+  it given or refused, and answers the key (erased when dropped, never shown) or the refusal, with
+  the number of writes it proposed (0 to 2, a lost race and a refused call included). Every code
+  and message a node gets is the one it got before (but for a project's key since #555, below).
+  Limit (S2-N7): the controller program takes the serving program's word for the caller, and every
+  fact it checks is in a record the serving program writes; a taken-over serving program can obtain
+  the key of any volume whose key record is not a tombstone, one call at a time, each logged, by
+  rewriting first the volume's record (its phase, deletion, attachment and pool) and its pool's
+  `node` and `node_uid`, and can have a key made for a volume whose key record is missing by
+  clearing `formatted` and `format_started` in the volume's record; it cannot write a key record or
+  a tombstone. The operation has no limit of its own on calls.
+  *Project keys go by uid* (#555): the record is at `keys/projects/<project uid>`
+  (`ProjectKeyRecord`, `crates/seam/src/project_key.rs`, format version 1: live, with the scope it
+  was made for, or a tombstone), and the uid is part of what the wrapped key is bound to.
+  `Volume.Key` reads the uid in the project's state key (`tenancy/state/...`, which the serving
+  program writes), uses a key only for the scope in its record and for a volume whose key record
+  names it, and makes a record, the project's or the volume's, only while the project is active, in
+  one transaction on the state key as read. A key that is there is given in a project being deleted
+  too. A write that lost its race is tried again after new reads, two writes a call at most. The key
+  of the platform's own volumes stays at `keys/projects/platform`, by name. Nothing reads a record
+  made under a project's name before; nothing destroys a project's key yet (the end of a project,
+  next).
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a). The contract is built (S2-8a), and the
   serving program serves it (S2-8b) to the scheduling program (S2-8c), whose passes read nothing

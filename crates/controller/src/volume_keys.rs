@@ -7,12 +7,16 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use torngat_api::node::Node;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase};
+use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
+use torngat_seam::project_key::{LiveProjectKey, ProjectKeyRecord};
 use torngat_seam::{
     KeyFuture, OpError, PlatformKeyOperations, QuestionFuture, SchedulingQuestions, VolumeKeyAnswer,
 };
-use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
+use torngat_store::{
+    Condition, Key, Operation, Precondition, Store, StoreError, Transaction, Versioned,
+};
 use uuid::Uuid;
 
 use crate::identity::Caller;
@@ -25,14 +29,22 @@ pub struct PlatformKeyRecord {
     pub id: String,
 }
 
+/// The key of the platform's own volumes (`keys/projects/platform`), which has no project uid to go
+/// by. A project's is a [`ProjectKeyRecord`].
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProjectKeyRecord {
+pub struct PlatformScopeKeyRecord {
     pub id: Uuid,
     /// Platform key that wraps it.
     pub platform_key: String,
     pub wrapped: Wrapped,
 }
+
+/// What a volume is refused with whose project key cannot be found: every disk of a project made
+/// before the keys went by uid, whose key record is under the project's name, which nothing reads.
+const NO_PROJECT_KEY: &str = "the key that wraps this disk's key is not there: the disk was made \
+                              before project keys went by uid, or its project's key record is \
+                              gone. This version cannot open it.";
 
 /// Defined with `Volume.DestroyKey`, the operation that destroys it (#144 S2-2).
 pub use torngat_seam::VolumeKeyRecord;
@@ -109,22 +121,6 @@ async fn get<T: serde::de::DeserializeOwned>(
     v.as_ref().map(decode).transpose()
 }
 
-/// Creates a record, or reads the one that is there.
-async fn create_or_get<T: Serialize + serde::de::DeserializeOwned>(
-    store: &Store,
-    key: Key,
-    rec: T,
-) -> Result<T, OpError> {
-    let value = serde_json::to_vec(&rec)?;
-    match store.put(key.clone(), value, Precondition::Absent).await {
-        Ok(_) => Ok(rec),
-        Err(StoreError::PreconditionFailed { .. }) => get(store, &key)
-            .await?
-            .ok_or_else(|| OpError::Conflict("concurrent change, retry".into())),
-        Err(e) => Err(e.into()),
-    }
-}
-
 fn internal(e: impl std::fmt::Display) -> OpError {
     OpError::Internal(e.to_string())
 }
@@ -142,7 +138,8 @@ fn internal(e: impl std::fmt::Display) -> OpError {
 /// rewrites the volume's record (its phase, deletion, attachment and pool) and its pool's `node`
 /// and `node_uid`. It can have a key made for a volume whose key record is missing by clearing
 /// `formatted` and `format_started` in the volume's record. It cannot write, change or remove a
-/// key record or a tombstone (S2-N7).
+/// key record or a tombstone (S2-N7). It also writes the state key that says which project has a
+/// name: what that gives it is at [`project_key`].
 pub struct VolumeKeys {
     store: Store,
     platform_key: Arc<PlatformKey>,
@@ -220,6 +217,11 @@ async fn check_and_get(
     uid: Uuid,
     writes: &mut u8,
 ) -> Result<Secret, OpError> {
+    if let Scope::Organization { .. } = scope {
+        return Err(OpError::Invalid(
+            "a volume is a project's or the platform's".into(),
+        ));
+    }
     let denied = || OpError::Denied("volume is not on this node".into());
     let Some(volume) = get::<Volume>(store, &keys::volume(scope, name)?).await? else {
         return Err(denied());
@@ -261,92 +263,264 @@ async fn check_and_get(
         return Err(OpError::Refused("no instance uses the volume".into()));
     }
 
-    let at = keys::volume_key(uid)?;
-    let old: Option<VolumeKeyRecord> = get(store, &at).await?;
-    // Formatted, or its first format began (the node gets the key before it records that): a key
-    // was made, and is gone. Never made again: a new key could not open what the old one made, and
-    // would lead the node to format the volume again.
-    if old.is_none() && (volume.status.formatted || volume.status.format_started) {
-        tracing::error!(volume = %uid, "the volume's key is gone: it is not made again");
-        return Err(OpError::Lost(
-            "the volume's key is gone: it is not made again".into(),
-        ));
-    }
-    let destroyed = || OpError::Refused("the volume's key is destroyed".into());
-    if old.as_ref().is_some_and(|r| r.wrapped.is_none()) {
-        return Err(destroyed());
-    }
-    let purpose = Purpose::Volume { volume: uid };
-    let (id, project_key) = project_key(store, platform, scope, old.is_none(), writes).await?;
-    let rec = match old {
-        Some(r) => r,
-        None => {
-            let key = Secret::generate().map_err(internal)?;
-            let rec = VolumeKeyRecord {
-                scope: scope.clone(),
-                name: name.clone(),
-                project_key: id,
-                wrapped: Some(project_key.wrap(&key, purpose).map_err(internal)?),
-            };
-            *writes += 1;
-            create_or_get(store, at, rec).await?
+    // Read again after a write that lost its race, until the count of writes is spent.
+    loop {
+        let at = keys::volume_key(uid)?;
+        let old: Option<VolumeKeyRecord> = get(store, &at).await?;
+        // Formatted, or its first format began (the node gets the key before it records that): a
+        // key was made, and is gone. Never made again: a new key could not open what the old one
+        // made, and would lead the node to format the volume again.
+        if old.is_none() && (volume.status.formatted || volume.status.format_started) {
+            tracing::error!(volume = %uid, "the volume's key is gone: it is not made again");
+            return Err(OpError::Lost(
+                "the volume's key is gone: it is not made again".into(),
+            ));
         }
-    };
-    let Some(wrapped) = &rec.wrapped else {
-        // Meanwhile.
-        return Err(destroyed());
-    };
-    if id != rec.project_key {
-        return Err(internal(format!(
-            "volume {uid} needs project key {}, not {id}",
-            rec.project_key
-        )));
+        if old.as_ref().is_some_and(|r| r.wrapped.is_none()) {
+            return Err(OpError::Refused("the volume's key is destroyed".into()));
+        }
+        let needs = old.as_ref().map(|r| r.project_key);
+        let parent = match scope {
+            Scope::Platform => platform_scope_key(store, platform, needs, writes).await?,
+            scope => project_key(store, platform, scope, uid, needs, writes).await?,
+        };
+        let Some(parent) = parent else { continue };
+        let purpose = Purpose::Volume { volume: uid };
+        let wrapped = match old.and_then(|r| r.wrapped) {
+            Some(w) => w,
+            None => {
+                let key = Secret::generate().map_err(internal)?;
+                let wrapped = parent.key.wrap(&key, purpose).map_err(internal)?;
+                let rec = VolumeKeyRecord {
+                    scope: scope.clone(),
+                    name: name.clone(),
+                    project_key: parent.id,
+                    wrapped: Some(wrapped.clone()),
+                };
+                let mut conditions = parent.as_read;
+                conditions.push(Condition::Absent { key: at.clone() });
+                let value = serde_json::to_vec(&rec)?;
+                if write_if(store, conditions, at, value, writes)
+                    .await?
+                    .is_none()
+                {
+                    continue;
+                }
+                wrapped
+            }
+        };
+        // Given only by the confirmed leader (leader-only work), whatever the reads above saw.
+        store.confirm_leader().await?;
+        // The record stays: from then on a missing key is never made again.
+        return parent.key.unwrap(&wrapped, purpose).map_err(internal);
     }
-    // Given only by the confirmed leader (leader-only work), whatever the reads above saw.
-    store.confirm_leader().await?;
-    // The record stays: from then on a missing key is never made again.
-    let key = project_key.unwrap(wrapped, purpose).map_err(internal)?;
-    Ok(key)
 }
 
-/// The project's key and its id. A write proposed is counted in `writes`, as in
-/// [`check_and_get`].
+/// The most writes one `Volume.Key` proposes: the project's key record and the volume's, or as
+/// many that lost their race.
+const MAX_WRITES: u8 = 2;
+
+/// Writes `value` at `key` if `conditions` hold: its revision, or `None` if one no longer does.
+/// The write is counted in `writes` before it is proposed; past [`MAX_WRITES`] none is.
+async fn write_if(
+    store: &Store,
+    conditions: Vec<Condition>,
+    key: Key,
+    value: Vec<u8>,
+    writes: &mut u8,
+) -> Result<Option<u64>, OpError> {
+    if *writes >= MAX_WRITES {
+        return Err(OpError::Conflict("concurrent change, retry".into()));
+    }
+    *writes += 1;
+    let txn = Transaction::new(conditions, vec![Operation::Put { key, value }]);
+    match store.transact(txn).await {
+        Ok(revision) => Ok(Some(revision)),
+        Err(StoreError::ConditionFailed { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The key that wraps a volume's key: a project's, or the platform's for its own volumes.
+struct Parent {
+    /// The key's own id, which the volume's key record names.
+    id: Uuid,
+    key: Secret,
+    /// What a new volume key is written on: what was read is as it was.
+    as_read: Vec<Condition>,
+}
+
+/// The purpose of the key `id` of the project whose uid is `project`: the one place that makes a
+/// project's, so that no name can take the uid's place in what the wrapped key is bound to.
+/// `text` holds the uid's text.
+fn project_purpose(
+    id: Uuid,
+    project: Uuid,
+    text: &mut [u8; uuid::fmt::Hyphenated::LENGTH],
+) -> Purpose<'_> {
+    let project = project.hyphenated().encode_lower(text);
+    Purpose::Project { id, project }
+}
+
+/// The key of the project that has the name `scope` now, found by its uid (#555), for the volume
+/// `volume`, whose key record names the project key `needs` (`None`: it has no record yet). `None`:
+/// a write lost its race, read again.
+///
+/// The uid is the state key's, which the serving program writes. So a key is used only for the
+/// scope its record was made for and for a volume that names it, and a record, the project's or the
+/// volume's, is made only while the project is active, on its state key as read. A key that is
+/// there is given in a project being deleted too: a delete cut short stops no running disk.
 async fn project_key(
     store: &Store,
     platform_key: &PlatformKey,
     scope: &Scope,
-    create: bool,
+    volume: Uuid,
+    needs: Option<Uuid>,
     writes: &mut u8,
-) -> Result<(Uuid, Secret), OpError> {
-    let at = keys::project_key(scope)?;
-    let project = scope.segments().join("/");
-    let purpose = |id| Purpose::Project {
-        id,
-        project: &project,
+) -> Result<Option<Parent>, OpError> {
+    let refused = |why: &str| Err(OpError::Refused(why.into()));
+    let path = scope.segments().join("/");
+    let state_at = torngat_seam::tenancy_state_key(scope)?;
+    let not_found = || {
+        // A volume that has a key had a project: its state key is gone or damaged.
+        if let Some(id) = needs {
+            tracing::error!(volume = %volume, project = path, needs = %id,
+                "the project of a volume that has a key is not found");
+        }
+        refused("the volume's project is not found")
     };
+    let Some(v) = store.get(&state_at).await? else {
+        return not_found();
+    };
+    let Ok(state) = StateKey::decode(TenancyKind::Project, &v.value) else {
+        tracing::error!(project = path, "the project's state key is unreadable");
+        return not_found();
+    };
+    let uid = state.uid;
+    let state_as_read = Condition::Revision {
+        key: state_at,
+        revision: v.revision,
+    };
+
+    let at = keys::project_key(uid)?;
+    let found = match store.get(&at).await? {
+        None => None,
+        Some(v) => match ProjectKeyRecord::decode(uid, &v.value)? {
+            ProjectKeyRecord::Destroyed { .. } => {
+                tracing::error!(project_uid = %uid, "the project's key is destroyed");
+                return refused("the project's key is destroyed");
+            }
+            ProjectKeyRecord::Live(rec) if rec.scope != *scope => {
+                let of = rec.scope.segments().join("/");
+                tracing::error!(project_uid = %uid, of, asked = path, "project key is another project's");
+                return refused("the project's key is another project's");
+            }
+            ProjectKeyRecord::Live(rec) => Some((rec, v.revision)),
+        },
+    };
+    match needs {
+        Some(id) if found.as_ref().is_none_or(|(rec, _)| rec.id != id) => {
+            tracing::error!(volume = %volume, project_uid = %uid, needs = %id,
+                "the key that wraps a volume's key is not there");
+            return refused(NO_PROJECT_KEY);
+        }
+        None if state.state != State::Active => {
+            return refused("the volume's project is being deleted");
+        }
+        _ => {}
+    }
+
+    let mut text = [0; uuid::fmt::Hyphenated::LENGTH];
     let platform = platform_key.key();
-    let rec = match get::<ProjectKeyRecord>(store, &at).await? {
-        Some(r) => r,
-        None if !create => return Err(internal(format!("the key of {project} is gone"))),
+    let (rec, revision) = match found {
+        Some(found) => found,
         None => {
             let id = Uuid::now_v7();
             let key = Secret::generate().map_err(internal)?;
-            let rec = ProjectKeyRecord {
+            let wrapped = platform.wrap(&key, project_purpose(id, uid, &mut text));
+            let rec = LiveProjectKey {
+                scope: scope.clone(),
+                id,
+                platform_key: platform_key.id().to_owned(),
+                wrapped: wrapped.map_err(internal)?,
+            };
+            let value = ProjectKeyRecord::Live(rec.clone()).encode(uid)?;
+            let conditions = vec![Condition::Absent { key: at.clone() }, state_as_read.clone()];
+            let made = write_if(store, conditions, at.clone(), value, writes).await?;
+            let Some(revision) = made else {
+                return Ok(None);
+            };
+            tracing::info!(project_uid = %uid, key_id = %id, "project key made");
+            (rec, revision)
+        }
+    };
+    if rec.platform_key != platform_key.id() {
+        return Err(internal(format!("{path} needs another platform key")));
+    }
+    let key = platform
+        .unwrap(&rec.wrapped, project_purpose(rec.id, uid, &mut text))
+        .map_err(internal)?;
+    let record_as_read = Condition::Revision { key: at, revision };
+    Ok(Some(Parent {
+        id: rec.id,
+        key,
+        as_read: vec![state_as_read, record_as_read],
+    }))
+}
+
+/// The key of the platform's own volumes, by name: the platform has no uid and is never deleted.
+/// `needs` and the answer as [`project_key`]'s.
+async fn platform_scope_key(
+    store: &Store,
+    platform_key: &PlatformKey,
+    needs: Option<Uuid>,
+    writes: &mut u8,
+) -> Result<Option<Parent>, OpError> {
+    let at = keys::platform_scope_key()?;
+    let purpose = |id| Purpose::Project {
+        id,
+        project: "platform",
+    };
+    let platform = platform_key.key();
+    let rec = match get::<PlatformScopeKeyRecord>(store, &at).await? {
+        Some(r) => r,
+        None if needs.is_some() => return Err(internal("the key of platform is gone")),
+        None => {
+            let id = Uuid::now_v7();
+            let key = Secret::generate().map_err(internal)?;
+            let rec = PlatformScopeKeyRecord {
                 id,
                 platform_key: platform_key.id().to_owned(),
                 wrapped: platform.wrap(&key, purpose(id)).map_err(internal)?,
             };
-            *writes += 1;
-            create_or_get(store, at, rec).await?
+            let conditions = vec![Condition::Absent { key: at.clone() }];
+            let value = serde_json::to_vec(&rec)?;
+            if write_if(store, conditions, at, value, writes)
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            rec
         }
     };
     if rec.platform_key != platform_key.id() {
-        return Err(internal(format!("{project} needs another platform key")));
+        return Err(internal("platform needs another platform key"));
+    }
+    if let Some(needs) = needs.filter(|needs| *needs != rec.id) {
+        let id = rec.id;
+        return Err(internal(format!(
+            "a platform volume needs project key {needs}, not {id}"
+        )));
     }
     let key = platform
         .unwrap(&rec.wrapped, purpose(rec.id))
         .map_err(internal)?;
-    Ok((rec.id, key))
+    Ok(Some(Parent {
+        id: rec.id,
+        key,
+        as_read: Vec::new(),
+    }))
 }
 
 /// Destroys the keys of volumes that are gone. Returns how many.

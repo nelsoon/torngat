@@ -1927,6 +1927,7 @@ fn api_app(three: &Three, id: NodeId) -> axum::Router {
         leader: Leader::new(m.store.clone(), records()).with_ports(three.port, 8443),
         current: m.ctl.current.clone(),
         runs: torngat_apiserver::Runs::Services,
+        places: torngat_apiserver::places::Places::default(),
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
     };
     torngat_apiserver::router(state).layer(axum::Extension(torngat_apiserver::testing::admin()))
@@ -2060,6 +2061,8 @@ async fn pool_of(three: &Three, name: &str, node: &str) -> serde_json::Value {
 
 /// A volume of the project, placed in `pool` and in use by an instance: its node may have its key.
 async fn volume_in(three: &Three, name: &str, pool: &serde_json::Value) -> Uuid {
+    // A key is made only in a project that is there.
+    torngat_apiserver::testing::write_project(&three.leader().await, "acme", "web").await;
     let uid = Uuid::now_v7();
     let o = json!({
         "metadata": {"name": name, "scope": scope(), "uid": uid, "generation": 1},
