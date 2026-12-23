@@ -121,7 +121,7 @@ struct StoredTag {
 /// The tags of a node from their record.
 pub fn decode_tags(value: &[u8]) -> Result<Tags, TagDamage> {
     let StoredTags { v: _, tags } = exactly(value, MAX_NODE_TAGS_RECORD_LEN)?;
-    let tags = tags.into_iter().map(|t| (t.key, t.value));
+    let tags = tags.iter().map(|t| (t.key, t.value));
     check_tags(tags.clone())?;
     Ok(tags.collect())
 }
