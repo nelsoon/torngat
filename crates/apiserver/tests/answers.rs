@@ -55,8 +55,8 @@ fn node(n: &str) -> Value {
 async fn an_operators_delete_answers_an_empty_object() {
     let (app, store, _dir) = env().await;
     put(&store, ["nodes", "n1"], node("n1")).await;
-    let pool = json!({"cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
-                      "start": "203.0.113.10", "end": "203.0.113.20"});
+    let pool = json!({"scope": "external", "cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
+                      "first": "203.0.113.10", "last": "203.0.113.20"});
     let sum = "0".repeat(64);
     let source = json!({"url": "https://h/x", "checksum": {"sha256": sum}});
     let made = [
@@ -105,7 +105,9 @@ async fn an_operators_delete_answers_an_empty_object() {
     let token: Value = serde_json::from_str(&text).unwrap();
     let id = token["name"].as_str().unwrap();
     deleted(&app, &format!("joinTokens/{id}")).await;
-    deleted(&app, "nodes/n1").await;
+    // Another node: a pool that is being deleted still holds its own.
+    put(&store, ["nodes", "n2"], node("n2")).await;
+    deleted(&app, "nodes/n2").await;
     store.shutdown().await.unwrap();
 }
 
