@@ -11,10 +11,9 @@ use torngat_api::Name;
 
 use crate::Cli;
 use crate::common::{
-    RMW_TRIES, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
-    update_body,
+    answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
-use crate::http::Client;
+use crate::http::{ApiError, Client};
 use crate::input::{holds_private_key, path_arg};
 use crate::output;
 
@@ -41,6 +40,13 @@ pub(crate) struct One {
 impl One {
     fn path(&self) -> String {
         format!("{}/{}", collection(&self.name.org), self.name.provider)
+    }
+
+    /// Asks for the custom method `name` of the provider.
+    async fn action(&self, c: &Client, name: &str, body: &Value) -> Result<Vec<u8>, ApiError> {
+        let path = format!("{}:{name}", self.path());
+        c.request("POST", &path, Some(body.to_string().into_bytes()))
+            .await
     }
 }
 
@@ -182,7 +188,14 @@ pub(crate) enum ProviderCmd {
     },
     /// Refuse every token of a provider from now on, whatever its age: the emergency stop, for a
     /// provider whose signing key is stolen
-    Disable(One),
+    Disable {
+        #[command(flatten)]
+        one: One,
+        /// Disable it even if that locks you out. Nobody signs in through a provider yet, so
+        /// nothing asks for it yet
+        #[arg(long)]
+        acknowledge_lock_out: bool,
+    },
     /// Accept the tokens of a disabled provider again, with keys fetched again: a minute after the
     /// last change of its keys at the earliest
     Enable(One),
@@ -271,7 +284,10 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             }
             Ok(())
         }
-        ProviderCmd::Disable(one) => disable(c, one).await,
+        ProviderCmd::Disable {
+            one,
+            acknowledge_lock_out,
+        } => disable(c, one, *acknowledge_lock_out).await,
         ProviderCmd::Enable(one) => enable(c, one).await,
         ProviderCmd::Delete { one, etag } => {
             let named = etag.as_ref().map(|e| format!("?etag=%22{e}%22"));
@@ -293,9 +309,8 @@ fn is_earlier(new: Option<&str>, old: Option<&str>) -> bool {
 async fn enable(c: &Client, one: &One) -> Result<(), String> {
     let path = one.path();
     let read = parse(&c.request("GET", &path, None).await?)?;
-    let body = update_body(&read, |spec| spec["disabled"] = json!(false))?;
-    let body = body.to_string().into_bytes();
-    let done = c.request("PATCH", &path, Some(body)).await;
+    let body = json!({"etag": read["metadata"]["etag"]});
+    let done = one.action(c, "enable", &body).await;
     let done = done.map_err(|e| {
         if e.status != 409 {
             return e.text;
@@ -310,36 +325,22 @@ async fn enable(c: &Client, one: &One) -> Result<(), String> {
     Ok(())
 }
 
-/// The emergency stop. Sent without the etag read, so that few changes made meanwhile are in its
-/// way. Those that are (`400`: a sign-out set since it read, which it would take back; `409`: a
-/// write at the same moment) have it read and sent again, at most [`RMW_TRIES`] times in all. A
+/// The emergency stop. Nothing is read first: the API changes `disabled` alone, whatever the
+/// provider is by then, and itself tries again when another change is made at the same moment. A
 /// failure says whether the provider is stopped.
-async fn disable(c: &Client, one: &One) -> Result<(), String> {
-    let path = one.path();
-    let ProviderName { org, provider } = &one.name;
-    let not_stopped = |why: String| format!("{why}. {org}/{provider} is NOT stopped");
-    let mut why = String::new();
-    for _ in 0..RMW_TRIES {
-        let read = c.request("GET", &path, None).await;
-        let read = parse(&read.map_err(|e| not_stopped(e.text))?).map_err(not_stopped)?;
-        let mut body = json!({"spec": read["spec"]});
-        body["spec"]["disabled"] = json!(true);
-        let body = body.to_string().into_bytes();
-        match c.request("PATCH", &path, Some(body)).await {
-            Ok(done) => {
-                answer(&done);
-                return Ok(());
-            }
-            Err(e) if matches!(e.status, 400 | 409) => why = e.text,
-            Err(e) if (401..500).contains(&e.status) => return Err(not_stopped(e.text)),
+async fn disable(c: &Client, one: &One, acknowledge_lock_out: bool) -> Result<(), String> {
+    let body = json!({"acknowledge_lock_out": acknowledge_lock_out});
+    let done = one.action(c, "disable", &body).await;
+    let done = done.map_err(|e| {
+        let ProviderName { org, provider } = &one.name;
+        let stopped = if e.status < 500 && !e.is_unknown() {
+            "NOT stopped"
+        } else {
             // It may have been made.
-            Err(e) => {
-                return Err(format!(
-                    "{}. {org}/{provider} is not known to be stopped: look at it, or run this again",
-                    e.text
-                ));
-            }
-        }
-    }
-    Err(not_stopped(why))
+            "not known to be stopped: look at it, or run this again"
+        };
+        format!("{}. {org}/{provider} is {stopped}", e.text)
+    })?;
+    answer(&done);
+    Ok(())
 }

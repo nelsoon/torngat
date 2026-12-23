@@ -7987,6 +7987,7 @@ async fn a_change_of_an_identity_provider_is_logged() {
     let e = env().await;
     let logs = LogCapture::start();
     let corp = "/v1/orgs/acme/identityProviders/corp";
+    let disable = "/v1/orgs/acme/identityProviders/corp:disable";
     let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
     let spec = |disabled: bool| {
         json!({"spec": {"issuer": "https://secret.example", "audiences": ["Secret"],
@@ -8005,7 +8006,7 @@ async fn a_change_of_an_identity_provider_is_logged() {
             Some(json!({"labels": {"a": "secret"}})),
             StatusCode::OK,
         ),
-        ("PATCH", corp, Some(spec(true)), StatusCode::OK),
+        ("POST", disable, Some(json!({})), StatusCode::OK),
         ("PATCH", corp, Some(json!({"spec": longer})), StatusCode::OK),
         ("PATCH", corp, Some(spec(false)), StatusCode::BAD_REQUEST),
         ("DELETE", corp, None, StatusCode::TOO_MANY_REQUESTS),

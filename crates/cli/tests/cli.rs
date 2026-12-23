@@ -607,7 +607,9 @@ async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
         let seen = seen.clone();
         async move {
             if req.method() != "GET" {
+                // The query, or the custom method.
                 let query = req.uri().query().unwrap_or_default().to_owned();
+                let query = query + req.uri().path().split_once(':').map_or("", |(_, m)| m);
                 let body = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
                 let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 seen.lock().unwrap().push((query, body));
@@ -620,6 +622,7 @@ async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
     let api = serve_app(app, Listener::Loopback, chain, key).await;
     for args in [
         &["disable", "acme/corp"][..],
+        &["disable", "acme/corp", "--acknowledge-lock-out"],
         &["enable", "acme/corp"],
         &["update", "acme/corp", "--max-token-age=600"],
         &["update", "acme/corp", "--new-keys"],
@@ -640,8 +643,9 @@ async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
     };
     let with_etag = |spec: Value| (none(), json!({"etag": etag, "spec": spec}));
     let want = [
-        (none(), json!({"spec": but("disabled", json!(true))})),
-        with_etag(but("disabled", json!(false))),
+        ("disable".into(), json!({"acknowledge_lock_out": false})),
+        ("disable".into(), json!({"acknowledge_lock_out": true})),
+        ("enable".into(), json!({"etag": etag})),
         with_etag(but("max_token_age_seconds", json!(600))),
         with_etag(but("keys_generation", json!(8))),
         (named(), Value::Null),
@@ -700,7 +704,7 @@ async fn a_provider_that_changed_meanwhile_is_not_enabled() {
     assert_eq!(o.code, 1, "{}", o.stdout);
     let said = "acme/corp was not enabled. It changed: look at it, then run this again";
     assert!(o.stderr.contains(said), "{}", o.stderr);
-    let enabled = json!({"etag": "\"a\"", "spec": {"disabled": false}});
+    let enabled = json!({"etag": "\"a\""});
     assert_eq!(*sent.lock().unwrap(), std::slice::from_ref(&enabled));
     let o = e.exec(&enable, "key", &api).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
@@ -742,34 +746,28 @@ async fn a_sign_out_taken_back_is_said() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A change made between what `disable` read and what it sent is refused by the API (`400`: it would
-/// take back a sign-out; `409`: the write lost to another one): it reads and sends again, a bounded
-/// number of times and never with an etag. When it gives up it says that the provider is not
-/// stopped, or, when the answer does not tell, that it is not known to be.
+/// `disable` reads nothing first and sends no version, so no change made meanwhile is in its way (the
+/// API tries again itself). A refusal says that the provider is not stopped, or, when the answer does
+/// not tell, that it is not known to be.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_emergency_stop_is_sent_again_after_a_change_made_meanwhile() {
+async fn a_failed_emergency_stop_says_whether_the_provider_is_stopped() {
     let e = Env::new().await;
-    // The status of a refusal, how many there are, how often the stop is sent, what is said.
-    for (status, refusals, tries, said) in [
-        (400, 1, 2, None),
-        (409, 1, 2, None),
-        (409, 3, 4, None),
-        (400, 9, 4, Some("acme/corp is NOT stopped")),
-        (409, 9, 4, Some("acme/corp is NOT stopped")),
-        (403, 9, 1, Some("acme/corp is NOT stopped")),
-        (503, 9, 1, Some("acme/corp is not known to be stopped")),
+    for (status, said) in [
+        (200, None),
+        (400, Some("acme/corp is NOT stopped")),
+        (409, Some("acme/corp is NOT stopped")),
+        (403, Some("acme/corp is NOT stopped")),
+        (500, Some("acme/corp is not known to be stopped")),
+        (503, Some("acme/corp is not known to be stopped")),
     ] {
-        // Each read finds another spec.
-        let specs = (1..=4).map(|read| json!({"disabled": false, "read": read}));
-        let (api, sent) = changing_provider(&e, specs.collect(), refusals, status).await;
+        let specs = vec![json!({"disabled": false})];
+        let (api, sent) = changing_provider(&e, specs, 9, status).await;
         let o = e.exec(&["provider", "disable", "acme/corp"], "key", &api);
         let o = o.await;
         assert_eq!(o.code, i32::from(said.is_some()), "{status}: {}", o.stderr);
         assert!(o.stderr.contains(said.unwrap_or("")), "{}", o.stderr);
-        let want: Vec<Value> = (1..=tries)
-            .map(|read| json!({"spec": {"disabled": true, "read": read}}))
-            .collect();
-        assert_eq!(*sent.lock().unwrap(), want, "{status}");
+        let want = json!({"acknowledge_lock_out": false});
+        assert_eq!(*sent.lock().unwrap(), [want], "{status}");
     }
     let nowhere = nowhere().await;
     let o = e.exec(&["provider", "disable", "acme/corp"], "key", &nowhere);

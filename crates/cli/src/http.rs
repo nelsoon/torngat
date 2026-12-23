@@ -54,6 +54,13 @@ pub struct ApiError {
     pub text: String,
 }
 
+impl ApiError {
+    /// Whether the change asked for may have been made all the same ([`UNKNOWN_OUTCOME`]).
+    pub fn is_unknown(&self) -> bool {
+        self.text.contains(UNKNOWN_OUTCOME)
+    }
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)

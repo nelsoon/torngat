@@ -951,6 +951,8 @@ instance's link cleared (one transaction).
   which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
+  `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the
+  etag read; a `PATCH` that changes it is refused.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
