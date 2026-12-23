@@ -191,48 +191,52 @@ fn no_custom_role_reaches_what_is_closed() {
     assert!(seen >= Permission::ALL.len(), "{seen}");
 }
 
-/// A permission that only predefined roles hold is set aside in a stored role, as one that is not
-/// known: a later release can close one that was open, and must not take the rest of every role
-/// that has it. It gives nothing, and the key alone gives the role.
+/// A permission that only predefined roles hold is set aside in a stored role of its side, as one
+/// that is not known: a later release can close one that was open, and must not take the rest of
+/// every role that has it. It gives nothing, and the key alone gives the role.
 #[test]
 fn a_permission_closed_since_is_set_aside_alone() {
-    let platform = Node::Platform {};
+    let (platform, acme_org) = (Node::Platform {}, org("acme"));
     let mut w = world();
-    let ops = ("ops", RoleOwner::Platform, ROLE);
-    grant(&mut w, 100, &platform, ops, principal(OPERATORS, "ann"));
-    w.grant(
-        101,
-        &platform,
-        "platform.admin",
-        principal(OPERATORS, "bob"),
-    );
-    let (ann, bob) = (operator(), user(Owner::Platform, OPERATORS, "bob"));
+    let mut both = |on: &Node, id, owner, provider, admin| {
+        let ops = ("ops", owner, ROLE);
+        grant(&mut w, id, on, ops, principal(provider, "ann"));
+        w.grant(id + 1, on, admin, principal(provider, "bob"));
+    };
+    let (of_platform, of_org) = (RoleOwner::Platform, RoleOwner::Organization);
+    both(&platform, 100, of_platform, OPERATORS, "platform.admin");
+    both(&acme_org, 200, of_org, CORP, "admin");
+    let bob = user(Owner::Platform, OPERATORS, "bob");
+    let on_platform = (&platform, CustomOwner::Platform, NODES, operator(), bob);
+    let on_acme = (&acme_org, acme(), READ, of_acme("ann"), of_acme("bob"));
     let mut seen = 0;
     let closed = |p: &&Permission| p.class() == Class::PredefinedOnly;
     for p in Permission::ALL.iter().filter(closed) {
-        let stored = record("ops", ROLE, &[NODES.name(), p.name()]);
+        let of_platform = p.name().starts_with("platform.");
+        let side = if of_platform { &on_platform } else { &on_acme };
+        let (on, whose, open, ann, bob) = side;
+        let stored = record("ops", ROLE, &[open.name(), p.name()]);
         let value = stored.encode().unwrap().unwrap();
-        let read = decode_roles(&CustomOwner::Platform, [("ops", value.as_slice())]);
+        let read = decode_roles(whose, [("ops", value.as_slice())]);
         assert_eq!(read.damaged, [], "{p}");
         let catalogue = Catalogue::predefined().with_stored(read).unwrap();
-        let (name, owner) = (role("ops"), Some(RoleOwner::Platform));
+        let (name, owner) = (role("ops"), Some(whose.kind()));
         let ops = catalogue.find(&name, owner).unwrap();
-        assert_eq!(ops.permissions, [NODES].into());
+        assert_eq!(ops.permissions, [*open].into());
         let aside = &ops.custom.as_ref().unwrap().inactive;
         assert_eq!(aside, &[p.name().to_owned()].into());
 
-        assert!(allows(&w, &catalogue, &ann, NODES, &platform));
-        assert!(!allows(&w, &catalogue, &ann, *p, &platform), "{p}");
-        let facts = w.facts(&platform);
-        let named = custom_roles_for(&catalogue, &facts, &ann, *p, Scope::Platform);
+        assert!(allows(&w, &catalogue, ann, *open, on), "{p}");
+        assert!(!allows(&w, &catalogue, ann, *p, on), "{p}");
+        let facts = w.facts(on);
+        let named = custom_roles_for(&catalogue, &facts, ann, *p, scope(on));
         assert_eq!(named, [], "{p}");
-        let give =
-            |who| may_give_role(&catalogue, &facts, who, &name, owner, Scope::Platform).unwrap();
-        assert_eq!(give(&bob), Give::InactivePermission, "{p}");
+        let give = |who| may_give_role(&catalogue, &facts, who, &name, owner, scope(on)).unwrap();
+        assert_eq!(give(bob), Give::InactivePermission, "{p}");
         assert_eq!(give(&Who::Key), Give::Yes, "{p}");
         seen += 1;
     }
-    assert!(seen >= 8, "{seen}");
+    assert!(seen >= 11, "{seen}");
 }
 
 /// A stored role keeps its holders whatever its title and description are: a release can come to

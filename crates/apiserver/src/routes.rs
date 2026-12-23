@@ -497,8 +497,8 @@ impl Routes {
 pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::{
-        admin_keys, backup, console, images, join_tokens, members, networks, registrations,
-        removals, settings, storage, tenancy,
+        admin_keys, backup, console, identity_providers, images, join_tokens, members, networks,
+        registrations, removals, settings, storage, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -536,6 +536,8 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     const NETWORK: &str = "/v1/orgs/{org}/projects/{project}/networks/{network}";
     const ORGANIZATIONS: &str = "/v1/platform/organizations";
     const ORGANIZATION: &str = "/v1/orgs/{org}";
+    const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
+    const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
@@ -1188,6 +1190,41 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        IDENTITY_PROVIDERS,
+        Reads,
+        organization(IamProvidersList),
+        identity_providers::list_identity_providers,
+    )
+    .add(
+        Post,
+        IDENTITY_PROVIDERS,
+        Writes,
+        organization(IamProvidersCreate),
+        identity_providers::create_identity_provider,
+    )
+    .add(
+        Get,
+        IDENTITY_PROVIDER,
+        Reads,
+        organization(IamProvidersGet),
+        identity_providers::get_identity_provider,
+    )
+    .add(
+        Patch,
+        IDENTITY_PROVIDER,
+        Writes,
+        organization(IamProvidersUpdate),
+        identity_providers::update_identity_provider,
+    )
+    .add(
+        Delete,
+        IDENTITY_PROVIDER,
+        Writes,
+        organization(IamProvidersDelete),
+        identity_providers::delete_identity_provider,
+    )
+    .add(
+        Get,
         PROJECTS,
         Reads,
         organization(TenancyProjectsList),
@@ -1431,8 +1468,12 @@ mod tests {
                 .collect();
             let want = if r.path.starts_with("/v1/platform/") {
                 Scope::Platform
-            } else if r.path == "/v1/orgs/{org}" || r.path == "/v1/orgs/{org}/projects" {
-                // The organization itself, and the collection of its projects.
+            } else if r.path == "/v1/orgs/{org}"
+                || r.path == "/v1/orgs/{org}/projects"
+                || r.path == "/v1/orgs/{org}/identityProviders"
+                || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
+            {
+                // The organization itself, the collection of its projects, its identity providers.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -1459,6 +1500,15 @@ mod tests {
             assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
+        // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
+        // its own.
+        let after_the_body = [
+            // `making_a_controller_is_the_administrator_key_s_alone`
+            Permission::PlatformNodesMakeController,
+        ];
+        for p in after_the_body {
+            assert!(used.insert(p), "{p}: a route names it");
+        }
         let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
     }
@@ -1576,6 +1626,11 @@ POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
 GET /v1/orgs/{org} tenancy.organizations.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
+GET /v1/orgs/{org}/identityProviders iam.providers.list
+POST /v1/orgs/{org}/identityProviders iam.providers.create
+GET /v1/orgs/{org}/identityProviders/{provider} iam.providers.get
+PATCH /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
+DELETE /v1/orgs/{org}/identityProviders/{provider} iam.providers.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
@@ -1761,9 +1816,8 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
         may.join(", ")
     }
 
-    /// Who may call each route, one line a route, a custom method's with its suffix. The roles
-    /// decide nothing yet: until the gate asks them, the administrator's key alone calls every
-    /// route, and it always may. A route added has no line until someone has decided who may call
+    /// Who may call each route, one line a route, a custom method's with its suffix. The
+    /// administrator's key always may. A route added has no line until someone has decided who may call
     /// it.
     ///
     /// An operation is the key's alone until its path says which project it is of.
@@ -1775,6 +1829,11 @@ POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
+GET /v1/orgs/{org}/identityProviders: admin, auditor
+POST /v1/orgs/{org}/identityProviders: admin
+GET /v1/orgs/{org}/identityProviders/{provider}: admin, auditor
+PATCH /v1/orgs/{org}/identityProviders/{provider}: admin
+DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
