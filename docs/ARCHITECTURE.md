@@ -39,10 +39,11 @@ that does not decode is a bad request. An update without an etag is read-modify-
 compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
-What a tenant may read of an instance, a volume, an image or a network is a type of its own, a
-view (`api/src/view.rs`): it lists the fields shown, and leaves out what is the operator's (the
-node, the pool, the format state). A field added to the stored metadata or status is hidden until
-it is added to the view and to the pinned list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
+What a tenant may read of an instance, a volume, an image or a network, and of its organization,
+folders and projects, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
+and leaves out what is the operator's (the node, the pool, the format state, the cell). A field
+added to the stored metadata or status is hidden until it is added to the view and to the pinned
+list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
 answer the stored objects.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
@@ -72,6 +73,14 @@ only by a create that made something. What `creates::parts` makes stays at least
 store's limits, room for quotas. An operation holds its project's uid: a create's from the project it was made in; a
 delete's read after the instance, whose revision then proves it. The scheduler makes volumes in a project on the
 condition of their owner's record, not of the project.
+
+**What names a volume type** (an instance's boot disk, a volume, an image, also one of the platform). The create reads the
+type and is made on the condition that its record is still at that revision; when only the record changed, it reads the type
+again (`creates::make`). The delete of a type (`delete_type_then`, `crates/apiserver/src/storage.rs`) marks it with
+`metadata.delete_time`, reads the instances, the images and then the volumes, and deletes it, or takes the mark off when
+one names it. A create made before the mark is so found, and one after it is refused. A delete that finds a mark, left by
+one cut short or set by one that still runs, goes on from it: each ends on the marked revision, so one of them decides.
+Only the API writes a type's record; the controller's passes read it, whether it is marked or not.
 
 ## Components
 
@@ -264,7 +273,11 @@ condition of their owner's record, not of the project.
   (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only in the last health of an offline node's role), a
   pinned lowercase `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each
   read (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
-  `status.role_removals`, never stores it and never takes it from input. `compute` is `removing` while its removal
+  `status.role_removals`, never stores it and never takes it from input. A page of nodes reads what the server keeps
+  apart from their records (the removals of `compute`, the boot checks, the identities) together (#160,
+  `crates/apiserver/src/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
+  to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
+  it); each record is linearizable, the kinds and the nodes are not one view. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
   is `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while
   its kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held`
@@ -676,6 +689,11 @@ condition of their owner's record, not of the project.
   fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
+- An authenticated request that is served here takes a place, or is answered `429` at once
+  (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
+  listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the
+  permission; it is given back when the request, or the task that finishes its work, ends. The version takes none.
+  Such a request's body has 30 s, an image part's 30 s without a byte (`body_time.rs`), then `408`.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
@@ -701,8 +719,8 @@ condition of their owner's record, not of the project.
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing
   sent, a `503` with `Retry-After`, a `429`, a `503` to a read, 3 redirects, each a `307` before
-  any handler), with one more round after `Retry-After` (at most 2 s) when no address had a
-  leader; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
+  any handler), with one more round after `Retry-After` (at most 2 s) when nothing was done at any
+  address; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
   same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd run`
   warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
   controller from its own copy come later, group by group, from the same table. A console session

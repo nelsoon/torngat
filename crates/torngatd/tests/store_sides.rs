@@ -559,8 +559,8 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/crud.rs",
-        "create",
-        "the key of the `Kind` it is a method of, named by the constant it is called on",
+        "create_then",
+        "the key of the `Kind` it is a method of, named by the constant it is called on, and its volume type's as a condition (`TYPES`, from `type_as_read`)",
     ),
     (
         "crates/apiserver/src/crud.rs",
@@ -601,6 +601,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/handlers.rs",
         "undecommission",
         "the node's key, from `delete_node` and `remove_node`",
+    ),
+    (
+        "crates/apiserver/src/node_records.rs",
+        "read_together",
+        "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'",
     ),
     (
         "crates/apiserver/src/networks.rs",
