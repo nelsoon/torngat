@@ -2558,6 +2558,63 @@ async fn after_a_round_without_a_leader_the_cli_waits_and_tries_once_more() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A `429` over a bound on the requests served at once (of this key, or of the controller) did
+/// nothing: the CLI goes on to the next address, a change too; when none served it, it waits as
+/// `Retry-After` says and makes one more round, one only, then fails with the reason's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_429_of_each_reason_is_tried_at_the_next_address_then_once_more() {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    let e = Env::new().await;
+    let body = e.dir.path().join("token.json");
+    std::fs::write(&body, json!({"ttl_seconds": 3600}).to_string()).unwrap();
+    let post = ["api", "POST", "/v1/platform/joinTokens", "--data"];
+    let post = [&post[..], &[body.to_str().unwrap()]].concat();
+    for (one_key, text) in [
+        (true, "RESOURCE_EXHAUSTED: too many requests of this key"),
+        (false, "RESOURCE_EXHAUSTED: this controller is serving"),
+    ] {
+        // An API whose places are held until its request number `free_at`, and its requests.
+        let busy = async |free_at: usize| {
+            let state = testing::state(&e.store, e.dir.path());
+            let held = if one_key {
+                let key = testing::admin_key().1;
+                testing::hold_places(&state.places, Listener::Network, key)
+            } else {
+                testing::hold_network_places(&state.places)
+            };
+            let (got, held) = (counter(), Arc::new(Mutex::new(held)));
+            let counted = got.clone();
+            let layer = axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    if counted.fetch_add(1, Ordering::SeqCst) + 1 == free_at {
+                        held.lock().unwrap().clear();
+                    }
+                    next.run(req)
+                },
+            );
+            let app = torngat_apiserver::router(state).layer(layer);
+            let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+            (serve_app(app, Listener::Network, chain, key).await, got)
+        };
+        let made = join_tokens(&e).await;
+        let (never, got) = busy(usize::MAX).await;
+        let api = e.api.clone();
+        let o = e.exec(&post, "key", &format!("{never},{api}")).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!((count(&got), join_tokens(&e).await), (1, made + 1));
+        let o = e.exec(&post, "key", &never).await;
+        assert_eq!(o.code, 1, "{}", o.stdout);
+        assert!(o.stderr.contains(text), "{}", o.stderr);
+        assert_eq!((count(&got), join_tokens(&e).await), (3, made + 1));
+        let (once, got) = busy(2).await;
+        let o = e.exec(&post, "key", &once).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!((count(&got), join_tokens(&e).await), (2, made + 2));
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// Case 14: a controller of the earlier version that does not lead answers `503` without
 /// `Retry-After`, as it did, and redirects nothing: the CLI passes it over to the next address for
 /// a read (`GET`). A write answered so is the answer (its outcome cannot be told from a leader's

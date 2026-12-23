@@ -22,6 +22,12 @@ then repeat only what is missing (a create repeated after it was made answers `4
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
 you sent a create or delete again may mean that the first one was done.
 
+`429 RESOURCE_EXHAUSTED` with a `Retry-After` header means that too many requests are being served at once, yours or
+everyone's. Nothing was done: send the same request again after that many seconds, and fewer at a time if it comes back.
+
+`408 DEADLINE_EXCEEDED` means that the data of your request did not arrive within 30 seconds, or, for a part of an
+image, stopped coming for 30 seconds. Nothing was done: send it again.
+
 To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept for
 its retries; ids are per project (a project's own create takes none). A create sent again with the same `request_id`
 makes nothing twice: it answers what the first one made (for an instance, its operation; for a volume, the volume, or
@@ -181,6 +187,9 @@ A session already open runs on until it closes, even if the key it was opened wi
   and becomes a volume like any other (another instance can use it in `disks`). `keep` can be changed at any time before
   the delete, which follows the last change that was answered. The instance's name must then be at most
   58 characters, and no other volume may have that name.
+- Creating an instance, a volume or an image is refused with `400 FAILED_PRECONDITION` and `volume type ... is being
+  deleted` while your operator removes its volume type: use another type, or ask your operator if it stays so. `409
+  ABORTED` with `the volume type kept changing: retry` means that nothing was made: send the create again.
 - A disk's speed (IOPS, bytes per second) may be limited by its volume type, by the volume's size for some types: ask
   your operator what each type gives.
 - `disks` are volumes of the same project, made before. They are never deleted with the instance. At most 16, each used by

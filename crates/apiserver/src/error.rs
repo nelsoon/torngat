@@ -1,4 +1,6 @@
-//! Errors in the AIP-193 shape: `{"error": {"code", "status", "message"}}`.
+//! Errors in the AIP-193 shape: `{"error": {"code", "status", "message"}}`, with `details` where a
+//! client may want the reason apart from the text ([`ApiError::PrincipalInFlight`],
+//! [`ApiError::ApiBusy`]).
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -25,6 +27,19 @@ pub enum ApiError {
     /// kept. Nothing was judged or counted.
     #[error("too many requests from this address are being authenticated at once: retry")]
     TooManyInFlight,
+    /// The caller has as many requests being served at once as one principal may from the network
+    /// ([`crate::places::MAX_PER_PRINCIPAL`]): `429` with `Retry-After`, the connection kept.
+    /// Nothing was done.
+    #[error("too many requests of this key are being served at once by this controller: retry")]
+    PrincipalInFlight,
+    /// This controller serves as many requests at once as it may ([`crate::places::MAX_REQUESTS`]):
+    /// as [`ApiError::PrincipalInFlight`]. Says nothing of who else is served.
+    #[error("this controller is serving as many requests at once as it can: retry")]
+    ApiBusy,
+    /// The request's body did not arrive in its time ([`crate::body_time`]): `408`, and the
+    /// connection is closed. Nothing was done.
+    #[error("the request's body did not arrive in time: nothing was done")]
+    BodyTooSlow,
     #[error("{0} not found")]
     NotFound(String),
     #[error("{0} already exists")]
@@ -77,9 +92,11 @@ impl ApiError {
         match self {
             ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
-            ApiError::TooManyRefusals | ApiError::TooManyInFlight => {
-                (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
-            }
+            ApiError::TooManyRefusals
+            | ApiError::TooManyInFlight
+            | ApiError::PrincipalInFlight
+            | ApiError::ApiBusy => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
+            ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
             ApiError::PermissionDenied { .. } => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             ApiError::AlreadyExists(_) | ApiError::NameTaken(_) => {
@@ -94,6 +111,16 @@ impl ApiError {
             | ApiError::PermissionUnchecked
             | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
+        }
+    }
+
+    /// Which bound on the requests served at once ([`crate::places`]) refused the request: the
+    /// `reason` of an AIP-193 `ErrorInfo`.
+    fn reason(&self) -> Option<&'static str> {
+        match self {
+            ApiError::PrincipalInFlight => Some("PRINCIPAL_IN_FLIGHT"),
+            ApiError::ApiBusy => Some("API_BUSY"),
+            _ => None,
         }
     }
 
@@ -182,11 +209,22 @@ impl IntoResponse for ApiError {
             tracing::error!(%detail, "internal error");
         }
         let (code, status) = self.parts();
-        let body = json!({"error": {"code": code.as_u16(), "status": status, "message": self.to_string()}});
+        let mut body = json!({"error": {"code": code.as_u16(), "status": status, "message": self.to_string()}});
+        if let Some(reason) = self.reason() {
+            body["error"]["details"] = json!([{
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": reason,
+                "domain": torngat_pki::API_NAME,
+                "metadata": {"place": "request"},
+            }]);
+        }
         let mut resp = (code, Json(body)).into_response();
         // A refused caller does not keep its connection: hyper closes it after this answer, so
-        // that refused requests cannot hold connections open.
-        if matches!(self, ApiError::Unauthenticated | ApiError::TooManyRefusals) {
+        // that refused requests cannot hold connections open. Nor does one whose body did not come.
+        if matches!(
+            self,
+            ApiError::Unauthenticated | ApiError::TooManyRefusals | ApiError::BodyTooSlow
+        ) {
             resp.headers_mut().insert(
                 axum::http::header::CONNECTION,
                 axum::http::HeaderValue::from_static("close"),
@@ -201,6 +239,8 @@ impl IntoResponse for ApiError {
                 | ApiError::PermissionUnchecked
                 | ApiError::NotCleared(_)
                 | ApiError::TooManyInFlight
+                | ApiError::PrincipalInFlight
+                | ApiError::ApiBusy
         ) {
             resp.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
@@ -267,6 +307,52 @@ mod tests {
             ApiError::NoLeader.to_string(),
             "no controller leads the cluster now: retry"
         );
+    }
+
+    /// A request over a bound on those served at once is `429` with `Retry-After: 1`, its
+    /// connection kept, and says which bound in the text and as an AIP-193 reason; no other error
+    /// has `details`.
+    #[tokio::test]
+    async fn the_429_says_which_bound_and_keeps_the_connection() {
+        use axum::http::header;
+        for (e, reason, message) in [
+            (
+                ApiError::PrincipalInFlight,
+                "PRINCIPAL_IN_FLIGHT",
+                "too many requests of this key are being served at once by this controller: retry",
+            ),
+            (
+                ApiError::ApiBusy,
+                "API_BUSY",
+                "this controller is serving as many requests at once as it can: retry",
+            ),
+        ] {
+            let resp = e.into_response();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+            assert!(resp.headers().get(header::CONNECTION).is_none());
+            assert_eq!(
+                body(resp).await,
+                json!({"error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": message,
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": reason,
+                        "domain": "api.torngat",
+                        "metadata": {"place": "request"},
+                    }],
+                }})
+            );
+        }
+        let other = body(ApiError::TooManyInFlight.into_response()).await;
+        assert!(other["error"].get("details").is_none(), "{other}");
+    }
+
+    async fn body(resp: Response) -> serde_json::Value {
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 16).await;
+        serde_json::from_slice(&b.unwrap_or_default()).unwrap_or_default()
     }
 
     /// #157: a request over its address's cap on key checks in flight is `429`, a message of its

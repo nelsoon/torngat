@@ -489,7 +489,11 @@ gate_mutant() { # gate_mutant LABEL SED-SCRIPT FILE: caught when gate_paths repo
   report caught "$got" "mutant caught: $1"
 }
 gate_mutant 'a path dropped from the gate' 's/|\\\.config\///' "$ti"
-gate_mutant 'a crates path dropped from the gate' 's/(keys|pki|attest|proto)/(keys|pki|attest)/' "$ti"
+gate_mutant 'a crates path dropped from the gate' 's/(keys|pki|attest|proto|/(keys|pki|attest|/' "$ti"
+for c in oidc iam fetch; do
+  gate_mutant "crates/$c dropped from the gate" "s/|$c//" "$ti"
+  gate_mutant "crates/$c dropped from CLAUDE.md's Gate paths" "s/\`crates\\/$c\\/\`, //" CLAUDE.md
+done
 gate_mutant 'a path dropped from CLAUDE.md' 's/`\.config\/`, //' CLAUDE.md
 gate_mutant 'a crates path dropped from CLAUDE.md' 's/`crates\/pki\/`, //' CLAUDE.md
 gate_mutant 'a path only in CLAUDE.md' 's/`api\/`, /`api\/`, `docs\/`, /' CLAUDE.md
