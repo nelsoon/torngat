@@ -1,6 +1,6 @@
 //! The two callers for the API, the customers' ([`Caller::Tenant`]) and the operators'
-//! ([`Caller::Platform`], #571): their lists of keys and of calls, written out, and what each is
-//! refused, in both forms of the handle. Nothing connects as them yet.
+//! ([`Caller::Platform`], #571): what each may ask and is refused, in both forms of the handle. Their
+//! lists written out are in `crates/seam/tests/callers.rs`. Nothing connects as them yet.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -11,11 +11,8 @@ use torngat_store::{Condition, Operation, Precondition, Store, Transaction};
 
 use super::scheduling::{Counted, every_operation, put_txn, under};
 use super::{key, n, open, prefix, refused};
-use crate::bounds::Bounds;
 use crate::server::{PLATFORM_CALLS, SCHEDULING_CALLS, SERVING_CALLS, TENANT_CALLS};
 use crate::{Caller, OpError, Seam};
-
-const API: [Caller; 2] = [Caller::Tenant, Caller::Platform];
 
 /// The operations of `calls`, by their gRPC names.
 fn operations(calls: &'static [&'static [&'static str]]) -> BTreeSet<&'static str> {
@@ -38,162 +35,6 @@ const NODE_FACING: [&str; 10] = [
     "VolumeDestroyKey",
     "VolumeKey",
 ];
-
-/// The calls of `Store` that every caller may make, and the four of the API's.
-const STORE_CALLS: [&str; 15] = [
-    "ApplyReadIndex",
-    "ConfirmLeader",
-    "Delete",
-    "Describe",
-    "Get",
-    "List",
-    "LocalGet",
-    "Put",
-    "ReadBehindLeader",
-    "ReadPrefixes",
-    "ReadSet",
-    "Transact",
-    "View",
-    "WaitApplied",
-    "Watch",
-];
-
-/// The lists of the two callers, whole. Each is a wall between the sides of the API: a change here
-/// is a change of what a program that is taken over reaches (docs/SECURITY-NOTES.md, the seam).
-#[test]
-fn the_callers_lists_known_answer() {
-    let platform_reads = [
-        "compute",
-        "iam/gone/orgs",
-        "iam/orgs",
-        "iam/platform",
-        "images",
-        "network",
-        "ops",
-        "platform/bootchecks",
-        "platform/hostnetworks",
-        "platform/jointokens",
-        "platform/nodeidentities",
-        "platform/noderegistrations",
-        "platform/nodes",
-        "platform/providernetworks",
-        "platform/raft/cleared",
-        "platform/raft/first",
-        "platform/raft/members",
-        "platform/raft/nextid",
-        "platform/roleremovals",
-        "platform/settings",
-        "platform/storagepools",
-        "platform/volumetypes",
-        "storage",
-        "tenancy",
-    ];
-    let platform_writes = [
-        "images/images",
-        "platform/hostnetworks",
-        "platform/jointokens",
-        "platform/noderegistrations",
-        "platform/nodes",
-        "platform/providernetworks",
-        "platform/roleremovals",
-        "platform/settings",
-        "platform/storagepools",
-        "platform/volumetypes",
-        "tenancy",
-    ];
-    let platform_deletes = [
-        "iam/gone/orgs",
-        "iam/orgs",
-        "network/allocations",
-        "ops/operations/orgs",
-        "ops/requests/orgs",
-        "ops/volumerequests/orgs",
-    ];
-    let tenant_reads = [
-        "compute/orgs",
-        "iam/gone/orgs",
-        "iam/orgs",
-        "images/images",
-        "images/orgs",
-        "network/orgs",
-        "ops",
-        "platform/providernetworks",
-        "platform/settings/adminkeys",
-        "platform/settings/images",
-        "platform/volumetypes",
-        "storage/orgs",
-        "tenancy",
-    ];
-    let tenant_writes = [
-        "compute/orgs",
-        "iam/gone/orgs",
-        "iam/orgs",
-        "images/orgs",
-        "network/orgs",
-        "ops",
-        "storage/orgs",
-        "tenancy",
-    ];
-    let t = Caller::Tenant;
-    assert_eq!(t.reads().allowed, tenant_reads);
-    assert_eq!(t.writes().allowed, tenant_writes);
-    assert!(t.reads().but.is_empty() && t.writes().but.is_empty());
-    assert!(t.deletes_only().allowed.is_empty());
-    let p = Caller::Platform;
-    assert_eq!(p.reads().allowed, platform_reads);
-    assert_eq!(
-        p.reads().but,
-        ["platform/settings/admintoken", "platform/settings/tpmroots"]
-    );
-    assert_eq!(p.writes().allowed, platform_writes);
-    assert_eq!(
-        p.writes().but,
-        [
-            "platform/settings/adminkeys",
-            "platform/settings/admintoken",
-            "platform/settings/level",
-            "platform/settings/tpmroots",
-        ]
-    );
-    assert_eq!(p.deletes_only().allowed, platform_deletes);
-    assert!(p.deletes_only().but.is_empty());
-    for c in [Caller::Serving, Caller::Scheduling] {
-        assert!(c.deletes_only().allowed.is_empty(), "{c:?}");
-    }
-    for c in API {
-        assert_eq!(c.local_gets(), ["platform/settings/adminkeys"], "{c:?}");
-        // What it may write or delete it may read: a condition reads its key.
-        for w in c.writes().allowed.iter().chain(c.deletes_only().allowed) {
-            let read = c.reads().allowed.iter().any(|r| super::super::under(w, r));
-            assert!(read, "{c:?}: {w}");
-        }
-    }
-    // The bounds of each one's socket.
-    let bounds = |calls_in_flight, full_readings, backups, project_ends| Bounds {
-        calls_in_flight,
-        watches: 16,
-        views: 2,
-        full_readings,
-        backups,
-        project_ends,
-    };
-    assert_eq!(Bounds::of(t), bounds(1024, 4, 0, 1));
-    assert_eq!(Bounds::of(p), bounds(256, 2, 1, 0));
-    for calls in [TENANT_CALLS, PLATFORM_CALLS] {
-        let store = calls.iter().flat_map(|l| l.iter());
-        let mut store: Vec<_> = store
-            .filter_map(|c| c.strip_prefix("/torngat.seam.v1.Store/"))
-            .collect();
-        store.sort_unstable();
-        assert_eq!(store, STORE_CALLS);
-        let all: usize = calls.iter().map(|l| l.len()).sum();
-        assert_eq!(
-            all,
-            STORE_CALLS.len() + operations(calls).len(),
-            "of another service"
-        );
-    }
-}
 
 /// The customers' caller writes nothing of the platform, and in a keyspace of resources nothing
 /// outside an organization; it reads no node, pool, member, join token nor other setting.
