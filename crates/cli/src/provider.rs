@@ -49,6 +49,16 @@ fn parse_time(s: &str) -> Result<String, &'static str> {
         .map_err(|_| "not a time as 2026-12-22T10:00:00Z")
 }
 
+/// An etag, with or without its quotes: without them.
+fn parse_etag(s: &str) -> Result<String, &'static str> {
+    let token = s.trim_matches('"');
+    let of_token = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    if token.is_empty() || !token.bytes().all(of_token) {
+        return Err("not an etag");
+    }
+    Ok(token.into())
+}
+
 fn collection(org: &Name) -> String {
     format!("/v1/orgs/{org}/identityProviders")
 }
@@ -168,7 +178,14 @@ pub(crate) enum ProviderCmd {
     /// last change of its keys at the earliest
     Enable(One),
     /// Delete a provider that is disabled. Its name cannot be used again in the organization
-    Delete(One),
+    Delete {
+        #[command(flatten)]
+        one: One,
+        /// Delete it only as this etag names it. Needed for a provider whose record cannot be read:
+        /// the refusal of a delete without one gives it
+        #[arg(long, value_parser = parse_etag)]
+        etag: Option<String>,
+    },
 }
 
 pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), String> {
@@ -230,15 +247,25 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             })
             .await
         }
-        ProviderCmd::Disable(one) => set_disabled(c, one, true).await,
-        ProviderCmd::Enable(one) => set_disabled(c, one, false).await,
-        ProviderCmd::Delete(one) => {
-            answer(&c.request("DELETE", &one.path(), None).await?);
+        ProviderCmd::Disable(one) => disable(c, one).await,
+        ProviderCmd::Enable(one) => {
+            patch_spec(c, &one.path(), |spec| spec["disabled"] = json!(false)).await
+        }
+        ProviderCmd::Delete { one, etag } => {
+            let named = etag.as_ref().map(|e| format!("?etag=%22{e}%22"));
+            let path = one.path() + &named.unwrap_or_default();
+            answer(&c.request("DELETE", &path, None).await?);
             Ok(())
         }
     }
 }
 
-async fn set_disabled(c: &Client, one: &One, disabled: bool) -> Result<(), String> {
-    patch_spec(c, &one.path(), |spec| spec["disabled"] = json!(disabled)).await
+/// The emergency stop. Sent without the etag read: a change made meanwhile never holds it back.
+async fn disable(c: &Client, one: &One) -> Result<(), String> {
+    let read = parse(&c.request("GET", &one.path(), None).await?)?;
+    let mut spec = read.get("spec").cloned().ok_or("the object has no spec")?;
+    spec["disabled"] = json!(true);
+    let body = json!({"spec": spec}).to_string().into_bytes();
+    answer(&c.request("PATCH", &one.path(), Some(body)).await?);
+    Ok(())
 }

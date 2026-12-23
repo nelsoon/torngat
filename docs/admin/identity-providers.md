@@ -75,6 +75,12 @@ again in that organization.
   be done once a minute for each provider, and an organization can record or delete one provider a minute. Too soon, the
   answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
 - A provider can only be deleted when it is disabled.
+- `disable` does not wait for a change that another administrator makes at the same moment. It can undo that change: look
+  at the provider (`torngat provider get`) before you enable it again.
+- **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
+  answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
+  acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
+  stays taken: record the provider again under another one.
 
 **After a [restore](backup.md)**, a provider that was deleted since the backup is there again, and one that was disabled
 since is enabled. Compare `torngat provider list` with what you know of each organization, and disable those again first.
@@ -87,4 +93,6 @@ since is enabled. Compare `torngat provider list` with what you know of each org
 | Read, change, delete | `GET`, `PATCH`, `DELETE /v1/orgs/{org}/identityProviders/{name}` |
 
 A `PATCH` replaces the whole `spec`: read the provider, change its `spec`, and send it back with the `metadata.etag` you
-read. The answer to a change made too soon is `429`, with the seconds to wait in `Retry-After`.
+read. Without the etag, a change of the `spec` is refused (`400`), unless it leaves the provider disabled and does not
+move `tokens_not_before` back or clear it: an old copy must not undo a stop. The answer to a change made too
+soon is `429`, with the seconds to wait in `Retry-After`.

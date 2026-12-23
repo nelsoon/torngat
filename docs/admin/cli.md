@@ -505,7 +505,8 @@ torngat provider delete acme/corp
 - A provider is written `ORG/PROVIDER`. `update` replaces what is given and keeps the rest.
 - `--provider-ca FILE` is the certificate of the provider; `--ca-file` is always that of the cluster.
 - `disable` works at any time. `enable`, `create` and `delete` can answer that it is too soon, with the seconds to wait.
-- `delete` needs a provider that is disabled, and its name is never free again.
+- `delete` needs a provider that is disabled, and its name is never free again. `--etag` deletes it only as that etag
+  names it.
 
 For the options and what each provider needs, see [identity providers](identity-providers.md).
 

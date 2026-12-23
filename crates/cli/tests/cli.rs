@@ -595,6 +595,61 @@ async fn an_identity_provider_is_recorded_changed_and_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// `disable` sends no etag, so that a change made meanwhile never holds the stop back; `enable` and
+/// `update` send the one they read. `delete --etag` names the record, with or without its quotes.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
+    let e = Env::new().await;
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let seen = seen.clone();
+        async move {
+            if req.method() != "GET" {
+                let query = req.uri().query().unwrap_or_default().to_owned();
+                let body = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+                let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                seen.lock().unwrap().push((query, body));
+            }
+            axum::Json(json!({"metadata": {"etag": "\"Ab-_9\""},
+                              "spec": {"disabled": false, "later": 1}}))
+        }
+    });
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let api = serve_app(app, Listener::Loopback, chain, key).await;
+    for args in [
+        &["disable", "acme/corp"][..],
+        &["enable", "acme/corp"],
+        &["update", "acme/corp", "--max-token-age=600"],
+        &["delete", "acme/corp", "--etag=Ab-_9"],
+        &["delete", "acme/corp", "--etag=\"Ab-_9\""],
+    ] {
+        let o = e.exec(&[&["provider"], args].concat(), "key", &api).await;
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+    }
+    let etag = "\"Ab-_9\"";
+    let none = String::new;
+    let named = || "etag=%22Ab-_9%22".to_owned();
+    let want = [
+        (none(), json!({"spec": {"disabled": true, "later": 1}})),
+        (
+            none(),
+            json!({"etag": etag, "spec": {"disabled": false, "later": 1}}),
+        ),
+        (
+            none(),
+            json!({"etag": etag,
+                   "spec": {"disabled": false, "later": 1, "max_token_age_seconds": 600}}),
+        ),
+        (named(), Value::Null),
+        (named(), Value::Null),
+    ];
+    assert_eq!(*sent.lock().unwrap(), want);
+    let bad = ["provider", "delete", "acme/corp", "--etag=a&b"];
+    assert_eq!(e.exec(&bad, "key", &api).await.code, 2);
+    e.store.shutdown().await.unwrap();
+}
+
 /// What the command line itself refuses of a provider: nothing is sent. A private key in the file
 /// for `--provider-ca` is not shown.
 #[tokio::test(flavor = "multi_thread")]
