@@ -39,7 +39,7 @@ use crate::common::{config_file, make_folder_of, parse, print, print_json, write
 use crate::http::{ApiError, Client, ClusterCa, TIMEOUT, local};
 use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
-use crate::output::FileArg;
+use crate::output::{self, FileArg};
 
 /// The file's format.
 const VERSION: u32 = 2;
@@ -788,8 +788,9 @@ impl Place {
             && old.lasts(Duration::ZERO, None)
         {
             eprintln!(
-                "note: the API did not end the session {} that there was before: {e}",
-                self.name
+                "note: the API did not end the session {} that there was before: {}",
+                self.name,
+                output::one_line(&e.text)
             );
         }
         let until = made.session.expire_time.format(&Rfc3339);
@@ -798,8 +799,8 @@ impl Place {
     }
 
     /// Removes the session, whatever its file holds, and what a command cut short left of it. What it
-    /// was, if it can be read: also from a file that others can open, as somebody may have. Another
-    /// command that changes it is waited for as long as `wait`.
+    /// was: also from a file that others can open, as somebody may have. One that cannot be read is
+    /// removed too, and is an error: a session may live on. Another command that changes it is waited for as long as `wait`.
     async fn remove(&self, wait: Duration) -> Result<Option<Session>, String> {
         let has = |kind| self.file(kind).path().exists();
         if !has("json") && !has("new") {
@@ -809,21 +810,22 @@ impl Place {
         let there = |e| format!("{e}. The session's file is still there");
         let lock = self.lock(wait).await.map_err(there)?;
         let _lock = lock.ok_or_else(|| there(self.in_use()))?;
-        let bytes = self.bytes_if(own);
+        let (held_one, bytes) = (has("json"), self.bytes_if(own));
         remove(&self.file("new"))?;
         remove(&self.file("json"))?;
         // Format 1 is from before there were sessions at the API.
         if bytes.as_ref().is_ok_and(|b| format_of(b) == Some(1)) {
             return Ok(None);
         }
-        let held = bytes.and_then(|bytes| self.parse(&bytes));
-        if held.is_err() {
-            eprintln!(
-                "note: the file of the session {} could not be read: nothing was ended at the API",
+        match bytes.and_then(|bytes| self.parse(&bytes)) {
+            Ok(held) => Ok(Some(held)),
+            Err(_) if held_one => Err(format!(
+                "the session {} is removed from this machine, but its file could not be read: \
+                 nothing was ended at the API",
                 self.name
-            );
+            )),
+            Err(_) => Ok(None),
         }
-        Ok(held.ok())
     }
 
     /// Ends `s`, whose file is removed, at the API: at the addresses `given`, or its own.

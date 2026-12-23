@@ -278,7 +278,8 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             };
         }
         if asked == END && s.ends_none {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            let error = json!({"error": {"code": 500, "message": "\u{1b}[2J\nsigned out"}});
+            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(error)).into_response();
         }
         let taken = if asked == EXCHANGE {
             &s.takes
@@ -455,9 +456,9 @@ async fn the_session_file_is_private_and_of_a_known_format() {
         assert!(o.stderr.contains(why), "{}", o.stderr);
     }
     assert_eq!(s.sent(), []);
-    // One that cannot be used can still be removed: what it held is not ended, which is said.
+    // One that cannot be used can still be removed: what it held is not ended, which is an error.
     let o = s.run(&["logout"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.code, 1, "{}", o.stderr);
     assert!(o.stderr.contains("nothing was ended"), "{}", o.stderr);
     assert!(!s.path("acme.json").exists());
     let o = s.run(&["--session", "acme", "logout"]).await;

@@ -124,7 +124,8 @@ it, send it or put it in a backup that others can read.
   may have read it: run `torngat logout`, set the modes the message names (`chmod 700 ~/.config/torngat/sessions`) and
   sign in again.
 - `torngat logout` removes the file and ends the session at the platform. If it cannot reach the platform, the file is removed all
-  the same, and the command says for how many minutes a copy of it would still work.
+  the same, and the command says for how many minutes a copy of it would still work. It also ends with an error when it could not read the file: the session
+  may then still work.
 - A new sign-in in place of a session ends the old one too.
 - `torngat logout` does not tell your identity provider. **If somebody may have a copy of the file, end the sign-in at the provider too**:
   a copy can be used to renew the session until then.

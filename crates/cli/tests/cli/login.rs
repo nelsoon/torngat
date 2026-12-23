@@ -497,6 +497,9 @@ async fn a_new_sign_in_ends_the_session_it_replaces() {
         let o = l.end();
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(o.stderr.contains("did not end"), fails, "{}", o.stderr);
+        // What the API writes does not drive the terminal, nor look like a line of the client's.
+        assert_eq!(o.stderr.contains("^[[2J signed out"), fails, "{}", o.stderr);
+        assert!(!o.stderr.contains('\u{1b}'), "{}", o.stderr);
         assert_eq!(s.kept()["token"], session_token(n));
         let exchange = (EXCHANGE.to_owned(), id, false);
         let end = (END.to_owned(), session_token(0), false);
