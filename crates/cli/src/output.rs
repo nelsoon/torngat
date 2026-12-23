@@ -764,10 +764,15 @@ pub const POOLS: Columns = Columns {
 };
 
 pub const VOLUME_TYPES: Columns = Columns {
-    headers: &["NAME", "POOLS", "DESCRIPTION"],
+    headers: &["NAME", "PHASE", "POOLS", "DESCRIPTION"],
     row: |v| {
+        // It has no status: being deleted is all there is to say.
+        let deleting = v
+            .pointer("/metadata/delete_time")
+            .is_some_and(|t| !t.is_null());
         vec![
             field(v, "/metadata/name"),
+            if deleting { "deleting" } else { "active" }.into(),
             list(v, "/spec/pools"),
             field(v, "/spec/description"),
         ]
@@ -1368,6 +1373,19 @@ mod tests {
         assert!(
             t.contains("^[]0;x^G") && t.contains("^[[2J 2026.2.0\\u{202E}"),
             "{t}"
+        );
+    }
+
+    #[test]
+    fn a_volume_type_being_deleted_shows_as_deleting() {
+        let fast = json!({"metadata": {"name": "fast"}, "spec": {"pools": ["a", "b"]}});
+        let mut old = json!({"metadata": {"name": "old"}, "spec": {"pools": ["a"]}});
+        old["metadata"]["delete_time"] = json!("2026-12-22T10:00:00Z");
+        assert_eq!(
+            render(&VOLUME_TYPES, &[fast, old]),
+            "NAME  PHASE     POOLS  DESCRIPTION\n\
+             fast  active    a,b    -\n\
+             old   deleting  a      -\n"
         );
     }
 

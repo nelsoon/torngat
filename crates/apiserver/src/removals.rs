@@ -55,6 +55,7 @@ use torngat_seam::{EndWait, OpError};
 use crate::admin_keys::author;
 use crate::handlers::{body, name, node_key, query};
 use crate::members::{logged, member_err, nodes};
+use crate::node_records::NodeRecords;
 use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:forceRemoveRole`.
@@ -342,21 +343,23 @@ pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalH
 }
 
 /// The removal of `compute` of `node` that is not over, as its `status.role_removals` shows it
-/// (without the node named), from its removal record, its report and the instances on it; one
-/// whose record cannot be read is shown with why (`error`), and decides nothing. `read` holds the
-/// instances by node once read (by the first entry that needs them, for a whole list of nodes).
+/// (without the node named), from its removal record (of `records`), its report and the instances
+/// on it; one whose record cannot be read is shown with why (`error`), and decides nothing. `read`
+/// holds the instances by node once read (by the first entry that needs them, for a whole list of
+/// nodes).
 pub(crate) async fn compute_entry(
     st: &AppState,
     node: &Node,
     now: OffsetDateTime,
+    records: &NodeRecords,
     read: &mut Option<BTreeMap<Name, Vec<RemovalHolder>>>,
 ) -> Result<Option<RoleRemoval>, ApiError> {
     let n = &node.metadata.name;
     let key = removal::removal_key(n, Role::Compute).map_err(member_err)?;
-    let Some(v) = st.seam.get(&key).await? else {
+    let Some(v) = records.get(&key) else {
         return Ok(None);
     };
-    let r = match removal::decode_removal(&v.value) {
+    let r = match removal::decode_removal(v) {
         Ok(r) if r.is_over() => return Ok(None),
         Ok(r) => r,
         Err(_) => return Ok(Some(unreadable(&key))),
