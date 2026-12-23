@@ -9,13 +9,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 torngat-api = { path = "../../api" }
 torngat-pki = { path = "../pki" }
-uuid.workspace = true
-
-[dev-dependencies]
 time.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

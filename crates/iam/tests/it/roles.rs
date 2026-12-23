@@ -18,6 +18,7 @@ pub fn net_ops() -> Role {
         title: "Network operator".to_owned(),
         description: String::new(),
         permissions: Permission::ALL.iter().filter(network).copied().collect(),
+        custom: None,
     }
 }
 
