@@ -9,7 +9,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use torngat_api::Name;
-use torngat_iam::{Evaluator, Outcome, Owner, Permission, Principal, Roles, Undecided, User};
+use torngat_iam::{Evaluator, Outcome, Permission, Principal, Roles, Undecided, User};
 use torngat_members::leader::{Answer, ReadIndexed};
 use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
 use tower::ServiceExt as _;
@@ -361,7 +361,11 @@ async fn a_damaged_role_binding_is_passed_over_and_told() {
         StatusCode::OK
     );
     let who = Who::User(vera.0.clone());
-    let read = e.st.loads.read(&e.st.seam, &who, &web()).await.unwrap();
+    let read =
+        e.st.loads
+            .read(&e.st.seam, &who, &web(), None, false)
+            .await
+            .unwrap();
     let damaged = vera.damaged(&read.facts);
     let told: Vec<_> = damaged.iter().map(|(_, id, why)| (*id, *why)).collect();
     let why = NotApplied::Unreadable;
@@ -400,6 +404,12 @@ async fn a_state_that_cannot_be_read_refuses() {
         p["spec"]["parent"] = json!("eng");
         p
     };
+    let of_another = {
+        let v = e.store.get(&web_record).await.unwrap().unwrap().value;
+        let mut p: Value = serde_json::from_slice(&v).unwrap();
+        p["metadata"]["uid"] = json!(Uuid::now_v7());
+        p
+    };
     let provider = json!({"metadata": {"uid": IDP}, "spec": {}});
     let nil = json!({"metadata": {"uid": Uuid::nil()}, "spec": {"disabled": false}});
     for (key, value, uri, key_too) in [
@@ -408,6 +418,7 @@ async fn a_state_that_cannot_be_read_refuses() {
         (web_state.as_str(), Some(json!({"v": 9})), web, true),
         (web_record.as_str(), Some(json!([])), web, false),
         (web_record.as_str(), Some(in_folder), web, false),
+        (web_record.as_str(), Some(of_another), web, false),
         (web_record.as_str(), None, web, false),
         ("iam/orgs/acme/providers/idp", Some(provider), web, false),
         ("iam/orgs/acme/providers/other", Some(nil), acme, false),
@@ -504,7 +515,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
     let row = key.len() + binding.to_string().len();
     let user = As::of(id, "u").0;
-    let plan = Plan::new(&Who::User(user), &on).unwrap();
+    let plan = Plan::new(&Who::User(user), &on, None).unwrap();
     let nodes = plan.nodes.len();
     assert_eq!((nodes, plan.prefixes.len()), (2, 3));
     let rows = torngat_api::iam::MAX_ROLE_BINDINGS_PER_NODE;
@@ -558,41 +569,49 @@ impl ReadIndexed for Held {
     }
 }
 
-/// The reads at once are bounded, whoever asks: one more waits for a place, and is `503` when none
-/// is given back in time. A caller that goes away does not give back the place of its read, which
-/// still runs; the place comes back when the read ends.
+/// The reads at once are bounded (here those of the administrator's keys): one more waits for a
+/// place, and is `503` when none is given back in time. A caller that goes away does not give back
+/// the place of its read, which still runs; the place comes back when the read ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_reads_at_once_are_bounded_until_each_ends() {
     let e = Env::new().await;
     let held = Held::new(&e.store);
     let seam = e.st.seam.clone().with_read_index(held.clone());
-    let loads = Loads::with(1, Duration::from_secs(5));
+    let loads = Loads::with(1, 1, Duration::from_secs(5));
     let mut short = loads.clone();
     short.within = Duration::from_millis(100);
     let first = {
         let (loads, seam) = (loads.clone(), seam.clone());
-        tokio::spawn(async move { loads.read(&seam, &Who::Key, &web()).await.map(|_| ()) })
+        tokio::spawn(async move {
+            loads
+                .read(&seam, &Who::Key, &web(), None, false)
+                .await
+                .map(|_| ())
+        })
     };
     held.until_entered(1).await;
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
     let from = Instant::now();
-    let refused = short.read(&seam, &Who::Key, &web()).await;
+    let refused = short.read(&seam, &Who::Key, &web(), None, false).await;
     assert!(matches!(refused, Err(ApiError::PermissionUnchecked)));
     assert!(from.elapsed() < Duration::from_secs(3));
     assert_eq!(held.entered.load(Ordering::SeqCst), 1, "it was not read");
-    assert_eq!(loads.sets.available_permits(), 0);
+    assert_eq!(loads.key_sets.available_permits(), 0);
     held.go.add_permits(2);
     // Waits for the first read's place, then keeps its own for as long as it uses what it found.
-    let read = loads.read(&seam, &Who::Key, &web()).await.unwrap();
+    let read = loads
+        .read(&seam, &Who::Key, &web(), None, false)
+        .await
+        .unwrap();
     assert_eq!(held.ended.load(Ordering::SeqCst), 2);
-    assert_eq!(loads.sets.available_permits(), 0);
+    assert_eq!(loads.key_sets.available_permits(), 0);
     drop(read);
-    assert_eq!(loads.sets.available_permits(), 1);
+    assert_eq!(loads.key_sets.available_permits(), 1);
     // A read that does not end is given up at the deadline, and its place comes back.
-    let refused = short.read(&seam, &Who::Key, &web()).await;
+    let refused = short.read(&seam, &Who::Key, &web(), None, false).await;
     assert!(matches!(refused, Err(ApiError::PermissionUnchecked)));
-    assert_eq!(loads.sets.available_permits(), 1);
+    assert_eq!(loads.key_sets.available_permits(), 1);
     e.store.shutdown().await.unwrap();
 }
 
@@ -614,10 +633,10 @@ async fn a_request_not_served_here_counts_among_the_reads() {
     let held = Held::new(&e.store);
     let source: Arc<dyn ReadIndexed> = Arc::new(Applied(held.clone()));
     e.st.runs = crate::Runs::NoServices;
-    e.st.loads = Loads::with(1, Duration::from_millis(100));
+    e.st.loads = Loads::with(1, 1, Duration::from_millis(100));
     assert!(e.st.current.read_from(source.clone()));
     e.st.seam = e.st.seam.clone().with_read_index(source);
-    let place = e.st.loads.sets.clone().acquire_owned().await.unwrap();
+    let place = e.st.loads.key_sets.clone().acquire_owned().await.unwrap();
     let busy = e.call(Roles::default(), "GET", NETWORKS, json!({})).await;
     assert!(busy.2.contains("permission"), "{}", busy.2);
     assert_eq!(held.entered.load(Ordering::SeqCst), 0);
@@ -660,7 +679,7 @@ async fn a_list_in_a_missing_project_is_not_found() {
 async fn a_path_part_that_is_no_name_is_refused_before_the_read() {
     let mut e = Env::new().await;
     // A read would not get a place.
-    e.st.loads = Loads::with(0, Duration::from_millis(50));
+    e.st.loads = Loads::with(0, 0, Duration::from_millis(50));
     for uri in ["/v1/orgs/A%20x", "/v1/orgs/acme/projects/%2E%2E/networks"] {
         let status = e.status(e.user("vera"), "GET", uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
@@ -693,12 +712,112 @@ async fn making_a_controller_is_the_administrator_key_s_alone() {
     }
     let (status, body) = patch(Some(olga()), &["compute", "storage"]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = patch(None, &["compute", "standby-controller"]).await;
-    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
-    // Kept, not given: no question (this store has no members to go on with).
+    // What comes after the question, in this store: it was made without members.
+    let after = |(status, body): (StatusCode, String)| {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("the store has no Raft id counter"), "{body}");
+    };
+    for role in ["controller", "standby-controller"] {
+        after(patch(None, &["compute", role]).await);
+    }
+    // Kept, not given: no question.
     write_node(&e, &["compute", "controller"]).await;
-    let (status, body) = patch(Some(olga()), &["compute", "storage", "controller"]).await;
-    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+    after(patch(Some(olga()), &["compute", "storage", "controller"]).await);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A caller who holds back the end of the body while their key is removed makes no controller: the
+/// second check looks at the list of the keys as it is then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_removed_while_the_body_is_read_makes_no_controller() {
+    use crate::admin_keys::AdminKeys;
+    let e = Env::new().await;
+    write_node(&e, &["compute"]).await;
+    let (begun, removed) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    let body = json!({"spec": {"roles": ["compute", "standby-controller"]}});
+    let (begins, waits) = (begun.clone(), removed.clone());
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        begins.add_permits(1);
+        waits.acquire().await.unwrap().forget();
+        Ok::<_, std::io::Error>(axum::body::Bytes::from(body.to_string()))
+    }));
+    let r = Request::builder()
+        .method("PATCH")
+        .uri("/v1/platform/nodes/n1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(testing::admin())
+        .body(body)
+        .unwrap();
+    let answer = tokio::spawn(crate::router(e.st.clone()).oneshot(r));
+    begun.acquire().await.unwrap().forget();
+    let other = torngat_pki::admin::AdminFingerprint([9; 32]);
+    let other = AdminKeys::one(Name::new("other").unwrap(), other);
+    testing::write_keys(&e.store, &other).await;
+    removed.add_permits(1);
+    let answer = answer.await.unwrap().unwrap();
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The reads of users, as many as may run and each as slow as it can be, do not hold up the
+/// administrator's key: its reads have a bound of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn users_reads_do_not_hold_up_the_administrator_s_key() {
+    let mut e = Env::new().await;
+    e.grant(&web(), "viewer", "vera").await;
+    e.st.loads = Loads::with(1, 1, Duration::from_millis(200));
+    let _full = e.st.loads.sets.clone().acquire_owned().await.unwrap();
+    let vera = e.status(e.user("vera"), "GET", NETWORKS).await;
+    assert_eq!(vera, StatusCode::SERVICE_UNAVAILABLE);
+    let key = e.status(Roles::default(), "GET", NETWORKS).await;
+    assert_eq!(key, StatusCode::OK);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A user of another organization, and an operator, get one and the same `403` for a project,
+/// whatever is damaged there: only who belongs to the organization can tell a `503` from it. So
+/// does a customer's user on the platform.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_is_not_told_what_cannot_be_read() {
+    let e = Env::new().await;
+    let strangers = [As::of(Uuid::from_u128(99), "vera"), As::operator("vera")];
+    let mut told = BTreeSet::new();
+    for who in &strangers {
+        let (status, _, body) = e.call(who.clone(), "GET", NETWORKS, json!({})).await;
+        told.insert((status, body));
+    }
+    let record = record_key(&web()).unwrap();
+    let state = state_key(&web()).unwrap();
+    let mut in_folder: Value = {
+        let v = e.store.get(&record).await.unwrap().unwrap().value;
+        serde_json::from_slice(&v).unwrap()
+    };
+    in_folder["spec"]["parent"] = json!("eng");
+    for (key, value) in [
+        ("iam/orgs/acme/providers/idp", json!([])),
+        (record.as_str(), in_folder),
+        (record.as_str(), json!([])),
+        (state.as_str(), json!({"v": 9})),
+    ] {
+        e.put(key, value).await;
+        for who in &strangers {
+            let (status, _, body) = e.call(who.clone(), "GET", NETWORKS, json!({})).await;
+            told.insert((status, body));
+        }
+    }
+    // An operator is a stranger to every organization, whoever it is.
+    e.put(state_key(&org()).unwrap().as_str(), json!({"v": 9}))
+        .await;
+    let (status, _, body) = e
+        .call(As::operator("vera"), "GET", NETWORKS, json!({}))
+        .await;
+    told.insert((status, body));
+    let told: Vec<_> = told.into_iter().collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, StatusCode::FORBIDDEN);
+    e.put("iam/platform/state", json!({"v": 9})).await;
+    let vera = e.status(e.user("vera"), "GET", "/v1/platform/nodes").await;
+    assert_eq!(vera, StatusCode::FORBIDDEN);
     e.store.shutdown().await.unwrap();
 }
 
@@ -732,6 +851,7 @@ fn no_decision_is_kept_between_requests() {
         kept,
         [
             "sets: Arc<Semaphore>,",
+            "key_sets: Arc<Semaphore>,",
             "within: Duration,",
             "damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,",
         ]

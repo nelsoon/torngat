@@ -2,13 +2,15 @@
 //! request's path and, for a user, the role bindings on them and the identity providers of their
 //! organization (or of the platform), all in one view of the store ([`torngat_store::ReadSet`]).
 //! For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
-//! platform.
+//! platform. With them, what the check of the caller rested on (for the administrator's key the
+//! list of the keys), so that the caller and the facts are of one moment.
 //!
 //! What cannot be read whole refuses: a state key, a project's record or a provider's that this
 //! version does not read, a read over a bound or past [`LOAD_WITHIN`]. A role binding that does
 //! not decode is the one exception: it is given to the evaluator as such, which passes it over.
 //!
-//! At most [`SETS`] of these reads run at once in one program, whoever asks: the places of
+//! At most [`SETS`] of these reads run at once in one program for users, and [`KEY_SETS`] for the
+//! administrator's keys, whose reads users therefore cannot hold up. The places of
 //! [`crate::places`] do not bound them, as a request that is sent on has none.
 
 use std::collections::BTreeSet;
@@ -22,7 +24,7 @@ use tokio::time::Instant;
 use torngat_api::Scope;
 use torngat_api::iam::{Node, NotApplied};
 use torngat_api::tenancy::{Project, StateKey};
-use torngat_iam::{Facts, NodeFacts, Provider, StoredBinding, Who};
+use torngat_iam::{Facts, NodeFacts, Owner, Provider, StoredBinding, Who};
 use torngat_seam::Seam;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
 use uuid::Uuid;
@@ -31,11 +33,13 @@ use crate::ApiError;
 use crate::handlers::{last_segment, store_key};
 use crate::tenancy::{read_state, record_key, state_key};
 
-/// Reads for a decision at once in one program, both listeners together. What each found counts
-/// until its decision is made, so together they hold at most this many times
+/// Reads for a user's decision at once in one program, both listeners together. What each found
+/// counts until its decision is made, so together they hold at most this many times
 /// [`torngat_store::MAX_SET_BYTES`], as stored.
 pub const SETS: usize = 32;
-/// How long a decision waits for its read, the wait for one of the [`SETS`] included.
+/// The same for the administrator's keys, whose reads are three small records at most.
+pub const KEY_SETS: usize = 32;
+/// How long a decision waits for its read, the wait for its turn included.
 pub const LOAD_WITHIN: Duration = Duration::from_secs(3);
 /// How often one damaged role binding is logged, at most, and how many of them in that time.
 const DAMAGED_EVERY: Duration = Duration::from_secs(60);
@@ -45,6 +49,7 @@ const DAMAGED_LOGGED: usize = 32;
 #[derive(Debug, Clone)]
 pub struct Loads {
     sets: Arc<Semaphore>,
+    key_sets: Arc<Semaphore>,
     within: Duration,
     /// The damaged role bindings logged since the time beside them.
     damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,
@@ -52,7 +57,7 @@ pub struct Loads {
 
 impl Default for Loads {
     fn default() -> Self {
-        Self::with(SETS, LOAD_WITHIN)
+        Self::with(SETS, KEY_SETS, LOAD_WITHIN)
     }
 }
 
@@ -79,32 +84,43 @@ pub(crate) struct Loaded {
     pub(crate) facts: Facts,
     /// The nodes of the facts, in their order.
     pub(crate) nodes: Vec<NodeRead>,
+    /// What the caller was checked against, as it is now; `None` when it was not looked at.
+    pub(crate) checked: Option<Stamp>,
     /// Given back with the facts: the memory they take is bounded too.
     _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Loads {
-    fn with(sets: usize, within: Duration) -> Self {
+    fn with(sets: usize, key_sets: usize, within: Duration) -> Self {
         Self {
             sets: Arc::new(Semaphore::new(sets)),
+            key_sets: Arc::new(Semaphore::new(key_sets)),
             within,
             damaged: Arc::new(Mutex::new((Instant::now(), BTreeSet::new()))),
         }
     }
 
-    /// What a decision about `who` on `on` needs, or `503` with the reason in the log.
+    /// What a decision about `who` on `on` needs, and the key that their check rested on
+    /// (`checked`); or `503` with the reason in the log. Where the decision needs nothing, that key
+    /// is read only when this is `later` than right after the check.
     pub(crate) async fn read(
         &self,
         seam: &Seam,
         who: &Who,
         on: &Scope,
+        checked: Option<&Stamp>,
+        later: bool,
     ) -> Result<Loaded, ApiError> {
-        let plan = Plan::new(who, on)?;
-        if plan.nodes.is_empty() {
+        let plan = Plan::new(who, on, checked)?;
+        if plan.nodes.is_empty() && !(later && checked.is_some()) {
             return Ok(Loaded::default());
         }
         let by = Instant::now() + self.within;
-        let waited = tokio::time::timeout_at(by, self.sets.clone().acquire_owned()).await;
+        let sets = match who {
+            Who::Key => &self.key_sets,
+            Who::User(_) => &self.sets,
+        };
+        let waited = tokio::time::timeout_at(by, sets.clone().acquire_owned()).await;
         let Ok(Ok(permit)) = waited else {
             return Err(unavailable(on, "too many reads for decisions at once"));
         };
@@ -119,13 +135,12 @@ impl Loads {
             e @ StoreError::SetTooLarge(_) => unreadable(on, e),
             e => unavailable(on, e),
         })?;
-        let (facts, nodes) = plan
-            .facts(read)
+        let found = plan
+            .found(read)
             .map_err(|key| unreadable(on, format!("{} cannot be read", key.as_str())))?;
         Ok(Loaded {
-            facts,
-            nodes,
             _permit: Some(permit),
+            ..found
         })
     }
 
@@ -173,20 +188,30 @@ fn unreadable(on: &Scope, why: impl std::fmt::Display) -> ApiError {
 
 /// What a decision reads.
 struct Plan {
+    /// Whose provider vouched for the caller; `None` for the administrator's key.
+    user_of: Option<Owner>,
     /// The nodes from the root down, each with its state key.
     nodes: Vec<(Scope, Key)>,
     /// For a user in a project: its record, which says the folder it is in.
     record: Option<Key>,
+    /// What the caller was checked against.
+    checked: Option<Key>,
     /// For a user: the role bindings of each node, in their order, then the providers of the first.
     prefixes: Vec<Prefix>,
 }
 
 impl Plan {
-    fn new(who: &Who, on: &Scope) -> Result<Self, ApiError> {
-        let user = matches!(who, Who::User(_));
+    fn new(who: &Who, on: &Scope, checked: Option<&Stamp>) -> Result<Self, ApiError> {
+        let user_of = match who {
+            Who::Key => None,
+            Who::User(user) => Some(user.owner),
+        };
+        let user = user_of.is_some();
         let mut plan = Self {
+            user_of,
             nodes: Vec::new(),
             record: None,
+            checked: checked.map(|s| s.key.clone()),
             prefixes: Vec::new(),
         };
         match on {
@@ -204,32 +229,37 @@ impl Plan {
             }
         }
         if user {
-            let bindings = plan.nodes.iter().map(|(of, _)| (of, "bindings"));
-            let providers = plan.nodes.first().map(|(root, _)| (root, "providers"));
-            let read = bindings.chain(providers).map(|(of, what)| {
-                let segs = of.segments().into_iter().chain([what]);
-                Prefix::new("iam", segs).map_err(|e| ApiError::Internal(e.to_string()))
-            });
-            plan.prefixes = read.collect::<Result<_, _>>()?;
+            let bindings = plan.nodes.iter().map(|(of, _)| given_on(of, "bindings"));
+            let root = plan.nodes.first();
+            let providers = root.map(|(root, _)| given_on(root, "providers"));
+            plan.prefixes = bindings.chain(providers).collect::<Result<_, _>>()?;
         }
         Ok(plan)
     }
 
     fn set(&self) -> Result<ReadSet, StoreError> {
         let states = self.nodes.iter().map(|(_, key)| key);
-        let keys = states.chain(&self.record).cloned().collect();
+        let keys = states.chain(&self.record).chain(&self.checked);
+        let keys = keys.cloned().collect();
         ReadSet::new(keys, self.prefixes.clone())
     }
 
-    /// The facts in what [`Plan::set`] found, or the key whose value refuses the decision.
-    fn facts(self, read: SetRead) -> Result<(Facts, Vec<NodeRead>), Key> {
+    /// What [`Plan::set`] found, or the key whose value refuses the decision.
+    ///
+    /// Nothing here can give a user anything who does not belong to the root. For them only the
+    /// root's own state is judged, and that only when their organization could be the one; the rest,
+    /// damaged or not, is left out of the facts, so that their refusal is always the same.
+    fn found(self, read: SetRead) -> Result<Loaded, Key> {
         let mut values = read.keys.into_iter();
         let mut rows = read.prefixes.into_iter();
-        let mut nodes = Vec::with_capacity(self.nodes.len());
+        let mut found = Loaded::default();
+        let on_platform = matches!(self.nodes.first(), Some((Scope::Platform, _)));
+        let owner = self.user_of;
+        let mut stranger = owner.is_some_and(|o| (o == Owner::Platform) != on_platform);
         // Every state first: when one cannot be read, nothing else is looked at.
         for (of, key) in self.nodes {
             let value = values.next().flatten();
-            let state = match (&of, &value) {
+            let state = match (&of, value.as_ref().filter(|_| !stranger)) {
                 (_, None) => None,
                 (Scope::Platform, Some(v)) => match object(&v.value) {
                     Some(PlatformState { v: 1 }) => None,
@@ -240,18 +270,28 @@ impl Plan {
                     Err(_) => return Err(key),
                 },
             };
+            if let (Some(Owner::Organization(uid)), Scope::Organization { .. }) = (owner, &of) {
+                stranger |= state.is_none_or(|s| s.uid != uid);
+            }
             let revision = value.map(|v| v.revision);
             let stamp = Stamp { key, revision };
-            nodes.push(NodeRead { of, stamp, state });
+            found.nodes.push(NodeRead { of, stamp, state });
         }
-        if let (Some(key), Some(project)) = (self.record, nodes.last())
-            && !in_no_folder(values.next().flatten(), project.state)
-        {
-            return Err(key);
+        if let (Some(key), Some(project)) = (self.record, found.nodes.last()) {
+            let record = values.next().flatten();
+            if !stranger && !in_no_folder(record, project.state) {
+                return Err(key);
+            }
         }
-        let mut facts = Facts::default();
-        for n in &nodes {
-            facts.chain.push(NodeFacts {
+        if let Some(key) = self.checked {
+            let revision = values.next().flatten().map(|v| v.revision);
+            found.checked = Some(Stamp { key, revision });
+        }
+        if stranger {
+            rows = Vec::new().into_iter();
+        }
+        for n in &found.nodes {
+            found.facts.chain.push(NodeFacts {
                 node: node(&n.of),
                 parent: None,
                 state: n.state,
@@ -262,13 +302,28 @@ impl Plan {
             match object(&v.value) {
                 Some(ProviderRecord { metadata, spec }) if !metadata.uid.is_nil() => {
                     let (uid, disabled) = (metadata.uid, spec.disabled);
-                    facts.providers.push(Provider { uid, disabled });
+                    found.facts.providers.push(Provider { uid, disabled });
                 }
                 _ => return Err(key),
             }
         }
-        Ok((facts, nodes))
+        Ok(found)
     }
+}
+
+/// The prefix of what is given on a node: its role bindings or its providers (`what`). Each is
+/// written out for the scan of what the serving program reads
+/// (`crates/torngatd/tests/store_sides.rs`).
+fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
+    let prefix = match of {
+        Scope::Platform => Prefix::new("iam", ["platform", what]),
+        Scope::Organization { org } => Prefix::new("iam", ["orgs", org.as_str(), what]),
+        Scope::Project { org, project } => {
+            let (org, project) = (org.as_str(), project.as_str());
+            Prefix::new("iam", ["orgs", org, "projects", project, what])
+        }
+    };
+    prefix.map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// The platform's state key: its revision says that its role bindings or providers changed.

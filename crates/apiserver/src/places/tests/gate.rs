@@ -429,7 +429,12 @@ async fn a_place_is_taken_before_the_permission_is_looked_at() {
         is_held_back(&app(f), get(NODES), "API_BUSY").await;
     }
     drop(held);
+    assert_eq!(e.places().lock().denied.in_all, 0);
     assert_eq!(status(&app(Faulty::Denies), get(NODES)).await, 403);
+    // Counted for the minute's line of the log, under its key.
+    let denied = std::mem::take(&mut e.places().lock().denied);
+    let ours = (Name::new("test").unwrap(), testing::admin_key().1, 1);
+    assert_eq!((denied.in_all, denied.most()), (1, vec![ours]));
     e.store.shutdown().await.unwrap();
 }
 

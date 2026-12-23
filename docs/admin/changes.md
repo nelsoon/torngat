@@ -69,7 +69,9 @@ a project made later under the same name never gets the key of an earlier one. K
 ## Nothing is created in a project that does not exist (breaking)
 
 - Listing the instances, volumes, images or networks of a project that does not exist answers `404 NOT_FOUND`, naming
-  the project; before, the list was empty. One object of it can still be read and deleted by its name.
+  the project; before, the list was empty. One object of it can still be read and deleted by its name. **Before the
+  update, list what is in every `ORG/PROJECT` you use, and note the names**: above all under an `ORG` named `default`,
+  `platform`, `system` or `torngat`, whose projects can never be made, so that what is in them is not listed again.
 - Creating an instance, a volume, an image or a network in a project that nobody made is refused with `404 NOT_FOUND`,
   naming the project. **Make the organization and the project of every `ORG/PROJECT` you use**, with the same names, right
   after the update: see [After an update](organizations.md#after-an-update). What is already in them can be read by its name, changed,
@@ -114,6 +116,16 @@ a project made later under the same name never gets the key of an earlier one. K
   itself. A delete that is refused changes nothing: the create goes on.
 - An instance on a node is removed and its delete's operation is done in the same write. If that operation's stored
   record cannot be read, the delete now ends all the same; before, the instance stayed `deleting`.
+
+## A request whose permission cannot be checked is refused
+
+- Before it serves a request, the API reads the state of the organization and the project in its path. When it cannot,
+  it answers `503 UNAVAILABLE` with `Retry-After`, "the permission this request needs cannot be checked now: retry", and
+  nothing was done. See [Troubleshooting](troubleshooting.md) for the causes.
+- So reading or deleting one instance, volume, image or network by its name is refused too while what the cluster keeps
+  of its project or organization cannot be read. Before, only a create, a list of projects and the like were.
+- A controller that does not lead asks the leader how far the store has gone before it sends such a request on to it. When
+  it gets no answer it answers this `503` in place of the redirect; the client tries its next address.
 
 ## Backups are saved with `torngat backup save` (breaking)
 

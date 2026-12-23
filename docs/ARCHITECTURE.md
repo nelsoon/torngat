@@ -56,8 +56,8 @@ read and changed; no delete and no folder yet). In the keyspace `tenancy`:
 
 A create writes them in one transaction, on the condition that none is there; a change writes the object only.
 So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
-conditioned on the revision the request read (`tenancy::resolve`, `transact_within`): it lands in that object while it is not
-being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
+conditioned on the revision that the API's gate read for the request (`Authorized::within`, `transact_within`; `tenancy::resolve`
+reads it again only when the write has to be tried again): it lands in that object while it is not being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
 
 **What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
@@ -680,12 +680,15 @@ condition of their owner's record, not of the project.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
-  organization and the project in the path (nothing on the platform); for a user also the role
+  organization and the project in the path; for a user also the role
   bindings on each, the organization's identity providers and the project's record, or the
   platform's state key, bindings and providers. A state, record or provider that cannot be read
-  refuses (`503`); so does a project in a folder, whose bindings nothing reads yet. At most 32 run
-  at once in one program, each with 3 s from the wait for a place on. When the read shows the key
-  the caller's check rested on at another revision, the caller is checked again first.
+  refuses (`503`); so does a project in a folder, whose bindings nothing reads yet. Below the root,
+  that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
+  most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s
+  from the wait for its turn on. The set has in it the key that the caller's check rested on (for an
+  administrator's key, the list of them); when that is at another revision, the caller is checked
+  again first. For the administrator's key on the platform the gate reads nothing.
   The handler gets an `Authorized`: the caller, and the nodes of the path with their state and the
   revision (or absence) of each state key. A create takes the project it writes in from there
   (`within`) and so reads it once, a list its scope (`there`: `404` when the project is not there),

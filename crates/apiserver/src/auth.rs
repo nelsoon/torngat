@@ -330,7 +330,8 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    [`torngat_iam::Evaluator`], the roles ([`torngat_iam::Roles`]), from the principal, the
 ///    permission, the scope in the path and what is read for the decision ([`crate::load`]), also
 ///    on a controller that then sends the request on. A name in that scope that is none is `400`
-///    before anything is read. The handler gets what was decided on ([`Authorized`]).
+///    before anything is read. The handler gets what was decided on ([`Authorized`]). The body of
+///    a request refused here is dropped as below.
 /// 5. Then it is served here or, for the administrator on a controller that does not lead, sent
 ///    `307` to the same path and query on the leader's API, before the body is read (the client
 ///    proves its key there again; nothing is done here, nothing is written for the leader), or
@@ -348,7 +349,7 @@ pub async fn gate(
     // The raw key goes no further than this: a handler reads the principal.
     // No header is read: a bearer token is not a credential.
     let presented = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
-    let mut caller = authenticate(state, presented, admitted.check, admitted.in_check).await?;
+    let caller = authenticate(state, presented, admitted.check, admitted.in_check).await?;
     let held = if place == Place::Here && routes::takes_a_place(admitted.route) {
         // One that names no listener has no part in what is kept for the loopback one.
         let from = req.extensions().get::<Listener>().copied();
@@ -363,17 +364,15 @@ pub async fn gate(
     } else {
         None
     };
-    let mut unreadable = None;
-    match needs_of(admitted.route, &mut req).await? {
-        Asked::Nothing => {}
-        Asked::Undecoded(answer) => unreadable = Some(answer),
-        Asked::For(permission, on) => {
-            let credential = (presented, admitted.check);
-            let authorized = authorize(&gate, caller, credential, permission, &on).await?;
-            caller = authorized.caller.clone();
-            req.extensions_mut().insert(authorized);
+    // It was let in once: a refusal now is no guess at a key, and is not counted as one.
+    let again = || authenticate(state, presented, admitted.check, None);
+    let (caller, unreadable) = match permit(&gate, admitted.route, caller, again, &mut req).await {
+        Ok(permitted) => permitted,
+        Err(e) => {
+            drain(req.into_body());
+            return Err(e);
         }
-    }
+    };
     if let Err(e) = read_params(req.uri(), state.cluster) {
         drain(req.into_body());
         return Err(e);
@@ -597,30 +596,56 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
     Ok(Asked::For(permission, On::new(scope)?))
 }
 
+/// The gate's third step ([`gate`]): `caller`, once they have what `route` asks for `req`
+/// ([`authorize`]), and what the handler gets of it put on the request. `Some`: the answer that
+/// stands in for the handler's ([`Asked::Undecoded`]).
+async fn permit<F>(
+    gate: &Gate,
+    route: Option<&routes::Route>,
+    caller: Caller,
+    again: impl Fn() -> F,
+    req: &mut Request,
+) -> Result<(Caller, Option<Response>), ApiError>
+where
+    F: Future<Output = Result<Caller, ApiError>>,
+{
+    match needs_of(route, req).await? {
+        Asked::Nothing => Ok((caller, None)),
+        Asked::Undecoded(answer) => Ok((caller, Some(answer))),
+        Asked::For(permission, on) => {
+            let authorized = authorize(gate, caller, again, permission, &on).await?;
+            let caller = authorized.caller.clone();
+            req.extensions_mut().insert(authorized);
+            Ok((caller, None))
+        }
+    }
+}
+
 /// How often a caller is checked for one request, at most, while what the check rested on changes
 /// before the decision's own read.
 const CALLER_CHECKS: usize = 3;
 
-/// The gate's third step ([`gate`]): whether `caller` has `permission` on `on` ([`decide`]). When
-/// what their credential was checked against has changed since, they are checked again, by the
-/// same `credential`, before anything is decided: a decision never joins the caller of one moment
-/// and the grants of another.
-async fn authorize(
+/// Whether `caller` has `permission` on `on` ([`decide`]). When what their credential was checked
+/// against has changed since, they are checked `again`, by the same credential, before anything is
+/// decided: a decision never joins the caller of one moment and the grants of another.
+async fn authorize<F>(
     gate: &Gate,
     mut caller: Caller,
-    credential: (Option<AdminFingerprint>, KeyCheck),
+    again: impl Fn() -> F,
     permission: Permission,
     on: &On,
-) -> Result<Authorized, ApiError> {
+) -> Result<Authorized, ApiError>
+where
+    F: Future<Output = Result<Caller, ApiError>>,
+{
+    let (state, evaluator) = (&gate.state, &gate.evaluator);
     for checks in 1..=CALLER_CHECKS {
-        let decided = decide(&gate.state, &gate.evaluator, &caller, permission, on).await?;
+        let decided = decide(state, evaluator, &caller, permission, on, false).await?;
         if let Some(authorized) = decided {
             return Ok(authorized);
         }
         if checks < CALLER_CHECKS {
-            let (presented, check) = credential;
-            // It was let in once: a refusal now is no guess at a key, and is not counted as one.
-            caller = authenticate(&gate.state, presented, check, None).await?;
+            caller = again().await?;
         }
     }
     Err(ApiError::PermissionUnchecked)
@@ -628,23 +653,29 @@ async fn authorize(
 
 /// Whether `caller` has `permission` on `on`, from what the store says now. Only an allow goes on:
 /// a denial is `403`, what cannot be read or decided `503`. `None`: what the caller was checked
-/// against is another now.
+/// against is another now. `later`: some time after that check, which is then looked at also where
+/// nothing else is read.
 async fn decide(
     state: &AppState,
     evaluator: &Arc<dyn Evaluator>,
     caller: &Caller,
     permission: Permission,
     on: &On,
+    later: bool,
 ) -> Result<Option<Authorized>, ApiError> {
     let who = evaluator.who(&caller.principal);
+    let checked = caller.checked.as_ref();
     let read = match on {
-        On::Node(on) => state.loads.read(&state.seam, &who, on).await?,
+        On::Node(on) => {
+            let loads = &state.loads;
+            loads.read(&state.seam, &who, on, checked, later).await?
+        }
         On::Operation(_) => crate::load::Loaded::default(),
     };
-    if caller
+    if read
         .checked
         .as_ref()
-        .is_some_and(|s| moved(s, &read.nodes))
+        .is_some_and(|now| Some(now) != checked)
     {
         return Ok(None);
     }
@@ -652,7 +683,7 @@ async fn decide(
     let scope = on.scope();
     match evaluator.decide(&read.facts, &who, permission, scope) {
         Ok(Outcome::Allow { by }) => {
-            tracing::debug!(caller = %caller.principal.name(), %permission, %scope, ?by, "allowed");
+            tracing::debug!(caller = %caller.principal.name(), %permission, ?scope, ?by, "allowed");
             Ok(Some(Authorized {
                 caller: caller.clone(),
                 nodes: read.nodes,
@@ -672,12 +703,6 @@ async fn decide(
             Err(ApiError::PermissionUnchecked)
         }
     }
-}
-
-/// Whether the key of `stamp` is one of `nodes`, read there at another revision.
-fn moved(stamp: &Stamp, nodes: &[NodeRead]) -> bool {
-    let mut read = nodes.iter().map(|n| &n.stamp);
-    read.any(|now| now.key == stamp.key && now != stamp)
 }
 
 /// A request that was let in, for its handler: who makes it, and the organization and the project in
@@ -716,7 +741,8 @@ impl Authorized {
 
     /// Asks one more permission of the same caller, where only the body, or a record, says that the
     /// request needs it. Decided from the store as it is now, and only together with the gate's
-    /// decision: when a node both read has changed in between, `503` to try again.
+    /// decision: when a node both read, or what the caller was checked against, has changed in
+    /// between, `503` to try again.
     pub(crate) async fn also(
         &self,
         st: &AppState,
@@ -724,8 +750,14 @@ impl Authorized {
         on: &Scope,
     ) -> Result<(), ApiError> {
         let on = On::Node(on.clone());
-        let decided = decide(st, &self.evaluator, &self.caller, permission, &on).await?;
-        let same = |second: &Self| !self.nodes.iter().any(|n| moved(&n.stamp, &second.nodes));
+        let decided = decide(st, &self.evaluator, &self.caller, permission, &on, true).await?;
+        let same = |second: &Self| {
+            let moved = |was: &NodeRead, now: &NodeRead| {
+                was.stamp.key == now.stamp.key && was.stamp != now.stamp
+            };
+            let mut were = self.nodes.iter();
+            !were.any(|was| second.nodes.iter().any(|now| moved(was, now)))
+        };
         match decided {
             Some(second) if same(&second) => Ok(()),
             _ => Err(ApiError::PermissionUnchecked),
@@ -1992,16 +2024,20 @@ mod tests {
         }
 
         /// N1: a caller without the permission, or whose permission cannot be evaluated, is
-        /// answered before the handler runs and before a byte of the body is read; the control:
-        /// the same request allowed reads it.
+        /// answered before the handler runs and before a byte of the body is read; what the client
+        /// still sends is read and dropped after the answer, so that it gets the answer. The
+        /// control: the same request allowed reads it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_refused_caller_s_body_is_not_read() {
             let e = env().await;
             let uri = "/v1/platform/volumeTypes?volume_type_id=t1";
             let read = Arc::new(AtomicBool::new(false));
+            // The body comes once it is let go: no answer that waits for it comes before.
+            let go = Arc::new(tokio::sync::Semaphore::new(0));
             let body = || {
-                let read = read.clone();
+                let (read, go) = (read.clone(), go.clone());
                 Body::from_stream(futures_util::stream::once(async move {
+                    go.acquire().await.unwrap().forget();
                     read.store(true, Ordering::SeqCst);
                     Ok::<_, std::io::Error>(Bytes::from_static(b"{}"))
                 }))
@@ -2014,8 +2050,17 @@ mod tests {
                     !read.load(Ordering::SeqCst),
                     "{evaluator:?}: the body was read"
                 );
+                go.add_permits(1);
+                let dropped = async {
+                    while !read.swap(false, Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let dropped = tokio::time::timeout(Duration::from_secs(10), dropped).await;
+                assert!(dropped.is_ok(), "{evaluator:?}: the body was left unread");
             }
             assert_eq!(e.store.op_counts().1, writes, "nothing written");
+            go.add_permits(1);
             let answer = send(&e.app(Roles::default()), request(Method::POST, uri, body())).await;
             assert!(read.load(Ordering::SeqCst), "{answer:?}");
             e.store.shutdown().await.unwrap();
@@ -2098,6 +2143,17 @@ mod tests {
         /// An authorization of the administrator's `GET` of the organization `acme`, the caller
         /// checked against `checked`.
         async fn of_acme(e: &Env, checked: Option<Stamp>) -> Result<Authorized, ApiError> {
+            let key = Some(crate::testing::admin_key().1);
+            let again = || authenticate(&e.state, key, KeyCheck::Current, None);
+            checked_again_by(e, checked, again).await
+        }
+
+        /// The same, the caller checked again by `again`.
+        async fn checked_again_by<F: Future<Output = Result<Caller, ApiError>>>(
+            e: &Env,
+            checked: Option<Stamp>,
+            again: impl Fn() -> F,
+        ) -> Result<Authorized, ApiError> {
             let gate = Gate {
                 state: e.state.clone(),
                 table: Arc::default(),
@@ -2107,9 +2163,35 @@ mod tests {
                 principal: crate::testing::principal(),
                 checked,
             };
-            let credential = (Some(crate::testing::admin_key().1), KeyCheck::Current);
             let read = Permission::TenancyOrganizationsGet;
-            authorize(&gate, caller, credential, read, &On::Node(acme())).await
+            authorize(&gate, caller, again, read, &On::Node(acme())).await
+        }
+
+        /// What the check rests on changes each time: the caller is checked three times in all,
+        /// then the request is to be sent again; nothing is decided.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_caller_is_checked_three_times_at_most() {
+            let e = env().await;
+            crate::testing::write_project(&e.store, "acme", "web").await;
+            let stale = || Caller {
+                principal: crate::testing::principal(),
+                checked: Some(Stamp {
+                    key: admin_keys_key().unwrap(),
+                    revision: None,
+                }),
+            };
+            let checks = std::cell::Cell::new(1);
+            let again = || {
+                checks.set(checks.get() + 1);
+                std::future::ready(Ok(stale()))
+            };
+            let refused = checked_again_by(&e, stale().checked, again).await;
+            assert!(
+                matches!(refused, Err(ApiError::PermissionUnchecked)),
+                "{refused:?}"
+            );
+            assert_eq!(checks.get(), 3);
+            e.store.shutdown().await.unwrap();
         }
 
         fn acme() -> Scope {
@@ -2160,6 +2242,41 @@ mod tests {
             e.store.shutdown().await.unwrap();
         }
 
+        /// The same with what the check of an administrator's key does rest on, the list of the
+        /// keys: a key taken off it before the decision's read is refused, and one still on the
+        /// list goes on with the list as it is now.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_key_removed_before_the_decision_s_read_is_refused() {
+            use crate::admin_keys::{AdminKey, AdminKeys};
+            let e = env().await;
+            crate::testing::write_project(&e.store, "acme", "web").await;
+            let key = admin_keys_key().unwrap();
+            let list = async || Stamp {
+                key: key.clone(),
+                revision: Some(e.store.get(&key).await.unwrap().unwrap().revision),
+            };
+            let named = |name: &str, fingerprint| AdminKey {
+                name: torngat_api::Name::new(name).unwrap(),
+                fingerprint,
+            };
+            let ours = named("test", crate::testing::admin_key().1);
+            let other = named("other", AdminFingerprint([9; 32]));
+            let was = list().await;
+            let both = AdminKeys::new(vec![ours, other.clone()]).unwrap();
+            crate::testing::write_keys(&e.store, &both).await;
+            let goes_on = of_acme(&e, Some(was)).await.unwrap();
+            let now = list().await;
+            assert_eq!(goes_on.caller.checked, Some(now.clone()));
+            let without = AdminKeys::new(vec![other]).unwrap();
+            crate::testing::write_keys(&e.store, &without).await;
+            let refused = of_acme(&e, Some(now)).await;
+            assert!(
+                matches!(refused, Err(ApiError::Unauthenticated)),
+                "{refused:?}"
+            );
+            e.store.shutdown().await.unwrap();
+        }
+
         /// A second check is one decision with the gate's only while what both read is the same:
         /// changed in between, the request is to be sent again.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2188,6 +2305,26 @@ mod tests {
                 );
             }
             assert!(ask(&Scope::Platform).await.is_ok(), "nothing both read");
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// An organization that is gone is not there to list in, though its state key is.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn what_is_gone_is_not_there() {
+            use torngat_api::tenancy::StateKey;
+            let e = env().await;
+            crate::testing::write_project(&e.store, "acme", "web").await;
+            assert_eq!(of_acme(&e, None).await.unwrap().there().unwrap(), &acme());
+            let gone = StateKey {
+                uid: uuid::Uuid::now_v7(),
+                state: Life::Gone(time::OffsetDateTime::UNIX_EPOCH),
+            };
+            let key = crate::tenancy::state_key(&acme()).unwrap();
+            let put = torngat_store::Precondition::None;
+            let put = e.store.put(key, gone.encode().unwrap(), put);
+            put.await.unwrap();
+            let gone = of_acme(&e, None).await.unwrap();
+            assert!(matches!(gone.there(), Err(ApiError::NotFound(_))));
             e.store.shutdown().await.unwrap();
         }
 
