@@ -12,16 +12,26 @@
 //! Left out because another question is the same but for a name, each with the reason:
 //! - *What is asked in `umbrella`*: the two organizations differ in name and uid only, and rules compare
 //!   those and prefer none. Callers and grantees of `umbrella` are there.
-//! - *A caller who is not `ann` of a first provider, or whose group is not `staff`*: identifiers and
-//!   uids are only compared. Grants to `bob`, to `other` and to who is of another provider are there.
 //! - *A grant on a node that is not above the one asked about*: the gate does not read it, so the facts
 //!   are those without it.
 //!
-//! Left out as larger than this world, so not shown here: more than one node that is not active, or more
-//! than one provider that is not enabled, at a time; with two grants, other roles, grantees and callers
-//! than [`TWO`] has; 257 grants on a node and folders in folders, which have tests of their own; the deny
-//! rules and the credential's ceiling, of which there are none yet. Which permissions a custom role may
-//! hold is gone through whole in `custom.rs`, so here one has a single open one.
+//! Left out though it is no full symmetry:
+//! - *A caller who is not `ann` of a first provider, or whose group is not `staff`*. Grants to `bob`, to
+//!   `other` and to who is of another provider are there, so a rule that took one for another is found;
+//!   one that knew a caller by the place of their provider in the list, or minded a second group, is not.
+//!   The random questions of `model.rs` have such callers.
+//!
+//! Left out as larger than this world, so not shown here:
+//! - More than two nodes that are not active, or two providers that are not enabled, at a time; two
+//!   nodes and two providers together.
+//! - With two grants: other roles, grantees and callers than [`TWO`] has, and what is asked on `db` or on
+//!   the platform.
+//! - Other permissions than two of each side ([`READS`], [`WRITES`]), and one asked on the other side.
+//!   Which permission is in which role is pinned whole in `roles.rs`, and which a custom role may hold is
+//!   gone through whole in `custom.rs`: here one has a single open one.
+//! - A question about an operation; a grant that states another node than the one it is stored on; a
+//!   provider read twice. `decisions.rs` has tests of the last two.
+//! - The deny rules and the credential's ceiling, of which there are none yet.
 
 use time::OffsetDateTime;
 use torngat_api::iam::{AccountOwner, AccountRef, Node, Origin, Principal, RoleOwner};
@@ -133,9 +143,9 @@ const WRITES: [Permission; 2] = [
 #[derive(Debug, Clone)]
 struct Case {
     asked: Place,
-    /// The one node that is not active, and the one provider that is not enabled.
-    life: Option<(Place, Life)>,
-    health: Option<(u128, Health)>,
+    /// The nodes that are not active, and the providers that are not enabled.
+    lives: Vec<(Place, Life)>,
+    healths: Vec<(u128, Health)>,
     grants: Vec<Grant>,
     caller: Caller,
     permission: Permission,
@@ -186,8 +196,8 @@ impl Case {
     fn new(asked: Place, grants: Vec<Grant>) -> Self {
         Self {
             asked,
-            life: None,
-            health: None,
+            lives: Vec::new(),
+            healths: Vec::new(),
             grants,
             caller: Caller::Key,
             permission: READS[usize::from(asked == Platform)],
@@ -195,13 +205,13 @@ impl Case {
     }
 
     fn life_of(&self, place: Place) -> Life {
-        let other = self.life.filter(|(p, _)| *p == place);
-        other.map_or(Life::Active, |(_, life)| life)
+        let other = self.lives.iter().find(|(p, _)| *p == place);
+        other.map_or(Life::Active, |(_, life)| *life)
     }
 
     fn health_of(&self, provider: u128) -> Health {
-        let other = self.health.filter(|(p, _)| *p == provider);
-        other.map_or(Health::Enabled, |(_, health)| health)
+        let other = self.healths.iter().find(|(p, _)| *p == provider);
+        other.map_or(Health::Enabled, |(_, health)| *health)
     }
 
     /// The object of the name is there, being deleted or not.
@@ -278,10 +288,7 @@ impl Case {
     /// How far it is from a world where all is well: of the questions that differ, the nearest is shown.
     fn size(&self) -> usize {
         let before = self.grants.iter().filter(|g| g.before).count();
-        10 * self.grants.len()
-            + before
-            + usize::from(self.life.is_some())
-            + usize::from(self.health.is_some())
+        10 * self.grants.len() + before + self.lives.len() + self.healths.len()
     }
 }
 
@@ -581,8 +588,14 @@ impl Size {
         grants
     }
 
-    /// Asks everything about `asked` with each of these sets of grants stored.
-    fn ask(&self, asked: Place, sets: impl Iterator<Item = Vec<Grant>>, compared: &mut Compared) {
+    /// Asks everything about `asked` with each of these sets of grants stored, in each of these states.
+    fn ask(
+        &self,
+        asked: Place,
+        states: &[States],
+        sets: impl Iterator<Item = Vec<Grant>>,
+        compared: &mut Compared,
+    ) {
         let on_platform = usize::from(asked == Platform);
         let permissions = [READS[on_platform], WRITES[on_platform]];
         let catalogue = catalogue(asked, &[WRITES[on_platform]]);
@@ -593,63 +606,97 @@ impl Size {
         });
         let callers: Vec<_> = self.callers.iter().map(|c| (*c, c.who())).collect();
         let mut case = Case::new(asked, Vec::new());
-        let mut lives = vec![None];
-        for place in case.path() {
-            let end = match place {
-                Platform => continue,
-                Acme | Umbrella => &[Life::Deleting, Life::Gone, Life::Missing][..],
-                Eng if asked != Eng => &[Life::Deleting],
-                Eng | Web | Db => &[Life::Deleting, Life::Missing],
-            };
-            lives.extend(end.iter().map(|life| Some((*place, *life))));
-        }
-        let mut healths = vec![None];
-        for (provider, _) in PROVIDERS.iter().filter(|p| p.1 == asked.home()) {
-            healths.extend([Health::Disabled, Health::Deleted].map(|h| Some((*provider, h))));
-        }
         for grants in sets {
             case.grants = grants;
-            for life in &lives {
-                case.life = *life;
-                for health in &healths {
-                    case.health = *health;
-                    let facts = case.facts();
-                    for (caller, who) in &callers {
-                        case.caller = *caller;
-                        for (p, held_by) in permissions.iter().zip(&known) {
-                            case.permission = *p;
-                            let got = decide(&catalogue, &facts, who, *p, scope(&node));
-                            let expected = case.expected();
-                            let agrees = case.agrees(&got, expected, held_by);
-                            compared.one(case.size(), agrees, expected, || {
+            for (lives, healths) in states {
+                case.lives.clone_from(lives);
+                case.healths.clone_from(healths);
+                let facts = case.facts();
+                for (caller, who) in &callers {
+                    case.caller = *caller;
+                    for (p, held_by) in permissions.iter().zip(&known) {
+                        case.permission = *p;
+                        let got = decide(&catalogue, &facts, who, *p, scope(&node));
+                        let expected = case.expected();
+                        let agrees = case.agrees(&got, expected, held_by);
+                        compared.one(case.size(), agrees, expected, || {
                                 format!("{case:#?}\nshould be allowed: {expected}\ngot: {got:?}\nfrom {facts:#?}")
                             });
-                        }
                     }
                 }
             }
         }
     }
 
-    /// No grant and every one; or every two, one twice too, both ways round.
-    fn sweep(&self, asked: Place, two: bool, compared: &mut Compared) {
-        let on = match asked {
-            Web => &[Acme, Eng, Web][..],
-            Eng => &[Acme, Eng],
-            Db => &[Acme, Db],
-            Acme => &[Acme],
-            _ => &[Platform],
-        };
-        let grants = self.grants(on);
-        let none = [Vec::new()].into_iter();
-        let one = grants.iter().map(|g| vec![*g]);
-        let both = |a: &Grant| grants.iter().map(|b| vec![*a, *b]).collect::<Vec<_>>();
-        if two {
-            self.ask(asked, grants.iter().flat_map(both), compared);
-        } else {
-            self.ask(asked, none.chain(one), compared);
-        }
+    /// No grant, and every one.
+    fn ask_one(&self, asked: Place, states: &[States], compared: &mut Compared) {
+        let one = self.grants(above(asked)).into_iter().map(|g| vec![g]);
+        self.ask(asked, states, [vec![]].into_iter().chain(one), compared);
     }
+
+    /// Every two grants, one twice too, both ways round.
+    fn ask_two(&self, asked: Place, states: &[States], compared: &mut Compared) {
+        self.ask(asked, states, twos(&self.grants(above(asked))), compared);
+    }
+}
+
+fn twos(grants: &[Grant]) -> impl Iterator<Item = Vec<Grant>> {
+    let both = |a: &Grant| grants.iter().map(|b| vec![*a, *b]).collect::<Vec<_>>();
+    grants.iter().flat_map(both)
+}
+
+/// The place, and those it is in while all is there.
+fn above(asked: Place) -> &'static [Place] {
+    Case::new(asked, Vec::new()).path()
+}
+
+/// The nodes that are not active, and the providers that are not enabled.
+type States = (Vec<(Place, Life)>, Vec<(u128, Health)>);
+
+/// Every state in which `nodes` of the places of `asked` are not active and `providers` of those of its
+/// organization are not enabled.
+fn states(asked: Place, nodes: usize, providers: usize) -> Vec<States> {
+    let places = above(asked).iter().filter(|p| **p != Platform);
+    let lives = places.map(|p| {
+        let ends = match p {
+            Acme | Umbrella => &[Life::Deleting, Life::Gone, Life::Missing][..],
+            // A folder above that is not there is a broken chain, which another test asks about.
+            Eng if asked != Eng => &[Life::Deleting],
+            _ => &[Life::Deleting, Life::Missing],
+        };
+        ends.iter().map(|life| (*p, *life)).collect()
+    });
+    let ours = PROVIDERS.iter().filter(|p| p.1 == asked.home());
+    let healths = ours.map(|p| vec![(p.0, Health::Disabled), (p.0, Health::Deleted)]);
+    let healths = choose(&healths.collect::<Vec<_>>(), providers);
+    let lives = choose(&lives.collect::<Vec<_>>(), nodes);
+    let each = |l: &Vec<_>| {
+        healths
+            .iter()
+            .map(|h| (l.clone(), h.clone()))
+            .collect::<Vec<_>>()
+    };
+    lives.iter().flat_map(each).collect()
+}
+
+/// Every way to take one of `count` of the lists.
+fn choose<T: Copy>(lists: &[Vec<T>], count: usize) -> Vec<Vec<T>> {
+    let Some((first, rest)) = lists.split_first().filter(|_| count > 0) else {
+        return if count == 0 { vec![vec![]] } else { vec![] };
+    };
+    let mut all = choose(rest, count);
+    for more in choose(rest, count - 1) {
+        all.extend(first.iter().map(|t| [&[*t], &more[..]].concat()));
+    }
+    all
+}
+
+/// At most one of each.
+fn near(asked: Place) -> Vec<States> {
+    let each = [(0, 0), (0, 1), (1, 0), (1, 1)];
+    each.iter()
+        .flat_map(|(n, p)| states(asked, *n, *p))
+        .collect()
 }
 
 impl Case {
@@ -677,19 +724,41 @@ impl Case {
     }
 }
 
+const PLACES: [Place; 5] = [Platform, Acme, Eng, Web, Db];
+
 #[test]
 fn every_question_with_one_grant() {
     let mut compared = Compared::default();
-    for asked in [Platform, Acme, Eng, Web, Db] {
-        ONE.sweep(asked, false, &mut compared);
+    for asked in PLACES {
+        ONE.ask_one(asked, &near(asked), &mut compared);
     }
     compared.end(3_169_114, 246_444);
+}
+
+#[test]
+fn every_question_with_two_nodes_that_are_not_active() {
+    let mut compared = Compared::default();
+    for asked in PLACES {
+        let states = [states(asked, 2, 0), states(asked, 2, 1)].concat();
+        ONE.ask_one(asked, &states, &mut compared);
+    }
+    compared.end(3_663_530, 283_358);
+}
+
+#[test]
+fn every_question_with_two_providers_that_are_not_enabled() {
+    let mut compared = Compared::default();
+    for asked in PLACES {
+        let states = [states(asked, 0, 2), states(asked, 1, 2)].concat();
+        ONE.ask_one(asked, &states, &mut compared);
+    }
+    compared.end(2_519_816, 194_696);
 }
 
 /// In parts, a test each, that run at the same time.
 fn two_grants(asked: Place, questions: usize, allowed: usize) {
     let mut compared = Compared::default();
-    TWO.sweep(asked, true, &mut compared);
+    TWO.ask_two(asked, &near(asked), &mut compared);
     compared.end(questions, allowed);
 }
 
@@ -708,63 +777,131 @@ fn every_question_with_two_grants_on_a_project_in_a_folder() {
     two_grants(Web, 3_150_000, 166_568);
 }
 
+/// Asks of each caller whether they may give each role there, with each of these sets of grants stored.
+fn ask_giving(
+    asked: Place,
+    callers: &[Caller],
+    sets: impl Iterator<Item = Vec<Grant>>,
+    compared: &mut Compared,
+) {
+    let on_platform = asked == Platform;
+    let catalogue = catalogue(asked, &[WRITES[usize::from(on_platform)]]);
+    let node = asked.node();
+    let roles = PREDEFINED.map(|r| {
+        let of_it = |p: &&Permission| means(r, p.name(), on_platform);
+        let of_it = Permission::ALL.iter().filter(of_it).copied();
+        (r, of_it.collect::<Vec<_>>())
+    });
+    for grants in sets {
+        let mut case = Case::new(asked, grants);
+        let facts = case.facts();
+        for caller in callers {
+            case.caller = *caller;
+            let who = caller.who();
+            for (called, permissions) in &roles {
+                let mut holds = |p: &Permission| {
+                    case.permission = *p;
+                    case.expected()
+                };
+                let lacks: Vec<_> = permissions.iter().filter(|p| !holds(p)).collect();
+                let of_this_side = !permissions.is_empty();
+                let expected = of_this_side && lacks.is_empty();
+                let got = may_give(&catalogue, &facts, &who, &role(called), scope(&node));
+                // No role of the other side is given, not by the key either.
+                let agrees = match &got {
+                    Ok(Give::Yes) => expected,
+                    Ok(Give::NoSuchRole) => !of_this_side,
+                    Ok(Give::NotHeld(Some(p))) => lacks.contains(&p),
+                    _ => false,
+                };
+                compared.one(case.size(), agrees, expected, || {
+                    format!("{case:#?}\nto give {called}: {expected}\ngot: {got:?}")
+                });
+            }
+        }
+    }
+}
+
 /// I10: whoever may give a role holds all of it there, and whoever holds all of it may.
 #[test]
 fn a_role_is_given_by_who_holds_all_of_it() {
     let mut compared = Compared::default();
     for asked in [Platform, Web] {
-        let on_platform = asked == Platform;
-        let catalogue = catalogue(asked, &[WRITES[usize::from(on_platform)]]);
+        let one = ONE.grants(above(asked)).into_iter().map(|g| vec![g]);
+        ask_giving(asked, ONE.callers, one, &mut compared);
+    }
+    compared.end(134_862, 6_535);
+}
+
+/// The same of what is held by two grants together, as `editor` and `auditor`: each has what the other
+/// lacks.
+#[test]
+fn a_role_is_given_by_who_holds_all_of_it_by_two_grants() {
+    let of = Size {
+        gives: &[
+            Gives::Predefined("viewer"),
+            Gives::Predefined("editor"),
+            Gives::Predefined("auditor"),
+            Gives::Predefined("admin"),
+            Gives::Ops,
+        ],
+        ..TWO
+    };
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        let mut grants = of.grants(above(asked));
+        grants.retain(|g| !g.before);
+        ask_giving(asked, of.callers, twos(&grants), &mut compared);
+    }
+    compared.end(75_000, 11_100);
+}
+
+/// I12: a node has at most 256 grants. One more on any node of the chain, not only on the last, and
+/// nothing is decided on it, but for the key; who belongs elsewhere is refused before any is counted.
+#[test]
+fn more_grants_than_a_node_can_have_are_an_error_wherever_they_are() {
+    let mut asked_with = 0;
+    for asked in PLACES {
+        let catalogue = catalogue(asked, &[WRITES[usize::from(asked == Platform)]]);
         let node = asked.node();
-        let on = if on_platform {
-            &[Platform][..]
-        } else {
-            &[Acme, Eng, Web]
-        };
-        let roles = PREDEFINED.map(|r| {
-            let of_it = |p: &&Permission| means(r, p.name(), on_platform);
-            (
-                r,
-                Permission::ALL
-                    .iter()
-                    .filter(of_it)
-                    .copied()
-                    .collect::<Vec<_>>(),
-            )
-        });
-        for grant in ONE.grants(on) {
-            let mut case = Case::new(asked, vec![grant]);
-            let facts = case.facts();
-            for caller in ONE.callers {
-                case.caller = *caller;
-                for (called, permissions) in &roles {
-                    let holds = |p: &Permission| {
-                        case.permission = *p;
-                        case.expected()
-                    };
-                    let expected = !permissions.is_empty() && permissions.iter().all(holds);
-                    let got = may_give(
-                        &catalogue,
-                        &facts,
-                        &caller.who(),
-                        &role(called),
-                        scope(&node),
-                    );
-                    // No role of the other side is given, not by the key either.
-                    let agrees = match &got {
-                        Ok(Give::Yes) => expected,
-                        Ok(Give::NoSuchRole) => permissions.is_empty(),
-                        Ok(Give::NotHeld(Some(_))) => !expected && !permissions.is_empty(),
-                        _ => false,
-                    };
-                    compared.one(case.size(), agrees, expected, || {
-                        format!("{case:#?}\nto give {called}: {expected}\ngot: {got:?}")
-                    });
+        for on in above(asked) {
+            let gives = if asked == Platform {
+                "platform.viewer"
+            } else {
+                "viewer"
+            };
+            let grant = Grant {
+                on: *on,
+                before: false,
+                gives: Gives::Predefined(gives),
+                to: To::User(asked.home().first_provider(), "ann"),
+            };
+            for (count, is_over) in [(256, false), (257, true)] {
+                let case = Case::new(asked, vec![grant; count]);
+                let ask = |caller: Caller| {
+                    let (facts, who) = (case.facts(), caller.who());
+                    decide(&catalogue, &facts, &who, case.permission, scope(&node))
+                };
+                let told = format!("{count} on {on:?}, asked about {asked:?}");
+                match ask(Caller::Ann(asked.home(), false)) {
+                    Ok(Outcome::Allow { .. }) => assert!(!is_over, "{told}"),
+                    got => {
+                        let over = Err(Undecided::TooManyBindings(on.node()));
+                        assert!(is_over && got == over, "{told}: {got:?}");
+                    }
                 }
+                let key = ask(Caller::Key);
+                assert!(matches!(key, Ok(Outcome::Allow { .. })), "{told}: {key:?}");
+                let other = ask(Caller::Ann(Umbrella, false));
+                assert!(
+                    matches!(other, Ok(Outcome::Deny { .. })),
+                    "{told}: {other:?}"
+                );
+                asked_with += 1;
             }
         }
     }
-    compared.end(134_862, 6_535);
+    assert_eq!(asked_with, 18);
 }
 
 /// Whether the nodes read are all those of the one asked about, in the order they are in one another.
@@ -807,8 +944,9 @@ fn is_whole(asked: &Node, chain: &[NodeFacts]) -> bool {
         && (is_known(last) || not_there)
 }
 
-/// Every row of up to three nodes, whole or not: one that is not the whole chain of the node asked about
-/// is an error, and one that is, is decided on (I12).
+/// Every row of up to three nodes, of these seven and in these three states, whole or not: one that is
+/// not the whole chain of the node asked about is an error, and one that is, is decided on (I12). And
+/// every row of four of `acme`'s, all active, as a folder is in a folder only there.
 #[test]
 fn every_chain_is_whole_or_an_error() {
     let at = OffsetDateTime::UNIX_EPOCH;
@@ -850,6 +988,7 @@ fn every_chain_is_whole_or_an_error() {
             }
         }
     }
+    let is_active = |s: StateKey| s.state == State::Active;
     let ann = Caller::Ann(Acme, false).who();
     let catalogue = Catalogue::predefined();
     let mut compared = Compared::default();
@@ -864,10 +1003,9 @@ fn every_chain_is_whole_or_an_error() {
         };
         for asked in [&nodes[0], &nodes[1], &nodes[2], &nodes[4]] {
             let whole = is_whole(asked, &facts.chain);
-            let is_there = |s: StateKey| s.state == State::Active;
             let top = facts.chain.first();
             let in_acme =
-                top.is_some_and(|n| n.node == org("acme") && n.state.is_some_and(is_there));
+                top.is_some_and(|n| n.node == org("acme") && n.state.is_some_and(is_active));
             let got = decide(&catalogue, &facts, &ann, READS[0], scope(asked));
             let agrees = match &got {
                 Ok(Outcome::Allow { .. }) => whole && in_acme,
@@ -889,5 +1027,16 @@ fn every_chain_is_whole_or_an_error() {
             }
         }
     }
-    compared.end(754_000, 25);
+    let of_acme = |n: &&NodeFacts| nodes[1..5].contains(&n.node) && n.state.is_some_and(is_active);
+    let links: Vec<_> = links.iter().filter(of_acme).collect();
+    for a in &links {
+        for b in &links {
+            for c in &links {
+                for d in &links {
+                    ask(vec![a, b, c, d]);
+                }
+            }
+        }
+    }
+    compared.end(836_944, 27);
 }
