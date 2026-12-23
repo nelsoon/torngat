@@ -434,13 +434,20 @@ fn ended_err(n: &Name, e: MemberError) -> ApiError {
     }
 }
 
-/// The query of [`list`]: `state`, `running` (the default) or `ended`.
+/// The query of [`list`]: `state`, `running` (the default) or `ended`; and the two parameters of
+/// every read ([`torngat_api::read`]), checked before the handler, so that no other is taken.
 #[derive(Debug, serde::Deserialize)]
 #[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemovalsQuery {
     #[serde(default)]
     state: Option<String>,
+    #[serde(default, rename = "consistency")]
+    #[cfg_attr(feature = "describe", schemars(skip))]
+    _consistency: serde::de::IgnoredAny,
+    #[serde(default, rename = "min_revision")]
+    #[cfg_attr(feature = "describe", schemars(skip))]
+    _min_revision: serde::de::IgnoredAny,
 }
 
 /// `GET /v1/platform/roleRemovals` (operator API, behind the administrator's key like every
