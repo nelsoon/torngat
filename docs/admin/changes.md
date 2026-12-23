@@ -30,6 +30,12 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Instances with claims are refused
+
+`claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
+accepted before and did nothing. An instance that was stored with claims keeps running, and once stopped does not
+start until they are removed: send its spec with an empty `claims`, or without the field.
+
 ## Projects and organizations can be deleted
 
 - `torngat project delete ORG/PROJECT` and `torngat org delete ORG`, and `DELETE` in the API, delete a project or an
