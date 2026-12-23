@@ -523,9 +523,17 @@ async fn platform_scope_key(
     }))
 }
 
-/// Destroys the keys of volumes that are gone. Returns how many.
+/// From how many volumes on whose records are gone a pass warns (#571, owner's decision Q661 a; a
+/// starting judgement). A volume's own deletion destroys its key before it removes the record
+/// (`Volume.DestroyKey`), so the pass should find none.
+const MANY_VANISHED: usize = 10;
+
+/// Destroys the keys of volumes that are gone. Returns how many. Many at once are also one warning
+/// with their count, once: a destroyed key is not found again. The count is the least there were: a
+/// write whose answer was lost, and what a controller stopped in its pass had destroyed, are not in it.
 pub async fn destroy_volume_keys_once(store: &Store) -> Result<usize, ScheduleError> {
     let mut destroyed = 0;
+    let mut end = Ok(());
     for (at, v) in list_all(store, &keys::volume_keys()?).await? {
         // One bad record must not keep all the others.
         match destroy_if_gone(store, &at, v).await {
@@ -534,11 +542,21 @@ pub async fn destroy_volume_keys_once(store: &Store) -> Result<usize, ScheduleEr
                 destroyed += 1;
             }
             Ok(false) | Err(ScheduleError::Store(StoreError::PreconditionFailed { .. })) => {}
-            Err(ScheduleError::Store(e)) => return Err(e.into()),
+            // What was destroyed until here is still warned of: the next pass does not find it.
+            Err(e @ ScheduleError::Store(_)) => {
+                end = Err(e);
+                break;
+            }
             Err(e) => tracing::error!(key = at.as_str(), error = %e, "cannot check a volume key"),
         }
     }
-    Ok(destroyed)
+    if destroyed >= MANY_VANISHED {
+        tracing::warn!(
+            volumes = destroyed,
+            "the records of many volumes are gone: their keys were destroyed"
+        );
+    }
+    end.map(|()| destroyed)
 }
 
 async fn destroy_if_gone(store: &Store, at: &Key, v: Versioned) -> Result<bool, ScheduleError> {
@@ -606,5 +624,127 @@ impl SchedulingQuestions for VolumeKeyQuestions {
                     e => StoreError::Io(std::io::Error::other(e.to_string())),
                 })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    use tempfile::TempDir;
+    use torngat_store::testnet::TestNet;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Logs {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn open(dir: &TempDir) -> Store {
+        let net = TestNet::default();
+        let config = torngat_store::default_config();
+        let store = Store::open(dir.path(), 1, config, net.factory(1))
+            .await
+            .unwrap();
+        net.register(1, store.raft().clone());
+        let voters = [(1, torngat_store::Node::default())].into();
+        store.initialize(voters).await.unwrap();
+        let leads = async {
+            while store.confirm_leader().await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let within = std::time::Duration::from_secs(30);
+        tokio::time::timeout(within, leads).await.unwrap();
+        store
+    }
+
+    /// Makes the key records of `n` volumes that have no record of their own.
+    async fn vanish(store: &Store, n: usize) {
+        let (wrapping, key) = (Secret::generate().unwrap(), Secret::generate().unwrap());
+        for i in 0..n {
+            let volume = Uuid::now_v7();
+            let rec = VolumeKeyRecord {
+                scope: Scope::Project {
+                    org: Name::new("acme").unwrap(),
+                    project: Name::new("web").unwrap(),
+                },
+                name: Name::new(format!("orders-{i}")).unwrap(),
+                project_key: Uuid::now_v7(),
+                wrapped: Some(wrapping.wrap(&key, Purpose::Volume { volume }).unwrap()),
+            };
+            let (at, value) = (
+                keys::volume_key(volume).unwrap(),
+                serde_json::to_vec(&rec).unwrap(),
+            );
+            store.put(at, value, Precondition::Absent).await.unwrap();
+        }
+    }
+
+    /// #571 (Q661 a): a pass that destroys the keys of 10 volumes or more whose records are gone says
+    /// so once, with their count and nothing that a customer named, beside its line for each key. Fewer
+    /// give no warning, and the next pass, which finds none of them again, does not repeat it.
+    #[tokio::test]
+    async fn many_vanished_volumes_are_one_warning_with_their_count() {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let all = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone());
+        // With one subscriber in the process, `tracing` asks only the thread that first reaches a log
+        // line whether the line is wanted, and keeps the answer for all. With two it asks both (#139).
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _set = tracing::subscriber::set_default(all.finish());
+        // Another test's pass, on a thread without a subscriber, reaches the lines first.
+        let elsewhere = || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            runtime.unwrap().block_on(async {
+                let dir = TempDir::new().unwrap();
+                let store = open(&dir).await;
+                vanish(&store, 10).await;
+                assert_eq!(destroy_volume_keys_once(&store).await.unwrap(), 10);
+                store.shutdown().await.unwrap();
+            });
+        };
+        std::thread::spawn(elsewhere).join().unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir).await;
+        for (gone, warned) in [(9, None), (12, Some("volumes=12")), (0, None), (1, None)] {
+            vanish(&store, gone).await;
+            logs.0.lock().unwrap().clear();
+            assert_eq!(destroy_volume_keys_once(&store).await.unwrap(), gone);
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let of = |what: &str| text.lines().filter(|l| l.contains(what)).count();
+            assert_eq!(of("volume key destroyed"), gone, "{text}");
+            let warning = "the records of many volumes are gone";
+            assert_eq!(of(warning), usize::from(warned.is_some()), "{text}");
+            if let Some(count) = warned {
+                let mut lines = text.lines().filter(|l| l.contains(warning));
+                assert!(
+                    lines.any(|l| l.contains(" WARN ") && l.contains(count)),
+                    "{text}"
+                );
+                for named in ["acme", "web", "orders"] {
+                    assert!(!text.contains(named), "{named}: {text}");
+                }
+            }
+        }
+        store.shutdown().await.unwrap();
     }
 }

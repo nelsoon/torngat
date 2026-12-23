@@ -626,6 +626,19 @@ fn a_person_is_the_records_subject_claim_and_nothing_else() {
 }
 
 #[test]
+fn a_renewed_token_names_the_same_person() {
+    let d = Double::new();
+    let same = |a: Value, b: Value| {
+        let (a, b) = (d.signer.with(a), d.signer.with(b));
+        let parse = |token| Unverified::parse(token).unwrap();
+        parse(a.as_bytes()).same_subject(&parse(b.as_bytes()))
+    };
+    assert!(same(json!({}), json!({"exp": 1, "oid": "bob-oid"})));
+    assert!(!same(json!({}), json!({"sub": "bob"})));
+    assert!(!same(json!({"sub": null}), json!({"sub": null})));
+}
+
+#[test]
 fn groups_are_a_bounded_list_of_names() {
     let mut d = Double::new();
     let groups = |n: usize| (0..n).map(|n| n.to_string()).collect::<Vec<_>>();
