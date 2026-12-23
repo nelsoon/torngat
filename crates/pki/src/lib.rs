@@ -9,9 +9,9 @@
 //!   CSR whose requested names and extensions are ignored. Only its public key is used.
 //! - [`member`]: the certificates of a Raft member (controller or standby), 30 days each: its peer
 //!   certificate `<node>.peer.torngat` (server and client authentication, for the node's own key),
-//!   its controller certificate `<node>.controller.torngat` and its API certificate `api.torngat`
-//!   (server authentication, keys of their own); and the TLS 1.3 between members, whose dialer pins
-//!   the member's name and recorded key.
+//!   its controller certificate `<node>.controller.torngat` and its operators' API certificate
+//!   `platform.torngat` (server authentication, keys of their own); and the TLS 1.3 between
+//!   members, whose dialer pins the member's name and recorded key.
 //! - [`tls`]: the one place that decides the TLS backend (aws-lc-rs) and the key exchanges (the
 //!   hybrid X25519 + ML-KEM-768 first, then the classical ones) of every TLS configuration.
 //! - [`token`]: single-use join tokens. The cluster stores a SHA-256 of the secret, never the

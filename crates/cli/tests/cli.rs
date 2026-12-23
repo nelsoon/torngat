@@ -31,15 +31,31 @@ struct Env {
     api: String,
     store: torngat_store::Store,
     dir: tempfile::TempDir,
-    /// The API's certificate chain and key (PEM), for another server of the same API.
+    /// The API's certificate chain and key (PEM), for another server of the same API
+    /// ([`both_names`]).
     api_tls: (String, String),
     /// The cluster CA, for other certificates of the same cluster.
     ca: torngat_pki::Ca,
 }
 
+/// A certificate of `ca` for the names of both of the API's sides, which no controller has: most
+/// tests here say nothing of the sides, and give one server as `--api` and as `--platform-api`.
+/// Those of the names use the cluster's own certificates
+/// (`the_cli_refuses_api_torngat_on_the_platform_address`). Its chain and key (PEM).
+fn both_names(ca: &torngat_pki::Ca) -> (String, String) {
+    let ca_key = rcgen::KeyPair::from_pem(&ca.key_pem()).unwrap();
+    let issuer = rcgen::Issuer::from_ca_cert_pem(ca.cert_pem(), ca_key).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let names = [torngat_pki::API_NAME, torngat_pki::PLATFORM_NAME].map(str::to_owned);
+    let mut leaf = rcgen::CertificateParams::new(names).unwrap();
+    leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let chain = leaf.signed_by(&key, &issuer).unwrap().pem() + ca.cert_pem();
+    (chain, key.serialize_pem())
+}
+
 impl Env {
-    /// The API as the controller serves it on loopback: TLS, with the API's certificate from a
-    /// new cluster CA, whose certificate is in [`CA`].
+    /// The API as the controller serves it on loopback: TLS, with a certificate from a
+    /// new cluster CA, whose certificate is in [`CA`]; both sides on one address ([`both_names`]).
     async fn new() -> Env {
         let dir = tempfile::TempDir::new().unwrap();
         let store = testing::open_store(dir.path()).await;
@@ -47,13 +63,12 @@ impl Env {
         std::fs::write(dir.path().join(CA), ca.cert_pem()).unwrap();
         // As `torngatd init` prints it, for `torngat trust`.
         std::fs::write(dir.path().join("ca-fingerprint"), ca.hash().to_string()).unwrap();
-        let issued = ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
-        let key = issued.key_pem.clone().unwrap();
+        let api_tls = both_names(&ca);
         let api = serve_api(
             testing::state(&store, dir.path()),
             Listener::Loopback,
-            issued.chain_pem.as_bytes(),
-            key.as_bytes(),
+            api_tls.0.as_bytes(),
+            api_tls.1.as_bytes(),
         )
         .await;
         // The administrator's key file, and one of a key the cluster does not hold.
@@ -75,7 +90,7 @@ impl Env {
             api,
             store,
             dir,
-            api_tls: (issued.chain_pem, key),
+            api_tls,
             ca,
         }
     }
@@ -92,7 +107,7 @@ impl Env {
 
     /// [`Env::exec`] with the CA file `ca` in the environment, or none (the default).
     async fn exec_ca(&self, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Out {
-        exec_in(self.dir.path(), args, key_file, api, ca).await
+        exec_in(self.dir.path(), args, key_file, [api, api], ca).await
     }
 
     async fn ok(&self, args: &[&str]) -> Out {
@@ -103,19 +118,22 @@ impl Env {
 }
 
 /// Runs the binary in the directory `dir` (its key file `key_file`, HOME under it), set up
-/// through the environment, against `api`, with the CA file `ca` or none (the default).
-async fn exec_in(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Out {
-    output(command(dir, args, key_file, api, ca)).await
-}
-
-/// The command of [`exec_in`], not run yet.
-fn command(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Command {
+/// through the environment, against the customers' API and the operators' at `apis`, with the CA
+/// file `ca` or none (the default).
+async fn exec_in(
+    dir: &Path,
+    args: &[&str],
+    key_file: &str,
+    apis: [&str; 2],
+    ca: Option<&Path>,
+) -> Out {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
     // HOME is the test's: no file of the user's (`~/.config/torngat/ca.pem`) is a default.
     // In the test's directory: a path given as a relative one lands there, never in the tree.
     cmd.args(args)
         .current_dir(dir)
-        .env("TORNGAT_API", api)
+        .env("TORNGAT_API", apis[0])
+        .env("TORNGAT_PLATFORM_API", apis[1])
         // Relative to the test's directory, or any text (a key pasted there by mistake).
         .env("TORNGAT_KEY_FILE", key_file)
         .env("HOME", dir.join("home"))
@@ -2325,7 +2343,7 @@ impl Env {
     }
 }
 
-/// The API on the network, over TLS as `torngatd run --api-tls` serves it, presenting `chain`
+/// The API on the network, over TLS as `torngatd serve` serves it, presenting `chain`
 /// for `key`. Its URL.
 async fn tls_api(e: &Env, chain: &[u8], key: &[u8]) -> String {
     let state = testing::state(&e.store, e.dir.path());
@@ -2355,7 +2373,7 @@ async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
             tls_api(e, issued.chain_pem.as_bytes(), key.as_bytes()).await
         }
     };
-    let api = serve(ca.issue_server(ServerRole::Api).unwrap()).await;
+    let api = serve(ca.issue_server(ServerRole::Platform).unwrap()).await;
 
     // Verified against the CA file: it works, also through the environment.
     let o = e.list_over_tls(&api, "ca.pem").await;
@@ -2419,6 +2437,50 @@ async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #571: the server that has the customers' certificate of this very cluster is refused where a
+/// request for the operators' API goes: nothing is sent, and the message says as whom it was
+/// verified; the same server is taken for a customers' request.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_refuses_api_torngat_on_the_platform_address() {
+    let (customers, operators) = names_taken(torngat_pki::ServerRole::Api).await;
+    assert!(customers.is_ok(), "{customers:?}");
+    let said = operators.unwrap_err();
+    assert!(said.contains("verified as platform.torngat"), "{said}");
+}
+
+/// #571: the reverse, for a customers' request at the operators' server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_refuses_platform_torngat_on_the_customers_address() {
+    let (customers, operators) = names_taken(torngat_pki::ServerRole::Platform).await;
+    assert!(operators.is_ok(), "{operators:?}");
+    let said = customers.unwrap_err();
+    assert!(said.contains("verified as api.torngat"), "{said}");
+}
+
+/// A customers' request and an operators', made to one server that has this cluster's certificate
+/// of `role` alone: what the CLI said of each if it failed, having sent nothing.
+async fn names_taken(role: torngat_pki::ServerRole) -> (Result<(), String>, Result<(), String>) {
+    let e = Env::new().await;
+    let issued = e.ca.issue_server(role).unwrap();
+    let (chain, key) = (issued.chain_pem.as_bytes(), issued.key_pem.unwrap());
+    let got = counter();
+    let api = counting(chain, key.as_bytes(), got.clone()).await;
+    let made = async |path: &str| {
+        let before = count(&got);
+        let o = e.exec(&["api", "GET", path], "key", &api).await;
+        assert_eq!(count(&got) - before, usize::from(o.code == 0), "{path}");
+        if o.code == 0 {
+            return Ok(());
+        }
+        assert!(o.stderr.contains("no request was sent"), "{}", o.stderr);
+        Err(o.stderr)
+    };
+    let customers = made("/v1/orgs/acme/projects").await;
+    let operators = made("/v1/platform/nodes").await;
+    e.store.shutdown().await.unwrap();
+    (customers, operators)
+}
+
 /// The CA file holds exactly one certificate: the operator checks the fingerprint of one, so a
 /// second root added to the file (before or after it) would be trusted unchecked. Refused before
 /// anything is sent.
@@ -2432,7 +2494,7 @@ async fn over_tls_the_cli_and_the_api_negotiate_the_hybrid_key_exchange() {
     let e = Env::new().await;
     let ca = Ca::generate().unwrap();
     std::fs::write(e.dir.path().join("ca.pem"), ca.cert_pem()).unwrap();
-    let issued = ca.issue_server(ServerRole::Api).unwrap();
+    let issued = ca.issue_server(ServerRole::Platform).unwrap();
     let key = issued.key_pem.unwrap();
     let slot = Arc::new(
         torngat_controller::CertSlot::from_pem(issued.chain_pem.as_bytes(), key.as_bytes())
@@ -2454,6 +2516,7 @@ async fn over_tls_the_cli_and_the_api_negotiate_the_hybrid_key_exchange() {
     let state = testing::state(&e.store, e.dir.path());
     tokio::spawn(torngat_apiserver::serve_tls(
         conns,
+        torngat_apiserver::routes::Side::Platform,
         state,
         Listener::Network,
     ));
@@ -2478,7 +2541,7 @@ async fn over_tls_a_ca_file_with_two_certificates_is_refused() {
     let ca = Ca::generate().unwrap();
     let rogue = Ca::generate().unwrap();
     // A server of the rogue CA, listening where the client is sent.
-    let issued = rogue.issue_server(ServerRole::Api).unwrap();
+    let issued = rogue.issue_server(ServerRole::Platform).unwrap();
     let key = issued.key_pem.clone().unwrap();
     let rogue_api = tls_api(&e, issued.chain_pem.as_bytes(), key.as_bytes()).await;
     // And a bare listener that records whatever reaches it.
@@ -2536,7 +2599,7 @@ async fn over_tls_a_certificate_without_server_authentication_is_refused() {
         (ExtendedKeyUsagePurpose::ServerAuth, true),
     ] {
         let key = KeyPair::generate().unwrap();
-        let mut leaf = CertificateParams::new(vec![torngat_pki::API_NAME.to_owned()]).unwrap();
+        let mut leaf = CertificateParams::new(vec![torngat_pki::PLATFORM_NAME.to_owned()]).unwrap();
         leaf.extended_key_usages = vec![eku.clone()];
         let chain = leaf.signed_by(&key, &issuer).unwrap().pem() + &ca_pem;
         let api = tls_api(&e, chain.as_bytes(), key.serialize_pem().as_bytes()).await;
@@ -3327,15 +3390,15 @@ async fn after_its_redirects_the_cli_tries_the_next_address() {
 }
 
 /// Case 5: a redirect is followed only to `https://`, the same path and query, and a server that
-/// the cluster CA verifies as `api.torngat`: to plain HTTP, another path, a user name, a server of
-/// another CA's API, or a node's certificate of this CA, it is not followed, or stops in TLS,
-/// and nothing is sent there. To the API, it is followed and the key is proved again there.
+/// the cluster CA verifies as `platform.torngat`: to plain HTTP, another path, a user name, a
+/// server of another CA's API, or a node's certificate of this CA, it is not followed, or stops in
+/// TLS, and nothing is sent there. To the API, it is followed and the key is proved again there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_redirect_is_followed_only_to_the_api() {
     use torngat_pki::{Ca, ServerRole};
     let e = Env::new().await;
     let other_ca = Ca::generate().unwrap();
-    let foreign = other_ca.issue_server(ServerRole::Api).unwrap();
+    let foreign = other_ca.issue_server(ServerRole::Platform).unwrap();
     let foreign_got = counter();
     let foreign = counting(
         foreign.chain_pem.as_bytes(),
@@ -3456,7 +3519,7 @@ async fn an_unreachable_leader_is_named() {
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(o.stderr.contains(&host), "{}", o.stderr);
     assert!(
-        o.stderr.contains("port 8443) of every controller"),
+        o.stderr.contains("port 8444) of every controller"),
         "{}",
         o.stderr
     );
@@ -3520,7 +3583,14 @@ async fn the_cli_moves_on_at_a_503_or_an_unreachable_address() {
     assert!(o.stdout.contains("n1"), "{}", o.stdout);
     let o = e
         .exec(
-            &["--api", &busy, "--api", &api, "node", "list"],
+            &[
+                "--platform-api",
+                &busy,
+                "--platform-api",
+                &api,
+                "node",
+                "list",
+            ],
             "key",
             &gone,
         )
@@ -3840,13 +3910,13 @@ async fn the_cli_works_through_a_controller_that_does_not_lead() {
     write_private(&dir.path().join("key"), testing::admin_key().0.as_bytes());
     let leader = three.leader_id().await;
     let follower = three.others(leader)[0];
-    let api = format!("https://{}", three.api(follower));
+    let apis = [three.api(follower), three.platform(follower)].map(|a| format!("https://{a}"));
     let run = |args: Vec<String>| {
-        let (api, ca) = (api.clone(), ca.clone());
+        let (apis, ca) = (apis.clone(), ca.clone());
         let dir = dir.path().to_owned();
         async move {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            exec_in(&dir, &args, "key", &api, Some(&ca)).await
+            exec_in(&dir, &args, "key", [&apis[0], &apis[1]], Some(&ca)).await
         }
     };
     let file = |name: &str, bytes: &[u8]| {
@@ -4004,7 +4074,7 @@ async fn pasted_key_text_is_never_printed() {
     ];
     // Elsewhere: refused, whatever the message (`--label` may take a bare line: it goes in the
     // certificate, never printed).
-    let others: [&[&str]; 17] = [
+    let others: [&[&str]; 20] = [
         &["trust", "--ca-fingerprint=@"],
         &["admin-key", "add", "x", "@"],
         &["admin-key", "remove", "x", "--fingerprint=@"],
@@ -4022,10 +4092,13 @@ async fn pasted_key_text_is_never_printed() {
         &["trust", "--ca-fingerprint=sha256:@"],
         // The API's address and the project, as options and as their variables (#257).
         &["--api=@", "node", "list"],
-        &["--api=https://@:8443", "node", "list"],
+        &["--api=https://@:8443", "api", "GET", "/v1/version"],
         &["TORNGAT_API=@", "node", "list"],
         &["--project=@", "volume", "list"],
         &["TORNGAT_PROJECT=@", "volume", "list"],
+        &["--platform-api=@", "node", "list"],
+        &["--platform-api=https://@:8444", "node", "list"],
+        &["TORNGAT_PLATFORM_API=@", "node", "list"],
     ];
     let run = async |pos: &[&str], text: &str| {
         if pos.is_empty() {
@@ -4169,6 +4242,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
     // `@` is the key file.
     let positions: Vec<Vec<&str>> = vec![
         vec!["--api=@", "node", "list"],
+        vec!["--platform-api=@", "node", "list"],
         vec!["--project=@", "volume", "list"],
         vec!["trust", "--ca-fingerprint=@"],
         vec!["org", "create", "acme", "--display-name=@"],
@@ -4290,6 +4364,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
     }
     for name in [
         "TORNGAT_API",
+        "TORNGAT_PLATFORM_API",
         "TORNGAT_PROJECT",
         "TORNGAT_KEY_FILE",
         "TORNGAT_CA_FILE",
@@ -4407,6 +4482,7 @@ async fn exec_with(
     cmd.args(args)
         .current_dir(e.dir.path())
         .env("TORNGAT_API", api)
+        .env("TORNGAT_PLATFORM_API", api)
         .env("TORNGAT_KEY_FILE", "key")
         .env("TORNGAT_CA_FILE", e.dir.path().join(CA))
         .env("TORNGAT_PROJECT", "o/p")
@@ -4607,12 +4683,13 @@ async fn the_cli_reads_console_output_through_a_follower() {
         )
         .await
         .unwrap();
-    let api = format!("https://{}", three.api(follower));
+    let [api, platform_api] =
+        [three.api(follower), three.platform(follower)].map(|a| format!("https://{a}"));
     let o = exec_in(
         dir.path(),
         &["--project", "acme/web", "instance", "console", "vm-1"],
         "key",
-        &api,
+        [&api, &platform_api],
         Some(&ca),
     )
     .await;
@@ -5395,6 +5472,7 @@ async fn an_interrupted_backup_leaves_no_file() {
         .args(["backup", "save", "backups/b"])
         .current_dir(e.dir.path())
         .env("TORNGAT_API", &api)
+        .env("TORNGAT_PLATFORM_API", &api)
         .env("TORNGAT_KEY_FILE", "key")
         .env("TORNGAT_CA_FILE", CA)
         .env("HOME", e.dir.path().join("home"))

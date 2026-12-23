@@ -82,7 +82,8 @@ use tenancy::{OrgCmd, ProjectCmd};
     about = "Command-line client for the Torngat API"
 )]
 struct Cli {
-    /// API address: https://HOST:PORT. Several, comma-separated or the option given again: the
+    /// The customers' API (organizations' projects and what is in them; port 8443 on every
+    /// controller): https://HOST:PORT. Several, comma-separated or the option given again: the
     /// API of each controller, tried in order while nothing was done at one: it cannot be reached,
     /// or answers 503 with Retry-After (no leader now), 429 (this address held back, or too many
     /// requests at once, of this key or in all) or 503 to a read (a controller that does not lead
@@ -98,8 +99,19 @@ struct Cli {
         default_value = "https://127.0.0.1:8080"
     )]
     api: Vec<String>,
-    /// The cluster CA certificate (PEM, that one alone) that the API is verified against, as
-    /// api.torngat whatever its address. Default: with a session, the one kept in it; else
+    /// The operators' API (nodes, pools, organizations, settings and all else of the platform; port
+    /// 8444 on every controller and standby controller): https://HOST:PORT, one or several as
+    /// --api. Default: the hosts of --api, each at port 8444, or 8081 for a loopback address (the
+    /// controller's own loopback listener), whatever the port given there
+    #[arg(
+        long,
+        global = true,
+        env = "TORNGAT_PLATFORM_API",
+        value_delimiter = ','
+    )]
+    platform_api: Vec<String>,
+    /// The cluster CA certificate (PEM, that one alone) that the API is verified against, whatever
+    /// its address: the customers' as api.torngat, the operators' as platform.torngat. Default:
     /// ~/.config/torngat/ca.pem if it exists (`torngat trust` writes it), else the node's own copy,
     /// /var/lib/torngat/identity/ca.pem
     #[arg(long, global = true, env = "TORNGAT_CA_FILE", value_parser = path_arg())]
@@ -133,6 +145,13 @@ struct Cli {
     output: Option<Format>,
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    /// The API's addresses as given, the customers' and the operators'.
+    fn apis(&self) -> http::Given<'_> {
+        (&self.api, &self.platform_api)
+    }
 }
 
 /// Only the output format: the addresses, paths, project and command could hold key text pasted
@@ -227,10 +246,10 @@ enum Command {
     /// The cluster's encrypted backup
     #[command(subcommand)]
     Backup(BackupCmd),
-    /// Fetch the cluster CA certificate from the API at --api (the first address that presents
-    /// it) and keep it (in ~/.config/torngat/ca.pem, or --out) only if its fingerprint is the one
-    /// given: the `CA:` line that `torngatd init` printed. Nothing else from that connection is
-    /// used
+    /// Fetch the cluster CA certificate from the API at --api, then --platform-api if given (the
+    /// first address that presents it) and keep it (in ~/.config/torngat/ca.pem, or --out) only if
+    /// its fingerprint is the one given: the `CA:` line that `torngatd init` printed. Nothing else
+    /// from that connection is used
     Trust {
         /// The CA certificate's fingerprint, `sha256:<64 hex>`
         // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
@@ -263,7 +282,8 @@ enum Command {
     Api {
         /// GET, HEAD, POST, PATCH, PUT or DELETE (any other is refused, unsent)
         method: String,
-        /// Path and query, e.g. /v1/platform/nodes
+        /// Path and query, e.g. /v1/platform/nodes: /v1/platform/... is asked of the operators' API
+        /// (--platform-api), any other of the customers' (--api)
         path: String,
         /// File with the JSON body, or - for standard input
         #[arg(long, value_parser = path_arg())]
@@ -275,7 +295,7 @@ enum Command {
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
     let server = async {
-        let c = client(cli)?;
+        let c = Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli))?;
         let body = c.request("GET", "/v1/version", None).await?;
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
@@ -375,13 +395,13 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
                 Some(p) => FileArg::given(p.clone(), "--out"),
                 None => FileArg::default(config_file("ca.pem")?),
             };
-            return trust(&cli.api, ca_fingerprint, &out, *force).await;
+            return trust(cli.apis(), ca_fingerprint, &out, *force).await;
         }
         Command::Login(a) => return login::login(cli, a).await,
         Command::Logout => return session::logout(cli).await,
         _ => {}
     }
-    let client = client(cli)?;
+    let client = Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli))?;
     let c = &client;
     let project = cli.project.as_deref();
     match &cli.command {

@@ -54,10 +54,10 @@ of the CA ([Connect](cli.md#connect)); with `node`, only a node of that name can
 
 ```sh
 curl -sS --cert ~/.config/torngat/admin.pem \
-  --cacert ~/.config/torngat/ca.pem --resolve api.torngat:8443:<controller address> \
+  --cacert ~/.config/torngat/ca.pem --resolve platform.torngat:8444:<controller address> \
   -H 'Content-Type: application/json' \
   --data '{"node": "n2", "ttl_seconds": 3600, "ek_sha256": "<pin>"}' \
-  https://api.torngat:8443/v1/platform/joinTokens
+  https://platform.torngat:8444/v1/platform/joinTokens
 ```
 
 The answer's `token` is what the node needs: write it to a file only root can read, and delete it after joining.
@@ -702,8 +702,8 @@ What happens then, by itself, within seconds once the node is connected:
 3. The controller adds it to the store's group as a member without a vote: the node receives a copy of the whole
    store, then every change. Its membership is `learner`, then `ready` once it has caught up.
 
-The standby keeps its copy up to date. It also answers the API, on the same ports as a controller (8443, and 8080
-on the node itself), once the controller that leads gave it a certificate for it. It asks for one as soon as its
+The standby keeps its copy up to date. It also answers the operators' API, on the same ports as a controller (8444, and 8081
+on the node itself; not the customers', 8443 and 8080), once the controller that leads gave it a certificate for it. It asks for one as soon as its
 membership is `learner` (within about 5 seconds), so it answers the API a few seconds after it joined. It
 answers `torngat version` itself and sends every other request to the controller that leads (`307`; the client
 follows), or answers `503` with `Retry-After` when it knows of none or does not yet hold the administrator
@@ -1183,12 +1183,12 @@ its list, and a name you point at the controllers that remain, or at a restored 
 whatever happens to their addresses.
 
 The API answers on every controller. One that does not lead checks your key, then sends the client to the controller
-that leads, at its peer address, port 8443, which does the work (the client follows, see
-[the command-line client](cli.md#connect)). So keep each controller's network API listener on its peer address at
-port 8443, or on every address (the default): the serving program (`torngatd serve`) warns at start when `--api-tls` does not take it. Give
-the client the address of every controller, and let the machine you administer from reach port 8443 of each. A
+that leads, at its peer address, port 8443 for the customers' API and 8444 for the operators', which does the work (the client
+follows, see [the command-line client](cli.md#connect)). So keep each controller's network API listeners there, or on every
+address: the serving program (`torngatd serve`) warns at start when `--api-tls` or `--platform-api-tls` does not take it. Give
+the client the address of every controller, and let the machine you administer from reach ports 8443 and 8444 of each. A
 controller that is being made a voter (`learner` in `torngat member list`) answers the API too, as one that does not
-lead. A [standby](#standby-controllers) answers it too, in the same way, so it may be in the client's list. A
+lead. A [standby](#standby-controllers) answers the operators' API in the same way, so it may be in the client's list. A
 controller or standby that has just joined and not yet caught up with the administrator keys answers `503` with
 `Retry-After`, to any client that presents a certificate. The client then tries its next address. During
 an election no controller leads for a moment: the API answers `503` with `Retry-After`, and the client tries its
@@ -1310,8 +1310,9 @@ and keeps its copy of the store and the keys until it is updated, or cleared wit
 <host>:7443`.
 
 **Keep a controller that stays in the client's addresses.** If the addresses you give `torngat` (`--api`,
-`TORNGAT_API`) name only the controller you remove, the client reaches no controller once it is gone: add the address
-of another controller first (see [the command-line client](cli.md#connect)).
+`TORNGAT_API`, and `--platform-api` if you give it) name only the controller you remove, the client reaches no
+controller once it is gone: add the address of another controller first (see [the command-line
+client](cli.md#connect)).
 
 Taking the role `controller` away from a controller member that never voted ends its membership as for a standby: it
 is taken out of the store's group, its membership becomes `removed`, and the node deletes its copy of the store, its
@@ -1584,13 +1585,13 @@ is down; only changes (new instances, keys, disks) wait for it.
 ## Certificates
 
 Each node has a certificate for its key (`identity/node.pem`), and the controller one of its own for its endpoints
-(`tls/controller.pem`, for `tls/controller.key`) and one for the API (`tls/api.pem`, for `tls/api.key`), both in
-`/var/lib/torngat-controller-serve`. They last
+(`tls/controller.pem`, for `tls/controller.key`) and one for each part of the API (`tls/api.pem`, for `tls/api.key`, and
+`tls/platform-api.pem`, for `tls/platform-api.key`), all in `/var/lib/torngat-controller-serve`. They last
 one year.
 
 - The controller renews its own certificate, for the same key, once two thirds of its lifetime have passed (about
-  four months before it expires): when the serving program starts, then every hour while it runs. The API's is renewed
-  the same way (log: `API certificate renewed`); both of the API's listeners present the new one. Nodes see the new one
+  four months before it expires): when the serving program starts, then every hour while it runs. The API's two are renewed
+  the same way (log: `API certificate renewed`); its listeners present the new ones. Nodes see the new one
   at their next connection; connections already open go on, and nothing restarts. The log says `controller
   certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
   starts again.

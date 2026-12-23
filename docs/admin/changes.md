@@ -30,86 +30,29 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
-## A change sends only what changes (breaking)
+## The operators' API has its own port, name and certificate (breaking)
 
-A `PATCH` of any object with a `spec` is now a JSON merge patch: what it names changes, the rest stays. Before, it
-replaced the whole `spec` and all the labels. (An organization's own role has no `spec`: its `PATCH` names `title`,
-`description` and `permissions` directly.) See [Changing an object](../user/README.md#changing-an-object).
+**Update all controllers together, and `torngat` on every machine that uses it, at the same time.** Do not update one
+controller at a time to this version: until all have it, a command can fail or be answered `404`, depending on which
+controller leads. Instances and nodes are not affected.
 
-A program that reads an object and sends its whole `spec` back works as before, with these differences:
-
-- **A field left out is no longer cleared, nor put back to its default.** To clear one, send `null`; to turn one off
-  (`delete_protection`, a pool's `unschedulable`), send `false`; for a node's placement, send
-  `eligible`; a volume type's limits are [removed one by one](storage.md#disk-limits).
-- **A label left out is no longer removed**: send it as `null`, or `"labels": null` for all of them. `"labels": {}`
-  changes nothing.
-- **A body whose `metadata` or `status` is not what the object has now is refused** (`400`), and the answer names the
-  field; before, they were ignored, so a label changed in `metadata` was lost without a word. The same values as read are
-  still ignored. Send `spec`, `labels` and `etag` only: the platform changes the rest at any time, so that an object sent
-  back whole can be refused while it starts or is busy. For the node of the controller that leads, leave `status` out:
-  what it says of the scheduler is known to that controller only, so the node read there can be refused by another one.
-- An unknown field is refused at every depth of the `spec`, not only at its top. For an instance it was never refused.
-  A name sent twice in one object is refused too.
-- Without an `etag`, a change made by someone else at the same moment no longer refuses yours with `409`: changes of
-  different fields are both made, and of the same field or list the last one holds. For the roles of a node, the later
-  one is refused (`409`): read the node again.
-- For a node, a body with the roles only keeps the target host version, the placement and `peer_address`; before, it was
-  refused where the node had one of the first two, and cleared the last. `"host_version": null` clears the target. An
-  empty `role_placement` changes nothing.
-
-**Update every controller before you use the `torngat` of this version.** It sends only what changes, and an earlier
-controller takes that for the whole `spec`: `torngat org update --display-name` then empties the description, and
-`torngat node set-roles` drops the node's `peer_address`; other commands, `provider disable` among them, are refused.
-Going back to the previous version: go back to its `torngat` too.
-
-An earlier `torngat` with this version does not remove labels with `node set-labels`, nor reopen a node with
-`node eligible`: its command answers as if it had.
-
-## A create takes only what you can set (breaking)
-
-The create of an object takes its `labels` and its `spec`, and nothing else: any other field, anywhere in the body, is
-now refused (`400`), as a change refuses it, and so is a name sent twice in one object. (An organization's own role
-has no `spec`: its create names `title`, `description` and `permissions` directly.) Before:
-
-- `metadata`, `status`, `etag` and `uid`, which the platform sets, were ignored: remove them. **To make an object from one
-  you read, send its `spec`, and its `metadata.labels` as `labels`.**
-- A misspelt field below the top of the `spec`, any misspelt field of an instance, and a misspelt `labels` were ignored,
-  so that a misspelt `keep` of a boot disk was lost without a word.
-
-After a `400` on a create sent again with its `request_id` across this update, read the object: the first attempt may
-have made it.
-
-## A query takes only what the request has (breaking)
-
-A parameter of the query that the request does not take, or one sent twice, is now refused (`400`), at every address; the
-message names it. Before, one that was not known was ignored: a create with a misspelt `request_id`, or of an object
-whose create takes none, was made, and was not safe to send again. Only the creates of an instance, a volume and an
-organization take a `request_id`.
-
-Every request may still have `consistency` and `min_revision`; the list of role removals and the removal of an administrator
-key refused them, and take them now.
-
-## An organization of your own
-
-Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few
-seconds after the update. It cannot be deleted. A program that reads the list of organizations sees one more: leave it out of
-what you bill. See [Your own workloads](organizations.md#your-own-workloads).
-
-## Instances with claims are refused
-
-`claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
-accepted before and did nothing. An instance that was stored with claims keeps running, but no change of its spec is
-taken while they are in it: `torngat instance stop` and `start` fail too. Remove the claims first, with a `PATCH` of the
-API that sends `{"spec": {"claims": []}}`. It can be deleted as it is.
-
-## `torngat volume delete`, `torngat instance delete` and `torngat image delete` need `--project` (breaking)
-
-- A delete that loses data wants the project typed: `torngat volume delete`, `torngat instance delete` and
-  `torngat image delete` no longer take it from `TORNGAT_PROJECT`. Give
-  `--project ORG/PROJECT`, also for an instance whose boot disk stays (`keep`). `torngat image --platform delete` is as before: a
-  platform image is in no project. Without `--project`, nothing is sent and the exit code is 2. Change the scripts that set only the variable.
-- The other deletes in the project of `TORNGAT_PROJECT` work as before, and first print on standard error what goes, with
-  its organization and project. With `--project` nothing more is printed.
+- What runs the platform (`/v1/platform/...`: nodes, members, settings, administrator keys, join tokens, pools, volume types,
+  organizations, backups) is answered on port 8444 of each controller, on its peer address, and on `127.0.0.1:8081` on the
+  controller itself. Ports 8443 and 8080 answer `404` to it. What is in an organization (`/v1/orgs/...`) stays on 8443
+  and 8080. See [the API](install.md#the-api).
+- **Let the machines you administer from reach port 8444** of every controller and standby, in your firewall.
+- The operators' API proves the name `platform.torngat`, with a certificate and a key of its own
+  (`tls/platform-api.pem`, `tls/platform-api.key`), which each controller makes at its first start with this version.
+- `torngat` finds the operators' API by itself: each host of `--api` at port 8444, or 8081 for a loopback address. If it is
+  elsewhere, give `--platform-api` (`TORNGAT_PLATFORM_API`). An SSH tunnel needs both ports:
+  `ssh -N -L 8080:127.0.0.1:8080 -L 8081:127.0.0.1:8081 root@<controller>`.
+- **Your own scripts** (`curl` and others) that call `/v1/platform/...`: change the port to 8444 (or 8081) and the name to
+  `platform.torngat`, as in [this example](nodes.md#add-a-node).
+- A standby answers the operators' API only: nothing listens on its ports 8443 and 8080 any more. Under a controller
+  of the earlier version it answers no API. Its old certificate for `api.torngat` (`tls/api.pem`, `tls/api.key`) is not used
+  any more unless the node becomes a controller, and stays valid for up to 30 days.
+- To put the customers' and the operators' API on different networks, move the customers' with `--api-tls`: the serving
+  program warns at start while both answer on one address.
 
 ## Projects and organizations can be deleted
 
@@ -1218,7 +1161,8 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 ## The API on every controller
 
 - Every controller answers the API: one that does not lead checks your key and sends the client to the one that
-  leads (`307`). The machine you administer from must reach port 8443 of every controller.
+  leads (`307`). The machine you administer from must reach port 8443 of every controller, and 8444 since
+  [the operators' API has its own](#the-operators-api-has-its-own-port-name-and-certificate-breaking).
 - `torngat --api` takes several addresses (comma-separated, or `--api` again; `TORNGAT_API` too) and tries the next
   one when nothing was done at one (it cannot be reached, or answers `503` with `Retry-After`, `429`, or `503` to a
   read);
@@ -1241,7 +1185,8 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - A standby controller now answers the API on ports 8443 and 8080 (on the node itself), as a controller that does
   not lead: it answers the version and sends every other request to the controller that leads (`307`). Open port
   8443 of each standby to the machine you administer from if you want to list it in `torngat --api`; nothing
-  else needs it.
+  else needs it. (Since [the operators' API has its own port](#the-operators-api-has-its-own-port-name-and-certificate-breaking),
+  these are 8444 and 8081, and `--platform-api`.)
 - Its certificate for the API comes from the controller that leads. Update the controllers before the standbys:
   under a controller of the previous release, a standby of this release answers no API and its log says so once
   a minute; it keeps its copy of the store as before, and answers the API once the controllers are updated.

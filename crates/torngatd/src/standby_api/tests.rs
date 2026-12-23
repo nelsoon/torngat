@@ -59,9 +59,9 @@ fn certs(
     )
 }
 
-/// What the leader signs for a CSR: the API certificate, from `at`.
+/// What the leader signs for a CSR: the operators' API certificate, from `at`.
 fn signed(ca: &Ca, csr: &[u8], at: OffsetDateTime) -> String {
-    ca.sign_member_csr(MemberServer::Api, &Name::new("s2").unwrap(), csr, at)
+    ca.sign_member_csr(MemberServer::Platform, &Name::new("s2").unwrap(), csr, at)
         .unwrap()
         .chain_pem
 }
@@ -111,11 +111,12 @@ async fn the_api_key_is_made_once_and_before_its_request() {
     }
 }
 
-/// Case 4: a chain is kept and presented only for this member's key, under `api.torngat` alone,
-/// from the cluster CA, valid now. A chain for another key, for another name (the controller
-/// certificate of the same key), of another CA or expired is not kept; an answer of the leader that
-/// is one of them is neither written nor presented. A chain left without its key is not presented:
-/// a new key is made, and asked for.
+/// Case 4: a chain is kept and presented only for this member's key, under `platform.torngat`
+/// alone, from the cluster CA, valid now. A chain for another key, for another name (the controller
+/// certificate of the same key; `api.torngat`, as a leader of a release before #571 answers), of
+/// another CA or expired is not kept; an answer of the leader that is one of them is neither
+/// written nor presented. A chain left without its key is not presented: a new key is made, and
+/// asked for.
 #[tokio::test]
 async fn a_certificate_for_another_key_or_name_is_not_kept() {
     let data = tempfile::tempdir().unwrap();
@@ -138,6 +139,11 @@ async fn a_certificate_for_another_key_or_name_is_not_kept() {
                 .unwrap()
                 .chain_pem,
         ),
+        ("api.torngat", {
+            let validity = torngat_pki::Validity::starting(now, torngat_pki::MEMBER_LIFETIME);
+            let api = torngat_pki::ServerRole::Api;
+            ca.sign_server_csr(api, &csr, validity).unwrap().chain_pem
+        }),
         ("another CA", signed(&other_ca, &csr, now)),
         (
             "expired",
@@ -337,20 +343,16 @@ fn the_api_stops_before_the_store() {
 fn a_member_that_leaves_removes_its_api_key() {
     let data = tempfile::tempdir().unwrap();
     let ca = Ca::generate().unwrap();
-    let files = Files {
-        dir: data.path().join(crate::member::MEMBER_DIR),
-        ca_der: ca.cert_der().to_vec(),
-    };
-    let key = files.key().unwrap();
-    let csr = crate::promotion::csr(&key).unwrap();
-    std::fs::write(
-        files.dir.join(CHAIN),
-        signed(&ca, &csr, OffsetDateTime::now_utc()),
-    )
-    .unwrap();
+    let dir = data.path().join(crate::member::MEMBER_DIR);
+    crate::private_dir(&dir).unwrap();
+    let (chain, key) = crate::certs::files(ServerRole::Api);
+    let key_pem = crate::promotion::key(&dir.join(key)).unwrap();
+    let csr = crate::promotion::csr(&key_pem).unwrap();
+    let signed = signed(&ca, &csr, OffsetDateTime::now_utc());
+    std::fs::write(dir.join(chain), signed).unwrap();
     crate::member::wipe(data.path()).unwrap();
-    for f in [KEY, CHAIN] {
-        assert!(!files.dir.join(f).exists(), "{f} left");
+    for f in [key, chain] {
+        assert!(!dir.join(f).exists(), "{f} left");
     }
 }
 
@@ -388,6 +390,7 @@ fn nothing_of_the_api_certificate_crosses_the_local_protocol() {
             "api.key",
             "api.pem",
             "api.torngat",
+            "platform.torngat",
             "standby_api",
             "api_cert",
             "apicert",
@@ -400,8 +403,9 @@ fn nothing_of_the_api_certificate_crosses_the_local_protocol() {
     }
 }
 
-/// The listeners open only once a certificate is held, and a listener that cannot open is tried
-/// again (here every 50 ms) without ending: once its address is free, the API is up.
+/// The listeners open only once a certificate is held, and one that cannot open, or whose address
+/// is not known yet, is tried again (here every 50 ms) without ending, while the other serves
+/// (#571): once its address is free, or known, it is up too.
 #[tokio::test]
 async fn a_listener_that_cannot_open_is_tried_again() {
     let data = tempfile::tempdir().unwrap();
@@ -431,35 +435,79 @@ async fn a_listener_that_cannot_open_is_tried_again() {
         loads: torngat_apiserver::load::Loads::default(),
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
     };
+    let ca = Ca::generate().unwrap();
+    let client = {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.cert_der().to_vec().into()).unwrap();
+        let versions = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
+            .with_safe_default_protocol_versions();
+        let client = versions.unwrap().with_root_certificates(roots);
+        tokio_rustls::TlsConnector::from(Arc::new(client.with_no_client_auth()))
+    };
+    // Whether the operators' API answers at `addr` (not merely that something listens there).
+    let up = async |addr: SocketAddr| {
+        let Ok(tcp) = tokio::net::TcpStream::connect(addr).await else {
+            return false;
+        };
+        let name = torngat_pki::PLATFORM_NAME.try_into().unwrap();
+        let shaken = tokio::time::timeout(Duration::from_millis(500), client.connect(name, tcp));
+        matches!(shaken.await, Ok(Ok(_)))
+    };
+    let wait_up = async |addr| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !up(addr).await {
+            assert!(Instant::now() < deadline, "never opened: {addr}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (loopback, network) = (taken.local_addr().unwrap(), free.local_addr().unwrap());
+    let known = Arc::new(Mutex::new(Some(network)));
+    let asked = known.clone();
     let at = At {
-        loopback: taken.local_addr().unwrap(),
-        network: free.local_addr().unwrap(),
+        loopback,
+        network: Arc::new(move || *asked.lock().unwrap()),
         retry: Duration::from_millis(50),
     };
     drop(free);
     let (tx, rx) = watch::channel(None);
-    let serving = tokio::spawn(serve(at, state, rx, torngat_controller::Stop::never()));
-    let up = || std::net::TcpStream::connect(at.network).is_ok();
+    let stop = torngat_controller::Stop::never();
+    let serving = tokio::spawn(serve_once_held(at.clone(), state.clone(), rx, stop.clone()));
     // No certificate: nothing listens.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!up(), "a listener without a certificate");
-    let ca = Ca::generate().unwrap();
-    let api = ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
+    let listens = std::net::TcpStream::connect(network).is_ok();
+    assert!(!listens, "a listener without a certificate");
+    let api = ca.issue_server(ServerRole::Platform).unwrap();
     let slot =
         CertSlot::from_pem(api.chain_pem.as_bytes(), api.key_pem.unwrap().as_bytes()).unwrap();
-    tx.send_replace(Some(Arc::new(slot)));
-    // The loopback address is taken: neither opens, tried again.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!up());
+    let slot = Arc::new(slot);
+    tx.send_replace(Some(slot.clone()));
+    // The loopback address is taken: the network one opens, the other is tried again.
+    wait_up(network).await;
+    assert!(!up(loopback).await);
     assert!(!serving.is_finished(), "it gave up");
     drop(taken);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !up() {
-        assert!(Instant::now() < deadline, "never opened");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_up(loopback).await;
+    serving.abort();
+    let _ = serving.await;
+
+    // The network address is not known, then taken, then free: the loopback one serves meanwhile.
+    // Other addresses: the ones above are free only once their connections are gone.
+    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (free, taken) = (listen(), listen());
+    let (loopback, network) = (free.local_addr().unwrap(), taken.local_addr().unwrap());
+    drop(free);
+    *known.lock().unwrap() = None;
+    let at = At { loopback, ..at };
+    let serving = tokio::spawn(serve(at, state, slot, stop));
+    wait_up(loopback).await;
+    *known.lock().unwrap() = Some(network);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!up(network).await && up(loopback).await);
+    drop(taken);
+    wait_up(network).await;
+    assert!(!serving.is_finished(), "it gave up");
     serving.abort();
     store.shutdown().await.unwrap();
 }

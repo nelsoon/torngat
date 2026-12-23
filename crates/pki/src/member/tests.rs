@@ -12,7 +12,7 @@ use x509_parser::prelude::X509Certificate;
 use super::*;
 use crate::ca::{BACKDATE, node_csr, node_key};
 use crate::tls::provider;
-use crate::{CONTROLLER_NAME, NODE_SAN_SUFFIX, issued_by, spki_sha256};
+use crate::{API_NAME, CONTROLLER_NAME, NODE_SAN_SUFFIX, issued_by, spki_sha256};
 
 fn name(s: &str) -> Name {
     Name::new(s).unwrap()
@@ -315,7 +315,7 @@ fn member_certificates_have_their_profiles() {
     // Controller and API: a key of their own (from a CSR), server authentication only.
     for (role, dns) in [
         (MemberServer::Controller, "m1.controller.torngat"),
-        (MemberServer::Api, API_NAME),
+        (MemberServer::Platform, PLATFORM_NAME),
     ] {
         assert_eq!(role.dns_name(&m1), dns);
         let own = node_key().unwrap();
@@ -339,7 +339,7 @@ fn member_certificates_have_their_profiles() {
     let names = [
         peer_dns_name(&m1),
         MemberServer::Controller.dns_name(&m1),
-        MemberServer::Api.dns_name(&m1),
+        MemberServer::Platform.dns_name(&m1),
         format!("m1{NODE_SAN_SUFFIX}"),
         CONTROLLER_NAME.to_owned(),
     ];
@@ -418,48 +418,52 @@ fn peer_name_requires_exactly_the_peer_profile() {
     assert!(peer_name(b"junk").is_err());
 }
 
-/// #144 8c: what a member keeps as its API's certificate has exactly the API profile: the one name
-/// `api.torngat`, server authentication only, not a CA. A member's API certificate from the CA's
-/// own profile has it; the server certificate a voter signs itself too; a controller's, a peer's
-/// or a node's does not.
+/// #144 8c, #571: what a member keeps for its operators' listeners has exactly their profile: the
+/// one name `platform.torngat`, server authentication only, not a CA. The certificate a leader
+/// signs for a member has it; the server certificate a voter signs itself too; the customers'
+/// API's, a controller's, a peer's or a node's does not.
 #[test]
-fn the_api_profile_is_one_name_and_server_authentication_only() {
+fn the_platform_profile_is_one_name_and_server_authentication_only() {
     use ExtendedKeyUsagePurpose::{Any, ClientAuth, CodeSigning, ServerAuth};
     let ca = Ca::generate().unwrap();
     let now = at(T);
     let csr = node_csr(&node_key().unwrap()).unwrap();
     let n = name("m1");
-    let api = ca
-        .sign_member_csr(MemberServer::Api, &n, &csr, now)
+    let platform = ca
+        .sign_member_csr(MemberServer::Platform, &n, &csr, now)
         .unwrap();
-    assert!(is_api_certificate(&api.cert_der));
-    let own = ca.issue_server(crate::ServerRole::Api).unwrap();
-    assert!(is_api_certificate(&own.cert_der));
+    assert!(is_platform_certificate(&platform.cert_der));
+    let own = ca.issue_server(crate::ServerRole::Platform).unwrap();
+    assert!(is_platform_certificate(&own.cert_der));
+    let customers = ca.issue_server(crate::ServerRole::Api).unwrap();
+    assert!(!is_platform_certificate(&customers.cert_der));
     let controller = ca
         .sign_member_csr(MemberServer::Controller, &n, &csr, now)
         .unwrap();
-    assert!(!is_api_certificate(&controller.cert_der));
-    let (ok, _) = misissued(&ca, &[API_NAME], &[ServerAuth], now);
-    assert!(is_api_certificate(&ok.cert_der));
+    assert!(!is_platform_certificate(&controller.cert_der));
+    let (ok, _) = misissued(&ca, &[PLATFORM_NAME], &[ServerAuth], now);
+    assert!(is_platform_certificate(&ok.cert_der));
     let cases: &[(&[&str], &[ExtendedKeyUsagePurpose])] = &[
-        (&[API_NAME, CONTROLLER_NAME], &[ServerAuth]),
-        (&[API_NAME], &[ServerAuth, ClientAuth]),
-        (&[API_NAME], &[ServerAuth, CodeSigning]),
-        (&[API_NAME], &[ServerAuth, Any]),
-        (&[API_NAME], &[ClientAuth]),
-        (&[API_NAME], &[]),
+        (&[PLATFORM_NAME, CONTROLLER_NAME], &[ServerAuth]),
+        (&[PLATFORM_NAME, API_NAME], &[ServerAuth]),
+        (&[API_NAME], &[ServerAuth]),
+        (&[PLATFORM_NAME], &[ServerAuth, ClientAuth]),
+        (&[PLATFORM_NAME], &[ServerAuth, CodeSigning]),
+        (&[PLATFORM_NAME], &[ServerAuth, Any]),
+        (&[PLATFORM_NAME], &[ClientAuth]),
+        (&[PLATFORM_NAME], &[]),
         (&["m1.peer.torngat"], &[ServerAuth, ClientAuth]),
-        (&["api.torngat.evil"], &[ServerAuth]),
+        (&["platform.torngat.evil"], &[ServerAuth]),
     ];
     for (sans, usages) in cases {
         let (bad, _) = misissued(&ca, sans, usages, now);
         assert!(
-            !is_api_certificate(&bad.cert_der),
-            "{sans:?} {usages:?} taken for an API certificate"
+            !is_platform_certificate(&bad.cert_der),
+            "{sans:?} {usages:?} taken for the operators' API's"
         );
     }
-    assert!(!is_api_certificate(ca.cert_der()));
-    assert!(!is_api_certificate(b"junk"));
+    assert!(!is_platform_certificate(ca.cert_der()));
+    assert!(!is_platform_certificate(b"junk"));
 }
 
 /// The TLS between members (the dialer's and the listener's configurations) settles on the hybrid
@@ -622,7 +626,7 @@ fn the_dialer_refuses_any_other_server_certificate() {
         (Side::Client, "purpose")
     );
     // m1's other server certificates: their own names.
-    for role in [MemberServer::Controller, MemberServer::Api] {
+    for role in [MemberServer::Controller, MemberServer::Platform] {
         let own = node_key().unwrap();
         let issued = ca
             .sign_member_csr(role, &m1.node, &node_csr(&own).unwrap(), now)
@@ -663,7 +667,7 @@ fn the_listener_refuses_any_other_client_certificate() {
     };
     assert_eq!(call(None), (Side::Server, "no certificate"));
     // A server certificate presented as a client: a member's controller and API certificates.
-    for role in [MemberServer::Controller, MemberServer::Api] {
+    for role in [MemberServer::Controller, MemberServer::Platform] {
         let own = node_key().unwrap();
         let issued = ca
             .sign_member_csr(role, &name("m2"), &node_csr(&own).unwrap(), now)
@@ -935,11 +939,11 @@ fn a_peer_cert_holds_a_peer_certificate_for_its_key_only() {
 
 /// The verifiers the rest of the workspace uses take no member certificate for another server
 /// name: the agent's control connection and the join channel verify `controller.torngat`, the CLI
-/// `api.torngat`, each with rustls' WebPKI verifier (the only other verifier is the join's CA
-/// discovery, which wraps it: [`no_verifier_accepts_a_server_by_its_chain_alone`]). The control
-/// port's client verifier requires client authentication: a member's server certificates are
-/// refused there; a peer certificate passes it and is refused by its name in
-/// `identity::node_name` (`crates/controller`).
+/// `api.torngat` or `platform.torngat`, each with rustls' WebPKI verifier (the only other verifier
+/// is the join's CA discovery, which wraps it:
+/// [`no_verifier_accepts_a_server_by_its_chain_alone`]). The control port's client verifier
+/// requires client authentication: a member's server certificates are refused there; a peer
+/// certificate passes it and is refused by its name in `identity::node_name` (`crates/controller`).
 #[test]
 fn the_workspace_s_other_verifiers_refuse_member_certificates_for_other_names() {
     let ca = Ca::generate().unwrap();
@@ -951,7 +955,7 @@ fn the_workspace_s_other_verifiers_refuse_member_certificates_for_other_names() 
             .unwrap()
     };
     let controller = issue(MemberServer::Controller);
-    let api = issue(MemberServer::Api);
+    let platform = issue(MemberServer::Platform);
     let server =
         WebPkiServerVerifier::builder_with_provider(roots(ca.cert_der()).unwrap(), provider())
             .build()
@@ -966,16 +970,20 @@ fn the_workspace_s_other_verifiers_refuse_member_certificates_for_other_names() 
         )
     };
     for der in [&m1.issued.cert_der, &controller.cert_der] {
-        for dns in [CONTROLLER_NAME, API_NAME] {
+        for dns in [CONTROLLER_NAME, API_NAME, PLATFORM_NAME] {
             assert_eq!(why(&verify(der, dns).unwrap_err()), "name", "{dns}");
         }
     }
-    // A member's API certificate is an API certificate, as the shared name intends.
-    verify(&api.cert_der, API_NAME).unwrap();
-    assert_eq!(
-        why(&verify(&api.cert_der, CONTROLLER_NAME).unwrap_err()),
-        "name"
-    );
+    // The operators' API's is that one's on every member, as the shared name intends, and never the
+    // customers' API's.
+    verify(&platform.cert_der, PLATFORM_NAME).unwrap();
+    for dns in [CONTROLLER_NAME, API_NAME] {
+        assert_eq!(
+            why(&verify(&platform.cert_der, dns).unwrap_err()),
+            "name",
+            "{dns}"
+        );
+    }
 
     let client =
         WebPkiClientVerifier::builder_with_provider(roots(ca.cert_der()).unwrap(), provider())
@@ -984,7 +992,7 @@ fn the_workspace_s_other_verifiers_refuse_member_certificates_for_other_names() 
     let verify =
         |der: &[u8]| client.verify_client_cert(&CertificateDer::from(der.to_vec()), &[], unix(now));
     assert_eq!(why(&verify(&controller.cert_der).unwrap_err()), "purpose");
-    assert_eq!(why(&verify(&api.cert_der).unwrap_err()), "purpose");
+    assert_eq!(why(&verify(&platform.cert_der).unwrap_err()), "purpose");
     verify(&m1.issued.cert_der).unwrap();
 }
 
@@ -1215,7 +1223,7 @@ fn a_probe_sees_any_member_of_its_cluster_and_no_other() {
         .sign_node_csr(&node_csr(&m1.key).unwrap(), &m1.node)
         .unwrap();
     assert_eq!(served(chain(&ca, &node), &m1.key), cluster, "node");
-    for role in [MemberServer::Controller, MemberServer::Api] {
+    for role in [MemberServer::Controller, MemberServer::Platform] {
         let own = node_key().unwrap();
         let issued = ca
             .sign_member_csr(role, &m1.node, &node_csr(&own).unwrap(), now)

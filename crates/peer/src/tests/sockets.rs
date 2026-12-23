@@ -134,7 +134,7 @@ async fn the_listener_takes_only_a_valid_peer_certificate_of_its_cluster() {
         c.ca.sign_member_csr(MemberServer::Controller, &m2.node, &csr(&own), now)
             .unwrap();
     let api =
-        c.ca.sign_member_csr(MemberServer::Api, &m2.node, &csr(&own), now)
+        c.ca.sign_member_csr(MemberServer::Platform, &m2.node, &csr(&own), now)
             .unwrap();
     let other_ca = Ca::generate().unwrap();
     let other = other_ca
@@ -160,7 +160,7 @@ async fn the_listener_takes_only_a_valid_peer_certificate_of_its_cluster() {
             "extended key usage",
         ),
         (
-            "an API certificate",
+            "an operators' API certificate",
             Some((chain(&c.ca, &api), &own)),
             "extended key usage",
         ),

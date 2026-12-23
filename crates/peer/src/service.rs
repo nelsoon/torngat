@@ -23,8 +23,9 @@ use torngat_proto::peer::v1::replication_server::Replication;
 use torngat_proto::peer::v1::snapshot_server::Snapshot;
 use torngat_proto::peer::v1::{
     ApiCertificateReply, ApiCertificateRequest, ControllerKeysReply, ControllerKeysRequest,
-    LeaderReply, LeaderRequest, RaftReply, RaftRequest, ReadIndexReply, ReadIndexRequest,
-    RecoveredReply, RecoveredRequest, RenewPeerReply, RenewPeerRequest, SnapshotChunk,
+    LeaderReply, LeaderRequest, MemberApiRole, RaftReply, RaftRequest, ReadIndexReply,
+    ReadIndexRequest, RecoveredReply, RecoveredRequest, RenewPeerReply, RenewPeerRequest,
+    SnapshotChunk,
 };
 use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 
@@ -742,10 +743,10 @@ impl ClusterService {
         }))
     }
 
-    /// The certificate of the caller's API listeners (any member the gate admitted): its envelope
-    /// checked, then the signer's answer ([`crate::api_cert`]), which hears the caller as the gate
-    /// admitted it. Without a [`crate::api_cert::Signer`] it is refused as unknown, as a member of
-    /// an earlier release refuses it.
+    /// The certificate of the caller's operators' API listeners (any member the gate admitted): its
+    /// envelope and the role it asks for checked, then the signer's answer ([`crate::api_cert`]),
+    /// which hears the caller as the gate admitted it. Without a [`crate::api_cert::Signer`] it is
+    /// refused as unknown, as a member of an earlier release refuses it.
     async fn answer_api_certificate(
         &self,
         req: Request<ApiCertificateRequest>,
@@ -759,6 +760,12 @@ impl ClusterService {
             .authority
             .check_envelope(&caller, msg.envelope.as_ref())
             .map_err(|r| r.status())?;
+        if msg.role() != MemberApiRole::Platform {
+            return Err(Status::invalid_argument(
+                "only the certificate of the operators' API (platform.torngat) is issued to a \
+                 member: a member of this release asks for it",
+            ));
+        }
         let envelope = self.authority.answer(&caller, protocol);
         let chain_pem = signer(caller, msg.csr_der).await?;
         Ok(Response::new(ApiCertificateReply {

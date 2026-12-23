@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 use torngat_api::Name;
 use torngat_store::{Leadership, NodeId, Prefix, ReadSet, Rows, SetRead, Unconfirmed};
 
-use crate::{API_PORT, CONTROL_PORT, JOIN_PORT, api_address, control_address, join_address};
+use crate::{
+    API_PORT, CONTROL_PORT, JOIN_PORT, PLATFORM_PORT, api_address, control_address, join_address,
+};
 
 /// Who leads, as this replica sees it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +50,8 @@ pub struct Known {
     pub node: Option<Name>,
     /// Its control endpoint, which nodes dial; `None` as `node`.
     pub control: Option<SocketAddr>,
-    /// Its API on the network; `None` as `node`.
+    /// Its API on the network, the customers' side or the operators' ([`Leader::for_platform`]);
+    /// `None` as `node`.
     pub api: Option<SocketAddr>,
     /// Its join endpoint, where a controller that does not lead passes join connections on;
     /// `None` as `node`.
@@ -66,6 +69,7 @@ pub struct Leader {
     records: Records,
     control_port: u16,
     api_port: u16,
+    platform_port: u16,
     join_port: u16,
 }
 
@@ -74,6 +78,7 @@ impl std::fmt::Debug for Leader {
         f.debug_struct("Leader")
             .field("control_port", &self.control_port)
             .field("api_port", &self.api_port)
+            .field("platform_port", &self.platform_port)
             .field("join_port", &self.join_port)
             .finish_non_exhaustive()
     }
@@ -88,6 +93,7 @@ impl Leader {
             records,
             control_port: CONTROL_PORT,
             api_port: API_PORT,
+            platform_port: PLATFORM_PORT,
             join_port: JOIN_PORT,
         }
     }
@@ -103,6 +109,19 @@ impl Leader {
     pub fn with_ports(mut self, control: u16, api: u16) -> Self {
         self.control_port = control;
         self.api_port = api;
+        self
+    }
+
+    /// The same, with the controllers' operators' API at `platform` (tests).
+    pub fn with_platform_port(mut self, platform: u16) -> Self {
+        self.platform_port = platform;
+        self
+    }
+
+    /// The same, for the operators' side of the API: [`Known::api`] is the leader's operators'
+    /// listener, so that a request is sent on to the side it came to (#571).
+    pub fn for_platform(mut self) -> Self {
+        self.api_port = self.platform_port;
         self
     }
 
@@ -640,6 +659,10 @@ mod tests {
             "192.0.2.7:7444".parse().unwrap()
         );
         assert_eq!((CONTROL_PORT, API_PORT, JOIN_PORT), (7443, 8443, 7444));
+        assert_eq!(
+            api_address(v6, PLATFORM_PORT),
+            "[2001:db8::7]:8444".parse().unwrap()
+        );
     }
 
     /// The single voter leads itself.

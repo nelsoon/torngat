@@ -706,3 +706,14 @@ fn seam_project_end_encodes_as_known_answers() {
     want.extend([0x18, 0xac, 0x02]); // marked: 300
     assert_eq!(end.encode_to_vec(), want);
 }
+
+/// Protocol 10 (#571): the encoding of the peer address `Describe` gives. Added beside the vectors
+/// above, which are never edited.
+#[test]
+fn seam_peer_address_encodes_as_known_answers() {
+    let described = v1::Description {
+        peer_address: Some("a:1".into()),
+        ..Default::default()
+    };
+    assert_eq!(described.encode_to_vec(), [0x5a, 3, b'a', b':', b'1']);
+}

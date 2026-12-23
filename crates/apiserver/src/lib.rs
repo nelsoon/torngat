@@ -16,15 +16,15 @@
 //! - all user input is validated at this boundary (names in paths, specs, labels, sizes).
 //!
 //! The API is served over TLS only ([`serve_tls`]), with the API's certificate from the cluster
-//! CA, on two listeners of the same router ([`Listener`]): one on the network, one on a loopback
-//! address (the controller's own machine). There is no plain HTTP. Both bound what a caller can make
-//! the server hold before it is authenticated: open connections, the size of a request's head and
-//! the time to send it, each listener on its own. The network listener also limits refused
-//! requests per address ([`auth`]); the loopback one does not, so that it stays the operator's way
-//! in, and serves callers from a loopback address only. A request's body is not read before it is
-//! authenticated. What a caller can make the server hold once it is authenticated is bounded by
-//! [`places`]: requests served at once, in total and for one principal, with some kept for the
-//! loopback listener; and what is read to decide whether it may make a request by [`load`].
+//! CA, each side ([`routes::Side`]) on two listeners of its own ([`Listener`]): one on the network,
+//! one on a loopback address (the controller's own machine). There is no plain HTTP. Both bound
+//! what a caller can make the server hold before it is authenticated: open connections, the size of
+//! a request's head and the time to send it, each listener on its own. The network listener also
+//! limits refused requests per address ([`auth`]); the loopback one does not, so that it stays the
+//! operator's way in, and serves callers from a loopback address only. A request's body is not read
+//! before it is authenticated. What a caller can make the server hold once it is authenticated is
+//! bounded by [`places`]: requests served at once, in total and for one principal, with some kept
+//! for the loopback listener; and what is read to decide whether it may make a request by [`load`].
 
 #![forbid(unsafe_code)]
 
@@ -132,9 +132,9 @@ pub struct AppState {
     pub scheduler: torngat_seam::SchedulerStatusHandle,
     /// What kind of member serves it ([`Runs`]).
     pub runs: Runs,
-    /// The requests served at once, both listeners together ([`places`]).
+    /// The requests of this side served at once, both its listeners together ([`places`]).
     pub places: places::Places,
-    /// The reads for decisions at once, both listeners together ([`load`]).
+    /// The reads for decisions of this side at once, both its listeners together ([`load`]).
     pub loads: load::Loads,
 }
 
@@ -154,24 +154,32 @@ async fn not_found() -> ApiError {
     ApiError::NotFound("resource".into())
 }
 
-/// Builds the HTTP router: every route of [`routes`], each request through the gate first and then
-/// served here or sent to the leader ([`auth::gate`]).
+/// Builds the HTTP router: every route of [`routes`], of both sides, each request through the gate
+/// first and then served here or sent to the leader ([`auth::gate`]). For tests alone: a listener
+/// serves one side ([`serve_tls`]).
+#[cfg(any(test, feature = "test-util"))]
 pub fn router(state: AppState) -> Router {
     router_with(state, Arc::new(Roles::default()))
 }
 
 /// [`router`], its permissions decided by `evaluator`.
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn router_with(state: AppState, evaluator: Arc<dyn Evaluator>) -> Router {
     router_for(None, state, evaluator)
 }
 
 /// The routes of the side `only` (`None`: of both), each request through the gate first: what is not
-/// a route of that side is an unknown path.
+/// a route of that side is an unknown path. A request the operators' side sends on goes to the
+/// leader's operators' listener: the address is chosen here, by the side that answers, never by the
+/// path asked.
 pub(crate) fn router_for(
     only: Option<routes::Side>,
-    state: AppState,
+    mut state: AppState,
     evaluator: Arc<dyn Evaluator>,
 ) -> Router {
+    if only == Some(routes::Side::Platform) {
+        state.leader = state.leader.for_platform();
+    }
     let (routes, table) = routes::all(only);
     let gate = Gate {
         state: state.clone(),
@@ -223,9 +231,9 @@ impl Listener {
     }
 }
 
-/// Serves the API on TLS connections (handshake done, by the caller) until `incoming` ends: only
-/// TLS streams are taken, so there is no way to fall back to plain HTTP. On the [`Network`]
-/// listener refused requests, and key checks in flight, are limited per address
+/// Serves the routes of `side` (#571) on TLS connections (handshake done, by the caller) until
+/// `incoming` ends: only TLS streams are taken, so there is no way to fall back to plain HTTP. On
+/// the [`Network`] listener refused requests, and key checks in flight, are limited per address
 /// ([`auth::RefusalLimit`]); the [`Loopback`] one serves loopback callers only. Each request
 /// carries the key its connection's client proved in the handshake ([`ClientKey`]): the server's
 /// TLS must check that proof ([`torngat_pki::admin::AdminVerifier`]).
@@ -234,6 +242,7 @@ impl Listener {
 /// [`Loopback`]: Listener::Loopback
 pub async fn serve_tls<S>(
     incoming: S,
+    side: routes::Side,
     state: AppState,
     listener: Listener,
 ) -> Result<(), ServeError>
@@ -241,7 +250,7 @@ where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
     let never = (std::future::pending(), Duration::ZERO);
-    serve_app(incoming, router(state), listener, never).await
+    serve_app(incoming, side_of(side, state), listener, never).await
 }
 
 /// [`serve_tls`] until `stop`: then `incoming` is dropped, which closes its listener, so new
@@ -252,6 +261,7 @@ where
 /// is not waited for: it ends with the process.
 pub async fn serve_tls_until<S>(
     incoming: S,
+    side: routes::Side,
     state: AppState,
     listener: Listener,
     stop: impl Future<Output = ()>,
@@ -260,10 +270,15 @@ pub async fn serve_tls_until<S>(
 where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
-    serve_app(incoming, router(state), listener, (stop, grace)).await
+    serve_app(incoming, side_of(side, state), listener, (stop, grace)).await
 }
 
-/// [`serve_tls_until`] of `app`: [`router`], or (tests) a layer around it.
+/// The router a listener of `side` serves.
+fn side_of(side: routes::Side, state: AppState) -> Router {
+    router_for(Some(side), state, Arc::new(Roles::default()))
+}
+
+/// [`serve_tls_until`] of `app`: the router of a side, or (tests) of both, or a layer around one.
 pub(crate) async fn serve_app<S>(
     incoming: S,
     app: Router,

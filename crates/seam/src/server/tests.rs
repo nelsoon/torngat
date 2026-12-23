@@ -417,6 +417,7 @@ async fn the_store_s_calls_cross_the_socket() {
     assert_eq!(c.id(), 1);
     assert_eq!(c.cluster(), ClusterUid::from_bytes([7; 16]));
     assert_eq!(c.node().map(Name::as_str), Some("n1"));
+    assert_eq!(c.peer_address(), Some("127.0.0.1:7000".parse().unwrap()));
     assert_eq!(c.ca_certificate_pem(), "the CA's certificate");
     assert!(c.election_timeout_max() > Duration::ZERO);
     assert_eq!(c.known_leader(), Some(1));

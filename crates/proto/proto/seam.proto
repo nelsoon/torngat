@@ -301,6 +301,10 @@ message Description {
   bytes run = 9;
   // The controller program's release (protocol 6): the workspace's version, matched exactly.
   string release = 10;
+  // This controller's own peer address, from its member record as this replica has it (protocol
+  // 10): where the serving program opens the operators' listener. Unset: no record of it with an
+  // address here yet.
+  optional string peer_address = 11;
 }
 
 // What the serving program runs for this controller program (protocol 6): its services (the API,

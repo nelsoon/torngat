@@ -386,6 +386,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "torngat",
             &format!("--api=https://{secret}:8443"),
+            &format!("--platform-api=https://{secret}:8444"),
             &format!("--ca-file={secret}"),
             &format!("--key-file={secret}"),
             &format!("--project={secret}/p"),
@@ -437,8 +438,8 @@ mod tests {
                 "TORNGAT_API",
                 "TORNGAT_CA_FILE",
                 "TORNGAT_KEY_FILE",
-                "TORNGAT_PROJECT",
-                "TORNGAT_SESSION"
+                "TORNGAT_PLATFORM_API",
+                "TORNGAT_PROJECT"
             ]
         );
         let args = argv(&["node".into(), "list".into()]);
@@ -581,15 +582,15 @@ mod tests {
     }
 
     /// The options whose value is free text the parser takes as it is (#257): each is checked
-    /// later with a message that names no part of it (`--api`, whose address a message shows only
-    /// when it has the shape of one: `Api::is_shown`; `--project`, the fingerprints,
-    /// `--sha256`, `--sha512`, `--url`), or sent to the API, whose checks name none either
-    /// (`--description`, `--source`, `--uplink`, `--reason`, `--note`, a provider's texts). A value
-    /// the API takes and keeps is printed in its
-    /// answer, like any stored value. PEM armour in any of them is refused before parsing
+    /// later with a message that names no part of it (`--api` and `--platform-api`, whose address a
+    /// message shows only when it has the shape of one: `Api::is_shown`; `--project`, the
+    /// fingerprints, `--sha256`, `--sha512`, `--url`), or sent to the API, whose checks name none
+    /// either (`--description`, `--source`, `--uplink`). A value the API takes and keeps is printed
+    /// in its answer, like any stored value. PEM armour in any of them is refused before parsing
     /// (`armoured`, `key_armour_is_refused_before_parsing`).
     const FREE_TEXT: &[&str] = &[
         "api",
+        "platform-api",
         "project",
         "ca-fingerprint",
         "fingerprint",

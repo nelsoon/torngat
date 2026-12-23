@@ -241,6 +241,7 @@ struct Described {
     mode: Mode,
     run: Uuid,
     release: String,
+    peer_address: Option<SocketAddr>,
 }
 
 impl Described {
@@ -250,6 +251,7 @@ impl Described {
             mode: Mode::from_wire(m.mode).ok()?,
             run: Uuid::from_wire(m.run).ok()?,
             release: m.release,
+            peer_address: m.peer_address.map(|a| a.parse()).transpose().ok()?,
             id: m.id,
             cluster: ClusterUid::from_wire(m.cluster).ok()?,
             node: m.node.map(Name::new).transpose().ok()?,
@@ -579,6 +581,15 @@ impl Client {
     /// The node of the controller this client is the serving program of.
     pub fn node(&self) -> Option<&Name> {
         self.0.described.node.as_ref()
+    }
+
+    /// The peer address of the controller this client is the serving program of, from its member
+    /// record as `Describe` gave it (protocol 10); `None`: that replica had no such record yet. Not
+    /// followed: a record's address changes only while the member is being added
+    /// (`torngat_members::set_address`), or with a new run of the controller program, which ends
+    /// this client.
+    pub fn peer_address(&self) -> Option<SocketAddr> {
+        self.0.described.peer_address
     }
 
     /// The cluster CA's certificate (PEM).

@@ -16,8 +16,9 @@
 //! every caller is one, an administrator key); the rest, shared. A principal has at most
 //! [`MAX_PER_PRINCIPAL`] from the network; on the loopback listener it has no bound of its own.
 //!
-//! Each program counts for itself, in memory: both listeners share one [`Places`] through
-//! [`crate::AppState`], nothing is stored, a new leader starts at zero.
+//! Each program counts for itself, in memory: the two listeners of a side share one [`Places`]
+//! through [`crate::AppState`], the operators' side has its own ([`Places::operators`]), nothing is
+//! stored, a new leader starts at zero.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -42,12 +43,21 @@ pub const PLATFORM_RESERVE: u32 = 32;
 pub const KEY_RESERVE: u32 = 16;
 /// Requests of one principal served at once, from the network.
 pub const MAX_PER_PRINCIPAL: u32 = 128;
+/// The operators' side's own (#571): its requests at once, both its listeners together, those of
+/// them for its loopback listener alone, and those of one principal from the network. No customer
+/// takes one, and an operator's repair never waits behind customers. Every one of its callers runs
+/// the platform, so it reserves none for such a caller. A starting judgement, as the others.
+pub const OPERATORS_MAX_REQUESTS: u32 = 128;
+pub const OPERATORS_LOOPBACK_RESERVE: u32 = 32;
+pub const OPERATORS_MAX_PER_PRINCIPAL: u32 = 64;
 /// How often what was held back is logged, at most ([`Places::log_every_minute`]).
 pub const LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// The bounds in effect: the constants above, or a test's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Bounds {
+    /// Which side's, for the log.
+    side: &'static str,
     /// In all, both reserves included.
     total: u32,
     loopback_reserve: u32,
@@ -60,6 +70,7 @@ struct Bounds {
 impl Default for Bounds {
     fn default() -> Self {
         Self {
+            side: "customers",
             total: MAX_REQUESTS,
             loopback_reserve: LOOPBACK_RESERVE,
             platform_reserve: PLATFORM_RESERVE,
@@ -69,33 +80,15 @@ impl Default for Bounds {
     }
 }
 
-/// Whose requests are counted together. Two accounts of one name are two, as are two keys, and as is
-/// one identifier at two providers.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Caller {
-    Key(AdminFingerprint),
-    /// A service account, whichever of its keys it came with.
-    Account(Uuid),
-    /// A person, by the uid of their provider's record and their identifier there.
-    User(Uuid, Subject),
-}
-
-impl From<&Principal> for Caller {
-    fn from(principal: &Principal) -> Self {
-        match principal {
-            Principal::AdminKey { fingerprint, .. } => Self::Key(*fingerprint),
-            Principal::ServiceAccount { account, .. } => Self::Account(account.uid),
-            Principal::User(person) => Self::User(person.provider_uid, person.subject.clone()),
-        }
-    }
-}
-
-impl fmt::Display for Caller {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Key(fingerprint) => fingerprint.fmt(f),
-            // A person's identifier is in the label, which this stands beside.
-            Self::Account(uid) | Self::User(uid, _) => uid.fmt(f),
+impl Bounds {
+    /// The operators' side's.
+    fn operators() -> Self {
+        Self {
+            side: "operators",
+            total: OPERATORS_MAX_REQUESTS,
+            loopback_reserve: OPERATORS_LOOPBACK_RESERVE,
+            platform_reserve: 0,
+            per_principal: OPERATORS_MAX_PER_PRINCIPAL,
         }
     }
 }
@@ -108,7 +101,8 @@ enum Part {
     Platform,
 }
 
-/// The places of one serving program, shared by its clones.
+/// The places of one side of the API in a serving program, shared by its clones: the customers'
+/// ([`Places::default`]) or the operators' ([`Places::operators`]).
 #[derive(Debug, Clone)]
 pub struct Places(Arc<Inner>);
 
@@ -229,6 +223,11 @@ impl Default for Places {
 }
 
 impl Places {
+    /// The operators' side's, apart from the customers' (#571).
+    pub fn operators() -> Self {
+        Self::with(Bounds::operators())
+    }
+
     fn with(bounds: Bounds) -> Self {
         let reserved = bounds.loopback_reserve + bounds.platform_reserve;
         Self(Arc::new(Inner {
@@ -359,10 +358,16 @@ impl Places {
             let denied = std::mem::take(&mut self.lock().denied);
             if denied.in_all > 0 {
                 let (denied, most_denied) = (denied.in_all, in_words(&denied.most()));
-                tracing::info!(denied, most_denied, "API requests without the permission");
+                tracing::info!(
+                    side = self.0.bounds.side,
+                    denied,
+                    most_denied,
+                    "API requests without the permission"
+                );
             }
             if let Some(s) = self.take_summary() {
                 tracing::info!(
+                    side = self.0.bounds.side,
                     peak = s.peak,
                     of = self.0.bounds.total,
                     peak_of_one_key = s.peak_of_one,

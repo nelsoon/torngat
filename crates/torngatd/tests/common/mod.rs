@@ -21,20 +21,64 @@ pub fn admin_key() -> (String, String) {
 pub const ARMOUR_REFUSED: &str = "error: an argument holds PEM armour (five dashes): it is key \
      text, not shown, and nothing was done. Give a file by its path, and a key by its fingerprint\n";
 
-/// Sends `request` (a whole HTTP/1.1 request, `Connection: close`) to the API at `addr` over TLS,
+/// Where a controller's API is reached on loopback (#571): the customers' side (`--api`) and the
+/// operators' (`--platform-api`, which has `/v1/platform/...`).
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct Apis {
+    pub customers: String,
+    pub operators: String,
+}
+
+#[allow(dead_code)]
+impl Apis {
+    /// On addresses kept for this test program ([`free`]).
+    pub fn free() -> Self {
+        let [customers, operators] = [free(), free()].map(|a| a.to_string());
+        Self {
+            customers,
+            operators,
+        }
+    }
+
+    /// Whether both sides accept connections.
+    pub fn up(&self) -> bool {
+        [&self.customers, &self.operators]
+            .iter()
+            .all(|a| TcpStream::connect(a).is_ok())
+    }
+
+    /// [`exchange`] with the side that has the path of `request`, verified by that side's name.
+    pub fn exchange(&self, ca_pem: &[u8], key: Option<&str>, request: &[u8]) -> Vec<u8> {
+        let head = String::from_utf8_lossy(request);
+        let path = head.split(' ').nth(1).unwrap();
+        let (addr, name) = if path.starts_with("/v1/platform/") {
+            (&self.operators, torngat_pki::PLATFORM_NAME)
+        } else {
+            (&self.customers, torngat_pki::API_NAME)
+        };
+        let tcp = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{addr}: {e}"));
+        over(tcp, name, ca_pem, key, request).unwrap_or_else(|e| panic!("{addr}: {e}"))
+    }
+}
+
+/// Sends `request` (a whole HTTP/1.1 request, `Connection: close`) to the customers' API at `addr`
+/// over TLS,
 /// verifying the server as the CLI does: as `api.torngat`, against the one CA certificate in
 /// `ca_pem`; as the administrator whose key file is `key`, if given. The answer, read until the
 /// server closes the connection.
 #[allow(dead_code)]
 pub fn exchange(addr: &str, ca_pem: &[u8], key: Option<&str>, request: &[u8]) -> Vec<u8> {
     let tcp = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{addr}: {e}"));
-    over(tcp, ca_pem, key, request).unwrap_or_else(|e| panic!("{addr}: {e}"))
+    over(tcp, torngat_pki::API_NAME, ca_pem, key, request).unwrap_or_else(|e| panic!("{addr}: {e}"))
 }
 
-/// The client's side of TLS on `tcp`, verifying the server as the CLI does ([`exchange`]).
+/// The client's side of TLS on `tcp`, verifying the server as the CLI does ([`exchange`]), as
+/// `name`.
 #[allow(dead_code)]
 pub fn tls_over(
     tcp: TcpStream,
+    name: &'static str,
     ca_pem: &[u8],
     key: Option<&str>,
 ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
@@ -55,7 +99,7 @@ pub fn tls_over(
             .unwrap(),
         None => builder.with_no_client_auth(),
     };
-    let name = torngat_pki::API_NAME.try_into().unwrap();
+    let name = name.try_into().unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
     rustls::StreamOwned::new(conn, tcp)
 }
@@ -78,12 +122,13 @@ pub fn all_but_the_last_flight(tls: &mut rustls::StreamOwned<rustls::ClientConne
 #[allow(dead_code)]
 pub fn over(
     tcp: TcpStream,
+    name: &'static str,
     ca_pem: &[u8],
     key: Option<&str>,
     request: &[u8],
 ) -> std::io::Result<Vec<u8>> {
     let addr = tcp.peer_addr()?;
-    let mut tls = tls_over(tcp, ca_pem, key);
+    let mut tls = tls_over(tcp, name, ca_pem, key);
     tls.write_all(request)?;
     let mut got = Vec::new();
     match tls.read_to_end(&mut got) {

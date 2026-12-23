@@ -40,7 +40,7 @@ fn run(data: &Path, api: &str, api_tls: &str) -> Child {
             "--join",
             &free(),
         ])
-        .args(["--api-tls", api_tls, "--data"])
+        .args(["--platform-api", &free(), "--api-tls", api_tls, "--data"])
         .arg(data)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -326,7 +326,8 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     );
     let program = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args(["serve", "--control", &control, "--join", &free()])
-        .args(["--api", &api, "--api-tls", &api_tls, "--data"])
+        .args(["--api", &api, "--api-tls", &api_tls])
+        .args(["--platform-api", &free(), "--data"])
         .arg(common::serving(&a))
         .arg("--seam-dir")
         .arg(&seam)
@@ -377,6 +378,65 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         !log.is_empty() && !log.contains("the serving program serves"),
         "{log}"
     );
+}
+
+/// #571: with the real programs, each side of the API answers on its own two listeners, under its
+/// own name and with a key of its own. The operators' paths are unknown on the customers'
+/// listeners, as a path that does not exist is, and the reverse, to the administrator too; a caller
+/// without a key is refused before that.
+#[test]
+fn a_platform_path_on_the_customers_listener_is_an_unknown_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = init(dir.path());
+    let [api, api_tls, platform_api, platform_api_tls] = [(); 4].map(|()| free());
+    let mut programs = Command::new(env!("CARGO_BIN_EXE_torngatd"));
+    programs
+        .args(["run", "--controller-child", "--control", &free()])
+        .args(["--join", &free(), "--api", &api, "--api-tls", &api_tls])
+        .args(["--platform-api", &platform_api])
+        .args(["--platform-api-tls", &platform_api_tls, "--data"])
+        .arg(&a)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _r = Running(programs.spawn().unwrap());
+    wait_up(&[&api, &api_tls, &platform_api, &platform_api_tls]);
+    let ca = std::fs::read(a.join("identity/ca.pem")).unwrap();
+    let ask = |addr: &str, name, key, path: &str| {
+        let tcp = TcpStream::connect(addr).unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n");
+        let got = common::over(tcp, name, &ca, key, request.as_bytes());
+        got.map(|b| {
+            let text = String::from_utf8(b).unwrap();
+            let body = text.split_once("\r\n\r\n").unwrap().1.to_owned();
+            (text[9..12].to_owned(), body)
+        })
+    };
+    let (customers, operators) = (torngat_pki::API_NAME, torngat_pki::PLATFORM_NAME);
+    let (orgs, nodes) = ("/v1/orgs/acme/projects", "/v1/platform/nodes");
+    let key = Some(KEY.0.as_str());
+    let nothing = ask(&api, customers, key, "/v1/nothing").unwrap();
+    assert_eq!(nothing.0, "404");
+    for (addrs, name, not_its_name, other) in [
+        ([&api, &api_tls], customers, operators, nodes),
+        (
+            [&platform_api, &platform_api_tls],
+            operators,
+            customers,
+            orgs,
+        ),
+    ] {
+        for addr in addrs {
+            assert_eq!(ask(addr, name, key, "/v1/version").unwrap().0, "200");
+            assert_eq!(ask(addr, name, key, other).unwrap(), nothing, "{addr}");
+            assert_eq!(ask(addr, name, None, other).unwrap().0, "401", "{addr}");
+            assert!(ask(addr, not_its_name, key, "/v1/version").is_err());
+        }
+    }
+    let served = ask(&platform_api_tls, operators, key, nodes).unwrap();
+    assert_eq!(served.0, "200", "{}", served.1);
+    let tls = common::serving(&a).join("tls");
+    let read = |f| std::fs::read(tls.join(f)).unwrap();
+    assert_ne!(read("api.key"), read("platform-api.key"));
 }
 
 /// The two listeners are the right way round: `--api-tls` is the network listener, which limits

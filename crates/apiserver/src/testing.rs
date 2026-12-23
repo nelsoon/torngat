@@ -531,24 +531,45 @@ pub fn reads_in_process(
     Arc::new(InProcess { net, me, all })
 }
 
+/// Serves the router of `side` on `front`, presenting `config`, for as long as the test runs.
+fn serve_side(
+    front: tokio::net::TcpListener,
+    config: &Arc<rustls::ServerConfig>,
+    side: Side,
+    state: AppState,
+    listener: crate::Listener,
+) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
+    let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
+        let (tcp, _) = l.accept().await.ok()?;
+        let tls = a.accept(tcp).await;
+        Some((tls, (l, a)))
+    });
+    tokio::spawn(crate::serve_tls(incoming, side, state, listener));
+}
+
 /// Three controllers `m1..m3` (Raft ids 1..3), all voters of one store on the in-process Raft
-/// network, each serving the API over TLS on its own loopback address at the same port
-/// (`127.0.0.<id>:port`), as `torngatd run` serves it: its member record's address is
-/// `127.0.0.<id>:7444`, so a controller that does not lead sends the administrator to
-/// `127.0.0.<leader>:port`. The administrator key is [`admin_key`]; each member's state is under
+/// network, each serving the API over TLS on its own loopback address, as `torngatd serve` does:
+/// the customers' side at `127.0.0.<id>:port`, the operators' at `127.0.0.<id>:platform_port`,
+/// each with its own certificate (#571). Its member record's address is `127.0.0.<id>:7444`, so a
+/// controller that does not lead sends the administrator to `127.0.0.<leader>` at the port of the
+/// side asked. The administrator key is [`admin_key`]; each member's state is under
 /// its own directory of `base` (`m<id>`, uploads included).
 pub struct Three {
     pub net: TestNet,
-    /// The cluster CA, whose API certificate every controller presents.
+    /// The cluster CA, whose certificates of the two sides every controller presents.
     pub ca: torngat_pki::Ca,
+    /// The customers' API's port, on every controller.
     pub port: u16,
+    /// The operators' API's.
+    pub platform_port: u16,
     stores: BTreeMap<torngat_store::NodeId, Store>,
     currents: BTreeMap<torngat_store::NodeId, torngat_members::leader::Current>,
     /// The same of each member served without the controller's services
     /// ([`Three::serve_without_services`]).
     others_currents:
         std::sync::Mutex<BTreeMap<torngat_store::NodeId, torngat_members::leader::Current>>,
-    /// The API's server TLS every member presents.
+    /// The operators' API's server TLS every member presents.
     config: Arc<rustls::ServerConfig>,
     /// Where member `id` is found, as the peer roster gives it.
     records: torngat_members::leader::Records,
@@ -596,9 +617,15 @@ impl Three {
         use torngat_members::leader::{Current, Leader};
         let net = TestNet::default();
         let ca = torngat_pki::Ca::generate().unwrap();
-        let api = ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
-        let config = server_config(&api.chain_pem, &api.key_pem.unwrap());
+        let of = |role| {
+            let issued = ca.issue_server(role).unwrap();
+            server_config(&issued.chain_pem, &issued.key_pem.unwrap())
+        };
+        let customers = of(torngat_pki::ServerRole::Api);
+        let config = of(torngat_pki::ServerRole::Platform);
         let (port, fronts) = fronts().await;
+        let (platform_port, platform_fronts) = self::fronts().await;
+        let fronts = fronts.into_values().zip(platform_fronts.into_values());
         // Where member `id` is found: its name and peer address, as the peer roster gives them.
         let records: torngat_members::leader::Records = Arc::new(|id| {
             Some((
@@ -621,9 +648,11 @@ impl Three {
             .await
             .unwrap();
         let mut currents = BTreeMap::new();
-        for ((id, store), front) in stores.iter().zip(fronts.into_values()) {
+        for ((id, store), (front, platform_front)) in stores.iter().zip(fronts) {
             let mut state = state(store, &base.join(format!("m{id}")));
-            state.leader = Leader::new(store.clone(), records.clone()).with_ports(7443, port);
+            state.leader = Leader::new(store.clone(), records.clone())
+                .with_ports(7443, port)
+                .with_platform_port(platform_port);
             state.consoles = consoles(*id);
             state.current = Current::with_bounds(store.clone(), confirmed_for, grace);
             // A member that does not lead catches up before it checks a key (Q102 a).
@@ -632,18 +661,19 @@ impl Three {
             // What a decision needs is read so too, as the seam's server reads for `torngatd api`.
             state.seam = state.seam.with_read_index(reads);
             currents.insert(*id, state.current.clone());
-            let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
-            let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
-                let (tcp, _) = l.accept().await.ok()?;
-                let tls = a.accept(tcp).await;
-                Some((tls, (l, a)))
-            });
-            tokio::spawn(serve_tls_app(incoming, both_sides(state), listener));
+            let operators = AppState {
+                places: crate::places::Places::operators(),
+                loads: crate::load::Loads::default(),
+                ..state.clone()
+            };
+            serve_side(front, &customers, Side::Tenant, state, listener);
+            serve_side(platform_front, &config, Side::Platform, operators, listener);
         }
         let three = Self {
             net,
             ca,
             port,
+            platform_port,
             stores,
             currents,
             others_currents: std::sync::Mutex::default(),
@@ -709,9 +739,14 @@ impl Three {
         self.others_currents.lock().unwrap()[&id].clone()
     }
 
-    /// The API of member `id`.
+    /// The customers' API of member `id`.
     pub fn api(&self, id: torngat_store::NodeId) -> std::net::SocketAddr {
         std::net::SocketAddr::new(ip(id), self.port)
+    }
+
+    /// The operators' API of member `id`.
+    pub fn platform(&self, id: torngat_store::NodeId) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(ip(id), self.platform_port)
     }
 
     /// The id of the member that takes itself for the leader, once there is one (within 20 s),
@@ -741,8 +776,8 @@ impl Three {
 
     /// A member `id` of this cluster without the controller's services (#144 8c: a standby), its
     /// store opened in `dir` on the cluster's network but not added to Raft's membership yet (its
-    /// copy holds nothing), serving the API on `ip:0` ([`Three::serve_without_services`]): its store
-    /// and its API's address.
+    /// copy holds nothing), serving the operators' API on `ip:0`
+    /// ([`Three::serve_without_services`]): its store and its API's address.
     pub async fn standby(
         &self,
         id: torngat_store::NodeId,
@@ -759,10 +794,10 @@ impl Three {
         (store, api)
     }
 
-    /// Serves the API of `store` as a member without the controller's services
-    /// ([`crate::Runs::NoServices`]) does, on `ip:0`, with this cluster's API certificate and its
-    /// members' records (a leader is sent to at `127.0.0.<id>` and this cluster's port): its
-    /// address.
+    /// Serves the operators' API of `store` as a member without the controller's services
+    /// ([`crate::Runs::NoServices`]) does, on `ip:0`, with this cluster's certificate for it and
+    /// its members' records (a leader is sent to at `127.0.0.<id>` and this cluster's operators'
+    /// port): its address. It has no customers' API.
     pub async fn serve_without_services(
         &self,
         store: &Store,
@@ -778,7 +813,9 @@ impl Three {
         let mut state = state(store, dir);
         state.uploads = None;
         state.runs = crate::Runs::NoServices;
-        state.leader = Leader::new(store.clone(), self.records.clone()).with_ports(7443, self.port);
+        state.leader = Leader::new(store.clone(), self.records.clone())
+            .with_ports(7443, self.port)
+            .with_platform_port(self.platform_port);
         let (confirmed_for, grace) = self.bounds;
         state.current = Current::with_bounds(store.clone(), confirmed_for, grace);
         let reads = reads_in_process(self.net.clone(), store.clone(), self.stores.clone());
@@ -788,13 +825,7 @@ impl Three {
             .lock()
             .unwrap()
             .insert(store.id(), state.current.clone());
-        let acceptor = tokio_rustls::TlsAcceptor::from(self.config.clone());
-        let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
-            let (tcp, _) = l.accept().await.ok()?;
-            let tls = a.accept(tcp).await;
-            Some((tls, (l, a)))
-        });
-        tokio::spawn(serve_tls_app(incoming, both_sides(state), listener));
+        serve_side(front, &self.config, Side::Platform, state, listener);
         at
     }
 

@@ -9,6 +9,7 @@ use super::*;
 
 /// Four shared places, and one in each reserve.
 const SMALL: Bounds = Bounds {
+    side: "customers",
     total: 6,
     loopback_reserve: 1,
     platform_reserve: 1,
@@ -45,6 +46,7 @@ fn the_bounds_are_pinned() {
     assert_eq!(
         Bounds::default(),
         Bounds {
+            side: "customers",
             total: 320,
             loopback_reserve: 32,
             platform_reserve: 32,
@@ -52,9 +54,21 @@ fn the_bounds_are_pinned() {
             per_principal: 128,
         }
     );
-    assert!((MAX_REQUESTS as usize) < torngat_seam::bounds::CALLS_IN_FLIGHT);
+    assert_eq!(
+        Bounds::operators(),
+        Bounds {
+            side: "operators",
+            total: 128,
+            loopback_reserve: 32,
+            platform_reserve: 0,
+            per_principal: 64,
+        }
+    );
+    let both = MAX_REQUESTS + OPERATORS_MAX_REQUESTS;
+    assert!((both as usize) < torngat_seam::bounds::CALLS_IN_FLIGHT);
     assert_eq!(LOG_EVERY, Duration::from_secs(60));
     assert_eq!(free(&Places::default()), (32, 256, 32, 0));
+    assert_eq!(free(&Places::operators()), (32, 96, 0, 0));
 }
 
 /// A request refused, by either bound, takes nothing: no place, no count.

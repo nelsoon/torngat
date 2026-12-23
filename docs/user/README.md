@@ -364,9 +364,8 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
   the size of the disk it holds (for a raw image, its length rounded up to 512 bytes), and `status.format` what was found.
 - The image's volumes are listed with the project's volumes, with `status.owner.image`. They cannot be changed, deleted or
   used in `disks`: deleting the image deletes them.
-- A deleted image cannot be brought back: an uploaded one is gone unless you still have the file. `torngat image delete NAME`
-  therefore wants `--project ORG/PROJECT` typed; the project of `TORNGAT_PROJECT` is not taken for it.
-- The operator publishes platform images for every project: see [what the platform offers](#what-the-platform-offers).
+- The operator publishes platform images for every project: ask your operator for their names (the API your address gives
+  does not list them yet).
 - With the [command-line client](../admin/cli.md#images):
   `torngat --project acme/web image import debian-13 --url https://cloud.example/debian-13-genericcloud-amd64.qcow2 --sha512 <128 hex digits> --type fast`,
   then `image list`, `image show debian-13` and `image delete debian-13 --project acme/web`. Images that are uploaded, not downloaded, are not in the client yet.
@@ -400,7 +399,8 @@ POST /v1/orgs/acme/projects/web/networks?network_id=wan
   comes in. Its first address is its router's. From /29 to /20, IPv4. It cannot overlap the addresses of a provider
   network the NAT may go out by (they would be out of reach).
 - A **provider** network gives the instance an address of a network outside the platform, chosen by the operator
-  ([the catalog](#what-the-platform-offers) lists them). **Nothing filters what comes in**: the guest's own firewall must.
+  (ask them for its name: the API your address gives does not list them yet). **Nothing filters what comes in**: the
+  guest's own firewall must.
 - With the [command-line client](../admin/cli.md#networks):
   `torngat --project acme/web network create lan --cidr 10.0.0.0/24`, or
   `network create wan --provider-network public`, then `network list`, `network show lan` and `network delete lan`.

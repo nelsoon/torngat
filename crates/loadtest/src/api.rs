@@ -1,8 +1,10 @@
-//! A small client of the real API: HTTP/1.1 over TLS, the server verified as `api.torngat`
-//! against the cluster CA, the client authenticated with the administrator's key file
-//! (`torngat admin-key new`; never printed). Connections are kept open and reused.
+//! A small client of the real API: HTTP/1.1 over TLS, the server verified against the cluster CA,
+//! the client authenticated with the administrator's key file (`torngat admin-key new`; never
+//! printed). Connections are kept open and reused.
 //!
-//! It is given one address or more (`--api`, repeated: each controller's). A call goes to the
+//! The API has two sides (#571): a call for `/v1/platform/...` goes to the operators'
+//! (`--platform-api`, verified as `platform.torngat`), any other to the customers' (`--api`, as
+//! `api.torngat`). Of each it is given one address or more (each controller's). A call goes to the
 //! address that served the last one; if it cannot connect there, or is answered with a redirect
 //! (`307`: that controller does not lead), it tries the next address, never the redirect's
 //! `Location`. A call served that way is counted and timed as `api.<what>.moved`, apart from
@@ -68,20 +70,43 @@ type Sender = SendRequest<Full<Bytes>>;
 
 #[derive(Clone)]
 pub struct Api {
+    customers: Side,
+    operators: Side,
+    tls: tokio_rustls::TlsConnector,
+    stats: Arc<Stats>,
+}
+
+/// One side of the API: its addresses and the name each must prove.
+#[derive(Clone)]
+struct Side {
+    name: &'static str,
     addrs: Arc<[String]>,
     /// The address that served the last call: the next starts there.
     current: Arc<AtomicUsize>,
-    tls: tokio_rustls::TlsConnector,
     /// Idle connections, per address.
     idle: Arc<[Mutex<Vec<Sender>>]>,
-    stats: Arc<Stats>,
+}
+
+impl Side {
+    fn new(name: &'static str, addrs: &[String]) -> Result<Self, String> {
+        if addrs.is_empty() {
+            return Err(format!("no API address for {name}"));
+        }
+        Ok(Self {
+            name,
+            addrs: addrs.into(),
+            current: Arc::default(),
+            idle: addrs.iter().map(|_| Mutex::default()).collect(),
+        })
+    }
 }
 
 /// Its addresses only: never the key.
 impl std::fmt::Debug for Api {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Api")
-            .field("addrs", &self.addrs)
+            .field("customers", &self.customers.addrs)
+            .field("operators", &self.operators.addrs)
             .finish_non_exhaustive()
     }
 }
@@ -115,11 +140,12 @@ fn local(e: impl std::fmt::Display) -> ApiError {
 }
 
 impl Api {
-    /// The API at `addrs` (`host:port` each, tried in turn), trusting only the CA certificate
+    /// The customers' API at `customers` and the operators' at `operators` (`host:port` each, a
+    /// side's tried in turn), trusting only the CA certificate
     /// in `ca_file`, as the administrator whose key file (certificate, then key, PEM) is
     /// `key_file`.
     pub fn new(
-        addrs: &[String],
+        (customers, operators): (&[String], &[String]),
         ca_file: &Path,
         key_file: &Path,
         stats: Arc<Stats>,
@@ -149,22 +175,27 @@ impl Api {
             .with_client_auth_cert(vec![cert], key)
             .map_err(|e| format!("{}: {e}", key_file.display()))?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        if addrs.is_empty() {
-            return Err("no API address".into());
-        }
         Ok(Self {
-            addrs: addrs.into(),
-            current: Arc::default(),
+            customers: Side::new(torngat_pki::API_NAME, customers)?,
+            operators: Side::new(torngat_pki::PLATFORM_NAME, operators)?,
             tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
-            idle: addrs.iter().map(|_| Mutex::default()).collect(),
             stats,
         })
     }
 
-    /// A connection to address `at` ready to send: an idle one, or (none, or one that is no
-    /// longer ready) a new one, within [`CONNECT_TIMEOUT`].
-    async fn ready(&self, at: usize) -> Result<Sender, ApiError> {
-        let idle = self.idle[at]
+    /// The side that has `path`.
+    fn side(&self, path: &str) -> &Side {
+        if path.starts_with("/v1/platform/") {
+            &self.operators
+        } else {
+            &self.customers
+        }
+    }
+
+    /// A connection to address `at` of `side` ready to send: an idle one, or (none, or one that is
+    /// no longer ready) a new one, within [`CONNECT_TIMEOUT`].
+    async fn ready(&self, side: &Side, at: usize) -> Result<Sender, ApiError> {
+        let idle = side.idle[at]
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop();
@@ -173,23 +204,26 @@ impl Api {
         {
             return Ok(s);
         }
-        let mut s = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(&self.addrs[at]))
+        let mut s = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(side, at))
             .await
             .map_err(|_| local("connection timed out"))??;
         s.ready().await.map_err(local)?;
         Ok(s)
     }
 
-    /// Whether every idle connection to address `at` is closed, none at all included (tests).
+    /// Whether every idle connection to the customers' address `at` is closed, none at all included
+    /// (tests).
     #[cfg(test)]
     fn idle_closed(&self, at: usize) -> bool {
-        let idle = self.idle[at].lock().unwrap_or_else(PoisonError::into_inner);
+        let idle = &self.customers.idle[at];
+        let idle = idle.lock().unwrap_or_else(PoisonError::into_inner);
         idle.iter().all(|s| s.is_closed())
     }
 
-    async fn connect(&self, addr: &str) -> Result<Sender, ApiError> {
-        let tcp = tokio::net::TcpStream::connect(addr).await.map_err(local)?;
-        let name = ServerName::try_from(torngat_pki::API_NAME).map_err(local)?;
+    async fn connect(&self, side: &Side, at: usize) -> Result<Sender, ApiError> {
+        let tcp = tokio::net::TcpStream::connect(&side.addrs[at]);
+        let tcp = tcp.await.map_err(local)?;
+        let name = ServerName::try_from(side.name).map_err(local)?;
         let tls = self.tls.connect(name, tcp).await.map_err(local)?;
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
@@ -245,13 +279,14 @@ impl Api {
     ) -> Result<(Vec<u8>, bool), ApiError> {
         let json = body.is_some();
         let body = Bytes::from(body.unwrap_or_default());
-        let first = self.current.load(Ordering::Relaxed);
+        let side = self.side(path);
+        let first = side.current.load(Ordering::Relaxed);
         let mut last = None;
-        for k in 0..self.addrs.len() {
-            let at = (first + k) % self.addrs.len();
+        for k in 0..side.addrs.len() {
+            let at = (first + k) % side.addrs.len();
             let mut tries = 1;
             let sent = loop {
-                let sent = self.send(at, method.clone(), path, json, body.clone());
+                let sent = self.send((side, at), method.clone(), path, json, body.clone());
                 match sent.await {
                     Err(Miss::HeldBack(_, after)) if tries < HELD_BACK_TRIES => {
                         self.stats.count(&format!("api.{what}.429"));
@@ -266,7 +301,7 @@ impl Api {
             match sent {
                 Ok(b) => {
                     if k > 0 {
-                        self.current.store(at, Ordering::Relaxed);
+                        side.current.store(at, Ordering::Relaxed);
                     }
                     return Ok((b, k > 0));
                 }
@@ -277,11 +312,11 @@ impl Api {
                     // Never sent again (it may have been done). A connection lost there: the
                     // next call starts at the next address; an answer: here.
                     let next = if e.0 == 0 {
-                        (at + 1) % self.addrs.len()
+                        (at + 1) % side.addrs.len()
                     } else {
                         at
                     };
-                    self.current.store(next, Ordering::Relaxed);
+                    side.current.store(next, Ordering::Relaxed);
                     return Err(e);
                 }
                 Err(Miss::Elsewhere(e)) => last = Some(e),
@@ -292,7 +327,7 @@ impl Api {
 
     async fn send(
         &self,
-        at: usize,
+        (side, at): (&Side, usize),
         method: Method,
         path: &str,
         json: bool,
@@ -304,14 +339,14 @@ impl Api {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
-            .header(HOST, "api.torngat");
+            .header(HOST, side.name);
         if json {
             req = req.header(CONTENT_TYPE, "application/json");
         }
         let req = req.body(Full::new(body)).map_err(failed)?;
-        let pool = &self.idle[at];
+        let pool = &side.idle[at];
         // Nothing sent yet: another address may serve it.
-        let mut sender = self.ready(at).await.map_err(Miss::Elsewhere)?;
+        let mut sender = self.ready(side, at).await.map_err(Miss::Elsewhere)?;
         // Once sent it is never sent again: an answer that does not come in time is a failure
         // here, and the next call starts at the next address.
         let answer = async {
@@ -487,18 +522,54 @@ struct Item {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::fake::{ApiFake, Pki, api};
+    use crate::fake::{ApiFake, Pki, api, api_of};
 
-    /// The CA and admin key files of `pki`, and an API client of `addrs` with its stats.
+    /// The CA and admin key files of `pki`, and a client of the customers' API at `addrs`, with its
+    /// stats: nothing of these tests is the operators'.
     fn client(pki: &Pki, addrs: &[std::net::SocketAddr]) -> (Api, Arc<Stats>) {
+        client_of(pki, addrs, addrs)
+    }
+
+    fn client_of(
+        pki: &Pki,
+        customers: &[std::net::SocketAddr],
+        operators: &[std::net::SocketAddr],
+    ) -> (Api, Arc<Stats>) {
         let dir = std::env::temp_dir().join(format!("loadtest-api-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let (ca, key) = pki.admin_files(&dir);
         let stats = Arc::new(Stats::default());
-        let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-        let api = Api::new(&addrs, &ca, &key, stats.clone()).unwrap();
+        let [customers, operators] = [customers, operators]
+            .map(|addrs| addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let api = Api::new((&customers, &operators), &ca, &key, stats.clone()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         (api, stats)
+    }
+
+    /// #571: a call goes to the side that has its path, whose servers alone prove that side's name:
+    /// an address of the other side given in its place serves nothing.
+    #[tokio::test]
+    async fn a_call_goes_to_the_side_of_its_path() {
+        let pki = Pki::new();
+        let (customers, asked) = api(&pki, ApiFake::Serve).await;
+        let platform = torngat_pki::ServerRole::Platform;
+        let (operators, asked_operators) = api_of(&pki, platform, ApiFake::Serve).await;
+        let (right, _) = client_of(&pki, &[customers], &[operators]);
+        let get = async |api: &Api, path| api.call("get", Method::GET, path, None).await;
+        get(&right, "/v1/platform/nodes").await.unwrap();
+        get(&right, "/v1/orgs/a/projects").await.unwrap();
+        let hits = || {
+            (
+                asked.load(Ordering::SeqCst),
+                asked_operators.load(Ordering::SeqCst),
+            )
+        };
+        assert_eq!(hits(), (1, 1));
+        let (crossed, _) = client_of(&pki, &[operators], &[customers]);
+        for path in ["/v1/platform/nodes", "/v1/orgs/a/projects"] {
+            assert_eq!(get(&crossed, path).await.unwrap_err().0, 0, "{path}");
+        }
+        assert_eq!(hits(), (1, 1), "a request reached the other side");
     }
 
     /// #156, Q455 a (option b): a call tries the next address where it cannot connect or is

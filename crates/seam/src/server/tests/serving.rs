@@ -523,20 +523,22 @@ async fn a_state_stream_that_ends_says_not_serving() {
     assert!(tokio::time::timeout(wait, new).await.is_ok());
 }
 
-/// A chain of an API certificate the cluster CA `ca` signed for a fresh key, and its expiry.
+/// A chain of an operators' API certificate the cluster CA `ca` signed for a fresh key, and its
+/// expiry.
 fn api_chain(ca: &torngat_pki::Ca) -> (String, time::OffsetDateTime) {
-    let issued = ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
+    let issued = ca.issue_server(torngat_pki::ServerRole::Platform).unwrap();
     (issued.chain_pem.clone(), issued.not_after)
 }
 
 /// Spec S2-6b, 3.5 point 4 (fails first: a handle without the operations that sign refused both
 /// roles, and its client did not ask): on a member without the CA, `Server.Certificate` of the
-/// role `api` is asked of the leader (the function it is given) with the caller's CSR, and its
-/// chain comes back with its leaf's expiry; the roles `controller` and `platform` (#571) are refused and the leader
-/// is not asked; the leader's refusal comes back as itself. In both forms of the handle: across the
-/// socket the client asks the server, though `Describe` says it does not sign.
+/// role `platform` is asked of the leader (the function it is given) with the caller's CSR, and its
+/// chain comes back with its leaf's expiry; the roles `controller` and `api` (#571) are refused and
+/// the leader is not asked; the leader's refusal comes back as itself. In both forms of the handle:
+/// across the socket the client asks the server, though `Describe` says it does not sign.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_member_without_the_ca_answers_the_api_role_from_its_leader_and_refuses_the_other() {
+async fn a_member_without_the_ca_answers_the_platform_role_from_its_leader_and_refuses_the_others()
+{
     use crate::{FromLeader, OpError};
     let ca = torngat_pki::Ca::generate().unwrap();
     let (chain, not_after) = api_chain(&ca);
@@ -566,17 +568,15 @@ async fn a_member_without_the_ca_answers_the_api_role_from_its_leader_and_refuse
     for seam in [s.here.clone(), there] {
         let before = asked.lock().unwrap().len();
         let got = seam
-            .server_certificate(torngat_pki::ServerRole::Api, b"csr".to_vec())
+            .server_certificate(torngat_pki::ServerRole::Platform, b"csr".to_vec())
             .await
             .unwrap();
         assert_eq!((got.chain_pem, got.not_after), (chain.clone(), not_after));
         assert_eq!(asked.lock().unwrap().len(), before + 1);
         assert_eq!(asked.lock().unwrap().last().unwrap(), b"csr");
-        // The operators' caller asks its own name of the same form (#571).
-        let operators = s.here.clone().of_caller(crate::Caller::Platform);
-        for (seam, other) in [
-            (&seam, torngat_pki::ServerRole::Controller),
-            (&operators, torngat_pki::ServerRole::Platform),
+        for other in [
+            torngat_pki::ServerRole::Controller,
+            torngat_pki::ServerRole::Api,
         ] {
             match seam.server_certificate(other, b"csr".to_vec()).await {
                 Err(OpError::Unimplemented(m)) => {
@@ -588,7 +588,7 @@ async fn a_member_without_the_ca_answers_the_api_role_from_its_leader_and_refuse
         assert_eq!(asked.lock().unwrap().len(), before + 1, "not asked");
         refuse.store(true, Ordering::SeqCst);
         match seam
-            .server_certificate(torngat_pki::ServerRole::Api, b"csr".to_vec())
+            .server_certificate(torngat_pki::ServerRole::Platform, b"csr".to_vec())
             .await
         {
             Err(OpError::Unimplemented(m)) => assert_eq!(m, "the leader does not know the call"),

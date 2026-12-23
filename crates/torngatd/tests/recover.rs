@@ -1022,13 +1022,15 @@ fn a_void_controller_runs_no_store_and_no_api() {
     std::fs::write(common::ctl(d).join("recover.json"), void.to_string()).unwrap();
 
     let addr = || free().to_string();
-    let (api, control, join, api_tls) = (addr(), addr(), addr(), addr());
+    let (api, control, join, api_tls) = (common::Apis::free(), addr(), addr(), addr());
     let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
             "run",
             "--controller-child",
             "--api",
-            &api,
+            &api.customers,
+            "--platform-api",
+            &api.operators,
             "--control",
             &control,
             "--join",
@@ -1048,7 +1050,7 @@ fn a_void_controller_runs_no_store_and_no_api() {
     }
     std::thread::sleep(Duration::from_secs(2));
     assert!(child.try_wait().unwrap().is_none(), "torngatd run ended");
-    for a in [&api, &api_tls, &join] {
+    for a in [&api.customers, &api.operators, &api_tls, &join] {
         assert!(TcpStream::connect(a).is_err(), "{a} listens");
     }
     let store = torngat_store::lock(&common::ctl(d).join("store"));
@@ -1857,7 +1859,7 @@ fn show_prints_and_changes_nothing() {
 /// A recovered controller running: its API answers with the administrator key given.
 struct Running {
     child: std::process::Child,
-    api: String,
+    api: common::Apis,
     ca_pem: Vec<u8>,
 }
 
@@ -1871,13 +1873,15 @@ impl Running {
     /// `torngatd run` on `data`, once `GET /v1/version` answers 200 with [`KEY`] (60 s at most).
     fn start(data: &Path) -> Self {
         let addr = || free().to_string();
-        let (api, control, join, api_tls) = (addr(), addr(), addr(), addr());
+        let (api, control, join, api_tls) = (common::Apis::free(), addr(), addr(), addr());
         let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
             .args([
                 "run",
                 "--controller-child",
                 "--api",
-                &api,
+                &api.customers,
+                "--platform-api",
+                &api.operators,
                 "--control",
                 &control,
                 "--join",
@@ -1904,10 +1908,12 @@ impl Running {
         let request = "GET /v1/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
         let mut r = r;
         loop {
-            if let Ok(tcp) = TcpStream::connect(&r.api) {
+            if let Ok(tcp) = TcpStream::connect(&r.api.customers) {
                 let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
-                if common::over(tcp, &r.ca_pem, Some(&KEY.0), request.as_bytes())
+                let name = torngat_pki::API_NAME;
+                if common::over(tcp, name, &r.ca_pem, Some(&KEY.0), request.as_bytes())
                     .is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 "))
+                    && r.api.up()
                 {
                     return r;
                 }
@@ -1923,7 +1929,9 @@ impl Running {
 
     fn get(&self, path: &str) -> (u16, String) {
         let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-        let b = common::exchange(&self.api, &self.ca_pem, Some(&KEY.0), request.as_bytes());
+        let b = self
+            .api
+            .exchange(&self.ca_pem, Some(&KEY.0), request.as_bytes());
         let text = String::from_utf8_lossy(&b).into_owned();
         (text[9..12].parse().unwrap(), text)
     }
@@ -1933,9 +1941,10 @@ impl Running {
 /// endpoint's address.
 fn run_logged(data: &Path) -> (std::process::Child, Arc<std::sync::Mutex<String>>, String) {
     let addr = || free().to_string();
-    let (api, control, join, api_tls) = (addr(), addr(), addr(), addr());
+    let (api, control, join, api_tls) = (common::Apis::free(), addr(), addr(), addr());
     let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["run", "--controller-child", "--api", &api])
+        .args(["run", "--controller-child", "--api", &api.customers])
+        .args(["--platform-api", &api.operators])
         .args([
             "--control",
             &control,

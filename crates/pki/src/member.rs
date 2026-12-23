@@ -7,7 +7,8 @@
 //! |---|---|---|---|
 //! | peer ([`Ca::sign_peer`]) | `<node>.peer.torngat` | server and client authentication | the node's own key (its TPM key in production), the one of its node certificate |
 //! | controller ([`MemberServer::Controller`]) | `<node>.controller.torngat` | server authentication | a key of its own, from a CSR |
-//! | API ([`MemberServer::Api`]) | `api.torngat` | server authentication | a key of its own, from a CSR |
+//! | operators' API ([`MemberServer::Platform`]) | `platform.torngat` | server authentication | a
+//! key of its own, from a CSR |
 //!
 //! Each has exactly one DNS name, so every verifier checks an exact name: a node certificate
 //! (`<node>.node.torngat`, client authentication only) is never a member's, a file key never
@@ -42,7 +43,7 @@ use x509_parser::prelude::{GeneralName, X509Certificate};
 
 use crate::ca::{Ca, Issued, Validity, leaf_params, parse_csr, validity};
 use crate::tls::member_provider;
-use crate::{API_NAME, PkiError, digest_eq};
+use crate::{PLATFORM_NAME, PkiError, digest_eq};
 
 /// Lifetime of every member certificate (owner's decision). There is no revocation; the member
 /// asks again after two thirds of it, and the leader checks again that it is still a member. This
@@ -69,8 +70,10 @@ pub fn peer_dns_name(node: &Name) -> String {
 pub enum MemberServer {
     /// `<node>.controller.torngat`: the member's control and join endpoints.
     Controller,
-    /// `api.torngat`, the name every API server has, so that a client can use any member.
-    Api,
+    /// `platform.torngat`, the name of the operators' API on every member, so that an operator can
+    /// use any of them (#571). Never `api.torngat`: a member the leader signs for serves no
+    /// customers' API.
+    Platform,
 }
 
 impl MemberServer {
@@ -78,7 +81,7 @@ impl MemberServer {
     pub fn dns_name(self, node: &Name) -> String {
         match self {
             Self::Controller => format!("{node}{CONTROLLER_SAN_SUFFIX}"),
-            Self::Api => API_NAME.to_owned(),
+            Self::Platform => PLATFORM_NAME.to_owned(),
         }
     }
 }
@@ -184,11 +187,11 @@ fn peer_profile(cert_der: &[u8]) -> Result<Name, NotPeer> {
     Ok(name)
 }
 
-/// Whether `cert_der` has the API certificate's profile: exactly one subject alternative name, the
-/// DNS name `api.torngat` ([`API_NAME`]), server authentication and nothing else, not a CA. It does
-/// not check the chain, the key or the validity (#144 8c: what a member keeps and presents as its
-/// API's certificate).
-pub fn is_api_certificate(cert_der: &[u8]) -> bool {
+/// Whether `cert_der` has the profile of the operators' API's certificate: exactly one subject
+/// alternative name, the DNS name `platform.torngat` ([`PLATFORM_NAME`]), server authentication and
+/// nothing else, not a CA. It does not check the chain, the key or the validity (#144 8c: what a
+/// member keeps and presents on its operators' listeners).
+pub fn is_platform_certificate(cert_der: &[u8]) -> bool {
     let Ok((rest, cert)) = x509_parser::parse_x509_certificate(cert_der) else {
         return false;
     };
@@ -198,7 +201,7 @@ pub fn is_api_certificate(cert_der: &[u8]) -> bool {
     let Ok(Some(san)) = cert.subject_alternative_name() else {
         return false;
     };
-    if !matches!(san.value.general_names.as_slice(), [GeneralName::DNSName(dns)] if *dns == API_NAME)
+    if !matches!(san.value.general_names.as_slice(), [GeneralName::DNSName(dns)] if *dns == PLATFORM_NAME)
     {
         return false;
     }

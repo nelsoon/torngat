@@ -295,8 +295,9 @@ admin-key add`; read from the file, never printed). The controller must allow fi
 (`torngatd init --tpm optional --peer-address <address> --admin-key <fingerprint>`). Run it on machines other than
 the controller's, and raise the open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one connection.
 
-`--api` is an API address (`host:port`), repeated for each controller (`torngat member list`
-shows them). A call goes to the address that served the last one; where it cannot connect, or is
+`--api` is an address of the customers' API (`host:port`, port 8443), `--platform-api` one of the
+operators' (port 8444), each repeated for each controller (`torngat member list` shows them). A call
+is made to the side that has its path: it goes to the address that served the last one; where it cannot connect, or is
 answered with a redirect (that controller does not lead), it tries the next address given, never
 the redirect's target; a connection that takes more than 5 s (TCP, TLS) counts as one that could
 not be made. A call served that way is counted and timed as `api.<call>.moved`, apart
@@ -308,9 +309,9 @@ A call that takes more than 120 s in all is ended as `api.<call>.err.0` too, wit
 the next address (a backstop above the bounds per address). Any other answer ends the
 call where it was given: during an election a controller that knows no leader answers `503`,
 which is not tried elsewhere and shows as `api.<call>.err.503` until a leader is elected. With
-one `--api` that does not lead, every call fails with the redirect.
+one address that does not lead, every call fails with the redirect.
 
-1. `torngat-loadtest provision --api HOST:8443 --ca-file ca.pem --key-file admin.pem
+1. `torngat-loadtest provision --api HOST:8443 --platform-api HOST:8444 --ca-file ca.pem --key-file admin.pem
    --join HOST:7444 --prefix ld --count 2500 --dir nodes` joins the nodes `ld-00000` to
    `ld-02499` for real: a join token for each through the API, a new P-256 file key, the join
    protocol (16 at once, the join endpoint's limit). Keys and certificates stay in `nodes/`
@@ -319,8 +320,8 @@ one `--api` that does not lead, every call fails with the redirect.
    token: the API refuses a token for a node name in use until that node is removed, so use a
    fresh `--prefix` or remove those nodes first.
 2. `torngat-loadtest run --prefix ld --count 2500 --dir nodes --control HOST:7443 --api HOST:8443
-   --ca-file ca.pem --key-file admin.pem --project load/p1 --out run.jsonl
-   --phase-file phase` plays them (`--api` may be repeated, as above; `--api`, `--ca-file` and `--key-file` also give each node the role
+   --platform-api HOST:8444 --ca-file ca.pem --key-file admin.pem --project load/p1 --out run.jsonl
+   --phase-file phase` plays them (`--api` and `--platform-api` may be repeated, as above; they, `--ca-file` and `--key-file` also give each node the role
    `compute` through the API once it registers; without them the nodes have no role, a warning says so,
    and nothing is placed on them), as `torngat_agent::session` does: connect (TLS sessions resumed
    across reconnects), `Register` with an inventory of `--memory-mib` (640 GiB by default: ten
@@ -352,7 +353,7 @@ one `--api` that does not lead, every call fails with the redirect.
    ignored whole), `session.end_waits_for_report` (a stream that ended while a report pass was
    in flight: the session ends once that pass does, as the agent's). Unlike the agent, a fake node takes its stream from the leader only,
    never from a voter (`platform/settings/nodestreams`).
-3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --key-file admin.pem --project
+3. `torngat-loadtest api --api HOST:8443 --platform-api HOST:8444 --ca-file ca.pem --key-file admin.pem --project
    load/p1 create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the
    API, 32 at once, and the project `load/p1` and its organization first if there is none;
    `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and 2 in turn).
@@ -435,7 +436,7 @@ recovery run at a time: a `SIGHUP` while the last is still being timed is ignore
 until every instance has a node, and its `check.settled` time is the time to all placed; the
 checks of the phase (no instance twice, none left out) apply as always.
 
-At three controllers (#156, #157): give every controller's API with `--api` (repeated) and its
+At three controllers (#156, #157): give every controller's API with `--api` and `--platform-api` (repeated) and its
 control endpoint once with `--control`; the nodes find the others in their list. A controller
 restart: `--controller-pid-file` of the controller to restart, on the machine of the load tool,
 then `SIGHUP` as above; the nodes it served take the next controller of their list, or follow the

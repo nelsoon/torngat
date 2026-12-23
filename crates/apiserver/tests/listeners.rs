@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use torngat_apiserver::admin_keys::{AdminKey, AdminKeys};
 use torngat_apiserver::auth::{MAX_CHECKS_IN_FLIGHT, MAX_REFUSALS};
+use torngat_apiserver::routes::Side;
 use torngat_apiserver::{
     HEAD_TIMEOUT, Listener, MAX_HEAD, STOP_FIRST_REQUEST, serve_tls, serve_tls_until, testing,
 };
@@ -43,8 +44,8 @@ struct Server {
     _dir: tempfile::TempDir,
 }
 
-/// The API's `listener` over TLS with the API's certificate from a new cluster CA. Handshakes are
-/// done one at a time here (the daemon bounds them with the controller's TLS listener).
+/// The operators' API's `listener` over TLS with its certificate from a new cluster CA. Handshakes
+/// are done one at a time here (the daemon bounds them with the controller's TLS listener).
 async fn server(listener: Listener) -> Server {
     server_until(listener, None).await.0
 }
@@ -62,7 +63,7 @@ async fn server_until(
     let state = testing::state(&store, dir.path());
     let places = state.places.clone();
     let ca = Ca::generate().unwrap();
-    let api = ca.issue_server(ServerRole::Api).unwrap();
+    let api = ca.issue_server(ServerRole::Platform).unwrap();
     let config = testing::server_config(&api.chain_pem, &api.key_pem.unwrap());
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -73,10 +74,13 @@ async fn server_until(
         Some((tls, (l, a)))
     });
     let ended = match until {
-        None => tokio::spawn(serve_tls(incoming, state, listener)),
+        None => tokio::spawn(serve_tls(incoming, Side::Platform, state, listener)),
         Some((stop, grace)) => {
             let stop = async { stop.await.unwrap() };
-            tokio::spawn(serve_tls_until(incoming, state, listener, stop, grace))
+            let side = Side::Platform;
+            tokio::spawn(serve_tls_until(
+                incoming, side, state, listener, stop, grace,
+            ))
         }
     };
     let server = Server {
@@ -168,7 +172,10 @@ impl Server {
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
         let tcp = TcpStream::connect(self.addr).await.unwrap();
         tokio_rustls::TlsConnector::from(config)
-            .connect(ServerName::try_from(torngat_pki::API_NAME).unwrap(), tcp)
+            .connect(
+                ServerName::try_from(torngat_pki::PLATFORM_NAME).unwrap(),
+                tcp,
+            )
             .await
             .unwrap()
     }

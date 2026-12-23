@@ -29,8 +29,8 @@
 //! store/              replicated store, and its cluster uid (`cluster`) — members of the store only
 //! member/             peer.pem, a non-voting member's peer certificate — those members only
 //! instances/          workload runtime state
-//! tls/                controller.pem, api.pem (chains) and their keys — the serving program's
-//! uploads/            image uploads — the serving program's
+//! tls/                controller.pem, api.pem, platform-api.pem (chains) and their keys — the
+//! serving program's uploads/            image uploads — the serving program's
 //! ```
 
 use std::collections::BTreeMap;
@@ -71,13 +71,14 @@ mod serve_wipe;
 mod standby_api;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
-/// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and the API on the
-/// network (TLS).
+/// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and, on the network
+/// (TLS), the customers' API and the operators'.
 const CONTROL_PORT: u16 = 7443;
 const JOIN_PORT: u16 = torngat_members::JOIN_PORT;
 const API_TLS_PORT: u16 = 8443;
+const PLATFORM_TLS_PORT: u16 = torngat_members::PLATFORM_PORT;
 
-/// `run --api`: the API's loopback listener, which has no refusal limit; any other address is
+/// `run --api` and `--platform-api`: the API's loopback listeners, which have no refusal limit; any other address is
 /// refused.
 fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = s
@@ -95,7 +96,7 @@ fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
     if !addr.ip().is_loopback() {
         return Err(format!(
             "{addr} is not a loopback address: this listener has no limit on refused requests \
-             (use --api-tls for the network)"
+             (use --api-tls, or --platform-api-tls, for the network)"
         ));
     }
     Ok(addr)
@@ -107,8 +108,8 @@ fn api_tls_addr(flag: Option<SocketAddr>, control: SocketAddr) -> SocketAddr {
     flag.unwrap_or(SocketAddr::new(control.ip(), API_TLS_PORT))
 }
 
-/// What `run` logs when the API's network listener, at `api_tls`, is not where the other
-/// controllers send the administrator: the IP address of this controller's member record (its
+/// What `run` logs when the customers' API's network listener, at `api_tls`, is not where the other
+/// controllers send its callers: the IP address of this controller's member record (its
 /// peer address, `peer`) at port 8443 ([`torngat_members::api_address`]). `None` when it listens
 /// there, on every address of that address's family, or on every IPv6 address (which takes IPv4
 /// too only where the host binds dual stack, as Linux does by default: `net.ipv6.bindv6only=0`;
@@ -116,12 +117,48 @@ fn api_tls_addr(flag: Option<SocketAddr>, control: SocketAddr) -> SocketAddr {
 /// address (nobody sends anyone here).
 fn api_tls_warning(api_tls: SocketAddr, peer: Option<SocketAddr>) -> Option<String> {
     let want = torngat_members::api_address(peer?, torngat_members::API_PORT);
-    (!covers(api_tls, want)).then(|| {
+    off_the_leader_s_address("the customers' API", "--api-tls", api_tls, want)
+}
+
+/// [`api_tls_warning`] for the operators' network listener, when `--platform-api-tls` is given: by
+/// default it is where the others send an operator, at port 8444.
+fn platform_api_tls_warning(given: SocketAddr, peer: Option<SocketAddr>) -> Option<String> {
+    let want = platform_address(peer?);
+    off_the_leader_s_address("the operators' API", "--platform-api-tls", given, want)
+}
+
+/// The operators' API of the member whose peer listener is `peer`, on the network (Q573 a).
+fn platform_address(peer: SocketAddr) -> SocketAddr {
+    torngat_members::api_address(peer, PLATFORM_TLS_PORT)
+}
+
+fn off_the_leader_s_address(
+    api: &str,
+    flag: &str,
+    listen: SocketAddr,
+    want: SocketAddr,
+) -> Option<String> {
+    let port = want.port();
+    (!covers(listen, want)).then(|| {
         format!(
-            "the API's network listener (--api-tls {api_tls}) is not on {want}, where the other \
-             controllers send the administrator when this one leads: with several controllers, \
-             listen on this controller's peer address at port 8443 (--api-tls {want}), or \
+            "the network listener of {api} ({flag} {listen}) is not on {want}, where the other \
+             controllers send its callers when this one leads: with several controllers, \
+             listen on this controller's peer address at port {port} ({flag} {want}), or \
              requests sent on to it fail"
+        )
+    })
+}
+
+/// What `run` logs when the customers' API and the operators' API answer on one network address
+/// (Q573 a): `platform` is the operators' listener's.
+fn shared_address_warning(api_tls: SocketAddr, platform: SocketAddr) -> Option<String> {
+    let at = |a: SocketAddr| SocketAddr::new(a.ip(), 0);
+    let (customers, operators) = (at(api_tls), at(platform));
+    (covers(customers, operators) || covers(operators, customers)).then(|| {
+        format!(
+            "the customers' API ({api_tls}) and the operators' API ({platform}) answer on one \
+             network address: only their ports, names and keys keep them apart. On a machine with \
+             a management network, give each its own (--api-tls, --platform-api-tls)"
         )
     })
 }
@@ -404,8 +441,8 @@ enum Cmd {
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
         control: SocketAddr,
         /// Tests only, refused as root: the controller program runs as a child process of this
-        /// one, as its user, in the directory beside --data, with --api, --api-tls, --control and
-        /// --join below.
+        /// one, as its user, in the directory beside --data, with --api, --api-tls, --platform-api,
+        /// --platform-api-tls, --control and --join below.
         #[arg(long, hide = true)]
         controller_child: bool,
         /// Tests only, refused as root: the controller program is started and stopped by the
@@ -419,6 +456,12 @@ enum Cmd {
         /// With --controller-child only: the program's --api-tls.
         #[arg(long, value_name = "ADDR", requires = "controller_child", hide = true)]
         api_tls: Option<SocketAddr>,
+        /// With --controller-child only: the program's --platform-api.
+        #[arg(long, value_parser = parse_loopback, requires = "controller_child", hide = true)]
+        platform_api: Option<SocketAddr>,
+        /// With --controller-child only: the program's --platform-api-tls.
+        #[arg(long, value_name = "ADDR", requires = "controller_child", hide = true)]
+        platform_api_tls: Option<SocketAddr>,
         /// With --controller-child only: the program's --join.
         #[arg(long, requires = "controller_child", hide = true)]
         join: Option<SocketAddr>,
@@ -463,15 +506,26 @@ enum Cmd {
         /// Its state directory: its server keys and certificates, image uploads.
         #[arg(long, default_value = "/var/lib/torngat-controller-serve")]
         data: PathBuf,
-        /// The API's listener on this machine, with TLS: a loopback address only, with no limit
-        /// on refused requests.
+        /// The customers' API's listener on this machine (`/v1/orgs/...`), with TLS: a loopback
+        /// address only, with no limit on refused requests.
         #[arg(long, default_value = "127.0.0.1:8080", value_parser = parse_loopback)]
         api: SocketAddr,
-        /// The API's listener for clients on other machines, with TLS; it cannot be turned off.
+        /// The customers' API's listener for clients on other machines, with TLS; it cannot be
+        /// turned off.
         /// Default: the control endpoint's address, port 8443. Both listeners present
         /// `tls/api.pem`, from the cluster CA, for `api.torngat` (made at start if missing).
         #[arg(long, value_name = "ADDR")]
         api_tls: Option<SocketAddr>,
+        /// The operators' API's listener on this machine (`/v1/platform/...`), with TLS: a loopback
+        /// address only, with no limit on refused requests.
+        #[arg(long, default_value = "127.0.0.1:8081", value_parser = parse_loopback)]
+        platform_api: SocketAddr,
+        /// The operators' API's listener for operators on other machines, with TLS; it cannot be
+        /// turned off. Default: this member's peer address, port 8444. Both of its listeners
+        /// present `tls/platform-api.pem`, from the cluster CA, for `platform.torngat`. One that
+        /// cannot be opened is tried again every 30 s, and nothing else waits for it.
+        #[arg(long, value_name = "ADDR")]
+        platform_api_tls: Option<SocketAddr>,
         /// Control endpoint for agents.
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
         control: SocketAddr,
@@ -1887,12 +1941,10 @@ fn systemd_supervisor(
 /// given, the program's defaults for the rest.
 fn child_flags(
     control: SocketAddr,
-    api: Option<SocketAddr>,
-    api_tls: Option<SocketAddr>,
-    join: Option<SocketAddr>,
+    others: [(&str, Option<SocketAddr>); 5],
 ) -> Vec<std::ffi::OsString> {
     let mut flags = vec!["--control".into(), control.to_string().into()];
-    for (flag, addr) in [("--api", api), ("--api-tls", api_tls), ("--join", join)] {
+    for (flag, addr) in others {
         if let Some(a) = addr {
             flags.extend([flag.into(), a.to_string().into()]);
         }
@@ -1900,12 +1952,16 @@ fn child_flags(
     flags
 }
 
-/// Where the serving program listens ([`serve`]): on a member that does not run the controller's
-/// services, the API's two only (`api`, `api_tls`).
+/// Where the serving program listens ([`serve`]): the customers' API (`api`, `api_tls`), the
+/// operators' (`platform_api`, `platform_api_tls`; no network one given: this member's peer
+/// address, [`platform_address`]) and the nodes' endpoints; on a member that does not run the
+/// controller's services, the operators' two only.
 #[derive(Clone, Copy)]
 struct Addresses {
     api: SocketAddr,
     api_tls: SocketAddr,
+    platform_api: SocketAddr,
+    platform_api_tls: Option<SocketAddr>,
     control: SocketAddr,
     join: SocketAddr,
 }
@@ -3477,13 +3533,22 @@ async fn main_async() -> Res<()> {
             controller_external,
             api,
             api_tls,
+            platform_api,
+            platform_api_tls,
             join,
             fake_storage,
             fake_storage_gib,
         } => {
+            let listen = [
+                ("--api", api),
+                ("--api-tls", api_tls),
+                ("--platform-api", platform_api),
+                ("--platform-api-tls", platform_api_tls),
+                ("--join", join),
+            ];
             let driver = storage_drivers(fake_storage, fake_storage_gib);
             let child = match (controller_child, controller_external) {
-                (true, _) => Some(Some(child_flags(control, api, api_tls, join))),
+                (true, _) => Some(Some(child_flags(control, listen))),
                 (false, true) => Some(None),
                 (false, false) => None,
             };
@@ -3509,6 +3574,8 @@ async fn main_async() -> Res<()> {
             data,
             api,
             api_tls,
+            platform_api,
+            platform_api_tls,
             control,
             join,
             with_parent,
@@ -3517,6 +3584,8 @@ async fn main_async() -> Res<()> {
             let at = Addresses {
                 api,
                 api_tls: api_tls_addr(api_tls, control),
+                platform_api,
+                platform_api_tls,
                 control,
                 join,
             };
@@ -4681,7 +4750,7 @@ mod tests {
     }
 
     /// `torngatd serve` has no flag that serves the API without TLS: its flags are these, the
-    /// addresses of two listeners among them, both with TLS. A flag added is looked at here.
+    /// addresses of four listeners among them, all with TLS. A flag added is looked at here.
     #[test]
     fn serve_has_no_flag_for_an_api_without_tls() {
         let cli = <Cli as clap::CommandFactory>::command();
@@ -4691,6 +4760,8 @@ mod tests {
             "data",
             "api",
             "api_tls",
+            "platform_api",
+            "platform_api_tls",
             "control",
             "join",
             "with_parent",
@@ -4730,6 +4801,62 @@ mod tests {
         assert!(api_tls_warning(addr("0.0.0.0:8443"), v6).is_some());
         // No record with an address: nobody is sent here.
         assert_eq!(api_tls_warning(addr("127.0.0.1:9443"), None), None);
+        // The operators' (#571), at its own port.
+        assert_eq!(
+            platform_api_tls_warning(addr("192.0.2.10:8444"), peer),
+            None
+        );
+        for bad in ["192.0.2.10:8443", "192.0.2.11:8444"] {
+            let w = platform_api_tls_warning(addr(bad), peer).unwrap();
+            assert!(w.contains(bad) && w.contains("192.0.2.10:8444"), "{w}");
+        }
+        assert_eq!(platform_api_tls_warning(addr("127.0.0.1:1"), None), None);
+    }
+
+    /// #571, Q573 a: `serve` says at its start when customers and operators reach it on one network
+    /// address, which the defaults do; not when each has its own.
+    #[test]
+    fn a_network_address_shared_by_customers_and_operators_is_warned_about() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let shared = |api, platform| shared_address_warning(addr(api), addr(platform)).is_some();
+        assert!(shared("0.0.0.0:8443", "192.0.2.10:8444"));
+        assert!(shared("[::]:8443", "192.0.2.10:8444"));
+        assert!(shared("192.0.2.10:8443", "192.0.2.10:8444"));
+        assert!(shared("192.0.2.10:8443", "0.0.0.0:8444"));
+        assert!(!shared("198.51.100.7:8443", "192.0.2.10:8444"));
+        assert!(!shared("0.0.0.0:8443", "[fd00::1]:8444"));
+        // The operators' network address, where none is given: the peer address at 8444.
+        assert_eq!(
+            platform_address(addr("[fd00::1]:7445")),
+            addr("[fd00::1]:8444")
+        );
+    }
+
+    /// #571: the operators' loopback listener is one, whatever is given for it, as the customers'.
+    #[test]
+    fn the_operators_loopback_flag_takes_a_loopback_address_only() {
+        let given = |args: &[&str]| {
+            let args = ["torngatd", "serve"].iter().chain(args);
+            match Cli::try_parse_from(args).map_err(|e| e.to_string())?.cmd {
+                Cmd::Serve {
+                    platform_api,
+                    platform_api_tls,
+                    ..
+                } => Ok::<_, String>((platform_api, platform_api_tls)),
+                _ => unreachable!(),
+            }
+        };
+        let lo = "127.0.0.1:8081".parse().unwrap();
+        assert_eq!(given(&[]), Ok((lo, None)));
+        let network = Some("192.0.2.10:8444".parse().unwrap());
+        assert_eq!(
+            given(&["--platform-api-tls", "192.0.2.10:8444"]),
+            Ok((lo, network))
+        );
+        for bad in ["192.0.2.10:8081", "0.0.0.0:8081", "[::ffff:127.0.0.1]:8081"] {
+            assert!(given(&["--platform-api", bad]).is_err(), "{bad}");
+        }
+        assert!(given(&["--platform-api-tls", "off"]).is_err());
     }
 
     /// Case 19 (PR 8b): `run` warns when the join endpoint does not take the address the other
@@ -5492,11 +5619,11 @@ mod tests {
         );
     }
 
-    /// #144 Q364 c: a controller asks its two server certificates through `Server.Certificate` on
-    /// the controller's own handle (`ctl.seam`, which `with_ca` gave the operations), at load and
-    /// at the hourly check, and gives neither load the CA. Since #144 S2-6e the serving program
-    /// does, on its client's handle, with the CA's certificate `Describe` gave. A scan of the
-    /// source, so a signal (the certificates themselves: `certs.rs`'s tests).
+    /// #144 Q364 c, #571: a controller asks its three server certificates through
+    /// `Server.Certificate` on the controller's own handle (`ctl.seam`, which `with_ca` gave the
+    /// operations), at load and at the hourly check, and gives neither load the CA. Since #144
+    /// S2-6e the serving program does, on its client's handle, with the CA's certificate `Describe`
+    /// gave. A scan of the source, so a signal (the certificates themselves: `certs.rs`'s tests).
     #[test]
     fn start_services_asks_its_server_certificates_on_the_controller_s_handle() {
         let code = serve_code();
@@ -5509,10 +5636,12 @@ mod tests {
                 "certs::ServerCert::load_or_issue(&tls, ServerRole::Controller, &asker, now).await?",
             ),
             at("certs::ServerCert::load_or_issue(&tls, ServerRole::Api, &asker, now).await?"),
+            at("certs::ServerCert::load_or_issue(&tls, ServerRole::Platform, &asker, now).await?"),
         ];
         assert!(loads.iter().all(|l| asker < *l));
-        assert_eq!(services.matches("load_or_issue(").count(), 2);
-        // S6-N3: it says that it serves only with both pairs loaded and its listeners open.
+        assert_eq!(services.matches("load_or_issue(").count(), 3);
+        // S6-N3: it says that it serves only with its pairs loaded and its listeners open (the
+        // operators' are kept up beside: one that cannot open holds nothing back).
         let says = at("client.report_serving(");
         for opened in [
             at("api_listeners((at.api, at.api_tls),"),

@@ -1,11 +1,12 @@
 //! The serving program (#144 S2-6e): `torngatd serve`, run by `torngat-controller-serve.service`
 //! as the user `torngat-serving`, never as root. It is what clients and nodes reach of a
-//! controller: the API's two listeners, the control endpoint and the join endpoint (and, for the
-//! scheduling program on its node, the liveness stream's local socket). It holds the
-//! private keys of its two server certificates and image uploads, in a directory of its own, and
-//! reaches the store, and the operations that need the cluster's keys, only through its controller
-//! program's sockets (`crate::seam_sockets`, `torngat_seam::client`), which check each call. It
-//! holds no store file, no Raft state and neither of the cluster's two private keys.
+//! controller: the customers' and the operators' API, two listeners each, the control endpoint and
+//! the join endpoint (and, for the scheduling program on its node, the liveness stream's local
+//! socket). It holds the private keys of its three server certificates and image uploads, in a
+//! directory of its own, and reaches the store, and the operations that need the cluster's keys,
+//! only through its controller program's sockets (`crate::seam_sockets`, `torngat_seam::client`),
+//! which check each call. It holds no store file, no Raft state and neither of the cluster's two
+//! private keys.
 //!
 //! - **It lives as long as one run of its controller program** (owner's decision Q519 a). Until
 //!   that program answered its first `Describe` it opens nothing but its directory's lock: no
@@ -13,11 +14,13 @@
 //!   fault of its client ([`torngat_seam::client::Fault`]: another run, another store, another release, nobody
 //!   listening), and when any of its tasks ends: never half alive. A stall of the same run (a
 //!   connection cut and made again) does not end it.
-//! - **In mode services** ([`services`]): its two server certificates, asked through
+//! - **In mode services** ([`services`]): its three server certificates, asked through
 //!   `Server.Certificate` for keys it makes and keeps ([`crate::certs`]); the clean-up of
-//!   uploads; the four TCP listeners; the boot proof's relay over its links; then it says that it
-//!   serves (`Serving.State`), on which its controller program opens the desk of the keys and
-//!   reports that this node runs the controller's services (Q521 a).
+//!   uploads; the customers' API's two TCP listeners, the control and the join endpoint; the
+//!   operators' API's two, kept up beside them (#571, [`standby_api::serve`]); the boot proof's
+//!   relay over its links; then it says that it serves (`Serving.State`), on which its controller
+//!   program opens the desk of the keys and reports that this node runs the controller's services
+//!   (Q521 a).
 //! - **No scheduling loop runs here**: the leader's passes are the scheduling program's
 //!   ([`crate::schedule`], #144 S2-8c).
 //! - **The liveness stream** (#144 S2-8b, [`torngat_seam::heard::Server`]) is served to that
@@ -27,8 +30,8 @@
 //!   start that cannot bind it fails, and once it ends the program ends. What the scheduling
 //!   program says of its scheduler, or that there is none, is shown by the API
 //!   ([`show_scheduler`]).
-//! - **In mode no services** ([`without_services`]): the API of a member without the controller's
-//!   services ([`crate::standby_api`]), nothing else.
+//! - **In mode no services** ([`without_services`]): the operators' API of a member without the
+//!   controller's services ([`crate::standby_api`]), nothing else: no customers' listener.
 //!
 //! What it knows of the members comes from their records, read behind the leader
 //! ([`Members`]).
@@ -42,6 +45,7 @@ use tokio::task::JoinSet;
 use torngat_api::node::{SchedulerRunState, SchedulerStatus};
 use torngat_apiserver::load::Loads;
 use torngat_apiserver::places::Places;
+use torngat_apiserver::routes::Side;
 use torngat_apiserver::{AppState, Listener, Runs, ServeError, serve_tls_until};
 use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop};
 use torngat_members::leader::{Current, Leader, Leading};
@@ -77,7 +81,7 @@ const SHOW_EVERY: Duration = Duration::from_millis(500);
 /// How often the log says again that the leader has no scheduling program.
 const NOT_RUNNING_SAID_EVERY: Duration = Duration::from_secs(60);
 
-/// The API's key and chain, and the control and join endpoints', in its directory.
+/// The keys and chains of its server certificates ([`certs::files`]), in its directory.
 pub(crate) const TLS_DIR: &str = "tls";
 /// Image uploads, until their node has them.
 pub(crate) const UPLOADS_DIR: &str = "uploads";
@@ -158,7 +162,7 @@ pub(crate) async fn start(a: Args) -> Res<Running> {
         Mode::Services => services(&a, client).await?,
         Mode::NoServices => without_services(&a.data, a.at, client)?,
     };
-    tracing::info!(?mode, api = %a.at.api, api_tls = %a.at.api_tls, "torngatd serving");
+    tracing::info!(?mode, "torngatd serving");
     Ok(running)
 }
 
@@ -242,13 +246,20 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     // has no plain HTTP to fall back to.
     let now = time::OffsetDateTime::now_utc();
     let asker = certs::Asker::on_handle(seam.clone(), ca_der.clone());
-    for role in [ServerRole::Controller, ServerRole::Api] {
+    for role in [
+        ServerRole::Controller,
+        ServerRole::Api,
+        ServerRole::Platform,
+    ] {
         certs::finish(&tls, role, &asker, now).await?;
     }
     let cert = certs::ServerCert::load_or_issue(&tls, ServerRole::Controller, &asker, now).await?;
     let slot = cert.slot()?;
     let api_cert = certs::ServerCert::load_or_issue(&tls, ServerRole::Api, &asker, now).await?;
     let api_slot = api_cert.slot()?;
+    let platform_cert =
+        certs::ServerCert::load_or_issue(&tls, ServerRole::Platform, &asker, now).await?;
+    let platform_slot = platform_cert.slot()?;
 
     // What the API shows of the scheduler, written by `show_scheduler` alone.
     let shown = SchedulerStatusHandle::default();
@@ -268,6 +279,12 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         places: places.clone(),
         loads: Loads::default(),
     };
+    // The operators' side: the same handle, its own bounds.
+    let operators = AppState {
+        places: Places::operators(),
+        loads: Loads::default(),
+        ..state.clone()
+    };
     let (stop, stopped) = Stop::new();
     let api = api_listeners((at.api, at.api_tls), &api_slot, &state, &stopped)?;
     let control = torngat_controller::tls::listen(at.control, torngat_controller::CONTROL_BACKLOG)?;
@@ -280,6 +297,23 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
     listeners.spawn(async move { format!("API stopped: {:?}", api.await) });
+    let platform_at = operators_at(at, &members, &client);
+    if let Some(warning) =
+        (platform_at.network)().and_then(|p| crate::shared_address_warning(at.api_tls, p))
+    {
+        tracing::warn!("{warning}");
+    }
+    let operators_places = operators.places.clone();
+    let kept = standby_api::serve(
+        platform_at,
+        operators,
+        platform_slot.clone(),
+        stopped.clone(),
+    );
+    listeners.spawn(async move {
+        kept.await;
+        "operators' API stopped".into()
+    });
     let endpoint = torngat_controller::serve(
         serving.clone(),
         control,
@@ -320,16 +354,18 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER).await
     });
 
-    tasks.spawn(async move {
-        places.log_every_minute().await;
-        "the log of the API's requests at once stopped".into()
-    });
+    for places in [places, operators_places] {
+        tasks.spawn(async move {
+            places.log_every_minute().await;
+            "the log of the API's requests at once stopped".into()
+        });
+    }
     tasks.spawn(fault(client.clone()));
     tasks.spawn(follow(client.clone(), serving.current.clone(), members));
     let renewer = certs::Renewer {
         cert,
         slot,
-        api: (api_cert, api_slot),
+        apis: [(api_cert, api_slot), (platform_cert, platform_slot)],
         dir: tls,
         asker,
     };
@@ -359,7 +395,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         })
         .await
     });
-    // Only now, with the four TCP listeners open.
+    // Only now, with the customers' and the nodes' TCP listeners open.
     let (serves, said) = tokio::sync::watch::channel(true);
     tasks.spawn(async move {
         let _serves = serves;
@@ -392,7 +428,28 @@ async fn uploads(data: &Path) -> Res<torngat_uploads::Uploads> {
     Ok(uploads)
 }
 
-/// Mode no services: the API of a member that does not run the controller's services
+/// Where this member's operators' API listens (#571): on the network at `--platform-api-tls`, else
+/// at this member's peer address, port 8444, from its record as this program last read it behind
+/// the leader, else as its controller program gave it (`Describe`), which needs no leader.
+fn operators_at(at: Addresses, members: &Members, client: &Client) -> At {
+    let (members, client) = (members.clone(), client.clone());
+    let peer = move || {
+        members
+            .own_address(&client)
+            .or_else(|| client.peer_address())
+    };
+    let given = at.platform_api_tls;
+    if let Some(warning) = given.and_then(|g| crate::platform_api_tls_warning(g, peer())) {
+        tracing::warn!("{warning}");
+    }
+    At {
+        loopback: at.platform_api,
+        network: Arc::new(move || given.or_else(|| peer().map(crate::platform_address))),
+        retry: LISTEN_RETRY,
+    }
+}
+
+/// Mode no services: the operators' API of a member that does not run the controller's services
 /// ([`crate::standby_api`]), which sends the administrator to the leader. It opens neither the
 /// control nor the join endpoint and never says that it serves.
 fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> {
@@ -420,7 +477,7 @@ fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> 
         current: current.clone(),
         runs: Runs::NoServices,
         // It serves its version alone, which takes no place.
-        places: Places::default(),
+        places: Places::operators(),
         loads: Loads::default(),
         // No scheduler runs on a standby: `status.scheduler` is never shown here.
         scheduler: SchedulerStatusHandle::default(),
@@ -436,23 +493,19 @@ fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> 
         ask: Arc::new(move |csr| {
             let seam = seam.clone();
             Box::pin(async move {
-                let answer = seam.server_certificate(ServerRole::Api, csr).await;
+                let answer = seam.server_certificate(ServerRole::Platform, csr).await;
                 answer.map(|c| c.chain_pem).map_err(Failure::from)
             })
         }),
         learns: Arc::new(move || known.learns(id)),
         slot,
     };
-    let at = At {
-        loopback: at.api,
-        network: at.api_tls,
-        retry: LISTEN_RETRY,
-    };
+    let at = operators_at(at, &members, &client);
     let (stop, stopped) = Stop::new();
     let mut listeners = JoinSet::new();
     listeners.spawn(async move {
-        standby_api::serve(at, state, held, stopped).await;
-        "API stopped".into()
+        standby_api::serve_once_held(at, state, held, stopped).await;
+        "operators' API stopped".into()
     });
     let mut tasks = JoinSet::new();
     tasks.spawn(fault(client.clone()));
@@ -709,25 +762,29 @@ impl Members {
     }
 }
 
-/// The API's two listeners, opened now at `loopback` and `network`, presenting `slot`, and the
-/// router of `state` served on both once the future it gives runs: an error when one of them ends,
-/// `Ok` after `stop`, once the requests under way are answered or `STOP_GRACE` later.
+/// The customers' API's two listeners, opened now at `loopback` and `network`, presenting `slot`,
+/// and the router of `state` served on both once the future it gives runs: an error when one of
+/// them ends, `Ok` after `stop`, once the requests under way are answered or `STOP_GRACE` later.
 pub(crate) fn api_listeners(
     (loopback, network): (SocketAddr, SocketAddr),
     slot: &Arc<CertSlot>,
     state: &AppState,
     stop: &Stop,
 ) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
-    let open = |addr, which| api_listener(addr, slot.clone(), state.clone(), which, stop.clone());
+    let open = |addr, which| {
+        let (slot, state) = (slot.clone(), state.clone());
+        api_listener(addr, Side::Tenant, slot, state, which, stop.clone())
+    };
     let local = open(loopback, Listener::Loopback)?;
     let network = open(network, Listener::Network)?;
     Ok(async move { tokio::try_join!(local, network).map(drop) })
 }
 
-/// One of the two: each with handshakes and connections of its own, so that a flood on the
-/// network one does not hold back the loopback one.
-fn api_listener(
+/// One listener of a side of the API: each with handshakes and connections of its own, so that a
+/// flood on the network one does not hold back the loopback one, nor one side the other.
+pub(crate) fn api_listener(
     addr: SocketAddr,
+    side: Side,
     slot: Arc<CertSlot>,
     state: AppState,
     which: Listener,
@@ -738,7 +795,7 @@ fn api_listener(
     let conns = torngat_controller::tls::api_incoming(l, slot, stop.clone())?;
     Ok(async move {
         let over = stop.clone().handshakes_over();
-        let served = serve_tls_until(conns, state, which, over, STOP_GRACE);
+        let served = serve_tls_until(conns, side, state, which, over, STOP_GRACE);
         match stop.clone().bound(served).await {
             // Its connections end with the stop, once its last handshake did.
             Err(ServeError::Stopped) if stop.is_requested() => Ok(()),
@@ -857,7 +914,9 @@ mod tests {
         for once in [
             "let places = Places::default();",
             "places: places.clone(),",
-            "tasks.spawn(async move \u{7b}\n        places.log_every_minute().await;",
+            "places: Places::operators(),\n        loads: Loads::default(),\n        ..state",
+            "let operators_places = operators.places.clone();",
+            "for places in [places, operators_places] \u{7b}\n        tasks.spawn(async move \u{7b}\n            places.log_every_minute().await;",
         ] {
             assert_eq!(code.matches(once).count(), 1, "{once}");
         }

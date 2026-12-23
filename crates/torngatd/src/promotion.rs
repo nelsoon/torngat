@@ -19,7 +19,9 @@ use time::OffsetDateTime;
 use torngat_store::NodeId;
 use zeroize::Zeroizing;
 
-use crate::Res;
+use torngat_pki::ServerRole;
+
+use crate::{Res, certs};
 
 /// The wait after an attempt that failed: then doubled, up to [`LONGEST_WAIT`].
 pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -185,8 +187,8 @@ pub(crate) fn remove_leader_issued(data: &Path) -> Res<Vec<PathBuf>> {
     for file in [
         CERT_CHAIN,
         CERT_KEY,
-        crate::standby_api::CHAIN,
-        crate::standby_api::KEY,
+        certs::files(ServerRole::Api).0,
+        certs::files(ServerRole::Api).1,
     ] {
         let p = dir.join(file);
         if crate::remove_if_any(&p)? {
@@ -372,13 +374,13 @@ mod tests {
     /// call.
     #[test]
     fn the_leader_issued_api_certificate_goes_once_the_node_signs_its_own() {
-        use crate::standby_api::{CHAIN, KEY};
+        let (chain, key) = certs::files(ServerRole::Api);
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
         crate::private_dir(&d.join("member")).unwrap();
         let member = |f: &str| d.join("member").join(f);
         let controller = [member(CERT_CHAIN), member(CERT_KEY)];
-        let api = [member(CHAIN), member(KEY)];
+        let api = [member(chain), member(key)];
         for p in controller.iter().chain(&api) {
             std::fs::write(p, "leader-issued").unwrap();
         }

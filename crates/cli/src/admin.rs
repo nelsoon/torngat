@@ -113,7 +113,7 @@ pub(crate) async fn replace_admin_key(
     let ca_file = ca_file(cli);
     // 1. Added, with the old key, unless an earlier run did it. Known afterwards: whether the
     // new key is listed, and under which name (`None`: the old key is refused, not known).
-    let c = Client::with_key(&cli.api, old_key, &ca_file)?;
+    let c = Client::with_key(cli.apis(), old_key, &ca_file)?;
     let listed_as = match admin_keys(&c).await {
         Ok(keys) => {
             match keys.into_iter().find(|k| k.fingerprint == new) {
@@ -154,7 +154,7 @@ pub(crate) async fn replace_admin_key(
     // 2. One call with the new key: the new file works. A controller other than the one that
     // added it may refuse it for up to a second (its list of refused keys is that old at most):
     // once refused, it is tried once more.
-    let c = Client::with_key(&cli.api, new_key, &ca_file)?;
+    let c = Client::with_key(cli.apis(), new_key, &ca_file)?;
     let keys = match admin_keys(&c).await {
         Err(e) if e.status == 401 => {
             tokio::time::sleep(NEW_KEY_WAIT).await;
@@ -208,18 +208,13 @@ pub(crate) fn admin_keys_rows(keys: &[AdminKeyEntry]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// `sha256:<64 lowercase hex>`, as [`torngat_pki::CaHash`] is shown.
-pub(crate) fn parse_fingerprint(text: &str) -> Option<torngat_pki::CaHash> {
-    let hex = text.strip_prefix("sha256:")?;
-    torngat_pki::unhex::<32>(hex).map(torngat_pki::CaHash)
-}
-
-/// `trust`: the CA certificate of the chain the API at the first of `apis` that presents it
-/// presents, written to `out` only if its SHA-256 is `fingerprint`. A file `out` that holds
-/// something else (another cluster's CA, or what cannot be read as one certificate) is replaced
-/// only with `force`; checked before the API is called, and again before the file is replaced.
+/// `trust`: the CA certificate of the chain the API at the first of `api`, then `platform_api`,
+/// that presents it presents, written to `out` only if its SHA-256 is `fingerprint`. A file `out`
+/// that holds something else (another cluster's CA, or what cannot be read as one certificate) is
+/// replaced only with `force`; checked before the API is called, and again before the file is
+/// replaced.
 pub(crate) async fn trust(
-    apis: &[String],
+    (api, platform_api): http::Given<'_>,
     fingerprint: &str,
     out: &FileArg,
     force: bool,
@@ -249,7 +244,18 @@ pub(crate) async fn trust(
         }
     };
     check()?;
-    let ca = http::fetch_ca(apis, &want).await?;
+    let mut failed = Vec::new();
+    let mut found = None;
+    for api in api.iter().chain(platform_api) {
+        match http::fetch_ca(api, &want).await {
+            Ok(ca) => {
+                found = Some(ca);
+                break;
+            }
+            Err(e) => failed.push(e),
+        }
+    }
+    let ca = found.ok_or_else(|| failed.join("; "))?;
     check()?;
     let pem = torngat_pki::cert_pem(&ca);
     let tmp = out.with_path(out.path().with_extension("pem.new"));
