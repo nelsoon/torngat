@@ -37,6 +37,7 @@ mod creates;
 mod crud;
 mod error;
 mod handlers;
+mod identity_providers;
 mod images;
 mod join_tokens;
 mod members;
