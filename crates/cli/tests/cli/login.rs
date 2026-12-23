@@ -225,6 +225,24 @@ impl Signed {
     }
 }
 
+/// The options that repeat what `file` names, so that nobody is asked.
+fn repeats(file: &Value) -> Vec<&str> {
+    let options = [
+        ("--ca-fingerprint", "ca_fingerprint"),
+        ("--issuer", "issuer"),
+        ("--organization", "organization"),
+    ];
+    let options = options.map(|(option, field)| [option, file[field].as_str().unwrap()]);
+    options.concat()
+}
+
+/// Free ports, held, from about `first`: below those that the system gives out by itself.
+fn free_ports(first: u16) -> impl Iterator<Item = (u16, std::net::TcpListener)> {
+    let first = first + u16::try_from(std::process::id() % 2_000).unwrap();
+    let listen = |port| std::net::TcpListener::bind(("127.0.0.1", port)).ok();
+    (first..).filter_map(move |port| listen(port).map(|held| (port, held)))
+}
+
 fn form_field(form: &str, name: &str) -> Option<String> {
     let mut fields = form.split('&').map(|f| f.split_once('=').unwrap());
     fields.find(|(n, _)| *n == name).map(|(_, v)| v.to_owned())
@@ -464,10 +482,7 @@ async fn an_answer_without_the_issuer_is_refused_when_the_provider_always_gives_
 #[tokio::test(flavor = "multi_thread")]
 async fn the_browser_comes_back_to_the_first_port_given_that_is_free() {
     let s = Signed::unsigned().await;
-    // Below the ports that the system gives out by itself.
-    let first = 26_000 + u16::try_from(std::process::id() % 5_000).unwrap();
-    let listen = |port| std::net::TcpListener::bind(("127.0.0.1", port)).ok();
-    let mut free = (first..).filter_map(|port| listen(port).map(|held| (port, held)));
+    let mut free = free_ports(26_000);
     let ((held, _socket), (other, socket)) = (free.next().unwrap(), free.next().unwrap());
     drop(socket);
     let (held, other) = (held.to_string(), other.to_string());
@@ -738,8 +753,19 @@ async fn the_api_is_only_connected_to_before_the_browser() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_file_is_confirmed_by_the_person() {
     let s = Signed::unsigned().await;
-    let file = s.login_file();
+    // Where the file sends to: a connection made meanwhile waits here to be accepted.
+    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (api, idp) = (listen(), listen());
+    let address = |l: &std::net::TcpListener| format!("https://{}", l.local_addr().unwrap());
+    let mut file = s.login_file();
+    file["apis"] = json!([address(&api)]);
+    file["issuer"] = json!(address(&idp));
     let said = s.answered(&file, "no");
+    for listener in [&api, &idp] {
+        listener.set_nonblocking(true).unwrap();
+        let none = listener.accept().unwrap_err();
+        assert_eq!(none.kind(), std::io::ErrorKind::WouldBlock);
+    }
     for shown in [
         "apis",
         "ca_fingerprint",
@@ -752,21 +778,27 @@ async fn a_login_file_is_confirmed_by_the_person() {
         assert!(said.contains(&format!("  {value}\r\n")), "{shown}: {said}");
     }
     assert!(said.contains("gave you another way"), "{said}");
+    assert!(said.contains("must be your own"), "{said}");
     assert!(said.contains("nothing was contacted"), "{said}");
     assert!(!s.default_ca().exists() && !said.contains("Sign in to"));
 
-    let said = s.answered(&file, "yes");
+    // With a yes the same address is connected to.
+    api.set_nonblocking(false).unwrap();
+    let connected = std::thread::spawn(move || api.accept().is_ok());
+    s.answered(&file, "yes");
+    assert!(connected.join().unwrap());
+
+    let said = s.answered(&s.login_file(), "yes");
     assert!(said.contains("Sign in to acme"), "{said}");
     assert!(s.default_ca().exists());
 }
 
-/// Without a terminal: the person repeats the fingerprint and the issuer. After that the session
+/// Without a terminal: the person repeats the fingerprint, the issuer and the organization. After that the session
 /// knows the API's address, and the same file is asked about no more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_file_is_repeated_or_known_where_nobody_can_be_asked() {
     let s = Signed::unsigned().await;
     let file = s.login_file();
-    let (ca, issuer) = (file["ca_fingerprint"].as_str().unwrap(), s.issuer());
     let refused = async |file: &Value, more: &[&str], why: &str| {
         let o = checked_output(output(s.file_command(file, more)).await);
         assert_eq!(o.code, 1);
@@ -780,9 +812,17 @@ async fn a_login_file_is_repeated_or_known_where_nobody_can_be_asked() {
     };
     let unasked = "without a terminal";
     refused(&file, &[], unasked).await;
-    refused(&file, &["--ca-fingerprint", ca], unasked).await;
-    refused(&file, &["--issuer", &issuer], unasked).await;
-    let both = ["--ca-fingerprint", ca, "--issuer", &issuer];
+    let all = repeats(&file);
+    for left_out in [0, 2, 4] {
+        let mut some = all.clone();
+        some.drain(left_out..left_out + 2);
+        refused(&file, &some, unasked).await;
+    }
+    // The person's own cluster and provider, recorded by somebody else in their organization.
+    let mut forged = file.clone();
+    forged["organization"] = json!("other");
+    refused(&forged, &all[..4], unasked).await;
+    refused(&forged, &all, "not what the login file says").await;
     let other = format!("sha256:{}", "0".repeat(64));
     for (option, value) in [
         ("--api", "https://127.0.0.1:1"),
@@ -791,16 +831,21 @@ async fn a_login_file_is_repeated_or_known_where_nobody_can_be_asked() {
         ("--ca-fingerprint", &other),
         ("--issuer", "https://other.test"),
     ] {
-        let mut more = both.to_vec();
+        let mut more = all.clone();
         match more.iter().position(|o| *o == option) {
             Some(at) => more[at + 1] = value,
             None => more.extend([option, value]),
         }
         refused(&file, &more, "not what the login file says").await;
     }
+    let mut cmd = s.file_command(&file, &all);
+    cmd.env("TORNGAT_API", "https://127.0.0.1:1");
+    let o = checked_output(output(cmd).await);
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("unset TORNGAT_API"), "{}", o.stderr);
     assert!(!s.default_ca().exists());
 
-    let l = s.begin(s.file_command(&file, &both));
+    let l = s.begin(s.file_command(&file, &all));
     assert!(l.authority().starts_with("localhost:"));
     assert_eq!(l.asked("scope"), "openid offline_access");
     s.signs_in(&l, &json!({}));
@@ -833,9 +878,7 @@ async fn a_login_file_cannot_replace_the_ca() {
     let other = torngat_pki::Ca::generate().unwrap();
     std::fs::write(s.default_ca(), other.cert_pem()).unwrap();
     let file = s.login_file();
-    let ca = file["ca_fingerprint"].as_str().unwrap();
-    let issuer = s.issuer();
-    for more in [&[][..], &["--ca-fingerprint", ca, "--issuer", &issuer]] {
+    for more in [&[][..], &repeats(&file)] {
         let o = checked_output(output(s.file_command(&file, more)).await);
         assert_eq!(o.code, 1);
         assert!(o.stderr.contains("never replaces it"), "{}", o.stderr);
@@ -843,4 +886,54 @@ async fn a_login_file_cannot_replace_the_ca() {
     }
     let held = std::fs::read_to_string(s.default_ca()).unwrap();
     assert_eq!(held, other.cert_pem());
+}
+
+/// None was held: what the API presents is another certificate than the file names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ca_that_is_not_the_login_file_s_is_not_kept() {
+    let s = Signed::unsigned().await;
+    let mut file = s.login_file();
+    file["ca_fingerprint"] = json!(format!("sha256:{}", "0".repeat(64)));
+    let o = checked_output(output(s.file_command(&file, &repeats(&file))).await);
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("nothing was written"), "{}", o.stderr);
+    assert!(!s.default_ca().exists());
+    s.keeps_nothing();
+}
+
+/// `--scope` adds to the file's; the redirect options go before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn options_add_to_a_login_file_or_go_before_it() {
+    let s = Signed::unsigned().await;
+    let mut free = free_ports(29_000);
+    let ((of_file, a), (given, b)) = (free.next().unwrap(), free.next().unwrap());
+    drop((a, b));
+    let mut file = s.login_file();
+    file["scopes"] = json!(["profile", "groups"]);
+    file["redirect_ports"] = json!([of_file]);
+    let all = repeats(&file);
+    let port = given.to_string();
+    let options = "--scope offline_access --scope profile --redirect-host 127.0.0.1";
+    let options: Vec<_> = options
+        .split(' ')
+        .chain(["--redirect-port", &port])
+        .collect();
+    for (more, scopes, authority) in [
+        (
+            &[][..],
+            "openid profile groups",
+            format!("localhost:{of_file}"),
+        ),
+        (
+            &options,
+            "openid profile groups offline_access",
+            format!("127.0.0.1:{given}"),
+        ),
+    ] {
+        let l = s.begin(s.file_command(&file, &[&all, more].concat()));
+        assert_eq!(l.asked("scope"), scopes);
+        assert_eq!(l.authority(), authority);
+        l.visit(&l.answer("error=access_denied"));
+        assert_eq!(l.end().code, 1);
+    }
 }

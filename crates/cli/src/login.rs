@@ -75,8 +75,8 @@ pub(crate) struct LoginArgs {
     /// --client-id. What it names is shown, and you are asked before anything is contacted
     #[arg(long, value_parser = path_arg())]
     file: Option<PathBuf>,
-    /// The fingerprint of the cluster's CA, as your operator told you. Given with --file and
-    /// --issuer, and the same as in the file: you are not asked
+    /// The fingerprint of the cluster's CA, as your operator told you. Given with --file,
+    /// --issuer and --organization, all as in the file: you are not asked
     #[arg(long, requires = "file")]
     pub ca_fingerprint: Option<String>,
     /// The organization to sign in to
@@ -88,7 +88,7 @@ pub(crate) struct LoginArgs {
     /// The client id made at the provider for signing in to Torngat
     #[arg(long, required_unless_present = "file")]
     pub client_id: Option<String>,
-    /// Another scope to ask for besides `openid`; again for more. Many providers let a session be
+    /// Another scope to ask for besides `openid` and the login file's; again for more. Many providers let a session be
     /// renewed only with `offline_access`
     #[arg(long = "scope")]
     scopes: Vec<String>,
@@ -145,21 +145,21 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     let secret = secret.transpose()?;
     let ca = a.issuer_ca_file.as_deref();
     let ca = ca.map(|f| read_ca(f, "--issuer-ca-file")).transpose()?;
-    // An option goes before the file.
-    let mut scopes = a.scopes.clone();
+    // `--scope` adds to the file's scopes; the other options go before the file.
+    let mut scopes = vec!["openid".to_owned()];
+    let of_file = file.iter().flat_map(|f| &f.scopes);
+    for scope in of_file.chain(&a.scopes) {
+        if !scopes.contains(scope) {
+            scopes.push(scope.clone());
+        }
+    }
     let mut ports = a.redirect_port.clone();
     let mut host = a.redirect_host;
     if let Some(file) = &file {
-        if scopes.is_empty() {
-            scopes.clone_from(&file.scopes);
-        }
         if ports.is_empty() {
             ports.clone_from(&file.redirect_ports);
         }
         host = host.or(Some(file.redirect_host));
-    }
-    if !scopes.iter().any(|s| s == "openid") {
-        scopes.insert(0, "openid".into());
     }
 
     let issuer = Issuer::discover(issuer_url, client_id, ca.as_deref()).await?;

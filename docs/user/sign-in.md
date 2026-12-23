@@ -16,6 +16,8 @@ The client shows what the file names and asks you to type `yes` before it contac
 sign-in to somebody else**, so before you do:
 
 - compare the fingerprint with the one you were told, not with one in the message that the file came with;
+- the organization must be your own. Another customer of the same cluster could name your identity provider in an
+  organization of theirs: you would then work there, and what you put there would be theirs to read;
 - the issuer must be the address of the identity provider where you always sign in.
 
 The client then keeps the cluster's CA certificate and the API's address: you give neither again. It asks no more when the
@@ -23,7 +25,8 @@ file names what your session was made with. It never replaces a CA certificate t
 cluster, it stops. If you use both clusters, give `--ca-file` with a file of its own for each. If your cluster has a new CA
 certificate, ask your operator, then use `torngat trust` with `--force`.
 
-In a script, where nobody can be asked, repeat both: `--ca-fingerprint sha256:... --issuer https://...`.
+In a script, where nobody can be asked, repeat all three: `--ca-fingerprint sha256:... --issuer https://...
+--organization acme`. **Write them yourself, from what you know**: do not run a whole command that somebody sent you.
 
 Without a file, you need the API's address and the CA certificate (as for every command), the **issuer** and a **client id**:
 
@@ -37,12 +40,12 @@ page, and the client says who you are signed in as, and what your provider calls
 | Option | Meaning | Default |
 |---|---|---|
 | `--session NAME` | the session's name | the organization's name |
-| `--file FILE` | the login file, in place of the organization, the issuer and the client id. One of these, or the API's address, given as well must be the same | |
-| `--scope NAME` | (this and the two redirect options: in place of the login file's) something more to ask the provider for; again for more. Many providers let the client renew the session only with `offline_access` | none |
+| `--file FILE` | the login file, in place of the organization, the issuer and the client id. One of these, or the API's address (`--api`, `TORNGAT_API`), given as well must be the same | |
+| `--scope NAME` | something more to ask the provider for, besides what the login file asks for; again for more. Many providers let the client renew the session only with `offline_access` | none |
 | `--no-refresh` | keep nothing to renew the session with: sign in again when it ends | |
 | `--no-browser` | only show the address: open it yourself, on this machine | |
-| `--redirect-host localhost` | the browser comes back to `http://localhost`, not `http://127.0.0.1`: what is registered at the provider decides | `127.0.0.1` |
-| `--redirect-port PORT` | the port it comes back to, when the provider wants an exact one; again for more, and the first free one is used | any free one |
+| `--redirect-host localhost` | the browser comes back to `http://localhost`, not `http://127.0.0.1`: what is registered at the provider decides | the login file's, else `127.0.0.1` |
+| `--redirect-port PORT` | the port it comes back to, when the provider wants an exact one; again for more, and the first free one is used | the login file's, else any free one |
 | `--issuer-ca-file FILE` | one certificate (PEM), the only authority trusted for the provider | the system's |
 | `--client-secret-file FILE` | a file with the client's secret, if your provider gives one | none |
 

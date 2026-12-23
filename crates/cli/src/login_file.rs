@@ -4,7 +4,9 @@
 //!
 //! To who reads it, it is somebody else's word: a forged one could send the sign-in to another
 //! cluster or provider. So the person sees what it names and says yes before anything is contacted,
-//! unless they signed in with the same before, or repeat the fingerprint and the issuer themselves.
+//! unless they signed in with the same before, or repeat the fingerprint, the issuer and the
+//! organization themselves. The organization counts as much as the others: another customer of the
+//! same cluster can record this person's provider and client in an organization of their own.
 //! It never replaces a cluster CA held.
 
 use std::io::{IsTerminal as _, Read as _};
@@ -83,7 +85,9 @@ impl LoginFile {
         open.take(MAX_FILE + 1)
             .read_to_end(&mut bytes)
             .map_err(failed)?;
-        // One that is cut there does not end as JSON does.
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(format!("{file} is too large for a login file"));
+        }
         let bad = |_| format!("{file}: not a login file of `torngat provider login-file`");
         let Format { version } = serde_json::from_slice(&bytes).map_err(bad)?;
         if version != VERSION {
@@ -143,8 +147,14 @@ impl LoginFile {
             |given: &Option<String>, named: &str| given.as_deref().is_none_or(|g| g == named);
         let apis = cli.api.iter().map(|a| address(a));
         let apis = apis.collect::<Result<Vec<_>, _>>()?;
+        if cli.api_given && apis != self.apis {
+            return Err(
+                "the API's address given is not what the login file says: nothing was contacted. \
+                 Leave --api out, and unset TORNGAT_API if it is set"
+                    .into(),
+            );
+        }
         for (option, same) in [
-            ("--api or TORNGAT_API", !cli.api_given || apis == self.apis),
             (
                 "--organization",
                 a.organization
@@ -200,7 +210,8 @@ pub(crate) async fn confirmed(cli: &Cli, a: &LoginArgs, path: &Path) -> Result<L
     }
     let name = cli.session.as_ref().unwrap_or(&file.organization);
     let known = Place::new(config_file("sessions")?, name.clone()).was_made_with(&file);
-    if !known && (a.issuer.is_none() || a.ca_fingerprint.is_none()) {
+    let repeated = a.ca_fingerprint.is_some() && a.issuer.is_some() && a.organization.is_some();
+    if !known && !repeated {
         ask()?;
     }
     if !held {
@@ -218,7 +229,7 @@ fn ask() -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Err(
             "nobody can be asked without a terminal: repeat what your operator told you with \
-             --ca-fingerprint and --issuer. Nothing was contacted"
+             --ca-fingerprint, --issuer and --organization. Nothing was contacted"
                 .into(),
         );
     }
@@ -226,6 +237,7 @@ fn ask() -> Result<(), String> {
         "A forged file would hand your sign-in to somebody else. Before you go on:\n\
          - compare the cluster CA with the one your operator gave you another way: on paper, by \
          phone, on a page you know. Not in the message that this file came with;\n\
+         - the organization must be your own: with another one, you would work in somebody else's;\n\
          - the issuer must be the address where you always sign in.\n\
          Type yes to go on: "
     );
@@ -262,6 +274,15 @@ mod tests {
             LoginFile::read(&FileArg::given(path.clone(), "--file"))
         };
         assert_eq!(serde_json::to_value(read(&good).unwrap()).unwrap(), good);
+        for (size, fits) in [(MAX_FILE, true), (MAX_FILE + 1, false)] {
+            let size = usize::try_from(size).unwrap();
+            let mut text = good.to_string().into_bytes();
+            text.resize(size, b' ');
+            std::fs::write(&path, text).unwrap();
+            let read = LoginFile::read(&FileArg::given(path.clone(), "--file"));
+            assert_eq!(read.is_ok(), fits, "{size}");
+            assert!(fits || read.unwrap_err().contains("too large"));
+        }
         let api = "an address of the API";
         for (field, value, why) in [
             ("version", json!(2), "format 2"),
