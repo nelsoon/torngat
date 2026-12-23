@@ -523,7 +523,10 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
         .collect();
     assert!(written.len() > 15, "{written:?}");
     for path in written {
-        if path.ends_with("/roleBindings") {
+        if matches!(
+            path,
+            "/v1/orgs/{org}/roleBindings" | "/v1/orgs/{org}/projects/{project}/roleBindings"
+        ) {
             continue;
         }
         assert!(

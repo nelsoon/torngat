@@ -24,7 +24,7 @@ use torngat_iam::{
     BindingRecord, Catalogue, Format, NodeFacts, Principal, Provider, StoredBinding,
     is_last_administrator, standing,
 };
-use torngat_store::{Condition, Key, Operation, StoreError, Versioned};
+use torngat_store::{Condition, Key, Operation, ReadSet, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::answer::Show;
@@ -35,9 +35,9 @@ use crate::handlers::{
     store_key,
 };
 use crate::identity_providers::whole_record;
-use crate::load::{NodeRead, decoded, given_on, node};
+use crate::load::{LOAD_WITHIN, NodeRead, decoded, given_on, node};
 use crate::tenancy::delete::state_as;
-use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, write_at};
+use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
 use crate::{ApiError, AppState};
 
 impl From<RoleBindingError> for ApiError {
@@ -86,7 +86,11 @@ impl Given {
     /// What is there now of the node that the request was decided on: [`changed`] when another
     /// object has its name, `NOT_FOUND` when none has. The state key is read first: a change made on
     /// its revision is made on all that is read after it.
-    async fn read(st: &AppState, decided: &NodeRead) -> Result<Self, ApiError> {
+    ///
+    /// `whole`: with no bound on how much there is, so that a node with more than one read takes can
+    /// be repaired. The few such reads at once are shared with the controller program, so it is for
+    /// a removal alone.
+    async fn read(st: &AppState, decided: &NodeRead, whole: bool) -> Result<Self, ApiError> {
         let of = decided.of.clone();
         let there = |s: &StateKey| !matches!(s.state, Life::Gone(_));
         let now = state_now(st, &of).await?.filter(|(s, _)| there(s));
@@ -102,8 +106,18 @@ impl Given {
             }
         };
         let of_node = given_on(&of, "bindings")?;
-        let prefixes = [of_node.clone(), given_on(&root, "providers")?];
-        let (rows, _) = st.seam.read_prefixes(&prefixes).await?;
+        let prefixes = vec![of_node.clone(), given_on(&root, "providers")?];
+        let rows = if whole {
+            st.seam.read_prefixes(&prefixes).await?.0
+        } else {
+            let set = ReadSet::new(Vec::new(), prefixes)?;
+            let by = tokio::time::Instant::now() + LOAD_WITHIN;
+            let read = st.seam.read_set(set, by).await.map_err(|e| match e {
+                e @ StoreError::SetTooLarge(_) => unreadable(&path(&of), e),
+                e => e.into(),
+            })?;
+            read.prefixes.into_iter().flatten().collect()
+        };
         let (bindings, providers): (Vec<_>, Vec<_>) = rows
             .into_iter()
             .partition(|(key, _)| key.has_prefix(&of_node));
@@ -159,6 +173,22 @@ impl Given {
         }
     }
 
+    /// Whether nobody could administer the organization without `stored`. While the record of a
+    /// provider cannot be read, one that may be of that provider counts as giving its role: it does
+    /// again once the record is repaired.
+    fn is_last_administrator(&self, stored: &StoredBinding) -> bool {
+        let mut providers = self.providers();
+        let unread = self.status(stored).applies.is_none();
+        let named = stored.binding.as_ref().map(|b| &b.principal);
+        if let (true, Some(Grantee::User(who) | Grantee::Group(who))) = (unread, named) {
+            providers.extend(who.provider_uid.map(|uid| Provider {
+                uid,
+                disabled: false,
+            }));
+        }
+        is_last_administrator(&self.catalogue, &self.on, &providers, &stored.id)
+    }
+
     /// `stored` as it is answered. Of one that gives nothing because it cannot be read, that alone
     /// is said, also when something in it could be.
     fn shown(&self, stored: &StoredBinding) -> RoleBinding {
@@ -176,7 +206,14 @@ impl Given {
         let spec = read.map(|b| {
             metadata.node_uid = b.node_uid;
             metadata.create_time = Some(b.create_time);
-            metadata.created_by = Some(b.created_by);
+            // The name of an administrator key, alone without a `:`, is the operators' own.
+            let by_key = !b.created_by.contains(':');
+            let by = if by_key {
+                "platform".into()
+            } else {
+                b.created_by
+            };
+            metadata.created_by = Some(by);
             metadata.origin = Some(b.origin);
             RoleBindingSpec {
                 role: b.role,
@@ -254,7 +291,7 @@ impl Given {
     }
 
     /// Writes `change`, on `more` and on the node's state key as it was read, which is put again as
-    /// it is: active, or `deleting`. Not done (`false`): something moved, to be read again.
+    /// it is: active, or, of a project, `deleting`. Not done (`false`): something moved, to be read again.
     async fn write(
         &self,
         by: &Authorized,
@@ -319,7 +356,11 @@ pub async fn list_role_bindings(
     q: Params<ListQuery>,
 ) -> Result<Show<ListResponse<RoleBinding>>, ApiError> {
     let q = query(q)?;
-    let given = Given::read(&st, authorized.node()?).await?;
+    let on = authorized.node()?;
+    if let Some(t) = &q.page_token {
+        binding_key(&on.of, t).map_err(|_| invalid("page_token is no id of a role binding"))?;
+    }
+    let given = Given::read(&st, on, false).await?;
     let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     // In the order of their ids, which is their keys'.
     let after = |b: &&StoredBinding| q.page_token.as_ref().is_none_or(|t| b.id > *t);
@@ -341,7 +382,7 @@ pub async fn get_role_binding(
     params: Named,
 ) -> Result<Show<RoleBinding>, ApiError> {
     let id = binding_id(params)?;
-    let given = Given::read(&st, authorized.node()?).await?;
+    let given = Given::read(&st, authorized.node()?, false).await?;
     Ok(Show(given.shown(given.find(&id)?)))
 }
 
@@ -374,7 +415,7 @@ async fn create_in(
         if failed > 0 {
             retry_wait(failed).await;
         }
-        let given = Given::read(st, on).await?;
+        let given = Given::read(st, on, false).await?;
         resolved(&on.of, Some(given.state))?;
         let role = given.catalogue.find(&spec.role, spec.role_owner);
         let role = role.ok_or_else(|| no_such_role(&spec.role, spec.role_owner, path(&on.of)))?;
@@ -426,9 +467,10 @@ pub async fn delete_role_binding(
     in_own_task(async move { delete_in(&st, &by, &authorized, &id).await }).await
 }
 
-/// Removes the binding `id`, also while its node is being deleted: whoever has a role there must be
-/// able to lose it. That moves the state key, and the delete then looks again
-/// ([`crate::tenancy::delete`]).
+/// Removes the binding `id`, also while its project is being deleted: whoever has a role there must
+/// be able to lose it. That moves the state key, and the delete then looks again
+/// ([`crate::tenancy::delete`]). Not while its organization is: nothing is left in one, and its role
+/// bindings go with it.
 async fn delete_in(
     st: &AppState,
     by: &Principal,
@@ -440,9 +482,12 @@ async fn delete_in(
         if failed > 0 {
             retry_wait(failed).await;
         }
-        let given = Given::read(st, on).await?;
+        let given = Given::read(st, on, true).await?;
         let found = given.find(id)?;
-        if is_last_administrator(&given.catalogue, &given.on, &given.providers(), id) {
+        if matches!(on.of, Scope::Organization { .. }) {
+            resolved(&on.of, Some(given.state))?;
+        }
+        if given.is_last_administrator(found) {
             return Err(ApiError::WouldLockOut(format!(
                 "{} is the last role binding that gives someone the role admin on {}: without it, \
                  nobody could administer the organization. Give admin to someone else first",
@@ -551,7 +596,7 @@ mod tests {
                 ("a role binding", Some((&state, &as_it_is))),
                 ("the provider", Some((&idp, &record))),
             ] {
-                let given = Given::read(&st, by.node().unwrap()).await.unwrap();
+                let given = Given::read(&st, by.node().unwrap(), false).await.unwrap();
                 let (_, provider) = given.grantee(&ann).unwrap();
                 if let Some((key, value)) = write {
                     change(key, value).await;

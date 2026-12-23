@@ -471,7 +471,8 @@ pub struct RoleBindingMeta {
         with = "time::serde::rfc3339::option"
     )]
     pub create_time: Option<OffsetDateTime>,
-    /// Who granted the role, as the server's log names them.
+    /// Who granted the role, as the server's log names them; `platform` when it was the platform's
+    /// operators, whose administrator keys are not named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -22,7 +22,7 @@
 //! That one is decided at the gate alone. A project's end is to be made by another program (R3-3c),
 //! which cannot carry this one's proof, and a new mark to carry it would stop an end still being made.
 //!
-//! The removal of a role binding on the object puts its state key again as it is, also while that
+//! The removal of a role binding on a project puts its state key again as it is, also while that
 //! says `deleting` ([`crate::role_bindings`]): the delete then goes on from step 2, at the new
 //! revision.
 //!

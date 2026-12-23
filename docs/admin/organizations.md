@@ -94,8 +94,11 @@ torngat org delete acme
   the delete of its projects.
 - A refused delete changes nothing, and does not disturb what runs in the project.
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
-  that were sent) and its operations. With an organization go the record of its own request id and its identity providers,
-  which do not hold its delete back. Backups made before still hold them.
+  that were sent), its operations and the roles given on it. With an organization go the record of its own request id,
+  its identity providers and the roles given on it. None of these hold a delete back. Backups made before still hold
+  them.
+- While a project is `deleting`, a role on it can still be taken away, and none can be given. While an organization is
+  `deleting`, neither can be done.
 - There is no way back, but for a [restore](backup.md). `torngat org delete` therefore asks you to type the organization's
   name again: that name can never be used again. In a script, give it with
   `--confirm acme`.
@@ -151,7 +154,7 @@ organization: it answers the one the first request made, as it is now.
 | `403 PERMISSION_DENIED` | the caller has no right to delete it, or, for a project, had it by a role on the project that an earlier try already deleted |
 | `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Or it is `system`, which cannot be deleted. Nothing was changed |
 | `409 ABORTED`, "has another uid" | the name is another object's now. Yours is gone |
-| `409 ABORTED`, "changed: read it again" | other deletes of it ran at the same time. Read it, and send the delete again if it is still there |
+| `409 ABORTED`, "changed: read it again" | other deletes of it ran at the same time, or roles on it were taken away again and again meanwhile. Read it, and send the delete again if it is still there |
 | `409 ABORTED`, "etag mismatch" | it was changed since you read the `etag` you sent. Nothing was deleted: read it again |
 
 | Operation | Request |

@@ -48,7 +48,7 @@ fn function(code: &str, at: usize) -> &str {
 /// is called on the handle, or what it is handed to (for one that is given a name, whatever call is
 /// open there).
 fn uses_of_the_store() -> BTreeSet<String> {
-    const READS: [&str; 5] = ["get", "list", "read_prefixes", "node", "view"];
+    const READS: [&str; 6] = ["get", "list", "read_prefixes", "read_set", "node", "view"];
     let mut uses = BTreeSet::new();
     each_file(|file, code| {
         // A line that breaks before the dot is one call.
