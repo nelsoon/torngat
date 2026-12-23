@@ -195,6 +195,10 @@ impl From<torngat_uploads::UploadError> for ApiError {
     fn from(e: torngat_uploads::UploadError) -> Self {
         use torngat_uploads::UploadError as U;
         match e {
+            // Of the request's body, not of the disk ([`put`]): the client's part was cut.
+            U::Io(e) if e.get_ref().is_some_and(|e| e.is::<axum::Error>()) => {
+                ApiError::InvalidArgument("invalid request body: it did not arrive whole".into())
+            }
             U::Io(e) => ApiError::Internal(e.to_string()),
             U::Finished | U::NotFinished => ApiError::FailedPrecondition(e.to_string()),
             e => invalid(e),
