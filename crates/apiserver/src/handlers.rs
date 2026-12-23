@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus};
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
 use torngat_api::operation::Operation;
+use torngat_api::view::InstanceView;
 use torngat_api::{Etag, Name, Object, Scope};
 use torngat_iam::{Permission, Principal};
 use torngat_seam::OpError;
@@ -20,6 +21,7 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
+use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
 use crate::crud::{CAS_RETRIES, Input, Kind, Update, new_object, retry_wait};
@@ -29,7 +31,7 @@ use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
 
 pub(crate) const DEFAULT_PAGE: usize = 100;
-const MAX_PAGE: usize = 1000;
+pub(crate) const MAX_PAGE: usize = 1000;
 
 pub(crate) fn name(kind: &str, s: &str) -> Result<Name, ApiError> {
     Name::new(s).map_err(|e| ApiError::InvalidArgument(format!("invalid {kind} name: {e}")))
@@ -180,7 +182,7 @@ pub async fn create_instance(
     Extension(authorized): Extension<Authorized>,
     q: Result<Query<CreateQuery>, QueryRejection>,
     b: Result<Json<InstanceInput>, JsonRejection>,
-) -> Result<Json<Operation>, ApiError> {
+) -> Result<Show<Operation>, ApiError> {
     let q = query(q)?;
     let input = body(b)?;
     let n = name("instance", &q.instance_id)?;
@@ -191,7 +193,7 @@ pub async fn create_instance(
     // client goes away.
     in_own_task(create(st, within, n, input, q.request_id))
         .await
-        .map(Json)
+        .map(Show)
 }
 
 /// The rest of [`create_instance`], once its request is checked, in its project as resolved.
@@ -299,14 +301,14 @@ async fn target_exists(st: &AppState, target: &str) -> Result<bool, ApiError> {
 pub async fn get_instance(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
-) -> Result<Json<Instance>, ApiError> {
+) -> Result<Show<InstanceView>, ApiError> {
     load_instance(&st, &org, &project, &instance)
         .await
-        .map(|i| Json(shown(i)))
+        .map(|i| Show(shown(i).into()))
 }
 
 /// An instance as the API shows it: `deleting` while its delete waits for its node.
-fn shown(mut i: Instance) -> Instance {
+pub(crate) fn shown(mut i: Instance) -> Instance {
     if i.metadata.delete_time.is_some() {
         i.status.phase = InstancePhase::Deleting;
     }
@@ -335,18 +337,13 @@ pub struct ListQuery {
     pub(crate) page_token: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ListResponse<T> {
-    pub(crate) items: Vec<T>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) next_page_token: Option<String>,
-}
+pub(crate) use torngat_api::view::List as ListResponse;
 
 pub async fn list_instances(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     q: Result<Query<ListQuery>, QueryRejection>,
-) -> Result<Json<ListResponse<Instance>>, ApiError> {
+) -> Result<Show<ListResponse<InstanceView>>, ApiError> {
     let scope = authorized.there()?;
     let q = query(q)?;
     let Json(mut page) = list(&st, q, &instances_prefix(scope)?, |n| {
@@ -354,7 +351,7 @@ pub async fn list_instances(
     })
     .await?;
     page.items = page.items.into_iter().map(shown).collect();
-    Ok(Json(page))
+    Ok(Json(page).into())
 }
 
 /// One page of the objects directly below `prefix`. `key` is the key of a name under it.
@@ -417,12 +414,12 @@ pub async fn update_instance(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
     b: Result<Json<InstanceUpdate>, JsonRejection>,
-) -> Result<Json<Instance>, ApiError> {
+) -> Result<Show<InstanceView>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
     update_then(&st, &scope, &n, body(b)?, async || {})
         .await
-        .map(Json)
+        .map(|i| Show(i.into()))
 }
 
 /// [`update_instance`] of the instance `n` in `scope`, with `between` run in each attempt after its
@@ -518,13 +515,13 @@ pub async fn delete_instance(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
     q: Result<Query<DeleteQuery>, QueryRejection>,
-) -> Result<Json<Operation>, ApiError> {
+) -> Result<Show<Operation>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
     let sent = query(q)?.etag.map(Etag);
     delete_then(&st, &scope, &n, sent, async || {})
         .await
-        .map(Json)
+        .map(Show)
 }
 
 /// [`delete_instance`] of the instance `n` in `scope`, with `between` run in each attempt after its
@@ -694,7 +691,7 @@ async fn get_op(st: &AppState, scope: &Scope, id: Uuid) -> Result<Operation, Api
 pub async fn get_operation(
     State(st): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Operation>, ApiError> {
+) -> Result<Show<Operation>, ApiError> {
     let id = Uuid::parse_str(&id)
         .map_err(|_| ApiError::InvalidArgument("invalid operation id".into()))?;
     let segment = id.hyphenated().to_string();
@@ -705,7 +702,7 @@ pub async fn get_operation(
         let rows = st.seam.list(&all, after.as_ref(), MAX_PAGE).await?;
         after = Some(rows.last().ok_or_else(|| no_operation(id))?.0.clone());
         if let Some((_, v)) = rows.iter().find(|(k, _)| last_segment(k) == segment) {
-            return Ok(Json(serde_json::from_slice(&v.value)?));
+            return Ok(Show(serde_json::from_slice(&v.value)?));
         }
     }
 }

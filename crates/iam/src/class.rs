@@ -125,7 +125,8 @@ impl Permission {
             | Self::PlatformImagesList
             | Self::PlatformImagesGet
             | Self::PlatformImagesUpdate
-            | Self::PlatformImagesDelete => Class::Open,
+            | Self::PlatformImagesDelete
+            | Self::PlatformPlacementList => Class::Open,
         }
     }
 }
@@ -244,6 +245,7 @@ platform.images.get: Open
 platform.images.update: Open
 platform.images.delete: Open
 platform.images.upload: PredefinedOnly
+platform.placement.list: Open
 ";
         let found: String = Permission::ALL
             .iter()

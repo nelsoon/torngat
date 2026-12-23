@@ -983,6 +983,7 @@ mod tests {
             path: "/v1/x",
             group,
             access: Access::AnyCaller,
+            answer: crate::routes::Answer::Shown,
         };
         let groups = [
             Group::Writes,
@@ -2222,6 +2223,7 @@ mod tests {
                 access: Access::SignedIn {
                     scope: routes::ScopeFrom::Organization,
                 },
+                answer: routes::Answer::Shown,
             };
             let credential = whoami.credential();
             assert_eq!(credential, routes::Credential::TenantOrAdministrator);

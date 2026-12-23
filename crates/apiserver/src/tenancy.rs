@@ -24,11 +24,13 @@ use torngat_api::tenancy::{
     State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, Unreadable,
     validate_organization_name,
 };
+use torngat_api::view::{OrganizationView, ProjectView};
 use torngat_api::{Name, Object, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
 use uuid::Uuid;
 
+use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{
     CAS_RETRIES, Input, Kind, Params, Update, invalid, new_object, retry_wait, strict,
@@ -711,11 +713,20 @@ pub(crate) async fn create_organization_as(
     }
 }
 
-pub async fn get_organization(
+/// For the operator: the stored object.
+pub async fn get_platform_organization(
     State(st): State<AppState>,
     Path(org): Path<String>,
 ) -> Result<Json<Organization>, ApiError> {
     find(&st, &organization(&org)?).await.map(Json)
+}
+
+pub async fn get_organization(
+    st: State<AppState>,
+    org: Path<String>,
+) -> Result<Show<OrganizationView>, ApiError> {
+    let found = get_platform_organization(st, org).await;
+    found.map(Into::into)
 }
 
 pub async fn list_organizations(
@@ -731,7 +742,7 @@ pub async fn update_organization(
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     b: Body<Update<OrganizationSpec>>,
-) -> Result<Json<Organization>, ApiError> {
+) -> Result<Show<OrganizationView>, ApiError> {
     let upd = body(b)?;
     let check = async |_: Organization, new: OrganizationSpec| Ok(new.validate()?);
     in_own_task(async move {
@@ -739,6 +750,7 @@ pub async fn update_organization(
         update(&st, &by, within, upd, check).await
     })
     .await
+    .map(Into::into)
 }
 
 // ---------- projects ----------
@@ -755,7 +767,7 @@ pub async fn create_project(
     Path(org): Path<String>,
     q: Params<CreateProjectQuery>,
     b: Body<Input<ProjectSpec>>,
-) -> Result<Json<Project>, ApiError> {
+) -> Result<Show<ProjectView>, ApiError> {
     let org = name("organization", &org)?;
     let n = name("project", &query(q)?.project_id)?;
     let input = body(b)?;
@@ -770,6 +782,7 @@ pub async fn create_project(
         create_project_in(&st, &by, within, (org, n), input).await
     })
     .await
+    .map(Into::into)
 }
 
 /// The rest of [`create_project`], in its organization as resolved.
@@ -799,20 +812,20 @@ pub(crate) async fn create_project_in(
 pub async fn get_project(
     State(st): State<AppState>,
     Path((org, p)): Path<(String, String)>,
-) -> Result<Json<Project>, ApiError> {
+) -> Result<Show<ProjectView>, ApiError> {
     let mut found: Project = find(&st, &project_scope(&org, &p)?).await?;
     // Directly under the organization: no folder above it. Not said of a record that names one.
     if found.spec.parent.is_none() {
         found.status.ancestors = Some(Vec::new());
     }
-    Ok(Json(found))
+    Ok(Show(found.into()))
 }
 
 pub async fn list_projects(
     State(st): State<AppState>,
     Path(org): Path<String>,
     q: Params<ListQuery>,
-) -> Result<Json<ListResponse<Project>>, ApiError> {
+) -> Result<Show<ListResponse<ProjectView>>, ApiError> {
     let org = name("organization", &org)?;
     let scope = Scope::Organization { org: org.clone() };
     let q = query(q)?;
@@ -822,7 +835,8 @@ pub async fn list_projects(
         org: org.clone(),
         project: n.clone(),
     };
-    list_shown(&st, &PROJECTS, &scope, q, of).await
+    let page: Json<ListResponse<Project>> = list_shown(&st, &PROJECTS, &scope, q, of).await?;
+    Ok(page.into())
 }
 
 pub async fn update_project(
@@ -830,7 +844,7 @@ pub async fn update_project(
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     b: Body<Update<ProjectSpec>>,
-) -> Result<Json<Project>, ApiError> {
+) -> Result<Show<ProjectView>, ApiError> {
     let upd = body(b)?;
     let check = async |old: Project, new: ProjectSpec| {
         new.validate()?;
@@ -847,6 +861,7 @@ pub async fn update_project(
         update(&st, &by, within, upd, check).await
     })
     .await
+    .map(Into::into)
 }
 
 #[cfg(test)]

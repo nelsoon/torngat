@@ -14,10 +14,12 @@ use torngat_api::storage::{
     StorageError, StoragePool, StoragePoolSpec, StoragePoolStatus, Volume, VolumePhase, VolumeSpec,
     VolumeType, VolumeTypeSpec,
 };
+use torngat_api::view::{Empty, VolumeView};
 use torngat_api::{Etag, Name, Object, Scope};
 use torngat_store::{Condition, Key, Precondition, Prefix, StoreError};
 use uuid::Uuid;
 
+use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
@@ -191,7 +193,10 @@ pub async fn delete_pool(
     }
     // The controller removes it, once its node removed its mark and nothing uses it: a type may
     // have been given it meanwhile.
-    POOLS.delete_later(&st, &Scope::Platform, &n, rev, p).await
+    POOLS
+        .delete_later(&st, &Scope::Platform, &n, rev, p)
+        .await?;
+    Ok(Json(serde_json::json!({})))
 }
 
 // ---------- volume types ----------
@@ -328,7 +333,7 @@ pub(crate) async fn delete_type_then(
         let Err(refused) = refuse_named(st, n, async || at(Step::Volumes).await).await else {
             match TYPES.delete(st, &Scope::Platform, n, revision).await {
                 Err(ApiError::Aborted(_)) => continue,
-                done => return done,
+                done => return done.map(|()| Json(serde_json::json!({}))),
             }
         };
         t.metadata.delete_time = None;
@@ -454,23 +459,23 @@ pub async fn create_volume(
     Extension(authorized): Extension<Authorized>,
     q: Params<CreateVolumeQuery>,
     b: Body<Input<VolumeSpec>>,
-) -> Result<Json<Volume>, ApiError> {
+) -> Result<Show<VolumeView>, ApiError> {
     let q = query(q)?;
     let n = name("volume", &q.volume_id)?;
     let input = body(b)?;
     input.spec.validate()?;
     let within = authorized.within()?;
     let Some(rid) = q.request_id else {
-        return VOLUMES
-            .create(&st, Some(within), n, Uuid::now_v7(), input)
-            .await;
+        let made = VOLUMES.create(&st, Some(within), n, Uuid::now_v7(), input);
+        let made: Json<Volume> = made.await?;
+        return Ok(made.into());
     };
     let request = RequestId::new("volumerequests", &within, rid);
     // In a task of its own (#157, owner's decision Q352 a): a client that goes away must not stop
     // an attempt between its create and its undo.
     in_own_task(create_requested(st, within, n, input, request))
         .await
-        .map(Json)
+        .map(|v| Show(v.into()))
 }
 
 /// The rest of [`create_volume`] for a request with a request id, in its project as resolved.
@@ -615,24 +620,27 @@ async fn undo(
 pub async fn get_volume(
     State(st): State<AppState>,
     Path((org, project, volume)): Path<(String, String, String)>,
-) -> Result<Json<Volume>, ApiError> {
+) -> Result<Show<VolumeView>, ApiError> {
     let n = name("volume", &volume)?;
-    VOLUMES.get(&st, &project_scope(&org, &project)?, &n).await
+    let of = project_scope(&org, &project)?;
+    let found: Json<Volume> = VOLUMES.get(&st, &of, &n).await?;
+    Ok(found.into())
 }
 
 pub async fn list_volumes(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
-) -> Result<Json<ListResponse<Volume>>, ApiError> {
-    VOLUMES.list(&st, authorized.there()?, q).await
+) -> Result<Show<ListResponse<VolumeView>>, ApiError> {
+    let page: Json<ListResponse<Volume>> = VOLUMES.list(&st, authorized.there()?, q).await?;
+    Ok(page.into())
 }
 
 pub async fn update_volume(
     State(st): State<AppState>,
     Path((org, project, volume)): Path<(String, String, String)>,
     b: Body<Update<VolumeSpec>>,
-) -> Result<Json<Volume>, ApiError> {
+) -> Result<Show<VolumeView>, ApiError> {
     let n = name("volume", &volume)?;
     let check = async |old: Volume, new: VolumeSpec| {
         if let Some(e) = image_volume(&old) {
@@ -643,13 +651,14 @@ pub async fn update_volume(
     VOLUMES
         .update(&st, &project_scope(&org, &project)?, &n, body(b)?, check)
         .await
+        .map(Into::into)
 }
 
 pub async fn delete_volume(
     State(st): State<AppState>,
     Path((org, project, volume)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Show<Empty>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("volume", &volume)?;
     let cur = VOLUMES.find_for_delete(&st, &scope, &n, query(q)?).await?;
@@ -661,10 +670,12 @@ pub async fn delete_volume(
     if v.status.pool.is_some() {
         // Its blocks, then its reservation, are released first.
         v.status.phase = VolumePhase::Deleting;
-        return VOLUMES.delete_later(&st, &scope, &n, rev, v).await;
+        VOLUMES.delete_later(&st, &scope, &n, rev, v).await?;
+        return Ok(Show(Empty {}));
     }
     // A pool chosen after this read changes the revision, so the delete fails.
-    VOLUMES.delete(&st, &scope, &n, rev).await
+    VOLUMES.delete(&st, &scope, &n, rev).await?;
+    Ok(Show(Empty {}))
 }
 
 #[cfg(all(test, feature = "test-util"))]
