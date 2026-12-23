@@ -529,7 +529,8 @@ async fn platform_scope_key(
 const MANY_VANISHED: usize = 10;
 
 /// Destroys the keys of volumes that are gone. Returns how many. Many at once are also one warning
-/// with their count, once: a destroyed key is not found again.
+/// with their count, once: a destroyed key is not found again. The count is the least there were: a
+/// write whose answer was lost, and what a controller stopped in its pass had destroyed, are not in it.
 pub async fn destroy_volume_keys_once(store: &Store) -> Result<usize, ScheduleError> {
     let mut destroyed = 0;
     let mut end = Ok(());
@@ -731,10 +732,14 @@ mod tests {
             let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
             let of = |what: &str| text.lines().filter(|l| l.contains(what)).count();
             assert_eq!(of("volume key destroyed"), gone, "{text}");
-            let warnings: Vec<_> = text.lines().filter(|l| l.contains(" WARN ")).collect();
-            assert_eq!(warnings.len(), usize::from(warned.is_some()), "{text}");
+            let warning = "the records of many volumes are gone";
+            assert_eq!(of(warning), usize::from(warned.is_some()), "{text}");
             if let Some(count) = warned {
-                assert!(warnings[0].contains(count), "{text}");
+                let mut lines = text.lines().filter(|l| l.contains(warning));
+                assert!(
+                    lines.any(|l| l.contains(" WARN ") && l.contains(count)),
+                    "{text}"
+                );
                 for named in ["acme", "web", "orders"] {
                     assert!(!text.contains(named), "{named}: {text}");
                 }
