@@ -367,6 +367,8 @@ mod tests {
             ("ann@example.com", r#""ann@example.com""#),
             (r#"x" (0), laptop (1): 9"#, r#""x\" (0), laptop (1): 9""#),
             (r"x\", r#""x\\""#),
+            // Written as it is, whatever a toolchain's `Debug` makes of it.
+            ("\u{301}é\u{e000}'", "\"\u{301}é\u{e000}'\""),
             (
                 "serviceAccount:platform/serviceAccounts/app",
                 r#""serviceAccount:platform/serviceAccounts/app""#,

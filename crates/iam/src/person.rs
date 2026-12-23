@@ -1,6 +1,6 @@
 //! A person who signed in with an organization's identity provider.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use time::OffsetDateTime;
@@ -43,7 +43,8 @@ impl fmt::Debug for Person {
 
 /// A person's identifier at their identity provider, compared byte for byte. The provider chose
 /// the text (it can be an e-mail address, or read like anything else), so it is shown in quotes,
-/// with those in it escaped. Cheap to clone.
+/// with a `\` before each `"` and `\` in it; nothing else needs an escape, as no identifier has a
+/// control or a hidden character. Cheap to clone.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Subject(Arc<str>);
 
@@ -69,6 +70,13 @@ impl Subject {
 
 impl fmt::Display for Subject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.as_str())
+        f.write_char('"')?;
+        for c in self.as_str().chars() {
+            if matches!(c, '"' | '\\') {
+                f.write_char('\\')?;
+            }
+            f.write_char(c)?;
+        }
+        f.write_char('"')
     }
 }

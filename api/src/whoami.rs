@@ -9,7 +9,7 @@ use crate::identity::Groups;
 
 /// The caller, by its `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WhoAmI {
     /// An administrator key.
     AdminKey { name: Name },
@@ -19,7 +19,8 @@ pub enum WhoAmI {
         /// The provider's name.
         provider: Name,
         provider_uid: Uuid,
-        /// The person's identifier at the provider, exactly as it gives it.
+        /// The person's identifier at the provider, exactly as it gives it: what a grant to them
+        /// has as its `id` ([`crate::iam::Identity::id`]).
         subject: String,
         groups: Groups,
         /// Whether the provider names groups by a name that another group can have later, not by an
@@ -73,12 +74,12 @@ mod tests {
             uid: Uuid::from_u128(8),
         };
         let known_account = concat!(
-            r#"{"kind":"serviceAccount","name":"orgs/acme/serviceAccounts/app","#,
+            r#"{"kind":"service_account","name":"orgs/acme/serviceAccounts/app","#,
             r#""uid":"00000000-0000-0000-0000-000000000008"}"#
         );
         let stated = Groups::Stated(vec!["dev".into(), "ops".into()]);
         for (answer, known) in [
-            (key, r#"{"kind":"adminKey","name":"laptop"}"#.to_owned()),
+            (key, r#"{"kind":"admin_key","name":"laptop"}"#.to_owned()),
             (user(stated), known_user(r#"["dev","ops"]"#)),
             (user(Groups::Stated(Vec::new())), known_user("[]")),
             (user(Groups::NotStated), known_user("null")),

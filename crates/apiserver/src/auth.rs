@@ -612,7 +612,10 @@ where
     F: Future<Output = Result<Caller, ApiError>>,
 {
     // No token is a credential yet (#557), so a person is refused whatever the route asks, before
-    // anything is read, and never told to try again.
+    // anything is read, and not told to try again. Who reads tokens has two places to change: this
+    // one, and `Access::SignedIn` in [`needs_of`]. Taking this one out alone also lets a person
+    // through where nothing more is asked: `Access::AnyCaller` (the version), and no route (`404`,
+    // `405`).
     if matches!(caller.principal, Principal::User(_)) {
         return Err(ApiError::Unauthenticated);
     }
