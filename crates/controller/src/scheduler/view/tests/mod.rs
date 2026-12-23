@@ -2491,6 +2491,19 @@ async fn an_unknown_answer_to_a_completion_does_not_unsettle_the_view() {
     ctl.store.shutdown().await.unwrap();
 }
 
+/// [`logged`] has its own thread's line, and that one alone, when another thread, without a
+/// subscriber, reached the line first (#139).
+#[test]
+fn a_line_another_thread_reached_first_is_captured() {
+    let log = || super::super::log_passes(&PassCounts::default(), Duration::from_secs(60));
+    let text = logged(|| {
+        std::thread::spawn(log).join().unwrap();
+        log();
+    });
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("window_s=60"), "{text}");
+}
+
 /// #144 S2-4b, promised fix (fails first: a pause for a refused fence said "the store answers no
 /// barrier or read in time"): the line a pause logs says what its reason means. A refused fence
 /// names the refusal and not a slow store; a store that does not answer keeps its words.

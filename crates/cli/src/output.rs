@@ -749,6 +749,18 @@ pub const ORGS: Columns = Columns {
 /// As the organizations': of one organization, so without its name.
 pub const ORG_PROJECTS: Columns = ORGS;
 
+pub const IDENTITY_PROVIDERS: Columns = Columns {
+    headers: &["NAME", "ISSUER", "CLIENT IDS", "DISABLED"],
+    row: |v| {
+        vec![
+            field(v, "/metadata/name"),
+            field(v, "/spec/issuer"),
+            list(v, "/spec/audiences"),
+            field(v, "/spec/disabled"),
+        ]
+    },
+};
+
 pub const POOLS: Columns = Columns {
     headers: &["NAME", "NODE", "DRIVER", "HEALTH", "CAPACITY GIB"],
     row: |v| {

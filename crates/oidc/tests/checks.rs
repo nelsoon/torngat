@@ -9,6 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
 use serde_json::{Value, json};
 use time::Duration;
+use torngat_api::identity::Groups;
 use torngat_oidc::{
     Algorithm, KeySet, KeySetError, KeySource, MAX_HEADER_BYTES, MAX_KEY_SET_BYTES,
     MAX_TOKEN_BYTES, Provider, Refusal, SubjectClaim, Unverified,
@@ -64,13 +65,17 @@ impl Double {
     }
 }
 
+fn stated<const N: usize>(groups: [&str; N]) -> Groups {
+    Groups::Stated(groups.map(str::to_owned).into())
+}
+
 #[test]
 fn a_token_passes_only_with_every_check() {
     for signer in [Signer::ec(), Signer::rsa()] {
         let keys = key_set(&[signer.jwk("k1")]);
         let user = judge(signer.with(json!({})), &provider(), &keys, at(NOW)).unwrap();
         assert_eq!(user.subject(), "alice-1");
-        assert_eq!(user.groups(), ["dev", "ops"]);
+        assert_eq!(*user.groups(), stated(["dev", "ops"]));
         assert_eq!(user.until(), at(NOW + 600));
     }
     let d = Double::new();
@@ -621,10 +626,24 @@ fn a_person_is_the_records_subject_claim_and_nothing_else() {
 }
 
 #[test]
+fn a_renewed_token_names_the_same_person() {
+    let d = Double::new();
+    let same = |a: Value, b: Value| {
+        let (a, b) = (d.signer.with(a), d.signer.with(b));
+        let parse = |token| Unverified::parse(token).unwrap();
+        parse(a.as_bytes()).same_subject(&parse(b.as_bytes()))
+    };
+    assert!(same(json!({}), json!({"exp": 1, "oid": "bob-oid"})));
+    assert!(!same(json!({}), json!({"sub": "bob"})));
+    assert!(!same(json!({"sub": null}), json!({"sub": null})));
+}
+
+#[test]
 fn groups_are_a_bounded_list_of_names() {
     let mut d = Double::new();
     let groups = |n: usize| (0..n).map(|n| n.to_string()).collect::<Vec<_>>();
-    assert_eq!(d.takes(json!({"groups": groups(256)})).groups().len(), 256);
+    let most = Groups::Stated(groups(256));
+    assert_eq!(*d.takes(json!({"groups": groups(256)})).groups(), most);
     d.refuses(json!({"groups": groups(257)}), Refusal::TooManyGroups);
     d.takes(json!({"groups": ["g".repeat(255)]}));
     for bad in [
@@ -642,15 +661,33 @@ fn groups_are_a_bounded_list_of_names() {
     ] {
         d.refuses(json!({ "groups": bad }), Refusal::BadGroups);
     }
-    // No claim, or an empty one: no groups.
-    assert!(d.takes(json!({"groups": null})).groups().is_empty());
-    assert!(d.takes(json!({"groups": []})).groups().is_empty());
-    // The record names the claim, or none.
+    // The record names the claim.
     d.record.groups_claim = Some("roles".into());
-    assert_eq!(d.takes(json!({"roles": ["admin"]})).groups(), ["admin"]);
-    assert!(d.takes(json!({})).groups().is_empty());
+    let roles = d.takes(json!({"roles": ["admin"]}));
+    assert_eq!(*roles.groups(), stated(["admin"]));
+}
+
+/// N8: a token that says nothing of its person's groups, or whose groups nobody asked for, does not
+/// say that they have none.
+#[test]
+fn a_token_without_the_claim_states_no_groups() {
+    let mut d = Double::new();
+    // The claim is an empty list: none, and it says so.
+    assert_eq!(*d.takes(json!({"groups": []})).groups(), stated([]));
+    // It is absent.
+    assert_eq!(
+        *d.takes(json!({"groups": null})).groups(),
+        Groups::NotStated
+    );
+    d.record.groups_claim = Some("roles".into());
+    assert_eq!(*d.takes(json!({})).groups(), Groups::NotStated);
+    // The record names no claim.
     d.record.groups_claim = None;
-    assert!(d.takes(json!({"groups": groups(300)})).groups().is_empty());
+    let many: Vec<_> = (0..300).map(|n| n.to_string()).collect();
+    assert_eq!(
+        *d.takes(json!({"groups": many})).groups(),
+        Groups::NotStated
+    );
 }
 
 #[test]
@@ -686,7 +723,7 @@ fn a_token_whose_groups_are_elsewhere_is_refused() {
         d.refuses(marker.clone(), Refusal::GroupsNotInToken);
         let mut with_roles = marker.clone();
         with_roles["roles"] = json!(["admin"]);
-        assert_eq!(d.takes(with_roles).groups(), ["admin"]);
+        assert_eq!(*d.takes(with_roles).groups(), stated(["admin"]));
     }
     // A record that reads no groups loses nothing by them.
     d.record.groups_claim = None;

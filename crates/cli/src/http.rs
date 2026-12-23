@@ -1,6 +1,7 @@
 //! A small HTTP/1.1 client for the API, over TLS only, verified against the cluster CA as
 //! `api.torngat` whatever the address, in which the client proves the administrator's key (its
-//! certificate in the handshake). The API has no plain HTTP, and takes no token.
+//! certificate in the handshake), or sends the token of a session ([`crate::session`]) and no
+//! certificate. The API has no plain HTTP.
 //!
 //! It takes the API addresses of several controllers and tries them in order: the next one only
 //! when nothing was done at one: nothing could be sent (no connection, no verified handshake, also
@@ -15,14 +16,16 @@
 //! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times (past them,
 //! nothing was done: the next address), only to `https://` at an IP address and the same path
 //! and query, under the same checks as any address (the cluster CA, `api.torngat`, the same key
-//! proved again).
+//! proved again). A request with a token is never sent on after a `307`, and one that only reads
+//! goes to the next address also when its connection ends before an answer: a controller that does
+//! not lead refuses a token without reading the request.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::header::{CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER};
-use http::{HeaderMap, Method, Request, Uri};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER};
+use http::{HeaderMap, HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper_util::rt::TokioIo;
@@ -33,6 +36,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::output::FileArg;
+use crate::session::{Place, Secret};
 
 /// Largest response that is read into memory.
 const MAX_BODY: usize = 64 << 20;
@@ -74,9 +78,14 @@ fn local(text: String) -> ApiError {
 pub struct Client {
     /// The API addresses given, tried in this order.
     apis: Vec<Api>,
-    /// TLS that trusts only the cluster CA and presents the administrator's key, and the CA's file.
+    /// TLS that trusts only the cluster CA and presents the administrator's key, or nothing with a
+    /// session, and the CA's file.
     tls: Arc<rustls::ClientConfig>,
     ca_file: FileArg,
+    /// The fingerprint of that CA.
+    cluster: torngat_pki::CaHash,
+    /// The session whose token is sent.
+    session: Option<Place>,
 }
 
 /// Where an API is: its host and port, and both as the `Host` header writes them.
@@ -357,8 +366,12 @@ impl KeyFile {
 /// else in it: the operator checks the fingerprint of one certificate, so a second one added to
 /// the file would be trusted unchecked) and takes only a server certificate for the API's name
 /// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
-/// With `key`, it presents the administrator's certificate and proves its key.
-pub fn tls_config(ca_file: &FileArg, key: Option<KeyFile>) -> Result<rustls::ClientConfig, String> {
+/// With `key`, it presents the administrator's certificate and proves its key. Also the CA's
+/// fingerprint, which names the cluster.
+pub fn tls_config(
+    ca_file: &FileArg,
+    key: Option<KeyFile>,
+) -> Result<(rustls::ClientConfig, torngat_pki::CaHash), String> {
     let pem = std::fs::read(ca_file.path()).map_err(|e| read_error(ca_file, &e))?;
     let bad = || format!("{ca_file}: expected the cluster CA certificate (PEM)");
     let certs = torngat_pki::pem_certs(&pem).map_err(|_| bad())?;
@@ -368,6 +381,7 @@ pub fn tls_config(ca_file: &FileArg, key: Option<KeyFile>) -> Result<rustls::Cli
             certs.len()
         )
     })?;
+    let cluster = torngat_pki::CaHash::of(&ca);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(ca)).map_err(|_| bad())?;
     let builder = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
@@ -381,7 +395,7 @@ pub fn tls_config(ca_file: &FileArg, key: Option<KeyFile>) -> Result<rustls::Cli
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
+    Ok((config, cluster))
 }
 
 impl Client {
@@ -393,6 +407,30 @@ impl Client {
 
     /// [`Client::new`] with a key file already read.
     pub fn with_key(apis: &[String], key: KeyFile, ca_file: &FileArg) -> Result<Self, String> {
+        Self::with(apis, Some(key), None, ca_file)
+    }
+
+    /// For the API at `apis`, as the person signed in with `session`: its token is sent, and no
+    /// certificate.
+    pub fn signed_in(apis: &[String], session: Place, ca_file: &FileArg) -> Result<Self, String> {
+        Self::with(apis, None, Some(session), ca_file)
+    }
+
+    pub fn session(&self) -> Option<&Place> {
+        self.session.as_ref()
+    }
+
+    /// The cluster the API is verified to be of, by its CA.
+    pub fn cluster(&self) -> &torngat_pki::CaHash {
+        &self.cluster
+    }
+
+    fn with(
+        apis: &[String],
+        key: Option<KeyFile>,
+        session: Option<Place>,
+        ca_file: &FileArg,
+    ) -> Result<Self, String> {
         let apis = apis
             .iter()
             .map(|a| Api::parse(a))
@@ -400,11 +438,13 @@ impl Client {
         if apis.is_empty() {
             return Err("no API address: give one with --api or TORNGAT_API".into());
         }
-        let tls = Arc::new(tls_config(ca_file, Some(key))?);
+        let (tls, cluster) = tls_config(ca_file, key)?;
         Ok(Self {
             apis,
-            tls,
+            tls: Arc::new(tls),
+            cluster,
             ca_file: ca_file.clone(),
+            session,
         })
     }
 
@@ -419,10 +459,9 @@ impl Client {
         Ok(answer.bytes().await?.to_vec())
     }
 
-    /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address in
-    /// turn while nothing was done at one, following its redirects to the leader; one more round,
-    /// after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was done anywhere and a
-    /// controller said to come back (see the module's documentation).
+    /// Sends a request ([`Client::rounds`]). With a session, its token goes with it: renewed first
+    /// when it is about to end, and when the API refuses it, as a `401` means that nothing was done
+    /// (one such renewal in a command).
     pub async fn fetch(
         &self,
         method: &str,
@@ -438,8 +477,38 @@ impl Client {
                 local("not an HTTP method: GET, HEAD, POST, PATCH, PUT or DELETE".into())
             })?;
         let body = body.map(Bytes::from);
+        let body = body.as_ref();
+        let Some(session) = &self.session else {
+            return self.rounds(&method, path, body, within, None).await;
+        };
+        let token = session.token(self, path, None).await.map_err(local)?;
+        let answer = self.rounds(&method, path, body, within, Some(&token)).await;
+        let refused = match answer {
+            Err(e) if e.status == 401 => e,
+            answer => return answer,
+        };
+        let token = session.token(self, path, Some(&token)).await;
+        let token = token.map_err(|why| ApiError {
+            status: refused.status,
+            text: format!("{refused}; {why}"),
+        })?;
+        self.rounds(&method, path, body, within, Some(&token)).await
+    }
+
+    /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address in
+    /// turn while nothing was done at one, following its redirects to the leader; one more round,
+    /// after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was done anywhere and a
+    /// controller said to come back (see the module's documentation).
+    pub(crate) async fn rounds(
+        &self,
+        method: &Method,
+        path: &str,
+        body: Option<&Bytes>,
+        within: Duration,
+        token: Option<&Secret>,
+    ) -> Result<Answer, ApiError> {
         // A read changes nothing: any `503` of one is passed over.
-        let read = is_read(&method);
+        let read = is_read(method);
         let mut failed = Vec::new();
         for round in 0..2 {
             failed.clear();
@@ -448,7 +517,7 @@ impl Client {
             let mut wait: Option<Duration> = None;
             let mut nothing_done = true;
             for api in &self.apis {
-                match self.follow(api, &method, path, body.as_ref(), within).await {
+                match self.follow(api, method, path, body, within, token).await {
                     Ok(answer) => return Ok(answer),
                     Err(Failed::NothingDone(e)) => failed.push(e),
                     Err(Failed::ComeBack(e, after)) => {
@@ -487,10 +556,11 @@ impl Client {
         path: &str,
         body: Option<&Bytes>,
         within: Duration,
+        token: Option<&Secret>,
     ) -> Result<Answer, Failed> {
         let mut at = api.clone();
         for redirects in 0..=MAX_REDIRECTS {
-            let answer = match self.send(&at, method, path, body, within).await {
+            let answer = match self.send(&at, method, path, body, within, token).await {
                 Ok(a) => a,
                 // Sent there by a controller: the leader. Nothing was sent to it: the next
                 // address may reach a leader (another one, after an election).
@@ -509,7 +579,13 @@ impl Client {
             }
             if answer.status != 307 {
                 let (status, after) = (answer.status, answer.retry_after());
-                let text = error_text(status, &answer.bytes().await.map_err(Failed::Sent)?);
+                let text = match answer.bytes().await {
+                    Ok(body) => error_text(status, &body),
+                    // A controller that does not lead may close before its refusal is read whole:
+                    // the status says enough for a read to go on.
+                    Err(e) if is_read(method) => format!("{status}: {e}"),
+                    Err(e) => return Err(Failed::Sent(e)),
+                };
                 return Err(match (status, after) {
                     (503 | 429, Some(after)) => Failed::ComeBack(ApiError { status, text }, after),
                     (503, None) if !is_read(method) => Failed::Sent(ApiError {
@@ -521,6 +597,12 @@ impl Client {
                     (429, None) => Failed::NothingDone(ApiError { status, text }),
                     _ => Failed::Sent(ApiError { status, text }),
                 });
+            }
+            if token.is_some() {
+                return Err(Failed::Sent(local(format!(
+                    "{at} sent the request elsewhere: not followed, a session's token is never \
+                     sent on"
+                ))));
             }
             at = answer
                 .header(LOCATION)
@@ -549,6 +631,7 @@ impl Client {
         path: &str,
         body: Option<&Bytes>,
         within: Duration,
+        token: Option<&Secret>,
     ) -> Result<Answer, Failed> {
         let not_sent = |text: String| Failed::NothingDone(local(text));
         let read = is_read(method);
@@ -559,6 +642,9 @@ impl Client {
             .header(HOST, &api.authority);
         if body.is_some() {
             req = req.header(CONTENT_TYPE, "application/json");
+        }
+        if let Some(token) = token {
+            req = req.header(AUTHORIZATION, bearer(token).map_err(not_sent)?);
         }
         let req = req
             .body(Full::new(body.cloned().unwrap_or_default()))
@@ -594,7 +680,15 @@ impl Client {
         let resp = tokio::time::timeout_at(deadline, sender.send_request(req))
             .await
             .map_err(|_| sent(TIMED_OUT.into()))?
-            .map_err(|e| sent(format!("request failed: {e}")))?;
+            .map_err(|e| {
+                let text = format!("request failed: {e}");
+                // No answer at all to a read with a token: the next address.
+                if read && token.is_some() && !e.is_parse() {
+                    not_sent(text)
+                } else {
+                    sent(text)
+                }
+            })?;
         let (head, body) = resp.into_parts();
         Ok(Answer {
             status: head.status.as_u16(),
@@ -604,6 +698,15 @@ impl Client {
             read,
         })
     }
+}
+
+/// The `Authorization` that carries `token`: erased when dropped, and hidden in a `Debug`.
+fn bearer(token: &Secret) -> Result<HeaderValue, String> {
+    let text = zeroize::Zeroizing::new(format!("Bearer {}", token.expose()));
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(text))
+        .map_err(|_| "the session's token is not text that can be sent: sign in again")?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// The methods of the API: the only ones sent (#257).
@@ -629,7 +732,7 @@ const UNKNOWN_OUTCOME: &str = " (the change may have been made: read before you 
 /// A TCP connection to `host:port` without Nagle's algorithm: a request's head and body, written
 /// one after the other, are not held back waiting for an acknowledgement. If the option cannot be
 /// set, the connection is used as it is: it is only slower.
-async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
+pub(crate) async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let tcp = TcpStream::connect((host, port)).await?;
     let _ = tcp.set_nodelay(true);
     Ok(tcp)

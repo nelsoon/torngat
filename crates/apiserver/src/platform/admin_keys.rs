@@ -3,13 +3,20 @@
 
 /// Refuses a change of the keys unless `keys` (the list read for its compare-and-swap) still holds
 /// the key the request was made with: one removed after the request was let in changes nothing.
-/// The key itself, never its name: another key may have taken that since.
-fn still_held(keys: &AdminKeys, by: &Principal) -> Result<(), ApiError> {
-    if keys.holds(&by.fingerprint()) {
-        Ok(())
+/// The key itself, never its name: another key may have taken that since. The answer is that key.
+fn still_held(keys: &AdminKeys, by: &Principal) -> Result<AdminFingerprint, ApiError> {
+    let (_, key) = author(by)?;
+    if keys.holds(&key) {
+        Ok(key)
     } else {
         Err(ApiError::Unauthenticated)
     }
+}
+
+/// The administrator key `by` proved, its name and itself, for a change that is a key's alone or
+/// whose record keeps the key as its author. Anyone else is refused, and no key is made up.
+pub(crate) fn author(by: &Principal) -> Result<(&Name, AdminFingerprint), ApiError> {
+    by.admin_key().ok_or(ApiError::AdminKeyOnly)
 }
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -60,7 +67,7 @@ pub async fn add_key(
     let fingerprint =
         AdminFingerprint::parse(&req.fingerprint).map_err(ApiError::InvalidArgument)?;
     let (keys, revision) = read(&st.seam).await?;
-    still_held(&keys, &by)?;
+    let by = still_held(&keys, &by)?;
     if keys.keys().iter().any(|k| k.name == req.name) {
         return Err(ApiError::AlreadyExists(format!(
             "platform/adminKeys/{}",
@@ -80,7 +87,7 @@ pub async fn add_key(
     tracing::info!(
         name = %req.name,
         %fingerprint,
-        by = %by.fingerprint(),
+        %by,
         "administrator key added"
     );
     Ok(list(&keys))
@@ -102,7 +109,7 @@ pub async fn remove_key(
         .map(|f| AdminFingerprint::parse(&f).map_err(ApiError::InvalidArgument))
         .transpose()?;
     let (keys, revision) = read(&st.seam).await?;
-    still_held(&keys, &by)?;
+    let by = still_held(&keys, &by)?;
     let removed = keys
         .keys()
         .iter()
@@ -116,7 +123,7 @@ pub async fn remove_key(
             "the key named {n} is not {e}: it changed since it was read"
         )));
     }
-    if by.fingerprint() == removed {
+    if by == removed {
         return Err(ApiError::FailedPrecondition(format!(
             "{n} is the key this request was made with: remove it with another key"
         )));
@@ -129,7 +136,7 @@ pub async fn remove_key(
     tracing::info!(
         name = %n,
         fingerprint = %removed,
-        by = %by.fingerprint(),
+        %by,
         "administrator key removed"
     );
     Ok(list(&keys))
@@ -191,6 +198,37 @@ mod tests {
         )
         .await;
         assert!(r.is_ok(), "{r:?}");
+        store
+            .shutdown()
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// S-R23: a service account, one named as an administrator key is and with a key of that name
+    /// too, is refused `403` and changes no administrator key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_account_is_no_administrator_key() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let (keys, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
+        let app = crate::testing::service_account(1);
+        let entry = AdminKeyEntry {
+            name: name("k2"),
+            fingerprint: AdminFingerprint([2; 32]).to_string(),
+        };
+        let r = add_key(State(st.clone()), Extension(app.clone()), Ok(Json(entry))).await;
+        assert!(matches!(r, Err(ApiError::AdminKeyOnly)), "{r:?}");
+        let r = remove_key(
+            State(st.clone()),
+            Extension(app),
+            Path("test".into()),
+            Ok(Query(RemoveAdminKey::default())),
+        )
+        .await;
+        assert!(matches!(r, Err(ApiError::AdminKeyOnly)), "{r:?}");
+        let (now, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(now, keys, "nothing changed");
         store
             .shutdown()
             .await
