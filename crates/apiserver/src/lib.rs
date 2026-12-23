@@ -79,6 +79,9 @@ pub use console::{
     ConsoleError, ConsoleNode, Consoles, LEADS_EVERY, NO_LONGER_LEADS, Session as ConsoleSession,
 };
 pub use error::ApiError;
+pub use tenancy::{
+    LOOK_EVERY, PlatformOrganization, ensure_platform_organization, ensure_while_leading,
+};
 
 /// Largest accepted request body.
 pub const MAX_BODY: usize = 256 * 1024;

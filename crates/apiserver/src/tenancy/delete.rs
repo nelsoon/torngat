@@ -31,8 +31,8 @@ use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreErro
 use uuid::Uuid;
 
 use super::{
-    CreateRequest, changed, log_write, organization, path, record_of, state_key, state_now,
-    unreadable, write_at,
+    CreateRequest, changed, log_write, organization, path, record_of, refuse_for_the_platform_s,
+    state_key, state_now, unreadable, write_at,
 };
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{DEFAULT_PAGE, in_own_task, last_segment, now, project_scope, query};
@@ -144,6 +144,9 @@ async fn delete(
     of: &Scope,
     asked: DeleteTenancyQuery,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Scope::Organization { org } = of {
+        refuse_for_the_platform_s(org, "it cannot be deleted")?;
+    }
     let etag = asked.etag.map(Etag);
     for failed in 0..CAS_RETRIES {
         if failed > 0 {

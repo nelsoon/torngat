@@ -48,7 +48,9 @@ answer the stored objects.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
 read, changed and deleted; no folder yet). Four names are reserved, refused by the function that writes an
-organization; no code treats an organization by its name (#553; the platform's own is not built yet). In the keyspace
+organization; no code treats an organization by its name but the platform's own, `system` (#553, `tenancy/platform.rs`): made
+empty by `init`, by `restore` and by the serving program of a leader that finds none, never deleted, and with no identity
+provider of its own; a damaged one is logged and left, and fails neither a start nor a restore. In the keyspace
 `tenancy`:
 
 | Key | Holds |

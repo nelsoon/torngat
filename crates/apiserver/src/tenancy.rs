@@ -10,7 +10,8 @@
 //! object while it is not being deleted, or not at all. No revision is stored: revisions start
 //! again after a restore.
 //!
-//! The deletes are in [`delete`]. There are no folders yet (R3-2e): a `parent` is refused.
+//! The deletes are in [`delete`], the platform's own organization in [`platform`]. There
+//! are no folders yet (R3-2e): a `parent` is refused.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -41,8 +42,13 @@ use crate::revision::etag;
 use crate::{ApiError, AppState};
 
 mod delete;
+mod platform;
 
 pub use delete::{delete_organization, delete_project};
+pub(crate) use platform::refuse_for_the_platform_s;
+pub use platform::{
+    LOOK_EVERY, PlatformOrganization, ensure_platform_organization, ensure_while_leading,
+};
 
 pub(crate) type Body<T> = Result<Json<T>, JsonRejection>;
 

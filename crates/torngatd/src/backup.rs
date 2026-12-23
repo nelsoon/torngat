@@ -1084,6 +1084,9 @@ pub(crate) async fn fill(
     }
     // A new history: nodes take this store's revisions, which are lower than theirs.
     torngat_controller::sync_history::replace_history(store).await?;
+    // The platform's own organization (#553), when the backup has none. A damaged one is logged and
+    // left, as any other organization's records are: it keeps no backup from being restored.
+    torngat_apiserver::ensure_platform_organization(store).await?;
     torngat_controller::identity::enroll(store, name, kept.as_ref().unwrap_or(identity)).await?;
     // Its membership of the store: a new member, for that key, its member key pinned.
     let members = torngat_members::restore(
@@ -2343,6 +2346,59 @@ mod tests {
         let r: torngat_api::node::Node =
             serde_json::from_slice(&get(keys::node(&name(n)).unwrap()).await).unwrap();
         (i.node_uid, r.metadata.uid)
+    }
+
+    /// #553: a restore makes the platform's own organization when the backup has none, and keeps the
+    /// one it has with its uid. One that is damaged, or marked as being deleted, refuses nothing: the
+    /// backup is restored, that organization as it was in it.
+    #[tokio::test]
+    async fn a_restore_keeps_or_makes_the_platform_organization_and_never_fails_for_it() {
+        use torngat_api::tenancy::{State, StateKey};
+        let tenancy = torngat_store::Prefix::new("tenancy", []).unwrap();
+        let restored = async |more: Vec<(Key, Vec<u8>)>| {
+            let mut rows = backup(vec![node_row("c1", &["controller"])]);
+            rows.extend(more);
+            let keep = Default::default();
+            let checked = check(&rows, &name("c1"), &keep).unwrap();
+            let data = tempfile::tempdir().unwrap();
+            let store = crate::open_store(data.path(), Cluster::New, checked.restorable.id)
+                .await
+                .unwrap();
+            let mine = ident("ab", Some(checked.node_uid));
+            fill(
+                &store,
+                rows,
+                &name("c1"),
+                &mine,
+                (None, &"9a".repeat(32)),
+                &keep,
+                checked,
+            )
+            .await
+            .unwrap();
+            let rows = store.list(&tenancy, None, 10).await.unwrap();
+            store.shutdown().await.unwrap();
+            let rows = rows.into_iter().map(|(k, v)| (k, v.value));
+            rows.collect::<Vec<_>>()
+        };
+        let made = restored(Vec::new()).await;
+        let names: Vec<_> = made.iter().map(|(k, _)| k.as_str()).collect();
+        let (record, state) = (
+            "tenancy/organizations/system",
+            "tenancy/state/organizations/system",
+        );
+        assert_eq!(names, [record, state]);
+        assert_eq!(restored(made.clone()).await, made);
+        let deleting = State::Deleting(OffsetDateTime::UNIX_EPOCH);
+        let deleting = StateKey {
+            uid: uuid::Uuid::now_v7(),
+            state: deleting,
+        };
+        for damaged in [b"{}".to_vec(), deleting.encode().unwrap()] {
+            let mut rows = made.clone();
+            rows[1].1 = damaged;
+            assert_eq!(restored(rows.clone()).await, rows);
+        }
     }
 
     /// Restores `rows` as node `n`, enrolled with a key of `spki`: the identity and the record of

@@ -132,6 +132,12 @@ const OPERATIONS: &[&str] = &[
 /// A file under no path lists each of its functions in [`FUNCTIONS`].
 const SIDES: &[(&str, &[Side])] = &[
     ("crates/apiserver/src/", &[Serving]),
+    // The platform's own organization (#553): made by `init` and `restore`, and by the serving
+    // program of a leader that finds none.
+    (
+        "crates/apiserver/src/tenancy/platform.rs",
+        &[Controller, Serving],
+    ),
     // The peer transport is the controller program's, by its directory: a new file or function
     // there takes that side without failing; only a key it adds to the serving or the
     // scheduling side is seen.
@@ -627,6 +633,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/tenancy/delete.rs",
         "record_at",
         "the record's key of the organization or project deleted, of its `Kind` (`record_of`)",
+    ),
+    (
+        "crates/apiserver/src/tenancy/platform.rs",
+        "ensure_platform_organization",
+        "the record's key and the state key of the platform's own organization (`record_key`, `state_key`)",
     ),
     (
         "crates/apiserver/src/tenancy/delete.rs",
@@ -3352,12 +3363,11 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
     (
         "api/src/iam.rs",
         "platform",
-        1,
-        "the node a role is on, in its text",
+        2,
+        "the node a role is on, in its text; the kind of a custom role's owner",
     ),
     ("api/src/name.rs", "platform", 1, "the platform's path"),
     ("api/src/tenancy.rs", "platform", 1, "the list itself"),
-    ("api/src/tenancy.rs", "system", 1, "the list itself"),
     ("api/src/tenancy.rs", "torngat", 1, "the list itself"),
     ("api/src/tenancy.rs", "default", 1, "the list itself"),
     (
@@ -3430,9 +3440,31 @@ fn reserved_words(t: &[Tok]) -> Vec<&'static str> {
     out
 }
 
-/// The code that may name an organization by a reserved name, in the form of [`RESERVED_WORDS`]:
-/// none today. The platform's own organization (#553) adds the function that makes it here.
-const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[];
+/// The code that may name an organization by a reserved name, in the form of [`RESERVED_WORDS`]: the
+/// name of the platform's own organization (#553), which the list of reserved names reads too. Who
+/// reads that name: [`READS_THE_SYSTEM_ORGANIZATION_S_NAME`].
+const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
+    "api/src/tenancy.rs",
+    "system",
+    1,
+    "the platform's own organization, `SYSTEM_ORGANIZATION`",
+)];
+
+/// Each function that reads the name of the platform's own organization (`SYSTEM_ORGANIZATION`), or
+/// calls the one that refuses something for it. A new one is one more thing in which that
+/// organization is not like any other: it is said in docs/SECURITY-NOTES.md (tenancy).
+const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
+    ("crates/apiserver/src/identity_providers.rs", "create_in"),
+    ("crates/apiserver/src/tenancy/delete.rs", "delete"),
+    (
+        "crates/apiserver/src/tenancy/platform.rs",
+        "ensure_platform_organization",
+    ),
+    (
+        "crates/apiserver/src/tenancy/platform.rs",
+        "refuse_for_the_platform_s",
+    ),
+];
 
 /// No organization has a right of its own, nor is one treated by its name (#553): the reserved
 /// names are asked for in one place, by the function that writes an organization, and no other
@@ -3448,26 +3480,7 @@ fn no_code_treats_an_organization_by_its_name() {
     let keys = r#"torngat_store::Key::new("platform", ["a"]); Kind { keyspace: "platform" }"#;
     assert!(see(keys).is_empty());
 
-    // The scan's files, and the two crates it leaves out.
-    let mut files: Vec<(String, Vec<Tok>)> = read_files(&root())
-        .into_iter()
-        .map(|f| (f.path, f.toks))
-        .collect();
-    for dir in ["api/src", "crates/store/src"] {
-        let mut todo = vec![root().join(dir)];
-        while let Some(p) = todo.pop() {
-            if p.ends_with("tests") || p.ends_with("tests.rs") {
-                continue;
-            }
-            if p.is_dir() {
-                todo.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                let path = p.strip_prefix(root()).unwrap().to_string_lossy();
-                let src = std::fs::read_to_string(&p).unwrap();
-                files.push((path.into_owned(), strip_tests(&lex(&src)).0));
-            }
-        }
-    }
+    let files = production_files();
     let mut words = BTreeMap::new();
     let (mut asking, mut reading) = (Vec::new(), Vec::new());
     for (path, toks) in &files {
@@ -3488,4 +3501,73 @@ fn no_code_treats_an_organization_by_its_name() {
         .chain(NAMES_AN_ORGANIZATION)
         .map(|(f, w, n, _)| ((*f, *w), *n));
     assert_eq!(words, listed.collect());
+}
+
+/// The platform's own organization differs from any other only where the list says (#553).
+#[test]
+fn only_these_places_read_the_platform_organization_s_name() {
+    const NAMES: [&str; 2] = ["SYSTEM_ORGANIZATION", "refuse_for_the_platform_s"];
+    let mut found = Vec::new();
+    // Beside the functions, only a `use`, the constant and the list of reserved names hold it.
+    let mut outside = BTreeMap::new();
+    for (path, toks) in &production_files() {
+        let named = |t: &[Tok]| {
+            let one = |t: &Tok| NAMES.iter().any(|n| is_ident(Some(t), n));
+            t.iter().filter(|t| one(t)).count()
+        };
+        let mut inside = 0;
+        for f in functions(toks) {
+            let n = named(&toks[f.body.0..f.body.1]);
+            // Its own name is before its body.
+            inside += n + usize::from(NAMES.contains(&f.name.as_str()));
+            if n > 0 || NAMES.contains(&f.name.as_str()) {
+                found.push((path.clone(), f.name));
+            }
+        }
+        let rest = named(toks) - inside;
+        if rest > 0 {
+            outside.insert(path.clone(), rest);
+        }
+    }
+    found.sort();
+    let listed = READS_THE_SYSTEM_ORGANIZATION_S_NAME
+        .iter()
+        .map(|(p, f)| ((*p).to_owned(), (*f).to_owned()));
+    assert_eq!(found, listed.collect::<Vec<_>>());
+    let outside: Vec<_> = outside.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+    assert_eq!(
+        outside,
+        [
+            ("api/src/tenancy.rs", 2),
+            ("crates/apiserver/src/identity_providers.rs", 1),
+            ("crates/apiserver/src/tenancy.rs", 1),
+            ("crates/apiserver/src/tenancy/delete.rs", 1),
+            ("crates/apiserver/src/tenancy/platform.rs", 1),
+        ]
+    );
+}
+
+/// The production code of every crate and of `api/`, by file: the scan's files, and the two crates
+/// it leaves out.
+fn production_files() -> Vec<(String, Vec<Tok>)> {
+    let mut files: Vec<(String, Vec<Tok>)> = read_files(&root())
+        .into_iter()
+        .map(|f| (f.path, f.toks))
+        .collect();
+    for dir in ["api/src", "crates/store/src"] {
+        let mut todo = vec![root().join(dir)];
+        while let Some(p) = todo.pop() {
+            if p.ends_with("tests") || p.ends_with("tests.rs") {
+                continue;
+            }
+            if p.is_dir() {
+                todo.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let path = p.strip_prefix(root()).unwrap().to_string_lossy();
+                let src = std::fs::read_to_string(&p).unwrap();
+                files.push((path.into_owned(), strip_tests(&lex(&src)).0));
+            }
+        }
+    }
+    files
 }

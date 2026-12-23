@@ -23,8 +23,11 @@ pub const MAX_DESCRIPTION_LEN: usize = 256;
 pub const MAX_FOLDER_DEPTH: usize = 4;
 /// Most folders in an organization.
 pub const MAX_FOLDERS_PER_ORGANIZATION: usize = 256;
+/// The platform's own organization: the operators' own projects. The platform makes it itself.
+pub const SYSTEM_ORGANIZATION: &str = "system";
 /// Names no organization can be created with.
-pub const RESERVED_ORGANIZATION_NAMES: [&str; 4] = ["platform", "system", "torngat", "default"];
+pub const RESERVED_ORGANIZATION_NAMES: [&str; 4] =
+    ["platform", SYSTEM_ORGANIZATION, "torngat", "default"];
 
 /// What is wrong with an organization, a folder or a project. No message repeats a text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

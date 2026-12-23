@@ -30,6 +30,12 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## An organization of your own
+
+Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few
+seconds after the update. It cannot be deleted. A program that reads the list of organizations sees one more: leave it out of
+what you bill. See [Your own workloads](organizations.md#your-own-workloads).
+
 ## Projects and organizations can be deleted
 
 - `torngat project delete ORG/PROJECT` and `torngat org delete ORG`, and `DELETE` in the API, delete a project or an

@@ -478,11 +478,13 @@ fn backup_and_restore() {
 
 /// A backup carries the organizations and the projects with what the platform keeps beside them:
 /// after a restore they are as they were, with their uids, a name in use is still in use, and a
-/// create sent again with its request id from before the backup answers the same organization.
+/// create sent again with its request id from before the backup answers the same organization. So
+/// is the platform's own organization, which `init` made (#553).
 #[test]
 fn a_backup_carries_the_tenancy_keyspace() {
     const ORG: &str = "/v1/orgs/acme";
     const WEB: &str = "/v1/orgs/acme/projects/web";
+    const SYSTEM: &str = "/v1/orgs/system";
     const TAKEN: &str = "/v1/platform/organizations?organization_id=acme";
     let new = format!("{TAKEN}&request_id=0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b");
     // Revisions start again after a restore, and etags with them.
@@ -498,7 +500,8 @@ fn a_backup_carries_the_tenancy_keyspace() {
     let asked = r#"{"spec": {"display_name": "Acme"}}"#;
     r.post(&new, asked);
     r.post("/v1/orgs/acme/projects?project_id=web", r#"{"spec": {}}"#);
-    let before = [ORG, WEB].map(|p| parsed(&r.get(p)));
+    let before = [ORG, WEB, SYSTEM].map(|p| parsed(&r.get(p)));
+    assert_eq!(before[2]["status"]["phase"], "active");
     let file = dir.path().join("backup");
     std::fs::write(&file, r.backup()).unwrap();
     drop(r);
@@ -507,7 +510,7 @@ fn a_backup_carries_the_tenancy_keyspace() {
     let confirmed = format!("{first}\nyes\n");
     ok(torngatd_with(&restore_args(&file), &b, &confirmed));
     let r = run(&b);
-    assert_eq!([ORG, WEB].map(|p| parsed(&r.get(p))), before);
+    assert_eq!([ORG, WEB, SYSTEM].map(|p| parsed(&r.get(p))), before);
     let create = |path: &str| r.send(Some(&r.key), "POST", path, asked);
     assert_eq!(create(TAKEN).0, 409);
     let (status, again) = create(&new);
