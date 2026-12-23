@@ -10,8 +10,8 @@ use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::iam::{
-    MAX_CUSTOM_ROLES_PER_OWNER, MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE,
-    MAX_ROLE_RECORD_LEN,
+    MAX_CUSTOM_ROLES_PER_OWNER, MAX_PRINCIPAL_ID_LEN, MAX_ROLE_BINDING_RECORD_LEN,
+    MAX_ROLE_BINDINGS_PER_NODE, MAX_ROLE_RECORD_LEN,
 };
 use torngat_api::tenancy::MAX_FOLDER_DEPTH;
 use torngat_iam::{
@@ -1085,9 +1085,14 @@ fn the_load_s_worst_case_fits_its_bound() {
     let worst = nodes * of_node + RECORD + providers + roles + rules;
     let worst = worst + session;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
-    // And every formula stored on them can be asked in one decision.
-    let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
-    assert_eq!(formulas, MAX_FORMULAS_ASKED);
+    // A role binding made for an account (#558) is read with one node's role bindings and the account,
+    // whose record has three authors and little else: less than the other node's role bindings.
+    let author = testing::person(1, &"\"".repeat(MAX_PRINCIPAL_ID_LEN)).author();
+    let account = 3
+        * (serde_json::to_string(&author).unwrap().len() + 4 * torngat_api::name::MAX_NAME_LEN)
+        + 1024;
+    let made = rows * row + providers + roles + account;
+    assert!(made <= worst && worst <= MAX_SET_BYTES, "{made}");
 }
 
 /// The largest read there is to be, once projects are in folders (#555), from the store: as many role

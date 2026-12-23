@@ -63,7 +63,7 @@ impl Env {
 }
 
 /// Writes something in `acme`, once, right after what a change of role bindings rests on was read:
-/// such a read asks for no key.
+/// such a read asks for rows, and for no key but an account's.
 struct ThenWrites(Store, Mutex<Option<Operation>>);
 
 impl ReadIndexed for ThenWrites {
@@ -74,10 +74,9 @@ impl ReadIndexed for ThenWrites {
     fn read_set(&self, set: ReadSet, _: Instant) -> Answer<'_, SetRead> {
         Box::pin(async move {
             let read = self.0.read_set(&set).await?;
-            let write = match set.keys() {
-                [] => self.1.lock().unwrap().take(),
-                _ => None,
-            };
+            let of_account = |k: &Key| k.as_str().contains("/serviceaccounts/");
+            let is_it = !set.prefixes().is_empty() && set.keys().iter().all(of_account);
+            let write = is_it.then(|| self.1.lock().unwrap().take()).flatten();
             if let Some(write) = write {
                 moves(&self.0, &org(), vec![write]).await;
             }

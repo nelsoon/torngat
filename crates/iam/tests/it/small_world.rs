@@ -28,7 +28,7 @@
 //! - Who may give a role where a node is not active or a provider not enabled.
 //! - With two grants: other roles, grantees and callers than [`TWO`] has, and what is asked on `db` or on
 //!   the platform.
-//! - Other permissions than two of each side ([`READS`], [`WRITES`]) and the one that no account has
+//! - Other permissions than two of each side ([`READS`], [`WRITES`]) and what no account has
 //!   ([`WITHHELD`]), and one asked on the other side.
 //!   Which permission is in which role is pinned whole in `roles.rs`, and which a custom role may hold is
 //!   gone through whole in `custom.rs`: here one has a single open one.
@@ -189,8 +189,8 @@ const WRITES: [Permission; 2] = [
     Permission::PlatformNodesUpdate,
 ];
 
-/// What no service account has (Q714 a): among the predefined roles, `admin` alone holds it.
-const WITHHELD: Permission = Permission::IamServiceAccountKeysCreate;
+/// What no service account has (Q714 a).
+const WITHHELD: &[Permission] = &[Permission::IamServiceAccountKeysCreate];
 
 /// One question, printed whole when the answers differ.
 #[derive(Debug, Clone)]
@@ -347,7 +347,7 @@ impl Case {
 
     /// Q714 a: an account never adds a key to an account, whatever its role.
     fn is_withheld(&self) -> bool {
-        matches!(self.caller, Caller::App(..)) && self.permission == WITHHELD
+        matches!(self.caller, Caller::App(..)) && WITHHELD.contains(&self.permission)
     }
 
     /// Whether this grant gives the caller the permission.
@@ -958,7 +958,7 @@ fn every_question_with_one_grant() {
 #[test]
 fn no_account_has_what_is_withheld() {
     let of = Size {
-        asks: [&[WITHHELD], &[WITHHELD]],
+        asks: [WITHHELD, WITHHELD],
         ..ONE
     };
     let mut compared = Compared::default();

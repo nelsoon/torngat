@@ -5,12 +5,20 @@ use std::time::Duration;
 
 use torngat_api::iam::{
     AccountOwner, MAX_ACCOUNT_KEYS_PER_ORGANIZATION, MAX_ACCOUNTS_PER_ORGANIZATION,
+    MAX_CUSTOM_ROLES_PER_OWNER, MAX_PRINCIPAL_ID_LEN, MAX_ROLE_BINDING_RECORD_LEN,
+    MAX_ROLE_RECORD_LEN, RoleName,
 };
-use torngat_iam::{AccountKeyCount, AccountKeyRecord, AccountRecord, Format};
+use torngat_api::identity::{
+    MAX_AUDIENCES, MAX_CA_LEN, MAX_PROVIDER_TEXT_LEN, MAX_PROVIDERS_PER_ORGANIZATION,
+};
+use torngat_api::meta::{MAX_LABEL_KEY_LEN, MAX_LABEL_VALUE_LEN, MAX_LABELS};
+use torngat_iam::{
+    AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, Catalogue, Format,
+};
 use torngat_pki::admin::AdminFingerprint;
 
 use tokio::sync::oneshot;
-use torngat_store::Operation;
+use torngat_store::{MAX_SET_BYTES, MAX_SET_KEYS, Operation};
 
 use super::grants::{ACME, WEB, parsed};
 use super::*;
@@ -781,7 +789,7 @@ fn acme_s(role: &str, name: &str) -> Value {
 }
 
 /// S-R7: a role is given to an account of the organization, on it and on its project, a disabled one
-/// too, by who holds the role; the server sets the account's uid. The same is given once.
+/// too, by who may make role bindings; the server sets the account's uid. The same is given once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_is_given_to_an_account_with_its_uid() {
     let e = Env::new().await;
@@ -814,6 +822,40 @@ async fn a_role_is_given_to_an_account_with_its_uid() {
                 );
             }
         }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// S-R22: who may make role bindings and holds `viewer` gives an account that, and no role that they
+/// do not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_is_given_a_role_by_who_holds_it() {
+    let e = Env::new().await;
+    e.new_account("app").await;
+    let viewer = Catalogue::predefined();
+    let viewer = viewer.role(&RoleName::new("viewer").unwrap()).unwrap();
+    let mut may: Vec<_> = viewer.permissions.iter().map(|p| p.name()).collect();
+    may.push(Permission::IamRoleBindingsCreate.name());
+    e.role("giver", 1, &may).await;
+    e.give_own(ACME, "giver", "greg").await;
+    for (on, uri) in [(org(), ACME), (web(), WEB)] {
+        let before = e.ids(&on).await;
+        for role in ["editor", "admin", "auditor"] {
+            let give = acme_s(role, "app");
+            let (status, _, v) = e.call(e.user("greg"), "POST", uri, give).await;
+            let v = parsed(&v);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+            // Not for want of the permission to make role bindings.
+            let said = v["error"]["message"].as_str().unwrap();
+            assert!(
+                said.starts_with(&format!("the role {role} is given only by")),
+                "{said}"
+            );
+        }
+        assert_eq!(e.ids(&on).await, before);
+        let give = acme_s("viewer", "app");
+        let (status, _, v) = e.call(e.user("greg"), "POST", uri, give).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
     }
     e.store.shutdown().await.unwrap();
 }
@@ -938,21 +980,80 @@ async fn a_deleted_account_s_role_binding_says_that_it_is_gone() {
     e.store.shutdown().await.unwrap();
 }
 
-/// With as many accounts as an organization can have, its role bindings are still read.
+/// With as many accounts as an organization can have, each as large as one can be, beside as much else
+/// as fits, role bindings are still given, listed and read: all of it together is over the bound of
+/// one read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn role_bindings_are_read_beside_the_most_accounts() {
+    // With its certificate, each line break of which JSON writes as two, its audiences and its labels.
+    const LABELS: usize = MAX_LABELS * (MAX_LABEL_KEY_LEN + 2 * MAX_LABEL_VALUE_LEN);
+    const LARGEST: usize = 2 * (MAX_CA_LEN + MAX_AUDIENCES * MAX_PROVIDER_TEXT_LEN) + LABELS;
+    // As many as leave a place for each that the test gives.
+    const DAMAGED: usize = MAX_ROLE_BINDINGS_PER_NODE - MAX_SET_KEYS - 1;
     let e = Env::new().await;
     e.new_account("app").await;
     let mut account = e.accounts().await.remove("app").unwrap();
+    let quoted = "\"".repeat(MAX_PRINCIPAL_ID_LEN);
+    let author = testing::person(7, &quoted).author();
+    account.created_by.clone_from(&author);
+    let key = |n: u8| AccountKey {
+        name: Name::new(format!("k{n}{}", "k".repeat(61))).unwrap(),
+        fingerprint: fingerprint(n),
+        create_time: account.create_time,
+        expire_time: account.create_time,
+        created_by: author.clone(),
+    };
+    account.keys = vec![key(1), key(2)];
+    let mut size = 0;
+    let mut put = async |key: String, value: Vec<u8>| {
+        size += key.len() + value.len();
+        e.put_raw(&key, value).await;
+    };
     for n in 1..MAX_ACCOUNTS_PER_ORGANIZATION {
-        account.name = Name::new(format!("a{n}")).unwrap();
+        account.name = Name::new(format!("a{n:03}{}", "n".repeat(59))).unwrap();
         let key = format!("iam/orgs/acme/serviceaccounts/{}", account.name);
-        e.put_raw(&key, serde_json::to_vec(&account).unwrap()).await;
+        put(key, serde_json::to_vec(&account).unwrap()).await;
     }
-    assert_eq!(e.accounts().await.len(), MAX_ACCOUNTS_PER_ORGANIZATION);
-    e.done("POST", WEB, acme_s("viewer", "a255")).await;
-    let all = e.done("GET", WEB, json!({})).await;
-    assert_eq!(all["items"].as_array().unwrap().len(), 1);
+    // Damaged ones count as the others do. The key gives a role all the same.
+    for n in 0..MAX_CUSTOM_ROLES_PER_OWNER {
+        put(
+            format!("iam/orgs/acme/roles/r{n}"),
+            vec![b'x'; MAX_ROLE_RECORD_LEN],
+        )
+        .await;
+    }
+    // Beside `idp`. The rest of a provider's largest record is not counted.
+    for n in 1..MAX_PROVIDERS_PER_ORGANIZATION {
+        let key = format!("iam/orgs/acme/providers/p{n}");
+        put(key, vec![b'x'; LARGEST]).await;
+    }
+    for n in 0..DAMAGED {
+        let key = format!("iam/orgs/acme/projects/web/bindings/0{n}");
+        put(key, vec![b'x'; MAX_ROLE_BINDING_RECORD_LEN]).await;
+    }
+    assert!(size > MAX_SET_BYTES, "{size}");
+    // More accounts on one page than one read has keys.
+    let some: Vec<_> = e
+        .accounts()
+        .await
+        .into_keys()
+        .take(MAX_SET_KEYS + 1)
+        .collect();
+    for name in &some {
+        let made = e.done("POST", WEB, acme_s("viewer", name)).await;
+        assert_eq!(made["status"], json!({"applies": true}));
+        let one = format!("{WEB}/{}", made["metadata"]["uid"].as_str().unwrap());
+        assert_eq!(e.done("GET", &one, json!({})).await, made);
+    }
+    let all = e
+        .done("GET", &format!("{WEB}?page_size=1000"), json!({}))
+        .await;
+    let items = all["items"].as_array().unwrap();
+    let apply = items.iter().filter(|b| b["status"]["applies"] == true);
+    assert_eq!(
+        (items.len(), apply.count()),
+        (DAMAGED + some.len(), some.len())
+    );
     e.store.shutdown().await.unwrap();
 }
 

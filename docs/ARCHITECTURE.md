@@ -857,8 +857,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   names the identity provider, or the service account with its owner, and the server sets its uid. It
   asks two things of its caller, in one decision: `iam.roleBindings.create`, and that they hold every
   permission of the role there (`Authorized::giving`). Each write is made on the revision of the node's state key, read before the
-  node's role bindings and the organization's providers and accounts, and puts that key again; a create also
-  on the revision of the provider or the account. An account is the organization's own (a project's cannot be
+  node's role bindings and the organization's providers, and puts that key again; a create also
+  on the revision of the provider or the account, read in the same view. Only the accounts that are named are
+  read, by key, as all that there can be would not fit in one read; for an answer's `status`, after the role bindings. An account is the organization's own (a project's cannot be
   recorded yet), and can be disabled; the role binding of one that was deleted stays, with the reason
   `account_gone`, until it is removed. So the bound of 256, the refusal of a second one that gives the
   same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`

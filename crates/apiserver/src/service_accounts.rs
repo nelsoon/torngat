@@ -84,12 +84,12 @@ impl AccountName {
 // (`crates/torngatd/tests/store_sides.rs`) reads them here, and takes one it cannot read for the
 // whole keyspace.
 
-pub(crate) fn accounts(org: &Name) -> Result<Prefix, ApiError> {
+fn accounts(org: &Name) -> Result<Prefix, ApiError> {
     Prefix::new("iam", ["orgs", org.as_str(), "serviceaccounts"])
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-fn account_key(org: &Name, n: &Name) -> Result<Key, ApiError> {
+pub(crate) fn account_key(org: &Name, n: &Name) -> Result<Key, ApiError> {
     store_key(
         "iam",
         &["orgs", org.as_str(), "serviceaccounts", n.as_str()],
