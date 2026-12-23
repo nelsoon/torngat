@@ -146,6 +146,11 @@ impl Double {
         std::mem::take(&mut self.state.lock().unwrap().requests)
     }
 
+    /// Its key set, as it serves it.
+    pub fn key_set(&self) -> Value {
+        self.state.lock().unwrap().key_set()
+    }
+
     /// A token of `claims`, signed with its key.
     pub fn token(&self, claims: &Value) -> String {
         let state = self.state.lock().unwrap();
@@ -162,15 +167,19 @@ fn b64(bytes: impl AsRef<[u8]>) -> String {
 }
 
 impl State {
-    fn answer_to(&self, path: &str) -> Answer {
-        if let Some(answer) = self.answers.get(path) {
-            return answer.clone();
-        }
+    fn key_set(&self) -> Value {
         let keys = self.keys.iter().map(|(kid, key)| {
             let point = key.public_key().as_ref();
             json!({"kty": "EC", "crv": "P-256", "kid": kid, "use": "sig", "alg": "ES256",
                 "x": b64(&point[1..33]), "y": b64(&point[33..])})
         });
+        json!({"keys": keys.collect::<Vec<_>>()})
+    }
+
+    fn answer_to(&self, path: &str) -> Answer {
+        if let Some(answer) = self.answers.get(path) {
+            return answer.clone();
+        }
         match path {
             DISCOVERY => Answer::ok(
                 json!({
@@ -179,7 +188,7 @@ impl State {
                 })
                 .to_string(),
             ),
-            KEYS => Answer::ok(json!({"keys": keys.collect::<Vec<_>>()}).to_string()),
+            KEYS => Answer::ok(self.key_set().to_string()),
             _ => Answer::Raw(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()),
         }
     }

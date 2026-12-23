@@ -1559,6 +1559,46 @@ async fn rejects_invalid_input() {
     e.store.shutdown().await.unwrap();
 }
 
+/// No claim is stored, by a create or by a change; an instance that an earlier version stored with
+/// one can be read, relabelled, and changed without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claims_are_refused_at_a_create_and_at_a_change() {
+    let e = env().await;
+    let refused = |(s, v): (StatusCode, Value)| {
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{v}");
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(said.contains("claims are not available yet"), "{said}");
+    };
+    let mut claims = spec();
+    claims["claims"] = json!(["gpu"]);
+    let with = json!({"spec": claims});
+    let without = json!({"spec": spec()});
+    let uri = format!("{BASE}?instance_id=vm-1");
+    refused(call(&e.app, "POST", &uri, Some(with.clone()), true).await);
+    let one = format!("{BASE}/vm-1");
+    let (s, _) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, v) = call(&e.app, "POST", &uri, Some(without.clone()), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    refused(call(&e.app, "PATCH", &one, Some(with.clone()), true).await);
+
+    edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+        assert_eq!(v["spec"]["claims"], json!([]));
+        v["spec"]["claims"] = json!(["gpu"]);
+    })
+    .await;
+    let (s, v) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!((s, &v["spec"]["claims"]), (StatusCode::OK, &json!(["gpu"])));
+    refused(call(&e.app, "PATCH", &one, Some(with), true).await);
+    let labels = json!({"labels": {"env": "dev"}});
+    for (body, claims) in [(labels, json!(["gpu"])), (without, json!([]))] {
+        let (s, v) = call(&e.app, "PATCH", &one, Some(body), true).await;
+        assert_eq!((s, &v["spec"]["claims"]), (StatusCode::OK, &claims), "{v}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssh_keys_and_user_data() {
     let e = env().await;
@@ -8092,12 +8132,13 @@ async fn a_change_of_an_identity_provider_is_logged() {
     let e = env().await;
     let logs = LogCapture::start();
     let corp = "/v1/orgs/acme/identityProviders/corp";
+    let disable = "/v1/orgs/acme/identityProviders/corp:disable";
     let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
     let spec = |disabled: bool| {
         json!({"spec": {"issuer": "https://secret.example", "audiences": ["Secret"],
                         "disabled": disabled}})
     };
-    let mut uid = String::new();
+    let (mut uid, mut etag) = (String::new(), serde_json::Value::Null);
     let mut longer = spec(true)["spec"].take();
     longer["max_token_age_seconds"] = json!(7200);
     for (method, uri, body, want) in [
@@ -8110,15 +8151,22 @@ async fn a_change_of_an_identity_provider_is_logged() {
             Some(json!({"labels": {"a": "secret"}})),
             StatusCode::OK,
         ),
-        ("PATCH", corp, Some(spec(true)), StatusCode::OK),
+        ("POST", disable, Some(json!({})), StatusCode::OK),
         ("PATCH", corp, Some(json!({"spec": longer})), StatusCode::OK),
         ("PATCH", corp, Some(spec(false)), StatusCode::BAD_REQUEST),
         ("DELETE", corp, None, StatusCode::TOO_MANY_REQUESTS),
     ] {
+        let body = body.map(|mut body| {
+            if (method, want) == ("PATCH", StatusCode::OK) {
+                body["etag"] = etag.clone();
+            }
+            body
+        });
         let (s, v) = call(&e.app, method, uri, body, true).await;
         assert_eq!(s, want, "{method} {uri}: {v}");
         if let Some(made) = v["metadata"]["uid"].as_str() {
             uid = made.to_owned();
+            etag = v["metadata"]["etag"].clone();
         }
     }
     // Its record damaged, and the minute since its create over.
