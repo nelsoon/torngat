@@ -66,6 +66,7 @@ pub enum StorageError {
 pub type StoragePool = Object<StoragePoolSpec, StoragePoolStatus>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StorageDriver {
     /// Thick logical volumes in an LVM volume group.
@@ -76,6 +77,7 @@ pub enum StorageDriver {
 
 /// Storage on one node, made by the operator: the platform uses it but never creates or erases it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StoragePoolSpec {
     pub node: Name,
     pub driver: StorageDriver,
@@ -121,6 +123,7 @@ impl StoragePoolSpec {
 
 /// What a pool can do, reported by its driver and never inferred from its name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StorageCapabilities {
     #[serde(default)]
     pub snapshots: bool,
@@ -129,6 +132,7 @@ pub struct StorageCapabilities {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StoragePoolStatus {
     /// The unique id of the node `spec.node` names (#181), server-set: copied from that node's
     /// record when the pool is created, kept by every later write of the status, never
@@ -165,6 +169,7 @@ pub struct StoragePoolStatus {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PoolHealthState {
     /// Not known: the node has not looked, or could not.
@@ -178,6 +183,7 @@ pub enum PoolHealthState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ScanKind {
     /// Reads everything to find and repair errors.
@@ -188,6 +194,7 @@ pub enum ScanKind {
 
 /// A scrub or resilver in progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PoolScan {
     pub kind: ScanKind,
     /// 0 to 100.
@@ -196,6 +203,7 @@ pub struct PoolScan {
 
 /// Health of a pool's storage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PoolHealth {
     #[serde(default)]
     pub state: PoolHealthState,
@@ -210,6 +218,7 @@ pub struct PoolHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<PoolScan>,
     /// When the last scrub that ran to the end ended.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -271,6 +280,7 @@ pub type VolumeType = Object<VolumeTypeSpec>;
 
 /// What tenants choose from. Its pools are the operator's business.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VolumeTypeSpec {
     pub pools: BTreeSet<Name>,
     #[serde(default)]
@@ -283,6 +293,7 @@ pub struct VolumeTypeSpec {
 /// One limit: the same for every volume (`value`), or by the volume's size (`per_gib`, within
 /// `min` and `max`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Limit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,6 +344,7 @@ impl Limit {
 
 /// For a while, a disk may go `factor` times faster than its limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Burst {
     pub factor: u32,
@@ -342,6 +354,7 @@ pub struct Burst {
 /// What each disk of a volume type may do. A kind (IOPS, bytes per second) is limited in total or
 /// for reads and writes apart, not both.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DiskLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +477,7 @@ impl VolumeTypeSpec {
 pub type Volume = Object<VolumeSpec, VolumeStatus>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VolumeSpec {
     pub volume_type: Name,
     pub size_gib: u64,
@@ -505,6 +519,7 @@ impl VolumeSpec {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VolumePhase {
     /// Not placed yet: waits for its first use.
@@ -521,6 +536,7 @@ pub enum VolumePhase {
 
 /// What a volume was made for, by the platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum VolumeOwner {
     /// An instance's boot disk.
@@ -558,6 +574,7 @@ impl VolumeOwner {
 
 /// The image that a volume is filled from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Fill {
     /// The image's uid.
     pub image: Uuid,
@@ -569,12 +586,14 @@ pub struct Fill {
 
 /// A pool, and not one made later with the same name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PoolRef {
     pub name: Name,
     pub uid: Uuid,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VolumeStatus {
     #[serde(default)]
     pub phase: VolumePhase,

@@ -89,6 +89,12 @@ not the stored objects: nothing a customer wrote is in it but the names. A reque
 at most 10,000 objects and then answers what it found, so a page can be short, or empty, with a
 token: only a page without one is the last.
 
+The types of `api/` can say what they are as JSON Schema 2020-12 (#562, being built: it is what the
+API's description will be made of): `schemars::JsonSchema`, only with the feature `schema` of
+`torngat-api`, which no release build has (`scripts/test-no-schemas.sh`). Most schemas are derived
+from the attributes `serde` uses; those of the types read by code of our own, and of the enums that
+read a value they do not know, are in `api/src/schema.rs`. See docs/TESTING.md.
+
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
 read, changed and deleted; no folder yet). Four names are reserved, refused by the function that writes an
 organization; no code treats an organization by its name but the platform's own, `system` (#553, `tenancy/platform.rs`):

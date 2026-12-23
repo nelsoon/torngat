@@ -313,7 +313,8 @@ request cancels that pull request's older run (`concurrency`: the group is the p
 else the run id, and only a pull request run is cancelled), so a run on `main` or the weekly run is
 never cancelled. `scripts/ci-local.sh` runs the same commands one after the other, with no
 partition, and `scripts/test-ci-workflow.sh` checks that each command of `ci-local.sh` is run once
-by `scripts`, `lint`, `build-tests` or `test`. The tests that this script and the partitions' arithmetic cannot
+by `scripts`, `lint`, `build-tests` or `test`. `scripts/test-no-schemas.sh` is in `lint`, not in `scripts`: it
+asks cargo about crates that must be on the machine. The tests that this script and the partitions' arithmetic cannot
 show are read once from a real run: the three `Summary` lines add up to the number of tests in
 `cargo nextest list`. `docs/SECURITY-NOTES.md`, "Required check", holds the rules.
 

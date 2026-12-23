@@ -16,6 +16,8 @@ pub use health::*;
 pub type Node = Object<NodeSpec, NodeStatus>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "NodeRole"))]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Controller,
@@ -69,6 +71,7 @@ pub const PEER_PORT: u16 = 7445;
 /// What a member of the store's Raft group may do. Recorded in its member record, never in a
 /// certificate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MemberKind {
     /// May vote and lead.
@@ -90,6 +93,7 @@ impl MemberKind {
 /// Where a member of the store's Raft group is in its life. `removed` is for good: the record is
 /// kept (its Raft id is never used again) and never changes again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MemberState {
     /// Recorded, not yet in the Raft group.
@@ -123,6 +127,7 @@ impl MemberState {
 /// A node's member record, as node status shows it. Server-set (read from the record): never
 /// taken from the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MemberStatus {
     /// Its Raft id, never used for another member.
     pub id: u64,
@@ -130,8 +135,13 @@ pub struct MemberStatus {
     pub state: MemberState,
     /// Its peer listener (`ip:port`), when one is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<crate::schema::SocketAddress>")
+    )]
     pub address: Option<std::net::SocketAddr>,
     /// When it entered its state.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub since: time::OffsetDateTime,
 }
@@ -139,6 +149,7 @@ pub struct MemberStatus {
 /// The members of the store's Raft group with their health (`GET /v1/platform/members`, operator
 /// API): each record that is not removed, with what the answering controller's Raft says of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MemberList {
     pub members: Vec<MemberHealth>,
     /// The leader the answering controller knows of (its Raft id), if any.
@@ -155,6 +166,7 @@ pub struct MemberList {
 
 /// One member of [`MemberList`]: its record, and what the leader's Raft says of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MemberHealth {
     /// Its Raft id.
     pub id: u64,
@@ -162,8 +174,13 @@ pub struct MemberHealth {
     pub kind: MemberKind,
     pub state: MemberState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<crate::schema::SocketAddress>")
+    )]
     pub address: Option<std::net::SocketAddr>,
     /// When its record entered its state.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub since: time::OffsetDateTime,
     /// Its place in Raft's membership, as the leader sees it (absent when not answered by the
@@ -180,6 +197,7 @@ pub struct MemberHealth {
     pub last_contact_ms: Option<u64>,
     /// When the keys a leader needs were given to it (a controller member that does not vote;
     /// absent: never).
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -207,6 +225,7 @@ pub struct MemberHealth {
 /// from stored facts at each read: `failed` is not an end (still waiting, past the role's time
 /// limit), and only `done` and `forced` end a removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RemovalState {
     /// The role was taken away; the controller's own part is not over (a member record still
@@ -230,6 +249,7 @@ pub enum RemovalState {
 /// member records, their cleared marks and the node's own report, never taken from the agent nor
 /// stored with the node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleRemoval {
     /// The node, where the entry is listed apart from it (`GET /v1/platform/roleRemovals`, the
     /// answer of force and forget); absent in the node's own `status.role_removals`.
@@ -243,10 +263,12 @@ pub struct RoleRemoval {
     /// still `removing`, when it became `removing`: `ended` says when the restore marked it).
     /// For a removal of `compute` whose record cannot be read (`error` set), the epoch
     /// (1970-01-01T00:00:00Z): no time is known, and the field means nothing.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub since: time::OffsetDateTime,
     /// When it is shown failed if it still waits then; absent while it has no time limit (a
     /// member record still `removing`).
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -287,6 +309,7 @@ pub struct RoleRemoval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
     /// For a removal that ended: when (on the clock of the controller that ended it).
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -302,11 +325,13 @@ pub struct RoleRemoval {
 /// What [`RoleRemoval::compute`] shows of a removal of `compute`, from its removal record and the
 /// instances assigned to the node. Server-set, display only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ComputeRemoval {
     /// Its number, from 1: what `forceRemoveRole` and `withdrawForce` name.
     pub number: u64,
     /// When an administrator last asked to force it (`by` names whose key); absent: no force
     /// asked, or withdrawn.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -315,6 +340,7 @@ pub struct ComputeRemoval {
     pub force_asked: Option<time::OffsetDateTime>,
     /// When that force is due: its request's time plus its wait. The leader starts it at its
     /// first round from then on.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -323,6 +349,7 @@ pub struct ComputeRemoval {
     pub force_at: Option<time::OffsetDateTime>,
     /// When the leader started the force: the node stops every guest on it; nothing changes the
     /// force from then on.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -336,6 +363,7 @@ pub struct ComputeRemoval {
 
 /// An instance that holds a node whose `compute` is being removed ([`ComputeRemoval::holders`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RemovalHolder {
     /// `<org>/<project>/<instance>`.
     pub instance: String,
@@ -370,6 +398,7 @@ pub const HOW_DONE: &str = "done";
 /// not over, or with `?state=ended` those that ended, of every node, records whose node record is
 /// gone included.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleRemovalList {
     pub removals: Vec<RoleRemoval>,
 }
@@ -379,6 +408,7 @@ pub struct RoleRemovalList {
 /// its member record (one id per call); for `compute`, `number` names its removal. A stale view
 /// never forces another removal: an id or a number that is not one that waits is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ForceRemoveRole {
     pub role: Role,
@@ -448,6 +478,7 @@ impl ForceRemoveRole {
 /// decision Q239 c): withdraws the force of `compute`'s removal `number` while it waits; the
 /// removal is a normal one again. Refused once the force has started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct WithdrawForce {
     pub role: Role,
@@ -473,6 +504,7 @@ impl WithdrawForce {
 /// Body of `POST /v1/platform/members/{node}:forget` (operator API): ends the wait for member
 /// `member` of that node (one id per call) without its node's word.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ForgetMember {
     pub member: u64,
@@ -548,6 +580,7 @@ impl MemberKind {
 
 /// A member's place in Raft's membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RaftRole {
     Leader,
@@ -561,6 +594,7 @@ pub enum RaftRole {
 /// `Sync` stream (kind `MEMBER`, one object per node). Control protocol only: never on an API
 /// route. Read from the member records, never from what a node reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MemberInstruction {
     /// The node's Raft id (its member record's).
@@ -571,6 +605,10 @@ pub struct MemberInstruction {
     pub action: MemberAction,
     /// Its own peer listener, as its member record holds it (`join` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<crate::schema::SocketAddress>")
+    )]
     pub address: Option<std::net::SocketAddr>,
     /// The leader it takes its first data from, once (`join` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -584,6 +622,7 @@ pub struct MemberInstruction {
 
 /// What a node does with its membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MemberAction {
     /// Become the member `id` (a non-voting one, or a controller that does not vote yet): an empty
@@ -596,10 +635,12 @@ pub enum MemberAction {
 /// A member as another member first knows it: its Raft id, its node, its peer listener and the
 /// SHA-256 of the peer key pinned for it (the key its peer certificate is for).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MemberLeader {
     pub id: u64,
     pub node: crate::Name,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::SocketAddress"))]
     pub address: std::net::SocketAddr,
     pub spki_sha256: String,
 }
@@ -650,6 +691,7 @@ impl MemberInstruction {
 /// does not know are ignored (a later release may add some), and an entry of a kind it does not
 /// know is skipped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControllerList {
     /// [`ControllerList::VERSION`].
     pub version: u32,
@@ -658,6 +700,7 @@ pub struct ControllerList {
 
 /// One controller of a [`ControllerList`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListedController {
     pub node: crate::Name,
     /// Its Raft id (its member record's).
@@ -665,6 +708,7 @@ pub struct ListedController {
     pub kind: ListedKind,
     /// Its control endpoint: the IP address of its member record's peer address, at the control
     /// port.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::SocketAddress"))]
     pub address: std::net::SocketAddr,
     /// It serves nodes their `Sync` stream though it may not lead (#144 7d): set only for a
     /// voting controller while the cluster's setting `platform/settings/nodestreams` says
@@ -677,7 +721,9 @@ pub struct ListedController {
 /// What a listed member is. A kind added later reads as [`ListedKind::Unknown`] on this release,
 /// which skips the entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 pub enum ListedKind {
     /// A voting controller, or one being removed.
     Controller,
@@ -968,6 +1014,7 @@ impl NodeHolds {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NodeSpec {
     pub roles: BTreeSet<Role>,
     /// The address (`ip:port`) of the node's peer listener when it becomes a member of the store's
@@ -975,6 +1022,10 @@ pub struct NodeSpec {
     /// address the node's control connection comes from ([`NodeStatus::control_address`]), at
     /// port [`PEER_PORT`]. Read when the member record is made; never from what a node reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<crate::schema::SocketAddress>")
+    )]
     pub peer_address: Option<std::net::SocketAddr>,
     /// Name of the `NodeProfile` (image flavour, kernel cmdline, reserved CPUs). `None` = default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -989,6 +1040,10 @@ pub struct NodeSpec {
     /// stored. An entry goes in the write that takes its role away (Q264), so a stored entry names
     /// a role the node holds; a reader ignores one that does not.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "crate::schema::ByRole<Placement>")
+    )]
     pub role_placement: BTreeMap<Role, Placement>,
     /// The host OS image version this node is meant to run (`year.release.revision`), set by an
     /// administrator only: a node reads its own through the control call `GetHostTarget` and
@@ -1084,6 +1139,7 @@ impl NodeSpec {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
     #[default]
@@ -1112,7 +1168,9 @@ impl Placement {
 /// Which setting, or the role's health, made a role's effective placement what it is
 /// (`status.roles[].placement.from`). The words are pinned (`the_reason_codes_are_these`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 pub enum PlacementFrom {
     /// The node's own placement.
     Node,
@@ -1173,6 +1231,7 @@ pub fn parse_peer_address(s: &str) -> Result<std::net::SocketAddr, &'static str>
 /// Q266 a): what a node may still do or take is said by its placement and its roles' health
 /// (`status.roles`), not by a phase.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NodePhase {
     /// The first node, between `torngatd init` and its first `Register`.
@@ -1187,6 +1246,7 @@ pub enum NodePhase {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NodeStatus {
     #[serde(default)]
     pub phase: NodePhase,
@@ -1211,6 +1271,7 @@ pub struct NodeStatus {
     pub certificate: Option<NodeCertificate>,
     /// When the certificate the node holds expires, as the node reports it (untrusted: kept only
     /// if it is not later than the newest certificate issued to the node).
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1270,6 +1331,7 @@ pub struct NodeStatus {
     /// When [`NodeStatus::member_fault`] last changed (its absence included), on the clock of the
     /// controller that stored it: the `since` of the member role's health while it is set.
     /// Server-set: stamped by `Register`, never taken from the agent. Absent: never stamped.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1290,6 +1352,7 @@ pub struct NodeStatus {
     /// reports). The member gate believes a report that holds nothing only if it was stored after
     /// an administrator ended a removal's wait (`forced`, `forgotten`): an earlier one may come
     /// from before the node joined.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1305,6 +1368,7 @@ pub struct NodeStatus {
     /// clock of the controller that stored it (#167 PR 6): the `since` of the role's health.
     /// Server-set: stamped by `Register`, never taken from the agent. Absent: never stamped (a
     /// record of an earlier release, or after a restore, which drops the report).
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1339,6 +1403,7 @@ pub struct NodeStatus {
 /// `status.scheduler` (#157 PR B2): the leader's scheduler, placing or paused with a reason.
 /// Fields this release does not know are skipped (a later release's).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SchedulerStatus {
     pub state: SchedulerRunState,
     /// With `paused`: why ([`SCHEDULER_STORE_UNANSWERED`], [`SCHEDULER_WAITING_FOR_NODES`],
@@ -1346,6 +1411,7 @@ pub struct SchedulerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// With `paused`: since when, on the clock of the controller that leads.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1356,7 +1422,9 @@ pub struct SchedulerStatus {
 
 /// `status.scheduler.state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 pub enum SchedulerRunState {
     /// It places instances.
     Placing,
@@ -1393,13 +1461,16 @@ pub const SCHEDULER_NOT_RUNNING: &str = "scheduler_not_running";
 
 /// `status.reachability` (#167 PR 7): whether the leader hears the node, as it last changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Reachability {
     pub state: ReachabilityState,
     /// When the state was written, on the clock of the controller that wrote it.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub since: time::OffsetDateTime,
     /// With `offline`: when the leader that wrote it last heard the node. Absent while `online`,
     /// and when that leader never heard it.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1410,7 +1481,9 @@ pub struct Reachability {
 
 /// `status.reachability.state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 pub enum ReachabilityState {
     /// The leader hears the node's heartbeats.
     Online,
@@ -1435,6 +1508,7 @@ impl ReachabilityState {
 /// What a node reports of its compute side (`status.compute`, #240 RR-5). Fields this release does
 /// not know are skipped (a later release's).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ComputeReport {
     /// Whether it runs its guest paths, and why.
     pub state: ComputeState,
@@ -1467,7 +1541,9 @@ pub const COMPUTE_ERROR_NO_ACCELERATION: &str = "no_acceleration";
 
 /// `status.compute.state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 pub enum ComputeState {
     /// Its kept roles hold `compute`.
     Active,
@@ -1547,6 +1623,7 @@ pub const MEMBER_FAULT_CANNOT_CATCH_UP: &str = "cannot_catch_up";
 /// is kept where the report is stored (owner's decision Q66 a): it is written as the reserved part
 /// [`UNKNOWN_PARTS`], which reads back as an unknown part.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MembershipReport {
     /// `node.json` has a member section: this membership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1626,6 +1703,7 @@ impl<'de> Deserialize<'de> for UnknownParts {
 
 /// `status.membership.held`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HeldMembership {
     /// The cluster uid (32 lowercase hex digits).
     pub cluster_uid: String,
@@ -1638,6 +1716,7 @@ pub struct HeldMembership {
 
 /// `status.membership.cleared`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClearedMembership {
     /// The cluster uid (32 lowercase hex digits).
     pub cluster_uid: String,
@@ -1647,6 +1726,7 @@ pub struct ClearedMembership {
 
 /// `status.membership.clearing`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClearingMembership {
     /// The cluster uid (32 lowercase hex digits).
     pub cluster_uid: String,
@@ -1732,6 +1812,7 @@ impl MembershipReport {
 
 /// The ids of the keys a controller member holds (`status.controller_keys`): never the keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ControllerKeys {
     /// SHA-256 (64 lowercase hex digits) of the DER of the cluster CA certificate whose key the
@@ -1755,7 +1836,9 @@ impl ControllerKeys {
 
 /// The last check of a node's boot (`status.boot`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BootCheck {
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub time: time::OffsetDateTime,
     pub result: BootResult,
@@ -1780,6 +1863,7 @@ pub struct BootCheck {
 
 /// The result of a check of a node's boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BootResult {
     /// The TPM vouched for a boot with Secure Boot on, through components accepted by this
@@ -1796,6 +1880,7 @@ pub enum BootResult {
 
 /// Why a check of a node's boot did not pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BootReason {
     /// The quote is not a TPM quote that parses.
@@ -1886,6 +1971,7 @@ impl BootReason {
 /// version is `year.release.revision` text: [`HostStatus::validate`] bounds its length and
 /// characters, and the controller parses it as a version before it stores it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HostStatus {
     /// The host OS image's version: `IMAGE_VERSION` of the running `/usr`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1903,6 +1989,7 @@ pub struct HostStatus {
 
 /// A `/usr` slot of the system disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SlotName {
     A,
@@ -1911,6 +1998,7 @@ pub enum SlotName {
 
 /// The two `/usr` slots: one holds the running version, the other is empty or holds another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HostSlots {
     /// The slot the running `/usr` is from.
     pub booted: SlotName,
@@ -1920,6 +2008,7 @@ pub struct HostSlots {
 
 /// What a slot holds, as its partition labels say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "contents", rename_all = "snake_case")]
 pub enum SlotContents {
     /// Nothing (labelled `_empty`).
@@ -1932,6 +2021,7 @@ pub enum SlotContents {
 
 /// The state of the last update of the host OS image.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum HostUpdate {
     /// None known: no other version on the disk, or nothing that says how the last one went.
@@ -1958,12 +2048,15 @@ pub enum HostUpdate {
 
 /// A node's certificate, as node status shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NodeCertificate {
     /// When the newest certificate issued to the node expires.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub expire_time: time::OffsetDateTime,
     /// From when the node renews it: two thirds of its lifetime, as the node computes it (exact for
     /// the certificates the cluster issues, which all have the same lifetime).
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub renew_time: time::OffsetDateTime,
     /// Renewal has not succeeded: less than a sixth of the lifetime is left of the newest
@@ -1973,6 +2066,7 @@ pub struct NodeCertificate {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Arch {
     #[default]
@@ -1984,6 +2078,7 @@ pub enum Arch {
 /// What a node has. Reported by the agent; durable (changes rarely), so it lives in the store.
 /// Liveness and utilisation are *not* here: they are soft state held in controller memory.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Inventory {
     pub arch: Arch,
     /// CPU model / feature baseline, e.g. "x86-64-v3", used for live-migration compatibility.
@@ -1999,6 +2094,7 @@ pub struct Inventory {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NumaNode {
     pub id: u32,
     /// Logical CPU ids.
@@ -2013,6 +2109,7 @@ pub struct NumaNode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     Gpu,
@@ -2031,6 +2128,7 @@ pub enum DeviceKind {
 
 /// A device. `id` is unique within the node; `parent` links VFs to PFs and partitions to GPUs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Device {
     pub id: String,
     pub kind: DeviceKind,
@@ -2052,6 +2150,7 @@ pub struct Device {
 /// A device attribute. Untagged: JSON `true`, `42`, `18446744073709551615`, `2.4` and `"x"` all
 /// deserialize. Nulls, arrays and objects are rejected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum AttrValue {
     Bool(bool),

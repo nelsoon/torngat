@@ -184,6 +184,8 @@ pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 /// Where a role is granted. Not a [`crate::Scope`], which says where a resource lives: nothing
 /// lives in a folder, but a role can be granted on one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "GrantNode"))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
     /// Braces, as serde lets a variant without them take any field.
@@ -203,6 +205,7 @@ pub enum Node {
 
 /// The kind of a [`Node`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Platform,
@@ -244,19 +247,18 @@ impl fmt::Display for Node {
     }
 }
 
-/// Who a role is granted to. A kind that is not known is refused: a stored binding with one does not
-/// decode, and gives nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Principal {
-    User(Identity),
-    /// Every user of a group.
-    Group(Identity),
-    ServiceAccount(AccountRef),
+/// Whether a role is granted to one user or to a group of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalKind {
+    User,
+    Group,
 }
 
 /// A user or a group of an identity provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     /// The provider's name when the role was granted. Shown, and never used to decide.
@@ -276,6 +278,7 @@ pub struct Identity {
 
 /// A service account, as a role binding names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AccountRef {
     /// Whose account it is. Never left out: a name alone could be the organization's account or a
@@ -400,6 +403,7 @@ pub fn valid_principal_id(id: &str) -> bool {
 
 /// Body of a `POST` on a node's `roleBindings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateRoleBindingRequest {
     pub spec: NewRoleBindingSpec,
@@ -445,6 +449,7 @@ impl CreateRoleBindingRequest {
 
 /// How a role binding was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     /// By someone who holds the role there.
@@ -463,6 +468,8 @@ pub enum Origin {
 /// What the server says of a role binding. All of it is server-set. Of one that cannot be read
 /// ([`NotApplied::Unreadable`]) there is only the id, which revokes it, and the node it is on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct RoleBindingMeta {
     /// The binding's id, in paths too. Never used again. A UUID in every binding that the server
     /// makes; of one that cannot be read, whatever is in its place, which revokes it all the same.
@@ -472,22 +479,17 @@ pub struct RoleBindingMeta {
     /// name is another one, where the binding gives nothing. Absent on the platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<Uuid>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
-    )]
-    pub create_time: Option<OffsetDateTime>,
-    /// Who granted the role, as the server's log names them; `platform` when it was the platform's
-    /// operators, whose administrator keys are not named.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<Origin>,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    /// Who granted the role, as the server's log names them.
+    pub created_by: String,
+    pub origin: Origin,
 }
 
 /// Why a role binding gives nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NotApplied {
     /// What is stored is not a role binding that this server writes.
@@ -516,6 +518,7 @@ pub enum NotApplied {
 
 /// Computed when a role binding is read, never stored.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingStatus {
     /// Whether the binding gives its role now; absent where it was not computed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,6 +536,8 @@ pub struct RoleBindingStatus {
 /// read gives nothing, and is shown without its `spec`, to be revoked by its id. What denies is
 /// never a field of this type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct RoleBinding {
     pub metadata: RoleBindingMeta,
     /// Absent when what is stored cannot be read; the status then says so.
@@ -544,6 +549,7 @@ pub struct RoleBinding {
 
 /// Answer to `GET .../policy`: the role bindings that count on a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Policy {
     pub node: Node,
     /// Changes with every change of the node's own bindings, and not with what `status` says of them:
@@ -670,6 +676,8 @@ pub fn validate_role_permissions<'a>(
 
 /// A role, predefined or custom.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "IamRole"))]
 pub struct Role {
     pub name: RoleName,
     /// Absent for a predefined role, as is all that says who made it and when.
@@ -719,6 +727,7 @@ pub struct Role {
 /// The `details` of a `403 PERMISSION_DENIED`: what was refused, and which roles would do. It says
 /// nothing of whether the resource exists, and names no binding and no other principal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PermissionDenied {
     /// The custom roles that do, of the organization or the platform the node is in, at most
     /// [`MAX_CUSTOM_ROLES_NAMED`]. Left out for a caller who does not belong to it.

@@ -39,6 +39,7 @@ pub enum ImageError {
 
 /// The expected digest of the downloaded file, lowercase hex.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Checksum {
     Sha256(String),
@@ -62,6 +63,7 @@ impl Checksum {
 
 /// Where the image comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageSource {
     /// Downloaded by a node. Only public addresses are reached, unless the operator allows others
     /// for platform images. Without one, the image is uploaded through the API.
@@ -145,6 +147,7 @@ pub fn valid_provider_url(url: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageSpec {
     pub source: ImageSource,
     /// Where the image is kept. Boot disks made from it can be of any type.
@@ -198,6 +201,7 @@ pub fn image_of(volume: &Name) -> Option<Name> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ImagePhase {
     /// Waits for a node.
@@ -213,6 +217,7 @@ pub enum ImagePhase {
 
 /// Detected from the file's content, never from its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ImageFormat {
     Raw,
@@ -236,6 +241,7 @@ impl ImageFormat {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageStatus {
     #[serde(default)]
     pub phase: ImagePhase,
@@ -262,6 +268,7 @@ pub struct ImageStatus {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uploaded: bool,
     /// When the import last moved on: its node was chosen, or the node reported.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
