@@ -233,6 +233,22 @@ fn a_name_sent_twice_is_refused() {
     assert_eq!(spec, Some(json!({"a": 1, "b": [{"a": -1.5}, {"a": true}]})));
 }
 
+/// `serde_json` gives a raw value under a name of its own, and its `Value` parses the text there: a
+/// client's field of that name is one that no object has, and its text is not read.
+#[test]
+fn a_text_in_the_spec_is_not_read_as_json() {
+    let raw = |text: &str| json!({ "$serde_json::private::RawValue": text });
+    let stored = json!({"vcpus": 2, "memory_mib": 64,
+        "boot_disk": {"volume_type": "fast", "size_gib": 10, "image": {"name": "debian"}}});
+    for patch in [
+        raw(r#"{"vcpus": 4, "vcpus": 8}"#),
+        json!({ "boot_disk": raw(r#"{"size_gib": 20}"#) }),
+    ] {
+        let done = patched::<InstanceSpec>(&stored, &patch);
+        assert_eq!(done, None, "{patch}");
+    }
+}
+
 /// A type that would take an unknown field without a word is refused whole, so that no kind can get
 /// one unseen.
 #[test]

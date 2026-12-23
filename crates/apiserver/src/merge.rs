@@ -38,8 +38,8 @@ pub struct Update<S> {
 #[serde(deny_unknown_fields)]
 struct Sent {
     etag: Option<Etag>,
-    #[serde(default, deserialize_with = "distinct")]
-    labels: Option<Option<BTreeMap<String, Option<String>>>>,
+    #[serde(default, deserialize_with = "labels")]
+    labels: Option<Labels>,
     #[serde(default, deserialize_with = "distinct")]
     spec: Option<Value>,
     #[serde(default, deserialize_with = "present")]
@@ -50,15 +50,25 @@ struct Sent {
     uid: Option<IgnoredAny>,
 }
 
+type Labels = Option<BTreeMap<String, Option<String>>>;
+
 /// A field that is there, `null` too.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
 /// [`present`], with each name once in every object: serde's maps and `serde_json` keep the last.
-fn distinct<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+/// The value is the one that was checked: read a second time as a [`Value`], a text in it could be
+/// taken for JSON (`serde_json`'s raw values).
+fn distinct<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Distinct::deserialize(d).map(|Distinct(value)| Some(value))
+}
+
+fn labels<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Labels>, D::Error> {
     let Distinct(value) = Distinct::deserialize(d)?;
-    T::deserialize(value).map(Some).map_err(D::Error::custom)
+    Labels::deserialize(value)
+        .map(Some)
+        .map_err(D::Error::custom)
 }
 
 /// A JSON value with no name twice in an object.
