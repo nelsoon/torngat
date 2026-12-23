@@ -1321,7 +1321,8 @@ async fn write_node(e: &Env, roles: &[&str]) {
 }
 
 /// No decision, and nothing one was made from, is kept for a later request: what the program holds
-/// between requests is the bound and the ids of the log.
+/// between requests is the bounds, the names of the organizations being searched and the ids of the
+/// log.
 #[test]
 fn no_decision_is_kept_between_requests() {
     let source = include_str!("../../load.rs");
@@ -1337,8 +1338,7 @@ fn no_decision_is_kept_between_requests() {
             "sets: Arc<Semaphore>,",
             "key_sets: Arc<Semaphore>,",
             "given: Arc<Semaphore>,",
-            "search: Arc<Semaphore>,",
-            "platform_search: Arc<Semaphore>,",
+            "search: Arc<Mutex<BTreeSet<Name>>>,",
             "within: Duration,",
             "damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,",
         ]
