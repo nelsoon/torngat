@@ -127,7 +127,7 @@ impl<S> Update<S> {
     }
 }
 
-/// What the check of a new spec answers of the object's status ([`Kind::update_writing`]).
+/// What the check of a new spec answers of the object's status ([`update_object`]).
 pub(crate) trait StatusAfter<So> {
     fn set(self, status: &mut So);
 }
@@ -143,6 +143,30 @@ pub(crate) struct NewStatus<So>(pub(crate) So);
 impl<So> StatusAfter<So> for NewStatus<So> {
     fn set(self, status: &mut So) {
         *status = self.0;
+    }
+}
+
+/// Where one object lives: its key in the store, and its path for messages.
+pub(crate) struct At {
+    pub(crate) key: Key,
+    pub(crate) path: String,
+}
+
+impl At {
+    pub(crate) async fn find(&self, st: &AppState) -> Result<Versioned, ApiError> {
+        let found = st.seam.get(&self.key).await?;
+        found.ok_or_else(|| ApiError::NotFound(self.path.clone()))
+    }
+
+    /// The object to delete, if it is still what the client saw.
+    pub(crate) async fn find_for_delete(
+        &self,
+        st: &AppState,
+        q: DeleteQuery,
+    ) -> Result<Versioned, ApiError> {
+        let cur = self.find(st).await?;
+        check_etag(st.cluster, q.etag.map(Etag).as_ref(), &cur)?;
+        Ok(cur)
     }
 }
 
@@ -197,16 +221,20 @@ impl Kind {
         resource_path(scope, self.path, n)
     }
 
+    fn at(&self, scope: &Scope, n: &Name) -> Result<At, ApiError> {
+        Ok(At {
+            key: self.key(scope, n)?,
+            path: self.full_name(scope, n),
+        })
+    }
+
     pub(crate) async fn find(
         &self,
         st: &AppState,
         scope: &Scope,
         n: &Name,
     ) -> Result<Versioned, ApiError> {
-        st.seam
-            .get(&self.key(scope, n)?)
-            .await?
-            .ok_or_else(|| ApiError::NotFound(self.full_name(scope, n)))
+        self.at(scope, n)?.find(st).await
     }
 
     pub(crate) async fn get<S, So>(
@@ -411,14 +439,8 @@ impl Kind {
             .await
     }
 
-    /// [`Kind::update`] with its own read and write. `read` decodes the value found, on every
-    /// attempt, and may refuse it, before anything is answered from it. `check` may answer the
-    /// status that comes with the new spec ([`StatusAfter`]). `write`, given the key, the
-    /// new value and the revision read, writes the value only if the key is still at that revision
-    /// (a compare-and-swap, or a store transaction with that condition among others), and answers
-    /// what the store answered, `PreconditionFailed` for "changed: read again" (tried again as the
-    /// plain write is), or an error that is the request's answer.
-    pub(crate) async fn update_writing<S, So, A, F, W>(
+    /// [`update_object`] of the object `n` of this kind.
+    pub(crate) async fn update_writing<S, So, F, W>(
         &self,
         st: &AppState,
         (scope, n): (&Scope, &Name),
@@ -430,60 +452,10 @@ impl Kind {
     where
         S: Serialize + DeserializeOwned + PartialEq + Clone,
         So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
-        A: StatusAfter<So>,
-        F: Future<Output = Result<A, ApiError>>,
+        F: Future<Output = Result<(), ApiError>>,
         W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
     {
-        let key = self.key(scope, n)?;
-        // The uid too: an object made again under the name is not the one asked for.
-        let mut first: Option<(Uuid, S, BTreeMap<String, String>)> = None;
-        let mut attempts = if upd.etag.is_some() { 1 } else { CAS_RETRIES };
-        loop {
-            attempts -= 1;
-            let cur = self.find(st, scope, n).await?;
-            check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
-            let rev = cur.revision;
-            let old = read(cur)?;
-            let meta = &old.metadata;
-            let seen =
-                first.get_or_insert_with(|| (meta.uid, old.spec.clone(), meta.labels.clone()));
-            if (&seen.0, &seen.1, &seen.2) != (&meta.uid, &old.spec, &meta.labels) {
-                return Err(ApiError::Aborted("the object changed; retry".into()));
-            }
-            if old.metadata.delete_time.is_some() {
-                return Err(ApiError::FailedPrecondition("being deleted".into()));
-            }
-            let mut new = old.clone();
-            if let Some(labels) = &upd.labels {
-                new.metadata.labels.clone_from(labels);
-                new.metadata.validate().map_err(invalid)?;
-            }
-            if let Some(spec) = &upd.spec
-                && *spec != old.spec
-            {
-                let after = check(old.clone(), spec.clone()).await?;
-                after.set(&mut new.status);
-                new.spec = spec.clone();
-                new.metadata.generation += 1;
-            }
-            if new == old {
-                return Ok(Json(old));
-            }
-            new.metadata.update_time = Some(now());
-            new.metadata.etag = None;
-            // Compare-and-swap on the revision we read: concurrent writers cannot be lost.
-            let put = write(key.clone(), serde_json::to_vec(&new)?, rev).await?;
-            match put {
-                Ok(rev) => {
-                    new.metadata.etag = Some(etag(st.cluster, rev));
-                    return Ok(Json(new));
-                }
-                Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {
-                    retry_wait(CAS_RETRIES - attempts).await;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
+        update_object(st, self.at(scope, n)?, upd, read, check, write).await
     }
 
     /// The object to delete, if it is still what the client saw.
@@ -494,9 +466,7 @@ impl Kind {
         n: &Name,
         q: DeleteQuery,
     ) -> Result<Versioned, ApiError> {
-        let cur = self.find(st, scope, n).await?;
-        check_etag(st.cluster, q.etag.map(Etag).as_ref(), &cur)?;
-        Ok(cur)
+        self.at(scope, n)?.find_for_delete(st, q).await
     }
 
     /// Marks an object for deletion by the platform.
@@ -544,6 +514,78 @@ impl Kind {
                 e => e.into(),
             })?;
         Ok(Json(serde_json::json!({})))
+    }
+}
+
+/// [`Kind::update`] with its own read and write. `read` decodes the value found, on every
+/// attempt, and may refuse it, before anything is answered from it. `check` may answer the
+/// status that comes with the new spec ([`StatusAfter`]). `write`, given the key, the
+/// new value and the revision read, writes the value only if the key is still at that revision
+/// (a compare-and-swap, or a store transaction with that condition among others), and answers
+/// what the store answered, `PreconditionFailed` for "changed: read again" (tried again as the
+/// plain write is), or an error that is the request's answer.
+pub(crate) async fn update_object<S, So, A, F, W>(
+    st: &AppState,
+    at: At,
+    upd: Update<S>,
+    read: impl Fn(Versioned) -> Result<Object<S, So>, ApiError>,
+    check: impl Fn(Object<S, So>, S) -> F,
+    write: impl Fn(Key, Vec<u8>, u64) -> W,
+) -> Result<Json<Object<S, So>>, ApiError>
+where
+    S: Serialize + DeserializeOwned + PartialEq + Clone,
+    So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
+    A: StatusAfter<So>,
+    F: Future<Output = Result<A, ApiError>>,
+    W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
+{
+    // The uid too: an object made again under the name is not the one asked for.
+    let mut first: Option<(Uuid, S, BTreeMap<String, String>)> = None;
+    let mut attempts = if upd.etag.is_some() { 1 } else { CAS_RETRIES };
+    loop {
+        attempts -= 1;
+        let cur = at.find(st).await?;
+        check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
+        let rev = cur.revision;
+        let old = read(cur)?;
+        let meta = &old.metadata;
+        let seen = first.get_or_insert_with(|| (meta.uid, old.spec.clone(), meta.labels.clone()));
+        if (&seen.0, &seen.1, &seen.2) != (&meta.uid, &old.spec, &meta.labels) {
+            return Err(ApiError::Aborted("the object changed; retry".into()));
+        }
+        if old.metadata.delete_time.is_some() {
+            return Err(ApiError::FailedPrecondition("being deleted".into()));
+        }
+        let mut new = old.clone();
+        if let Some(labels) = &upd.labels {
+            new.metadata.labels.clone_from(labels);
+            new.metadata.validate().map_err(invalid)?;
+        }
+        if let Some(spec) = &upd.spec
+            && *spec != old.spec
+        {
+            let after = check(old.clone(), spec.clone()).await?;
+            after.set(&mut new.status);
+            new.spec = spec.clone();
+            new.metadata.generation += 1;
+        }
+        if new == old {
+            return Ok(Json(old));
+        }
+        new.metadata.update_time = Some(now());
+        new.metadata.etag = None;
+        // Compare-and-swap on the revision we read: concurrent writers cannot be lost.
+        let put = write(at.key.clone(), serde_json::to_vec(&new)?, rev).await?;
+        match put {
+            Ok(rev) => {
+                new.metadata.etag = Some(etag(st.cluster, rev));
+                return Ok(Json(new));
+            }
+            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {
+                retry_wait(CAS_RETRIES - attempts).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 

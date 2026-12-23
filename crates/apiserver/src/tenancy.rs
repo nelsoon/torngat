@@ -496,7 +496,7 @@ where
 
 // ---------- organizations ----------
 
-pub(crate) fn organization(org: &str) -> Result<Scope, ApiError> {
+fn organization(org: &str) -> Result<Scope, ApiError> {
     Ok(Scope::Organization {
         org: name("organization", org)?,
     })

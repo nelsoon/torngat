@@ -394,6 +394,21 @@ async fn a_provider_s_keys_are_thrown_away_once_a_minute() {
     e.a_minute_later().await;
     assert_eq!(e.set("disabled", json!(false)).await.0, 200);
     assert_eq!(e.generation().await, 5);
+
+    // Written by a controller whose clock is ahead: by half a minute, at most a minute is said; by
+    // an hour, nobody waits for an hour.
+    for (seconds, waits) in [(30, true), (3600, false)] {
+        let ahead = |v: &mut Value| v["status"]["keys_time"] = json!(ago(-seconds));
+        e.edit(RECORD, ahead).await;
+        let answer = e.set("keys_generation", json!(seconds)).await;
+        if waits {
+            assert_waits(&answer, 60);
+        } else {
+            assert_eq!(answer.0, 200);
+        }
+    }
+    // And its time is this controller's again.
+    assert_waits(&e.set("keys_generation", json!(1)).await, 60);
     e.store.shutdown().await.unwrap();
 }
 
@@ -424,7 +439,10 @@ async fn an_organization_records_or_deletes_a_provider_once_a_minute() {
             .await
     };
     assert_waits(&second().await, 60);
-    e.a_minute_later().await;
+    e.edit(LAST, |v| v["time"] = json!(ago(-30))).await;
+    assert_waits(&second().await, 60);
+    // An hour ahead: not an hour's wait.
+    e.edit(LAST, |v| v["time"] = json!(ago(-3600))).await;
     assert_eq!(second().await.0, 200);
     e.store.shutdown().await.unwrap();
 }

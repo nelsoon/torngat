@@ -1150,7 +1150,17 @@ fn functions(t: &[Tok]) -> Vec<Func> {
 
 /// The family of a key: its keyspace, and in `platform` and `keys` its first segment (and its
 /// second in `platform/settings` and `platform/raft`); a prefix of fewer segments ends in `/`.
+/// `iam` is split by whose it is (an organization's or the platform's, and what is left of one
+/// deleted, under `gone`): a key of it whose first segments are not read, or are others, is the
+/// whole keyspace, which is on no list.
 fn family(ks: &str, segs: &[&str]) -> String {
+    if ks == "iam" {
+        return match segs {
+            [s @ ("orgs" | "platform"), ..] => format!("{ks}/{s}"),
+            ["gone", s @ ("orgs" | "platform"), ..] => format!("{ks}/gone/{s}"),
+            _ => ks.into(),
+        };
+    }
     if ks != "platform" && ks != "keys" {
         return ks.into();
     }
@@ -3140,6 +3150,56 @@ fn the_scan_follows_calls() {
     );
     assert_eq!(at(a, "no_key"), (String::new(), false, false));
     assert!(!sites.contains_key(&(a.to_string(), "maker_only".to_string())));
+}
+
+/// `iam` is told apart by whose key it is, and one that cannot be read is all of it: a serving
+/// function that writes the platform's part, or a key the scan does not read, is off every list.
+#[test]
+fn an_iam_key_is_its_part_or_the_whole_keyspace() {
+    let one = |src: &str| {
+        let found: Vec<_> = literal_families(&lex(src)).into_iter().collect();
+        assert_eq!(found.len(), 1, "{src}: {found:?}");
+        found.concat()
+    };
+    for (src, want) in [
+        (
+            r#"Key::new("iam", ["orgs", o, "providers", n])"#,
+            "iam/orgs",
+        ),
+        (r#"store_key("iam", &["gone", "orgs", o])"#, "iam/gone/orgs"),
+        (r#"Key::new("iam", ["platform", "state"])"#, "iam/platform"),
+        (r#"("iam", ["gone", "platform", x])"#, "iam/gone/platform"),
+        (r#"Key::new("iam", [variable])"#, "iam"),
+        (r#"Key::new("iam", [variable, "orgs"])"#, "iam"),
+        (r#"Key::new("iam", segments)"#, "iam"),
+        (r#"Key::new("iam", ["gone", variable])"#, "iam"),
+        (r#"Key::new("iam", ["other", "orgs"])"#, "iam"),
+        (r#"Prefix::new("iam", [])"#, "iam"),
+        // The scope that comes before it is not read.
+        (r#"Kind { keyspace: "iam", segment: "providers" }"#, "iam"),
+    ] {
+        assert_eq!(one(src), want, "{src}");
+    }
+    let methods = store_methods(
+        "impl Store { pub async fn put(&self, key: Key, v: V, p: Precondition) -> R {} }",
+    );
+    let path = "crates/a/src/lib.rs";
+    let src = r#"fn state(s: &Store) { s.put(Key::new("iam", ["platform", "state"])); }
+                 fn any(s: &Store) { s.put(Key::new("iam", [variable])); }
+                 fn ours(s: &Store) { s.put(Key::new("iam", ["orgs", o])); }"#;
+    let files = [file(path, "torngat_a", "crate", src)];
+    let sites = analyze(&files, &methods, &BTreeMap::new());
+    for (function, listed) in [("state", false), ("any", false), ("ours", true)] {
+        let site = &sites[&(path.to_string(), function.to_string())];
+        assert!(site.writes, "{function}");
+        for fam in &site.families {
+            let pinned = [SERVING_READS, SERVING_WRITES].map(|l| l.contains(&fam.as_str()));
+            assert_eq!(pinned, [listed; 2], "{function}: {fam}");
+            let seam = [&torngat_seam::SERVING_READS, &torngat_seam::SERVING_WRITES];
+            assert_eq!(seam.map(|l| l.holds_prefix(fam)), [listed; 2], "{fam}");
+        }
+        assert_eq!(site.families.len(), 1, "{function}");
+    }
 }
 
 /// The roots of the scan: a crate's library, its main binary and each other binary, with their
