@@ -21,7 +21,7 @@ use super::super::{
     read_nodes, schedule_once, store_outcome, tally,
 };
 use super::*;
-use crate::node_index::tests::{caller, ikey, instance, n, node_uid, okey, store};
+use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey, store};
 use crate::{Controller, keys};
 
 mod freeze;
@@ -2489,30 +2489,6 @@ async fn an_unknown_answer_to_a_completion_does_not_unsettle_the_view() {
     assert_eq!(settles(&ctl, Why::First).await, 1, "no view built again");
     assert_eq!(settles(&ctl, Why::Unknown).await, 0);
     ctl.store.shutdown().await.unwrap();
-}
-
-/// Captures what `f` logs at info and above, as text.
-fn logged(f: impl FnOnce()) -> String {
-    #[derive(Clone, Default)]
-    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let buf = Buf::default();
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, f);
-    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
 }
 
 /// #144 S2-4b, promised fix (fails first: a pause for a refused fence said "the store answers no

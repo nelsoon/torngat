@@ -1951,7 +1951,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
-| `holds/` (the operator's freezes, #552) | read, write | read (`holds/orgs`; g1b's route will write) | read | read |
+| `holds/orgs/` (the operator's freezes, #552) | read, write | read (g1b's route will write) | read | read |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |

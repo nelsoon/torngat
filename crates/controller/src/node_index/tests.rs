@@ -211,6 +211,30 @@ pub(crate) async fn place_and_freeze(store: &Store, name: &str, node: &str, scop
     store.transact(both).await.unwrap();
 }
 
+/// Captures what `f` logs at info and above, as text.
+pub(crate) fn logged(f: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
 /// A few fixed uids, so that objects share them (pools especially).
 fn uid(i: usize) -> Uuid {
     Uuid::from_u128(0x1000 + i as u128)

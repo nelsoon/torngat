@@ -3,8 +3,10 @@
 //!
 //! The controller sends it before every instance of the same change, and first in a comparison. The
 //! reader takes it as it comes, also during a comparison, so that a pass in flight sees it at its
-//! next instance. In memory only: an agent starts nothing before its first complete comparison, and
-//! that comparison brings the object.
+//! next instance. In memory only, from the agent's start to its end, across its sessions: an agent
+//! starts nothing before its first complete comparison, and that comparison brings the object. A
+//! node told once and then served by a controller of an earlier release, which neither sends the
+//! object nor takes it back, keeps the last one: it hears no lift and no later freeze.
 //!
 //! - **An instance starts only while the node holds the object, can read it, and it does not cover
 //!   the instance.** None sent (a controller of an earlier release), or one that does not decode:
@@ -36,6 +38,8 @@ pub(crate) struct Holds {
     unreadable: bool,
     /// Changes of the object taken: two of the same number are the same.
     number: u64,
+    /// That none was sent was warned about.
+    none_sent: bool,
 }
 
 /// Whether an instance may run, by the freezes.
@@ -71,6 +75,18 @@ impl Holds {
                      instance is started, and none is stopped, until it sends another"
                 );
             }
+        }
+    }
+
+    /// A comparison is complete: without the object, the controller is of an earlier release
+    /// (warned once).
+    pub(crate) fn compared(&mut self) {
+        if self.last.is_none() && !self.unreadable && !self.none_sent {
+            self.none_sent = true;
+            tracing::warn!(
+                "this controller does not say what is frozen: update the controllers (the node \
+                 starts no instance until it is told; what runs keeps running)"
+            );
         }
     }
 
@@ -122,6 +138,21 @@ mod tests {
         assert_eq!(h.standing(&h, &scope("acme")), Standing::Free);
         h.take(None);
         assert_eq!(h.standing(&h, &scope("acme")), Standing::Unknown);
+    }
+
+    /// A node told nothing by a complete comparison warns once; one that was told, or was sent what
+    /// it cannot read (an error of its own), does not.
+    #[test]
+    fn a_node_told_no_freezes_warns_once() {
+        let mut h = Holds::default();
+        for sent in [Some(b"not json".as_slice()), Some(NONE)] {
+            h.take(sent);
+            h.compared();
+            assert!(!h.none_sent, "{sent:?}");
+        }
+        let mut h = Holds::default();
+        h.compared();
+        assert!(h.none_sent, "warned, and marked so");
     }
 
     /// An object that cannot be read, or is of another version, frees nothing: what was frozen

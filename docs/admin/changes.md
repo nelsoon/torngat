@@ -54,6 +54,25 @@ volume's project is not found`. Delete the instance and the volume.
 Why: the key that protects a project's disks now belongs to the project itself (its `uid`) and no longer to its name, so
 a project made later under the same name never gets the key of an earlier one. Keys made under a name are not converted.
 
+## Nodes wait to be told what is frozen before they start instances
+
+- The platform's operator will be able to freeze an organization or a project: its instances stop on every node, and
+  start again when the freeze is lifted. This version brings what the controllers and the nodes need for it; the
+  command comes in a later one, so nothing is frozen yet.
+- **Update the controllers first, then the nodes.** The controller now tells each node what is frozen, also when
+  nothing is. A node of this version starts no instance until it was told once since its agent started. Under a
+  controller of the previous version it is told nothing: what runs keeps running, but an instance that stops, or is new
+  there, waits with `waiting for the platform's controllers`, and the node's log says `this controller does not say what
+  is frozen: update the controllers`. It starts within seconds once an updated controller leads.
+- **A node that is a controller and also has `compute`** gets both at once, so it waits in the same way until an updated
+  controller leads. Update one such node; when it is back, restart `torngat-controller` on the one that leads
+  (`torngat member list` shows it), and again if another one that is not updated leads after it, until an updated one
+  leads. Then update the others.
+- Leave `torngat streams` at `leader` until every controller is updated.
+- **Going back to the previous version: the nodes first, then the controllers.** Where a node is both, the controller
+  that leads goes back last. A node left at this version under controllers of the previous one keeps the last freezes it
+  was told, and hears no lift, until its agent starts again; then it starts nothing.
+
 ## A limit on API requests at once
 
 - A controller serves at most 320 API requests at once, and at most 128 of one administrator key from the network. One
@@ -712,7 +731,8 @@ its own and the one before it. When a node connects, it and the controller each 
 they talk in the highest number both speak. This release is number 1, and it also speaks with the release before it,
 which has no number: a node of this release works with a controller of the previous one, and a node of the previous
 release with a controller of this one. So from this release on, controllers and nodes do not need to be updated
-together, and there is no order between them: update the controllers first or the nodes first. Update one release at
+together, and there is no order between them, unless the notes of a release say so ([these
+do](#nodes-wait-to-be-told-what-is-frozen-before-they-start-instances)). Update one release at
 a time, as for [the cluster level](#the-cluster-level): a node and a controller two releases apart share no number.
 
 `torngat node get NAME` shows the number the node's agent spoke at its last accepted registration

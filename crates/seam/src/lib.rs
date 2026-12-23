@@ -215,7 +215,7 @@ impl List {
 pub const SERVING_READS: List = List {
     allowed: &[
         "compute",
-        "holds",
+        "holds/orgs",
         "images",
         "network",
         "ops",

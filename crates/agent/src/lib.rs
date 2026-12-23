@@ -2643,6 +2643,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         let first = first_set.is_none();
                         if first {
                             first_set = Some(std::time::Instant::now());
+                            kept.holds().compared();
                         }
                         // What it keeps of its controllers: the one that served it, the list,
                         // and what it acted on (at once for a comparison, else once a second).

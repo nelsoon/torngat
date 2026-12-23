@@ -65,7 +65,10 @@ async fn a_removal_waits_for_a_frozen_instance_whatever_was_reported() {
 }
 
 /// Nothing in the controller, its store handle or the agent writes a customer's wish: what a
-/// freeze stops is wanted as before once it is lifted.
+/// freeze stops is wanted as before once it is lifted. A scan of text: it sees an assignment to the
+/// field (`x.spec.power_state = ..`), not a struct written with the field (`InstanceSpec {
+/// power_state: .. }`), a JSON value's (`v["power_state"] = ..`), a value moved in whole
+/// (`x.spec = ..`), nor a write through a reference or in another crate.
 #[test]
 fn the_wish_is_never_written() {
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

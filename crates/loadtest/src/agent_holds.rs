@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use torngat_agent::{FakeRuntime, Runtime};
@@ -102,6 +103,37 @@ async fn a_node_told_nothing_of_the_freezes_starts_nothing() {
     let nothing = br#"{"v":1,"orgs":[],"projects":[]}"#.to_vec();
     a.put(Kind::Holds, "", 2, nothing);
     until("it runs", || runtime.starts(one) == 1).await;
+    assert!(!s.is_finished());
+    s.abort();
+}
+
+/// A pass in flight works on a view that still has an instance which left the node meanwhile, and
+/// with it the freeze of its project (as a controller tells a node only of what is on it): the
+/// newest freezes no longer name the project, and the instance does not start by them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_removed_during_a_pass_never_starts() {
+    let pki = Pki::new();
+    let a = Fake::start(&pki).await;
+    let runtime = FakeRuntime::default();
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_starts(hold.clone());
+    // In the order the pass takes them (by uid, which is by time here).
+    let (one, two) = (put(&a, "one", 1), put(&a, "two", 2));
+    let s = session(&pki, &a, &runtime);
+    until("the first start held", || runtime.holding() == 1).await;
+    let web = br#"{"v":1,"orgs":[],"projects":[{"org":"acme","project":"web","level":"stopped"}]}"#;
+    a.put(Kind::Holds, "", 3, web.to_vec());
+    a.remove(Kind::Instance, &two.to_string(), 4);
+    let nothing = br#"{"v":1,"orgs":[],"projects":[]}"#.to_vec();
+    a.put(Kind::Holds, "", 5, nothing);
+    // Time for the node's reader to take them in while the start is held.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(runtime.holding(), 1, "the pass is still in flight");
+    let looks = runtime.looks();
+    hold.add_permits(100);
+    until("the next pass", || runtime.looks() > looks).await;
+    assert_eq!(runtime.starts(two), 0, "started after it left");
+    assert_eq!(runtime.starts(one), 1);
     assert!(!s.is_finished());
     s.abort();
 }

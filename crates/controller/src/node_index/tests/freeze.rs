@@ -116,17 +116,14 @@ async fn a_node_is_told_of_the_freeze_of_an_instance_that_does_not_decode() {
     store.shutdown().await.unwrap();
 }
 
-/// The bound on freezes (owner's decision, #552): that many of the longest entries, all on one
-/// node, are one object a node takes, and its message is within what one message may be.
-#[test]
-fn the_most_freezes_fit_one_put() {
-    use prost::Message as _;
+/// What node `n1` is told of `freezes` freezes with the longest names, all of what is on it.
+fn longest(freezes: usize) -> Vec<u8> {
     let layout = Layout::new().unwrap();
     let mut rows = vec![(
         keys::node(&n("n1")).unwrap(),
         node_record("n1", node_uid("n1")),
     )];
-    for i in 0..torngat_seam::holds::MAX_FREEZES {
+    for i in 0..freezes {
         let name = n(&format!("{}{i:05}", "a".repeat(58)));
         assert_eq!(name.as_str().len(), 63, "the longest name");
         let scope = Scope::Project {
@@ -142,7 +139,15 @@ fn the_most_freezes_fit_one_put() {
         .map(|(k, value)| (k, Versioned { revision: 1, value }))
         .collect();
     let world = World::build(&layout, rows, HashMap::new(), 1);
-    let json = world.holds_of(&n("n1")).unwrap();
+    world.holds_of(&n("n1")).unwrap()
+}
+
+/// The bound on freezes (owner's decision, #552): that many of the longest entries, all on one
+/// node, are one object a node takes, and its message is within what one message may be.
+#[test]
+fn the_most_freezes_fit_one_put() {
+    use prost::Message as _;
+    let json = longest(torngat_seam::holds::MAX_FREEZES);
     let told: NodeHolds = serde_json::from_slice(&json).unwrap();
     assert_eq!(told.projects.len(), torngat_seam::holds::MAX_FREEZES);
     let put = torngat_proto::v1::Put {
@@ -160,4 +165,33 @@ fn the_most_freezes_fit_one_put() {
         len <= torngat_proto::sync::MAX_OBJECT_BYTES,
         "{len} bytes with its envelope"
     );
+}
+
+/// Past the bound (records no route wrote), what cannot be sent is an error in the log that names
+/// the node and the kind; the rest of the comparison goes.
+#[test]
+fn freezes_too_large_to_send_are_an_error_that_names_the_node() {
+    use crate::sync_plan::{Declared, Wanted, plan};
+    use torngat_proto::v1::Kind as PKind;
+    let json = longest(torngat_seam::holds::MAX_FREEZES + 500);
+    assert!(json.len() > torngat_proto::sync::MAX_OBJECT_BYTES);
+    let revision = 5;
+    let wanted = BTreeMap::from([
+        ((PKind::Holds, String::new()), Wanted { revision, json }),
+        (
+            (PKind::Instance, "a".to_owned()),
+            Wanted {
+                revision,
+                json: b"{}".to_vec(),
+            },
+        ),
+    ]);
+    let plan = plan(&wanted, &[], &Declared::all_kinds(false), 9).unwrap();
+    let sent: Vec<_> = plan.messages.iter().map(|m| m.key().0).collect();
+    assert_eq!(sent, [PKind::Instance]);
+    let lines = logged(|| log_faults(&n("n1"), &plan.faults, &Counters::default()));
+    assert!(lines.contains("ERROR"), "{lines}");
+    for part in ["node=n1", "kind=Holds", "TooLarge"] {
+        assert!(lines.contains(part), "{part}: {lines}");
+    }
 }

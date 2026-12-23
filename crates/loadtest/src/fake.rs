@@ -277,6 +277,17 @@ impl Fake {
         let _ = self.changes.send(Msg::Put(put));
     }
 
+    /// Object `id` leaves the node: sent to every stream open now, and in no comparison again.
+    pub fn remove(&self, kind: Kind, id: &str, revision: u64) {
+        let is = |p: &Put| p.kind == kind as i32 && p.id == id;
+        self.objects.lock().unwrap().retain(|p| !is(p));
+        let _ = self.changes.send(Msg::Remove(Remove {
+            kind: kind as i32,
+            id: id.into(),
+            revision,
+        }));
+    }
+
     /// Its comparisons send no object of `kind` from now on.
     pub fn forget(&self, kind: Kind) {
         let of = |p: &Put| p.kind == kind as i32;
