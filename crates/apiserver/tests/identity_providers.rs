@@ -1271,27 +1271,86 @@ async fn each_write_of_a_platform_provider_moves_the_platform_s_state() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A create of `ops` during which the platform's state becomes `state`, between its reading and the
+/// write.
+async fn create_ops_while(e: &Env, state: &str) -> (u16, String, Value) {
+    let (read, go) = e.store.pause_after_next_get(iam(STATE));
+    let changed = async {
+        read.await.unwrap();
+        e.put(STATE, state).await;
+        drop(go);
+    };
+    let create = e.try_create_ops("ops", "https://idp.example");
+    let both = async { tokio::join!(create, changed).0 };
+    // One refused before it reads the state would never let the other end.
+    let most = std::time::Duration::from_secs(20);
+    let ended = tokio::time::timeout(most, both).await;
+    ended.expect("the create reads the state")
+}
+
 /// A write that meets another one of the platform's state is tried again on the state as it is then.
-/// One that finds a state of another version is refused, and does not write over it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_that_meets_another_of_the_platform_s_state_is_tried_again() {
     let e = Env::new().await;
-    let (read, go) = e.store.pause_after_next_get(iam(STATE));
-    let ((code, _, v), ()) = tokio::join!(e.try_create_ops("ops", "https://idp.example"), async {
-        read.await.unwrap();
-        e.put(STATE, r#"{"v":1}"#).await;
-        drop(go);
-    });
+    let (code, _, v) = create_ops_while(&e, r#"{"v":1}"#).await;
     assert_eq!(code, 200, "{v}");
-    for state in [r#"{"v":2}"#, "damaged"] {
-        e.put(STATE, state).await;
-        let before = e.state().await;
-        assert_eq!(e.disable(OPS).await.0, 503, "{state}");
-        assert_eq!(e.state().await, before);
-        let now = e.ok("GET", OPS, None).await;
-        assert_eq!(now["spec"]["disabled"], json!(false), "{state}");
-    }
     e.store.shutdown().await.unwrap();
+}
+
+/// A state that becomes unreadable between the reading and the write, where there was none and where
+/// there was one, refuses the write: neither the record nor the state is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_is_on_the_platform_s_state_as_it_was_read() {
+    for before in [None, Some(r#"{"v":1}"#)] {
+        let e = Env::new().await;
+        if let Some(state) = before {
+            e.put(STATE, state).await;
+        }
+        let (code, _, v) = create_ops_while(&e, r#"{"v":2}"#).await;
+        assert_eq!(code, 503, "{before:?}: {v}");
+        let stored: Vec<String> = e.stored().await.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(stored, ["iam/platform/state"], "{before:?}");
+        assert_eq!(e.state().await.unwrap().1, r#"{"v":2}"#, "{before:?}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// While the platform's state cannot be read, a provider can be stopped, more than once, and no
+/// other change of the providers is made; the state stays as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_that_cannot_be_read_holds_back_all_but_a_stop() {
+    for state in [r#"{"v":2}"#, r#""damaged""#] {
+        let e = Env::new().await;
+        let (code, _, v) = e.try_create_ops("ops", "https://idp.example").await;
+        assert_eq!(code, 200, "{v}");
+        e.a_minute_later_for_ops().await;
+        e.put(STATE, state).await;
+        let kept = e.state().await;
+        for _ in 0..2 {
+            let (code, _, v) = e.disable(OPS).await;
+            assert_eq!((code, &v["spec"]["disabled"]), (200, &json!(true)), "{v}");
+        }
+        e.a_minute_later_for_ops().await;
+        let stored = e.stored().await;
+        let etag = e.ok("GET", OPS, None).await["metadata"]["etag"].take();
+        let create = json!({"spec": spec("https://b.example")});
+        for (method, uri, body) in [
+            (
+                "POST",
+                format!("{OPERATORS}?identity_provider_id=b"),
+                Some(create),
+            ),
+            ("PATCH", OPS.into(), Some(json!({"labels": {"a": "b"}}))),
+            ("POST", format!("{OPS}:enable"), Some(json!({"etag": etag}))),
+            ("DELETE", OPS.into(), None),
+        ] {
+            let (code, _, v) = e.call(method, &uri, body).await;
+            assert_eq!(code, 503, "{method} {uri}: {v}");
+        }
+        assert_eq!(e.stored().await, stored, "{state}");
+        assert_eq!(e.state().await, kept, "{state}");
+        e.store.shutdown().await.unwrap();
+    }
 }
 
 /// #557: the customers' API knows no path of the platform's providers, also while there is one: each

@@ -138,7 +138,10 @@ fn keys(org: &Name) -> Result<(Prefix, Prefix, Key), ApiError> {
 #[derive(Debug, Clone)]
 pub(crate) enum Within {
     Organization(Resolved),
-    Platform,
+    /// `stops`: the write only stops a provider ([`state::write`]).
+    Platform {
+        stops: bool,
+    },
 }
 
 impl Within {
@@ -156,7 +159,7 @@ async fn write_in(
 ) -> Result<Result<u64, StoreError>, ApiError> {
     match within {
         Within::Organization(within) => transact_within(within, conditions, operations).await,
-        Within::Platform => state::write(st, conditions, operations).await,
+        Within::Platform { stops } => state::write(st, *stops, conditions, operations).await,
     }
 }
 

@@ -522,7 +522,12 @@ mod tests {
         let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();
         let written: BTreeSet<_> = written.filter(|k| !k.starts_with("platform/")).collect();
         // The operators' own (#557).
-        let platform = ["iam/gone/platform", "iam/platform"];
+        let platform = [
+            "iam/gone/platform",
+            "iam/platform/providerchange",
+            "iam/platform/providers",
+            "iam/platform/state",
+        ];
         let others = ["iam/gone/orgs", "iam/orgs", "ops", "tenancy"];
         let known = PROJECT_KEYSPACES.into_iter().chain(others).chain(platform);
         assert_eq!(written, known.collect());

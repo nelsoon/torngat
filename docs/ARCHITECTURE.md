@@ -1047,7 +1047,8 @@ instance's link cleared (one transaction).
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and
   `iam/platform/providerchange`. Every write puts the platform's state key, `iam/platform/state` (`{"v":1}`), again, in
   `platform::state::write`, the one place that writes it. The first such write makes it: a cluster made before has
-  none, which the gate takes as it is.
+  none, which the gate takes as it is. One that cannot be read refuses these writes, but for the stop of a provider,
+  which leaves it as it is.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
@@ -2094,7 +2095,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `tenancy/` | read, write | read, write (#555) | no | no |
 | `holds/orgs/` (the operator's freezes, #552) | read, write | read (g1b's route will write) | read | read |
 | `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
-| `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); read, write, for the platform's identity providers (#557) | no | no |
+| `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |

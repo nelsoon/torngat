@@ -736,8 +736,12 @@ const SERVING_READS: &[&str] = &[
     "iam/gone/orgs",
     "iam/gone/platform",
     "iam/orgs",
-    // The API's gate, for its decisions (#556), and the platform's identity providers (#557).
+    // Whole: the API's gate, for its decisions (#556). Its parts: the platform's identity providers
+    // (#557).
     "iam/platform",
+    "iam/platform/providerchange",
+    "iam/platform/providers",
+    "iam/platform/state",
     "images",
     "network",
     "ops",
@@ -777,7 +781,10 @@ const SERVING_WRITES: &[&str] = &[
     "iam/gone/orgs",
     "iam/gone/platform",
     "iam/orgs",
-    "iam/platform",
+    // Not its role bindings, which nothing writes yet.
+    "iam/platform/providerchange",
+    "iam/platform/providers",
+    "iam/platform/state",
     "images",
     "network",
     "ops",
@@ -1226,11 +1233,13 @@ fn functions(t: &[Tok]) -> Vec<Func> {
 /// The family of a key: its keyspace, and in `platform`, `keys` and `holds` its first segment (and its
 /// second in `platform/settings` and `platform/raft`); a prefix of fewer segments ends in `/`.
 /// `iam` is split by whose it is (an organization's or the platform's, and what is left of one
-/// deleted, under `gone`): a key of it whose first segments are not read, or are others, is the
-/// whole keyspace, which is on no list.
+/// deleted, under `gone`), and the platform's by its next segment, or whole when that is not read: a
+/// key of it whose first segments are not read, or are others, is the whole keyspace, which is on no
+/// list.
 fn family(ks: &str, segs: &[&str]) -> String {
     if ks == "iam" {
         return match segs {
+            ["platform", s, ..] => format!("{ks}/platform/{s}"),
             [s @ ("orgs" | "platform"), ..] => format!("{ks}/{s}"),
             ["gone", s @ ("orgs" | "platform"), ..] => format!("{ks}/gone/{s}"),
             _ => ks.into(),
@@ -2095,6 +2104,19 @@ fn the_key_prefixes_of_each_side_are_pinned() {
         differ += &format!("\nlisted in KEYLESS, no longer a keyless call: {stale:?}");
     }
     assert!(differ.is_empty(), "the lists the scan finds now:{differ}");
+}
+
+/// #557: one function writes the platform's state key, so that no write of who may do what on the
+/// platform puts it but on the condition that it is as it was read.
+#[test]
+fn one_place_writes_the_platform_s_state() {
+    let writes = SCAN.sites.iter().filter(|(_, s)| {
+        // Or a key that the scan could not read, which may be this one.
+        let may_be = ["iam/platform/state", "iam/platform", "iam"];
+        s.writes && s.families.iter().any(|f| may_be.contains(&f.as_str()))
+    });
+    let found: Vec<_> = writes.map(|((f, g), _)| (f.as_str(), g.as_str())).collect();
+    assert_eq!(found, [("crates/apiserver/src/platform/state.rs", "write")]);
 }
 
 /// The uses of `Seam::unbuilt_operation` (#144 S2-2, owner's decision Q331 a): (file, function,
@@ -3234,8 +3256,9 @@ fn the_scan_follows_calls() {
 }
 
 /// `iam` is told apart by whose key it is, and one that cannot be read is all of it: a serving
-/// function may write an organization's part and the platform's (#557), and one with a key the scan
-/// does not read is off every list. One that writes what is only read is off the list of writes.
+/// function that writes the platform's part is off the list of writes but for the keys named there
+/// (#557), though the gate reads it whole, and one with a key the scan does not read is off every
+/// list.
 #[test]
 fn an_iam_key_is_its_part_or_the_whole_keyspace() {
     let one = |src: &str| {
@@ -3249,7 +3272,11 @@ fn an_iam_key_is_its_part_or_the_whole_keyspace() {
             "iam/orgs",
         ),
         (r#"store_key("iam", &["gone", "orgs", o])"#, "iam/gone/orgs"),
-        (r#"Key::new("iam", ["platform", "state"])"#, "iam/platform"),
+        (
+            r#"Key::new("iam", ["platform", "state"])"#,
+            "iam/platform/state",
+        ),
+        (r#"Key::new("iam", ["platform", variable])"#, "iam/platform"),
         (r#"("iam", ["gone", "platform", x])"#, "iam/gone/platform"),
         (r#"Key::new("iam", [variable])"#, "iam"),
         (r#"Key::new("iam", [variable, "orgs"])"#, "iam"),
@@ -3267,7 +3294,7 @@ fn an_iam_key_is_its_part_or_the_whole_keyspace() {
     );
     let path = "crates/a/src/lib.rs";
     let src = r#"fn state(s: &Store) { s.put(Key::new("iam", ["platform", "state"])); }
-                 fn level(s: &Store) { s.put(Key::new("platform", ["settings", "level"])); }
+                 fn platform(s: &Store) { s.put(Key::new("iam", ["platform", variable])); }
                  fn any(s: &Store) { s.put(Key::new("iam", [variable])); }
                  fn ours(s: &Store) { s.put(Key::new("iam", ["orgs", o])); }"#;
     let files = [file(path, "torngat_a", "crate", src)];
@@ -3275,7 +3302,7 @@ fn an_iam_key_is_its_part_or_the_whole_keyspace() {
     // Read, written.
     for (function, listed) in [
         ("state", [true, true]),
-        ("level", [true, false]),
+        ("platform", [true, false]),
         ("any", [false, false]),
         ("ours", [true, true]),
     ] {

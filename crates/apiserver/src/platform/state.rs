@@ -39,8 +39,14 @@ pub(crate) fn is_whole(value: &[u8]) -> bool {
 /// this read it. When that one fails, another such write came between: tried again, at most
 /// [`CAS_RETRIES`] times. Whether the caller may still write is not decided again (#556). Otherwise
 /// the store's own answer: a failed condition has its position in `conditions`.
+///
+/// A state that cannot be read refuses the write, but one that only `stops` a provider, the
+/// emergency stop: that is written on the condition that the state is still as it was read, and
+/// leaves it so. The gate refuses every person on the platform until it is repaired
+/// ([`crate::load`]).
 pub(crate) async fn write(
     st: &AppState,
+    stops: bool,
     conditions: Vec<Condition>,
     operations: Vec<Operation>,
 ) -> Result<Result<u64, StoreError>, ApiError> {
@@ -50,21 +56,28 @@ pub(crate) async fn write(
             retry_wait(failed).await;
         }
         let key = key()?;
-        let as_read = match st.seam.get(&key).await? {
+        let read = st.seam.get(&key).await?;
+        let whole = read.as_ref().is_none_or(|v| is_whole(&v.value));
+        if !whole {
+            // It logs it.
+            let refused = unreadable(key.as_str(), "another version, or it does not decode");
+            if !stops {
+                return Err(refused);
+            }
+        }
+        let as_read = match read {
             None => Condition::Absent { key: key.clone() },
-            Some(v) if is_whole(&v.value) => Condition::Revision {
+            Some(v) => Condition::Revision {
                 key: key.clone(),
                 revision: v.revision,
             },
-            Some(_) => {
-                let why = "another version, or it does not decode";
-                return Err(unreadable(key.as_str(), why));
-            }
         };
         let (mut all, mut writes) = (conditions.clone(), operations.clone());
         all.push(as_read);
-        let value = serde_json::to_vec(&PlatformState { v: VERSION })?;
-        writes.push(Operation::Put { key, value });
+        if whole {
+            let value = serde_json::to_vec(&PlatformState { v: VERSION })?;
+            writes.push(Operation::Put { key, value });
+        }
         match st.seam.transact(Transaction::new(all, writes)).await {
             Err(StoreError::ConditionFailed { failed })
                 if failed.iter().any(|f| f.position == guard) => {}
