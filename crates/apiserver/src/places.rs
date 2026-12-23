@@ -24,7 +24,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use torngat_iam::Principal;
+use torngat_iam::{Principal, Subject};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -64,12 +64,15 @@ impl Default for Bounds {
     }
 }
 
-/// Whose requests are counted together. Two accounts of one name are two, as are two keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Whose requests are counted together. Two accounts of one name are two, as are two keys, and as is
+/// one identifier at two providers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Caller {
     Key(AdminFingerprint),
     /// A service account, whichever of its keys it came with.
     Account(Uuid),
+    /// A person, by the uid of their provider's record and their identifier there.
+    User(Uuid, Subject),
 }
 
 impl From<&Principal> for Caller {
@@ -77,6 +80,7 @@ impl From<&Principal> for Caller {
         match principal {
             Principal::AdminKey { fingerprint, .. } => Self::Key(*fingerprint),
             Principal::ServiceAccount { account, .. } => Self::Account(account.uid),
+            Principal::User(person) => Self::User(person.provider_uid, person.subject.clone()),
         }
     }
 }
@@ -85,7 +89,8 @@ impl fmt::Display for Caller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Key(fingerprint) => fingerprint.fmt(f),
-            Self::Account(uid) => uid.fmt(f),
+            // A person's identifier is in the label, which this stands beside.
+            Self::Account(uid) | Self::User(uid, _) => uid.fmt(f),
         }
     }
 }
@@ -175,7 +180,7 @@ impl Refused {
     fn most(self) -> Vec<(String, Caller, u64)> {
         let each = self.of_each.into_iter();
         let mut most: Vec<_> = each.map(|(key, (name, n))| (name, key, n)).collect();
-        most.sort_by_key(|(_, key, n)| (std::cmp::Reverse(*n), *key));
+        most.sort_by(|(_, a, n), (_, b, m)| m.cmp(n).then_with(|| a.cmp(b)));
         most.truncate(3);
         most
     }
@@ -206,6 +211,8 @@ fn runs_the_platform(principal: &Principal) -> bool {
         Principal::AdminKey { .. } => true,
         // The platform's own too, until it has any (#558).
         Principal::ServiceAccount { .. } => false,
+        // An organization's, never the platform's.
+        Principal::User(_) => false,
     }
 }
 
@@ -254,7 +261,9 @@ impl Places {
         let bounds = &self.0.bounds;
         let mut st = self.lock();
         let counted = (from == Listener::Network).then_some(key);
-        let own = counted.map_or(0, |k| st.by_key.get(&k).copied().unwrap_or(0));
+        let own = counted
+            .as_ref()
+            .map_or(0, |k| st.by_key.get(k).copied().unwrap_or(0));
         if own >= bounds.per_principal {
             st.minute.over_own += 1;
             st.minute.refused.add(bounds, principal);
@@ -272,7 +281,7 @@ impl Places {
             return Err(ApiError::ApiBusy);
         };
         *st.free(part) -= 1;
-        if let Some(k) = counted {
+        if let Some(k) = counted.clone() {
             st.by_key.insert(k, own + 1);
             st.minute.peak_of_one = st.minute.peak_of_one.max(own + 1);
         }
@@ -365,12 +374,12 @@ impl Drop for Held {
     fn drop(&mut self) {
         let mut st = self.places.lock();
         *st.free(self.part) += 1;
-        if let Some(key) = self.counted
-            && let Some(n) = st.by_key.get_mut(&key)
+        if let Some(key) = &self.counted
+            && let Some(n) = st.by_key.get_mut(key)
         {
             *n -= 1;
             if *n == 0 {
-                st.by_key.remove(&key);
+                st.by_key.remove(key);
             }
         }
     }

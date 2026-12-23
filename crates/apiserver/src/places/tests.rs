@@ -270,6 +270,28 @@ fn a_service_account_has_its_own_count_and_no_reserve() {
     assert!(take(&crate::testing::principal()).is_ok(), "the reserve");
 }
 
+/// A person is counted by their provider and their identifier there, so neither one identifier at
+/// two providers nor two people of one share a count; and takes no place kept for who runs the
+/// platform. The minute's line has what their provider wrote inside quotes.
+#[test]
+fn two_people_never_share_a_place_count() {
+    let p = Places::with(SMALL);
+    let take = |who: &Principal| p.take(Listener::Network, who);
+    let [ann, elsewhere, bob] = [(1, "ann"), (2, "ann"), (1, "bob")]
+        .map(|(provider, subject)| crate::testing::person(provider, subject));
+    let mut held: Vec<_> = [&ann, &ann].map(|who| take(who).unwrap()).into();
+    assert!(matches!(take(&ann), Err(ApiError::PrincipalInFlight)));
+    held.extend([&elsewhere, &bob].map(|who| take(who).unwrap()));
+    assert_eq!(free(&p), (1, 0, 1, 3));
+    drop(p.take_summary());
+    let forged = crate::testing::person(1, "x\", k1");
+    assert!(matches!(take(&forged), Err(ApiError::ApiBusy)));
+    let said = in_words(&p.take_summary().unwrap().most_refused);
+    let uid = Uuid::from_u128(1);
+    assert_eq!(said, format!(r#"user:orgs/acme/idp/"x\", k1" ({uid}): 1"#));
+    assert!(take(&crate::testing::principal()).is_ok(), "the reserve");
+}
+
 /// The refusals kept by name are bounded, whoever is refused; the counts have all.
 #[test]
 fn the_refusals_named_are_bounded() {

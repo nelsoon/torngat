@@ -1,0 +1,74 @@
+//! A person who signed in with an organization's identity provider.
+
+use std::fmt;
+use std::sync::Arc;
+
+use time::OffsetDateTime;
+use torngat_api::Name;
+use torngat_api::iam::valid_principal_id;
+use torngat_api::identity::Groups;
+use uuid::Uuid;
+
+/// A person that an identity provider of an organization vouched for. Who they are is the
+/// organization's uid, the provider's uid and the subject; the names are for people.
+///
+/// Shown, in `Debug` too, as `user:orgs/<organization>/<provider>/"<subject>"`: never the groups
+/// nor the end. No administrator key's name has a `:`, so no person passes for a key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Person {
+    /// The organization whose provider it is: the person is nobody anywhere else.
+    pub organization: Name,
+    pub organization_uid: Uuid,
+    pub provider: Name,
+    /// The uid of the provider's record.
+    pub provider_uid: Uuid,
+    pub subject: Subject,
+    pub groups: Groups,
+    /// When what they signed in with ends.
+    pub until: OffsetDateTime,
+}
+
+impl fmt::Display for Person {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (organization, provider) = (&self.organization, &self.provider);
+        write!(f, "user:orgs/{organization}/{provider}/{}", self.subject)
+    }
+}
+
+impl fmt::Debug for Person {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// A person's identifier at their identity provider, compared byte for byte. The provider chose
+/// the text (it can be an e-mail address, or read like anything else), so it is shown in quotes,
+/// with those in it escaped. Cheap to clone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Subject(Arc<str>);
+
+/// What is wrong with an identifier. It does not repeat it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a person's identifier is empty, too long, or has control or hidden characters")]
+pub struct BadSubject;
+
+impl Subject {
+    /// The bounds are those of the identifier in a grant ([`valid_principal_id`]).
+    pub fn new(id: &str) -> Result<Self, BadSubject> {
+        if valid_principal_id(id) {
+            Ok(Self(id.into()))
+        } else {
+            Err(BadSubject)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}

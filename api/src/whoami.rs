@@ -1,0 +1,93 @@
+//! Who a request is made as: the answer to a caller that asks who it is.
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::Name;
+use crate::identity::Groups;
+
+/// The caller, by its `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum WhoAmI {
+    /// An administrator key.
+    AdminKey { name: Name },
+    /// A person who signed in with an identity provider of an organization.
+    User {
+        organization: Name,
+        /// The provider's name.
+        provider: Name,
+        provider_uid: Uuid,
+        /// The person's identifier at the provider, exactly as it gives it.
+        subject: String,
+        groups: Groups,
+        /// Whether the provider names groups by a name that another group can have later, not by an
+        /// id.
+        groups_are_names: bool,
+        /// When the token stops being accepted.
+        #[serde(with = "time::serde::rfc3339")]
+        until: OffsetDateTime,
+    },
+    ServiceAccount {
+        /// Its full name, its owner in it: `orgs/acme/projects/dev/serviceAccounts/app`.
+        name: String,
+        uid: Uuid,
+    },
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The answer for each kind of caller, byte for byte, read back as it was. Groups that are not
+    /// stated are `null`: never left out, and never an empty list.
+    #[test]
+    fn the_whoami_answer_known_answer() {
+        let name = |s| Name::new(s).unwrap();
+        let user = |groups| WhoAmI::User {
+            organization: name("acme"),
+            provider: name("corp"),
+            provider_uid: Uuid::from_u128(7),
+            subject: "a \"b\"".into(),
+            groups,
+            groups_are_names: true,
+            until: OffsetDateTime::UNIX_EPOCH,
+        };
+        let known_user = |groups| {
+            [
+                r#"{"kind":"user","organization":"acme","provider":"corp","#,
+                r#""provider_uid":"00000000-0000-0000-0000-000000000007","subject":"a \"b\"","#,
+                r#""groups":"#,
+                groups,
+                r#","groups_are_names":true,"until":"1970-01-01T00:00:00Z"}"#,
+            ]
+            .concat()
+        };
+        let key = WhoAmI::AdminKey {
+            name: name("laptop"),
+        };
+        let account = WhoAmI::ServiceAccount {
+            name: "orgs/acme/serviceAccounts/app".into(),
+            uid: Uuid::from_u128(8),
+        };
+        let known_account = concat!(
+            r#"{"kind":"serviceAccount","name":"orgs/acme/serviceAccounts/app","#,
+            r#""uid":"00000000-0000-0000-0000-000000000008"}"#
+        );
+        let stated = Groups::Stated(vec!["dev".into(), "ops".into()]);
+        for (answer, known) in [
+            (key, r#"{"kind":"adminKey","name":"laptop"}"#.to_owned()),
+            (user(stated), known_user(r#"["dev","ops"]"#)),
+            (user(Groups::Stated(Vec::new())), known_user("[]")),
+            (user(Groups::NotStated), known_user("null")),
+            (account, known_account.to_owned()),
+        ] {
+            assert_eq!(serde_json::to_string(&answer).unwrap(), known);
+            assert_eq!(serde_json::from_str::<WhoAmI>(&known).unwrap(), answer);
+        }
+        let silent = known_user("null").replace(r#""groups":null,"#, "");
+        assert!(serde_json::from_str::<WhoAmI>(&silent).is_err());
+    }
+}

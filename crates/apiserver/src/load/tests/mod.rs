@@ -629,7 +629,10 @@ fn the_load_s_worst_case_fits_its_bound() {
     let who = "\"".repeat(torngat_api::iam::MAX_PRINCIPAL_ID_LEN);
     let mut binding = grant(id, &on, Some(id), &long, &who);
     binding["spec"]["principal"]["provider"] = json!(long);
-    binding["metadata"]["created_by"] = json!("x".repeat(512));
+    // The longest author is a person: their identifier again, its escapes escaped.
+    let author = testing::person(7, &who).author() + &"x".repeat(2 * long.len());
+    assert!(json!(author).to_string().len() > 4 * who.len());
+    binding["metadata"]["created_by"] = json!(author);
     let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
     let row = key.len() + binding.to_string().len();
     let user = As::of(id, "u").0;
