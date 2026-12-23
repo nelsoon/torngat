@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
-use torngat_api::{compute, image, network, node, storage, tenancy};
+use torngat_api::{compute, identity, image, network, node, storage, tenancy};
 use torngat_apiserver::{router, routes, testing};
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
@@ -149,6 +149,14 @@ fn kinds() -> Vec<Kind> {
             refusal!(tenancy::ProjectSpec),
         ),
         kind(
+            "/v1/orgs/acme/identityProviders".into(),
+            "identity_provider_id",
+            "corp",
+            json!({"issuer": "https://idp.example", "audiences": ["torngat"]}),
+            ("issuer", json!("https://idp.example:8443")),
+            refusal!(identity::IdentityProviderSpec),
+        ),
+        kind(
             "/v1/platform/nodes".into(),
             "",
             "n1",
@@ -250,6 +258,7 @@ fn forge(mut body: Value) -> Value {
         "message": "forged", "observed_generation": 99, "pending_operation": FORGED_ID,
         "granted_bytes": 99, "formatted": true, "format_started": true, "capacity_bytes": 99,
         "allocations": {"10.0.0.9": FORGED_ID}, "agent_version": "forged",
+        "keys_generation": 99, "keys_time": FORGED_TIME,
     });
     for k in [
         "uid",
@@ -264,8 +273,29 @@ fn forge(mut body: Value) -> Value {
     body
 }
 
+/// What is stored of the object at `one`, if it is of a tenant: its routes do not show it whole.
+async fn stored(e: &Env, one: &str) -> Option<Value> {
+    let mut segs: Vec<_> = one.strip_prefix("/v1/orgs/")?.split('/').collect();
+    let (keyspace, above) = match segs[..] {
+        [_] => ("tenancy", "organizations"),
+        [_, "projects", _] => ("tenancy", "orgs"),
+        [_, "identityProviders", _] => {
+            segs[1] = "providers";
+            ("iam", "orgs")
+        }
+        [_, _, _, "instances", _] => ("compute", "orgs"),
+        [_, _, _, "volumes", _] => ("storage", "orgs"),
+        [_, _, _, "images", _] => ("images", "orgs"),
+        [_, _, _, "networks", _] => ("network", "orgs"),
+        _ => panic!("{one}: where is it stored?"),
+    };
+    let key = Key::new(keyspace, [&[above], &segs[..]].concat()).unwrap();
+    let v = e.store.get(&key).await.unwrap().unwrap();
+    Some(serde_json::from_slice(&v.value).unwrap())
+}
+
 /// Every object as read back after its create and after an update, each body passed through
-/// `send` first.
+/// `send` first; a tenant's also as it is stored.
 async fn made(send: fn(Value) -> Value) -> Vec<Value> {
     let e = env().await;
     let mut out = Vec::new();
@@ -282,6 +312,7 @@ async fn made(send: fn(Value) -> Value) -> Vec<Value> {
             let (s, v) = call(&e.app, Method::GET, &k.one, None).await;
             assert_eq!(s, StatusCode::OK, "{uri}: {v}");
             out.push(v);
+            out.extend(stored(&e, &k.one).await);
         }
     }
     e.store.shutdown().await.unwrap();
@@ -303,6 +334,7 @@ async fn what_the_server_sets_is_never_taken_from_a_client() {
             ("metadata", "create_time", FORGED_TIME),
             ("metadata", "update_time", FORGED_TIME),
             ("status", "pending_operation", FORGED_ID),
+            ("status", "keys_time", FORGED_TIME),
         ] {
             assert_ne!(f[part][field], json!(bad), "{f}");
             for v in [&mut h, &mut f] {
@@ -541,7 +573,9 @@ fn the_api_is_served_only_over_tls() {
             let file = path.strip_prefix(crates).unwrap().display().to_string();
             for line in without_test_modules(&text).into_iter().map(str::trim) {
                 let has = |what: &str| line.contains(what) && !line.starts_with("//");
-                let mounted = has("router(") || has("router_with(");
+                let mounted = ["router(", "router_with(", "router_for("]
+                    .into_iter()
+                    .any(has);
                 if mounted && !line.contains("fn router") {
                     mounts.push(format!("{file}: {line}"));
                 }
@@ -555,9 +589,12 @@ fn the_api_is_served_only_over_tls() {
     assert_eq!(
         mounts,
         [
-            "apiserver/src/lib.rs: router_with(state, Arc::new(AllowEvery))",
+            "apiserver/src/lib.rs: router_for(None, state, evaluator)",
+            "apiserver/src/lib.rs: router_with(state, Arc::new(Roles::default()))",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, (stop, grace)).await",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, never).await",
+            // For tests alone: the module is built only with the `test-util` feature.
+            "apiserver/src/testing.rs: crate::router_for(Some(side), state, Arc::new(torngat_iam::Roles::default()))",
         ]
     );
     let want = ["agent/src/metadata.rs", "apiserver/src/lib.rs"];

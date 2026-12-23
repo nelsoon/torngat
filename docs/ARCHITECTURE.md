@@ -40,26 +40,52 @@ compare-and-swap loses to a status the platform wrote, it reads the object again
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
-folders and projects, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
+folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
 and leaves out what is the operator's (the node, the pool, the format state, the cell). A field
 added to the stored metadata or status is hidden until it is added to the view and to the pinned
-list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
-answer the stored objects.
+list beside it; the `spec` is shown whole. Every route that does not ask for a permission on the
+platform answers such a type, or a guest's console (`crates/apiserver/src/answer.rs`; the version has
+nothing to hide): what a route answers is read from its handler's type, so a handler that is not
+declared with one does not compile into the route table, and one that answers a stored object there
+fails a test. A handler makes the view from the stored object at its end (`Show`). A test sends a
+request to every one of these routes, on stored objects with every field set, and holds the answers,
+the pages and the errors against the pinned lists (`answer/tests/mod.rs`): a new route needs its request there.
+
+The operator reads where every project's objects are with
+`GET /v1/platform/placement/{instances,volumes,images}` (`crates/apiserver/src/platform/placement.rs`; permission
+`platform.placement.list`, in `platform.admin` only): one list for each kind, by `org`, `project`,
+`name`, `uid`, `node` and, for volumes, `pool`. It answers a type of its own (`api/src/placement.rs`),
+not the stored objects: nothing a customer wrote is in it but the names. A request with a filter reads
+at most 10,000 objects and then answers what it found, so a page can be short, or empty, with a
+token: only a page without one is the last.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
-read and changed; no delete and no folder yet). In the keyspace `tenancy`:
+read, changed and deleted; no folder yet). In the keyspace `tenancy`:
 
 | Key | Holds |
 |---|---|
 | `organizations/<org>`, `orgs/<org>/projects/<project>` | the object, its status left empty |
 | `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
-| `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; nothing removes it yet |
+| `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; it goes with the organization |
 
 A create writes them in one transaction, on the condition that none is there; a change writes the object only.
 So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
-conditioned on the revision the request read (`tenancy::resolve`, `transact_within`): it lands in that object while it is not
-being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
+conditioned on the revision that the API's gate read for the request (`Authorized::within`, `transact_within`; `tenancy::resolve`
+reads it again only when the write has to be tried again): it lands in that object while it is not being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
+
+**A delete** (`crates/apiserver/src/tenancy/delete.rs`) is refused at once, with nothing written, when something is in the
+object. Else it ends the object first and cleans up after, each step one write on
+the state key's revision: *mark* (`deleting`); read again what is in the object, which can only get less while the mark
+stands; *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
+state key with it (a project) or `gone` for ever (an organization). Only then what it left is removed: an
+organization's own request record, all that `iam` holds of it (its identity providers, which do not keep it from being
+deleted, and role bindings), then the rows of `LEFT` (request records, operations), in pages of one transaction,
+each on the condition that its owner is gone (no project has the name; the organization's state key is `gone` as read). A delete cut short is sent again by its caller and goes on; a create of a
+project clears first what a cut delete left, so a new project starts with nothing. What is in a project is what is
+under its path in `compute`, `images`, `storage` and `network`: a new keyspace must be listed there, or a test fails.
+The project's key record (`keys/projects/<uid>`) stays for now, unused: a project made again under the name has another uid,
+so another key.
 
 **What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the
@@ -76,7 +102,8 @@ condition of their owner's record, not of the project.
 
 **What names a volume type** (an instance's boot disk, a volume, an image, also one of the platform). The create reads the
 type and is made on the condition that its record is still at that revision; when only the record changed, it reads the type
-again (`creates::make`). The delete of a type (`delete_type_then`, `crates/apiserver/src/storage.rs`) marks it with
+again (`creates::make`). The delete of a type (`delete_type_then`,
+`crates/apiserver/src/platform/volume_types.rs`) marks it with
 `metadata.delete_time`, reads the instances, the images and then the volumes, and deletes it, or takes the mark off when
 one names it. A create made before the mark is so found, and one after it is refused. A delete that finds a mark, left by
 one cut short or set by one that still runs, goes on from it: each ends on the marked revision, so one of them decides.
@@ -228,7 +255,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   value that cannot be read gives no role and is logged. A registration in advance
   (`platform/noderegistrations/<name>`, `torngat_api::registration::NodeRegistration`, versioned,
   strict reader; made and deleted by an administrator through `/v1/platform/nodeRegistrations`,
-  `crates/apiserver/src/registrations.rs`, in one transaction conditioned on the name having no
+  `crates/apiserver/src/platform/registrations.rs`, in one transaction conditioned on the name having no
   identity, no record and no registration; #74, Q250 a) gives the node of that name its roles
   (the same allow-list) and labels instead of the setup, also with no role. The join reads it with
   the setup, deletes it in its one write and conditions that write on it as read (absent, or at
@@ -275,7 +302,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   read (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
   `status.role_removals`, never stores it and never takes it from input. A page of nodes reads what the server keeps
   apart from their records (the removals of `compute`, the boot checks, the identities) together (#160,
-  `crates/apiserver/src/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
+  `crates/apiserver/src/platform/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
   to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
   it); each record is linearizable, the kinds and the nodes are not one view. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
@@ -674,17 +701,18 @@ Only the API writes a type's record; the controller's passes read it, whether it
      fingerprint). Handlers read the principal; the raw key is taken off the request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
-     in the path, or any authenticated caller (`GET /v1/version`). The evaluator
-     (`torngat_iam::Evaluator`) decides; only an allow goes on, a denial is `403`, an evaluation
-     that fails `503`. Then the request is served here or sent to the leader. (A path that does
+     in the path, or any authenticated caller (`GET /v1/version`). The gate reads what the
+     decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
+     an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
-  wildcard) and the evaluator, and does no I/O. The gate's one evaluator, `AllowEvery`, allows the
-  administrator's key everything. A custom method that shares a
+  wildcard) and the evaluator, and does no I/O. The gate's evaluator is `Roles`: `decide` with the
+  predefined catalogue, which allows the administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 
-  **Roles** are in the same crate, and nothing calls them yet. A role is a named list of
+  **Roles** are in the same crate. No user can sign in and no role binding can be made yet, so in
+  this version they decide for the administrator's key alone. A role is a named list of
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
@@ -698,6 +726,31 @@ Only the API writes a type's record; the controller's passes read it, whether it
   fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
+
+  **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
+  and nothing of it is kept for another: for the administrator's key the state keys of the
+  organization and the project in the path; for a user also the role
+  bindings on each, the organization's identity providers and the project's record, or the
+  platform's state key, bindings and providers. A state, record or provider that cannot be read
+  refuses (`503`); so does a project in a folder, whose bindings nothing reads yet. Below the root,
+  that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
+  most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s
+  from the wait for its turn on. The set has in it the key that the caller's check rested on (for an
+  administrator's key, the list of them); when that is at another revision, the caller is checked
+  again first. For the administrator's key on the platform the gate reads nothing.
+  The handler gets an `Authorized`: the caller, and the nodes of the path with their state and the
+  revision (or absence) of each state key. A create takes the project it writes in from there
+  (`within`) and so reads it once, a list its scope (`there`: `404` when the project is not there),
+  and a permission that only the body shows to be needed is asked with `also`: today
+  `platform.nodes.makeController`, when a change of a node gives it `controller` or
+  `standby-controller`, which is the administrator key's alone.
+- Every route is on one side of the API, the customers' or the operators' (`Side` and `sides_of`,
+  `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators',
+  `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` is on
+  both. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
+  object, and no customers' route has one from there (`an_operators_handler_is_in_platform`). `routes::all` makes the
+  router of both sides or of one. In this version the router of both is served, on both listeners; each side
+  gets a listener, then a program, of its own (#571).
 - An authenticated request that is served here takes a place, or is answered `429` at once
   (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
   listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the
@@ -912,6 +965,22 @@ instance's link cleared (one transaction).
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
+- An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
+  recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`; nobody signs in with one yet. In the
+  keyspace `iam`:
+
+  | Key | Holds |
+  |---|---|
+  | `orgs/<org>/providers/<name>` | the provider |
+  | `gone/orgs/<org>/providers/<name>` | that a provider of this name was deleted (its uid if its record could be read, when): the name is never used again |
+  | `orgs/<org>/providerchange` | when the organization last recorded or deleted a provider |
+
+  A create or a delete writes the last one on the condition that it is as read, in one transaction with the
+  record: they come one after the other, at most one a minute. A create takes no request id, as a project's
+  does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is,
+  which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
+  `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
+  (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
@@ -992,7 +1061,7 @@ instance's link cleared (one transaction).
   what its machine may still hold) and lists the removed records whose removal is not over in
   the member list; neither is stored. `GET /v1/platform/roleRemovals` lists them for every node, a node record gone
   included, or with `?state=ended` the ones that ended (how, when, by whom). An administrator ends a wait by hand
-  (RR-4, `crates/apiserver/src/removals.rs`): `:forget` on a member, `:forceRemoveRole` on a node, one removed record
+  (RR-4, `crates/apiserver/src/platform/removals.rs`): `:forget` on a member, `:forceRemoveRole` on a node, one removed record
   per call, which writes its mark (`forgotten`, `forced`, with the proved client key's fingerprint,
   `torngat_members::cleared::end_wait`) and nothing else: nothing reaches the node. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (required: a controller without one could get no other member), and
@@ -1024,7 +1093,7 @@ instance's link cleared (one transaction).
   has or is given with `--controller`, and removes the keys and admin token files). A member's address can be corrected while its record is
   `adding`; a correction that reaches the record too late refuses, and undoes, the whole update. An administrator makes
   a node a non-voting member with the role `standby-controller` (`PATCH
-  /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,
+  /v1/platform/nodes/{node}`, `crates/apiserver/src/platform/members.rs`): the API makes its record (`adding`,
   a new id, the peer address given or, by default, the address its control connection comes from,
   which the controller records in the node's status at `Register`), and marks it `removing` when the
   role is taken away. The role `controller` on another node than the first makes a controller record the same way
@@ -1631,7 +1700,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   asked after the call, on any replica: every key and prefix checked against the caller's list
   before anything is asked, at most 256 rows under each prefix and 2 MiB of keys and values in
   all, one message, whole or an error that names the bound passed. It is a call among the calls in
-  flight, not a full reading. Nothing calls it yet: the load of a principal's grants will (R3-5c).
+  flight, not a full reading. The API's gate reads with it what a decision needs.
   `Backup.Make` is a stream: its length, then chunks of at most 1 MiB that must add up to it; one
   at a time on the server, a second answered `conflict` with the API's text, and one of the 4
   full readings until its last part has left the server's queue for the transport. Its head is
@@ -1957,6 +2026,8 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
 | `holds/orgs/` (the operator's freezes, #552) | read, write | read (g1b's route will write) | read | read |
+| `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
+| `iam/platform/` | read, write | read, for the gate's decisions (#556) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |

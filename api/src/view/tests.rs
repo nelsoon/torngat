@@ -124,6 +124,16 @@ fn project_view_shown_fields() {
     check::<ProjectStatusView, _, _>(samples::projects(), PROJECT_SHOWN, PROJECT_HIDDEN);
 }
 
+#[test]
+fn identity_provider_view_shown_fields() {
+    use samples::{IDENTITY_PROVIDER_HIDDEN, IDENTITY_PROVIDER_SHOWN};
+    check::<IdentityProviderStatusView, _, _>(
+        samples::identity_providers(),
+        IDENTITY_PROVIDER_SHOWN,
+        IDENTITY_PROVIDER_HIDDEN,
+    );
+}
+
 /// Directly under the organization is said, not left out: absent means not computed.
 #[test]
 fn no_ancestors_is_an_empty_list() {
@@ -166,6 +176,9 @@ fn a_view_reads_with_the_stored_defaults() {
     ));
     same::<FolderStatusView, FolderSpec, FolderStatus>(to_json(&samples::folder().spec));
     same::<ProjectStatusView, ProjectSpec, ProjectStatus>(to_json(&samples::project().spec));
+    same::<IdentityProviderStatusView, IdentityProviderSpec, IdentityProviderStatus>(to_json(
+        &samples::identity_provider().spec,
+    ));
 }
 
 /// An operation is shown whole: a field added to it is shown once it is in the pinned list.
@@ -179,6 +192,22 @@ fn operation_shown_fields() {
         seen.iter().eq(samples::OPERATION_SHOWN),
         "{seen:?}, against the pinned list"
     );
+}
+
+/// The answers of an upload and of a delete are made for their readers, with no stored object
+/// behind them.
+#[test]
+fn upload_and_deleted_shown_fields() {
+    fn seen(v: &impl Shown) -> BTreeSet<String> {
+        paths(&to_json(v))
+    }
+    let upload = samples::upload();
+    let part = seen(&upload.parts[0]);
+    assert!(part.iter().eq(samples::UPLOAD_PART_SHOWN), "{part:?}");
+    let upload = seen(&upload);
+    assert!(upload.iter().eq(samples::UPLOAD_SHOWN), "{upload:?}");
+    let deleted = seen(&samples::deleted());
+    assert!(deleted.iter().eq(samples::DELETED_SHOWN), "{deleted:?}");
 }
 
 /// Each marker is in a stored object: one that is in none would prove nothing of the views.
@@ -216,6 +245,7 @@ fn a_page_and_an_empty_answer_on_the_wire() {
     page.next_page_token = None;
     assert_eq!(answer(&page), json!({"items": [op]}));
     assert_eq!(answer(&Empty {}), json!({}));
+    assert_eq!(answer(&Deleted::default()), json!({}));
 }
 
 /// What makes a new field a decision is that it must be named where a view is made and where the

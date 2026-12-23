@@ -15,6 +15,7 @@ pub mod admin;
 pub mod compute;
 pub mod guest;
 pub mod iam;
+pub mod identity;
 pub mod image;
 pub mod join;
 pub mod meta;
@@ -22,6 +23,7 @@ pub mod name;
 pub mod network;
 pub mod node;
 pub mod operation;
+pub mod placement;
 pub mod read;
 pub mod registration;
 #[cfg(test)]
