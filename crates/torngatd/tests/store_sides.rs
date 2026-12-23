@@ -3356,6 +3356,10 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         "the node a role is on, in its text",
     ),
     ("api/src/name.rs", "platform", 1, "the platform's path"),
+    ("api/src/tenancy.rs", "platform", 1, "the list itself"),
+    ("api/src/tenancy.rs", "system", 1, "the list itself"),
+    ("api/src/tenancy.rs", "torngat", 1, "the list itself"),
+    ("api/src/tenancy.rs", "default", 1, "the list itself"),
     (
         "crates/agent/src/router.rs",
         "default",
@@ -3465,20 +3469,20 @@ fn no_code_treats_an_organization_by_its_name() {
         }
     }
     let mut words = BTreeMap::new();
-    let mut asking = Vec::new();
+    let (mut asking, mut reading) = (Vec::new(), Vec::new());
     for (path, toks) in &files {
-        if path == "api/src/tenancy.rs" {
-            continue;
-        }
         for word in reserved_words(toks) {
             *words.entry((path.as_str(), word)).or_insert(0) += 1;
         }
-        let names = |t: &[Tok], w: &str| t.iter().any(|x| is_ident(Some(x), w));
-        assert!(!names(toks, "RESERVED_ORGANIZATION_NAMES"), "{path}");
-        let asks = |f: &Func| names(&toks[f.body.0..f.body.1], "validate_organization_name");
+        let list = |t: &&Tok| is_ident(Some(t), "RESERVED_ORGANIZATION_NAMES");
+        reading.extend(toks.iter().filter(list).map(|_| path.as_str()));
+        let check = |t: &Tok| is_ident(Some(t), "validate_organization_name");
+        let asks = |f: &Func| toks[f.body.0..f.body.1].iter().any(check);
         asking.extend(functions(toks).into_iter().filter(asks).map(|f| f.name));
     }
     assert_eq!(asking, ["create_organization_as"]);
+    // The list itself, and the check that reads it.
+    assert_eq!(reading, ["api/src/tenancy.rs"; 2]);
     let listed = RESERVED_WORDS
         .iter()
         .chain(NAMES_AN_ORGANIZATION)
