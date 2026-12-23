@@ -980,6 +980,35 @@ async fn a_deleted_account_s_role_binding_says_that_it_is_gone() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Accounts whose records are together too much for one read, which this server never writes, are as
+/// ones that cannot be read: the list is answered, without the status of their role bindings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accounts_too_large_to_read_leave_only_their_status_out() {
+    let e = Env::new().await;
+    let quarter = MAX_SET_BYTES / 4;
+    let names = ["a1", "a2", "a3", "a4"];
+    for name in names {
+        e.new_account(name).await;
+        e.done("POST", WEB, acme_s("viewer", name)).await;
+        let key = format!("iam/orgs/acme/serviceaccounts/{name}");
+        e.put_raw(&key, vec![b'x'; quarter]).await;
+    }
+    e.done("POST", WEB, super::grants::give("viewer", "user", "ann"))
+        .await;
+    let all = e.done("GET", WEB, json!({})).await;
+    let status = |b: &Value| b["status"].clone();
+    let shown: Vec<_> = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(status)
+        .collect();
+    let mut want = vec![json!({}); names.len()];
+    want.push(json!({"applies": true}));
+    assert_eq!(shown, want);
+    e.store.shutdown().await.unwrap();
+}
+
 /// With as many accounts as an organization can have, each as large as one can be, beside as much else
 /// as fits, role bindings are still given, listed and read: all of it together is over the bound of
 /// one read.

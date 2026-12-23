@@ -79,9 +79,11 @@ struct ProviderRead {
 /// A service account of the node's organization, as it was read.
 struct AccountRead {
     at: Condition,
-    /// `None`: its record cannot be read.
-    uid: Option<Uuid>,
+    uid: Uuid,
 }
+
+/// Accounts that are there, by name; `None` for one whose record cannot be read.
+type Accounts = BTreeMap<Name, Option<AccountRead>>;
 
 /// The role bindings on a node, and what else a change of them is decided from.
 struct Given {
@@ -95,7 +97,7 @@ struct Given {
     /// Of the organization's own accounts, those that were asked for and are there, by name: no
     /// project's and none of the platform's is recorded yet (#558). All that there can be would not
     /// fit beside the rest in one read.
-    accounts: BTreeMap<Name, AccountRead>,
+    accounts: Accounts,
     /// The predefined roles and the organization's own.
     catalogue: Catalogue,
     /// For each of its own, by its name, that its record is as it was read.
@@ -143,8 +145,9 @@ impl Given {
         } else {
             let names: Vec<_> = to.and_then(|to| account_of(&org, to)).into_iter().collect();
             let read = read_set(st, &of, &org, &names, prefixes).await?;
-            accounts = read.0;
-            read.1.into_iter().flatten().collect()
+            let (named, rows) = read.ok_or(ApiError::Unavailable)?;
+            accounts = named;
+            rows.into_iter().flatten().collect()
         };
         let bindings = rows.extract_if(.., |(key, _)| key.has_prefix(&of_node));
         let bindings = decoded(bindings.collect());
@@ -203,12 +206,14 @@ impl Given {
 
     /// The account that `to` is, where it is one of the organization's own that was asked for and is
     /// there.
-    fn account(&self, to: &Grantee) -> Option<&AccountRead> {
+    fn account(&self, to: &Grantee) -> Option<&Option<AccountRead>> {
         self.accounts.get(account_of(&self.org, to)?)
     }
 
     /// `these` as they are answered: the accounts that they name are read first, after the role
-    /// bindings and so not in one view with them. Nothing is decided on it.
+    /// bindings and so not in one view with them. Nothing is decided on it. Those that are too much
+    /// for one read, as only records that this server did not write are, count as ones that cannot
+    /// be read: the rest of the list is still shown.
     async fn show(
         &mut self,
         st: &AppState,
@@ -218,8 +223,10 @@ impl Given {
         let names = named.filter_map(|b| account_of(&self.org, &b.principal));
         let names: Vec<_> = names.collect::<BTreeSet<_>>().into_iter().collect();
         for some in names.chunks(MAX_SET_KEYS) {
-            let (read, _) = read_set(st, &self.of, &self.org, some, Vec::new()).await?;
-            self.accounts.extend(read);
+            let read = read_set(st, &self.of, &self.org, some, Vec::new()).await?;
+            let unread = || some.iter().map(|n| ((*n).clone(), None)).collect();
+            self.accounts
+                .extend(read.map_or_else(unread, |(accounts, _)| accounts));
         }
         Ok(these.iter().map(|b| self.shown(b)).collect())
     }
@@ -232,8 +239,8 @@ impl Given {
         let to = stored.binding.as_ref().map(|b| &b.principal);
         if let (None, Some(to @ Grantee::ServiceAccount(a))) = (reason, to) {
             match self.account(to) {
-                Some(AccountRead { uid: None, .. }) => return RoleBindingStatus::default(),
-                Some(read) if read.uid == a.account_uid => {}
+                Some(None) => return RoleBindingStatus::default(),
+                Some(Some(read)) if Some(read.uid) == a.account_uid => {}
                 _ => reason = Some(NotApplied::AccountGone),
             }
         }
@@ -334,12 +341,12 @@ impl Given {
                 let Some(found) = self.account(asked) else {
                     return Err(invalid(format!("there is no service account {name}")));
                 };
-                let Some(uid) = found.uid else {
+                let Some(found) = found else {
                     let why = format!("service account {name} has a record that cannot be read");
                     return Err(ApiError::FailedPrecondition(why));
                 };
                 let who = AccountRef {
-                    account_uid: Some(uid),
+                    account_uid: Some(found.uid),
                     ..a.clone()
                 };
                 return Ok((Grantee::ServiceAccount(who), found.at.clone()));
@@ -454,34 +461,37 @@ fn account_of<'a>(org: &Name, to: &'a Grantee) -> Option<&'a Name> {
 }
 
 /// One view of the accounts of these names of `org`, those that are there, and of the rows under
-/// `prefixes`, for a request about `of`.
+/// `prefixes`, for a request about `of`. `None`, and a line in the log: it is over the bound of one read.
 async fn read_set(
     st: &AppState,
     of: &Scope,
     org: &Name,
     names: &[&Name],
     prefixes: Vec<Prefix>,
-) -> Result<(BTreeMap<Name, AccountRead>, Vec<Rows>), ApiError> {
+) -> Result<Option<(Accounts, Vec<Rows>)>, ApiError> {
     let keys = names.iter().map(|n| account_key(org, n));
     let keys = keys.collect::<Result<Vec<_>, _>>()?;
     let set = ReadSet::new(keys.clone(), prefixes)?;
     let by = tokio::time::Instant::now() + LOAD_WITHIN;
-    let read = st.seam.read_set(set, by).await.map_err(|e| match e {
-        e @ StoreError::SetTooLarge(_) => unreadable(&path(of), e),
-        e => e.into(),
-    })?;
+    let read = match st.seam.read_set(set, by).await {
+        Err(e @ StoreError::SetTooLarge(_)) => {
+            unreadable(&path(of), e);
+            return Ok(None);
+        }
+        read => read?,
+    };
     let owner = AccountOwner::Organization { org: org.clone() };
     let found = names.iter().zip(keys).zip(&read.keys);
     let accounts = found.filter_map(|((name, key), v)| {
         let v = v.as_ref()?;
         let revision = v.revision;
-        let read = AccountRead {
+        let read = AccountRecord::decode(&owner, name.as_str(), &v.value).map(|a| AccountRead {
             at: Condition::Revision { key, revision },
-            uid: AccountRecord::decode(&owner, name.as_str(), &v.value).map(|a| a.uid),
-        };
+            uid: a.uid,
+        });
         Some(((*name).clone(), read))
     });
-    Ok((accounts.collect(), read.prefixes))
+    Ok(Some((accounts.collect(), read.prefixes)))
 }
 
 /// Who made something ([`Principal::author`]), as a tenant is told it: the name of an administrator
