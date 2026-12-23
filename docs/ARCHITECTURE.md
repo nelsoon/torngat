@@ -1046,7 +1046,7 @@ instance's link cleared (one transaction).
   on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and
   `iam/platform/providerchange`. Every write puts the platform's state key, `iam/platform/state` (`{"v":1}`), again, in
-  `platform::state::transact`, the one place that writes it. The first such write makes it: a cluster made before has
+  `platform::state::write`, the one place that writes it. The first such write makes it: a cluster made before has
   none, which the gate takes as it is.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.

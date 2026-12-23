@@ -3234,8 +3234,8 @@ fn the_scan_follows_calls() {
 }
 
 /// `iam` is told apart by whose key it is, and one that cannot be read is all of it: a serving
-/// function that writes the platform's part is off the list of writes, though the gate reads it, and
-/// one with a key the scan does not read is off every list.
+/// function may write an organization's part and the platform's (#557), and one with a key the scan
+/// does not read is off every list. One that writes what is only read is off the list of writes.
 #[test]
 fn an_iam_key_is_its_part_or_the_whole_keyspace() {
     let one = |src: &str| {
@@ -3267,13 +3267,15 @@ fn an_iam_key_is_its_part_or_the_whole_keyspace() {
     );
     let path = "crates/a/src/lib.rs";
     let src = r#"fn state(s: &Store) { s.put(Key::new("iam", ["platform", "state"])); }
+                 fn level(s: &Store) { s.put(Key::new("platform", ["settings", "level"])); }
                  fn any(s: &Store) { s.put(Key::new("iam", [variable])); }
                  fn ours(s: &Store) { s.put(Key::new("iam", ["orgs", o])); }"#;
     let files = [file(path, "torngat_a", "crate", src)];
     let sites = analyze(&files, &methods, &BTreeMap::new());
     // Read, written.
     for (function, listed) in [
-        ("state", [true, false]),
+        ("state", [true, true]),
+        ("level", [true, false]),
         ("any", [false, false]),
         ("ours", [true, true]),
     ] {

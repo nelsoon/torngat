@@ -1,6 +1,6 @@
 //! The platform's state key, `iam/platform/state` (#557, R3-8g2): its revision says that who may do
 //! what on the platform changed. Every write of what decides that (the platform's identity
-//! providers, its role bindings later) goes through [`transact`], which puts the key again; nothing
+//! providers, its role bindings later) goes through [`write`], which puts the key again; nothing
 //! else writes it. It is made by the first such write: until then there is none, which the gate
 //! ([`crate::load`]) takes as it is, so a cluster made before this has nothing to do.
 
@@ -39,7 +39,7 @@ pub(crate) fn is_whole(value: &[u8]) -> bool {
 /// this read it. When that one fails, another such write came between: tried again, at most
 /// [`CAS_RETRIES`] times. Whether the caller may still write is not decided again (#556). Otherwise
 /// the store's own answer: a failed condition has its position in `conditions`.
-pub(crate) async fn transact(
+pub(crate) async fn write(
     st: &AppState,
     conditions: Vec<Condition>,
     operations: Vec<Operation>,

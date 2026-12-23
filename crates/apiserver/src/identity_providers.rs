@@ -148,7 +148,7 @@ impl Within {
 }
 
 /// Writes `operations` on `conditions`, in what `within` says ([`transact_within`]).
-async fn transact(
+async fn write_in(
     st: &AppState,
     within: &Within,
     conditions: Vec<Condition>,
@@ -156,11 +156,11 @@ async fn transact(
 ) -> Result<Result<u64, StoreError>, ApiError> {
     match within {
         Within::Organization(within) => transact_within(within, conditions, operations).await,
-        Within::Platform => state::transact(st, conditions, operations).await,
+        Within::Platform => state::write(st, conditions, operations).await,
     }
 }
 
-/// Writes `value` over what `key` held at `revision`, as [`transact`] does.
+/// Writes `value` over what `key` held at `revision`, as [`write_in`] does.
 async fn put(
     st: &AppState,
     within: &Within,
@@ -173,7 +173,7 @@ async fn put(
         revision,
     };
     let put = Operation::Put { key, value };
-    let done = transact(st, within, vec![read], vec![put]).await?;
+    let done = write_in(st, within, vec![read], vec![put]).await?;
     Ok(done.map_err(one_failed))
 }
 
@@ -502,7 +502,7 @@ pub(crate) async fn create_in(
     ];
     let value = serde_json::to_vec(&obj)?;
     let writes = vec![Operation::Put { key, value }, take_turn];
-    let done = transact(st, &within, conditions, writes).await?;
+    let done = write_in(st, &within, conditions, writes).await?;
     log_change(by, KIND, &what, obj.metadata.uid, "created", &done);
     match done {
         Ok(revision) => {
@@ -841,7 +841,7 @@ async fn delete_in(
         },
         take_turn,
     ];
-    let done = transact(st, &within, vec![as_read, turn], writes).await?;
+    let done = write_in(st, &within, vec![as_read, turn], writes).await?;
     let (uid, change) = match found.uid {
         Some(uid) => (uid, "deleted"),
         None => (Uuid::nil(), "with an unreadable record deleted"),
