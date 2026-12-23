@@ -7,17 +7,24 @@
 //!
 //! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
 //! never an allow and never left out: what was left out could be what refuses. One kind alone is
-//! left out, a role binding that is damaged or names a role that is not known: a binding only
-//! ever gives, so without it nobody gets more, and the other bindings go on.
+//! left out, a role binding that is damaged, or names a role that is not known or cannot be read:
+//! a binding and a role only ever give, so without one nobody gets more, and the others go on.
+//! Where leaving a permission of a role out would make a check easier to pass, the check fails
+//! ([`Give::InactivePermission`]).
+
+use std::collections::BTreeSet;
 
 use torngat_api::Name;
 use torngat_api::iam::{
-    MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, PrincipalKind, RoleBinding, RoleName,
+    MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Principal as Grantee, RoleBinding,
+    RoleName, RoleOwner,
 };
+use torngat_api::identity::Groups;
 use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
 use uuid::Uuid;
 
-use crate::{Catalogue, Permission, Principal, Scope};
+use crate::custom::{IMPLIES, Implies, imply};
+use crate::{Account, Catalogue, Permission, Principal, Scope};
 
 /// Who asks, as a decision sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +32,7 @@ pub enum Who {
     /// An administrator's key.
     Key,
     User(User),
+    Account(Account),
 }
 
 /// A user an identity provider vouched for.
@@ -52,6 +60,18 @@ impl From<&Principal> for Who {
     fn from(principal: &Principal) -> Self {
         match principal {
             Principal::AdminKey { .. } => Self::Key,
+            Principal::ServiceAccount { account, .. } => Self::Account(account.clone()),
+            Principal::User(person) => Self::User(User {
+                owner: Owner::Organization(person.organization_uid),
+                provider_uid: person.provider_uid,
+                id: person.subject.as_str().to_owned(),
+                // Not stated gives what no group gives: nothing. Only a rule that takes away has
+                // to tell them apart, and there is none yet.
+                groups: match &person.groups {
+                    Groups::NotStated => Vec::new(),
+                    Groups::Stated(groups) => groups.clone(),
+                },
+            }),
         }
     }
 }
@@ -103,8 +123,9 @@ pub enum Outcome {
     },
     /// Refused, whether or not the node exists.
     Deny {
-        /// The roles that hold the permission on that kind of node: from the catalogue alone, so
-        /// it can be told to the caller.
+        /// The roles with no owner that hold the permission on that kind of node: from the
+        /// catalogue alone, so it can be told to the caller. The custom ones are told apart, not to
+        /// everyone ([`custom_roles_for`]).
         held_by: Vec<RoleName>,
     },
 }
@@ -159,10 +180,12 @@ pub enum Give {
     /// The caller lacks this permission of the role there; `None` for a role that holds nothing
     /// yet, which nobody can show they hold.
     NotHeld(Option<Permission>),
+    /// The role holds a permission that is set aside ([`crate::Custom::inactive`]), so whether the
+    /// caller holds all of it cannot be said: another controller may give that permission.
+    InactivePermission,
 }
 
-/// Whether `who` holds all of `role` on `scope`, without which nobody gives it to anyone. Not the
-/// permission to make role bindings there, which is asked beside it.
+/// Whether `who` may give `role`, which has no owner, on `scope`: see [`may_give_role`].
 pub fn may_give(
     catalogue: &Catalogue,
     facts: &Facts,
@@ -170,19 +193,89 @@ pub fn may_give(
     role: &RoleName,
     scope: Scope<'_>,
 ) -> Result<Give, Undecided> {
-    let role = kind(scope).and_then(|k| catalogue.role(role).filter(|r| r.is_for(k)));
-    let Some(role) = role else {
+    may_give_role(catalogue, facts, who, role, None, scope)
+}
+
+/// Whether `who` holds all of the role of this name and owner on `scope`, without which nobody
+/// gives it to anyone. Not the permission to make role bindings there, which is asked beside it.
+pub fn may_give_role(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    role: &RoleName,
+    owner: Option<RoleOwner>,
+    scope: Scope<'_>,
+) -> Result<Give, Undecided> {
+    let role = kind(scope).and_then(|k| catalogue.find(role, owner).filter(|r| r.is_for(k)));
+    let Some(role) = role.filter(|r| r.is_of(scope)) else {
         return Ok(Give::NoSuchRole);
     };
-    if role.permissions.is_empty() && *who != Who::Key {
-        return Ok(Give::NotHeld(None));
-    }
-    for p in &role.permissions {
-        if let Outcome::Deny { .. } = decide(catalogue, facts, who, *p, scope)? {
-            return Ok(Give::NotHeld(Some(*p)));
+    if *who != Who::Key {
+        if role.custom.as_ref().is_some_and(|c| !c.inactive.is_empty()) {
+            return Ok(Give::InactivePermission);
+        }
+        if role.permissions.is_empty() {
+            return Ok(Give::NotHeld(None));
         }
     }
-    Ok(Give::Yes)
+    let lacking = first_lacking(catalogue, facts, who, &role.permissions, scope)?;
+    Ok(lacking.map_or(Give::Yes, |p| Give::NotHeld(Some(p))))
+}
+
+/// The first of `permissions`, and of what they imply, that `who` does not hold on `scope`; `None`
+/// when they hold them all. Nobody makes a role of more than they hold, nor adds more to one.
+pub fn first_lacking(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permissions: &BTreeSet<Permission>,
+    scope: Scope<'_>,
+) -> Result<Option<Permission>, Undecided> {
+    first_lacking_implied(catalogue, facts, who, permissions, scope, IMPLIES)
+}
+
+pub(crate) fn first_lacking_implied(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permissions: &BTreeSet<Permission>,
+    scope: Scope<'_>,
+    implies: Implies,
+) -> Result<Option<Permission>, Undecided> {
+    let mut permissions = permissions.clone();
+    imply(&mut permissions, implies);
+    for p in permissions {
+        if let Outcome::Deny { .. } = decide(catalogue, facts, who, p, scope)? {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+/// The custom roles to name in a refusal of `permission` on `scope` to `who`: those that hold it,
+/// told to a user of the organization (or the platform) that owns them, and to nobody else. Nothing
+/// that is granted, and nothing of whether the node exists, changes them.
+pub fn custom_roles_for(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permission: Permission,
+    scope: Scope<'_>,
+) -> Vec<RoleName> {
+    let Who::User(user) = who else {
+        return Vec::new();
+    };
+    let question = Question {
+        catalogue,
+        facts,
+        who,
+        permission,
+        scope,
+    };
+    match question.root() {
+        Ok(root) if is_at_home(user, root) => catalogue.holding_custom(permission, scope),
+        _ => Vec::new(),
+    }
 }
 
 /// Why `stored`, read on `on`, gives nothing now; `None` when it gives its role. `providers` are
@@ -196,15 +289,21 @@ pub fn standing(
     let Some(RoleBinding { metadata, spec, .. }) = &stored.binding else {
         return Some(NotApplied::Unreadable);
     };
-    let provider_uid = spec.principal.provider_uid.unwrap_or_default();
+    let (principal_uid, is_named) = match &spec.principal {
+        Grantee::User(who) | Grantee::Group(who) => (who.provider_uid, !who.id.is_empty()),
+        Grantee::ServiceAccount(account) => (account.account_uid, true),
+    };
+    let principal_uid = principal_uid.unwrap_or_default();
     // Under another id than its own, it would go on giving once the id it states is revoked.
     if stored.id != metadata.uid.to_string()
         || metadata.uid.is_nil()
         || metadata.node != on.node
         || metadata.node_uid.is_some() == (on.node == Node::Platform {})
         || metadata.node_uid.is_some_and(|u| u.is_nil())
-        || provider_uid.is_nil()
-        || spec.principal.id.is_empty()
+        || principal_uid.is_nil()
+        || !is_named
+        || spec.role_owner.is_some() != spec.role_uid.is_some()
+        || spec.role_uid.is_some_and(|u| u.is_nil())
     {
         return Some(NotApplied::Unreadable);
     }
@@ -212,14 +311,27 @@ pub fn standing(
     if metadata.node_uid != on.uid() {
         return Some(NotApplied::AnotherIncarnation);
     }
-    let Some(role) = catalogue.role(&spec.role) else {
-        return Some(NotApplied::UnknownRole);
+    let (kind, scope) = (on.node.kind(), scope_of(&on.node));
+    let Some(role) = catalogue.find(&spec.role, spec.role_owner) else {
+        return Some(match spec.role_owner {
+            None | Some(RoleOwner::Other) => NotApplied::UnknownRole,
+            Some(o) if o.check_on(&spec.role, kind).is_err() => NotApplied::MisplacedRole,
+            Some(_) if catalogue.is_damaged(&spec.role, scope) => NotApplied::RoleUnreadable,
+            Some(_) => NotApplied::UnknownRole,
+        });
     };
-    if !role.is_for(on.node.kind()) {
+    if !role.is_for(kind) || !role.is_of(scope) {
         return Some(NotApplied::MisplacedRole);
     }
+    if role.custom.as_ref().map(|c| c.uid) != spec.role_uid {
+        return Some(NotApplied::RoleReplaced);
+    }
+    if let Grantee::ServiceAccount(account) = &spec.principal {
+        let refused = account.owner.check_on(&on.node).is_err();
+        return refused.then_some(NotApplied::MisplacedAccount);
+    }
     // Read twice and disabled once is disabled.
-    let read = providers.iter().filter(|p| p.uid == provider_uid);
+    let read = providers.iter().filter(|p| p.uid == principal_uid);
     match read.map(|p| p.disabled).max() {
         None => Some(NotApplied::ProviderGone),
         Some(true) => Some(NotApplied::ProviderDisabled),
@@ -228,7 +340,8 @@ pub fn standing(
 }
 
 /// The role bindings a decision passes over because of what is stored, each with its node, the id
-/// in its key and the reason. No decision tells of them, so the server's log must.
+/// in its key and the reason. No decision tells of them, so the server's log must. One whose custom
+/// role is not there is not among them: the role was deleted, in the ordinary course of things.
 pub fn damaged<'a>(
     catalogue: &Catalogue,
     facts: &'a Facts,
@@ -239,12 +352,39 @@ pub fn damaged<'a>(
         .flat_map(|on| on.bindings.iter().map(move |b| (on, b)));
     read.filter_map(|(on, b)| {
         let why = standing(catalogue, on, &facts.providers, b)?;
-        matches!(why, NotApplied::Unreadable | NotApplied::UnknownRole).then_some((
-            &on.node,
-            b.id.as_str(),
-            why,
-        ))
+        let owner = b.binding.as_ref().and_then(|b| b.spec.role_owner);
+        let told = match why {
+            NotApplied::Unreadable | NotApplied::RoleUnreadable | NotApplied::MisplacedAccount => {
+                true
+            }
+            NotApplied::UnknownRole => matches!(owner, None | Some(RoleOwner::Other)),
+            _ => false,
+        };
+        told.then_some((&on.node, b.id.as_str(), why))
     })
+}
+
+/// Whether the role binding `id` is the last that gives a person, or a group of them, the
+/// predefined `admin` role on the organization `on`: without it, nobody could administer the
+/// organization. A service account never counts: its keys end on a date.
+pub fn is_last_administrator(
+    catalogue: &Catalogue,
+    on: &NodeFacts,
+    providers: &[Provider],
+    id: &str,
+) -> bool {
+    let administers = |stored: &&StoredBinding| {
+        let spec = stored.binding.as_ref().map(|b| &b.spec);
+        spec.is_some_and(|s| {
+            s.role.as_str() == "admin"
+                && s.role_owner.is_none()
+                && matches!(s.principal, Grantee::User(_) | Grantee::Group(_))
+        }) && standing(catalogue, on, providers, stored).is_none()
+    };
+    let mut administrators = on.bindings.iter().filter(administers).map(|b| &b.id);
+    on.node.kind() == NodeKind::Organization
+        && administrators.next().is_some_and(|only| only == id)
+        && administrators.next().is_none()
 }
 
 impl NodeFacts {
@@ -266,18 +406,38 @@ fn kind(scope: Scope<'_>) -> Option<NodeKind> {
     }
 }
 
-/// Whether `node` is the one `scope` names.
-fn is_at(node: &Node, scope: Scope<'_>) -> bool {
-    match (node, scope) {
-        (Node::Platform {}, Scope::Platform) => true,
-        (Node::Organization { org }, Scope::Organization { org: o }) => org.as_str() == o,
-        (Node::Folder { org, folder }, Scope::Folder { org: o, folder: f }) => {
-            (org.as_str(), folder.as_str()) == (o, f)
-        }
-        (Node::Project { org, project }, Scope::Project { org: o, project: p }) => {
-            (org.as_str(), project.as_str()) == (o, p)
-        }
-        _ => false,
+/// The scope that names `node`.
+fn scope_of(node: &Node) -> Scope<'_> {
+    match node {
+        Node::Platform {} => Scope::Platform,
+        Node::Organization { org } => Scope::Organization { org: org.as_str() },
+        Node::Folder { org, folder } => Scope::Folder {
+            org: org.as_str(),
+            folder: folder.as_str(),
+        },
+        Node::Project { org, project } => Scope::Project {
+            org: org.as_str(),
+            project: project.as_str(),
+        },
+    }
+}
+
+/// Whether `user` belongs to the organization, or the platform, that `root` is.
+fn is_at_home(user: &User, root: &NodeFacts) -> bool {
+    match user.owner {
+        Owner::Platform => root.node == Node::Platform {},
+        Owner::Organization(uid) => root.uid() == Some(uid),
+    }
+}
+
+impl Account {
+    /// Whether `chain` has its owner, the very object it belongs to: one made again under the name is
+    /// another. A project's account is nobody where its project is not in the chain, as nothing
+    /// there says whether that project is still the same.
+    fn is_at_home(&self, chain: &[NodeFacts]) -> bool {
+        let owner = self.owner.node();
+        let is_owner = |n: &NodeFacts| n.node == owner && n.uid() == self.owner_uid;
+        chain.iter().any(is_owner)
     }
 }
 
@@ -317,7 +477,7 @@ impl Steps {
         }
         match q.who {
             Who::Key => Ok(Outcome::Allow { by: By::AdminKey }),
-            Who::User(user) => q.by_binding(user),
+            Who::User(_) | Who::Account(_) => q.by_binding(),
         }
     }
 }
@@ -330,26 +490,26 @@ impl Question<'_> {
         }
     }
 
-    /// Allows by a role binding that names `user` on a node of the chain, or refuses.
-    fn by_binding(&self, user: &User) -> Result<Outcome, Undecided> {
+    /// Allows by a role binding that names the caller on a node of the chain, or refuses.
+    fn by_binding(&self) -> Result<Outcome, Undecided> {
         if let Scope::Operation { .. } = self.scope {
             return Ok(self.deny());
         }
-        let root = self.root()?;
-        let at_home = match user.owner {
-            Owner::Platform => root.node == Node::Platform {},
-            Owner::Organization(uid) => root.uid() == Some(uid),
+        let (root, chain) = (self.root()?, &self.facts.chain);
+        let at_home = match self.who {
+            Who::Key => false,
+            Who::User(user) => is_at_home(user, root),
+            Who::Account(account) => account.is_at_home(chain),
         };
         if !at_home {
             return Ok(self.deny());
         }
-        let chain = &self.facts.chain;
         let over = |on: &&NodeFacts| on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE;
         if let Some(on) = chain.iter().find(over) {
             return Err(Undecided::TooManyBindings(on.node.clone()));
         }
         let by = chain.iter().find_map(|on| {
-            let here = on.bindings.iter().filter_map(|b| self.gives(on, b, user));
+            let here = on.bindings.iter().filter_map(|b| self.gives(on, b));
             here.min_by_key(|b| b.metadata.uid)
         });
         Ok(match by {
@@ -364,25 +524,26 @@ impl Question<'_> {
         })
     }
 
-    /// The role binding `stored`, read on `on`, if it gives `user` the permission.
-    fn gives<'b>(
-        &self,
-        on: &NodeFacts,
-        stored: &'b StoredBinding,
-        user: &User,
-    ) -> Option<&'b RoleBinding> {
+    /// The role binding `stored`, read on `on`, if it gives the caller the permission.
+    fn gives<'b>(&self, on: &NodeFacts, stored: &'b StoredBinding) -> Option<&'b RoleBinding> {
         if standing(self.catalogue, on, &self.facts.providers, stored).is_some() {
             return None;
         }
         let b = stored.binding.as_ref()?;
-        let to = &b.spec.principal;
-        let role = self.catalogue.role(&b.spec.role)?;
-        // The groups last: a user can be in many.
-        let gives = to.provider_uid == Some(user.provider_uid)
-            && role.permissions.contains(&self.permission)
-            && match to.kind {
-                PrincipalKind::User => to.id == user.id,
-                PrincipalKind::Group => user.groups.contains(&to.id),
+        let role = self.catalogue.find(&b.spec.role, b.spec.role_owner)?;
+        // The caller last: a user can be in many groups.
+        let gives = role.permissions.contains(&self.permission)
+            && match (&b.spec.principal, self.who) {
+                (Grantee::User(to), Who::User(user)) => {
+                    to.provider_uid == Some(user.provider_uid) && to.id == user.id
+                }
+                (Grantee::Group(to), Who::User(user)) => {
+                    to.provider_uid == Some(user.provider_uid) && user.groups.contains(&to.id)
+                }
+                (Grantee::ServiceAccount(to), Who::Account(account)) => {
+                    to.account_uid == Some(account.uid) && to.owner == account.owner
+                }
+                _ => false,
             };
         gives.then_some(b)
     }
@@ -396,7 +557,7 @@ impl Question<'_> {
             return Err(Undecided::BrokenChain);
         };
         let mut folders: Vec<&Name> = Vec::new();
-        let mut whole = is_at(&last.node, self.scope);
+        let mut whole = scope_of(&last.node) == self.scope;
         for (i, n) in chain.iter().enumerate() {
             let (first, last) = (i == 0, i + 1 == chain.len());
             // A node that is not there is in no folder, as far as anyone knows.
@@ -465,12 +626,13 @@ mod tests {
             },
             spec: RoleBindingSpec {
                 role: RoleName::new("platform.admin").unwrap(),
-                principal: torngat_api::iam::Principal {
-                    kind: PrincipalKind::User,
+                role_owner: None,
+                role_uid: None,
+                principal: Grantee::User(torngat_api::iam::Identity {
                     provider: Name::new("operators").unwrap(),
                     provider_uid: Some(provider_uid),
                     id: "ann".into(),
-                },
+                }),
             },
             status: RoleBindingStatus::default(),
         };
@@ -515,6 +677,40 @@ mod tests {
         assert_eq!(allowed(&[WRITES], &[], READ), Ok(true));
         assert_eq!(allowed(&[FAILS], &[], WRITE), Err(Undecided::BrokenChain));
         assert!(STEPS.deny.is_empty() && STEPS.ceiling.is_empty());
+    }
+
+    /// S-R7, S-R22: an account is at home where the chain has its owner, by uid, and nowhere else. A
+    /// chain without the account's project says nothing of whether that project is still there.
+    #[test]
+    fn an_account_is_at_home_only_with_its_owner_in_the_chain() {
+        let name = |s| Name::new(s).unwrap();
+        let on = |node, uid| NodeFacts {
+            node,
+            parent: None,
+            state: Some(StateKey {
+                uid: Uuid::from_u128(uid),
+                state: State::Active,
+            }),
+            bindings: Vec::new(),
+        };
+        let project = |p| Node::Project {
+            org: name("acme"),
+            project: name(p),
+        };
+        let acme = || on(Node::Organization { org: name("acme") }, 1);
+        let dev = Account {
+            owner: torngat_api::iam::AccountOwner::Project {
+                org: name("acme"),
+                project: name("dev"),
+            },
+            owner_uid: Some(Uuid::from_u128(2)),
+            name: name("app"),
+            uid: Uuid::from_u128(9),
+        };
+        assert!(dev.is_at_home(&[acme(), on(project("dev"), 2)]));
+        assert!(!dev.is_at_home(&[acme(), on(project("dev"), 3)]));
+        assert!(!dev.is_at_home(&[acme(), on(project("prod"), 2)]));
+        assert!(!dev.is_at_home(&[acme()]));
     }
 
     /// I15: what a credential is limited to holds whoever uses it, and is asked after the deny

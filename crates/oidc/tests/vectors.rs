@@ -7,6 +7,7 @@ mod common;
 
 use common::*;
 use serde_json::Value;
+use torngat_api::identity::Groups;
 
 #[test]
 fn the_written_out_tokens_give_what_they_must() {
@@ -26,7 +27,7 @@ fn the_written_out_tokens_give_what_they_must() {
             Ok(user) => {
                 assert_eq!(
                     (user.subject(), user.groups()),
-                    ("alice-1", &["dev".to_owned(), "ops".to_owned()][..])
+                    ("alice-1", &Groups::Stated(vec!["dev".into(), "ops".into()]))
                 );
                 "ok".to_owned()
             }

@@ -147,6 +147,9 @@ pub enum Access {
     /// Nothing more: any authenticated caller, with no permission to hold. No route takes a caller
     /// that is not authenticated.
     AnyCaller,
+    /// No permission: any caller who belongs to what the path names, so that people without a role
+    /// can ask who they are. No route asks it yet, and the gate refuses everyone (#557).
+    SignedIn { scope: ScopeFrom },
     /// A permission, on the scope the path names.
     Needs(Needs),
 }
@@ -208,7 +211,7 @@ impl Access {
     /// The same, for a path that `methods` share ([`Needs::methods`]).
     const fn with_methods(self, methods: &'static [(&'static str, Permission)]) -> Self {
         match self {
-            Self::AnyCaller => self,
+            Self::AnyCaller | Self::SignedIn { .. } => self,
             Self::Needs(needs) => Self::Needs(Needs { methods, ..needs }),
         }
     }
@@ -267,7 +270,8 @@ impl Route {
             Access::Needs(Needs {
                 scope: ScopeFrom::Project,
                 ..
-            }) => Credential::TenantOrAdministrator,
+            })
+            | Access::SignedIn { .. } => Credential::TenantOrAdministrator,
             Access::Needs(_) | Access::AnyCaller => Credential::Administrator,
         }
     }
@@ -535,6 +539,7 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     const NETWORKS: &str = "/v1/orgs/{org}/projects/{project}/networks";
     const NETWORK: &str = "/v1/orgs/{org}/projects/{project}/networks/{network}";
     const ORGANIZATIONS: &str = "/v1/platform/organizations";
+    const PLATFORM_ORGANIZATION: &str = "/v1/platform/organizations/{org}";
     const ORGANIZATION: &str = "/v1/orgs/{org}";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
@@ -1169,10 +1174,17 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        "/v1/platform/organizations/{org}",
+        PLATFORM_ORGANIZATION,
         Reads,
         platform(PlatformOrganizationsGet),
         tenancy::get_organization,
+    )
+    .add(
+        Delete,
+        PLATFORM_ORGANIZATION,
+        Writes,
+        platform(PlatformOrganizationsDelete),
+        tenancy::delete_organization,
     )
     .add(
         Get,
@@ -1250,6 +1262,13 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         Writes,
         project(TenancyProjectsUpdate),
         tenancy::update_project,
+    )
+    .add(
+        Delete,
+        PROJECT,
+        Writes,
+        project(TenancyProjectsDelete),
+        tenancy::delete_project,
     );
     (r.router, Table(r.table))
 }
@@ -1456,6 +1475,7 @@ mod tests {
                     any_caller.push((r.verb, r.path));
                     continue;
                 }
+                Access::SignedIn { .. } => panic!("{} is refused to everyone", r.path),
                 Access::Needs(needs) => needs,
             };
             used.insert(needs.permission);
@@ -1500,6 +1520,15 @@ mod tests {
             assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
+        // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
+        // its own.
+        let after_the_body = [
+            // `making_a_controller_is_the_administrator_key_s_alone`
+            Permission::PlatformNodesMakeController,
+        ];
+        for p in after_the_body {
+            assert!(used.insert(p), "{p}: a route names it");
+        }
         let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
     }
@@ -1615,6 +1644,7 @@ DELETE /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.del
 GET /v1/platform/organizations platform.organizations.list
 POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
+DELETE /v1/platform/organizations/{org} platform.organizations.delete
 GET /v1/orgs/{org} tenancy.organizations.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
 GET /v1/orgs/{org}/identityProviders iam.providers.list
@@ -1626,6 +1656,7 @@ GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
+DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 GET /v1/version any-caller
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
@@ -1699,6 +1730,7 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
             let (verb, path) = (r.verb.method(), r.path);
             match r.access {
                 Access::AnyCaller => found.push(format!("{verb} {path} any-caller")),
+                Access::SignedIn { .. } => found.push(format!("{verb} {path} signed-in")),
                 Access::Needs(needs) => {
                     found.push(format!("{verb} {path} {}", needs.permission));
                     for (suffix, permission) in needs.methods {
@@ -1807,9 +1839,8 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
         may.join(", ")
     }
 
-    /// Who may call each route, one line a route, a custom method's with its suffix. The roles
-    /// decide nothing yet: until the gate asks them, the administrator's key alone calls every
-    /// route, and it always may. A route added has no line until someone has decided who may call
+    /// Who may call each route, one line a route, a custom method's with its suffix. The
+    /// administrator's key always may. A route added has no line until someone has decided who may call
     /// it.
     ///
     /// An operation is the key's alone until its path says which project it is of.
@@ -1819,6 +1850,7 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
 GET /v1/platform/organizations: platform.viewer, platform.admin
 POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
+DELETE /v1/platform/organizations/{org}: platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
 GET /v1/orgs/{org}/identityProviders: admin, auditor
@@ -1830,6 +1862,7 @@ GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/projects/{project}: admin
+DELETE /v1/orgs/{org}/projects/{project}: admin
 GET /v1/orgs/{org}/projects/{project}/instances: viewer, editor, admin
 POST /v1/orgs/{org}/projects/{project}/instances: editor, admin
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}: viewer, editor, admin
@@ -1928,6 +1961,7 @@ POST /v1/platform/images/{image}/upload:finish: platform.admin
             let (verb, path) = (r.verb.method(), r.path);
             match r.access {
                 Access::AnyCaller => found.push(format!("{verb} {path}: any authenticated caller")),
+                Access::SignedIn { .. } => found.push(format!("{verb} {path}: who belongs")),
                 Access::Needs(needs) => {
                     let may = who_may(needs.scope, needs.permission);
                     found.push(format!("{verb} {path}: {may}"));

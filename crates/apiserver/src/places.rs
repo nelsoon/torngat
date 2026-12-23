@@ -20,12 +20,13 @@
 //! [`crate::AppState`], nothing is stored, a new leader starts at zero.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use torngat_api::Name;
-use torngat_iam::Principal;
+use torngat_iam::{Principal, Subject};
 use torngat_pki::admin::AdminFingerprint;
+use uuid::Uuid;
 
 use crate::{ApiError, Listener};
 
@@ -63,6 +64,37 @@ impl Default for Bounds {
     }
 }
 
+/// Whose requests are counted together. Two accounts of one name are two, as are two keys, and as is
+/// one identifier at two providers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Caller {
+    Key(AdminFingerprint),
+    /// A service account, whichever of its keys it came with.
+    Account(Uuid),
+    /// A person, by the uid of their provider's record and their identifier there.
+    User(Uuid, Subject),
+}
+
+impl From<&Principal> for Caller {
+    fn from(principal: &Principal) -> Self {
+        match principal {
+            Principal::AdminKey { fingerprint, .. } => Self::Key(*fingerprint),
+            Principal::ServiceAccount { account, .. } => Self::Account(account.uid),
+            Principal::User(person) => Self::User(person.provider_uid, person.subject.clone()),
+        }
+    }
+}
+
+impl fmt::Display for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key(fingerprint) => fingerprint.fmt(f),
+            // A person's identifier is in the label, which this stands beside.
+            Self::Account(uid) | Self::User(uid, _) => uid.fmt(f),
+        }
+    }
+}
+
 /// The part of the places one is taken from, and goes back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -89,8 +121,10 @@ struct State {
     platform: u32,
     /// Requests from the network being served, per principal: none at zero, so never more entries
     /// than places.
-    by_key: HashMap<AdminFingerprint, u32>,
+    by_key: HashMap<Caller, u32>,
     minute: Minute,
+    /// The requests refused since the last line for want of a permission: not one line each.
+    denied: Refused,
 }
 
 impl State {
@@ -118,21 +152,46 @@ struct Minute {
     /// Requests refused, by reason.
     busy: u64,
     over_own: u64,
-    /// The refusals of each principal: at most as many principals as there are places, further
-    /// ones are in the counts above alone.
-    refused: HashMap<AdminFingerprint, (Name, u64)>,
+    refused: Refused,
 }
 
-impl Minute {
+/// Refusals, by principal.
+#[derive(Debug, Default)]
+struct Refused {
+    in_all: u64,
+    /// Those of each principal: at most as many principals as there are places, further ones are in
+    /// the count above alone.
+    of_each: HashMap<Caller, (String, u64)>,
+}
+
+impl Refused {
     /// One more refusal of `principal`.
-    fn refuse(&mut self, bounds: &Bounds, principal: &Principal) {
-        let key = principal.fingerprint();
-        if let Some((_, n)) = self.refused.get_mut(&key) {
+    fn add(&mut self, bounds: &Bounds, principal: &Principal) {
+        self.in_all += 1;
+        let key = Caller::from(principal);
+        if let Some((_, n)) = self.of_each.get_mut(&key) {
             *n += 1;
-        } else if self.refused.len() < bounds.total as usize {
-            self.refused.insert(key, (principal.name().clone(), 1));
+        } else if self.of_each.len() < bounds.total as usize {
+            self.of_each.insert(key, (principal.name().to_string(), 1));
         }
     }
+
+    /// The three principals refused most, the most first: label, who, refusals.
+    fn most(self) -> Vec<(String, Caller, u64)> {
+        let each = self.of_each.into_iter();
+        let mut most: Vec<_> = each.map(|(key, (name, n))| (name, key, n)).collect();
+        most.sort_by(|(_, a, n), (_, b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+        most.truncate(3);
+        most
+    }
+}
+
+/// [`Refused::most`] for the log.
+fn in_words(most: &[(String, Caller, u64)]) -> String {
+    let each = most
+        .iter()
+        .map(|(name, key, n)| format!("{name} ({key}): {n}"));
+    each.collect::<Vec<_>>().join(", ")
 }
 
 /// What [`Places::log_every_minute`] logs.
@@ -142,14 +201,18 @@ struct Summary {
     peak_of_one: u32,
     busy: u64,
     over_own: u64,
-    /// The three principals refused most, the most first: label, fingerprint, refusals.
-    most_refused: Vec<(Name, AdminFingerprint, u64)>,
+    /// The three principals refused most, the most first: label, who, refusals.
+    most_refused: Vec<(String, Caller, u64)>,
 }
 
 /// Whether `principal` runs the platform, and so may take the places of [`PLATFORM_RESERVE`].
 fn runs_the_platform(principal: &Principal) -> bool {
     match principal {
         Principal::AdminKey { .. } => true,
+        // The platform's own too, until it has any (#558).
+        Principal::ServiceAccount { .. } => false,
+        // An organization's, never the platform's.
+        Principal::User(_) => false,
     }
 }
 
@@ -170,6 +233,7 @@ impl Places {
                 platform: bounds.platform_reserve,
                 by_key: HashMap::new(),
                 minute: Minute::default(),
+                denied: Refused::default(),
             }),
         }))
     }
@@ -193,14 +257,16 @@ impl Places {
         principal: &Principal,
         platform: bool,
     ) -> Result<Held, ApiError> {
-        let key = principal.fingerprint();
+        let key = Caller::from(principal);
         let bounds = &self.0.bounds;
         let mut st = self.lock();
         let counted = (from == Listener::Network).then_some(key);
-        let own = counted.map_or(0, |k| st.by_key.get(&k).copied().unwrap_or(0));
+        let own = counted
+            .as_ref()
+            .map_or(0, |k| st.by_key.get(k).copied().unwrap_or(0));
         if own >= bounds.per_principal {
             st.minute.over_own += 1;
-            st.minute.refuse(bounds, principal);
+            st.minute.refused.add(bounds, principal);
             return Err(ApiError::PrincipalInFlight);
         }
         let mut parts = [
@@ -211,11 +277,11 @@ impl Places {
         .into_iter();
         let Some((part, _)) = parts.find(|(part, may)| *may && *st.free(*part) > 0) else {
             st.minute.busy += 1;
-            st.minute.refuse(bounds, principal);
+            st.minute.refused.add(bounds, principal);
             return Err(ApiError::ApiBusy);
         };
         *st.free(part) -= 1;
-        if let Some(k) = counted {
+        if let Some(k) = counted.clone() {
             st.by_key.insert(k, own + 1);
             st.minute.peak_of_one = st.minute.peak_of_one.max(own + 1);
         }
@@ -250,38 +316,35 @@ impl Places {
         let worth = last.busy + last.over_own > 0
             || last.peak > bounds.total / 2
             || last.peak_of_one > bounds.per_principal / 2;
-        worth.then(|| {
-            let mut most_refused: Vec<_> = last
-                .refused
-                .into_iter()
-                .map(|(key, (name, n))| (name, key, n))
-                .collect();
-            most_refused.sort_by_key(|(_, key, n)| (std::cmp::Reverse(*n), *key));
-            most_refused.truncate(3);
-            Summary {
-                peak: last.peak,
-                peak_of_one: last.peak_of_one,
-                busy: last.busy,
-                over_own: last.over_own,
-                most_refused,
-            }
+        worth.then(|| Summary {
+            peak: last.peak,
+            peak_of_one: last.peak_of_one,
+            busy: last.busy,
+            over_own: last.over_own,
+            most_refused: last.refused.most(),
         })
     }
 
+    /// Counts a request of `principal` refused for want of a permission.
+    pub(crate) fn denied(&self, principal: &Principal) {
+        self.lock().denied.add(&self.0.bounds, principal);
+    }
+
     /// Logs, for as long as it is polled, one line for each [`LOG_EVERY`] in which something was
-    /// refused or a peak passed half its bound: never one per request.
+    /// held back or a peak passed half its bound, and one for each in which a request lacked a
+    /// permission: never one per request.
     pub async fn log_every_minute(&self) {
         let mut tick = tokio::time::interval(LOG_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         loop {
             tick.tick().await;
+            let denied = std::mem::take(&mut self.lock().denied);
+            if denied.in_all > 0 {
+                let (denied, most_denied) = (denied.in_all, in_words(&denied.most()));
+                tracing::info!(denied, most_denied, "API requests without the permission");
+            }
             if let Some(s) = self.take_summary() {
-                let most_refused: Vec<String> = s
-                    .most_refused
-                    .iter()
-                    .map(|(name, key, n)| format!("{name} ({key}): {n}"))
-                    .collect();
                 tracing::info!(
                     peak = s.peak,
                     of = self.0.bounds.total,
@@ -289,7 +352,7 @@ impl Places {
                     of_one_key = self.0.bounds.per_principal,
                     refused_busy = s.busy,
                     refused_one_key = s.over_own,
-                    most_refused = most_refused.join(", "),
+                    most_refused = in_words(&s.most_refused),
                     "API requests at once"
                 );
             }
@@ -304,19 +367,19 @@ pub struct Held {
     places: Places,
     part: Part,
     /// The principal it is counted for, if it came from the network.
-    counted: Option<AdminFingerprint>,
+    counted: Option<Caller>,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         let mut st = self.places.lock();
         *st.free(self.part) += 1;
-        if let Some(key) = self.counted
-            && let Some(n) = st.by_key.get_mut(&key)
+        if let Some(key) = &self.counted
+            && let Some(n) = st.by_key.get_mut(key)
         {
             *n -= 1;
             if *n == 0 {
-                st.by_key.remove(&key);
+                st.by_key.remove(key);
             }
         }
     }

@@ -1,19 +1,22 @@
 //! Roles: named lists of permissions, and the catalogue of them a decision is made with.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use torngat_api::iam::{NodeKind, RoleName};
+use torngat_api::iam::{NodeKind, RoleName, RoleOwner};
 
-use crate::Permission;
+use crate::custom::{Custom, DamagedRole, IMPLIES, Implies, StoredRoles, imply};
+use crate::{Class, Permission, Scope};
 
 /// The permissions the administrator's key alone has: no catalogue takes a role that holds one.
 /// Each is worth the whole platform.
-pub const KEY_ONLY: [Permission; 5] = [
+pub const KEY_ONLY: [Permission; 6] = [
     Permission::PlatformAdminKeysList,
     Permission::PlatformAdminKeysCreate,
     Permission::PlatformAdminKeysDelete,
     Permission::PlatformBackupDownload,
     Permission::PlatformMembersForget,
+    Permission::PlatformNodesMakeController,
 ];
 
 /// A role.
@@ -23,12 +26,48 @@ pub struct Role {
     pub title: String,
     pub description: String,
     pub permissions: BTreeSet<Permission>,
+    /// Whose it is and which, for a custom role; `None` for a predefined one.
+    pub custom: Option<Custom>,
 }
 
 impl Role {
-    /// Whether it can be granted on a node of this kind.
+    /// Whether it can be granted on a node of this kind. A custom role's side is its owner's: its
+    /// name says nothing of it.
     pub fn is_for(&self, kind: NodeKind) -> bool {
-        self.name.check_on(kind).is_ok()
+        match self.owner() {
+            None => self.name.check_on(kind).is_ok(),
+            Some(owner) => owner.check_on(&self.name, kind).is_ok(),
+        }
+    }
+
+    /// Whether it is one of the roles of `scope`: predefined, or of the owner that `scope` is or is
+    /// in. A catalogue made for another organization has none.
+    pub(crate) fn is_of(&self, scope: Scope<'_>) -> bool {
+        self.custom.as_ref().is_none_or(|c| c.owner.has(scope))
+    }
+
+    /// The kind of its owner; `None` for a predefined role.
+    pub fn owner(&self) -> Option<RoleOwner> {
+        self.custom.as_ref().map(|c| c.owner.kind())
+    }
+
+    /// Whether it may be in a catalogue.
+    pub(crate) fn check(&self) -> Result<(), CatalogueError> {
+        let is_custom = self.custom.is_some();
+        if is_custom && self.name.is_platform() {
+            return Err(CatalogueError::CustomName(self.name.clone()));
+        }
+        let on_platform = self.is_for(NodeKind::Platform);
+        for p in &self.permissions {
+            let refused = match p.class() {
+                Class::KeyOnly => CatalogueError::KeyOnly,
+                Class::PredefinedOnly if is_custom => CatalogueError::PredefinedOnly,
+                _ if p.is_platform() != on_platform => CatalogueError::Misplaced,
+                Class::PredefinedOnly | Class::Open => continue,
+            };
+            return Err(refused(self.name.clone(), *p));
+        }
+        Ok(())
     }
 }
 
@@ -42,12 +81,27 @@ pub enum CatalogueError {
     /// A tenant's role with a permission of the platform, or the reverse.
     #[error("the role {0} holds {1}, which is not asked where the role is granted")]
     Misplaced(RoleName, Permission),
+    #[error("the custom role {0} holds {1}, which only predefined roles hold")]
+    PredefinedOnly(RoleName, Permission),
+    #[error("the custom role {0} is named as a role of the platform")]
+    CustomName(RoleName),
 }
 
-/// The roles there are. A value handed to each decision, not a global: a customer's own roles are
-/// more entries of it.
+/// The roles there are. A value handed to each decision, not a global: the custom roles of the
+/// organization, or the platform, that a request is about are more entries of it.
+///
+/// A role is its name and its owner together. What has a name alone can only find a role with no
+/// owner ([`Catalogue::role`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Catalogue(Vec<Role>);
+pub struct Catalogue {
+    /// Those with no owner. Shared: a catalogue is made for each request from the predefined one,
+    /// and copies none of this.
+    roles: Arc<Vec<Role>>,
+    /// The custom ones, of one owner.
+    custom: Vec<Role>,
+    /// Custom ones that are stored and cannot be read. They give nothing.
+    damaged: Vec<DamagedRole>,
+}
 
 impl Catalogue {
     /// The roles every platform has.
@@ -57,38 +111,75 @@ impl Catalogue {
             .unwrap_or_else(|e| unreachable!("the predefined roles are a catalogue: {e}"))
     }
 
-    /// This catalogue and `roles`. Every role of a catalogue came in here.
-    pub fn with(mut self, roles: impl IntoIterator<Item = Role>) -> Result<Self, CatalogueError> {
-        for role in roles {
-            if self.role(&role.name).is_some() {
+    /// This catalogue and `roles`. Every role of a catalogue came in here, and holds from then on
+    /// what its permissions imply too: whoever reads its list reads the same one.
+    pub fn with(self, roles: impl IntoIterator<Item = Role>) -> Result<Self, CatalogueError> {
+        self.with_implied(roles, IMPLIES)
+    }
+
+    pub(crate) fn with_implied(
+        mut self,
+        roles: impl IntoIterator<Item = Role>,
+        implies: Implies,
+    ) -> Result<Self, CatalogueError> {
+        for mut role in roles {
+            if self.find(&role.name, role.owner()).is_some() {
                 return Err(CatalogueError::Twice(role.name));
             }
-            for p in &role.permissions {
-                if KEY_ONLY.contains(p) {
-                    return Err(CatalogueError::KeyOnly(role.name, *p));
-                }
-                if p.is_platform() != role.name.is_platform() {
-                    return Err(CatalogueError::Misplaced(role.name, *p));
-                }
+            imply(&mut role.permissions, implies);
+            role.check()?;
+            match role.custom {
+                None => Arc::make_mut(&mut self.roles).push(role),
+                Some(_) => self.custom.push(role),
             }
-            self.0.push(role);
         }
         Ok(self)
     }
 
+    /// This catalogue and the custom roles that are stored for one owner.
+    pub fn with_stored(mut self, stored: StoredRoles) -> Result<Self, CatalogueError> {
+        self.damaged.extend(stored.damaged);
+        self.with(stored.roles)
+    }
+
+    /// The roles with no owner.
     pub fn roles(&self) -> &[Role] {
-        &self.0
+        &self.roles
     }
 
+    /// The role of this name that has no owner. Never a custom one.
     pub fn role(&self, name: &RoleName) -> Option<&Role> {
-        self.0.iter().find(|r| r.name == *name)
+        self.roles.iter().find(|r| r.name == *name)
     }
 
-    /// The roles that hold `permission` and can be granted on a node of this kind, in the
-    /// catalogue's order.
+    /// The role of this name and owner; with no owner, a predefined one.
+    pub fn find(&self, name: &RoleName, owner: Option<RoleOwner>) -> Option<&Role> {
+        if owner.is_none() {
+            return self.role(name);
+        }
+        let mut custom = self.custom.iter();
+        custom.find(|r| r.name == *name && r.owner() == owner)
+    }
+
+    /// Whether the owner that `scope` is, or is in, has a role of this name that cannot be read.
+    pub(crate) fn is_damaged(&self, name: &RoleName, scope: Scope<'_>) -> bool {
+        let is_it = |d: &DamagedRole| d.name == name.as_str() && d.owner.has(scope);
+        self.damaged.iter().any(is_it)
+    }
+
+    /// The roles with no owner that hold `permission` and can be granted on a node of this kind, in
+    /// the catalogue's order.
     pub fn holding(&self, permission: Permission, kind: NodeKind) -> Vec<RoleName> {
         let holds = |r: &&Role| r.is_for(kind) && r.permissions.contains(&permission);
-        let holding = self.0.iter().filter(holds);
+        let holding = self.roles.iter().filter(holds);
+        holding.map(|r| r.name.clone()).collect()
+    }
+
+    /// The custom roles that hold `permission` and whose owner `scope` is, or is in. Not for every
+    /// caller: [`crate::custom_roles_for`] says for whom.
+    pub fn holding_custom(&self, permission: Permission, scope: Scope<'_>) -> Vec<RoleName> {
+        let holds = |r: &&Role| r.is_of(scope) && r.permissions.contains(&permission);
+        let holding = self.custom.iter().filter(holds);
         holding.map(|r| r.name.clone()).collect()
     }
 }
@@ -139,6 +230,7 @@ fn predefined_roles() -> [Role; 6] {
     let admin_adds = [
         P::TenancyOrganizationsUpdate,
         P::TenancyProjectsUpdate,
+        P::TenancyProjectsDelete,
         P::IamProvidersCreate,
         P::IamProvidersUpdate,
         P::IamProvidersDelete,
@@ -163,6 +255,7 @@ fn predefined_roles() -> [Role; 6] {
     ];
     let platform_admin_adds = [
         P::PlatformOrganizationsCreate,
+        P::PlatformOrganizationsDelete,
         P::PlatformNodesUpdate,
         P::PlatformNodesDelete,
         P::PlatformNodesCreateRenewalToken,
@@ -213,6 +306,7 @@ fn predefined_roles() -> [Role; 6] {
         title: title.to_owned(),
         description: description.to_owned(),
         permissions: permissions.concat().into_iter().collect(),
+        custom: None,
     };
     [
         role(
@@ -230,7 +324,7 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "admin",
             "Administrator",
-            "Editor, and changes the settings of the organization and its projects, and its identity providers.",
+            "Editor, and deletes projects, and changes the settings of the organization and its projects, and its identity providers.",
             &[
                 &structure,
                 &viewer_adds,

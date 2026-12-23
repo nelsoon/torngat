@@ -13,18 +13,19 @@ use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, Scope};
-use torngat_iam::Principal;
+use torngat_iam::{Permission, Principal};
 use torngat_seam::OpError;
 use torngat_store::{
     Condition, Key, Operation as Write, Precondition, Prefix, StoreError, Transaction, Versioned,
 };
 use uuid::Uuid;
 
+use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
 use crate::crud::{CAS_RETRIES, Input, Kind, Update, new_object, retry_wait};
 use crate::node_records::NodeRecords;
 use crate::revision::{check_etag, etag};
-use crate::tenancy::{Resolved, resolve, uid_now};
+use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
 
 pub(crate) const DEFAULT_PAGE: usize = 100;
@@ -130,8 +131,8 @@ pub struct CreateQuery {
 /// What the request id of an instance's create was used for: what was asked, and its operation.
 /// Written with the instance, and never after: the instance may change since.
 ///
-/// The user data is kept as its SHA-256 only: nothing removes the record, and it must not hold what
-/// a tenant wrote there once the instance is deleted.
+/// The user data is kept as its SHA-256 only: the record goes only with its project, and it must not
+/// hold what a tenant wrote there once the instance is deleted.
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct RequestRecord {
     target: String,
@@ -176,17 +177,16 @@ pub(crate) fn resource_path(scope: &Scope, kind: &str, n: &Name) -> String {
 
 pub async fn create_instance(
     State(st): State<AppState>,
-    Path((org, project)): Path<(String, String)>,
+    Extension(authorized): Extension<Authorized>,
     q: Result<Query<CreateQuery>, QueryRejection>,
     b: Result<Json<InstanceInput>, JsonRejection>,
 ) -> Result<Json<Operation>, ApiError> {
-    let scope = project_scope(&org, &project)?;
     let q = query(q)?;
     let input = body(b)?;
     let n = name("instance", &q.instance_id)?;
     input.spec.validate()?;
     input.spec.boot_volume(&n)?;
-    let within = resolve(&st, &scope).await?;
+    let within = authorized.within()?;
     // In a task of its own (#157, owner's decision Q352 a): the create runs to its end when its
     // client goes away.
     in_own_task(create(st, within, n, input, q.request_id))
@@ -344,13 +344,13 @@ pub struct ListResponse<T> {
 
 pub async fn list_instances(
     State(st): State<AppState>,
-    Path((org, project)): Path<(String, String)>,
+    Extension(authorized): Extension<Authorized>,
     q: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<ListResponse<Instance>>, ApiError> {
-    let scope = project_scope(&org, &project)?;
+    let scope = authorized.there()?;
     let q = query(q)?;
-    let Json(mut page) = list(&st, q, &instances_prefix(&scope)?, |n| {
-        instance_key(&scope, n)
+    let Json(mut page) = list(&st, q, &instances_prefix(scope)?, |n| {
+        instance_key(scope, n)
     })
     .await?;
     page.items = page.items.into_iter().map(shown).collect();
@@ -730,9 +730,11 @@ pub async fn update_node(
     State(st): State<AppState>,
     Path(node): Path<String>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     b: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
+    let by_name = by.name();
     let mut upd = node_update(body(b)?)?;
     // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
     // strict reader): it is read here, once, and the spec checked and stored has no target.
@@ -780,6 +782,13 @@ pub async fn update_node(
             return Err(ApiError::InvalidArgument(
                 "only the roles, the host version and the placement of a node can change".into(),
             ));
+        }
+        // A node made a controller holds the cluster's keys: a permission of its own, which no
+        // role has.
+        let makes = |r| new.roles.contains(&r) && !old.spec.roles.contains(&r);
+        if makes(Role::Controller) || makes(Role::StandbyController) {
+            let may = Permission::PlatformNodesMakeController;
+            authorized.also(&st, may, &Scope::Platform).await?;
         }
         // Leaving the target out never clears it: a request that sets only the roles must not
         // drop a setting it did not mean to touch.
@@ -833,7 +842,7 @@ pub async fn update_node(
         let joining = old.status.phase == NodePhase::Joining;
         if had != new.roles.contains(&Role::Compute) && !(had && joining) {
             let mut change = compute_change(&st, &old.metadata.name, had).await?;
-            change.by = Some(by.name().clone());
+            change.by = Some(by_name.to_string());
             if let Ok(mut c) = compute.lock() {
                 *c = Some(change);
             }
@@ -876,27 +885,28 @@ pub async fn update_node(
     if let Some((old, new)) = change {
         let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
         tracing::info!(node = %n, old = %text(old), new = %text(new),
-            by_name = %by.name(), "host target changed");
+            %by_name, "host target changed");
     }
     let before = before.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some(before) = &before
         && before.roles != node.spec.roles
     {
         let names = |s: &NodeSpec| s.roles.iter().map(|r| r.name()).collect::<Vec<_>>();
-        tracing::info!(node = %n, old = ?names(before), new = ?names(&node.spec), by_name = %by.name(), "roles changed");
+        tracing::info!(node = %n, old = ?names(before), new = ?names(&node.spec), %by_name, "roles changed");
     }
     if let Some((node_placement, compute)) =
         placed.into_inner().unwrap_or_else(PoisonError::into_inner)
     {
+        let by = by.admin_key().map(|(_, key)| tracing::field::display(key));
         tracing::info!(node = %n, placement = node_placement.name(),
-            compute = compute.map(Placement::name), by = %by.fingerprint(),
-            by_name = %by.name(), "placement changed");
+            compute = compute.map(Placement::name), by,
+            %by_name, "placement changed");
     }
     // The member record follows the roles written (and any written since).
     let undo = before.map(|before| crate::members::Undo {
         before,
         generation: node.metadata.generation,
-        by: by.name().clone(),
+        by: by_name.to_string(),
     });
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
@@ -973,9 +983,9 @@ pub(crate) struct ComputeChange {
     /// The removal opened (taken away) or cancelled (given back), for the log.
     number: Option<u64>,
     away: bool,
-    /// The administrator key whose request it is, for the log. `None`: the server undoes an update
+    /// Who asked for it, for the log. `None`: the server undoes an update
     /// it could not follow (`members::follow_roles`), and the line that says so names it.
-    by: Option<Name>,
+    by: Option<String>,
 }
 
 /// Decides what the change of `compute` on node `n` writes with its record, from its removal
@@ -1577,6 +1587,33 @@ mod tests {
         let mut v = serde_json::from_slice::<serde_json::Value>(value).unwrap();
         v["spec"]["roles"] = roles;
         serde_json::to_vec(&v).unwrap()
+    }
+
+    /// A node update refuses nobody for not being an administrator key: its author is only logged.
+    /// Whether the caller may make it is their permission's to say; to make the node a controller
+    /// is asked apart, and is an administrator key's alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_account_can_change_a_node_s_roles() {
+        let (held, st, key, _, _) = node(json!(["compute"])).await;
+        let app = crate::testing::service_account(1);
+        let update = async |roles: serde_json::Value| {
+            let authorized = Extension(Authorized::of(app.clone()));
+            let (path, by) = (Path("n1".into()), Extension(app.clone()));
+            let body = Ok(Json(json!({"spec": {"roles": roles}})));
+            update_node(State(st.clone()), path, by, authorized, body).await
+        };
+        let made = update(json!(["compute", "controller"])).await;
+        assert!(
+            matches!(made, Err(ApiError::PermissionDenied { permission, .. })
+                if permission == Permission::PlatformNodesMakeController),
+            "{made:?}"
+        );
+        let Json(answer) = update(json!([])).await.unwrap();
+        assert!(answer.spec.roles.is_empty(), "{:?}", answer.spec);
+        let stored = st.seam.get(&key).await.unwrap().unwrap();
+        let stored: Node = decode(&st, stored).unwrap();
+        assert!(stored.spec.roles.is_empty(), "{:?}", stored.spec);
+        held.store.shutdown().await.unwrap();
     }
 
     /// A force that lands between the give-back's read of the removal record and its write

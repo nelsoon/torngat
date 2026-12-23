@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
 use torngat_api::node::{SchedulerRunState, SchedulerStatus};
+use torngat_apiserver::load::Loads;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::{AppState, Listener, Runs, ServeError, serve_tls_until};
 use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop};
@@ -265,6 +266,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         backup: torngat_apiserver::Backup::through(seam.clone()),
         runs: Runs::Services,
         places: places.clone(),
+        loads: Loads::default(),
     };
     let (stop, stopped) = Stop::new();
     let api = api_listeners((at.api, at.api_tls), &api_slot, &state, &stopped)?;
@@ -411,6 +413,7 @@ fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> 
         runs: Runs::NoServices,
         // It serves its version alone, which takes no place.
         places: Places::default(),
+        loads: Loads::default(),
         // No scheduler runs on a standby: `status.scheduler` is never shown here.
         scheduler: SchedulerStatusHandle::default(),
     };
