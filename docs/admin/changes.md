@@ -175,7 +175,8 @@ a project made later under the same name never gets the key of an earlier one. K
 
 ## An organization's identity providers can be recorded
 
-- The API records the OpenID Connect providers of an organization, at `/v1/orgs/{org}/identityProviders`.
+- `torngat provider` records the OpenID Connect providers of an organization ([Identity providers](identity-providers.md)),
+  and so does the API, at `/v1/orgs/{org}/identityProviders`.
   **Nobody can sign in with one yet**: the administrator's key is still the only way in.
 - An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
   one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
