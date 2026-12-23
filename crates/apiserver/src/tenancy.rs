@@ -38,7 +38,7 @@ use crate::handlers::{
 use crate::revision::etag;
 use crate::{ApiError, AppState};
 
-type Body<T> = Result<Json<T>, JsonRejection>;
+pub(crate) type Body<T> = Result<Json<T>, JsonRejection>;
 
 const ORGANIZATIONS: Kind = Kind {
     keyspace: "tenancy",
@@ -60,7 +60,7 @@ impl From<TenancyError> for ApiError {
 // ---------- the state key ----------
 
 /// The path of an organization or a project, for messages and the log.
-fn path(of: &Scope) -> String {
+pub(crate) fn path(of: &Scope) -> String {
     of.segments().join("/")
 }
 
@@ -90,7 +90,7 @@ fn state_key(of: &Scope) -> Result<Key, ApiError> {
 
 /// A value of this keyspace that cannot be read, or that does not agree with the one beside it:
 /// `503`, the reason in the log. Never taken for absent, which would make the name free.
-fn unreadable(of: &str, why: impl std::fmt::Display) -> ApiError {
+pub(crate) fn unreadable(of: &str, why: impl std::fmt::Display) -> ApiError {
     tracing::error!(object = of, error = %why, "a stored tenancy record cannot be used");
     ApiError::Unavailable
 }
@@ -120,6 +120,21 @@ pub(crate) struct Resolved {
     pub(crate) uid: Uuid,
     /// The state key's, for this request only.
     revision: u64,
+    /// [`Resolved::put_again`].
+    again: bool,
+}
+
+impl Resolved {
+    /// The write made in it puts the state key again, as it is: it moves its revision. For a write
+    /// that changes who may do what in the object, so that another one that was allowed before it
+    /// can see that and be decided again: nothing decides again yet, [`transact_within`] only
+    /// resolves again (#556).
+    pub(crate) fn put_again(self) -> Self {
+        Self {
+            again: true,
+            ..self
+        }
+    }
 }
 
 /// The organization or project `of`, to write in it or on it: refused when there is none
@@ -133,6 +148,7 @@ pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiEr
             of: of.clone(),
             uid: state.uid,
             revision: v.revision,
+            again: false,
         }),
         Life::Deleting(_) => Err(ApiError::FailedPrecondition(format!(
             "{} is being deleted",
@@ -160,7 +176,8 @@ fn changed(of: &Scope) -> ApiError {
 /// Writes `operations` on `conditions` and on the condition that `within` is still as it was
 /// resolved. When that one fails, `within` is resolved again: the same object, active again (its
 /// delete was refused meanwhile), is tried again, at most [`CAS_RETRIES`] times; another object of
-/// that name is `ABORTED`, none `NOT_FOUND`, one being deleted `FAILED_PRECONDITION`. Otherwise
+/// that name is `ABORTED`, none `NOT_FOUND`, one being deleted `FAILED_PRECONDITION`. Whether the
+/// caller may still write is not decided again (#556). Otherwise
 /// the store's own answer: a failed condition has its position in `conditions`.
 pub(crate) async fn transact_within(
     st: &AppState,
@@ -176,14 +193,23 @@ pub(crate) async fn transact_within(
             if now.uid != within.uid {
                 return Err(changed(&within.of));
             }
-            within = now;
+            within = Resolved {
+                again: within.again,
+                ..now
+            };
         }
-        let mut all = conditions.clone();
+        let key = state_key(&within.of)?;
+        let (mut all, mut writes) = (conditions.clone(), operations.clone());
         all.push(Condition::Revision {
-            key: state_key(&within.of)?,
+            key: key.clone(),
             revision: within.revision,
         });
-        let txn = Transaction::new(all, operations.clone());
+        if within.again {
+            let (uid, state) = (within.uid, Life::Active);
+            let value = StateKey { uid, state }.encode()?;
+            writes.push(Operation::Put { key, value });
+        }
+        let txn = Transaction::new(all, writes);
         match st.seam.transact(txn).await {
             Err(StoreError::ConditionFailed { failed })
                 if failed.iter().any(|f| f.position == guard) => {}
@@ -191,6 +217,29 @@ pub(crate) async fn transact_within(
         }
     }
     Err(changed(&within.of))
+}
+
+/// Writes `value` over what `key` held at `revision`, as [`transact_within`] does; the answer is a
+/// plain compare-and-swap's, `PreconditionFailed` when the key changed.
+pub(crate) async fn put_within(
+    st: &AppState,
+    within: Resolved,
+    key: Key,
+    value: Vec<u8>,
+    revision: u64,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    let read = Condition::Revision {
+        key: key.clone(),
+        revision,
+    };
+    let put = Operation::Put { key, value };
+    let done = transact_within(st, within, vec![read], vec![put]).await?;
+    Ok(done.map_err(|e| match e {
+        StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
+            current: failed.first().and_then(|f| f.current),
+        },
+        e => e,
+    }))
 }
 
 // ---------- what both kinds share ----------
@@ -361,9 +410,21 @@ fn log_write(
     change: &'static str,
     done: &Result<u64, StoreError>,
 ) {
-    let (object, by_name) = (path(of), by.name());
+    log_change(by, "tenancy object", &path(of), uid, change, done);
+}
+
+/// [`log_write`] of any `kind` of object, `object` its path.
+pub(crate) fn log_change(
+    by: &Principal,
+    kind: &str,
+    object: &str,
+    uid: Uuid,
+    change: &str,
+    done: &Result<u64, StoreError>,
+) {
+    let by_name = by.name();
     match done {
-        Ok(_) => tracing::info!(%object, %uid, %by_name, "tenancy object {change}"),
+        Ok(_) => tracing::info!(%object, %uid, %by_name, "{kind} {change}"),
         Err(
             StoreError::ConditionFailed { .. }
             | StoreError::PreconditionFailed { .. }
@@ -374,7 +435,7 @@ fn log_write(
         ) => {}
         // Any other, `NotLeader` too: a leader that lost its place may have proposed the write.
         Err(_) => tracing::warn!(%object, %uid, %by_name,
-            "tenancy object not known to be {change}"),
+            "{kind} not known to be {change}"),
     }
 }
 
@@ -428,19 +489,9 @@ where
     let of = &within.of;
     let (kind, scope, n) = record_of(of)?;
     let write = async |key: Key, value: Vec<u8>, revision: u64| {
-        let read = Condition::Revision {
-            key: key.clone(),
-            revision,
-        };
-        let put = Operation::Put { key, value };
-        let done = transact_within(st, within.clone(), vec![read], vec![put]).await?;
+        let done = put_within(st, within.clone(), key, value, revision).await?;
         log_write(by, of, within.uid, "changed", &done);
-        Ok(done.map_err(|e| match e {
-            StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
-                current: failed.first().and_then(|f| f.current),
-            },
-            e => e,
-        }))
+        Ok(done)
     };
     let read = |v| {
         let old: Object<S, So> = decode_record(st, of, v)?;

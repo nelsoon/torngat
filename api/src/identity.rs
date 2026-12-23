@@ -1,0 +1,488 @@
+//! Identity providers: the OpenID Connect providers an organization's people sign in with.
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::Object;
+use crate::image::valid_provider_url;
+
+/// Most providers an organization has at once.
+pub const MAX_PROVIDERS_PER_ORGANIZATION: usize = 4;
+/// Longest issuer, client id, claim name and scope name, in bytes.
+pub const MAX_PROVIDER_TEXT_LEN: usize = 255;
+/// Most client ids of a provider.
+pub const MAX_AUDIENCES: usize = 4;
+/// Most scope names of a provider.
+pub const MAX_SCOPES: usize = 8;
+/// Longest `ca`, in bytes.
+pub const MAX_CA_LEN: usize = 16 << 10;
+/// Bounds of `max_token_age_seconds`: 5 minutes to 24 hours.
+pub const TOKEN_AGE_SECONDS: std::ops::RangeInclusive<u32> = 300..=86_400;
+/// `max_token_age_seconds` when none is given: 1 hour.
+pub const DEFAULT_TOKEN_AGE_SECONDS: u32 = 3600;
+
+/// What is wrong with an identity provider. No message repeats a text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IdentityProviderError {
+    #[error(
+        "issuer must be an https address of at most {MAX_PROVIDER_TEXT_LEN} bytes, on port 443, \
+         without credentials, query or fragment"
+    )]
+    Issuer,
+    #[error(
+        "audiences must be 1 to {MAX_AUDIENCES} different client ids of 1 to \
+         {MAX_PROVIDER_TEXT_LEN} bytes, without control or hidden characters"
+    )]
+    Audiences,
+    #[error("algorithms must name at least one algorithm, and none twice")]
+    Algorithms,
+    #[error(
+        "groups_claim is longer than {MAX_PROVIDER_TEXT_LEN} bytes or has control or hidden \
+         characters"
+    )]
+    GroupsClaim,
+    #[error(
+        "ca must be one certificate in PEM (BEGIN CERTIFICATE to END CERTIFICATE) and nothing \
+         else, at most {MAX_CA_LEN} bytes"
+    )]
+    Certificate,
+    #[error("max_token_age_seconds must be 300 (5 minutes) to 86400 (24 hours)")]
+    TokenAge,
+    #[error(
+        "scopes must be at most {MAX_SCOPES} different scope names of 1 to \
+         {MAX_PROVIDER_TEXT_LEN} bytes, without spaces, quotes or backslashes"
+    )]
+    Scopes,
+    #[error("the issuer of a provider cannot be changed: record another provider")]
+    IssuerChanged,
+    #[error("the subject_claim of a provider cannot be changed: record another provider")]
+    SubjectClaimChanged,
+}
+
+/// An identity provider, in its organization's scope.
+pub type IdentityProvider = Object<IdentityProviderSpec, IdentityProviderStatus>;
+
+/// The claim of a token that names a person. Two, and neither is one a person can edit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubjectClaim {
+    #[default]
+    Sub,
+    /// Microsoft Entra ID's object id: the same person whatever the client id, where its `sub` is
+    /// not. The issuer must be that of one directory.
+    Oid,
+}
+
+/// A signature algorithm of tokens, by its name in a token's `alg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TokenAlgorithm {
+    #[serde(rename = "ES256")]
+    Es256,
+    #[serde(rename = "RS256")]
+    Rs256,
+    #[serde(rename = "ML-DSA-44")]
+    MlDsa44,
+    #[serde(rename = "ML-DSA-65")]
+    MlDsa65,
+    #[serde(rename = "ML-DSA-87")]
+    MlDsa87,
+}
+
+/// It holds no secret: Torngat has none of its own at any provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityProviderSpec {
+    /// The provider's address, compared with a token's `iss` byte for byte. Never changes.
+    pub issuer: String,
+    /// The client ids accepted in a token's `aud`: each registered at the provider for signing in
+    /// to Torngat, and for nothing else, or the tokens of its other uses are accepted too.
+    pub audiences: Vec<String>,
+    /// Never changes: a grant to a person names them by it.
+    #[serde(default)]
+    pub subject_claim: SubjectClaim,
+    /// The signature algorithms accepted.
+    #[serde(default = "default_algorithms")]
+    pub algorithms: Vec<TokenAlgorithm>,
+    /// The top-level claim that lists a person's groups; empty: no groups are read.
+    #[serde(default = "default_groups_claim")]
+    pub groups_claim: String,
+    /// Whether the provider names groups by a name that another group can have later, not by an id.
+    /// For those who grant access to a group: nothing is decided by it.
+    #[serde(default)]
+    pub groups_are_names: bool,
+    /// One certificate (PEM), the only authority trusted when the provider's keys are fetched, in
+    /// place of the system's. A change of it throws away the keys held.
+    #[serde(default)]
+    pub ca: Option<String>,
+    /// How long after its issue a token is accepted, however long the provider made it last.
+    #[serde(default = "default_token_age")]
+    pub max_token_age_seconds: u32,
+    /// Tokens issued before it, by the provider's clock, are refused: everybody signs in again.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub tokens_not_before: Option<OffsetDateTime>,
+    /// Every token of the provider is refused, and nothing is fetched. Each change of it throws
+    /// away the keys held.
+    #[serde(default)]
+    pub disabled: bool,
+    /// Another number throws away the keys held, and they are fetched again.
+    #[serde(default)]
+    pub keys_generation: u64,
+    /// What clients ask the provider for besides `openid`. Advice to them only.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+fn default_algorithms() -> Vec<TokenAlgorithm> {
+    vec![TokenAlgorithm::Es256]
+}
+
+fn default_groups_claim() -> String {
+    "groups".into()
+}
+
+fn default_token_age() -> u32 {
+    DEFAULT_TOKEN_AGE_SECONDS
+}
+
+/// Whether `issuer` can be a provider's: an https address on port 443, without credentials, query
+/// or fragment. Where its host leads is checked when it is fetched.
+pub fn valid_issuer(issuer: &str) -> bool {
+    issuer.len() <= MAX_PROVIDER_TEXT_LEN && valid_provider_url(issuer) && !issuer.contains('?')
+}
+
+/// Whether `ca` is one PEM certificate and nothing else, so that a private key pasted beside it is
+/// not stored. Whether it can be used is not looked at here.
+fn is_one_certificate(ca: &str) -> bool {
+    let inner = ca
+        .trim()
+        .strip_prefix("-----BEGIN CERTIFICATE-----")
+        .and_then(|rest| rest.strip_suffix("-----END CERTIFICATE-----"));
+    let Some(inner) = inner.filter(|_| ca.len() <= MAX_CA_LEN) else {
+        return false;
+    };
+    let text: String = inner.split_ascii_whitespace().collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(text);
+    // A certificate is a DER sequence.
+    der.is_ok_and(|der| der.first() == Some(&0x30))
+}
+
+fn has_twice<T: PartialEq>(list: &[T]) -> bool {
+    list.iter().enumerate().any(|(i, x)| list[..i].contains(x))
+}
+
+/// Whether `list` has at most `max` texts, none twice, each of a fit length and of characters that
+/// are `ok`.
+fn are_texts(list: &[String], max: usize, ok: impl Fn(char) -> bool) -> bool {
+    let fits = |s: &String| (1..=MAX_PROVIDER_TEXT_LEN).contains(&s.len()) && s.chars().all(&ok);
+    list.len() <= max && list.iter().all(fits) && !has_twice(list)
+}
+
+impl IdentityProviderSpec {
+    pub fn validate(&self) -> Result<(), IdentityProviderError> {
+        use IdentityProviderError as E;
+        let shown = |c| !crate::is_hidden(c);
+        // RFC 6749, 3.3.
+        let in_scope = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '\\');
+        let claim = &self.groups_claim;
+        let audiences =
+            !self.audiences.is_empty() && are_texts(&self.audiences, MAX_AUDIENCES, shown);
+        let algorithms = !self.algorithms.is_empty() && !has_twice(&self.algorithms);
+        let groups_claim = claim.len() <= MAX_PROVIDER_TEXT_LEN && claim.chars().all(shown);
+        let token_age = TOKEN_AGE_SECONDS.contains(&self.max_token_age_seconds);
+        for (ok, error) in [
+            (valid_issuer(&self.issuer), E::Issuer),
+            (audiences, E::Audiences),
+            (algorithms, E::Algorithms),
+            (groups_claim, E::GroupsClaim),
+            (
+                self.ca.as_deref().is_none_or(is_one_certificate),
+                E::Certificate,
+            ),
+            (token_age, E::TokenAge),
+            (are_texts(&self.scopes, MAX_SCOPES, in_scope), E::Scopes),
+        ] {
+            if !ok {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a provider of this spec can be given the spec `new`.
+    pub fn validate_change(&self, new: &Self) -> Result<(), IdentityProviderError> {
+        new.validate()?;
+        if new.issuer != self.issuer {
+            return Err(IdentityProviderError::IssuerChanged);
+        }
+        if new.subject_claim != self.subject_claim {
+            return Err(IdentityProviderError::SubjectClaimChanged);
+        }
+        Ok(())
+    }
+
+    /// The one certificate (PEM) trusted in place of the system's: `ca`.
+    pub fn trusted_certificate(&self) -> Option<&str> {
+        self.ca.as_deref()
+    }
+
+    /// Whether the keys held for a provider of this spec are thrown away when it gets the spec
+    /// `new`.
+    pub fn renews_keys(&self, new: &Self) -> bool {
+        (&self.ca, self.disabled, self.keys_generation)
+            != (&new.ca, new.disabled, new.keys_generation)
+    }
+}
+
+/// Server-set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityProviderStatus {
+    /// Goes up by one each time the keys held are thrown away: a change of `ca`, of `disabled` or
+    /// of the spec's `keys_generation`. Keys are used only under the number they were fetched for.
+    #[serde(default)]
+    pub keys_generation: u64,
+    /// When it last went up. It does at most once a minute, but for a change that leaves the
+    /// provider disabled.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub keys_time: Option<OffsetDateTime>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const CA: &str = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
+
+    fn spec() -> IdentityProviderSpec {
+        let least = json!({"issuer": "https://idp.example", "audiences": ["torngat"]});
+        serde_json::from_value(least).unwrap()
+    }
+
+    /// The record as stored and answered, byte for byte: the names, the defaults, and that every
+    /// field is written, as the API refuses a field that the spec does not write back.
+    #[test]
+    fn the_identity_provider_known_answer() {
+        assert_eq!(spec().validate(), Ok(()));
+        assert_eq!(
+            serde_json::to_string(&spec()).unwrap(),
+            concat!(
+                r#"{"issuer":"https://idp.example","audiences":["torngat"],"subject_claim":"sub","#,
+                r#""algorithms":["ES256"],"groups_claim":"groups","groups_are_names":false,"#,
+                r#""ca":null,"max_token_age_seconds":3600,"tokens_not_before":null,"#,
+                r#""disabled":false,"keys_generation":0,"scopes":[]}"#
+            )
+        );
+        let full = concat!(
+            r#"{"issuer":"https://idp.example/t/","audiences":["a","b"],"subject_claim":"oid","#,
+            r#""algorithms":["ES256","RS256","ML-DSA-44","ML-DSA-65","ML-DSA-87"],"#,
+            r#""groups_claim":"","groups_are_names":true,"#,
+            r#""ca":"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n","#,
+            r#""max_token_age_seconds":300,"tokens_not_before":"2026-12-14T10:00:00Z","#,
+            r#""disabled":true,"keys_generation":7,"scopes":["profile"]}"#
+        );
+        let read: IdentityProviderSpec = serde_json::from_str(full).unwrap();
+        assert_eq!(read.validate(), Ok(()));
+        assert_eq!(serde_json::to_string(&read).unwrap(), full);
+        let status = IdentityProviderStatus {
+            keys_generation: 3,
+            keys_time: read.tokens_not_before,
+        };
+        assert_eq!(
+            serde_json::to_string(&status).unwrap(),
+            r#"{"keys_generation":3,"keys_time":"2026-12-14T10:00:00Z"}"#
+        );
+        // No other algorithm and no other claim has a name.
+        for (field, unknown) in [
+            ("algorithms", json!(["HS256"])),
+            ("algorithms", json!(["none"])),
+            ("algorithms", json!(["es256"])),
+            ("subject_claim", json!("email")),
+        ] {
+            let mut v: Value = serde_json::from_str(full).unwrap();
+            v[field] = unknown;
+            let read = serde_json::from_value::<IdentityProviderSpec>(v);
+            assert!(read.is_err(), "{read:?}");
+        }
+    }
+
+    #[test]
+    fn an_issuer_is_an_https_address_on_port_443() {
+        let long = |n: usize| format!("https://a.example/{}", "x".repeat(n - 18));
+        for good in [
+            "https://a.example",
+            "https://a.example/",
+            "https://a.example:443/t//",
+            "https://[2606:4700::1111]/t",
+            "https://[2606:4700::1111]:443",
+            &long(255),
+        ] {
+            assert!(valid_issuer(good), "{good}");
+        }
+        for bad in [
+            "",
+            "https://",
+            "https://:443",
+            "http://a.example",
+            "a.example",
+            "https://a.example:8443",
+            "https://a.example:7443/t",
+            "https://a.example:0443",
+            "https://a.example:65979",
+            "https://a.example:",
+            "https://a.example:8443:443",
+            "https://[2606:4700::1111]:8443",
+            "https://[2606:4700::1111]:8443:443",
+            "https://u@a.example",
+            "https://u:443@a.example",
+            "https://a.example?x",
+            "https://a.example/?",
+            "https://a.example#x",
+            "https://a.example/a b",
+            "https://é.example",
+            "https://[abc",
+            "https://[abc]",
+            "https://[zzz]",
+            "https://[a]:8443]",
+            "https://[::1]:8443]",
+            "https://[::1]x",
+            "https://[]",
+            "https://::1",
+            "https://a<b",
+            "https://a,b.example",
+            "https://a.example\\@b.example",
+            &long(256),
+        ] {
+            assert!(!valid_issuer(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_provider_out_of_its_bounds_is_refused() {
+        use IdentityProviderError as E;
+        let names = |n: usize| (0..n).map(|i| format!("n{i}")).collect::<Vec<_>>();
+        let long = |n: usize| vec!["a".repeat(n)];
+        for (field, good, bad, error) in [
+            (
+                "issuer",
+                vec![json!("https://a.example:443")],
+                vec![json!("https://a.example:8443")],
+                E::Issuer,
+            ),
+            (
+                "audiences",
+                vec![json!(names(4)), json!(long(255)), json!(["An app"])],
+                vec![
+                    json!([]),
+                    json!(names(5)),
+                    json!(long(256)),
+                    json!([""]),
+                    json!(["a", "a"]),
+                    json!(["a\u{200B}"]),
+                ],
+                E::Audiences,
+            ),
+            (
+                "algorithms",
+                vec![json!(["RS256"])],
+                vec![json!([]), json!(["ES256", "ES256"])],
+                E::Algorithms,
+            ),
+            (
+                "groups_claim",
+                vec![json!(""), json!("g".repeat(255))],
+                vec![json!("g".repeat(256)), json!("g\n")],
+                E::GroupsClaim,
+            ),
+            (
+                "max_token_age_seconds",
+                vec![json!(300), json!(86_400)],
+                vec![json!(0), json!(299), json!(86_401)],
+                E::TokenAge,
+            ),
+            (
+                "scopes",
+                vec![json!([]), json!(names(8)), json!(["https://a/b.read"])],
+                vec![
+                    json!(names(9)),
+                    json!([""]),
+                    json!(["a b"]),
+                    json!(["a\""]),
+                    json!(["a\\"]),
+                    json!(["é"]),
+                ],
+                E::Scopes,
+            ),
+        ] {
+            let good = good.into_iter().map(|v| (v, Ok(())));
+            let bad = bad.into_iter().map(|v| (v, Err(error.clone())));
+            for (value, want) in good.chain(bad) {
+                let mut v = serde_json::to_value(spec()).unwrap();
+                v[field] = value.clone();
+                let read: IdentityProviderSpec = serde_json::from_value(v).unwrap();
+                assert_eq!(read.validate(), want, "{field} {value}");
+            }
+        }
+    }
+
+    /// One certificate and nothing beside it, above all no private key.
+    #[test]
+    fn a_ca_is_one_certificate_and_no_key() {
+        let key = CA.replace("CERTIFICATE", "PRIVATE KEY");
+        let crlf = CA.replace('\n', "\r\n");
+        for good in [CA, CA.trim_end(), &crlf] {
+            assert!(is_one_certificate(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "MAA=",
+            &key,
+            &format!("{CA}{CA}"),
+            &format!("{CA}{key}"),
+            &format!("{key}{CA}"),
+            &format!("a note\n{CA}"),
+            &CA.replace("MAA=", ""),
+            &CA.replace("MAA=", "AAA="),
+            &CA.replace("MAA=", "M\u{0}A="),
+            &CA.replace("MAA=", &format!("MAA{}", "A".repeat(MAX_CA_LEN))),
+        ] {
+            let mut s = spec();
+            s.ca = Some(bad.to_owned());
+            assert_eq!(
+                s.validate(),
+                Err(IdentityProviderError::Certificate),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_change_of_a_provider_may_do() {
+        use IdentityProviderError as E;
+        let changed = |change: fn(&mut IdentityProviderSpec)| {
+            let mut new = spec();
+            change(&mut new);
+            spec().validate_change(&new)?;
+            Ok(spec().renews_keys(&new))
+        };
+        assert_eq!(changed(|s| s.issuer.push('/')), Err(E::IssuerChanged));
+        let subject = changed(|s| s.subject_claim = SubjectClaim::Oid);
+        assert_eq!(subject, Err(E::SubjectClaimChanged));
+        assert_eq!(changed(|s| s.audiences.clear()), Err(E::Audiences));
+
+        assert_eq!(changed(|s| s.disabled = true), Ok(true));
+        assert_eq!(changed(|s| s.ca = Some(CA.into())), Ok(true));
+        assert_eq!(changed(|s| s.keys_generation = 1), Ok(true));
+        let others = changed(|s| {
+            s.audiences.push("web".into());
+            s.algorithms.push(TokenAlgorithm::Rs256);
+            s.groups_claim.clear();
+            s.groups_are_names = true;
+            s.max_token_age_seconds = 600;
+            s.tokens_not_before = Some(OffsetDateTime::UNIX_EPOCH);
+            s.scopes.push("profile".into());
+        });
+        assert_eq!(others, Ok(false));
+    }
+}
