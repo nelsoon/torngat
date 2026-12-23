@@ -509,55 +509,13 @@ fn every_named_schema_is_used_and_there() {
 fn the_schema_names_known_answer() {
     let names = both().map(|document| {
         let named = document["components"]["schemas"].as_object().unwrap();
-        named.keys().cloned().collect::<Vec<_>>().join(" ")
+        named.keys().map(|n| format!("{n}\n")).collect::<String>()
     });
     assert_eq!(names, [CUSTOMER_NAMES, OPERATOR_NAMES]);
 }
 
-const CUSTOMER_NAMES: &str = "\
-    BootDisk BootDiskInput Capability CapabilityInput Checksum ChecksumInput Cidr \
-    Consistency Deleted DiskRef Empty ErrorBody ErrorDetail ErrorInfo Etag FillView \
-    IdentityProviderSpec IdentityProviderSpecInput IdentityProviderStatusView \
-    IdentityProviderView IdentityProviderViewList ImageFormat ImagePhase ImageRef \
-    ImageRefInput ImageSource ImageSourceInput ImageSpec ImageSpecInput ImageStatusView \
-    ImageView ImageViewList InstancePhase InstanceSpec InstanceSpecInput InstanceStatusView \
-    InstanceView InstanceViewList InterfaceRef InterfaceStatusView Name NetworkSpec \
-    NetworkSpecInput NetworkStatusView NetworkView NetworkViewList Operation OperationError \
-    OrganizationSpec OrganizationSpecInput OrganizationStatusView OrganizationView \
-    PermissionDenied PowerState PowerStateInput ProjectSpec ProjectSpecInput \
-    ProjectStatusView ProjectView ProjectViewList RoleName Scope Status SubjectClaim \
-    SubjectClaimInput TenancyPhase Time TokenAlgorithm TokenAlgorithmInput Upload \
-    UploadPart VersionInfo ViewMeta VolumeOwnerView VolumePhase VolumeSpec VolumeSpecInput \
-    VolumeStatusView VolumeView VolumeViewList";
-const OPERATOR_NAMES: &str = "\
-    AdminKeyEntry AdminKeyEntryInput AdminKeyList Arch AttrValue BootCheck BootReason \
-    BootResult BootSettings BootSettingsInput BudgetMode BudgetModeInput Burst BurstInput \
-    Cell Checksum ChecksumInput Cidr ClearedMembership ClearingMembership ComputeRemoval \
-    ComputeReport ComputeState Consistency ControllerKeys CreateJoinTokenRequest \
-    CreateNodeRegistrationRequest CreateRenewalTokenRequest Deleted Device DeviceKind \
-    DiskLimits DiskLimitsInput Empty ErrorBody ErrorDetail ErrorInfo Etag ForceRemoveRole \
-    ForgetMember HealthRemoval HealthState HeldMembership HostNetwork HostNetworkList \
-    HostNetworkSpec HostNetworkSpecInput HostNetworkStatus HostSlots HostStatus HostUpdate \
-    Image ImageFormat ImageList ImagePhase ImageSettings ImageSettingsInput ImageSource \
-    ImageSourceInput ImageSpec ImageSpecInput ImageStatus InstancePhase Inventory IpPool \
-    IpPoolInput JoinTokenInfo JoinTokenInfoList LastHealth LevelHold LevelSettings Limit \
-    LimitInput MemberHealth MemberKind MemberList MemberState MemberStatus MembershipReport \
-    Name NetworkStatus NewNodesSettings NewNodesSettingsInput Node NodeCertificate NodeList \
-    NodePhase NodeRegistrationInfo NodeRegistrationInfoList NodeRole NodeRoleInput NodeSpec \
-    NodeSpecInput NodeStatus NodeStreamsSettings NodeStreamsSettingsInput NodeWritesChange \
-    NodeWritesSettings NumaNode ObjectMeta Organization OrganizationList OrganizationSpec \
-    OrganizationSpecInput OrganizationStatus PermissionDenied PlacedImagePhase \
-    PlacedImagePhaseList PlacedInstancePhase PlacedInstancePhaseList PlacedKind \
-    PlacedVolumePhase PlacedVolumePhaseList Placement PlacementFrom PlacementInput \
-    PoolHealth PoolHealthState PoolRef PoolScan PoolScope PoolScopeInput ProviderNetwork \
-    ProviderNetworkList ProviderNetworkSpec ProviderNetworkSpecInput RaftRole Reachability \
-    ReachabilityState RemovalHolder RemovalState RenewalTokenInfo RoleHealth RoleName \
-    RolePlacement RoleRemoval RoleRemovalList RoleStatus Runtime ScanKind SchedulerRunState \
-    SchedulerStatus Scope SlotContents SlotName SocketAddress Status StorageCapabilities \
-    StorageDriver StorageDriverInput StoragePool StoragePoolList StoragePoolSpec \
-    StoragePoolSpecInput StoragePoolStatus StreamsFrom StreamsFromInput TenancyPhase Time \
-    TpmSettings TpmSettingsInput TrafficRole TrafficRoleInput Upload UploadPart VersionInfo \
-    VolumePhase VolumeType VolumeTypeList VolumeTypeSpec VolumeTypeSpecInput WithdrawForce";
+const CUSTOMER_NAMES: &str = include_str!("customer.names");
+const OPERATOR_NAMES: &str = include_str!("operator.names");
 
 /// E9: a path for each method of a node, none for the path they share.
 #[test]
