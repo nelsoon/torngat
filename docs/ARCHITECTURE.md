@@ -60,12 +60,13 @@ conditioned on the revision the request read (`tenancy::resolve`, `transact_with
 being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
 
-**A delete** (`crates/apiserver/src/tenancy/delete.rs`) ends the object first and cleans up after, each step one write on
-the state key's revision: *mark* (`deleting`); read what is in the object, which can only get less while the mark
+**A delete** (`crates/apiserver/src/tenancy/delete.rs`) is refused at once, with nothing written, when something is in the
+object. Else it ends the object first and cleans up after, each step one write on
+the state key's revision: *mark* (`deleting`); read again what is in the object, which can only get less while the mark
 stands; *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
-state key with it (a project) or `gone` for ever (an organization). Only then what it left is removed, in pages of one
-transaction each: a project's request records and operations, each page on the condition that no project has the name;
-an organization's own request record. A delete cut short is sent again by its caller and goes on; a create of a
+state key with it (a project) or `gone` for ever (an organization). Only then what it left is removed: an
+organization's own request record, then the rows of `LEFT` (request records, operations) in pages of one transaction,
+each on the condition that its owner is gone (no project has the name; the organization's state key is `gone` as read). A delete cut short is sent again by its caller and goes on; a create of a
 project clears first what a cut delete left, so a new project starts with nothing. What is in a project is what is
 under its path in `compute`, `images`, `storage` and `network`: a new keyspace must be listed there, or a test fails.
 The project's key record (`keys/projects/<uid>`) stays for now, unused: a project made again under the name has another uid,

@@ -65,7 +65,8 @@ the project stays as it was. An instance or a volume that is still being deleted
 
 - Send the project's `uid`. `torngat project delete` reads it for you, and prints it; in a script, give `--uid UID`. If
   another project has the name by then, the answer is `409 ABORTED` and nothing is deleted.
-- If no answer comes, or `503`, send the same delete again. `404 NOT_FOUND` then means that it was done. Until then the project
+- If no answer comes, or `503`, or an answer with a `cleanup` text (the project is deleted, but not all that was kept of
+  it is removed yet), send the same delete again, with the `uid`. `404 NOT_FOUND` then means that it was done. Until then the project
   may stay `deleting`: nothing can be created in it, and what is in it can still be deleted.
 - There is no undo. The project's operations can no longer be read, and what the platform kept of the creates sent with a
   `request_id` is removed.

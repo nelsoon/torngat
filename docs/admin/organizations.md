@@ -53,8 +53,7 @@ torngat org delete acme
 - **Only what is empty is deleted.** The delete of a project in which there is an instance, a volume, an image or a
   network is refused, and says which of them are there; so is the delete of an organization with a project. Delete them
   first, from the inside out. A project's delete never deletes a volume.
-- A refused delete changes nothing: the project is `active` again. Nothing can be made in it for the moment the delete
-  looks.
+- A refused delete changes nothing, and does not disturb what runs in the project.
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
   that were sent) and its operations. With an organization goes the record of its own request id. Backups made before
   still hold them.
@@ -63,8 +62,11 @@ torngat org delete acme
   made in it, and what is in it can still be deleted. Send the delete again: it goes on, or makes the object active again
   if something is in it.
 
-`torngat project delete` reads the project's `uid`, prints it, and deletes that project only. In a script that may send the
-delete again, give the `uid` yourself, `--uid UID`: by then, another project may have the name.
+`torngat project delete` reads the project's `uid`, deletes that project only, and prints the command that sends the same
+delete again, with `--uid UID`. In a script, give the `uid` yourself: by then, another project may have the name.
+
+An answer with a `cleanup` text means that the object is deleted, but that not all that was kept of it is removed yet: send
+the same delete again (a project's with `--uid`), until it answers `404`.
 
 ## From a program
 
@@ -101,11 +103,13 @@ organization: it answers the one the first request made, as it is now.
 
 | Answer to a delete | Meaning |
 |---|---|
-| `200` | deleted |
+| `200` | deleted. With a `cleanup` text: send the same delete again, until `404`, to remove the rest of what was kept of it |
+| `503`, "what the deleted ... left is still being removed" | deleted by an earlier try, and what was kept of it is still being removed: send the same delete again |
 | `404 NOT_FOUND` | there is none of this name: it was deleted, perhaps by an earlier try of yours |
 | `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Nothing was changed |
 | `409 ABORTED`, "has another uid" | the name is another object's now. Yours is gone |
-| `409 ABORTED`, "changed: read it again" | another delete found something in it at the same time, or the `etag` you sent is not its last one |
+| `409 ABORTED`, "changed: read it again" | other deletes of it ran at the same time. Read it, and send the delete again if it is still there |
+| `409 ABORTED`, "etag mismatch" | it was changed since you read the `etag` you sent. Nothing was deleted: read it again |
 
 | Operation | Request |
 |---|---|
