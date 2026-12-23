@@ -1,9 +1,8 @@
 //! The certificate of a member's operators' API listeners (`platform.torngat`, #571), issued by the
-//! leader on the
-//! member's own peer connection (#144 8c, `Cluster.IssueApiCertificate`): a member that does not
-//! run the controller's services (a standby, a controller member before it holds the keys) serves
-//! the operators' API with it, so that nothing between the member and the leader (the node's agent)
-//! takes part in it.
+//! leader on the member's own peer connection (#144 8c, `Cluster.IssueApiCertificate`): a member that
+//! does not run the controller's services (a standby, a controller member before it holds the keys)
+//! serves the operators' API with it, so that nothing between the member and the leader (the node's
+//! agent) takes part in it.
 //!
 //! - The listener takes the call from any member of this replica's membership (a voter or a
 //!   learner) that the gate admitted: a valid peer certificate for the key pinned for it, a record

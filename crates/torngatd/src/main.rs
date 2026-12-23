@@ -30,7 +30,8 @@
 //! member/             peer.pem, a non-voting member's peer certificate — those members only
 //! instances/          workload runtime state
 //! tls/                controller.pem, api.pem, platform-api.pem (chains) and their keys — the
-//! serving program's uploads/            image uploads — the serving program's
+//!                     serving program's
+//! uploads/            image uploads — the serving program's
 //! ```
 
 use std::collections::BTreeMap;
