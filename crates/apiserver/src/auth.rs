@@ -2295,7 +2295,7 @@ mod tests {
         /// (#557), and every service account until their grants are (#558): what it asks is not
         /// taken for "any authenticated caller". The administrator's key it lets in.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn signed_in_refuses_until_tokens_are_read() {
+        async fn signed_in_lets_the_key_in_and_no_one_else_yet() {
             let e = env().await;
             let whoami = Route {
                 verb: Verb::Get,
@@ -2398,7 +2398,10 @@ mod tests {
             };
             let (own, key) = (|| person(state.uid, 7), crate::testing::principal);
             let stranger = || person(uuid::Uuid::from_u128(1), 7);
+            assert_eq!(e.state.places.denied_so_far(), 0);
             let not_there = ask(own(), "none").await.unwrap_err().to_string();
+            // Counted for the line of a minute in the log.
+            assert_eq!(e.state.places.denied_so_far(), 1);
             let is_refused = async |who: Principal, org: &str| {
                 let told = ask(who, org).await.unwrap_err();
                 assert!(matches!(told, ApiError::NotOf(_)), "{told:?}");
@@ -2410,6 +2413,11 @@ mod tests {
             assert_eq!(ask(own(), "acme").await.unwrap(), Some(state.uid));
             assert_eq!(ask(key(), "acme").await.unwrap(), Some(state.uid));
             assert_eq!(ask(key(), "none").await.unwrap(), None);
+            assert_eq!(
+                e.state.places.denied_so_far(),
+                2,
+                "who is let in is not counted"
+            );
             is_refused(own(), "other").await;
             is_refused(person(state.uid, 8), "acme").await;
             is_refused(stranger(), "acme").await;

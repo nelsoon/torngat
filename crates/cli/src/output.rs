@@ -778,10 +778,11 @@ pub const ROLE_BINDINGS: Columns = Columns {
         if let Some(owner) = v.pointer("/spec/role_owner").and_then(Value::as_str) {
             role = format!("{role} ({owner}'s)");
         }
-        let counts = if v["status"]["applies"] == true {
-            "yes".into()
-        } else {
-            format!("no: {}", field(v, "/status/reason"))
+        let counts = match v["status"]["applies"].as_bool() {
+            Some(true) => "yes".into(),
+            Some(false) => format!("no: {}", field(v, "/status/reason")),
+            // A provider's record cannot be read.
+            None => "unknown".into(),
         };
         let who = serde_json::from_value(v["spec"]["principal"].clone());
         let node = serde_json::from_value(v["metadata"]["node"].clone());

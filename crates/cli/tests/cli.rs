@@ -830,6 +830,29 @@ async fn roles_are_given_and_taken_back() {
     let both = ["access", "list", "--org", "acme", "--project", "acme/web"];
     refused(&both, 1, "not both").await;
 
+    // The project of the environment gives way to --org; one given on the command line does not,
+    // though it is the same: nothing is given then.
+    let in_web = async |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|a| (*a).to_owned()).collect();
+        let var = Some(("TORNGAT_PROJECT", "acme/web"));
+        exec_with(&e, &e.api, &args, var, b"").await
+    };
+    let of_org = ["access", "grant", "auditor", "user:corp/eve", "--org=acme"];
+    let same = "--project=acme/web";
+    for args in [
+        [&of_org[..], &[same]].concat(),
+        [&[same], &of_org[..]].concat(),
+    ] {
+        let o = in_web(&args).await;
+        assert_eq!(o.code, 1, "{args:?}: {}", o.stdout);
+        assert!(o.stderr.contains("not both"), "{args:?}: {}", o.stderr);
+    }
+    let o = in_web(&of_org).await;
+    assert_eq!(o.json()["metadata"]["node"]["kind"], "organization");
+    let o = in_web(&["access", "list"]).await;
+    assert!(o.stdout.contains("orgs/acme/projects/web"), "{}", o.stdout);
+    assert!(!o.stdout.contains("eve"), "{}", o.stdout);
+
     let roles = e.ok(&["role", "list"]).await.stdout;
     assert!(
         roles.starts_with("NAME") && roles.contains("\nviewer "),

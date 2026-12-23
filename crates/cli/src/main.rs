@@ -28,7 +28,8 @@ use std::process::ExitCode;
 use std::fmt::Write as _;
 
 use ::http::header::CONTENT_TYPE;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use torngat_api::admin::{AdminKeyEntry, AdminKeyList};
 
@@ -107,11 +108,28 @@ struct Cli {
     /// Project for volumes, instances, images, networks and roles of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
     project: Option<String>,
+    /// Whether the project was given on the command line, not by its variable.
+    #[arg(skip)]
+    project_typed: bool,
     /// Output format (default: a table for lists, JSON for get).
     #[arg(short, long, global = true, value_enum)]
     output: Option<Format>,
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    /// The command line `args`, the program's name first.
+    fn read(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self, clap::Error> {
+        let mut matches = Self::command().try_get_matches_from(args)?;
+        let project_typed = matches.value_source("project") == Some(ValueSource::CommandLine);
+        let cli = Self::from_arg_matches_mut(&mut matches);
+        let cli = cli.map_err(|e| e.format(&mut Self::command()))?;
+        Ok(Self {
+            project_typed,
+            ..cli
+        })
+    }
 }
 
 /// Only the output format: the addresses, paths, project and command could hold key text pasted
@@ -650,7 +668,7 @@ async fn main() -> ExitCode {
         eprintln!("error: {ARMOUR_REFUSED}");
         return ExitCode::from(2);
     }
-    let cli = parse_args(std::env::args_os()).unwrap_or_else(|e| without_input(e).exit());
+    let cli = Cli::read(std::env::args_os()).unwrap_or_else(|e| without_input(e).exit());
     // `torngat api`'s body is read first: one that holds a private key is refused before
     // anything else, as a usage error.
     let data = match &cli.command {

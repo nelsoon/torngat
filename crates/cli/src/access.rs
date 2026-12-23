@@ -23,15 +23,14 @@ pub(crate) struct On {
 }
 
 impl On {
-    /// The path of the organization or the project. Both given is refused, unless the project is
-    /// only that of the environment.
+    /// The path of the organization or the project. Both on the command line are refused; a project
+    /// of the environment gives way.
     fn path(&self, cli: &Cli) -> Result<String, String> {
         let Some(org) = &self.org else {
             return project_path(cli.project.as_deref())
                 .map_err(|e| format!("{e}, or --org ORG for the organization itself"));
         };
-        let of_env = std::env::var("TORNGAT_PROJECT").ok();
-        if cli.project.is_some() && cli.project != of_env {
+        if cli.project_typed {
             return Err("give --org or --project, not both".into());
         }
         Ok(format!("/v1/orgs/{org}"))
@@ -111,8 +110,9 @@ pub(crate) enum RoleCmd {
     },
 }
 
-/// How many role bindings make a user or a group administrator of the organization.
-fn administrators(bindings: &[Value]) -> usize {
+/// How many role bindings make a user or a group administrator of the organization; `None` when the
+/// server could not tell whether one of them counts.
+fn administrators(bindings: &[Value]) -> Option<usize> {
     let is_one = |b: &&Value| {
         b["spec"]["role"] == "admin"
             && b["spec"]["role_owner"].is_null()
@@ -120,9 +120,10 @@ fn administrators(bindings: &[Value]) -> usize {
                 b["spec"]["principal"]["kind"].as_str(),
                 Some("user" | "group")
             )
-            && b["status"]["applies"] == true
     };
-    bindings.iter().filter(is_one).count()
+    let applies = |b: &Value| b["status"]["applies"].as_bool();
+    let counts: Option<Vec<_>> = bindings.iter().filter(is_one).map(applies).collect();
+    Some(counts?.into_iter().filter(|counts| *counts).count())
 }
 
 /// Says when an organization can lose its last administrator with one sign-in. Never a refusal, and
@@ -135,8 +136,8 @@ async fn warn_of_few(c: &Client, on: &On, roles: &str) {
         return;
     };
     let has = match administrators(&bindings) {
-        0 => "no administrator who signs in: only",
-        1 => "one administrator; if that sign-in is lost, only",
+        Some(0) => "no administrator who signs in: only",
+        Some(1) => "one administrator; if that sign-in is lost, only",
         _ => return,
     };
     eprintln!("warning: this organization has {has} the platform's operator can restore access");
@@ -279,10 +280,11 @@ mod tests {
             admin("user", false),
             admin("service_account", true),
         ];
-        assert_eq!(administrators(&others), 0);
-        assert_eq!(
-            administrators(&[admin("user", true), admin("group", true)]),
-            2
-        );
+        assert_eq!(administrators(&others), Some(0));
+        let mut both = vec![admin("user", true), admin("group", true)];
+        assert_eq!(administrators(&both), Some(2));
+        // Whether it counts was not computed: nothing is known of how many there are.
+        both[1]["status"] = json!({});
+        assert_eq!(administrators(&both), None);
     }
 }

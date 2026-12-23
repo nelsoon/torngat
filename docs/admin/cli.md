@@ -544,12 +544,13 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 ```
 
 - **Nobody can sign in yet**: a role given now is recorded, and counts later.
-- `--org` is the organization itself, `--project` (or `TORNGAT_PROJECT`) one project. Give one of them; `--org` goes
-  before `TORNGAT_PROJECT`.
+- `--org` is the organization itself, `--project` (or `TORNGAT_PROJECT`) one project. Give one of them: both on the
+  command line are refused. With `--org`, `TORNGAT_PROJECT` is not used.
 - Whom a role is for is written `user:PROVIDER/ID` or `group:PROVIDER/ID`, with the identifier as the provider gives it.
 - `grant` to a group of a provider marked with `--groups-are-names true` asks for the provider's name; `--confirm` gives it
   without a terminal.
-- After a `grant` or a `revoke` with `--org`, a warning says when fewer than two users or groups have `admin` there.
+- After a `grant` or a `revoke` with `--org`, a warning says when fewer than two users or groups have `admin` there. A group
+  counts as one, also when nobody is in it. Nothing is said when it is not known which count.
 - `list --inherited` with `-o json` prints the API's whole answer, not only the list.
 - An answer `PERMISSION_DENIED` also names the roles that would do.
 

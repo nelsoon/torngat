@@ -130,8 +130,9 @@ fetched again as long as the provider lists it.
   a minute. Too soon, the answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
 - A provider can only be deleted when it is disabled and no role is given to its users or groups any more. The refusal
   names the first ten of these grants, on the organization or a project: take each back with
-  [`torngat access revoke`](cli.md#roles-and-access), and delete the provider again. The last `admin` of the organization
-  cannot be taken back: give `admin` to a user or a group of another provider first.
+  [`torngat access revoke`](cli.md#roles-and-access), and delete the provider again. **Give `admin` to somebody of
+  another provider before you take these back.** The grants of a disabled provider count for nothing, so nothing refuses
+  to take back the last `admin` among them, and the organization is then left without one.
 - When another administrator changes the provider at the same moment, `disable` tries again, at most 4 times in all. If it
   fails, it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record
   is damaged (next point), nor when the organization is being deleted: its providers cannot be changed any more.
