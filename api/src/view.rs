@@ -1,5 +1,5 @@
-//! What a tenant reads: per kind of object a tenant has, its organization, folders and projects
-//! too, a view that lists the fields it shows.
+//! What a tenant reads: per kind of object a tenant has, its organization, folders, projects and
+//! identity providers too, a view that lists the fields it shows.
 //!
 //! The stored objects also say what is the operator's alone (the node, the storage pool, the
 //! state of a device). A view is made from the stored object by conversions that name every field
@@ -19,7 +19,7 @@
 //! a view is one:
 //!
 //! ```
-//! use torngat_api::view::{FolderView, ImageView, InstanceView, NetworkView};
+//! use torngat_api::view::{FolderView, IdentityProviderView, ImageView, InstanceView, NetworkView};
 //! use torngat_api::view::{OrganizationView, ProjectView, Shown, VolumeView};
 //! fn answer<T: Shown>(_: T) {}
 //! fn get(
@@ -30,6 +30,7 @@
 //!     o: torngat_api::tenancy::Organization,
 //!     f: torngat_api::tenancy::Folder,
 //!     p: torngat_api::tenancy::Project,
+//!     idp: torngat_api::identity::IdentityProvider,
 //! ) {
 //!     answer(InstanceView::from(i));
 //!     answer(VolumeView::from(v));
@@ -38,6 +39,7 @@
 //!     answer(OrganizationView::from(o));
 //!     answer(FolderView::from(f));
 //!     answer(ProjectView::from(p));
+//!     answer(IdentityProviderView::from(idp));
 //! }
 //! ```
 //!
@@ -89,6 +91,13 @@
 //!     answer(o);
 //! }
 //! ```
+//!
+//! ```compile_fail,E0277
+//! fn answer<T: torngat_api::view::Shown>(_: T) {}
+//! fn get(o: torngat_api::identity::IdentityProvider) {
+//!     answer(o);
+//! }
+//! ```
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -98,6 +107,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
+use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
@@ -136,6 +146,7 @@ shown!(
     OrganizationView,
     FolderView,
     ProjectView,
+    IdentityProviderView,
     Operation,
     Upload,
     UploadPart,
@@ -190,6 +201,7 @@ pub type NetworkView = View<NetworkSpec, NetworkStatusView>;
 pub type OrganizationView = View<OrganizationSpec, OrganizationStatusView>;
 pub type FolderView = View<FolderSpec, FolderStatusView>;
 pub type ProjectView = View<ProjectSpec, ProjectStatusView>;
+pub type IdentityProviderView = View<IdentityProviderSpec, IdentityProviderStatusView>;
 
 impl<S, St, V: From<St>> From<Object<S, St>> for View<S, V> {
     fn from(o: Object<S, St>) -> Self {
@@ -553,6 +565,29 @@ impl From<ProjectStatus> for ProjectStatusView {
     fn from(s: ProjectStatus) -> Self {
         let ProjectStatus { phase, ancestors } = s;
         Self { phase, ancestors }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityProviderStatusView {
+    /// Goes up by one each time the keys held of the provider are thrown away.
+    #[serde(default)]
+    pub keys_generation: u64,
+    /// When it last went up.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub keys_time: Option<OffsetDateTime>,
+}
+
+impl From<IdentityProviderStatus> for IdentityProviderStatusView {
+    fn from(s: IdentityProviderStatus) -> Self {
+        let IdentityProviderStatus {
+            keys_generation,
+            keys_time,
+        } = s;
+        Self {
+            keys_generation,
+            keys_time,
+        }
     }
 }
 

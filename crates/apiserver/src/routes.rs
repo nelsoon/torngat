@@ -510,8 +510,7 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::{
         admin_keys, backup, console, identity_providers, images, join_tokens, members, networks,
-        placement,
-        registrations, removals, settings, storage, tenancy,
+        placement, registrations, removals, settings, storage, tenancy,
     };
     use Group::*;
     use Verb::*;

@@ -40,7 +40,7 @@ compare-and-swap loses to a status the platform wrote, it reads the object again
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
-folders and projects, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
+folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
 and leaves out what is the operator's (the node, the pool, the format state, the cell). A field
 added to the stored metadata or status is hidden until it is added to the view and to the pinned
 list beside it; the `spec` is shown whole. Every route that does not ask for a permission on the

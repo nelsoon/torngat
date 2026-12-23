@@ -124,6 +124,16 @@ fn project_view_shown_fields() {
     check::<ProjectStatusView, _, _>(samples::projects(), PROJECT_SHOWN, PROJECT_HIDDEN);
 }
 
+#[test]
+fn identity_provider_view_shown_fields() {
+    use samples::{IDENTITY_PROVIDER_HIDDEN, IDENTITY_PROVIDER_SHOWN};
+    check::<IdentityProviderStatusView, _, _>(
+        samples::identity_providers(),
+        IDENTITY_PROVIDER_SHOWN,
+        IDENTITY_PROVIDER_HIDDEN,
+    );
+}
+
 /// Directly under the organization is said, not left out: absent means not computed.
 #[test]
 fn no_ancestors_is_an_empty_list() {
@@ -166,6 +176,9 @@ fn a_view_reads_with_the_stored_defaults() {
     ));
     same::<FolderStatusView, FolderSpec, FolderStatus>(to_json(&samples::folder().spec));
     same::<ProjectStatusView, ProjectSpec, ProjectStatus>(to_json(&samples::project().spec));
+    same::<IdentityProviderStatusView, IdentityProviderSpec, IdentityProviderStatus>(to_json(
+        &samples::identity_provider().spec,
+    ));
 }
 
 /// An operation is shown whole: a field added to it is shown once it is in the pinned list.

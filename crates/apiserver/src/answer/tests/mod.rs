@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_api::compute::Instance;
+use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
 use torngat_api::network::Network;
 use torngat_api::storage::Volume;
@@ -28,14 +29,17 @@ use crate::routes::{Route, Verb, table};
 use crate::{AppState, Consoles, Listener, testing};
 
 const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
+const PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
+const PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
 /// What the guest wrote on its console.
 const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 8] = [
+const NAMES: [(&str, &str); 9] = [
     ("{org}", "acme"),
     ("{project}", "web"),
+    ("{provider}", "corp"),
     ("{instance}", "vm"),
     ("{volume}", "vm-boot"),
     ("{image}", "debian"),
@@ -65,6 +69,7 @@ const ERROR_SHOWN: [&str; 11] = [
 struct Stored {
     organization: Organization,
     project: Project,
+    providers: Vec<IdentityProvider>,
     instances: Vec<Instance>,
     volumes: Vec<Volume>,
     images: Vec<Image>,
@@ -95,6 +100,7 @@ impl Stored {
         Self {
             organization: samples::organization(),
             project: samples::project(),
+            providers: named(samples::identity_providers()),
             instances: named(samples::instances()),
             volumes: named(samples::volumes()),
             images: named(samples::images()),
@@ -113,6 +119,7 @@ impl Stored {
         s.organization.metadata.delete_time = None;
         s.project.metadata.delete_time = None;
         Self {
+            providers: first(s.providers),
             instances: first(s.instances),
             volumes: first(s.volumes),
             images: first(s.images),
@@ -176,6 +183,9 @@ impl Stored {
             for (name, value) in objects {
                 put(keyspace, &[&WEB[..], &[kind, &name]].concat(), value);
             }
+        }
+        for (name, value) in each(&self.providers) {
+            put("iam", &["orgs", "acme", "providers", &name], value);
         }
         let op = Operation::sample();
         let id = op.id.to_string();
@@ -375,6 +385,21 @@ fn row(route: &Route) -> Option<Row> {
         return alike(route.verb, single, shown, &whole.networks, new);
     }
 
+    if matches!(route.path, PROVIDERS | PROVIDER) {
+        let shown = samples::IDENTITY_PROVIDER_SHOWN;
+        let spec = json!({"issuer": "https://other.example", "audiences": ["torngat"]});
+        if route.verb == Verb::Delete {
+            let enabled = with(|s| s.providers[0].spec.disabled = false);
+            return Some(
+                nothing(ask(live(), "", ""))
+                    .refuses(400, ask(enabled, "", ""))
+                    .refuses(409, ask(live(), &stale, "")),
+            );
+        }
+        let new = ("identity_provider_id", spec);
+        return alike(route.verb, single, shown, &whole.providers, new);
+    }
+
     let new = ("project_id", json!({}));
     let projects = [whole.project];
     let console = |ok| Row {
@@ -471,7 +496,9 @@ impl Env {
     /// Makes `s`, and nothing else of its kinds, what is stored.
     async fn store(&self, s: &Stored) {
         let mut rows = s.rows();
-        for keyspace in ["compute", "storage", "images", "network", "ops", "tenancy"] {
+        for keyspace in [
+            "compute", "storage", "images", "network", "ops", "tenancy", "iam",
+        ] {
             let all = Prefix::new(keyspace, []).unwrap();
             for (key, v) in self.store.list(&all, None, 1000).await.unwrap() {
                 match rows.get(&key) {
