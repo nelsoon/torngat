@@ -1830,22 +1830,17 @@ async fn a_delete_stopped_by_damage_stays_marked_and_goes_on() {
 /// nothing more and does not put it back. Sent again, it ends well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_whose_answer_is_lost_is_not_put_back() {
-    let e = Env::with_project().await;
+    let mut e = Env::with_project().await;
     let uid = e.web_uid().await;
     e.leave_operations(1).await;
     // As a delete cut after its mark, so that the end is this one's only write.
     e.set_state(Some(uid), true).await;
     let second = std::time::Duration::from_secs(1);
     let hasty = e.store.clone().with_timeouts(10 * second, second);
-    let app = router(testing::state(&hasty, e._dir.path()));
-    let req = Request::builder()
-        .method("DELETE")
-        .uri(delete_of(uid))
-        .extension(testing::admin())
-        .body(Body::empty())
-        .unwrap();
-    let volumes = Key::new("keys", ["projects", &uid.to_string()]).unwrap();
-    let (reached, release) = e.store.pause_after_next_get(volumes);
+    let hasty = router(testing::state(&hasty, e._dir.path()));
+    let app = std::mem::replace(&mut e.app, hasty);
+    let at = Key::new("keys", ["projects", &uid.to_string()]).unwrap();
+    let (reached, release) = e.store.pause_after_next_get(at);
     let writes = e.store.op_counts().1;
     let stall = async {
         reached.await.unwrap();
@@ -1853,13 +1848,15 @@ async fn an_end_whose_answer_is_lost_is_not_put_back() {
         e.store.stall_apply_until(until).unwrap();
         release.send(()).unwrap();
     };
-    let (resp, ()) = tokio::join!(app.oneshot(req), stall);
-    assert_eq!(resp.unwrap().status().as_u16(), 503);
+    let uri = delete_of(uid);
+    let ((s, _), ()) = tokio::join!(e.answer("DELETE", &uri), stall);
+    assert_eq!(s, 503);
     assert_eq!(
         e.store.op_counts().1,
         writes + 1,
         "the end, and no put back"
     );
+    e.app = app;
     // Answered once the end, which was on its way, is applied.
     let (s, why) = loop {
         match e.answer("DELETE", &delete_of(uid)).await {

@@ -80,10 +80,11 @@ impl World {
     /// The key record of a volume `v1` of `project` under the project key `id`, live or not: its uid.
     async fn volume_key(&self, project: &str, id: Uuid, live: bool) -> Uuid {
         let uid = Uuid::now_v7();
-        let record = json!({"scope": scope(project), "name": "v1", "project_key": id,
-                            "wrapped": live.then_some(WRAPPED)});
-        self.put(&format!("keys/volumes/{uid}"), record.to_string())
-            .await;
+        self.put(
+            &format!("keys/volumes/{uid}"),
+            volume_record(project, id, live),
+        )
+        .await;
         uid
     }
 
@@ -110,9 +111,35 @@ impl World {
         }
     }
 
+    async fn remove(&self, at: &str) {
+        let removed = self.store.delete(key(at), Precondition::None);
+        removed.await.unwrap();
+    }
+
+    async fn is_live(&self, uid: Uuid) -> bool {
+        matches!(self.record(uid).await, Some(ProjectKeyRecord::Live(_)))
+    }
+
+    /// The end of `web`, with `between` between its reads and its write.
+    async fn end_while(
+        &self,
+        uid: Uuid,
+        marked: u64,
+        between: impl AsyncFnMut(),
+    ) -> Result<(), OpError> {
+        operations::end_between(&self.store, &scope("web"), uid, marked, now(), between).await
+    }
+
     async fn close(self) {
         self.store.shutdown().await.unwrap();
     }
+}
+
+fn volume_record(project: &str, id: Uuid, live: bool) -> Vec<u8> {
+    let wrapped = live.then_some(WRAPPED);
+    json!({"scope": scope(project), "name": "v1", "project_key": id, "wrapped": wrapped})
+        .to_string()
+        .into_bytes()
 }
 
 fn text(e: OpError) -> String {
@@ -138,7 +165,7 @@ async fn the_end_refuses_a_project_with_a_volume() {
         why,
         "orgs/acme/projects/web has the volume data: delete it first"
     );
-    w.store.delete(key(at), Precondition::None).await.unwrap();
+    w.remove(at).await;
     w.end("web", uid, marked).await;
     w.close().await;
 }
@@ -175,8 +202,7 @@ async fn the_end_refuses_a_project_with_a_live_volume_key() {
         };
         assert_eq!(why, want);
         let at = format!("keys/volumes/{volume}");
-        let gone = json!({"scope": scope("web"), "name": "v1", "project_key": id, "wrapped": null});
-        w.put(&at, gone.to_string()).await;
+        w.put(&at, volume_record("web", id, false)).await;
         w.end("web", uid, marked).await;
     }
     w.close().await;
@@ -189,28 +215,21 @@ async fn the_end_reads_every_volume_key() {
     let w = World::new().await;
     let (uid, marked) = w.marked("web").await;
     let id = w.project_key(uid, "web").await;
-    let record = |wrapped: Option<&str>| {
-        json!({"scope": scope("web"), "name": "v1", "project_key": id, "wrapped": wrapped})
-            .to_string()
-            .into_bytes()
-    };
     let at = |i: usize| key(&format!("keys/volumes/{}", Uuid::from_u128(i as u128 + 1)));
     let last = torngat_store::MAX_LIST;
     let all: Vec<usize> = (0..=last).collect();
     for page in all.chunks(torngat_store::MAX_OPERATIONS) {
         let put = |i: &usize| Operation::Put {
             key: at(*i),
-            value: record((*i == last).then_some(WRAPPED)),
+            value: volume_record("web", id, *i == last),
         };
         let txn = Transaction::new(vec![], page.iter().map(put).collect());
         w.store.transact(txn).await.unwrap();
     }
     let why = text(w.refused("web", uid, marked).await);
     assert!(why.contains(&Uuid::from_u128(last as u128 + 1).to_string()));
-    w.store
-        .put(at(last), record(None), Precondition::None)
-        .await
-        .unwrap();
+    w.put(at(last).as_str(), volume_record("web", id, false))
+        .await;
     w.end("web", uid, marked).await;
     w.close().await;
 }
@@ -311,8 +330,7 @@ async fn the_end_leaves_an_existing_tombstone_as_it_is() {
     let marked = w.state("web", uid, State::Deleting(now())).await;
     let volume = w.volume_key("web", id, true).await;
     text(w.refused("web", uid, marked).await);
-    let volume = key(&format!("keys/volumes/{volume}"));
-    w.store.delete(volume, Precondition::None).await.unwrap();
+    w.remove(&format!("keys/volumes/{volume}")).await;
     w.end("web", uid, marked).await;
     assert_eq!(w.store.get(&at).await.unwrap(), tombstone);
     w.close().await;
@@ -336,8 +354,7 @@ async fn a_live_project_key_is_not_destroyed_under_another_path() {
     let volume = w.volume_key("api", Uuid::now_v7(), true).await;
     let why = text(w.refused("api", uid, forged).await);
     assert!(why.contains(&volume.to_string()), "{why}");
-    let gone = key(&format!("keys/volumes/{volume}"));
-    w.store.delete(gone, Precondition::None).await.unwrap();
+    w.remove(&format!("keys/volumes/{volume}")).await;
     w.end("api", uid, forged).await;
     assert_eq!(w.store.get(&at).await.unwrap(), live);
     w.close().await;
@@ -358,9 +375,7 @@ async fn a_project_key_record_changed_during_the_end_is_read_again() {
                 made = Some(w.project_key(uid, made_for).await);
             }
         };
-        operations::end_between(&w.store, &scope("web"), uid, marked, now(), between)
-            .await
-            .unwrap();
+        w.end_while(uid, marked, between).await.unwrap();
         match (made_for, w.record(uid).await) {
             ("web", Some(ProjectKeyRecord::Destroyed { id, .. })) => assert_eq!(id, made),
             ("api", Some(ProjectKeyRecord::Live(k))) => {
@@ -376,12 +391,9 @@ async fn a_project_key_record_changed_during_the_end_is_read_again() {
     let between = async || {
         w.project_key(uid, "web").await;
     };
-    let r = operations::end_between(&w.store, &scope("web"), uid, marked, now(), between).await;
+    let r = w.end_while(uid, marked, between).await;
     assert!(matches!(r, Err(OpError::Conflict(_))), "{r:?}");
-    assert!(matches!(
-        w.record(uid).await,
-        Some(ProjectKeyRecord::Live(_))
-    ));
+    assert!(w.is_live(uid).await);
     w.end("web", uid, marked).await;
     w.close().await;
 }
@@ -400,15 +412,13 @@ async fn a_volume_key_made_during_the_scan_cannot_exist() {
     // As `Volume.Key` writes it, on the state key's revision `on`.
     let volume = key(&format!("keys/volumes/{}", Uuid::now_v7()));
     let make = async |on: u64| {
-        let record = json!({"scope": scope("web"), "name": "v1", "project_key": id,
-                            "wrapped": WRAPPED});
         let on = Condition::Revision {
             key: state.clone(),
             revision: on,
         };
         let put = Operation::Put {
             key: volume.clone(),
-            value: record.to_string().into_bytes(),
+            value: volume_record("web", id, true),
         };
         w.store
             .transact(Transaction::new(vec![on], vec![put]))
@@ -424,12 +434,9 @@ async fn a_volume_key_made_during_the_scan_cannot_exist() {
         make(active).await.unwrap();
         w.state("web", uid, State::Deleting(now())).await;
     };
-    let r = operations::end_between(&w.store, &scope("web"), uid, marked, now(), between).await;
+    let r = w.end_while(uid, marked, between).await;
     assert!(matches!(r, Err(OpError::Conflict(_))), "{r:?}");
-    assert!(matches!(
-        w.record(uid).await,
-        Some(ProjectKeyRecord::Live(_))
-    ));
+    assert!(w.is_live(uid).await);
     w.close().await;
 }
 
@@ -453,7 +460,7 @@ async fn an_undecodable_volume_key_stops_the_end_and_is_named() {
         assert!(why.contains(&volume) && why.contains("cannot be read"));
         let said = logged(&volume);
         assert!(said.iter().any(|l| l.contains("ERROR")), "{said:?}");
-        w.store.delete(key(&at), Precondition::None).await.unwrap();
+        w.remove(&at).await;
     }
     w.end("web", uid, marked).await;
     w.close().await;
@@ -473,7 +480,7 @@ async fn an_unreadable_project_key_stops_the_end() {
         assert!(matches!(e, OpError::Internal(_)), "{e:?}");
     }
     assert_eq!(logged(&uid.to_string()).len(), 2);
-    w.store.delete(key(&at), Precondition::None).await.unwrap();
+    w.remove(&at).await;
     let state = "tenancy/state/orgs/acme/projects/web";
     let marked = w.put(state, format!(r#"{{"v":2,"uid":"{uid}"}}"#)).await;
     let e = w.refused("web", uid, marked).await;
@@ -502,8 +509,7 @@ async fn the_end_names_no_key_in_its_refusal() {
     for text in [&why, &said[0]] {
         assert!(!text.contains(&id), "{text}");
     }
-    let gone = key(&format!("keys/volumes/{volume}"));
-    w.store.delete(gone, Precondition::None).await.unwrap();
+    w.remove(&format!("keys/volumes/{volume}")).await;
     w.volume_key("api", Uuid::now_v7(), true).await;
     w.end("web", uid, marked).await;
     let said = logged(&uid.to_string());
@@ -552,38 +558,6 @@ async fn the_end_on_a_controller_that_does_not_lead_writes_nothing() {
     for s in &stores {
         s.shutdown().await.unwrap();
     }
-}
-
-/// An answer that did not come in time is an unknown outcome, not a refusal: the end may be made
-/// after it, whole.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_end_whose_answer_is_late_is_an_unknown_outcome() {
-    let w = World::new().await;
-    let (uid, marked) = w.marked("web").await;
-    let hasty = w
-        .store
-        .clone()
-        .with_timeouts(Duration::from_secs(10), Duration::from_secs(1));
-    let between = async || {
-        let until = tokio::time::Instant::now() + Duration::from_secs(3);
-        w.store.stall_apply_until(until).unwrap();
-    };
-    let r = operations::end_between(&hasty, &scope("web"), uid, marked, now(), between).await;
-    assert!(
-        matches!(r, Err(OpError::Store(StoreError::Unavailable))),
-        "{r:?}"
-    );
-    let state = key("tenancy/state/orgs/acme/projects/web");
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !matches!(w.store.get(&state).await, Ok(None)) {
-        assert!(std::time::Instant::now() < deadline, "never made");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(matches!(
-        w.record(uid).await,
-        Some(ProjectKeyRecord::Destroyed { .. })
-    ));
-    w.close().await;
 }
 
 /// What these tests logged.

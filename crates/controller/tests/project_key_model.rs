@@ -3,7 +3,8 @@
 //! `Project.End`, its name made again, and a taken-over serving program that writes what it can
 //! (state keys that name another project's uid, a project's own state changed and written back,
 //! volumes hidden from the end). One operation is held at a random place while others run whole. The
-//! rules checked after every step are [`Model::check`]'s. A failure prints its seed and its steps.
+//! rules checked after every step are [`Model::check`]'s. Each step is printed after its seed,
+//! for a run that fails.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -252,6 +253,7 @@ struct Tally {
 }
 
 struct Model {
+    seed: u64,
     w: World,
     rng: Rng,
     /// Every project uid ever made.
@@ -263,7 +265,6 @@ struct Model {
     /// Every volume tombstone ever seen.
     tombstones: HashMap<Key, Versioned>,
     given: HashMap<Uuid, [u8; 32]>,
-    steps: Vec<String>,
     tally: Tally,
 }
 
@@ -317,12 +318,12 @@ impl Model {
             _ => None,
         };
         let (Some((state, _)), Op::End { p, .. } | Op::Key(p, ..)) = (project, &op) else {
-            self.steps.push(format!("{op:?}"));
+            println!("{}: {op:?}", self.seed);
             let done = self.w.clone().run(&op, async || {}).await;
             return self.after(&op, done).await;
         };
         let at = self.at(&op);
-        self.steps.push(format!("{op:?} held {at:?}, meanwhile:"));
+        println!("{}: {op:?} held {at:?}, meanwhile:", self.seed);
         let w = self.w.clone();
         let state_at = tenancy_state_key(&path(*p)).unwrap();
         let key_at = keys::project_key(state.uid).unwrap();
@@ -361,7 +362,7 @@ impl Model {
             let beside = if held { self.rng.below(4) } else { 0 };
             for _ in 0..beside {
                 let op = self.op();
-                self.steps.push(format!("    {op:?}"));
+                println!("{}:     {op:?}", self.seed);
                 let done = self.w.clone().run(&op, async || {}).await;
                 self.after(&op, done).await;
             }
@@ -492,25 +493,11 @@ impl Model {
     }
 }
 
-/// Prints the seed and the steps of a run that fails.
-struct Told<'a>(u64, &'a mut Model);
-
-impl Drop for Told<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let last = self.1.steps.len().saturating_sub(40);
-            eprintln!("seed {}, the last steps:", self.0);
-            for step in &self.1.steps[last..] {
-                eprintln!("  {step}");
-            }
-        }
-    }
-}
-
 /// Runs the seed `seed` on a store of its own.
 async fn run(seed: u64) -> Tally {
     let dir = TempDir::new().unwrap();
     let mut model = Model {
+        seed,
         w: World::new(&dir).await,
         rng: Rng(seed),
         uids: vec![Uuid::now_v7()],
@@ -518,14 +505,11 @@ async fn run(seed: u64) -> Tally {
         projects: HashMap::new(),
         tombstones: HashMap::new(),
         given: HashMap::new(),
-        steps: Vec::new(),
         tally: Tally::default(),
     };
-    let told = Told(seed, &mut model);
     for _ in 0..STEPS {
-        told.1.step().await;
+        model.step().await;
     }
-    drop(told);
     model.w.store.shutdown().await.unwrap();
     model.tally
 }

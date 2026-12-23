@@ -2425,7 +2425,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 25] = [
+    const ALLOWED: [&str; 26] = [
         "crates/store/src/lib.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
         "crates/torngatd/tests/store_sides.rs",
@@ -2446,6 +2446,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/seam/src/operations/project.rs",
         "crates/seam/src/operations/remove.rs",
         "crates/seam/src/tests.rs",
+        "crates/seam/src/tests/project_end.rs",
         "crates/controller/src/scheduler/view/tests/mod.rs",
         "crates/seam/src/server/mod.rs",
         "crates/seam/src/client/mod.rs",
@@ -2533,6 +2534,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/operations/project.rs"
             || f == "crates/seam/src/operations/remove.rs"
             || f == "crates/seam/src/tests.rs"
+            || f == "crates/seam/src/tests/project_end.rs"
             || f == "crates/seam/src/tests/scheduling.rs"
             || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"

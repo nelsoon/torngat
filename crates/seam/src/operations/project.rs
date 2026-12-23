@@ -3,9 +3,7 @@
 use time::OffsetDateTime;
 use torngat_api::Scope;
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
-use torngat_store::{
-    Condition, Key, KeyError, MAX_LIST, Operation, Prefix, Store, StoreError, Transaction,
-};
+use torngat_store::{Condition, Key, MAX_LIST, Operation, Prefix, Store, StoreError, Transaction};
 use uuid::Uuid;
 
 use super::volume::{TRIES, VolumeKeyRecord};
@@ -15,11 +13,6 @@ use crate::project_key::{self, ProjectKeyRecord};
 /// What a second `Project.End` asked while one runs on the socket is refused with.
 pub(crate) const PROJECT_END_BUSY: &str =
     "the delete of a project is being finished: send this one again";
-
-/// The key of a project's record: `tenancy/<scope>` (the API's `PROJECTS` kind).
-fn record(scope: &Scope) -> Result<Key, KeyError> {
-    Key::new("tenancy", scope.segments())
-}
 
 /// `Project.End`: the project `scope`, whose uid is `uid`, is gone and its key is no longer given
 /// out, in one write, or nothing changed. `marked` is the revision of its state key since it says
@@ -72,6 +65,7 @@ pub(crate) async fn end_between(
     };
     let path = scope.segments().join("/");
     let state_at = crate::tenancy_state_key(scope)?;
+    let record_at = Key::new("tenancy", scope.segments())?;
     let key_at = project_key::key(uid)?;
     let volumes = Prefix::new("storage", [scope.segments(), vec!["volumes"]].concat())?;
     for _ in 0..TRIES {
@@ -136,7 +130,7 @@ pub(crate) async fn end_between(
         };
         let mut writes = vec![
             Operation::Delete {
-                key: record(scope)?,
+                key: record_at.clone(),
             },
             Operation::Delete {
                 key: state_at.clone(),
