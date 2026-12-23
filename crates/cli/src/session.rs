@@ -270,7 +270,10 @@ impl Place {
         {
             why.push_str(" by this machine's clock");
         }
-        if s.until.is_none() && refused != Some(&s.token) {
+        // With a wrong clock, only the API can say whether another command's token still lasts: two
+        // commands would else renew each other's for each request.
+        let ask = s.until.is_none() || (self.clock_is_wrong() && !usable(&s, EARLY));
+        if ask && refused != Some(&s.token) {
             self.ask_until(c, &lock, &mut s, &mut why).await?;
         }
         if !usable(&s, EARLY)
@@ -306,6 +309,12 @@ impl Place {
         Ok(s)
     }
 
+    /// Whether the API took a token in this command that had ended by this machine's clock.
+    fn clock_is_wrong(&self) -> bool {
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.is_some()
+    }
+
     fn is_taken(&self, s: &Session, refused: Option<&Secret>) -> bool {
         let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
         refused != Some(&s.token) && taken.as_ref() == Some(&s.token)
@@ -335,10 +344,12 @@ impl Place {
             .ok_or("the API did not say until when it takes the session's token")?;
         s.until = Some(until);
         if !s.lasts(Duration::ZERO, None) {
-            eprintln!(
-                "note: this machine's clock seems to be ahead: the API takes the session now, and \
-                 the clock says that it has ended. Set the clock"
-            );
+            if !self.clock_is_wrong() {
+                eprintln!(
+                    "note: this machine's clock seems to be ahead: the API takes the session now, \
+                     and the clock says that it has ended. Set the clock"
+                );
+            }
             let token = Secret(s.token.0.clone());
             *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = Some(token);
         }

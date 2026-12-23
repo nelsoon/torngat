@@ -32,8 +32,11 @@ struct State {
     ends_after: usize,
     /// What the API got: the method and path, the token, and whether a certificate was proved.
     api: Vec<(String, String, bool)>,
-    /// What the provider answers, after a wait and once it does not hold.
+    /// The API holds its answers, but `whoami`'s.
+    holds: bool,
+    /// What the provider answers, after a wait and once it does not hold; and to the next ones.
     renewal: (u16, Value),
+    next: Option<Value>,
     wait: Duration,
     hold: bool,
     /// The forms the provider got.
@@ -76,7 +79,11 @@ impl Signed {
                 let (status, answer, wait) = {
                     let mut s = seen.lock().unwrap();
                     s.forms.push(form);
-                    (s.renewal.0, s.renewal.1.clone(), s.wait)
+                    let answer = (s.renewal.0, s.renewal.1.clone(), s.wait);
+                    if let Some(next) = s.next.take() {
+                        s.renewal.1 = next;
+                    }
+                    answer
                 };
                 tokio::time::sleep(wait).await;
                 while seen.lock().unwrap().hold {
@@ -198,7 +205,7 @@ async fn serve_double(e: &Env, app: axum::Router) -> String {
 
 /// The API: `401` for a token it does not take, until when it takes one at `whoami`, else [`OBJECT`].
 fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
-    axum::Router::new().fallback(move |req: Request| async move {
+    let answer = |state: &Mutex<State>, req: &Request| {
         let mut s = state.lock().unwrap();
         let header = req.headers().get(AUTHORIZATION);
         let token = header.map_or("", |h| h.to_str().unwrap());
@@ -221,7 +228,28 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             .into_response(),
             Some(_) => ([(CONTENT_TYPE, "application/json")], OBJECT).into_response(),
         }
+    };
+    axum::Router::new().fallback(move |req: Request| async move {
+        let answer = answer(&state, &req);
+        while req.uri().path() != WHOAMI && state.lock().unwrap().holds {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        answer
     })
+}
+
+/// Whether the program `pid` has the lock's file open: it holds the lock or waits for it.
+fn has_lock(pid: u32) -> bool {
+    let files = std::fs::read_dir(format!("/proc/{pid}/fd"));
+    let mut files = files.into_iter().flatten().flatten();
+    files.any(|f| std::fs::read_link(f.path()).is_ok_and(|to| to.ends_with("acme.lock")))
+}
+
+/// Waits until `done`.
+async fn until(done: impl Fn() -> bool) {
+    while !done() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -391,20 +419,11 @@ async fn a_renewal_does_not_bring_back_a_removed_session() {
     s.renews();
     s.state().hold = true;
     let logout = async {
-        let pause = || tokio::time::sleep(Duration::from_millis(5));
-        while s.state().forms.is_empty() {
-            pause().await;
-        }
+        until(|| !s.state().forms.is_empty()).await;
         // The provider answers once the other command waits for the lock, or did not wait and ended.
         let mut other = s.command(&s.api, &["logout"]).spawn().unwrap();
-        let waits = |pid: u32| {
-            let files = std::fs::read_dir(format!("/proc/{pid}/fd"));
-            files.into_iter().flatten().flatten().any(|file| {
-                std::fs::read_link(file.path()).is_ok_and(|to| to.ends_with("acme.lock"))
-            })
-        };
-        while !waits(other.id()) && other.try_wait().unwrap().is_none() {
-            pause().await;
+        while !has_lock(other.id()) && other.try_wait().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         s.state().hold = false;
         tokio::task::spawn_blocking(move || other.wait().unwrap())
@@ -510,6 +529,47 @@ async fn a_token_the_api_just_took_is_sent_whatever_the_clock_says() {
     assert_eq!((o.code, sent.len()), (0, 3), "{}", o.stderr);
     assert!(sent.iter().all(|(_, token, _)| *token == new));
     assert_eq!(s.state().forms.len(), 1);
+}
+
+/// Each of two commands finds the other's token in the file, ended by the clock: it asks the API,
+/// not the provider, before its next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_commands_with_a_wrong_clock_do_not_renew_each_other_s_token() {
+    let s = Signed::new(-7200).await;
+    s.renews();
+    let other = s.token("3", "https://idp.test");
+    {
+        let mut state = s.state();
+        let first = state.renewal.1["id_token"].as_str().unwrap().to_owned();
+        for token in [first, other.clone()] {
+            state.takes.insert(token, ahead(-3600));
+        }
+        state.next = Some(json!({"id_token": other, "refresh_token": "refresh-secret-3"}));
+        state.holds = true;
+    }
+    let update = ["project", "update", "acme/web", "--display-name", "Web"];
+    let reads = |n| {
+        let api = &s.state().api;
+        api.iter()
+            .filter(|(asked, ..)| asked.ends_with("/web"))
+            .count()
+            == n
+    };
+    let second = async {
+        until(|| reads(1)).await;
+        let run = s.run(&update);
+        let go_on = async {
+            until(|| reads(2)).await;
+            s.state().holds = false;
+        };
+        tokio::join!(run, go_on).0
+    };
+    let (a, b) = tokio::join!(s.run(&update), second);
+    for o in [a, b] {
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(o.stderr.matches("clock seems").count(), 1, "{}", o.stderr);
+    }
+    assert_eq!(s.state().forms.len(), 2);
 }
 
 /// Another cluster's operator gets neither the token nor, by refusing it, a fresh one.
