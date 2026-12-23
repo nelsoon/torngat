@@ -280,7 +280,8 @@ fn changed(v: &Value) -> Vec<(String, String, Value)> {
             json!(256),
             json!(65_536),
             json!(1_u64 << 32),
-            json!(1e30),
+            // One past `u64`, as the number JSON has for it.
+            json!(18_446_744_073_709_551_616.0),
         ] {
             put(&other.to_string(), other);
         }
@@ -483,11 +484,23 @@ fn what_a_name_s_reader_refuses_its_schema_refuses() {
             }
         }
     }
-    // What a pattern cannot say, the description does in words.
-    let cidr = all.iter().find(|t| t.name == "network::Cidr").unwrap();
-    let host = json!("10.0.0.1/8");
-    assert!((cidr.read)(&host.to_string()).is_err());
-    assert_eq!(validate(&reads, &cidr.schema, &host), Ok(()));
+    // What the keywords cannot say, the descriptions do in words.
+    for (name, v) in [
+        ("network::Cidr", json!("10.0.0.1/8")),
+        // The first of a pair is a name.
+        (
+            "scheduling::Allocation",
+            json!({"node": "a", "devices": [["A B", "d"]]}),
+        ),
+        (
+            "scheduling::Allocation",
+            json!({"node": "a", "devices": [["a"]]}),
+        ),
+    ] {
+        let t = all.iter().find(|t| t.name == name).unwrap();
+        assert!((t.read)(&v.to_string()).is_err(), "{v}");
+        assert_eq!(validate(&reads, &t.schema, &v), Ok(()), "{v}");
+    }
 }
 
 /// The files of the crate but this module's, without their tests.
@@ -522,11 +535,68 @@ fn declared(line: &str) -> Option<&str> {
     name.split(|c: char| !c.is_alphanumeric()).next()
 }
 
+/// The types of a file that are read or written as JSON, by a derive or by code of our own.
+fn serde_types(text: &str) -> Vec<&str> {
+    let mut all = Vec::new();
+    let (mut in_derive, mut serde) = (false, false);
+    for line in text.lines() {
+        if line.starts_with("#[derive(") {
+            in_derive = true;
+        }
+        serde |= in_derive && line.contains("erialize");
+        in_derive &= !line.ends_with(")]");
+        let ours = line.strip_prefix("impl").and_then(|l| {
+            let (what, of) = l.split_once(" for ")?;
+            let of = of.split(|c: char| !c.is_alphanumeric()).next()?;
+            (what.ends_with("Serialize") || what.contains("Deserialize<")).then_some(of)
+        });
+        let derived = declared(line);
+        all.extend(ours.or(derived.filter(|_| serde)));
+        serde &= derived.is_none() && !line.is_empty();
+    }
+    all
+}
+
+/// A derive is one line, or more when `rustfmt` wraps it.
+#[test]
+fn a_wrapped_derive_is_seen() {
+    let text = "
+#[derive(
+    Debug, Clone, Serialize,
+)]
+#[serde(rename_all = \"snake_case\")]
+pub enum Wrapped {
+}
+
+#[derive(Debug)]
+struct Plain;
+#[derive(Deserialize)]
+struct Short;
+
+impl Serialize for Own {
+impl<'de> Deserialize<'de> for Own {";
+    assert_eq!(serde_types(text), ["Wrapped", "Short", "Own", "Own"]);
+}
+
+/// The enums that read a value they do not know, and the values of today. One added to an enum is
+/// added here: the description has it.
+const OPEN: [(&str, &[&str]); 6] = [
+    ("ComputeState", &["active", "held", "off", "unknown"]),
+    (
+        "HealthState",
+        &["starting", "ready", "error", "removing", "off", "unknown"],
+    ),
+    ("ListedKind", &["unknown", "controller"]),
+    ("PlacementFrom", &["node", "role", "health", "unknown"]),
+    ("ReachabilityState", &["online", "offline", "unknown"]),
+    ("SchedulerRunState", &["placing", "paused", "unknown"]),
+];
+
 /// E5: an enum that reads a value it does not know is described open, its values in words.
 #[test]
 fn an_open_enum_is_described_open() {
     let (reads, all) = document(Contract::Deserialize);
-    let mut open = 0;
+    let mut open = BTreeSet::new();
     for (file, text) in sources() {
         for (at, _) in text.match_indices("#[serde(other)]") {
             let name = text[..at].lines().rev().find_map(declared).unwrap();
@@ -542,16 +612,13 @@ fn an_open_enum_is_described_open() {
                 "{file}: {name} reads any value: give it `schemars(transform = crate::schema::open)`"
             );
             let about = own["description"].as_str().unwrap();
-            // Each value it has today, and none that a doc comment hides.
             let known = about.split("Known values: ").nth(1).unwrap();
-            for v in known.split('`').skip(1).step_by(2) {
-                assert_eq!((t.read)(&json!(v).to_string()), Ok(json!(v)), "{name}");
-            }
-            assert!(known.matches('`').count() >= 4, "{name}: {known}");
-            open += 1;
+            let known: Vec<_> = known.split('`').skip(1).step_by(2).collect();
+            open.insert((name.to_owned(), known.join(" ")));
         }
     }
-    assert_eq!(open, 6);
+    let of_today = OPEN.map(|(name, values)| (name.to_owned(), values.join(" ")));
+    assert_eq!(open, BTreeSet::from(of_today));
 }
 
 /// E6: a type that refuses a field it does not know says so; one only answered does not, or a
@@ -590,20 +657,7 @@ fn every_type_is_described() {
     for (file, text) in sources() {
         let module = file.rsplit_once("/src/").unwrap().1;
         let module = module.split(['/', '.']).next().unwrap();
-        let mut serde = false;
-        for line in text.lines() {
-            // Of our own, or derived just above.
-            let ours = line.strip_prefix("impl").and_then(|l| {
-                let (what, of) = l.split_once(" for ")?;
-                let of = of.split(|c: char| !c.is_alphanumeric()).next()?;
-                (what.ends_with("Serialize") || what.contains("Deserialize<")).then_some(of)
-            });
-            serde |= line.starts_with("#[derive(") && line.contains("erialize");
-            let Some(name) = ours.or_else(|| declared(line).filter(|_| serde)) else {
-                serde &= !line.is_empty();
-                continue;
-            };
-            serde = false;
+        for name in serde_types(&text) {
             found += 1;
             let name = format!("{module}::{name}");
             assert!(

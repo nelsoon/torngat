@@ -60,7 +60,9 @@ fn has_type(name: &str, value: &Value) -> Result<bool, Invalid> {
 fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     let int = |v: &Value| {
         let signed = v.as_i64().map(i128::from);
-        signed.or_else(|| v.as_u64().map(i128::from))
+        let int = signed.or_else(|| v.as_u64().map(i128::from));
+        // 2^64 and more is a float here, and the greatest `u64` as a float is 2^64.
+        int.or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i128))
     };
     match (int(a), int(b)) {
         (Some(a), Some(b)) => Some(a.cmp(&b)),
@@ -430,6 +432,11 @@ mod tests {
                 json!({"maximum": u64::MAX - 1}),
                 json!(u64::MAX - 1),
                 json!(u64::MAX),
+            ),
+            (
+                json!({"maximum": u64::MAX}),
+                json!(u64::MAX),
+                json!(18_446_744_073_709_551_616.0),
             ),
             (json!({"minLength": 1}), json!("é"), json!("")),
             (json!({"maxLength": 1}), json!("é"), json!("ab")),
