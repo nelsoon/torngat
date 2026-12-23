@@ -102,7 +102,8 @@ pub struct TagKey {
         with = "time::serde::rfc3339::option"
     )]
     pub create_time: Option<OffsetDateTime>,
-    /// What is stored of it cannot be read: it can only be deleted.
+    /// What is stored of it cannot be read: it is not changed, and a delete is refused while
+    /// something may have it attached.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
 }

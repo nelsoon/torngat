@@ -6,8 +6,8 @@ use torngat_store::Operation;
 use super::custom_routes::refused;
 use super::proof::moves;
 use super::*;
-use crate::routes::Verb;
 
+const TAG_KEYS: &str = "/v1/orgs/{org}/tagKeys";
 const KEYS: &str = "/v1/orgs/acme/tagKeys";
 const ENV: &str = "/v1/orgs/acme/tagKeys/env";
 const VALUES: &str = "/v1/orgs/acme/tagKeys/env/values";
@@ -212,7 +212,7 @@ async fn a_tag_key_that_cannot_be_read_can_only_be_deleted() {
     assert!(!shown.to_string().contains("secret-text"), "{shown}");
     for (method, uri) in [("POST", VALUES), ("DELETE", PROD)] {
         let got = e.key(method, uri, named("test")).await;
-        refused(got, 400, "it can only be deleted");
+        refused(got, 400, "it cannot be changed");
     }
     assert_eq!(e.raw(ENV_KEY).await, before);
     e.does("DELETE", ENV, json!({})).await;
@@ -320,25 +320,22 @@ async fn every_tag_write_rewrites_the_state_key() {
 }
 
 /// A key or a value that is attached somewhere is not deleted, as a rule that reads it would change
-/// with it. Nothing can be attached yet, and then a delete has nothing to look for; from the route
-/// that attaches one on (`POST /v1/orgs/{org}/tagBindings`), both deletes are refused here.
+/// with it. Nothing can be attached yet, and a delete has nothing to look for. Whatever brings a way
+/// to attach one, a permission or a route of any verb, fails here, until this test attaches one by
+/// it and both deletes are refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tag_that_is_attached_is_not_deleted() {
+    let attach = Permission::from_name("iam.tagBindings.create");
     let (_, table) = crate::routes::all(None);
-    let mut routes = table.routes().iter();
-    let attaches = routes.any(|r| r.verb == Verb::Post && r.path.ends_with("/tagBindings"));
+    let of_tags = |path: &str| path.to_lowercase().contains("tag");
+    let routes = table.routes().iter().filter(|r| of_tags(r.path));
+    let others: Vec<_> = routes.filter(|r| !r.path.starts_with(TAG_KEYS)).collect();
+    assert_eq!((attach, &others[..]), (None, &[][..]));
+
     let e = Env::new().await;
     e.does("POST", KEYS, env_key()).await;
-    let attach = (
-        "/v1/orgs/acme/tagBindings",
-        json!({"key": "env", "value": "prod"}),
-    );
-    let (status, v) = e.key("POST", attach.0, attach.1).await;
-    assert_eq!(status, if attaches { 200 } else { 404 }, "{v}");
-    let want = if attaches { 400 } else { 200 };
     for uri in [PROD, ENV] {
-        let (status, v) = e.key("DELETE", uri, json!({})).await;
-        assert_eq!(status, want, "{uri}: {v}");
+        e.does("DELETE", uri, json!({})).await;
     }
     e.store.shutdown().await.unwrap();
 }

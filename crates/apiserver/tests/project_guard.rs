@@ -1630,7 +1630,7 @@ async fn an_organization_with_a_project_is_not_deleted() {
 
 /// Identity providers do not keep an organization from being deleted. All that `iam` holds of it
 /// goes with it, whether it decodes or not: its providers, the names of deleted ones, the role
-/// bindings on it and on its projects, its own roles; nothing of another one, and nothing before it is gone. An
+/// bindings on it and on its projects, its own roles and tag keys; nothing of another one, and nothing before it is gone. An
 /// organization made next, under another name, has none of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_organization_leaves_nothing_in_iam() {
@@ -1665,19 +1665,23 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     put("orgs/acme/bindings/x").await;
     put("orgs/acme/roles/ops").await;
     put("orgs/acme/projects/web/bindings/x").await;
+    let env = json!({"name": "env", "values": [{"name": "prod"}]});
+    let (s, v) = e.call("POST", "/v1/orgs/acme/tagKeys", Some(env)).await;
+    assert_eq!(s, 200, "{v}");
     // More than one page.
     for i in 0..20 {
         put(&format!("gone/orgs/acme/providers/old-{i}")).await;
     }
     let before = in_iam().await;
-    // The others', the provider and when it was made, the role bindings, the role, the names.
-    assert_eq!(before.len(), 3 + 2 + 2 + 1 + 20, "{before:?}");
+    // The others', the provider and when it was made, the role bindings, the role, the tag key,
+    // the names.
+    assert_eq!(before.len(), 3 + 2 + 2 + 1 + 1 + 20, "{before:?}");
     assert_eq!(e.answer("DELETE", ORG).await.0, 400);
     e.ok("DELETE", &delete_of(e.web_uid().await)).await;
     // The role binding on the project went with it, and nothing else.
     let mut without = before;
     without.retain(|(k, _)| k != "iam/orgs/acme/projects/web/bindings/x");
-    assert_eq!(without.len(), 3 + 2 + 1 + 1 + 20);
+    assert_eq!(without.len(), 3 + 2 + 1 + 1 + 1 + 20);
     assert_eq!(in_iam().await, without);
     // Left by a clean-up that was cut.
     put("orgs/acme/projects/web/bindings/x").await;

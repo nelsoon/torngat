@@ -6,7 +6,7 @@
 //! organization. Every write puts the organization's state key again, on the condition that it is
 //! the one that was read before the keys were ([`write_on`]), so that the number of keys is exact.
 //!
-//! A key whose record cannot be read is listed as that; it is deleted by its name, and never
+//! A key whose record cannot be read is listed as that; it can be deleted by its name, and is never
 //! changed, as nobody can say which values it has.
 
 use axum::extract::{Extension, Path, State};
@@ -285,8 +285,11 @@ pub async fn delete_tag_value(
 /// Makes `edit` of the key `named`, or deletes it (`None`), if its etag is the one given; answers
 /// the key as it is from then on, `None` once it is deleted.
 ///
-/// Nothing looks for who has the key or the value attached, as no route attaches one yet: whoever
-/// adds that route refuses here what is attached (`a_tag_that_is_attached_is_not_deleted`).
+/// Nothing looks for who has the key or the value attached, as no route attaches one yet
+/// (`a_tag_that_is_attached_is_not_deleted`). The search that comes with it is safe only after
+/// [`still_there`] and if every attach, a project's too, puts the organization's state key again:
+/// one made after the search then fails this write, and it looks again. Not as a role binding on a
+/// project does, which puts the project's key alone.
 async fn change(
     st: &AppState,
     by: Principal,
@@ -340,7 +343,7 @@ fn edited(
 ) -> Result<(StoredTagKey, String), ApiError> {
     let mut key = read.ok_or_else(|| {
         ApiError::FailedPrecondition(format!(
-            "{} has a record that cannot be read: it can only be deleted",
+            "{} has a record that cannot be read: it cannot be changed, only deleted",
             named.path()
         ))
     })?;
