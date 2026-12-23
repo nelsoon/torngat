@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 
 use axum::extract::{Extension, Path, State};
+use serde::Deserialize;
 use tokio::sync::OwnedSemaphorePermit;
 use torngat_api::iam::{
     CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE,
@@ -34,8 +35,7 @@ use crate::answer::Show;
 use crate::auth::{Authorized, Gives, Own, no_such_role};
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
-    DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query,
-    store_key,
+    DEFAULT_PAGE, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query, store_key,
 };
 use crate::identity_providers::whole_record;
 use crate::load::{NodeRead, custom_roles, decoded, given_on, node};
@@ -627,12 +627,28 @@ fn binding_id(Path(params): Named) -> Result<String, ApiError> {
     last.ok_or_else(|| ApiError::Internal("a path without the binding's id".into()))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BindingsQuery {
+    page_size: Option<usize>,
+    page_token: Option<String>,
+    /// Only those that give the role of this name and of `role_owner`: the predefined one without it.
+    role: Option<String>,
+    role_owner: Option<RoleOwner>,
+}
+
 pub async fn list_role_bindings(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
-    q: Params<ListQuery>,
+    q: Params<BindingsQuery>,
 ) -> Result<Show<ListResponse<RoleBinding>>, ApiError> {
     let q = query(q)?;
+    let role = q.role.map(RoleName::new).transpose().map_err(invalid)?;
+    if q.role_owner == Some(RoleOwner::Other) {
+        return Err(invalid("role_owner is organization or platform"));
+    }
+    if role.is_none() && q.role_owner.is_some() {
+        return Err(invalid("role_owner is given with role"));
+    }
     let on = authorized.node()?;
     if let Some(t) = &q.page_token {
         binding_key(&on.of, t).map_err(|_| invalid("page_token is no id of a role binding"))?;
@@ -640,9 +656,16 @@ pub async fn list_role_bindings(
     let given = Given::read(&st, on, false).await?;
     let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     // In the order of their ids, which is their keys'.
-    let after = |b: &&StoredBinding| q.page_token.as_ref().is_none_or(|t| b.id > *t);
-    let mut left = given.on.bindings.iter().filter(after).peekable();
-    let items: Vec<_> = left.by_ref().take(size).map(|b| given.shown(b)).collect();
+    let after = |b: &RoleBinding| q.page_token.as_ref().is_none_or(|t| b.metadata.uid > *t);
+    // One that cannot be read says no role.
+    let asked = |b: &RoleBinding| {
+        role.as_ref().is_none_or(|role| {
+            let spec = b.spec.as_ref();
+            spec.is_some_and(|s| (&s.role, s.role_owner) == (role, q.role_owner))
+        })
+    };
+    let mut left = given.all().filter(|b| after(b) && asked(b)).peekable();
+    let items: Vec<_> = left.by_ref().take(size).collect();
     let next_page_token = left
         .peek()
         .and(items.last())

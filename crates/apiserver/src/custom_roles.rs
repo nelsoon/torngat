@@ -31,8 +31,8 @@ use crate::answer::Show;
 use crate::auth::{Authorized, Gives};
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
-    DEFAULT_PAGE, DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment,
-    name, now, query, store_key,
+    DEFAULT_PAGE, DeleteQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, name, now,
+    query, store_key,
 };
 use crate::load::NodeRead;
 use crate::revision::{check_etag, etag};
@@ -205,15 +205,26 @@ const OWN: &str = "organization:";
 
 /// The predefined roles that someone can be given in an organization, then its own by name: what a
 /// member chooses from.
+#[derive(Debug, Deserialize)]
+pub struct RolesQuery {
+    page_size: Option<usize>,
+    page_token: Option<String>,
+    /// Only the roles that give this permission. A page then has fewer than were read for it.
+    permission: Option<String>,
+}
+
 pub async fn list_custom_roles(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
-    q: Params<ListQuery>,
+    q: Params<RolesQuery>,
 ) -> Result<Show<ListResponse<Role>>, ApiError> {
     let q = query(q)?;
     let org = name("organization", &org)?;
     authorized.there()?;
+    if let Some(asked) = &q.permission {
+        Permission::from_name(asked).ok_or_else(|| invalid("permission is no permission"))?;
+    }
     let predefined = Catalogue::predefined();
     let mut left: Vec<_> = predefined.roles().iter().collect();
     left.retain(|r| r.is_for(NodeKind::Organization));
@@ -241,6 +252,9 @@ pub async fn list_custom_roles(
         }
         let last = rows.last().filter(|_| rows.len() == room);
         next_page_token = last.map(|(key, _)| format!("{OWN}{}", last_segment(key)));
+    }
+    if let Some(asked) = &q.permission {
+        items.retain(|r| r.permissions.contains(asked));
     }
     Ok(Show(ListResponse {
         items,

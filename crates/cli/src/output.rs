@@ -796,14 +796,21 @@ pub const ROLE_BINDINGS: Columns = Columns {
     },
 };
 
-/// The roles that can be given (`/v1/roles`): flat records, no metadata.
+/// The roles that can be given (`/v1/roles`, `/v1/orgs/{org}/roles`): flat records, no metadata. One
+/// with no owner is predefined.
 pub const ACCESS_ROLES: Columns = Columns {
-    headers: &["NAME", "GIVEN ON", "DESCRIPTION"],
+    headers: &["NAME", "OWNER", "GIVEN ON", "DESCRIPTION"],
     row: |v| {
+        let about = if v["unreadable"] == true {
+            "cannot be read and gives nothing: delete it".into()
+        } else {
+            field(v, "/description")
+        };
         vec![
             field(v, "/name"),
+            field(v, "/owner"),
             list(v, "/granted_on"),
-            field(v, "/description"),
+            about,
         ]
     },
 };

@@ -562,11 +562,15 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         // No text.
         "role_bindings.rs: role: b.role,",
         "role_bindings.rs: let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;",
+        "role_bindings.rs: spec.is_some_and(|s| (&s.role, s.role_owner) == (role, q.role_owner))",
         "custom_roles.rs: (&named.role, uid),",
         "custom_roles.rs: let role = catalogue.role(&self.role).cloned();",
         "custom_roles.rs: return Ok(Show(shown(&st, &named.org, named.role, &stored)));",
         // Paths: of a predefined role, of an organization's own, of a role binding.
-        r#"access.rs: let path = format!("/v1/roles/{role}");"#,
+        r#"access.rs: Ok(format!("/v1/roles/{role}"))"#,
+        r#"access.rs: path += &format!("?role={role}");"#,
+        r#"access.rs: Ok(format!("/v1/orgs/{org}/roles/{role}"))"#,
+        r#"access.rs: let path = format!("{all}?role_id={id}");"#,
         r#"access.rs: let path = format!("{roles}/{}", encode(id));"#,
         r#"custom_roles.rs: format!("orgs/{}/roles/{}", self.org, self.role)"#,
         r#"routes.rs: .add(Get, "/v1/roles/{role}", Reads, signed_in, roles::get_role)"#,

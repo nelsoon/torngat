@@ -817,3 +817,105 @@ fn no_code_asks_for_a_custom_role_by_name() {
     let admin = ["b.role.as_str() == \"admin\"", "&& b.role_owner.is_none()"];
     assert_eq!(found, [admin]);
 }
+
+/// The grants of a role are asked for by its name and its owner: with no owner they are those of the
+/// predefined one, never of both. One that cannot be read says no role, and is in the whole list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_bindings_are_listed_by_the_role_and_its_owner() {
+    let e = Env::new().await;
+    e.role("viewer", 2, READS).await;
+    for id in ["ann", "cy"] {
+        e.grant(&org(), "viewer", id).await;
+    }
+    e.grant(&org(), "editor", "ann").await;
+    e.give_own(ACME, "viewer", "bob").await;
+    let damaged = json!({"v": 9, "role": "viewer"});
+    e.put_given(&org(), Uuid::now_v7(), damaged).await;
+    let list = async |query: &str| {
+        let uri = format!("{ACME}?{query}");
+        e.says(Roles::default(), ("GET", &uri, json!({}))).await
+    };
+    let who = async |query: &str| {
+        let (status, v) = list(query).await;
+        assert_eq!(status, 200, "{query}: {v}");
+        let items = v["items"].as_array().unwrap().iter();
+        let mut who: Vec<_> = items
+            .map(|b| {
+                b["spec"]["principal"]["id"]
+                    .as_str()
+                    .unwrap_or("-")
+                    .to_owned()
+            })
+            .collect();
+        who.sort();
+        (who.join(" "), v["next_page_token"].clone())
+    };
+    let none = Value::Null;
+    assert_eq!(who("").await, ("- ann ann bob cy".into(), none.clone()));
+    assert_eq!(who("role=viewer").await, ("ann cy".into(), none.clone()));
+    let own = "role=viewer&role_owner=organization";
+    assert_eq!(who(own).await, ("bob".into(), none.clone()));
+    for nobody in ["role=ops", "role=viewer&role_owner=platform"] {
+        assert_eq!(who(nobody).await, (String::new(), none.clone()), "{nobody}");
+    }
+    // The page is of those asked for, and there is no next one after the last of them.
+    let (first, next) = who("role=viewer&page_size=1").await;
+    let next = next.as_str().unwrap();
+    let (second, end) = who(&format!("role=viewer&page_size=1&page_token={next}")).await;
+    let mut both = [first, second];
+    both.sort();
+    assert_eq!((both, end), (["ann".into(), "cy".into()], none));
+    for (bad, why) in [
+        ("role_owner=organization", "role_owner is given with role"),
+        (
+            "role=viewer&role_owner=acme",
+            "role_owner is organization or platform",
+        ),
+        (
+            "role=viewer&role_owner=",
+            "role_owner is organization or platform",
+        ),
+        ("role=Viewer", ""),
+        ("role=", ""),
+    ] {
+        refused(list(bad).await, 400, why);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The roles that would do for something, the organization's own among them, on whichever page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roles_are_listed_by_a_permission() {
+    let e = Env::new().await;
+    e.role("ops", 1, READS).await;
+    e.role("maker", 2, &MANAGES).await;
+    let with = async |permission: &str, size: usize| {
+        let (mut names, mut token) = (BTreeSet::new(), String::new());
+        loop {
+            let uri = format!("{ROLES}?permission={permission}&page_size={size}{token}");
+            let (status, page) = e.says(e.user("nobody"), ("GET", &uri, json!({}))).await;
+            assert_eq!(status, 200, "{page}");
+            for role in page["items"].as_array().unwrap() {
+                assert!(names.insert(role["name"].as_str().unwrap().to_owned()));
+            }
+            let Some(next) = page["next_page_token"].as_str() else {
+                break names.into_iter().collect::<Vec<_>>().join(" ");
+            };
+            token = format!("&page_token={next}");
+        }
+    };
+    for size in [1, 2, 5, 100] {
+        assert_eq!(with(MANAGES[0], size).await, "admin maker", "{size}");
+        assert_eq!(
+            with("network.networks.create", size).await,
+            "admin editor",
+            "{size}"
+        );
+    }
+    for bad in ["", "network.networks", "Admin"] {
+        let uri = format!("{ROLES}?permission={bad}");
+        let got = e.says(e.user("nobody"), ("GET", &uri, json!({}))).await;
+        refused(got, 400, "permission is no permission");
+    }
+    e.store.shutdown().await.unwrap();
+}

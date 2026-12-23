@@ -539,6 +539,11 @@ For the options and what each provider needs, see [identity providers](identity-
 ```sh
 torngat role list
 torngat role show editor
+torngat role list --org acme
+torngat role create acme/ops --permission compute.instances.get,compute.instances.list --title "Operations"
+torngat role update acme/ops --add compute.instances.update
+torngat role delete acme/ops
+torngat access grant ops user:corp/00u1ab2cd --role-owner organization --project acme/web
 torngat access grant admin user:corp/00u1ab2cd --org acme
 torngat access list --org acme
 torngat access list --project acme/web --inherited
@@ -553,8 +558,15 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
   without a terminal.
 - After a `grant` or a `revoke` with `--org`, a warning says when fewer than two users or groups have `admin` there. A group
   counts as one, also when nobody is in it. Nothing is said when it is not known which count.
+- `role create`, `update` and `delete` are for the roles that an organization makes for itself, written `ORG/ROLE`.
+  `--permission` can be repeated, or take several with commas. In an `update` it is the whole list; `--add` and `--remove`
+  change the one there is, and read it again if somebody else changed it meanwhile.
+- `grant` gives the predefined role of a name. For one of the organization's own, add `--role-owner organization`.
+- `access list --role ROLE` shows only who has that role: the predefined one of the name, or with
+  `--role-owner organization` the organization's own. `role list --org ORG --permission PERMISSION` shows only the roles
+  that hold that permission.
 - `list --inherited` with `-o json` prints the API's whole answer, not only the list.
-- An answer `PERMISSION_DENIED` also names the roles that would do.
+- An answer `PERMISSION_DENIED` also names the roles that would do, those of the organization's own apart.
 
 See [who may do what](../user/access.md) for the roles and the rules.
 

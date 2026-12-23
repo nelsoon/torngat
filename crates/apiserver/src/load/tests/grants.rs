@@ -80,7 +80,7 @@ impl Env {
     }
 
     /// Stores `value` as the role binding `id` on `on`.
-    async fn put_given(&self, on: &Scope, id: impl std::fmt::Display, value: Value) {
+    pub(super) async fn put_given(&self, on: &Scope, id: impl std::fmt::Display, value: Value) {
         let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
         self.put(&key, value).await;
     }

@@ -325,6 +325,10 @@ of its reads, lists, creates and changes:
   Everyone of the organization can read them; the list has the four roles above too, with no `owner`. `admin` holds the
   permissions for this: `iam.roles.create`, `iam.roles.update` and `iam.roles.delete`. To give one, send
   `"role_owner": "organization"` beside `role` in the `spec` of the role binding.
+- `torngat role create`, `update` and `delete` do the same, `torngat role list --org` lists them, and `torngat access grant`
+  gives one with `--role-owner organization` ([Roles and access](cli.md#roles-and-access)).
+- The list of an organization's roles takes `?permission=`, and a list of role bindings `?role=`, with
+  `&role_owner=organization` for a role of your own. Without `role_owner` it is the predefined role of that name.
 - A role of your own that is given to someone cannot be deleted: remove its role bindings first. One that is shown as
   `unreadable` gives nothing: remove the role bindings that name it, delete it, make it again and give it again.
 - A permission of your own role that this version does not let such a role hold is in `inactive_permissions` and gives

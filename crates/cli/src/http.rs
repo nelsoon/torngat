@@ -933,9 +933,9 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
     }
 }
 
-/// What a refusal for want of a permission adds to its message: the roles that would do. Where the
-/// message says more than the lack itself, a role was given by who does not hold all of it, and one
-/// of those roles would not do.
+/// What a refusal for want of a permission adds to its message: the roles that would do, those that
+/// the organization made itself apart. Where the message says more than the lack itself, a role was
+/// given, made or widened by who does not hold all of it, and one of those roles would not do.
 fn what_would_do(message: &str, detail: &Value) -> String {
     let text = |field: &str| detail[field].as_str().unwrap_or_default();
     let (permission, on) = (text("permission"), text("resource"));
@@ -943,17 +943,36 @@ fn what_would_do(message: &str, detail: &Value) -> String {
         return String::new();
     }
     if message != format!("{permission} is not granted on {on}") {
-        return format!(". Ask somebody who holds all of that role on {on} to give it");
+        return if message.starts_with("the role ") {
+            format!(". Ask somebody who holds all of that role on {on} to give it")
+        } else {
+            format!(". Ask somebody who holds {permission} on {on} to do it")
+        };
     }
-    let roles = detail["roles"].as_array().into_iter().flatten();
-    let roles: Vec<_> = roles.filter_map(Value::as_str).collect();
-    if roles.is_empty() {
-        return String::new();
+    let named = |field: &str| {
+        let names = detail[field].as_array().into_iter().flatten();
+        names.filter_map(Value::as_str).collect::<Vec<_>>()
+    };
+    let (roles, own) = (named("roles"), named("custom_roles"));
+    let mut would_do = String::new();
+    if !roles.is_empty() {
+        would_do = format!(
+            ". One of these roles on {on} would do: {}",
+            roles.join(", ")
+        );
     }
-    format!(
-        ". One of these roles on {on} would do: {}",
-        roles.join(", ")
-    )
+    if !own.is_empty() {
+        let more = if detail["more_roles"] == true {
+            ", and more"
+        } else {
+            ""
+        };
+        would_do += &format!(
+            ". Of your organization's own roles: {}{more}",
+            own.join(", ")
+        );
+    }
+    would_do
 }
 
 #[cfg(test)]
@@ -1234,5 +1253,22 @@ mod tests {
             "PERMISSION_DENIED: {why}. Ask somebody who holds all of that role on orgs/acme to give it"
         );
         assert_eq!(error_text(403, given.to_string().as_bytes()), want);
+        // So does who makes a role.
+        let why = "a role is made only of what its maker holds: x is not granted on orgs/acme";
+        given["error"]["message"] = why.into();
+        let want =
+            format!("PERMISSION_DENIED: {why}. Ask somebody who holds x on orgs/acme to do it");
+        assert_eq!(error_text(403, given.to_string().as_bytes()), want);
+        // The organization's own roles, apart.
+        let mut own: Value = serde_json::from_slice(lacks).unwrap();
+        own["error"]["details"][0]["custom_roles"] = serde_json::json!(["editor", "ops"]);
+        let said = error_text(403, own.to_string().as_bytes());
+        let of_own = "would do: editor, admin. Of your organization's own roles: editor, ops";
+        assert!(said.ends_with(of_own), "{said}");
+        own["error"]["details"][0]["more_roles"] = true.into();
+        own["error"]["details"][0]["roles"] = serde_json::json!([]);
+        let said = error_text(403, own.to_string().as_bytes());
+        let of_own = "on orgs/acme. Of your organization's own roles: editor, ops, and more";
+        assert!(said.ends_with(of_own), "{said}");
     }
 }
