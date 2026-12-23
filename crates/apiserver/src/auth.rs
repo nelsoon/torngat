@@ -2223,6 +2223,7 @@ mod tests {
                 access: Access::SignedIn {
                     scope: routes::ScopeFrom::Organization,
                 },
+                answer: routes::Answer::Shown,
             };
             let credential = whoami.credential();
             assert_eq!(credential, routes::Credential::TenantOrAdministrator);
