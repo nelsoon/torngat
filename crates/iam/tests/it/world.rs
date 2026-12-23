@@ -6,8 +6,9 @@ use torngat_api::iam::{Identity, Node, NotApplied, Origin, Principal, RoleName};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    BindingRecord, Catalogue, Facts, Format, NodeFacts, Outcome, Permission, Person, PersonOwner,
-    Principal as Caller, Provider, Scope, StoredBinding, Subject, Undecided, Who, decide,
+    BindingRecord, Catalogue, Facts, Format, NodeFacts, Outcome, Permission, Person,
+    Principal as Caller, Provider, Scope, StoredBinding, StoredDenyRule, Subject, Undecided, Who,
+    decide,
 };
 use uuid::Uuid;
 
@@ -172,6 +173,8 @@ pub struct World {
     pub bindings: Vec<BindingRecord>,
     /// The identity providers, each with the organization it belongs to, or the platform.
     pub providers: Vec<(Node, Provider)>,
+    /// The deny rules of the one organization that a test has any in.
+    pub rules: Vec<StoredDenyRule>,
 }
 
 impl World {
@@ -219,6 +222,7 @@ impl World {
         Facts {
             chain,
             providers,
+            rules: Some(self.rules.clone()),
             now: None,
         }
     }

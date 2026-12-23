@@ -1,21 +1,23 @@
 //! Decides, from the roles there are and the facts the gate read, whether a caller has a
 //! permission on a node.
 //!
-//! The order never changes: deny rules, the credential's own ceiling, the built-in rule of the
-//! administrator's key, role bindings; whatever none of them allows is refused. The first two
-//! steps are empty in this version.
+//! The order never changes: what refuses everyone, the organization's deny rules, the credential's
+//! own ceiling, the built-in rule of the administrator's key, role bindings; whatever none of them
+//! allows is refused. The first and the third are empty in this version.
 //!
 //! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
 //! never an allow and never left out: what was left out could be what refuses. One kind alone is
 //! left out, a role binding that is damaged, or names a role that is not known or cannot be read:
 //! a binding and a role only ever give, so without one nobody gets more, and the others go on.
 //! Where leaving a permission of a role out would make a check easier to pass, the check fails
-//! ([`Give::InactivePermission`]).
+//! ([`Give::InactivePermission`]). A deny rule only ever takes away: one that cannot be read is an
+//! error, for all whom it could be about.
 
 use std::collections::BTreeSet;
 
 use time::OffsetDateTime;
 use torngat_api::Name;
+use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_api::iam::{
     MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Principal as Grantee, RoleName,
     RoleOwner,
@@ -26,8 +28,8 @@ use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::{
-    Account, BindingRecord, Catalogue, Permission, PersonOwner, Principal, Scope, StoredBinding,
-    Tags,
+    Account, BindingRecord, Catalogue, DenyRule, Permission, Principal, Scope, StoredBinding,
+    StoredDenyRule, Tags,
 };
 
 /// Who asks, as a decision sees it.
@@ -48,8 +50,9 @@ pub struct User {
     pub provider_uid: Uuid,
     /// The user's identifier at that provider.
     pub id: String,
-    /// The identifiers of the user's groups at that provider.
-    pub groups: Vec<String>,
+    /// The user's groups at that provider. Not stated gives what no group gives, nothing, and is
+    /// every group that a deny rule is about.
+    pub groups: Groups,
 }
 
 /// Who an identity provider belongs to.
@@ -72,12 +75,7 @@ impl From<&Principal> for Who {
                 },
                 provider_uid: person.provider_uid,
                 id: person.subject.as_str().to_owned(),
-                // Not stated gives what no group gives: nothing. Only a rule that takes away has
-                // to tell them apart, and there is none yet.
-                groups: match &person.groups {
-                    Groups::NotStated => Vec::new(),
-                    Groups::Stated(groups) => groups.clone(),
-                },
+                groups: person.groups.clone(),
             }),
         }
     }
@@ -91,6 +89,10 @@ pub struct Facts {
     pub chain: Vec<NodeFacts>,
     /// The identity providers of the first node of the chain, the organization or the platform.
     pub providers: Vec<Provider>,
+    /// Every deny rule stored for that organization, those on its projects and one that does not
+    /// decode too. `None`: they were not read, which is not that there are none: nobody they could
+    /// be about is allowed anything.
+    pub rules: Option<Vec<StoredDenyRule>>,
     /// The time the decision is made at. `None`: none was given, and what needs it must be an error,
     /// never an allow. Nothing needs it yet (#559).
     pub now: Option<OffsetDateTime>,
@@ -130,7 +132,11 @@ pub enum Outcome {
         /// The roles with no owner that hold the permission on that kind of node: from the
         /// catalogue alone, so it can be told to the caller. The custom ones are told apart, not to
         /// everyone ([`custom_roles_for`]).
+        /// Empty when a rule refuses: no role would do.
         held_by: Vec<RoleName>,
+        /// The deny rules that refuse what a role binding gives, by name. Only then: whoever is
+        /// refused anyway is not told of them.
+        rules: Vec<Name>,
     },
 }
 
@@ -157,6 +163,12 @@ pub enum Undecided {
     TooManyBindings(Node),
     #[error("the tags of {0} were not read")]
     TagsNotRead(Node),
+    #[error("the deny rules were not read")]
+    DenyRulesNotRead,
+    #[error("more than {MAX_DENY_RULES_PER_ORGANIZATION} deny rules were read")]
+    TooManyDenyRules,
+    #[error("a deny rule cannot be read")]
+    UnreadableDenyRule,
 }
 
 /// Whether `who` has `permission` on `scope`. `facts` are not looked at for an administrator's key.
@@ -167,12 +179,14 @@ pub fn decide(
     permission: Permission,
     scope: Scope<'_>,
 ) -> Result<Outcome, Undecided> {
+    let rules = &rules_about(facts, who, scope);
     STEPS.decide(&Question {
         catalogue,
         facts,
         who,
         permission,
         scope,
+        rules,
     })
 }
 
@@ -262,9 +276,19 @@ pub(crate) fn first_lacking_implied(
 ) -> Result<Option<Permission>, Undecided> {
     let mut permissions = permissions.clone();
     imply(&mut permissions, implies);
-    for p in permissions {
-        if let Outcome::Deny { .. } = decide(catalogue, facts, who, p, scope)? {
-            return Ok(Some(p));
+    // Once for all of them: a user can be in many groups.
+    let rules = &rules_about(facts, who, scope);
+    for permission in permissions {
+        let question = Question {
+            catalogue,
+            facts,
+            who,
+            permission,
+            scope,
+            rules,
+        };
+        if let Outcome::Deny { .. } = STEPS.decide(&question)? {
+            return Ok(Some(permission));
         }
     }
     Ok(None)
@@ -456,6 +480,56 @@ impl Account {
     }
 }
 
+/// Whether `who` belongs where `chain` is, whose first node is `root`. Never so the administrator's
+/// key, which needs no place.
+fn is_somebody(who: &Who, root: &NodeFacts, chain: &[NodeFacts]) -> bool {
+    let at_home = match who {
+        Who::Key => false,
+        Who::User(user) => is_at_home(user, root),
+        Who::Account(account) => account.is_at_home(chain),
+    };
+    // Whoever is asking has nothing in an organization that is gone, or not there: a project that
+    // is still there does not keep its accounts. A folder that is not there is a broken chain.
+    let root_is_there = root.node == Node::Platform {} || root.uid().is_some();
+    at_home && root_is_there
+}
+
+/// The deny rules that are about `who` on `scope`, whatever the permission: on a node of the chain,
+/// the very object it was made on. None for whom no rule of an organization is about: an
+/// administrator's key, whoever does not belong there (they have nothing, and are not told that a
+/// rule cannot be read), and on the platform.
+///
+/// Every rule of the organization is looked at first: one that cannot be read could be about anyone
+/// and any node.
+fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
+    if *who == Who::Key || matches!(scope, Scope::Platform | Scope::Operation { .. }) {
+        return Ok(Vec::new());
+    }
+    let (root, chain) = (root(facts, scope)?, &facts.chain);
+    if !is_somebody(who, root, chain) {
+        return Ok(Vec::new());
+    }
+    let stored = facts.rules.as_ref().ok_or(Undecided::DenyRulesNotRead)?;
+    if stored.len() > MAX_DENY_RULES_PER_ORGANIZATION {
+        return Err(Undecided::TooManyDenyRules);
+    }
+    let read = |s: &'a StoredDenyRule| {
+        let of_here = |r: &&DenyRule| r.record().node.org() == root.node.org();
+        s.rule.as_ref().ok().filter(of_here)
+    };
+    let rules: Option<Vec<&DenyRule>> = stored.iter().map(read).collect();
+    let mut rules = rules.ok_or(Undecided::UnreadableDenyRule)?;
+    rules.retain(|r| {
+        let on = Some(r.record().node_uid);
+        chain.iter().any(|n| n.uid() == on) && r.binds(who)
+    });
+    Ok(rules)
+}
+
+/// The rules about a caller, or why that is not known: an error only for a permission that a rule
+/// could deny.
+type About<'a> = Result<Vec<&'a DenyRule>, Undecided>;
+
 /// What is asked, and what it is decided from.
 struct Question<'a> {
     catalogue: &'a Catalogue,
@@ -463,15 +537,17 @@ struct Question<'a> {
     who: &'a Who,
     permission: Permission,
     scope: Scope<'a>,
+    rules: &'a About<'a>,
 }
 
-/// Whether a rule refuses. One that cannot be read is an error, and never passed over as a role
+/// Whether a step refuses. One that cannot say is an error, and never passed over as a role
 /// binding is: without it, someone could get more (#560).
 type Refuses = fn(&Question<'_>) -> Result<bool, Undecided>;
 
 /// What comes before anything that allows, in this order.
 struct Steps {
-    /// Deny rules: they win over the administrator's key too.
+    /// What refuses everyone, the administrator's key too. Not an organization's deny rules, which
+    /// come right after and are about its own callers alone.
     deny: &'static [Refuses],
     /// What the caller's credential is limited to, whoever holds it.
     ceiling: &'static [Refuses],
@@ -485,15 +561,25 @@ const STEPS: Steps = Steps {
 
 impl Steps {
     fn decide(&self, q: &Question<'_>) -> Result<Outcome, Undecided> {
-        for refuses in self.deny.iter().chain(self.ceiling) {
-            if refuses(q)? {
-                return Ok(q.deny());
-            }
+        let refused = |by: &[Refuses]| by.iter().try_fold(false, |no, r| Ok(no || r(q)?));
+        if refused(self.deny)? {
+            return Ok(q.deny());
         }
-        match q.who {
-            Who::Key => Ok(Outcome::Allow { by: By::AdminKey }),
-            Who::User(_) | Who::Account(_) => q.by_binding(),
+        let rules = q.refusing_rules()?;
+        if refused(self.ceiling)? {
+            return Ok(q.deny());
         }
+        let outcome = match q.who {
+            Who::Key => Outcome::Allow { by: By::AdminKey },
+            Who::User(_) | Who::Account(_) => q.by_binding()?,
+        };
+        Ok(match outcome {
+            Outcome::Allow { .. } if !rules.is_empty() => Outcome::Deny {
+                held_by: Vec::new(),
+                rules,
+            },
+            outcome => outcome,
+        })
     }
 }
 
@@ -502,7 +588,22 @@ impl Question<'_> {
         let held_by = kind(self.scope).map(|k| self.catalogue.holding(self.permission, k));
         Outcome::Deny {
             held_by: held_by.unwrap_or_default(),
+            rules: Vec::new(),
         }
+    }
+
+    /// The organization's rules that deny the caller the permission here, in the order of their
+    /// names. Never an error for a permission that no rule denies: what repairs the rules must not
+    /// need them.
+    fn refusing_rules(&self) -> Result<Vec<Name>, Undecided> {
+        if !self.permission.deniable() {
+            return Ok(Vec::new());
+        }
+        let about = self.rules.as_ref().map_err(Clone::clone)?;
+        let denying = about.iter().filter(|r| r.denies(self.permission));
+        let mut names: Vec<_> = denying.map(|r| r.record().name.clone()).collect();
+        names.sort();
+        Ok(names)
     }
 
     /// Allows by a role binding that names the caller on a node of the chain, or refuses.
@@ -511,15 +612,7 @@ impl Question<'_> {
             return Ok(self.deny());
         }
         let (root, chain) = (root(self.facts, self.scope)?, &self.facts.chain);
-        let at_home = match self.who {
-            Who::Key => false,
-            Who::User(user) => is_at_home(user, root),
-            Who::Account(account) => account.is_at_home(chain),
-        };
-        // Whoever is asking has nothing in an organization that is gone, or not there: a project that
-        // is still there does not keep its accounts. A folder that is not there is a broken chain.
-        let root_is_there = root.node == Node::Platform {} || root.uid().is_some();
-        if !at_home || !root_is_there {
+        if !is_somebody(self.who, root, chain) {
             return Ok(self.deny());
         }
         let over = |on: &&NodeFacts| on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE;
@@ -556,7 +649,8 @@ impl Question<'_> {
                     to.provider_uid == Some(user.provider_uid) && to.id == user.id
                 }
                 (Grantee::Group(to), Who::User(user)) => {
-                    to.provider_uid == Some(user.provider_uid) && user.groups.contains(&to.id)
+                    to.provider_uid == Some(user.provider_uid)
+                        && matches!(&user.groups, Groups::Stated(g) if g.contains(&to.id))
                 }
                 (Grantee::ServiceAccount(to), Who::Account(account)) => {
                     to.account_uid == Some(account.uid) && to.owner == account.owner
@@ -631,7 +725,7 @@ mod tests {
             owner: Owner::Platform,
             provider_uid,
             id: "ann".into(),
-            groups: Vec::new(),
+            groups: Groups::NotStated,
         });
         let grant = BindingRecord {
             v: crate::Format,
@@ -665,6 +759,7 @@ mod tests {
                 uid: provider_uid,
                 disabled: false,
             }],
+            rules: Some(Vec::new()),
             now: None,
         };
         let ask = |who| {
@@ -674,6 +769,7 @@ mod tests {
                 who,
                 permission,
                 scope: Scope::Platform,
+                rules: &Ok(Vec::new()),
             })?;
             Ok(matches!(outcome, Outcome::Allow { .. }))
         };

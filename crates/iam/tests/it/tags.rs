@@ -9,8 +9,8 @@ use torngat_api::iam::{MAX_PRINCIPAL_ID_LEN, Node};
 use torngat_api::identity::Groups;
 use torngat_api::tag::TagError;
 use torngat_iam::{
-    MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,
-    Tags, Undecided, decode_tags, encode_tags,
+    MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, Misread, StoredTagKey, StoredTagValue,
+    TagDamage, Tags, Undecided, decode_tags, encode_tags,
 };
 use uuid::Uuid;
 
@@ -87,7 +87,7 @@ fn a_record_of_tags_is_read_whole_or_refused() {
         other.pointer_mut(at).unwrap()[field] = value;
         other
     };
-    let unreadable = Some(TagDamage::Unreadable);
+    let unreadable = Some(TagDamage::Misread(Misread::Unreadable));
     for (field, value) in [("v", json!(2)), ("v", json!(null)), ("until", json!("x"))] {
         let of_a_key = with(&key, "", field, value.clone());
         assert_eq!(read_key(&of_a_key).err(), unreadable, "{field}: {value}");
@@ -143,10 +143,16 @@ fn a_record_of_tags_is_read_whole_or_refused() {
     let padded = |known: &str, len: usize| format!("{known:<len$}").into_bytes();
     let read = |len| StoredTagKey::decode("env", &padded(KNOWN_KEY, len));
     assert!(read(MAX_TAG_KEY_RECORD_LEN).is_ok());
-    assert_eq!(read(MAX_TAG_KEY_RECORD_LEN + 1), Err(TagDamage::TooLong));
+    assert_eq!(
+        read(MAX_TAG_KEY_RECORD_LEN + 1),
+        Err(TagDamage::Misread(Misread::TooLong))
+    );
     let read = |len| decode_tags(NODE, &padded(KNOWN_TAGS, len));
     assert!(read(MAX_NODE_TAGS_RECORD_LEN).is_ok());
-    assert_eq!(read(MAX_NODE_TAGS_RECORD_LEN + 1), Err(TagDamage::TooLong));
+    assert_eq!(
+        read(MAX_NODE_TAGS_RECORD_LEN + 1),
+        Err(TagDamage::Misread(Misread::TooLong))
+    );
 }
 
 /// Every key that a request can ask for fits its record, and as many tags as a node can have theirs,
@@ -173,7 +179,7 @@ fn the_longest_tag_key_fits_its_record() {
     let value = key.encode().unwrap();
     assert_eq!(StoredTagKey::decode("env", &value), Ok(key.clone()));
     key.created_by += &"a".repeat(MAX_TAG_KEY_RECORD_LEN);
-    assert_eq!(key.encode(), Err(TagDamage::TooLong));
+    assert_eq!(key.encode(), Err(TagDamage::Misread(Misread::TooLong)));
 }
 
 /// E5: a node has the tags of what it is in and its own; for a key that both have, its own value.

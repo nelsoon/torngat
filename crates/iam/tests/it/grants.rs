@@ -144,6 +144,7 @@ fn a_role_binding_under_another_id_is_damaged() {
                 disabled: false,
             },
         )],
+        rules: Vec::new(),
     };
     w.grant(100, &web, "viewer", principal(10, "ann"));
     let value = encoded(&w.bindings[0]).unwrap();

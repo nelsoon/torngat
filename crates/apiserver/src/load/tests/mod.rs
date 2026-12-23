@@ -45,7 +45,7 @@ impl As {
                 owner: Owner::Organization(org),
                 provider_uid: IDP,
                 id: id.into(),
-                groups: Vec::new(),
+                groups: torngat_api::identity::Groups::NotStated,
             },
             Roles::default(),
         )
@@ -58,7 +58,7 @@ impl As {
                 owner: Owner::Platform,
                 provider_uid: PLATFORM_IDP,
                 id: id.into(),
-                groups: Vec::new(),
+                groups: torngat_api::identity::Groups::NotStated,
             },
             Roles::default(),
         )

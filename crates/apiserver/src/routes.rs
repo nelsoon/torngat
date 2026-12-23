@@ -2521,6 +2521,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             Facts {
                 chain,
                 providers,
+                rules: Some(Vec::new()),
                 now: None,
             }
         };
@@ -2531,7 +2532,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             },
             provider_uid: own,
             id: "ann".to_owned(),
-            groups: Vec::new(),
+            groups: torngat_api::identity::Groups::NotStated,
         });
         let catalogue = Catalogue::predefined();
         let mut may = Vec::new();

@@ -2,6 +2,7 @@
 //! catalogue, only a plan of who was given what where, and what the roles mean in words.
 
 mod custom;
+mod deny;
 
 use torngat_api::iam::Node;
 use torngat_api::identity::Groups;
@@ -294,13 +295,15 @@ impl Plan {
 
     /// The caller as the principal of a request, of an organization or of the platform.
     fn who(&self) -> Who {
-        let owner = match self.providers[self.provider].0 {
-            Spot::Org(o) => of_org(["acme", "umbrella"][o], 100 + o as u128),
-            _ => PersonOwner::Platform,
-        };
-        let groups = self.groups.iter().map(|g| format!("p{g}")).collect();
-        let (provider, id) = (300 + self.provider as u128, format!("p{}", self.user));
-        Who::from(&person_of(owner, provider, &id, Groups::Stated(groups)))
+        Who::User(User {
+            owner: match self.providers[self.provider].0 {
+                Spot::Org(o) => Owner::Organization(uid(100 + o as u128)),
+                _ => Owner::Platform,
+            },
+            provider_uid: uid(300 + self.provider as u128),
+            id: format!("p{}", self.user),
+            groups: Groups::Stated(self.groups.iter().map(|g| format!("p{g}")).collect()),
+        })
     }
 }
 
@@ -400,7 +403,8 @@ fn the_evaluator_agrees_with_an_independent_model() {
                 to_operators += usize::from(spot == Spot::Platform);
             }
             Outcome::Allow { by } => panic!("a user allowed by {by:?}"),
-            Outcome::Deny { held_by } => {
+            Outcome::Deny { held_by, rules } => {
+                assert!(rules.is_empty());
                 assert!(gives.is_empty(), "{p} on {node}: {plan:?}");
                 let on_platform = spot == Spot::Platform;
                 let holds = |r: &&str| means(r, p.name(), on_platform);

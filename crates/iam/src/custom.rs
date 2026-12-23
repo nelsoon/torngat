@@ -321,13 +321,14 @@ mod tests {
                 uid: corp,
                 disabled: false,
             }],
+            rules: Some(Vec::new()),
             now: None,
         };
         let who = Who::User(User {
             owner: Owner::Organization(acme),
             provider_uid: corp,
             id: "ann".into(),
-            groups: Vec::new(),
+            groups: torngat_api::identity::Groups::NotStated,
         });
         (who, facts)
     }

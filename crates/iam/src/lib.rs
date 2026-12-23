@@ -11,9 +11,11 @@
 mod class;
 mod custom;
 mod decide;
+mod deny;
 mod grant;
 mod permission;
 mod person;
+mod record;
 mod role;
 mod tag;
 
@@ -35,9 +37,13 @@ pub use decide::{
     custom_roles_for, damaged, decide, first_lacking, is_last_administrator, may_give,
     may_give_role, standing,
 };
+pub use deny::{
+    DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
+};
 pub use grant::{BindingRecord, StoredBinding};
 pub use permission::Permission;
-pub use person::{BadSubject, Person, PersonOwner, Subject};
+pub use person::{BadSubject, Person, Subject};
+pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,
