@@ -1917,7 +1917,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `deleting`, and on its own reads checks the state key, that no volume object is in the project,
   and that no volume key record that still holds a key names the project's key or its path (all
   of `keys/volumes/` is read, in pages; a record that does not decode refuses the end, unless it
-  says that it is of another project and under another key). Then one
+  is damaged in today's form and says that it is of another project and under another key). Then one
   transaction, on the state key and the project's key record as read, puts a tombstone in the key
   record's place and deletes the project's record and its state key. A volume's key record is made
   only on the revision of an *active* state key, so none can appear while the end reads. A key

@@ -448,9 +448,10 @@ async fn a_volume_key_made_during_the_scan_cannot_exist() {
 }
 
 /// A volume key record that does not decode is never taken for a tombstone or for none, also one
-/// without its `wrapped`. It refuses the end of a project unless it says both whose key it needs
-/// and in which project its volume is, and neither is this one: then it is no reason. An error line
-/// names the volume each time; the refusal does not, as the volume may be another organization's.
+/// without its `wrapped`. It refuses the end of a project unless it is damaged in today's form and
+/// says both whose key it needs and in which project its volume is, and neither is this one: then it
+/// is no reason. What a newer version may have written refuses, wherever its volume is. An error
+/// line names the volume each time; the refusal does not, as it may be another organization's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undecodable_volume_key_stops_the_end_and_is_named() {
     keep_the_log();
@@ -476,6 +477,14 @@ async fn an_undecodable_volume_key_stops_the_end_and_is_named() {
         json!({"scope": {"kind": "planet"}, "name": "v1", "project_key": other, "wrapped": null}),
         json!({"scope": api, "name": "v1", "wrapped": null}),
         json!({"scope": api, "name": "v1", "project_key": "x", "wrapped": null}),
+        // Of another project, but in a form that may say more: that this project's key is needed.
+        json!({"scope": api, "name": "v1", "project_key": other, "wrapped": WRAPPED, "v": 2}),
+        json!({"scope": api, "name": "v1", "project_key": other, "wrapped": WRAPPED,
+               "copies": [{"project_key": id}]}),
+        json!({"scope": api, "name": "v1", "project_key": other, "wrapped": {"under": id}}),
+        json!({"scope": api, "name": "v1", "project_key": other, "wrapped": [WRAPPED, id]}),
+        json!({"scope": api, "name": {"key": id}, "project_key": other, "wrapped": WRAPPED}),
+        json!({"scope": api, "name": "v1", "project_key": other, "wrapped": format!("v2:{id}")}),
     ];
     for bad in refusing
         .map(|r| r.to_string())
@@ -495,7 +504,6 @@ async fn an_undecodable_volume_key_stops_the_end_and_is_named() {
     let others = [
         json!({"scope": api, "name": "v1", "project_key": other}),
         json!({"scope": api, "name": "v1", "project_key": other, "wrapped": 7}),
-        json!({"scope": api, "name": "v1", "project_key": other, "wrapped": WRAPPED, "v": 2}),
         json!({"scope": api, "project_key": other, "wrapped": WRAPPED}),
     ];
     let mut volumes = Vec::new();
