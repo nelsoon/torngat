@@ -22,13 +22,16 @@
 //! the time to send it, each listener on its own. The network listener also limits refused
 //! requests per address ([`auth`]); the loopback one does not, so that it stays the operator's way
 //! in, and serves callers from a loopback address only. A request's body is not read before it is
-//! authenticated.
+//! authenticated. What a caller can make the server hold once it is authenticated is bounded by
+//! [`places`]: requests served at once, in total and for one principal, with some kept for the
+//! loopback listener.
 
 #![forbid(unsafe_code)]
 
 pub mod admin_keys;
 pub mod auth;
 mod backup;
+pub mod body_time;
 mod console;
 mod creates;
 mod crud;
@@ -38,6 +41,8 @@ mod images;
 mod join_tokens;
 mod members;
 mod networks;
+mod node_records;
+pub mod places;
 mod registrations;
 mod removals;
 mod renewal_tokens;
@@ -118,6 +123,8 @@ pub struct AppState {
     pub scheduler: torngat_seam::SchedulerStatusHandle,
     /// What kind of member serves it ([`Runs`]).
     pub runs: Runs,
+    /// The requests served at once, both listeners together ([`places`]).
+    pub places: places::Places,
 }
 
 /// What kind of member serves the API.
@@ -245,8 +252,7 @@ pub(crate) async fn serve_app<S>(
 where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
-    let limit = (listener == Listener::Network).then(auth::RefusalLimit::default);
-    let conns = Connections::new(app, MAX_CONNECTIONS, limit);
+    let conns = Connections::new(app, MAX_CONNECTIONS, listener);
     let mut incoming = Box::pin(incoming);
     let mut stop = std::pin::pin!(stop);
     let ended = loop {
@@ -286,27 +292,30 @@ fn client_key(chain: Option<&[tokio_rustls::rustls::pki_types::CertificateDer<'_
 }
 
 /// The connections of one listener, at most a number at once ([`MAX_CONNECTIONS`]), and its limit
-/// on refused requests if it has one.
+/// on refused requests if it has one (the network listener's).
 struct Connections {
     router: Router,
     open: Arc<Semaphore>,
+    listener: Listener,
     limit: Option<auth::RefusalLimit>,
     /// Whether they are to end once their request under way is answered.
     stopping: tokio::sync::watch::Sender<bool>,
 }
 
 impl Connections {
-    fn new(router: Router, max: usize, limit: Option<auth::RefusalLimit>) -> Self {
+    fn new(router: Router, max: usize, listener: Listener) -> Self {
         Self {
             router,
             open: Arc::new(Semaphore::new(max)),
-            limit,
+            listener,
+            limit: (listener == Listener::Network).then(auth::RefusalLimit::default),
             stopping: tokio::sync::watch::Sender::new(false),
         }
     }
 
     /// Serves HTTP/1.1 on `io` from `peer` in a task of its own, or closes it if too many are open.
-    /// Requests carry `key`, and with a limit, it and the peer's address, for [`auth`].
+    /// Requests carry `key`, the listener they came to, and with a limit, it and the peer's
+    /// address, for [`auth`].
     fn serve<IO>(&self, io: IO, peer: SocketAddr, key: ClientKey)
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -319,6 +328,7 @@ impl Connections {
             limit,
             source: auth::Source::of(peer.ip()),
         });
+        let listener = self.listener;
         // Told at each request: one is enough for the stop below.
         let asked = Arc::new(tokio::sync::Notify::new());
         let asks = asked.clone();
@@ -329,6 +339,7 @@ impl Connections {
                     req.extensions_mut().insert(l.clone());
                 }
                 req.extensions_mut().insert(key);
+                req.extensions_mut().insert(listener);
                 req
             },
         );
@@ -493,7 +504,7 @@ mod tests {
                 ws.on_upgrade(|mut s| async move { while let Some(Ok(_)) = s.recv().await {} })
             }),
         );
-        let conns = Connections::new(app, 1, None);
+        let conns = Connections::new(app, 1, Listener::Loopback);
         let mut ws = connect(&conns);
         ws.write_all(
             b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
@@ -527,7 +538,8 @@ mod tests {
 
     #[tokio::test]
     async fn connections_are_bounded_in_number() {
-        let conns = Connections::new(Router::new().route("/", get(|| async { "ok" })), 1, None);
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        let conns = Connections::new(app, 1, Listener::Loopback);
         let mut first = connect(&conns);
         // Over the bound: closed at once, unanswered.
         let mut second = connect(&conns);

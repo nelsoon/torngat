@@ -427,6 +427,7 @@ async fn a_listener_that_cannot_open_is_tried_again() {
         leader: torngat_members::leader::Leader::unnamed(store.clone()),
         current: torngat_members::leader::Current::new(store.clone()),
         runs: torngat_apiserver::Runs::NoServices,
+        places: torngat_apiserver::places::Places::default(),
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
     };
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
