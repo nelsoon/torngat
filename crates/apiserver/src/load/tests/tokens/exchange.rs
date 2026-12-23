@@ -2,7 +2,7 @@
 
 use torngat_api::session::ORGANIZATION_SESSIONS_FULL;
 use torngat_iam::{PersonOwner, SessionCount, StoredSession, Subject};
-use torngat_members::leader::{Current, Known, Leader};
+use torngat_members::leader::{Current, Leader};
 use torngat_pki::{SessionId, SessionToken};
 use torngat_store::{Leadership, NodeId, Prefix, Transaction, Versioned};
 
@@ -148,9 +148,8 @@ async fn a_provider_token_is_exchanged_for_a_session() {
     let text = v["token"].as_str().unwrap();
     let token = SessionToken::parse(text).unwrap();
     let rows = s.rows().await;
-    let [(key, stored)] = &rows[..] else {
-        panic!("{} rows", rows.len());
-    };
+    assert_eq!(rows.len(), 1);
+    let (key, stored) = &rows[0];
     assert_eq!(key.as_str(), key_of(token.id()));
     assert_eq!(v["session"]["id"], token.id().id());
     let owner = torngat_iam::Owner::Organization(s.e.acme);
@@ -315,6 +314,54 @@ async fn strangers_cannot_fill_the_administrators_places() {
     s.end().await;
 }
 
+/// Sessions that ended and fill the organization leave although nobody gets in with the exchange that
+/// finds them: somebody without a role on it is told to come again while they go, and then gets in. A
+/// session that still lets somebody in is not among them, though it is that person's oldest of eight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ended_sessions_do_not_keep_an_organization_full() {
+    let s = SignedIn::new().await;
+    let (long_ago, lasted) = (Duration::from_secs(3600), Duration::from_secs(600));
+    // Fifteen in each of the 256 parts, so that each try finds five, and sixty more.
+    let (mut parts, mut ended) = (std::collections::HashMap::new(), Vec::new());
+    for n in 0.. {
+        let one = s.made(&format!("p{n}"), long_ago, lasted);
+        let part = one.0.split('/').nth(4).unwrap().to_owned();
+        let there: &mut usize = parts.entry(part).or_default();
+        if *there < 15 || ended.len() >= 256 * 15 {
+            *there += 1;
+            ended.push(one);
+        }
+        if ended.len() == 3900 {
+            break;
+        }
+    }
+    let live: Vec<_> = (0..8)
+        .map(|_| s.made("ann", Duration::ZERO, lasted))
+        .collect();
+    ended.extend(live.clone());
+    s.write(ended).await;
+    s.set_count(3908).await;
+    let ann = s.token("ann");
+    let (status, head, v) = s.exchange(&ann).await;
+    assert_eq!(
+        (status.as_u16(), &head["retry-after"]),
+        (503, &"1".parse().unwrap()),
+        "{v}"
+    );
+    assert_eq!(s.exact().await, 3908 - 5 * 5, "five at each of five tries");
+    let there = s.rows().await;
+    let is_there = |(key, _): &(String, _)| there.iter().any(|(k, _)| k.as_str() == key);
+    assert!(live.iter().all(is_there));
+
+    let mut tries = 0;
+    while s.exchange(&ann).await.0 != 201 {
+        tries += 1;
+        assert!(tries < 10);
+    }
+    assert!(s.exact().await <= 3840);
+    s.end().await;
+}
+
 /// Every predefined role on an organization reads it, which is what the exchange takes for a role there.
 #[test]
 fn every_role_on_an_organization_reads_it() {
@@ -341,8 +388,10 @@ async fn exchanges_at_once_keep_the_count_exact() {
     for (status, head, v) in futures_util::future::join_all(asked).await {
         match status.as_u16() {
             201 => made += 1,
-            503 => assert_eq!(head["retry-after"], "1"),
-            _ => panic!("{status}: {v}"),
+            other => {
+                assert_eq!(other, 503, "{v}");
+                assert_eq!(head["retry-after"], "1");
+            }
         }
     }
     assert!(made >= 1);
@@ -414,7 +463,8 @@ impl SignedIn {
 }
 
 /// V10: what stops a sign-in between the exchange's checks and its commit wins, and no session is made:
-/// the provider stopped, or everybody signed out.
+/// the provider stopped, or everybody signed out. Its record alone is enough for that: every writer of
+/// one moves the organization's state key too, and the exchange does not lean on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_during_an_exchange_wins() {
     let mut s = SignedIn::new().await;
@@ -422,16 +472,23 @@ async fn a_stop_during_an_exchange_wins() {
     let held = s.held_after_reading();
     let ann = s.token("ann");
     let later = json!("2100-01-01T00:00:00Z");
-    for (n, (field, value, off, why)) in [
+    let stops = [
         ("disabled", json!(true), json!(false), json!(null)),
         ("tokens_not_before", later, json!(null), json!("SIGNED_OUT")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    let stops = stops
+        .into_iter()
+        .flat_map(|stop| [(stop.clone(), true), (stop, false)]);
+    for (n, ((field, value, off, why), alone)) in stops.enumerate() {
         let stop = async {
             held.until_entered(2 * n + 1).await;
-            s.change(|r| r["spec"][field] = value).await;
+            if alone {
+                let mut record = s.record(&org(), IDP);
+                record["spec"][field] = value;
+                s.e.put(IDP_KEY, record).await;
+            } else {
+                s.change(|r| r["spec"][field] = value).await;
+            }
             // This read, and that of the next try.
             held.go.add_permits(2);
         };
@@ -500,7 +557,7 @@ async fn one_organization_s_exchanges_leave_places_to_others() {
         held.until_entered(4).await;
         let (status, head, v) = s.exchange(&s.token("ann")).await;
         assert_eq!(
-            (status.as_u16(), &*head["retry-after"].to_str().unwrap()),
+            (status.as_u16(), head["retry-after"].to_str().unwrap()),
             (503, "1")
         );
         assert_eq!(
@@ -550,7 +607,8 @@ async fn bad_signatures_keep_nobody_out_of_the_exchange() {
         .unwrap();
     let forged = format!("{signed}.{signature}");
     let bad = futures_util::future::join_all((0..2 * AT_ONCE).map(|_| s.exchange(&forged)));
-    let (bad, good) = tokio::join!(bad, s.exchange(&s.token("carl")));
+    let carl = s.token("carl");
+    let (bad, good) = tokio::join!(bad, s.exchange(&carl));
     assert!(bad.iter().all(|(status, ..)| *status == 401));
     assert_eq!(good.0, 201, "{}", good.2);
     for body in &bodies {
@@ -585,21 +643,19 @@ async fn off_the_leader_a_bearer_is_told_to_come_again() {
         }
     }
     let s = SignedIn::new().await;
-    let known = |api| {
-        move |id| {
-            Some(Known {
-                id,
-                node: None,
-                control: None,
-                api,
-                join: None,
-            })
-        }
-    };
-    let api = "192.0.2.7:8443".parse().unwrap();
-    for (sees, api) in [(Some(2), Some(api)), (Some(2), None), (None, None)] {
+    let peer = (
+        Name::new("other").unwrap(),
+        "192.0.2.7:7000".parse().unwrap(),
+    );
+    for (sees, peer) in [(Some(2), Some(peer)), (Some(2), None), (None, None)] {
         let mut st = s.e.st.clone();
-        st.leader = Leader::new(Sees(sees), Arc::new(known(api)));
+        st.leader = Leader::new(
+            Sees(sees),
+            Arc::new({
+                let peer = peer.clone();
+                move |_| peer.clone()
+            }),
+        );
         st.current = Current::new(Sees(sees));
         assert!(st.current.read_from(Arc::new(Applied)));
         let app = crate::customers_router(st, s.keys.clone());
@@ -614,7 +670,7 @@ async fn off_the_leader_a_bearer_is_told_to_come_again() {
         for token in [&*s.token("ann"), "x"] {
             for _ in 0..crate::auth::MAX_REFUSALS + 1 {
                 let told = send(exchange(token)).await;
-                assert_eq!(told.status(), 503, "{sees:?} {api:?}");
+                assert_eq!(told.status(), 503, "{sees:?} {peer:?}");
                 assert_eq!(told.headers()["retry-after"], "1");
                 assert!(told.headers().get("location").is_none());
             }
@@ -676,10 +732,8 @@ async fn a_session_secret_never_reaches_the_log_or_an_error() {
     let refused = s.exchange(&text).await.2.to_string();
     let all = lines().join("\n") + &refused;
     let id = v["session"]["id"].as_str().unwrap();
-    let line = lines()
-        .into_iter()
-        .find(|l| l.contains("a session was made"));
-    let line = line.unwrap_or_else(|| panic!("{all}"));
+    let mut lines = lines().into_iter();
+    let line = lines.find(|l| l.contains("a session was made")).unwrap();
     assert!(line.contains(id) && line.contains("ann") && line.contains("client=cli"));
     let secret = text.rsplit('.').next().unwrap();
     let hash = SessionToken::parse(&text).unwrap().secret_sha256();
@@ -731,7 +785,9 @@ fn every_writer_of_a_session_writes_the_count() {
         assert!(path.ends_with(known), "{path:?}");
     }
     let source = include_str!("../../../auth/exchange.rs");
-    let writes = source.matches("Transaction::new(").count();
-    assert_eq!((writes, source.matches("count_as(by.org").count()), (2, 2));
-    assert_eq!(source.matches("transact(txn)").count(), 2);
+    let count = |what| source.matches(what).count();
+    assert_eq!((count("Transaction::new("), count(".transact(")), (1, 1));
+    let commit = source.split("async fn commit(").nth(1).unwrap();
+    let commit = commit.split("async fn ").next().unwrap();
+    assert!(commit.contains("Transaction::new(") && commit.contains("key: count_key,"));
 }

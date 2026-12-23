@@ -119,8 +119,7 @@ const KNOWN: &[&str] = &[
     // A new session, by somebody who needs no permission, and the count of an organization's
     // sessions: on conditions of their own, the provider's record and the organization's state as the
     // token was checked against (`a_stop_during_an_exchange_wins`).
-    "auth/exchange.rs count_again: transact",
-    "auth/exchange.rs once: transact",
+    "auth/exchange.rs commit: transact",
     // A node's removal, begun by a proved write (`remove_node`): its end, in the controller program,
     // and the mark taken back when that fails (`undecommission`).
     "platform/nodes.rs finish_removal: clone",

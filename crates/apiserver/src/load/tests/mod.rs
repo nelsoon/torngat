@@ -138,7 +138,7 @@ impl Evaluator for As {
 /// The record of the provider `idp` of `of`.
 fn provider(of: &Scope, uid: Uuid) -> Value {
     json!({
-        "metadata": {"name": "idp", "scope": of, "uid": uid},
+        "metadata": {"name": "idp", "scope": of, "uid": uid, "generation": 1},
         "spec": {"issuer": "https://idp.example", "audiences": ["torngat"], "disabled": false},
     })
 }

@@ -154,8 +154,6 @@ struct Found {
     /// The revision of the provider's record.
     record: Option<u64>,
     count: Option<Versioned>,
-    /// The person's sessions.
-    own: Rows,
 }
 
 impl Exchange {
@@ -211,7 +209,7 @@ impl Exchange {
         let holder = Holder::person(by.person.provider_uid, by.person.subject.as_str());
         let (part, rest) = holder.parts();
         let own = sessions_under(by.org, &[part, rest])?;
-        let found = self.read(&by, own.clone()).await?;
+        let (found, own_rows) = self.read(&by, own.clone()).await?;
         let here = (found.state.as_ref()).is_some_and(|v| is_here(&by, v));
         if !here || found.record != by.record.revision {
             // Who the token names, by the records as they are: refused when it is nobody now.
@@ -239,26 +237,37 @@ impl Exchange {
         })?;
         let id = token.id();
 
-        let mut removed = no_longer_kept(&by, found.own, now);
+        let (mut ended, oldest) = no_longer_kept(&by, own_rows, now);
         // Read after the count: a session removed since is not in it or moved the count, and the
         // write then fails. The part is one in 256, by what is random in the new session's name.
         let part = sessions_under(by.org, &[&id.id()[..2]])?;
         let others = self.gate.state.seam.list(&part, None, LOOKED_AT).await;
         let others = others.map_err(|e| unread(by.org, e))?.into_iter();
-        let ended = others
+        let over = others
             .filter(|(key, v)| !key.has_prefix(&own) && is_over(&by, key, v, now))
             .map(|(key, _)| key);
-        removed.extend(ended.take(REMOVED));
+        ended.extend(over.take(REMOVED));
 
-        let Some(kept) = count.checked_sub(removed.len() as u32) else {
+        let going = (ended.len() + oldest.len()) as u32;
+        let Some(kept) = count.checked_sub(going) else {
             // It says fewer than there are.
             self.count_again(&by, &found).await?;
             return Ok(None);
         };
-        if kept >= MAX_SESSIONS {
-            return Err(ApiError::SessionsFull);
-        }
-        if kept >= MAX_SESSIONS - KEPT_FOR_ROLES && !self.has_a_role(caller, &by, &found).await? {
+        let full = kept >= MAX_SESSIONS
+            || kept >= MAX_SESSIONS - KEPT_FOR_ROLES
+                && match self.has_a_role(caller, &by, &found).await? {
+                    Some(has) => !has,
+                    None => return Ok(None),
+                };
+        if full {
+            if ended.is_empty() {
+                return Err(ApiError::SessionsFull);
+            }
+            // Those that ended go although nobody gets in yet: they would fill it for good. None that
+            // still lets somebody in does.
+            let left = count - ended.len() as u32;
+            self.commit(&by, &found, left, None, ended).await?;
             return Ok(None);
         }
 
@@ -266,26 +275,48 @@ impl Exchange {
         let key = store_key(keyspace, &path)?;
         let value = session.encode()?;
         let value = value.ok_or_else(|| ApiError::Internal("a session is too long".into()))?;
-        let mut operations = vec![
-            Operation::Put {
-                key: key.clone(),
-                value,
-            },
-            count_as(by.org, SessionCount(kept + 1))?,
+        ended.extend(oldest);
+        let new = Some((key, value));
+        let made = self.commit(&by, &found, kept + 1, new, ended).await?;
+        Ok(made.then_some((token, session)))
+    }
+
+    /// The one write of sessions: `new` is there, those of `removed` are not, and the organization
+    /// has `count`, all at once, while all is as `found`. `false`: it is not, and nothing is written.
+    async fn commit(
+        &self,
+        by: &SignedInNow<'_>,
+        found: &Found,
+        count: u32,
+        new: Option<(Key, Vec<u8>)>,
+        removed: Vec<Key>,
+    ) -> Result<bool, ApiError> {
+        let revision = |v: &Option<Versioned>| v.as_ref().map(|v| v.revision);
+        let count_key = count_key(by.org)?;
+        let mut conditions = vec![
+            at(state_key(&organization(by.org))?, revision(&found.state)),
+            at(by.record.key.clone(), found.record),
+            at(count_key.clone(), revision(&found.count)),
         ];
+        let mut operations = vec![Operation::Put {
+            key: count_key,
+            value: SessionCount(count).encode()?,
+        }];
+        if let Some((key, value)) = new {
+            conditions.push(Condition::Absent { key: key.clone() });
+            operations.push(Operation::Put { key, value });
+        }
         operations.extend(removed.into_iter().map(|key| Operation::Delete { key }));
-        let mut conditions = vec![Condition::Absent { key }];
-        conditions.extend(as_read(&by, &found)?);
-        conditions.push(at(by.record.key.clone(), found.record));
         let txn = Transaction::new(conditions, operations);
         match self.gate.state.seam.transact(txn).await {
-            Ok(_) => Ok(Some((token, session))),
-            Err(StoreError::ConditionFailed { .. }) => Ok(None),
+            Ok(_) => Ok(true),
+            Err(StoreError::ConditionFailed { .. }) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
 
-    async fn read(&self, by: &SignedInNow<'_>, own: Prefix) -> Result<Found, ApiError> {
+    /// What a try goes by, and what is under `own`, the person's sessions.
+    async fn read(&self, by: &SignedInNow<'_>, own: Prefix) -> Result<(Found, Rows), ApiError> {
         let of = organization(by.org);
         let keys = vec![state_key(&of)?, by.record.key.clone(), count_key(by.org)?];
         let set = ReadSet::new(keys, vec![own])?;
@@ -294,33 +325,33 @@ impl Exchange {
         let read = read.map_err(|e| unread(by.org, e))?;
         let mut values = read.keys.into_iter();
         let mut next = || values.next().flatten();
-        Ok(Found {
+        let found = Found {
             state: next(),
             record: next().map(|v| v.revision),
             count: next(),
-            own: read.prefixes.into_iter().next().unwrap_or_default(),
-        })
+        };
+        let own = read.prefixes.into_iter().next().unwrap_or_default();
+        Ok((found, own))
     }
 
     /// Whether the person has a role on the organization itself: one that reads it, as every
-    /// predefined one does. `false`: the organization changed since `found`. Refused, as full, when
-    /// they have none.
+    /// predefined one does. `None`: the organization changed since `found`.
     async fn has_a_role(
         &self,
         caller: &Caller,
         by: &SignedInNow<'_>,
         found: &Found,
-    ) -> Result<bool, ApiError> {
+    ) -> Result<Option<bool>, ApiError> {
         let (state, evaluator) = (&self.gate.state, &self.gate.evaluator);
         let on = On::Node(organization(by.org));
         let reads = Permission::TenancyOrganizationsGet;
         match decide(state, evaluator, caller, reads, &on, true).await {
             Ok(Some(decided)) => {
                 let now = decided.nodes.first().and_then(|n| n.stamp.revision);
-                Ok(now == found.state.as_ref().map(|v| v.revision))
+                Ok((now == found.state.as_ref().map(|v| v.revision)).then_some(true))
             }
-            Ok(None) => Ok(false),
-            Err(ApiError::PermissionDenied { .. }) => Err(ApiError::SessionsFull),
+            Ok(None) => Ok(None),
+            Err(ApiError::PermissionDenied { .. }) => Ok(Some(false)),
             Err(e) => Err(e),
         }
     }
@@ -344,12 +375,8 @@ impl Exchange {
                 None => break,
             }
         }
-        let made = vec![count_as(by.org, SessionCount(sessions))?];
-        let txn = Transaction::new(as_read(by, found)?, made);
-        match self.gate.state.seam.transact(txn).await {
-            Ok(_) | Err(StoreError::ConditionFailed { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        let made = self.commit(by, found, sessions, None, Vec::new());
+        made.await.map(|_| ())
     }
 
     fn answer(
@@ -389,18 +416,17 @@ fn is_here(by: &SignedInNow<'_>, v: &Versioned) -> bool {
 
 /// The sessions of `org` whose holder begins with `below`: all, one part in 256, one person's.
 fn sessions_under(org: &Name, below: &[&str]) -> Result<Prefix, ApiError> {
-    let path = [&["orgs", org.as_str(), "sessions"], below].concat();
-    Prefix::new("iam", path).map_err(|e| ApiError::Internal(e.to_string()))
+    let below = below.iter().copied();
+    let all = Prefix::new(
+        "iam",
+        ["orgs", org.as_str(), "sessions"].into_iter().chain(below),
+    );
+    all.map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 fn count_key(org: &Name) -> Result<Key, ApiError> {
     let (keyspace, path) = session_count_path(org);
     store_key(keyspace, &path)
-}
-
-fn count_as(org: &Name, count: SessionCount) -> Result<Operation, ApiError> {
-    let (key, value) = (count_key(org)?, count.encode()?);
-    Ok(Operation::Put { key, value })
 }
 
 /// That `key` is as it was read.
@@ -409,16 +435,6 @@ fn at(key: Key, revision: Option<u64>) -> Condition {
         Some(revision) => Condition::Revision { key, revision },
         None => Condition::Absent { key },
     }
-}
-
-/// That the organization and its count are as `found`.
-fn as_read(by: &SignedInNow<'_>, found: &Found) -> Result<Vec<Condition>, ApiError> {
-    let revision = |v: &Option<Versioned>| v.as_ref().map(|v| v.revision);
-    let state = state_key(&organization(by.org))?;
-    Ok(vec![
-        at(state, revision(&found.state)),
-        at(count_key(by.org)?, revision(&found.count)),
-    ])
 }
 
 /// The session stored at `key`; `None`: one that the gate lets nobody in with.
@@ -434,8 +450,8 @@ fn is_over(by: &SignedInNow<'_>, key: &Key, v: &Versioned, now: OffsetDateTime) 
 }
 
 /// Of the person's own sessions, those to remove for one more: those that are over, and the oldest
-/// ones past [`MAX_SESSIONS_PER_PERSON`]. No more than that many: there never are.
-fn no_longer_kept(by: &SignedInNow<'_>, own: Rows, now: OffsetDateTime) -> Vec<Key> {
+/// others past [`MAX_SESSIONS_PER_PERSON`]. No more than that many in all: there never are.
+fn no_longer_kept(by: &SignedInNow<'_>, own: Rows, now: OffsetDateTime) -> (Vec<Key>, Vec<Key>) {
     // `None`, for one that is over, comes first.
     let mut own: Vec<_> = own
         .into_iter()
@@ -448,8 +464,11 @@ fn no_longer_kept(by: &SignedInNow<'_>, own: Rows, now: OffsetDateTime) -> Vec<K
     let over = own.iter().filter(|(made, _)| made.is_none()).count();
     let past = (own.len() + 1).saturating_sub(MAX_SESSIONS_PER_PERSON);
     let keys = own.into_iter().map(|(_, key)| key);
-    keys.take(over.max(past).min(MAX_SESSIONS_PER_PERSON))
-        .collect()
+    let mut ended: Vec<_> = keys
+        .take(over.max(past).min(MAX_SESSIONS_PER_PERSON))
+        .collect();
+    let oldest = ended.split_off(over.min(ended.len()));
+    (ended, oldest)
 }
 
 /// The sessions of `org` were not read: nothing was done. Logged at most once every few seconds.

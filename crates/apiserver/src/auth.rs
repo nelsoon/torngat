@@ -2499,11 +2499,12 @@ mod tests {
                     // What asks for no permission has nothing for an evaluator to refuse.
                     if r.access == Access::AnyCaller {
                         assert_eq!(answer.0.status(), StatusCode::OK, "{r:?}");
-                    } else if let Access::SignedIn { scope } = r.access {
-                        // There is no organization `org`, and no role `role`.
-                        let one = scope.is_some() || r.path.ends_with("/{role}");
-                        let want = if one { 404 } else { 200 };
-                        assert_eq!(answer.0.status(), want, "{r:?}");
+                    } else if matches!(r.access, Access::SignedIn { .. }) {
+                        // There is no organization `org`.
+                        assert_eq!(answer.0.status(), StatusCode::NOT_FOUND, "{r:?}");
+                    } else if r.access == Access::Exchange {
+                        // An administrator's key needs no session.
+                        assert_eq!(answer.0.status(), StatusCode::BAD_REQUEST, "{r:?}");
                     } else {
                         assert_refused(evaluator, &answer, &format!("{r:?}"));
                     }
@@ -2823,6 +2824,7 @@ mod tests {
             let caller = Caller {
                 principal: crate::testing::principal(),
                 checked,
+                vouched: None,
             };
             let (read, on) = (Permission::TenancyOrganizationsGet, On::Node(acme()));
             let decided = authorize(&gate, caller, again, Some(read), &on, None).await?;
@@ -2843,6 +2845,7 @@ mod tests {
                     key: admin_keys_key().unwrap(),
                     revision: None,
                 }),
+                vouched: None,
             };
             let checks = std::cell::Cell::new(1);
             let again = || {
