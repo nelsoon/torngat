@@ -171,7 +171,7 @@ fn the_most_freezes_fit_one_put() {
 /// the node and the kind; the rest of the comparison goes.
 #[test]
 fn freezes_too_large_to_send_are_an_error_that_names_the_node() {
-    use crate::sync_plan::{Declared, Wanted, plan};
+    use crate::sync_plan::{Change, Declared, Wanted, plan};
     use torngat_proto::v1::Kind as PKind;
     let json = longest(torngat_seam::holds::MAX_FREEZES + 500);
     assert!(json.len() > torngat_proto::sync::MAX_OBJECT_BYTES);
@@ -187,8 +187,10 @@ fn freezes_too_large_to_send_are_an_error_that_names_the_node() {
         ),
     ]);
     let plan = plan(&wanted, &[], &Declared::all_kinds(false), 9).unwrap();
-    let sent: Vec<_> = plan.messages.iter().map(|m| m.key().0).collect();
-    assert_eq!(sent, [PKind::Instance]);
+    let [Change::Put { kind, .. }] = &plan.messages[..] else {
+        panic!("{} messages", plan.messages.len());
+    };
+    assert_eq!(*kind, PKind::Instance);
     let lines = logged(|| log_faults(&n("n1"), &plan.faults, &Counters::default()));
     assert!(lines.contains("ERROR"), "{lines}");
     for part in ["node=n1", "kind=Holds", "TooLarge"] {
