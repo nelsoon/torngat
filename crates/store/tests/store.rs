@@ -2176,7 +2176,8 @@ async fn callers_of_a_cached_value_share_a_failed_read() {
     let s = base.clone().with_timeouts(bound, bound);
     base.initialize(members(&[1])).await.unwrap();
     wait_leader(&[&base], None).await;
-    base.put(key("setting"), b"one".to_vec(), Precondition::None)
+    let one = base
+        .put(key("setting"), b"one".to_vec(), Precondition::None)
         .await
         .unwrap();
     let cached = Arc::new(Cached::with_max_age(key("setting"), Duration::ZERO));
@@ -2186,13 +2187,23 @@ async fn callers_of_a_cached_value_share_a_failed_read() {
         Some(b"one".to_vec())
     );
     // A write committed but not applied: every read waits for it, up to its bound.
-    let stall = Duration::from_secs(4);
-    s.stall_apply_until(tokio::time::Instant::now() + stall)
+    s.stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(8))
         .unwrap();
     let r = s
         .put(key("setting"), b"two".to_vec(), Precondition::None)
         .await;
     assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    // On a loaded disk the write may give up before it is committed (#139): a read made then is
+    // right to answer "one".
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let two = loop {
+        let index = base.read_index().await.unwrap().index();
+        if index > one {
+            break index;
+        }
+        assert!(Instant::now() < deadline, "the write was never committed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     let started = Instant::now();
     let calls: Vec<_> = (0..50)
         .map(|_| {
@@ -2206,7 +2217,7 @@ async fn callers_of_a_cached_value_share_a_failed_read() {
     }
     let took = started.elapsed();
     assert!(took < 3 * bound + Duration::from_millis(500), "{took:?}");
-    tokio::time::sleep(stall).await;
+    applied(&base, two).await;
     assert_eq!(
         *cached.get(&base, decode).await.unwrap(),
         Some(b"two".to_vec())

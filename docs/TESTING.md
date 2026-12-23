@@ -58,6 +58,13 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   (`a_cut_off_leader_is_not_confirmed`).
 - A bound shorter than the store's, given to a store handle to make a step time out, applies to
   that handle only: the test's own writes and reads go through a handle with the store's bounds.
+- A write that answered `Unavailable` may not be committed yet, and a read made then may answer the
+  old value: a test that needs it committed and not applied waits until a read index is past it,
+  with a deadline (`callers_of_a_cached_value_share_a_failed_read`).
+- A member's entry reaches a follower after the leader answered: a test that asks a follower about
+  it waits until that follower has applied it.
+- A test that waits for a point another future is to reach also ends when that future ends first,
+  and says with what (`make_with` in `crates/apiserver/src/storage/type_tests.rs`).
 - A test that something stops at a point waits until that point is reached, with a deadline, and
   only then watches for a fixed time that it goes no further
   (`the_boot_image_s_install_halts_at_the_stop_asked` in `crates/agent/src/stage/system.rs`): one
