@@ -31,8 +31,9 @@ async fn call(app: &Router, method: &Method, uri: &str, key: bool) -> (StatusCod
 }
 
 /// Every route, asked of the router of each side: a route of the other side is answered as a path
-/// that does not exist, after the caller's key was checked; one of its own is known, as it is to the
-/// router of both sides.
+/// that does not exist, once the caller's key was checked. A side knows its own, as the router of
+/// both does: a method that no route takes is refused as such there. (A route's own answer can not
+/// say it: a missing object is answered as an unknown path is.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_side_answers_the_other_s_routes_as_unknown_paths() {
     let dir = TempDir::new().unwrap();
@@ -46,12 +47,18 @@ async fn a_side_answers_the_other_s_routes_as_unknown_paths() {
     let mut seen = [0, 0];
     for r in routes::table().routes() {
         let (method, uri) = (r.verb.method(), r.path.replace(['{', '}'], ""));
-        assert_ne!(call(&both, &method, &uri, true).await, unknown, "{r:?}");
+        let known = call(&both, &Method::TRACE, &uri, true).await;
+        assert_eq!(known.0, StatusCode::METHOD_NOT_ALLOWED, "{r:?}");
         for (i, (side, app)) in apps.iter().enumerate() {
-            let mine = r.sides().contains(side);
-            seen[i] += usize::from(mine);
-            let answer = call(app, &method, &uri, true).await;
-            assert_eq!(answer != unknown, mine, "{side:?} {r:?}: {answer:?}");
+            let probe = call(app, &Method::TRACE, &uri, true).await;
+            if r.sides().contains(side) {
+                seen[i] += 1;
+                assert_eq!(probe, known, "{side:?} {r:?}");
+            } else {
+                assert_eq!(probe, unknown, "{side:?} {r:?}");
+                let answer = call(app, &method, &uri, true).await;
+                assert_eq!(answer, unknown, "{side:?} {r:?}");
+            }
             let (status, _) = call(app, &method, &uri, false).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{side:?} {r:?}");
         }
