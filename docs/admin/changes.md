@@ -164,6 +164,13 @@ a project made later under the same name never gets the key of an earlier one. K
   move to another name: see [After an update](organizations.md#after-an-update).
 - Nothing can be deleted yet, and there are no folders yet.
 
+## An organization's identity providers can be recorded
+
+- The API records the OpenID Connect providers of an organization, at `/v1/orgs/{org}/identityProviders`.
+  **Nobody can sign in with one yet**: the administrator's key is still the only way in.
+- An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
+  one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
+
 ## The log names the administrator key that changed a node
 
 - These log lines of the API say which administrator key made the change, `by_name=`, the key's name in

@@ -1,6 +1,6 @@
 //! What the gate reads for a decision, and what it decides from it: with users that no provider
 //! vouches for yet, and role bindings and providers written into the store by hand (no route writes
-//! them yet).
+//! a role binding yet).
 #![allow(clippy::unwrap_used)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,12 +13,17 @@ use torngat_iam::{Evaluator, Outcome, Permission, Principal, Roles, Undecided, U
 use torngat_members::leader::{Answer, ReadIndexed};
 use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
 use tower::ServiceExt as _;
+use uuid::Uuid;
 
 use super::*;
 use crate::{AppState, testing};
 
 const IDP: Uuid = Uuid::from_u128(7);
 const PLATFORM_IDP: Uuid = Uuid::from_u128(8);
+const PROVIDERS: &str = "/v1/orgs/acme/identityProviders";
+const PROVIDER: &str = "/v1/orgs/acme/identityProviders/idp";
+const NEW_PROVIDER: &str = "/v1/orgs/acme/identityProviders?identity_provider_id=new";
+const IDP_KEY: &str = "iam/orgs/acme/providers/idp";
 
 /// Decides by the roles, and takes the caller, whoever it is, for a user.
 #[derive(Debug, Clone)]
@@ -66,6 +71,14 @@ impl Evaluator for As {
     }
 }
 
+/// The record of the provider `idp` of `of`.
+fn provider(of: &Scope, uid: Uuid) -> Value {
+    json!({
+        "metadata": {"name": "idp", "scope": of, "uid": uid},
+        "spec": {"issuer": "https://idp.example", "audiences": ["torngat"]},
+    })
+}
+
 fn org() -> Scope {
     Scope::Organization {
         org: Name::new("acme").unwrap(),
@@ -102,14 +115,10 @@ impl Env {
             _dir: dir,
         };
         e.put("iam/platform/state", json!({"v": 1})).await;
-        e.put(
-            "iam/orgs/acme/providers/idp",
-            json!({"metadata": {"uid": IDP}, "spec": {"disabled": false}}),
-        )
-        .await;
+        e.put(IDP_KEY, provider(&org(), IDP)).await;
         e.put(
             "iam/platform/providers/idp",
-            json!({"metadata": {"uid": PLATFORM_IDP}, "spec": {"disabled": false}}),
+            provider(&Scope::Platform, PLATFORM_IDP),
         )
         .await;
         e
@@ -218,7 +227,10 @@ async fn the_stored_roles_decide() {
     let e = Env::new().await;
     e.grant(&web(), "viewer", "vera").await;
     let editor = e.grant(&org(), "editor", "eddy").await;
+    e.grant(&org(), "auditor", "audrey").await;
+    e.grant(&org(), "admin", "ada").await;
     let (vera, eddy, nobody) = (e.user("vera"), e.user("eddy"), e.user("nobody"));
+    let (audrey, ada) = (e.user("audrey"), e.user("ada"));
     for (who, method, uri, want) in [
         (&nobody, "GET", NETWORKS, S::FORBIDDEN),
         (&vera, "GET", NETWORKS, S::OK),
@@ -228,6 +240,17 @@ async fn the_stored_roles_decide() {
         (&eddy, "GET", "/v1/orgs/acme", S::OK),
         (&eddy, "POST", NEW_NETWORK, S::OK),
         (&eddy, "GET", "/v1/platform/nodes", S::FORBIDDEN),
+        (&eddy, "GET", PROVIDERS, S::FORBIDDEN),
+        (&audrey, "GET", PROVIDERS, S::OK),
+        (&audrey, "GET", PROVIDER, S::OK),
+        (&audrey, "POST", NEW_PROVIDER, S::FORBIDDEN),
+        (&audrey, "PATCH", PROVIDER, S::FORBIDDEN),
+        (&audrey, "DELETE", PROVIDER, S::FORBIDDEN),
+        (&ada, "GET", PROVIDER, S::OK),
+        // Allowed, then refused by the route: the body is a network, the provider is not disabled.
+        (&ada, "POST", NEW_PROVIDER, S::BAD_REQUEST),
+        (&ada, "PATCH", PROVIDER, S::BAD_REQUEST),
+        (&ada, "DELETE", PROVIDER, S::BAD_REQUEST),
     ] {
         let got = e.status(who.clone(), method, uri).await;
         assert_eq!(got, want, "{} {method} {uri}", who.0.id);
@@ -410,8 +433,15 @@ async fn a_state_that_cannot_be_read_refuses() {
         p["metadata"]["uid"] = json!(Uuid::now_v7());
         p
     };
-    let provider = json!({"metadata": {"uid": IDP}, "spec": {}});
-    let nil = json!({"metadata": {"uid": Uuid::nil()}, "spec": {"disabled": false}});
+    let changed = |at: &str, to: Value| {
+        let mut p = provider(&org(), IDP);
+        *p.pointer_mut(at).unwrap() = to;
+        Some(p)
+    };
+    let nil = changed("/metadata/uid", json!(Uuid::nil()));
+    let other_s = changed("/metadata/name", json!("other"));
+    let platform_s = Some(provider(&Scope::Platform, IDP));
+    let no_provider_s = changed("/spec/issuer", json!("http://idp.example"));
     for (key, value, uri, key_too) in [
         (org_state.as_str(), Some(json!({"v": 9})), acme, true),
         (org_state.as_str(), Some(json!({"v": 9})), web, true),
@@ -420,8 +450,11 @@ async fn a_state_that_cannot_be_read_refuses() {
         (web_record.as_str(), Some(in_folder), web, false),
         (web_record.as_str(), Some(of_another), web, false),
         (web_record.as_str(), None, web, false),
-        ("iam/orgs/acme/providers/idp", Some(provider), web, false),
-        ("iam/orgs/acme/providers/other", Some(nil), acme, false),
+        (IDP_KEY, Some(json!({"spec": {}})), web, false),
+        (IDP_KEY, nil, acme, false),
+        (IDP_KEY, other_s, acme, false),
+        (IDP_KEY, platform_s, acme, false),
+        (IDP_KEY, no_provider_s, web, false),
         (
             "iam/platform/state",
             Some(json!({"v": 2})),
@@ -496,11 +529,14 @@ async fn a_read_over_its_bound_refuses() {
 /// so no tenant can make its own calls, or another's, fail by what it stores.
 #[test]
 fn the_load_s_worst_case_fits_its_bound() {
-    // A state key and its key. A project's record, its 64 labels at their longest. A provider's
-    // record, four of them at most by their type (#557).
+    use torngat_api::identity::{
+        MAX_AUDIENCES, MAX_CA_LEN, MAX_PROVIDER_TEXT_LEN, MAX_PROVIDERS_PER_ORGANIZATION,
+        MAX_SCOPES,
+    };
+    use torngat_api::meta::{MAX_LABEL_KEY_LEN, MAX_LABEL_VALUE_LEN, MAX_LABELS};
+    // A state key and its key. A project's record, its 64 labels at their longest.
     const STATE: usize = 512;
     const RECORD: usize = 32 << 10;
-    const PROVIDERS: usize = 4 * (4 << 10);
     let long = "n".repeat(torngat_api::name::MAX_NAME_LEN);
     let on = Scope::Project {
         org: Name::new(&long).unwrap(),
@@ -520,7 +556,51 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert_eq!((nodes, plan.prefixes.len()), (2, 3));
     let rows = torngat_api::iam::MAX_ROLE_BINDINGS_PER_NODE;
     assert!(rows <= MAX_SET_ROWS);
-    let worst = nodes * (STATE + rows * row) + RECORD + PROVIDERS;
+    // The largest record that a provider can have: each text as long as it may be, of characters
+    // that JSON writes as two where the type allows one.
+    let quoted = |i: usize, max: usize| format!("{i:03}{}", "\"".repeat(max - 3));
+    let several =
+        |n: usize| -> Vec<_> { (0..n).map(|i| quoted(i, MAX_PROVIDER_TEXT_LEN)).collect() };
+    let (begin, end) = (
+        "-----BEGIN CERTIFICATE-----",
+        "MAA=-----END CERTIFICATE-----",
+    );
+    let ca = "\n".repeat(MAX_CA_LEN - begin.len() - end.len());
+    let issuer = "https://idp.example/";
+    let plain = "s".repeat(MAX_PROVIDER_TEXT_LEN - 3);
+    let label = |i: usize| {
+        let key = format!("{i:03}{}", "k".repeat(MAX_LABEL_KEY_LEN - 3));
+        (key, json!(quoted(i, MAX_LABEL_VALUE_LEN)))
+    };
+    let labels: serde_json::Map<_, _> = (0..MAX_LABELS).map(label).collect();
+    let of = Scope::Organization {
+        org: Name::new(&long).unwrap(),
+    };
+    let time = "2026-12-14T10:00:00.123456789Z";
+    let largest = json!({
+        "metadata": {
+            "name": long, "scope": of, "uid": id, "labels": labels, "generation": u64::MAX,
+            "create_time": time, "update_time": time,
+        },
+        "spec": {
+            "issuer": format!("{issuer}{}", "i".repeat(MAX_PROVIDER_TEXT_LEN - issuer.len())),
+            "audiences": several(MAX_AUDIENCES), "subject_claim": "oid",
+            "algorithms": ["ES256", "RS256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
+            "groups_claim": quoted(0, MAX_PROVIDER_TEXT_LEN), "groups_are_names": false,
+            "ca": format!("{begin}{ca}{end}"), "max_token_age_seconds": 86_400,
+            "tokens_not_before": time, "disabled": false, "keys_generation": u64::MAX,
+            "scopes": (0..MAX_SCOPES).map(|i| format!("{i:03}{plain}")).collect::<Vec<_>>(),
+        },
+        "status": {"keys_generation": u64::MAX - 1, "keys_time": time},
+    });
+    // It is one that a request can record, as it is stored.
+    let read = whole_record(&of, &long, largest.to_string().as_bytes()).unwrap();
+    read.metadata.validate().unwrap();
+    let stored = serde_json::to_string(&read).unwrap().len();
+    assert!(stored > 2 * (MAX_CA_LEN - 100), "{stored}");
+    let provider = format!("iam/orgs/{long}/providers/{long}").len() + stored;
+    let providers = MAX_PROVIDERS_PER_ORGANIZATION * provider;
+    let worst = nodes * (STATE + rows * row) + RECORD + providers;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
 }
 
@@ -794,7 +874,7 @@ async fn a_stranger_is_not_told_what_cannot_be_read() {
     };
     in_folder["spec"]["parent"] = json!("eng");
     for (key, value) in [
-        ("iam/orgs/acme/providers/idp", json!([])),
+        (IDP_KEY, json!([])),
         (record.as_str(), in_folder),
         (record.as_str(), json!([])),
         (state.as_str(), json!({"v": 9})),

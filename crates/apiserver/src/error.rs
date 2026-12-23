@@ -27,6 +27,11 @@ pub enum ApiError {
     /// kept. Nothing was judged or counted.
     #[error("too many requests from this address are being authenticated at once: retry")]
     TooManyInFlight,
+    /// A change that may be made so many times in a time, before that time is over (an identity
+    /// provider's keys thrown away, #557): `429` with `Retry-After`, the seconds left. Nothing was
+    /// done.
+    #[error("{why}: retry in {wait} s")]
+    TooSoon { why: String, wait: u64 },
     /// The caller has as many requests being served at once as one principal may from the network
     /// ([`crate::places::MAX_PER_PRINCIPAL`]): `429` with `Retry-After`, the connection kept.
     /// Nothing was done.
@@ -94,7 +99,8 @@ impl ApiError {
             ApiError::TooManyRefusals
             | ApiError::TooManyInFlight
             | ApiError::PrincipalInFlight
-            | ApiError::ApiBusy => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
+            | ApiError::ApiBusy
+            | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
             ApiError::PermissionDenied { .. } => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
@@ -258,6 +264,10 @@ impl IntoResponse for ApiError {
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from_static(RETRY_AFTER),
             );
+        }
+        if let ApiError::TooSoon { wait, .. } = self {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, wait.into());
         }
         resp
     }

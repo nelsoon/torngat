@@ -917,6 +917,22 @@ instance's link cleared (one transaction).
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
+- An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
+  recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`; nobody signs in with one yet. In the
+  keyspace `iam`:
+
+  | Key | Holds |
+  |---|---|
+  | `orgs/<org>/providers/<name>` | the provider |
+  | `gone/orgs/<org>/providers/<name>` | that a provider of this name was deleted (its uid if its record could be read, when): the name is never used again |
+  | `orgs/<org>/providerchange` | when the organization last recorded or deleted a provider |
+
+  A create or a delete writes the last one on the condition that it is as read, in one transaction with the
+  record: they come one after the other, at most one a minute. A create takes no request id, as a project's
+  does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is,
+  which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
+  `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
+  (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
@@ -1961,6 +1977,8 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
+| `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
+| `iam/platform/` | read, write | read, for the gate's decisions (#556) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |
