@@ -7,13 +7,16 @@ use torngat_api::iam::{
     MAX_ROLE_TITLE_LEN, Node, NodeKind, NotApplied, Principal, RoleBindingSpec, RoleError,
     RoleOwner,
 };
+use torngat_api::identity::Groups;
 use torngat_iam::{
     Catalogue, CatalogueError, Class, Custom, CustomOwner, Facts, Format, Give, Outcome, Owner,
     Permission, Provider, Role, RoleDamage, Scope, StoredRole, User, Who, custom_roles_for,
     damaged, decide, decode_roles, first_lacking, may_give, may_give_role, standing,
 };
 
-use crate::world::{World, active, folder, name, org, principal, project, role, scope, uid};
+use crate::world::{
+    World, active, folder, name, org, person, principal, project, role, scope, uid,
+};
 
 const READ: Permission = Permission::ComputeInstancesGet;
 const WRITE: Permission = Permission::ComputeInstancesCreate;
@@ -336,8 +339,9 @@ fn a_custom_role_can_hold_every_open_permission() {
         // A quote takes two bytes.
         longest.title = "\"".repeat(MAX_ROLE_TITLE_LEN);
         longest.description = "\"".repeat(MAX_ROLE_DESCRIPTION_LEN);
-        // A user's identifier, the names of their provider and its organization, and some words.
-        let label = "\"".repeat(MAX_PRINCIPAL_ID_LEN) + &"a".repeat(2 * 63 + 32);
+        // A person as author, the names of their provider and its organization longest too.
+        let subject = "\"".repeat(MAX_PRINCIPAL_ID_LEN);
+        let label = person(CORP, &subject, Groups::NotStated).author() + &"a".repeat(2 * 63);
         longest.created_by.clone_from(&label);
         longest.updated_by = label;
         assert!(longest.encode().unwrap().is_some());

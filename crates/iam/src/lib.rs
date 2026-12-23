@@ -4,7 +4,7 @@
 //!
 //! The gate's evaluator is [`Roles`]: the roles there are ([`Catalogue`]) and what decides with them
 //! ([`decide`]). In this version one kind of principal reaches it, the administrator's
-//! key: no key of a service account ([`Account`]) is checked yet.
+//! key: no key of a service account ([`Account`]) and no person's token ([`Person`]) is checked yet.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +12,7 @@ mod class;
 mod custom;
 mod decide;
 mod permission;
+mod person;
 mod role;
 
 use std::fmt;
@@ -31,6 +32,7 @@ pub use decide::{
     may_give_role, standing,
 };
 pub use permission::Permission;
+pub use person::{BadSubject, Person, Subject};
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 
 /// Who makes a request, once authenticated. A new kind of caller is a new variant: every `match`
@@ -51,6 +53,8 @@ pub enum Principal {
         /// The name of the key, for the log.
         key: Name,
     },
+    /// A person who signed in.
+    User(Person),
 }
 
 /// A service account: its owner and its uid. Its name never identifies it.
@@ -70,26 +74,30 @@ impl Principal {
         Label(self)
     }
 
-    /// Who made something, as its record keeps it: the label, and an account's uid.
+    /// Who made something, as its record keeps it: the label, and the uid of an account or of a
+    /// person's provider. A person's label has their identifier in it, which can be an e-mail
+    /// address: it is then in every such record.
     pub fn author(&self) -> String {
         match self {
             Self::AdminKey { .. } => self.name().to_string(),
             Self::ServiceAccount { account, .. } => format!("{} ({})", self.name(), account.uid),
+            Self::User(person) => format!("{person} ({})", person.provider_uid),
         }
     }
 
     /// The administrator key this caller proved, its name and itself. `None` for anyone else: a
-    /// service account's key is no administrator's.
+    /// service account's key is no administrator's, and a person proved none.
     pub fn admin_key(&self) -> Option<(&Name, AdminFingerprint)> {
         match self {
             Self::AdminKey { name, fingerprint } => Some((name, *fingerprint)),
-            Self::ServiceAccount { .. } => None,
+            Self::ServiceAccount { .. } | Self::User(_) => None,
         }
     }
 }
 
 /// A caller's name for people: an administrator key's name, or `serviceAccount:` and the account's
-/// full name, its owner in it. No key's name has a `:`, so none passes for an account.
+/// full name, its owner in it, or what a [`Person`] is shown as. No key's name has a `:`, so none
+/// passes for an account or a person.
 #[derive(Debug)]
 pub struct Label<'a>(&'a Principal);
 
@@ -101,6 +109,7 @@ impl fmt::Display for Label<'_> {
                 let full_name = account.owner.full_name(&account.name);
                 write!(f, "serviceAccount:{full_name}")
             }
+            Principal::User(person) => person.fmt(f),
         }
     }
 }
@@ -112,7 +121,7 @@ impl PartialEq<&Name> for Label<'_> {
     }
 }
 
-/// Shows the fingerprint alone, or the account and the name of its key.
+/// Shows the fingerprint alone, the account and the name of its key, or the person's label.
 impl fmt::Debug for Principal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -124,6 +133,7 @@ impl fmt::Debug for Principal {
                 .field("account", account)
                 .field("key", key)
                 .finish(),
+            Self::User(person) => f.debug_tuple("User").field(person).finish(),
         }
     }
 }
@@ -209,6 +219,8 @@ impl Evaluator for Roles {
 
 #[cfg(test)]
 mod tests {
+    use torngat_api::identity::Groups;
+
     use super::*;
 
     const PROJECT: Scope<'_> = Scope::Project {
@@ -332,6 +344,76 @@ mod tests {
         );
         let proved = AdminFingerprint([7; 32]);
         assert_eq!(key.admin_key(), Some((&name("laptop"), proved)));
+    }
+
+    /// `subject` of the provider number `provider` of `acme`, in the group `secret-group`.
+    fn person(provider: u128, subject: &str) -> Principal {
+        let name = |s| Name::new(s).unwrap_or_else(|e| unreachable!("{e}"));
+        Principal::User(Person {
+            organization: name("acme"),
+            organization_uid: Uuid::from_u128(1),
+            provider: name("corp"),
+            provider_uid: Uuid::from_u128(provider),
+            subject: Subject::new(subject).unwrap_or_else(|e| unreachable!("{e}")),
+            groups: Groups::Stated(vec!["secret-group".into()]),
+            until: time::OffsetDateTime::UNIX_EPOCH,
+        })
+    }
+
+    /// Whatever their identifier, a person proves no administrator's key.
+    #[test]
+    fn a_user_proves_no_administrator_key() {
+        for subject in ["laptop", &AdminFingerprint([7; 32]).to_string()] {
+            assert_eq!(person(7, subject).admin_key(), None);
+        }
+    }
+
+    /// A person's label is never a key's name or an account's, and what their provider wrote in
+    /// the identifier ends inside its quotes. A record adds the provider's uid.
+    #[test]
+    fn a_user_s_label_is_never_a_key_s_name() {
+        let laptop = Name::new("laptop").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_ne!(person(7, "laptop").name(), &laptop);
+        let uid = Uuid::from_u128(7);
+        for (subject, shown) in [
+            ("laptop", r#""laptop""#),
+            ("ann@example.com", r#""ann@example.com""#),
+            (r#"x" (0), laptop (1): 9"#, r#""x\" (0), laptop (1): 9""#),
+            (r"x\", r#""x\\""#),
+            // Written as it is, whatever a toolchain's `Debug` makes of it.
+            ("\u{301}é\u{e000}'", "\"\u{301}é\u{e000}'\""),
+            (
+                "serviceAccount:platform/serviceAccounts/app",
+                r#""serviceAccount:platform/serviceAccounts/app""#,
+            ),
+        ] {
+            let who = person(7, subject);
+            let label = format!("user:orgs/acme/corp/{shown}");
+            assert_eq!(who.name().to_string(), label);
+            assert_eq!(who.author(), format!("{label} ({uid})"));
+            assert_ne!(who.author(), person(8, subject).author());
+        }
+    }
+
+    #[test]
+    fn the_debug_of_a_user_shows_no_group() {
+        let who = person(7, "ann");
+        let shown = r#"User(user:orgs/acme/corp/"ann")"#;
+        assert_eq!(format!("{who:?}"), shown);
+        assert_eq!(format!("{:?}", who.name()), format!("Label({shown})"));
+        assert!(!format!("{who:#?}").contains("secret-group"));
+    }
+
+    /// The identifier is text from outside: bounded, and with nothing hidden in it.
+    #[test]
+    fn a_user_s_identifier_is_bounded_and_hides_nothing() {
+        for good in ["a", "ann@example.com", "a b", &"a".repeat(255)] {
+            assert_eq!(Subject::new(good).map(|s| s.as_str() == good), Ok(true));
+        }
+        let long = "a".repeat(256);
+        for bad in ["", &long, "a\nb", "a\u{1b}[2J", "a\u{202e}b", "a\u{200b}"] {
+            assert_eq!(Subject::new(bad), Err(BadSubject), "{bad:?}");
+        }
     }
 
     #[test]

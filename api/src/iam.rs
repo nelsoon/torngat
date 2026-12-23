@@ -352,6 +352,12 @@ pub struct RoleBindingSpec {
     pub principal: Principal,
 }
 
+/// Whether `id` can be a user's or a group's identifier: 1 to [`MAX_PRINCIPAL_ID_LEN`] bytes,
+/// without control or hidden characters.
+pub fn valid_principal_id(id: &str) -> bool {
+    (1..=MAX_PRINCIPAL_ID_LEN).contains(&id.len()) && !id.contains(crate::is_hidden)
+}
+
 /// Body of a `POST` on a node's `roleBindings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -390,10 +396,7 @@ impl CreateRoleBindingRequest {
         if role_uid.is_some() || principal_uid.is_some() {
             return Err(RoleBindingError::ServerSet);
         }
-        let bad = |id: &String| {
-            id.is_empty() || id.len() > MAX_PRINCIPAL_ID_LEN || id.chars().any(crate::is_hidden)
-        };
-        if id.is_some_and(bad) {
+        if id.is_some_and(|id| !valid_principal_id(id)) {
             return Err(RoleBindingError::PrincipalId);
         }
         Ok(())

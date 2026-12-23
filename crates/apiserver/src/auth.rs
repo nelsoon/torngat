@@ -584,6 +584,8 @@ enum Asked {
 async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<Asked, ApiError> {
     let needs = match route.map(|r| r.access) {
         None | Some(Access::AnyCaller) => return Ok(Asked::Nothing),
+        // Whether a caller belongs there is not read yet (#557).
+        Some(Access::SignedIn { .. }) => return Err(ApiError::Unauthenticated),
         Some(Access::Needs(needs)) => needs,
     };
     let params = match req.extract_parts::<Path<Vec<(String, String)>>>().await {
@@ -609,6 +611,14 @@ async fn permit<F>(
 where
     F: Future<Output = Result<Caller, ApiError>>,
 {
+    // No token is a credential yet (#557), so a person is refused whatever the route asks, before
+    // anything is read, and not told to try again. Who reads tokens has two places to change: this
+    // one, and `Access::SignedIn` in [`needs_of`]. Taking this one out alone also lets a person
+    // through where nothing more is asked: `Access::AnyCaller` (the version), and no route (`404`,
+    // `405`).
+    if matches!(caller.principal, Principal::User(_)) {
+        return Err(ApiError::Unauthenticated);
+    }
     match needs_of(route, req).await? {
         Asked::Nothing => Ok((caller, None)),
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
@@ -2158,6 +2168,71 @@ mod tests {
             let (head, _) = send(&app, get()).await;
             assert_eq!(head.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(records.asked(), ["test platform.nodes.list platform"]);
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// What the gate's third step says to `principal` on a route of `access` at `path`.
+        async fn permitted(
+            e: &Env,
+            principal: Principal,
+            route: Option<&Route>,
+            path: &str,
+        ) -> Result<Option<Response>, ApiError> {
+            let gate = Gate {
+                state: e.state.clone(),
+                table: Arc::default(),
+                evaluator: Arc::new(Records::default()),
+            };
+            let caller = Caller {
+                principal,
+                checked: None,
+            };
+            let again = || std::future::ready(Err(ApiError::KeyUnchecked));
+            let mut req = request(Method::GET, path, Body::empty());
+            let permitted = permit(&gate, route, caller, again, &mut req).await;
+            permitted.map(|(_, answer)| answer)
+        }
+
+        /// Until tokens are read (#557), a person is refused `401` on every route, the version and
+        /// an unknown path too, by an evaluator that allows everyone everything: never `503`,
+        /// which would have them try again.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_person_is_refused_whatever_the_route_asks() {
+            let e = env().await;
+            let table = routes::table();
+            let routes = table.routes().iter().map(Some);
+            for route in routes.chain([None]) {
+                let ann = crate::testing::person(7, "ann");
+                let told = permitted(&e, ann, route, "/v1/x").await;
+                let refused = matches!(told, Err(ApiError::Unauthenticated));
+                assert!(refused, "{route:?}: {told:?}");
+            }
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// A route that asks only who is signed in refuses every caller until tokens are read
+        /// (#557): what it asks is not taken for "any authenticated caller".
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn signed_in_refuses_until_tokens_are_read() {
+            let e = env().await;
+            let whoami = Route {
+                verb: Verb::Get,
+                path: "/v1/orgs/{org}/whoami",
+                group: Group::Reads,
+                access: Access::SignedIn {
+                    scope: routes::ScopeFrom::Organization,
+                },
+            };
+            let credential = whoami.credential();
+            assert_eq!(credential, routes::Credential::TenantOrAdministrator);
+            for who in [
+                crate::testing::principal(),
+                crate::testing::service_account(1),
+                crate::testing::person(7, "ann"),
+            ] {
+                let told = permitted(&e, who, Some(&whoami), "/v1/orgs/acme/whoami").await;
+                assert!(matches!(told, Err(ApiError::Unauthenticated)), "{told:?}");
+            }
             e.store.shutdown().await.unwrap();
         }
 

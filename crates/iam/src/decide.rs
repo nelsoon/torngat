@@ -19,6 +19,7 @@ use torngat_api::iam::{
     MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Principal as Grantee, RoleBinding,
     RoleName, RoleOwner,
 };
+use torngat_api::identity::Groups;
 use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
 use uuid::Uuid;
 
@@ -60,6 +61,17 @@ impl From<&Principal> for Who {
         match principal {
             Principal::AdminKey { .. } => Self::Key,
             Principal::ServiceAccount { account, .. } => Self::Account(account.clone()),
+            Principal::User(person) => Self::User(User {
+                owner: Owner::Organization(person.organization_uid),
+                provider_uid: person.provider_uid,
+                id: person.subject.as_str().to_owned(),
+                // Not stated gives what no group gives: nothing. Only a rule that takes away has
+                // to tell them apart, and there is none yet.
+                groups: match &person.groups {
+                    Groups::NotStated => Vec::new(),
+                    Groups::Stated(groups) => groups.clone(),
+                },
+            }),
         }
     }
 }

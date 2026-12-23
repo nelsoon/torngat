@@ -6,10 +6,11 @@ use torngat_api::iam::{
     Identity, Node, NotApplied, Origin, Principal, RoleBinding, RoleBindingMeta, RoleBindingSpec,
     RoleName,
 };
+use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Catalogue, Facts, NodeFacts, Outcome, Permission, Provider, Scope, StoredBinding, Undecided,
-    Who, decide,
+    Catalogue, Facts, NodeFacts, Outcome, Permission, Person, Principal as Caller, Provider, Scope,
+    StoredBinding, Subject, Undecided, Who, decide,
 };
 use uuid::Uuid;
 
@@ -41,6 +42,19 @@ pub fn project(o: &str, p: &str) -> Node {
         org: name(o),
         project: name(p),
     }
+}
+
+/// `subject` of the provider `provider` of `acme`, whose uid is 1, as who makes a request.
+pub fn person(provider: u128, subject: &str, groups: Groups) -> Caller {
+    Caller::User(Person {
+        organization: name("acme"),
+        organization_uid: uid(1),
+        provider: name("corp"),
+        provider_uid: uid(provider),
+        subject: Subject::new(subject).unwrap(),
+        groups,
+        until: OffsetDateTime::UNIX_EPOCH,
+    })
 }
 
 pub fn scope(node: &Node) -> Scope<'_> {
