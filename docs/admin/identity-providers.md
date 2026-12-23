@@ -75,8 +75,9 @@ again in that organization.
   be done once a minute for each provider, and an organization can record or delete one provider a minute. Too soon, the
   answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
 - A provider can only be deleted when it is disabled.
-- `disable` does not wait for a change that another administrator makes at the same moment. It can undo that change: look
-  at the provider (`torngat provider get`) before you enable it again.
+- `disable` does not wait for a change that another administrator makes at the same moment. It can undo that change.
+  **Before you enable a provider again, look at it** (`torngat provider get acme/corp`) and check that `ca` and
+  `audiences` are what they must be.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
