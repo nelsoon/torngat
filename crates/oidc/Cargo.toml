@@ -1,6 +1,6 @@
 [package]
 name = "torngat-oidc"
-description = "Torngat's sign-in: the checks of an OpenID Connect provider's key set and ID tokens. No I/O."
+description = "Torngat's sign-in: the checks of an OpenID Connect provider's key set and ID tokens, and the fetch of the key set."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,17 +8,38 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Tests only: a provider on loopback (`testing`), and a fetch that reaches it. Never in a release
+# build: `torngat-fetch/test-util` does not compile in one.
+test-util = ["torngat-fetch/test-util", "dep:rcgen", "dep:tokio-rustls", "tokio/io-util", "tokio/net"]
+
 [dependencies]
 # Verifies the signatures (rustls' own backend). No other cryptography is used here.
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.23"
+http-body-util = "0.1"
+hyper = "1"
+rcgen = { version = "0.14", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tokio = { version = "1.35", features = ["rt", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"], optional = true }
+tracing = "0.1"
 uuid.workspace = true
 zeroize = "1.9"
 torngat-api = { path = "../../api" }
+torngat-fetch = { path = "../fetch" }
+torngat-pki = { path = "../pki" }
+
+[dev-dependencies]
+rcgen = "0.14"
+tokio = { version = "1.35", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+torngat-fetch = { path = "../fetch", features = ["test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [lints]
 workspace = true

@@ -2061,6 +2061,8 @@ async fn pool_of(three: &Three, name: &str, node: &str) -> serde_json::Value {
 
 /// A volume of the project, placed in `pool` and in use by an instance: its node may have its key.
 async fn volume_in(three: &Three, name: &str, pool: &serde_json::Value) -> Uuid {
+    // A key is made only in a project that is there.
+    torngat_apiserver::testing::write_project(&three.leader().await, "acme", "web").await;
     let uid = Uuid::now_v7();
     let o = json!({
         "metadata": {"name": name, "scope": scope(), "uid": uid, "generation": 1},

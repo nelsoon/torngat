@@ -405,15 +405,17 @@ async fn states() {
     v.metadata.delete_time = None;
     save(&e, &scope(), &v).await;
 
-    // The project key is never replaced either.
+    // The project key is never replaced either: refused with its own text since #555, not as an
+    // internal error.
+    let project_key = common::project_key(&e.store, &scope()).await;
     e.store
-        .delete(keys::project_key(&scope()).unwrap(), Precondition::None)
+        .delete(project_key, Precondition::None)
         .await
         .unwrap();
-    assert_eq!(key(&mut n1, &v).await, Err(Code::Internal));
+    assert_eq!(key(&mut n1, &v).await, Err(Code::FailedPrecondition));
     let w = volume(&e, &scope(), "b", &p).await;
     assert!(key(&mut n1, &w).await.is_ok());
-    assert_eq!(key(&mut n1, &v).await, Err(Code::Internal));
+    assert_eq!(key(&mut n1, &v).await, Err(Code::FailedPrecondition));
     e.store.shutdown().await.unwrap();
 }
 
@@ -522,8 +524,9 @@ async fn keys_are_destroyed_with_their_volumes() {
 
     // The uid comes back: no key.
     save(&e, &scope(), &gone).await;
+    let project_key = common::project_key(&e.store, &scope()).await;
     e.store
-        .delete(keys::project_key(&scope()).unwrap(), Precondition::None)
+        .delete(project_key, Precondition::None)
         .await
         .unwrap();
     assert_eq!(key(&mut n1, &gone).await, Err(Code::FailedPrecondition));
@@ -547,14 +550,15 @@ async fn the_platform_key_is_never_replaced() {
     assert_eq!(load().await.unwrap().id(), id);
 
     // Other keys in the store, but no record: neither a new key nor the file is trusted.
-    put(&e.store, keys::project_key(&scope()).unwrap(), &json!({})).await;
+    let project_key = common::project_key(&e.store, &scope()).await;
+    put(&e.store, project_key.clone(), &json!({})).await;
     e.store
         .delete(keys::platform_key().unwrap(), Precondition::None)
         .await
         .unwrap();
     assert!(matches!(load().await, Err(PlatformKeyError::NoRecord)));
     e.store
-        .delete(keys::project_key(&scope()).unwrap(), Precondition::None)
+        .delete(project_key, Precondition::None)
         .await
         .unwrap();
     assert_eq!(load().await.unwrap().id(), id);
@@ -1962,6 +1966,47 @@ async fn a_complete_format_that_does_not_open_is_never_wiped() {
     .await;
     assert_eq!(wipes_and_formats(&crypt), (0, 1));
     assert!(crypt.state().formatted.contains_key(&file));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A store restored from before the volume's first key: no key record, and neither `format_started`
+/// nor `formatted`. A new key is made, which does not open the disk: an error on the volume, and
+/// the disk is neither wiped nor formatted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_whose_key_a_restore_lost_is_never_formatted_again() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, uid, agent) = agent_with_a_volume(&e, root.path()).await;
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("formatted reported", || async {
+        status_flag(&e, "v1", "formatted").await
+    })
+    .await;
+    let agent = agent.stop().await;
+    crypt.state().open.clear();
+    let first = crypt.state().formatted[&file].clone();
+    set_status(&e, "v1", "formatted", false).await;
+    set_status(&e, "v1", "format_started", false).await;
+    let at = keys::volume_key(uid).unwrap();
+    e.store
+        .delete(at.clone(), Precondition::None)
+        .await
+        .unwrap();
+    let _agent = agent.restart();
+    until("not opened", || async {
+        message(&e, "v1").await.contains("no key slot matches")
+    })
+    .await;
+    // Passes run every 100 ms: the same a while later.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(message(&e, "v1").await.contains("no key slot matches"));
+    assert!(
+        read::<serde_json::Value>(&e, at).await.is_some(),
+        "a new key"
+    );
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
+    assert_eq!(crypt.state().formatted[&file], first);
+    assert!(!status_flag(&e, "v1", "formatted").await);
     e.store.shutdown().await.unwrap();
 }
 

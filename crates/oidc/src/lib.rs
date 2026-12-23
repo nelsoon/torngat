@@ -1,7 +1,8 @@
-//! Sign-in with an OpenID Connect provider: the checks of its key set and of its ID tokens.
+//! Sign-in with an OpenID Connect provider: the checks of its key set and of its ID tokens, and the
+//! fetch of the key set ([`ProviderKeys`]).
 //!
-//! A stranger's bytes reach this code before anything else of the API looks at them. So it does no
-//! I/O, reads no clock (the time is an argument), bounds every input before it parses it, and names
+//! A stranger's bytes reach this code before anything else of the API looks at them. So the
+//! checks do no I/O, read no clock (the time is an argument), bound every input before they parse it, and name
 //! nothing of a token in an error or a `Debug`. The signatures are verified by aws-lc-rs; the
 //! parsing and the rules are our own (owner's decision, Q637 a).
 //!
@@ -25,13 +26,18 @@
 #![forbid(unsafe_code)]
 
 mod algorithm;
+mod fetch;
+mod held;
 mod json;
 mod keys;
 mod provider;
 mod refusal;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing;
 mod token;
 
 pub use algorithm::Algorithm;
+pub use held::{ProviderKeys, Record};
 pub use keys::{KeySet, KeySetError, MAX_KEY_SET_BYTES, MAX_KEYS};
 pub use provider::{KeySource, Provider, SubjectClaim};
 pub use refusal::Refusal;
