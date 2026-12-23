@@ -310,6 +310,8 @@ of its reads, lists, creates and changes:
   **Nobody can sign in yet**, so in this version a role is only recorded.
 - The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`): give `admin` to someone else first.
 - An organization or a project can have 256 of them. Give roles to groups when there are many users.
+- An identity provider cannot be deleted while a role is given to one of its users or groups. The answer names the first
+  ten: remove them, and send the delete again. The provider can be disabled at any time.
 - One that cannot be read is in the list with the reason `unreadable`. It gives nothing; delete it, and give the role
   again.
 

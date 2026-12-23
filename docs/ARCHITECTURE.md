@@ -1040,6 +1040,9 @@ instance's link cleared (one transaction).
   record: they come one after the other, at most one a minute. A create takes no request id, as a project's
   does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is,
   which moves its revision, so that a write let in before it is decided again.
+  A provider is deleted once it is disabled and no role binding in the organization or on one of its projects
+  names it (`role_bindings::none_names`, a search in pages): the refusal names ten of them. As none is made
+  for a disabled provider, the condition on the record that the delete read covers the search too.
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
   `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the

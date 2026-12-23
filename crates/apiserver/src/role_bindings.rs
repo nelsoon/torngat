@@ -11,7 +11,6 @@
 //! that cannot be read gives nothing; it is listed, and removed by its id, as any other.
 
 use axum::extract::{Extension, Path, State};
-use torngat_api::Scope;
 use torngat_api::iam::{
     CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE,
     NotApplied, Origin, Principal as Grantee, RoleBinding, RoleBindingError, RoleBindingMeta,
@@ -20,11 +19,12 @@ use torngat_api::iam::{
 use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Empty;
+use torngat_api::{Name, Scope};
 use torngat_iam::{
     BindingRecord, Catalogue, Format, NodeFacts, Principal, Provider, StoredBinding,
     is_last_administrator, standing,
 };
-use torngat_store::{Condition, Key, Operation, ReadSet, StoreError, Versioned};
+use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::answer::Show;
@@ -310,6 +310,110 @@ impl Given {
     }
 }
 
+/// How many role bindings a refused delete of a provider names.
+const NAMED: usize = 10;
+/// How many rows one read of the search for them has.
+const SEARCH: usize = 500;
+
+/// The role bindings, on the organization `org` and in it, that give a role to a user or a group of
+/// the provider with this `uid`: their paths, one more than [`NAMED`] at most.
+///
+/// Not among them are those that cannot be read, as nobody can say whom they name, and those of an
+/// object that is gone or was made again, which give nothing.
+async fn of_provider(st: &AppState, org: &Name, uid: Uuid) -> Result<Vec<String>, ApiError> {
+    let root = Scope::Organization { org: org.clone() };
+    let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"])
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut found = Vec::new();
+    // The node of the last one found, and its uid if it is there.
+    let mut last: Option<(Scope, Option<Uuid>)> = None;
+    for prefix in [given_on(&root, "bindings")?, below] {
+        let mut after = None;
+        loop {
+            let rows = st.seam.list(&prefix, after.as_ref(), SEARCH).await?;
+            for (key, v) in &rows {
+                let Some(of) = node_of(&root, key) else {
+                    continue;
+                };
+                let id = last_segment(key);
+                let Some(binding) = StoredBinding::decode(id, &v.value).binding else {
+                    continue;
+                };
+                let (Grantee::User(who) | Grantee::Group(who)) = &binding.principal else {
+                    continue;
+                };
+                if who.provider_uid != Some(uid) {
+                    continue;
+                }
+                let there = match &last {
+                    Some((node, there)) if *node == of => *there,
+                    _ => {
+                        let state = state_now(st, &of).await?.map(|(s, _)| s);
+                        let there = state.filter(|s| !matches!(s.state, Life::Gone(_)));
+                        there.map(|s| s.uid)
+                    }
+                };
+                if there.is_some() && binding.node_uid == there {
+                    found.push(binding_path(&of, id));
+                    if found.len() > NAMED {
+                        return Ok(found);
+                    }
+                }
+                last = Some((of, there));
+            }
+            if rows.len() < SEARCH {
+                break;
+            }
+            after = rows.into_iter().next_back().map(|(key, _)| key);
+        }
+    }
+    Ok(found)
+}
+
+/// The node, in the organization `root`, of the role binding at `key`; `None`: it is no role
+/// binding's.
+fn node_of(root: &Scope, key: &Key) -> Option<Scope> {
+    let segments: Vec<&str> = key.as_str().split('/').collect();
+    match (root, &segments[..]) {
+        (_, ["iam", "orgs", _, "bindings", _]) => Some(root.clone()),
+        (Scope::Organization { org }, ["iam", "orgs", _, "projects", project, "bindings", _]) => {
+            Some(Scope::Project {
+                org: org.clone(),
+                project: Name::new(*project).ok()?,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Refuses the delete of the provider `what`, of `uid`, while a role binding names it: whoever has
+/// one would lose the role for good, as the uid is never another provider's.
+///
+/// The caller read the provider disabled before this, and deletes it on the condition that its
+/// record is still the one it read. A role binding is made only for a provider that is not disabled,
+/// on the same condition: so none is made after this search that the delete does not see.
+pub(crate) async fn none_names(
+    st: &AppState,
+    org: &Name,
+    uid: Uuid,
+    what: &str,
+) -> Result<(), ApiError> {
+    let mut found = of_provider(st, org, uid).await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let more = if found.len() > NAMED {
+        ", and more"
+    } else {
+        ""
+    };
+    found.truncate(NAMED);
+    Err(ApiError::FailedPrecondition(format!(
+        "{what} has users or groups with a role, remove these role bindings first: {}{more}",
+        found.join(", ")
+    )))
+}
+
 /// A user, a group or an account, for messages and the log: an identifier in quotes, and escaped.
 fn shown_as(who: &Grantee) -> String {
     match who {
@@ -509,7 +613,6 @@ async fn delete_in(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use serde_json::{Value, json};
-    use torngat_api::Name;
     use torngat_api::iam::MAX_PRINCIPAL_ID_LEN;
     use torngat_store::{Precondition, Store};
 
