@@ -1484,7 +1484,7 @@ async fn a_console_at_a_follower_is_sent_to_the_leader_before_the_upgrade() {
     // Its copy fresh, as the recorder keeps it in `torngatd run`: a copy behind catches up first
     // with a read index of the leader, which counts as a read (Q112 a).
     three.current(follower).catch_up().await.unwrap();
-    let before = three.store(follower).op_counts();
+    let (reads, writes) = three.store(follower).op_counts();
     let refused = three.session(three.api(follower), &path).await.unwrap_err();
     assert_eq!(
         refused,
@@ -1498,7 +1498,8 @@ async fn a_console_at_a_follower_is_sent_to_the_leader_before_the_upgrade() {
         0,
         "a session opened by the follower"
     );
-    assert_eq!(three.store(follower).op_counts(), before);
+    // One read, the decision's: whoever is sent on may make the request.
+    assert_eq!(three.store(follower).op_counts(), (reads + 1, writes));
     let mut ws = three.session(three.api(leader), &path).await.unwrap();
     assert_eq!(nodes[&leader].opened(), 1);
     let (mut typed, _guest) = nodes[&leader].last();

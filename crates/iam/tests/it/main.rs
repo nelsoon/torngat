@@ -1,6 +1,7 @@
 //! The roles, and the decisions made with them, from outside the crate.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod custom;
 mod decisions;
 mod model;
 mod roles;

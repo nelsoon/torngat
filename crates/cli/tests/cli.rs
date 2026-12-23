@@ -506,6 +506,58 @@ async fn organizations_and_projects_against_the_api() {
         let o = e.run(&["project", "show", bad]).await;
         assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
     }
+
+    // Deleted from the inside out; a project by its uid, read when it is not given.
+    let o = e.run(&["org", "delete", "acme", "--confirm", "acme"]).await;
+    let why = "FAILED_PRECONDITION: orgs/acme is not empty, delete what is in it first: projects";
+    assert!(o.stderr.contains(why), "{}", o.stderr);
+    let uid = changed["metadata"]["uid"].as_str().unwrap();
+    let by_uid = |uid| ["project", "delete", "acme/web", "--uid", uid];
+    for (uid, code) in [(id, 1), ("x&etag=y", 2)] {
+        let o = e.run(&by_uid(uid)).await;
+        assert_eq!(o.code, code, "{uid}: {}", o.stderr);
+    }
+    let by_name = ["project", "delete", "acme/web"];
+    let o = e.ok(&by_name).await;
+    let again = "torngat project delete acme/web --uid";
+    assert!(o.stderr.contains(&format!("{again} {uid}")), "{}", o.stderr);
+    // Sent again by its name, it cannot say whose clean-up to go on with: it says how to.
+    let o = e.run(&by_name).await;
+    assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
+    assert!(o.stderr.contains(&format!("{again} UID")), "{}", o.stderr);
+    let o = e.run(&by_uid(uid)).await;
+    assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
+    e.ok(&["org", "delete", "acme", "--confirm", "acme"]).await;
+    let o = e.run(&["org", "create", "acme"]).await;
+    assert!(o.stderr.contains("cannot be used again"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Without a terminal and without `--confirm`, or with another name in it, the delete of an
+/// organization is refused before anything is sent, also with the name on standard input; it says
+/// that the name is lost, and how to confirm.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_is_not_deleted_unasked() {
+    let e = Env::new().await;
+    let got = counter();
+    let api = counting(e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes(), got.clone()).await;
+    let delete = ["org", "delete", "acme"].map(String::from);
+    let confirmed = |name: &str| [&delete[..], &["--confirm".into(), name.into()]].concat();
+    for (args, why) in [
+        (delete.to_vec(), "give --confirm acme"),
+        (
+            confirmed("acme2"),
+            "--confirm does not name organization acme",
+        ),
+    ] {
+        let o = exec_with(&e, &api, &args, None, b"acme\n").await;
+        assert_eq!((o.code, count(&got)), (1, 0), "{}", o.stderr);
+        for said in ["never be used again", "nothing was done", why] {
+            assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+        }
+    }
+    let o = exec_with(&e, &api, &confirmed("acme"), None, b"").await;
+    assert_eq!((o.code, count(&got)), (0, 1), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 
@@ -3381,6 +3433,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["org", "create", "acme", "--display-name=@"],
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
+        vec!["project", "delete", "acme/web", "--uid=@"],
         vec!["provider", "update", "acme/corp", "--client-id=@"],
         vec!["provider", "update", "acme/corp", "--groups-claim=@"],
         vec!["provider", "update", "acme/corp", "--provider-ca=@"],

@@ -3389,3 +3389,107 @@ async fn a_lost_node_s_volume_and_pool_are_not_removed() {
     assert_eq!(reserved(&e, a.metadata.uid).await, Some(1));
     e.store.shutdown().await.unwrap();
 }
+
+/// All that the controller's passes, a node and the controller's keys write in a project keeps it
+/// from being deleted, or goes with it; one exception, the project's key record, which stays under
+/// its uid (until R3-3c), and which a project made again under the name does not get. An instance with a boot disk runs on a node: the project's delete is
+/// refused while the instance or its volume is there, also while they are being deleted, and once
+/// it is deleted no pass writes anything under its name. The volume goes by its instance's delete,
+/// not by the project's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
+    use torngat_agent::storage::{FakeCrypt, FileDriver};
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("data")).unwrap();
+    tokio::spawn(common::run_on(
+        common::keeping(&e, node_cfg(&e, "n1", "active").await, "n1"),
+        torngat_agent::FakeRuntime::default(),
+        FileDriver::new(root.path(), 8 * GIB, false),
+        FakeCrypt::default(),
+    ));
+    pool(&e, "data", "n1").await;
+    volume_type(&e, "fast", &["data"]).await;
+    let api = torngat_apiserver::testing::state(&e.store, root.path());
+    let api = torngat_apiserver::router(api);
+    let call = async |method: &str, uri: &str, body: serde_json::Value| {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/v1/orgs/acme/projects{uri}"))
+            .extension(torngat_apiserver::testing::admin())
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(api.clone(), req).await.unwrap();
+        let s = resp.status().as_u16();
+        let body = http_body_util::BodyExt::collect(resp.into_body()).await;
+        let v: serde_json::Value = serde_json::from_slice(&body.unwrap().to_bytes()).unwrap();
+        (s, v)
+    };
+    let key_record = common::project_key(&e.store, &scope()).await;
+    let uid = key_record.as_str().rsplit('/').next().unwrap();
+    // The keys that name the project, by its path or its uid, but its own record and state key.
+    let of_web = async || {
+        let mut found = Vec::new();
+        for keyspace in [
+            "compute", "images", "storage", "network", "ops", "keys", "platform",
+        ] {
+            let whole = torngat_store::Prefix::new(keyspace, []).unwrap();
+            for (k, _) in e.store.list(&whole, None, 10_000).await.unwrap() {
+                if k.as_str().contains("orgs/acme/projects/web") || k.as_str().contains(uid) {
+                    found.push(k.as_str().to_owned());
+                }
+            }
+        }
+        found
+    };
+    let spec = json!({"vcpus": 1, "memory_mib": 64,
+                      "boot_disk": {"volume_type": "fast", "size_gib": 1}});
+    let uri = format!(
+        "/web/instances?instance_id=vm&request_id={}",
+        Uuid::now_v7()
+    );
+    let (s, v) = call("POST", &uri, json!({"spec": spec})).await;
+    assert_eq!(s, 200, "{v}");
+    until("running", || async {
+        let (_, vm) = call("GET", "/web/instances/vm", json!({})).await;
+        vm["status"]["phase"] == "running"
+    })
+    .await;
+    let delete = format!("/web?uid={uid}");
+    let known = ["compute", "storage", "ops/requests", "ops/operations"]
+        .map(|k| format!("{k}/orgs/acme/projects/web/"));
+    let all = of_web().await;
+    for start in &known {
+        assert!(all.iter().any(|k| k.starts_with(start)), "{start}: {all:?}");
+    }
+    let is_known = |k: &&String| known.iter().any(|start| k.starts_with(start));
+    let others: Vec<_> = all.iter().filter(|k| !is_known(k)).collect();
+    assert_eq!(others, [key_record.as_str()]);
+
+    let (s, v) = call("DELETE", &delete, json!({})).await;
+    let why = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        s == 400 && why.ends_with("first: instances, volumes"),
+        "{v}"
+    );
+    let boot = volume_now(&e, "vm-boot").await.unwrap();
+    assert!(boot.metadata.delete_time.is_none());
+    let (s, v) = call("DELETE", "/web/instances/vm", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    // Refused, and put back, until its node stopped it and gave its volume's space back.
+    until("deleted", || async {
+        let (s, v) = call("DELETE", &delete, json!({})).await;
+        assert!([200, 400].contains(&s), "{v}");
+        s == 200
+    })
+    .await;
+    // Several passes later, still nothing.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(of_web().await, [key_record.as_str()]);
+    let (s, v) = call("POST", "?project_id=web", json!({"spec": {}})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_ne!(common::project_key(&e.store, &scope()).await, key_record);
+    assert_eq!(of_web().await, [key_record.as_str()]);
+    e.store.shutdown().await.unwrap();
+}

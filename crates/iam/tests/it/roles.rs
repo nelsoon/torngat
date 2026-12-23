@@ -18,6 +18,7 @@ pub fn net_ops() -> Role {
         title: "Network operator".to_owned(),
         description: String::new(),
         permissions: Permission::ALL.iter().filter(network).copied().collect(),
+        custom: None,
     }
 }
 
@@ -64,6 +65,7 @@ tenancy.projects.list: viewer, editor, admin, auditor
 tenancy.projects.create: editor, admin
 tenancy.projects.get: viewer, editor, admin, auditor
 tenancy.projects.update: admin
+tenancy.projects.delete: admin
 iam.providers.list: admin, auditor
 iam.providers.create: admin
 iam.providers.get: admin, auditor
@@ -72,10 +74,12 @@ iam.providers.delete: admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
+platform.organizations.delete: platform.admin
 platform.nodes.list: platform.viewer, platform.admin
 platform.nodes.get: platform.viewer, platform.admin
 platform.nodes.update: platform.admin
 platform.nodes.delete: platform.admin
+platform.nodes.makeController: the administrator's key only
 platform.nodes.createRenewalToken: platform.admin
 platform.nodes.forceRemoveRole: platform.admin
 platform.nodes.withdrawForce: platform.admin
