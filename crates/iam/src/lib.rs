@@ -11,6 +11,7 @@
 mod class;
 mod custom;
 mod decide;
+mod grant;
 mod permission;
 mod person;
 mod role;
@@ -27,10 +28,10 @@ pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
 };
 pub use decide::{
-    By, Facts, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, Undecided, User, Who,
-    custom_roles_for, damaged, decide, first_lacking, is_last_administrator, may_give,
-    may_give_role, standing,
+    By, Facts, Give, NodeFacts, Outcome, Owner, Provider, Undecided, User, Who, custom_roles_for,
+    damaged, decide, first_lacking, is_last_administrator, may_give, may_give_role, standing,
 };
+pub use grant::{BindingRecord, StoredBinding};
 pub use permission::Permission;
 pub use person::{BadSubject, Person, Subject};
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};

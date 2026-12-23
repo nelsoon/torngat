@@ -313,10 +313,10 @@ impl Plan {
     }
 }
 
-/// The prefix of what is given on a node: its role bindings or its providers (`what`). Each is
-/// written out for the scan of what the serving program reads
-/// (`crates/torngatd/tests/store_sides.rs`).
-fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
+/// The prefix of what is given on a node: its role bindings or its providers (`what`), for a
+/// decision to read and for a delete to clear. Each is written out for the scan of what the serving
+/// program touches (`crates/torngatd/tests/store_sides.rs`).
+pub(crate) fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
     let prefix = match of {
         Scope::Platform => Prefix::new("iam", ["platform", what]),
         Scope::Organization { org } => Prefix::new("iam", ["orgs", org.as_str(), what]),
@@ -363,11 +363,8 @@ fn node(of: &Scope) -> Node {
 
 /// The role bindings in `rows`, each with the id in its key; one that does not decode too.
 fn bindings(rows: Rows) -> Vec<StoredBinding> {
-    let read = rows.into_iter().map(|(key, v)| StoredBinding {
-        id: last_segment(&key).to_owned(),
-        binding: object(&v.value),
-    });
-    read.collect()
+    let decode = |(key, v): (Key, Versioned)| StoredBinding::decode(last_segment(&key), &v.value);
+    rows.into_iter().map(decode).collect()
 }
 
 #[cfg(all(test, feature = "test-util"))]

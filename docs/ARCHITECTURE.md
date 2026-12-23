@@ -97,7 +97,7 @@ the state key's revision: *mark* (`deleting`); read again what is in the object,
 stands; *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
 state key with it (a project) or `gone` for ever (an organization). Only then what it left is removed: an
 organization's own request record, all that `iam` holds of it (its identity providers, which do not keep it from being
-deleted, and role bindings), then the rows of `LEFT` (request records, operations), in pages of one transaction,
+deleted, and role bindings) or, of a project, the role bindings on it, then the rows of `LEFT` (request records, operations), in pages of one transaction,
 each on the condition that its owner is gone (no project has the name; the organization's state key is `gone` as read). A delete cut short is sent again by its caller and goes on; a create of a
 project clears first what a cut delete left, so a new project starts with nothing. What is in a project is what is
 under its path in `compute`, `images`, `storage` and `network`: a new keyspace must be listed there, or a test fails.
@@ -738,7 +738,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
   binding (`api/src/iam.rs`; people say *grant*) gives one role to one user or group on one node,
-  and reaches everything below that node. `decide` is given the catalogue, the facts the gate read
+  and reaches everything below that node. As stored (`iam/<the node's path>/bindings/<id>`, `BindingRecord` in
+  `crates/iam/src/grant.rs`) it has a format of its own, version 1, at most 1,536 bytes, so that the most
+  there can be for one decision fit in one read; the types of the request and the answer are apart from it. `decide` is given the catalogue, the facts the gate read
   (the node, those above it up to the organization, their grants, the identity providers), who
   asks, the permission and the scope. It answers what allowed the request, for the log, or which
   roles would have, for the caller; or that it cannot decide, which is never an allow. A stored

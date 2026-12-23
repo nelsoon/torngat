@@ -1,0 +1,85 @@
+//! A role binding as it is stored. A binding only ever gives, so one that cannot be read gives
+//! nothing and is passed over alone ([`crate::standing`]); the id in its key still revokes it.
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use torngat_api::iam::{
+    MAX_ROLE_BINDING_RECORD_LEN, Node, Origin, Principal, RoleName, RoleOwner, present,
+};
+use uuid::Uuid;
+
+use crate::Format;
+
+/// A role binding as stored, at-rest format version 1: JSON with these fields and no other. What a
+/// later release adds could narrow what it gives, so it is never left out: such a record is not
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingRecord {
+    pub v: Format,
+    /// The id in its key too.
+    pub uid: Uuid,
+    pub node: Node,
+    /// The uid of the object that had the node's name; absent on the platform alone.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub node_uid: Option<Uuid>,
+    pub role: RoleName,
+    /// Absent for a predefined role.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role_owner: Option<RoleOwner>,
+    /// Absent for a predefined role.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role_uid: Option<Uuid>,
+    /// With the uid of the provider's record, or of the account.
+    pub principal: Principal,
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    pub created_by: String,
+    pub origin: Origin,
+}
+
+impl BindingRecord {
+    /// As stored; `None` when it is not to be: it would be longer than a binding is read, or would
+    /// lose the word of an owner this version does not know ([`RoleOwner::Other`]).
+    pub fn encode(&self) -> Result<Option<Vec<u8>>, serde_json::Error> {
+        let value = serde_json::to_vec(self)?;
+        let kept = self.role_owner != Some(RoleOwner::Other);
+        Ok((kept && value.len() <= MAX_ROLE_BINDING_RECORD_LEN).then_some(value))
+    }
+}
+
+/// A role binding as it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBinding {
+    /// The id in its key, which revokes it: there also when the rest cannot be read.
+    pub id: String,
+    /// `None`: it does not decode.
+    pub binding: Option<BindingRecord>,
+}
+
+impl StoredBinding {
+    /// What is stored under the id `id`. That the record states the same id is for
+    /// [`crate::standing`] to say, with all else that makes a binding give nothing.
+    pub fn decode(id: &str, value: &[u8]) -> Self {
+        // serde would read an array too, as the fields in their order.
+        let is_read = value.len() <= MAX_ROLE_BINDING_RECORD_LEN && value.starts_with(b"{");
+        Self {
+            id: id.to_owned(),
+            binding: is_read
+                .then(|| serde_json::from_slice(value).ok())
+                .flatten(),
+        }
+    }
+}

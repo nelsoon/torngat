@@ -1,6 +1,6 @@
 //! Decisions, case by case.
 
-use torngat_api::iam::{MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, RoleBinding};
+use torngat_api::iam::{MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
@@ -362,7 +362,7 @@ fn a_grant_that_gives_nothing_says_why() {
     let facts = w.facts(&web);
     let on = facts.chain.last().unwrap();
     let catalogue = Catalogue::predefined();
-    let of = |change: fn(&mut RoleBinding), providers: &[Provider]| {
+    let of = |change: fn(&mut torngat_iam::BindingRecord), providers: &[Provider]| {
         let mut b = on.bindings[0].clone();
         change(b.binding.as_mut().unwrap());
         standing(&catalogue, on, providers, &b)
@@ -376,15 +376,15 @@ fn a_grant_that_gives_nothing_says_why() {
     assert_eq!(of(|_| {}, &[]), Some(NotApplied::ProviderGone));
     assert_eq!(of(|_| {}, &disabled), Some(NotApplied::ProviderDisabled));
     assert_eq!(
-        of(|b| b.metadata.node_uid = Some(uid(9)), known),
+        of(|b| b.node_uid = Some(uid(9)), known),
         Some(NotApplied::AnotherIncarnation)
     );
     assert_eq!(
-        of(|b| b.spec.role = role("robot"), known),
+        of(|b| b.role = role("robot"), known),
         Some(NotApplied::UnknownRole)
     );
     assert_eq!(
-        of(|b| b.spec.role = role("platform.viewer"), known),
+        of(|b| b.role = role("platform.viewer"), known),
         Some(NotApplied::MisplacedRole)
     );
     // One that gives nothing in the ordinary course is not damaged.

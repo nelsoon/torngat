@@ -4,8 +4,7 @@ use std::collections::BTreeSet;
 
 use torngat_api::iam::{
     MAX_PRINCIPAL_ID_LEN, MAX_ROLE_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS, MAX_ROLE_RECORD_LEN,
-    MAX_ROLE_TITLE_LEN, Node, NodeKind, NotApplied, Principal, RoleBindingSpec, RoleError,
-    RoleOwner,
+    MAX_ROLE_TITLE_LEN, Node, NodeKind, NotApplied, Principal, RoleError, RoleOwner,
 };
 use torngat_api::identity::Groups;
 use torngat_iam::{
@@ -119,8 +118,8 @@ fn read(rows: &[(&str, &[u8])]) -> Catalogue {
 /// Grants a custom role, as the server stores it.
 fn grant(w: &mut World, id: u128, on: &Node, r: (&str, RoleOwner, u128), to: Principal) {
     w.grant(id, on, r.0, to);
-    let spec = &mut w.bindings.last_mut().unwrap().spec;
-    (spec.role_owner, spec.role_uid) = (Some(r.1), Some(uid(r.2)));
+    let granted = w.bindings.last_mut().unwrap();
+    (granted.role_owner, granted.role_uid) = (Some(r.1), Some(uid(r.2)));
 }
 
 fn ask(w: &World, c: &Catalogue, who: &Who, p: Permission, on: &Node) -> Outcome {
@@ -637,8 +636,8 @@ fn two_roles_of_one_name_are_never_mixed() {
     for (role_owner, role_uid) in [(Some(owner), None), (None, Some(uid(ROLE)))] {
         let mut w = world();
         w.grant(100, &web, "billing", principal(CORP, "ann"));
-        let spec = &mut w.bindings[0].spec;
-        (spec.role_owner, spec.role_uid) = (role_owner, role_uid);
+        let granted = &mut w.bindings[0];
+        (granted.role_owner, granted.role_uid) = (role_owner, role_uid);
         assert_eq!(why(&w, &catalogue, &web), Some(NotApplied::Unreadable));
         for p in [READ, WRITE] {
             assert!(!allows(&w, &catalogue, &ann, p, &web));
@@ -692,13 +691,10 @@ fn an_owner_this_version_does_not_know_gives_nothing() {
         READ,
         &web
     ));
-    let text = format!(
-        r#"{{"role":"admin","role_owner":"project","role_uid":"{}","principal":{{"kind":"user","provider":"corp","provider_uid":"{}","id":"ann"}}}}"#,
-        uid(ROLE),
-        uid(CORP)
-    );
-    let spec: RoleBindingSpec = serde_json::from_str(&text).unwrap();
-    w.bindings[0].spec = spec;
+    let mut stored = serde_json::to_value(&w.bindings[0]).unwrap();
+    stored["role_owner"] = "project".into();
+    stored["role_uid"] = uid(ROLE).to_string().into();
+    w.bindings[0] = serde_json::from_value(stored).unwrap();
     let catalogue = with([custom("admin", acme(), ROLE, &[READ])]);
     assert_eq!(why(&w, &catalogue, &web), Some(NotApplied::UnknownRole));
     assert_eq!(told(&catalogue, &w.facts(&web)), [NotApplied::UnknownRole]);

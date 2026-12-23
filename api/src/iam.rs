@@ -30,6 +30,9 @@ use crate::{Etag, Name};
 pub const MAX_PRINCIPAL_ID_LEN: usize = 255;
 /// Most role bindings on one node (those it inherits are not counted).
 pub const MAX_ROLE_BINDINGS_PER_NODE: usize = 256;
+/// Longest record of a role binding as stored, in bytes. One that names a user by an identifier full
+/// of characters that JSON escapes, or that such a user makes, can be longer: it is refused.
+pub const MAX_ROLE_BINDING_RECORD_LEN: usize = 1536;
 /// What the name of a role of the platform starts with, and of no other role.
 pub const PLATFORM_ROLE_PREFIX: &str = "platform.";
 /// Most custom roles of one owner: an organization, or the platform.
@@ -164,7 +167,10 @@ impl<'de> Deserialize<'de> for RoleOwner {
 
 /// The value of a field that is there: `null` is refused. Read as a field left out, it would turn
 /// a custom role into the predefined one of its name.
-fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+#[doc(hidden)]
+pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
@@ -327,11 +333,34 @@ impl AccountOwner {
     }
 }
 
-/// What a role binding says. A field that is not known is refused, not left out: one of a later
-/// release could narrow what the binding gives.
+/// What a role binding says, in an answer. In a request it is [`NewRoleBindingSpec`], which has the
+/// same fields and takes no other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleBindingSpec {
+    pub role: RoleName,
+    /// Whose role it is; absent for a predefined role.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role_owner: Option<RoleOwner>,
+    /// The uid of a custom role; absent for a predefined one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role_uid: Option<Uuid>,
+    pub principal: Principal,
+}
+
+/// What a request asks of a role binding. A field that is not known is refused, not left out: a
+/// misspelt `role_owner` would ask for the predefined role of the name, and one of a later release
+/// could narrow what the binding gives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RoleBindingSpec {
+pub struct NewRoleBindingSpec {
     pub role: RoleName,
     /// Whose role it is. Left out for a predefined role, and then no other role is meant.
     #[serde(
@@ -362,7 +391,7 @@ pub fn valid_principal_id(id: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateRoleBindingRequest {
-    pub spec: RoleBindingSpec,
+    pub spec: NewRoleBindingSpec,
 }
 
 impl CreateRoleBindingRequest {
@@ -379,7 +408,7 @@ impl CreateRoleBindingRequest {
     /// What the kind of node is enough to check. Not public: it does not say whether a service
     /// account can be granted a role there.
     fn validate(&self, on: NodeKind) -> Result<(), RoleBindingError> {
-        let RoleBindingSpec {
+        let NewRoleBindingSpec {
             role,
             role_owner,
             role_uid,
@@ -417,22 +446,28 @@ pub enum Origin {
     Recovery,
 }
 
-/// What the server says of a role binding. All of it is server-set.
+/// What the server says of a role binding. All of it is server-set. Of one that cannot be read
+/// ([`NotApplied::Unreadable`]) there is only the id, which revokes it, and the node it is on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RoleBindingMeta {
     /// The binding's id, in paths too. Never used again.
     pub uid: Uuid,
     pub node: Node,
     /// The uid the node had when the role was granted: a node deleted and made again under its
-    /// name is another one, where the binding gives nothing. Absent on the platform alone.
+    /// name is another one, where the binding gives nothing. Absent on the platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<Uuid>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub create_time: OffsetDateTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub create_time: Option<OffsetDateTime>,
     /// Who granted the role, as the server's log names them.
-    pub created_by: String,
-    pub origin: Origin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 /// Why a role binding gives nothing.
@@ -469,16 +504,19 @@ pub struct RoleBindingStatus {
     pub reason: Option<NotApplied>,
 }
 
-/// One role, given to one user, group or service account on one node. Not an [`crate::Object`]: it has no name, no
-/// labels, and can sit on a folder.
+/// One role, given to one user, group or service account on one node, as an answer shows it. Not an
+/// [`crate::Object`]: it has no name, no labels, and can sit on a folder. A field of a later release
+/// is passed over, but for one in `node` or in `principal`, which are what requests name too.
 ///
 /// A role binding only ever gives: none denies anything or narrows another. So one that cannot be
-/// read gives nothing and is passed over. What denies is never a field of this type.
+/// read gives nothing, and is shown without its `spec`, to be revoked by its id. What denies is
+/// never a field of this type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RoleBinding {
     pub metadata: RoleBindingMeta,
-    pub spec: RoleBindingSpec,
+    /// Absent when what is stored cannot be read; the status then says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<RoleBindingSpec>,
     #[serde(default)]
     pub status: RoleBindingStatus,
 }
@@ -846,61 +884,47 @@ mod tests {
         );
     }
 
-    /// The binding as JSON. A field that what is stored of it does not know is refused: left out, a
-    /// later release's condition would read as a binding without one.
+    /// The binding as answered. A field of a later release does not keep a client from reading it,
+    /// while the same field in a request is refused.
     #[test]
-    fn a_role_binding_refuses_what_it_does_not_know() {
-        let known = json!({
-            "metadata": {
-                "uid": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b",
-                "node": {"kind": "folder", "org": "acme", "folder": "eng"},
-                "node_uid": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c",
-                "create_time": "2026-12-14T10:00:00Z",
-                "created_by": "laptop",
-                "origin": "setup_code",
-            },
-            "spec": {
-                "role": "viewer",
-                "principal": {
-                    "kind": "group",
-                    "provider": "corp",
-                    "provider_uid": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d",
-                    "id": "ops",
-                },
-            },
-            "status": {},
-        });
-        let read: RoleBinding = serde_json::from_value(known.clone()).unwrap();
-        assert_eq!(serde_json::to_value(&read).unwrap(), known);
-        let mut on_platform = known.clone();
-        on_platform["metadata"]["node"] = json!({"kind": "platform"});
-        for known in [&known, &on_platform] {
-            assert!(serde_json::from_value::<RoleBinding>(known.clone()).is_ok());
-            for at in [
-                "",
-                "/metadata",
-                "/metadata/node",
-                "/spec",
-                "/spec/principal",
-            ] {
-                let mut more = known.clone();
-                more.pointer_mut(at).unwrap()["until"] = json!("2027-01-01T00:00:00Z");
-                let read = serde_json::from_value::<RoleBinding>(more);
-                assert!(read.is_err(), "{at:?} of {known}");
-            }
+    fn an_answered_role_binding_known_answer() {
+        const KNOWN: &str = r#"{"metadata":{"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"folder","org":"acme","folder":"eng"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","create_time":"2026-12-14T10:00:00Z","created_by":"laptop","origin":"setup_code"},"spec":{"role":"viewer","principal":{"kind":"group","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ops"}},"status":{"applies":false,"reason":"provider_gone"}}"#;
+        let read: RoleBinding = serde_json::from_str(KNOWN).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), KNOWN);
+        let known: serde_json::Value = serde_json::from_str(KNOWN).unwrap();
+        for at in ["", "/metadata", "/spec", "/status"] {
+            let mut later = known.clone();
+            later.pointer_mut(at).unwrap()["note"] = json!("of a later release");
+            let later = serde_json::from_value::<RoleBinding>(later).unwrap();
+            assert_eq!(later, read, "{at:?}");
         }
-        for (at, unknown) in [
-            ("/spec/principal/kind", "robot"),
-            ("/spec/role", "a.b"),
-            ("/metadata/origin", "elsewhere"),
-            ("/metadata/node/kind", "region"),
+    }
+
+    /// One that cannot be read (owner's decision Q720 a): what revokes it, and why it gives nothing.
+    #[test]
+    fn an_unreadable_role_binding_s_answer_known_answer() {
+        const KNOWN: &str = r#"{"metadata":{"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"project","org":"acme","project":"web"}},"status":{"applies":false,"reason":"unreadable"}}"#;
+        let read: RoleBinding = serde_json::from_str(KNOWN).unwrap();
+        assert_eq!(read.spec, None);
+        assert_eq!(read.status.reason, Some(NotApplied::Unreadable));
+        assert_eq!(serde_json::to_string(&read).unwrap(), KNOWN);
+    }
+
+    /// A misspelt owner would otherwise ask for the predefined role of the name.
+    #[test]
+    fn a_request_refuses_a_field_it_does_not_know() {
+        let known = serde_json::to_value(request("viewer", "u")).unwrap();
+        assert!(serde_json::from_value::<CreateRoleBindingRequest>(known.clone()).is_ok());
+        for (at, field) in [
+            ("", "until"),
+            ("/spec", "roleOwner"),
+            ("/spec", "until"),
+            ("/spec/principal", "providerUid"),
         ] {
-            let mut other = known.clone();
-            *other.pointer_mut(at).unwrap() = json!(unknown);
-            assert!(
-                serde_json::from_value::<RoleBinding>(other).is_err(),
-                "{at}"
-            );
+            let mut more = known.clone();
+            more.pointer_mut(at).unwrap()[field] = json!("organization");
+            let read = serde_json::from_value::<CreateRoleBindingRequest>(more);
+            assert!(read.is_err(), "{at:?}: {field}");
         }
     }
 
@@ -1036,6 +1060,8 @@ mod tests {
             assert_eq!(read.role_owner, owner);
             assert_eq!(read.role_uid, uid.map(|u| u.parse().unwrap()));
             assert_eq!(serde_json::to_string(&read).unwrap(), known);
+            let sent: NewRoleBindingSpec = serde_json::from_str(&known).unwrap();
+            assert_eq!(serde_json::to_string(&sent).unwrap(), known);
         }
         for (reason, known) in [
             (NotApplied::RoleReplaced, "role_replaced"),

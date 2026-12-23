@@ -9,6 +9,11 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use torngat_api::Name;
+use torngat_api::iam::{
+    MAX_CUSTOM_ROLES_PER_OWNER, MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE,
+    MAX_ROLE_RECORD_LEN,
+};
+use torngat_api::tenancy::MAX_FOLDER_DEPTH;
 use torngat_iam::{Evaluator, Outcome, Permission, Principal, Roles, Undecided, User};
 use torngat_members::leader::{Answer, ReadIndexed};
 use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
@@ -196,19 +201,17 @@ fn grant(id: Uuid, on: &Scope, node_uid: Option<Uuid>, role: &str, who: &str) ->
     } else {
         PLATFORM_IDP
     };
-    let mut metadata = json!({
-        "uid": id, "node": node(on), "create_time": "2026-12-22T00:00:00Z",
-        "created_by": "test", "origin": "direct",
+    let mut record = json!({
+        "v": 1, "uid": id, "node": node(on), "role": role,
+        "principal": {
+            "kind": "user", "provider": "idp", "provider_uid": provider, "id": who,
+        },
+        "create_time": "2026-12-22T00:00:00Z", "created_by": "test", "origin": "direct",
     });
     if let Some(uid) = node_uid {
-        metadata["node_uid"] = json!(uid);
+        record["node_uid"] = json!(uid);
     }
-    json!({
-        "metadata": metadata,
-        "spec": {"role": role, "principal": {
-            "kind": "user", "provider": "idp", "provider_uid": provider, "id": who,
-        }},
-    })
+    record
 }
 
 fn network() -> Value {
@@ -530,7 +533,7 @@ async fn a_damaged_role_binding_is_passed_over_and_told() {
         "admin",
         "v",
     );
-    later["spec"]["only_from"] = json!("a later release");
+    later["only_from"] = json!("a later release");
     for (id, value) in [("a-list", json!([1])), ("later", later)] {
         e.put(&format!("iam/orgs/acme/projects/web/bindings/{id}"), value)
             .await;
@@ -568,8 +571,8 @@ async fn a_role_binding_of_a_custom_role_gives_nothing_and_stops_no_other() {
             on => Some(uid(&e.store, on).await),
         };
         let mut binding = grant(id.parse().unwrap(), on, of, role, who);
-        binding["spec"]["role_owner"] = json!(owner);
-        binding["spec"]["role_uid"] = json!(Uuid::from_u128(9));
+        binding["role_owner"] = json!(owner);
+        binding["role_uid"] = json!(Uuid::from_u128(9));
         let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
         e.put(&key, binding).await;
     };
@@ -764,6 +767,29 @@ async fn a_read_over_its_bound_refuses() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Every user of a project whose name another one had is decided on by its own role bindings: those
+/// of the old one, as many as a decision reads at most, are gone before the new one is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_project_s_users_are_not_held_up_by_an_old_one_s_role_bindings() {
+    let e = Env::new().await;
+    for _ in 0..MAX_SET_ROWS {
+        e.grant(&web(), "admin", "old").await;
+    }
+    // Ended, and its delete cut before it cleared anything.
+    e.delete(state_key(&web()).unwrap().as_str()).await;
+    e.delete(record_key(&web()).unwrap().as_str()).await;
+    let new = "/v1/orgs/acme/projects?project_id=web";
+    let made = e.call(Roles::default(), "POST", new, json!({"spec": {}}));
+    let (status, _, body) = made.await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    e.grant(&web(), "viewer", "vera").await;
+    let vera = e.status(e.user("vera"), "GET", NETWORKS).await;
+    assert_eq!(vera, StatusCode::OK);
+    let old = e.status(e.user("old"), "GET", NETWORKS).await;
+    assert_eq!(old, StatusCode::FORBIDDEN);
+    e.store.shutdown().await.unwrap();
+}
+
 /// What one decision reads at most fits the bounds of a [`ReadSet`], by the bounds of what is read:
 /// so no tenant can make its own calls, or another's, fail by what it stores.
 #[test]
@@ -782,21 +808,13 @@ fn the_load_s_worst_case_fits_its_bound() {
         project: Name::new(&long).unwrap(),
     };
     let id = Uuid::max();
-    // The longest a character of the identifier can be in JSON: a quote, escaped.
-    let who = "\"".repeat(torngat_api::iam::MAX_PRINCIPAL_ID_LEN);
-    let mut binding = grant(id, &on, Some(id), &long, &who);
-    binding["spec"]["principal"]["provider"] = json!(long);
-    // The longest author is a person: their identifier again, its escapes escaped.
-    let author = testing::person(7, &who).author() + &"x".repeat(2 * long.len());
-    assert!(json!(author).to_string().len() > 4 * who.len());
-    binding["metadata"]["created_by"] = json!(author);
     let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
-    let row = key.len() + binding.to_string().len();
+    let row = key.len() + MAX_ROLE_BINDING_RECORD_LEN;
     let user = As::of(id, "u").0;
     let plan = Plan::new(&Who::User(user), &on, None).unwrap();
     let nodes = plan.nodes.len();
     assert_eq!((nodes, plan.prefixes.len()), (2, 3));
-    let rows = torngat_api::iam::MAX_ROLE_BINDINGS_PER_NODE;
+    let rows = MAX_ROLE_BINDINGS_PER_NODE;
     assert!(rows <= MAX_SET_ROWS);
     // The largest record that a provider can have: each text as long as it may be, of characters
     // that JSON writes as two where the type allows one.
@@ -842,8 +860,58 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert!(stored > 2 * (MAX_CA_LEN - 100), "{stored}");
     let provider = format!("iam/orgs/{long}/providers/{long}").len() + stored;
     let providers = MAX_PROVIDERS_PER_ORGANIZATION * provider;
-    let worst = nodes * (STATE + rows * row) + RECORD + providers;
+    // The custom roles of the organization, which this read is to have as well (#559).
+    let role = format!("iam/orgs/{long}/roles/{long}").len() + MAX_ROLE_RECORD_LEN;
+    let roles = MAX_CUSTOM_ROLES_PER_OWNER * role;
+    let worst = nodes * (STATE + rows * row) + RECORD + providers + roles;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
+}
+
+/// The largest read there is to be, once projects are in folders (#555), from the store: as many role
+/// bindings as a node can have, each as long as one can be, on each of the folders above a project,
+/// with the folders' states, the project's record and the tree of the folders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_role_bindings_of_four_folders_fit_in_one_read() {
+    // Two names, a uid and the JSON around them, for each of the 256 folders of an organization.
+    const TREE: usize = 256 * 200;
+    let e = Env::new().await;
+    let long = "n".repeat(torngat_api::name::MAX_NAME_LEN);
+    let mut kept = vec![("tenancy/record".to_owned(), 32 << 10)];
+    kept.push(("tenancy/tree".to_owned(), TREE));
+    let mut prefixes = Vec::new();
+    for f in 0..MAX_FOLDER_DEPTH {
+        kept.push((format!("tenancy/state/{f}"), 512));
+        let folder = format!("f{f}{}", &long[2..]);
+        let segs = ["orgs", &long, "folders", &folder, "bindings"];
+        prefixes.push(Prefix::new("iam", segs).unwrap());
+        for _ in 0..MAX_ROLE_BINDINGS_PER_NODE {
+            let id = Uuid::now_v7();
+            let mut record = grant(id, &web(), Some(id), &long, "u");
+            record["node"] = json!({"kind": "folder", "org": long, "folder": folder});
+            let short = record.to_string().len() - "test".len();
+            record["created_by"] = json!("a".repeat(MAX_ROLE_BINDING_RECORD_LEN - short));
+            let (id, value) = (id.to_string(), record.to_string().into_bytes());
+            assert_eq!(value.len(), MAX_ROLE_BINDING_RECORD_LEN);
+            assert!(StoredBinding::decode(&id, &value).binding.is_some());
+            let key = Key::new("iam", segs.into_iter().chain([id.as_str()])).unwrap();
+            e.put_raw(key.as_str(), value).await;
+        }
+    }
+    for (key, len) in &kept {
+        e.put_raw(key, vec![b'x'; *len]).await;
+    }
+    let keys = kept.iter().map(|(key, _)| at(key)).collect();
+    let set = ReadSet::new(keys, prefixes).unwrap();
+    let read = e.store.read_set(&set).await.unwrap();
+    let rows: Vec<_> = read.prefixes.iter().map(Vec::len).collect();
+    assert_eq!(rows, [MAX_ROLE_BINDINGS_PER_NODE; MAX_FOLDER_DEPTH]);
+    let rows = read.prefixes.iter().flatten();
+    let rows: usize = rows.map(|(k, v)| k.as_str().len() + v.value.len()).sum();
+    let kept: usize = read.keys.iter().flatten().map(|v| v.value.len()).sum();
+    // With room for more to be read beside them.
+    assert_eq!((rows, kept), (1_767_424, 86_016));
+    assert!(rows + kept + (128 << 10) < MAX_SET_BYTES);
+    e.store.shutdown().await.unwrap();
 }
 
 /// A source of read indexes that answers each set when it is told to.

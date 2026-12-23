@@ -2116,22 +2116,21 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                 })
                 .collect();
             if let Some(on) = chain.last_mut() {
-                let binding = json!({
-                    "metadata": {
-                        "uid": own,
-                        "node": on.node,
-                        "node_uid": on.state.map(|s| s.uid),
-                        "create_time": "2026-12-14T10:00:00Z",
-                        "created_by": "laptop",
-                        "origin": "direct",
+                let mut binding = json!({
+                    "v": 1,
+                    "uid": own,
+                    "node": on.node,
+                    "role": role,
+                    "principal": {
+                        "kind": "user", "provider": "corp", "provider_uid": own, "id": "ann",
                     },
-                    "spec": {
-                        "role": role,
-                        "principal": {
-                            "kind": "user", "provider": "corp", "provider_uid": own, "id": "ann",
-                        },
-                    },
+                    "create_time": "2026-12-14T10:00:00Z",
+                    "created_by": "laptop",
+                    "origin": "direct",
                 });
+                if let Some(state) = on.state {
+                    binding["node_uid"] = json!(state.uid);
+                }
                 on.bindings.push(StoredBinding {
                     id: own.to_string(),
                     binding: Some(serde_json::from_value(binding).unwrap()),
