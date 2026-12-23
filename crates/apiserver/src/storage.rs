@@ -305,7 +305,7 @@ async fn undo(
         };
         match done {
             Ok(_) | Err(ApiError::NotFound(_)) => return Ok(None),
-            Err(ApiError::Aborted(_)) => continue,
+            Err(ApiError::Aborted(_)) if !by.refused() => continue,
             Err(e) => return Err(e),
         }
     }

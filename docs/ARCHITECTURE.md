@@ -769,12 +769,16 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`the_largest_create_leaves_room_for_a_quota` counts the largest create with them). When one of these
   fails nothing is written, and the request is decided again from the check of its caller on: refused, or
   written on what was read then; `ABORTED` when the name has another object by then, and after 10 decisions in
-  all. A create needs its project active, a change only not being deleted, a delete neither. What
-  the request writes after its first commit (`finishing`) is not proved, so that a role taken away in between
-  leaves nothing half done. So whoever changes what a decision reads (a role binding, a provider, a project's
-  record) puts the state key of that place again in the same transaction. The controller program's named
-  operations (members, the level's hold, a node's removal, renewal tokens, the list of administrator keys) take no
-  such condition yet (#556).
+  all. A create needs its project active, a change only not being deleted, a delete of what is in a project
+  neither. A node of which only the identity is left has no record to mark: the first commit of its removal
+  is the delete of the absent record, which writes nothing but takes the proof. What the request writes
+  after its first commit (`finishing`) is not proved, so that a role taken away in between leaves nothing
+  half done. So whoever changes what a decision reads (a role binding, a provider, a project's record) puts
+  the state key of that place again in the same transaction. The controller program's named operations
+  (members, the level's hold, a node's removal, renewal tokens) take no such condition yet (#556); a change
+  of the list of administrator keys is made on the revision at which the caller's key was still on it. A
+  delete of a project or an organization that goes on from the mark of an earlier one is decided at the gate
+  only: it does what that mark decided, and the mark was proved.
 - Every route is on one side of the API, the customers' or the operators' (`Side` and `sides_of`,
   `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators',
   `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` is on

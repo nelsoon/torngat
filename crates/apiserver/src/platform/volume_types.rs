@@ -126,7 +126,7 @@ pub(crate) async fn delete_type_then(
     mut at: impl AsyncFnMut(Step),
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let key = TYPES.key(&Scope::Platform, n)?;
-    let (mut by, mut asked) = (by.clone(), None);
+    let mut asked = None;
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -140,6 +140,8 @@ pub(crate) async fn delete_type_then(
             return Err(ApiError::NotFound(TYPES.full_name(&Scope::Platform, n)));
         }
         t.metadata.etag = None;
+        // What goes on from the mark of an earlier delete is proved too.
+        let mut ending = by.clone();
         if t.metadata.delete_time.is_none() {
             etag?;
             // Before the mark too: a type in use is refused without holding up any create.
@@ -150,7 +152,7 @@ pub(crate) async fn delete_type_then(
             let put = by.put(key.clone(), serde_json::to_vec(&t)?, as_read);
             match put.await {
                 // What follows takes the mark off, or ends the delete.
-                Ok(marked) => (revision, by) = (marked, by.finishing()),
+                Ok(marked) => (revision, ending) = (marked, by.finishing()),
                 Err(StoreError::PreconditionFailed { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -159,14 +161,14 @@ pub(crate) async fn delete_type_then(
         // The delete and the end of the mark are both on the marked revision: of the deletes that
         // go on from one mark, one decides, and the others look again.
         let Err(refused) = refuse_named(st, n, async || at(Step::Volumes).await).await else {
-            match TYPES.delete(&by, &Scope::Platform, n, revision).await {
-                Err(ApiError::Aborted(_)) => continue,
+            match TYPES.delete(&ending, &Scope::Platform, n, revision).await {
+                Err(ApiError::Aborted(_)) if !ending.refused() => continue,
                 done => return done.map(|()| Json(serde_json::json!({}))),
             }
         };
         t.metadata.delete_time = None;
         let marked = Precondition::Revision(revision);
-        let put = by.put(key, serde_json::to_vec(&t)?, marked);
+        let put = ending.put(key, serde_json::to_vec(&t)?, marked);
         return match put.await {
             Ok(_) | Err(StoreError::PreconditionFailed { .. }) => Err(refused),
             Err(e) => Err(e.into()),

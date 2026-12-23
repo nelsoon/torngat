@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use torngat_api::tenancy::State as Life;
+use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Operation, Transaction};
 
 use super::*;
@@ -20,6 +21,17 @@ const TYPE: &str = "/v1/platform/volumeTypes/fast";
 const TYPE_KEY: &str = "platform/volumetypes/fast";
 const NODE: &str = "/v1/platform/nodes/n1";
 const NODE_KEY: &str = "platform/nodes/n1";
+const IDENTITY_KEY: &str = "platform/nodeidentities/n1";
+const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
+const FINISH: &str = "/v1/orgs/acme/projects/web/images/up/upload:finish";
+const VOLUME_KEY: &str = "storage/orgs/acme/projects/web/volumes/v1";
+
+const OTHER_KEY: AdminFingerprint = AdminFingerprint([9; 32]);
+
+fn admin_key(name: &str, fingerprint: AdminFingerprint) -> AdminKey {
+    let name = Name::new(name).unwrap();
+    AdminKey { name, fingerprint }
+}
 
 /// A request: its method and URI, its body, and the first key its handler reads.
 type Asked = (&'static str, &'static str, Value, &'static str);
@@ -63,6 +75,41 @@ impl Env {
         e
     }
 
+    /// The image `up` of `web`, all of it uploaded, for the finish of its upload.
+    async fn upload(&self) {
+        let (disk, uid) = (&b"disk"[..], Uuid::now_v7());
+        let source = json!({"checksum": {"sha256": torngat_pki::hex_sha256(disk)}});
+        let meta = json!({"name": "up", "scope": web(), "uid": uid, "generation": 1});
+        let spec = json!({"source": source, "volume_type": "fast"});
+        let up = json!({"metadata": meta, "spec": spec});
+        self.put(UPLOAD_KEY, up).await;
+        let uploads = self.st.uploads.as_ref().unwrap();
+        uploads.put_part(uid, 1, disk).await.unwrap();
+    }
+
+    /// The identity of the node `n1`, which has no record, and two join tokens bound to its name.
+    async fn identity_left(&self) -> [String; 2] {
+        self.put(IDENTITY_KEY, json!({})).await;
+        let tokens = [1, 2].map(|i| format!("platform/jointokens/t{i}"));
+        for token in &tokens {
+            self.put(token, json!({"node": "n1"})).await;
+        }
+        tokens
+    }
+
+    /// The answer to `asked`, with `meanwhile` run beside it.
+    async fn call_beside(
+        &self,
+        who: impl Evaluator + 'static,
+        (method, uri, body): (&str, &str, Value),
+        meanwhile: impl Future<Output = ()>,
+    ) -> (StatusCode, String) {
+        let both = async { tokio::join!(self.call(who, method, uri, body), meanwhile).0 };
+        let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+        let (status, _, body) = both.unwrap();
+        (status, body)
+    }
+
     /// Everything a request of these tests could write.
     async fn values(&self) -> Vec<Option<Vec<u8>>> {
         let mut values = Vec::new();
@@ -89,10 +136,7 @@ impl Env {
             change().await;
             drop(go);
         };
-        let both = async { tokio::join!(self.call(who, method, uri, body), meanwhile).0 };
-        let both = tokio::time::timeout(Duration::from_secs(60), both).await;
-        let (status, _, body) = both.unwrap();
-        (status, body)
+        self.call_beside(who, (method, uri, body), meanwhile).await
     }
 
     /// Writes `on`'s state key as it is, with `and`, as every writer of a role binding is to.
@@ -187,12 +231,8 @@ async fn a_platform_write_decided_before_its_grant_went_is_refused() {
 /// a project or on the platform; one still on the list, changed meanwhile, goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_removed_before_the_write_writes_nothing() {
-    let named = |name: &str, fingerprint| AdminKey {
-        name: Name::new(name).unwrap(),
-        fingerprint,
-    };
-    let ours = named("test", testing::admin_key().1);
-    let other = named("other", torngat_pki::admin::AdminFingerprint([9; 32]));
+    let ours = admin_key("test", testing::admin_key().1);
+    let other = admin_key("other", OTHER_KEY);
     let on_platform = ("PATCH", TYPE, labels(), TYPE_KEY);
     for asked in in_project().into_iter().chain([on_platform]) {
         let what = format!("{} {}", asked.0, asked.1);
@@ -215,15 +255,88 @@ async fn a_key_removed_before_the_write_writes_nothing() {
     }
 }
 
+/// The same for a node of which only the identity is left, whose removal has no record to mark: it is
+/// not revoked by a key or a role that is gone, and the join tokens bound to its name stay. With the
+/// role still there all of it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_identity_is_not_revoked_on_an_old_decision() {
+    let ours = AdminKeys::new(vec![admin_key("test", testing::admin_key().1)]).unwrap();
+    let other = AdminKeys::new(vec![admin_key("other", OTHER_KEY)]).unwrap();
+    let asked = ("DELETE", NODE, json!({}), NODE_KEY);
+    let olga = || As::operator("olga");
+    for bound in [false, true] {
+        let e = Env::new().await;
+        let tokens = e.identity_left().await;
+        if !bound {
+            for token in &tokens {
+                e.delete(token).await;
+            }
+        }
+        let left = async || {
+            let mut left = vec![e.value(IDENTITY_KEY).await];
+            for token in &tokens {
+                left.push(e.value(token).await);
+            }
+            left
+        };
+        let before = left().await;
+        let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let taken = async || e.revoke(&Scope::Platform, &admin).await;
+        let (status, body) = e.call_then(olga(), asked.clone(), taken).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "bound: {bound}: {body}");
+        assert_eq!(left().await, before, "bound: {bound}");
+        let removed = async || testing::write_keys(&e.store, &other).await;
+        let answer = e.call_then(Roles::default(), asked.clone(), removed);
+        let (status, body) = answer.await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "bound: {bound}: {body}");
+        assert_eq!(left().await, before, "bound: {bound}");
+        testing::write_keys(&e.store, &ours).await;
+        // A refusal is from a list kept for a second.
+        e.st.admin_keys.forget().await;
+        e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let (status, body) = e.call_then(olga(), asked.clone(), async || {}).await;
+        assert_eq!(status, StatusCode::OK, "bound: {bound}: {body}");
+        assert_eq!(left().await, [None, None, None], "bound: {bound}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// A role taken away between two of the join tokens that go with a node's identity leaves no half
+/// removal: what the first commit began is ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_taken_away_between_two_tokens_leaves_no_half_removal() {
+    let e = Env::new().await;
+    let tokens = e.identity_left().await;
+    let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    let (deleted, go) = e.store.pause_after_next_put(at(&tokens[0]));
+    let meanwhile = async {
+        deleted.await.unwrap();
+        assert!(e.value(&tokens[1]).await.is_some());
+        e.revoke(&Scope::Platform, &admin).await;
+        drop(go);
+    };
+    let delete = ("DELETE", NODE, json!({}));
+    let answer = e.call_beside(As::operator("olga"), delete, meanwhile);
+    let (status, body) = answer.await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for key in [IDENTITY_KEY, &tokens[0], &tokens[1]] {
+        assert_eq!(e.value(key).await, None, "{key}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// A project whose delete begins between the decision and the commit takes no create and no change,
 /// and what is in it can still be deleted: it could not be emptied otherwise. The same when the
 /// delete had begun before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_being_deleted_takes_deletes_only() {
-    for asked in in_project() {
+    let finish = ("POST", FINISH, json!({}), UPLOAD_KEY);
+    for asked in in_project().into_iter().chain([finish]) {
         for before in [false, true] {
             let what = format!("{} {}, begun before: {before}", asked.0, asked.1);
             let e = Env::filled().await;
+            e.upload().await;
+            let up = e.value(UPLOAD_KEY).await;
             let uid = uid(&e.store, &web()).await;
             let begins = async || change_state(&e.st, &web(), uid, Meanwhile::DeleteBegan).await;
             let (status, body) = if before {
@@ -241,6 +354,7 @@ async fn a_project_being_deleted_takes_deletes_only() {
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
                 assert!(body.contains("is being deleted"), "{what}: {body}");
             }
+            assert_eq!(e.value(UPLOAD_KEY).await, up, "{what}");
             e.store.shutdown().await.unwrap();
         }
     }
@@ -340,13 +454,135 @@ async fn a_role_taken_away_after_the_first_commit_leaves_no_half_delete() {
         e.revoke(&Scope::Platform, &admin).await;
         drop(go);
     };
-    let delete = e.call(As::operator("olga"), "DELETE", TYPE, json!({}));
-    let both = async { tokio::join!(delete, meanwhile).0 };
-    let both = tokio::time::timeout(Duration::from_secs(60), both).await;
-    let (status, _, body) = both.unwrap();
+    let delete = ("DELETE", TYPE, json!({}));
+    let answer = e.call_beside(As::operator("olga"), delete, meanwhile);
+    let (status, body) = answer.await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(e.value(TYPE_KEY).await, None);
     e.store.shutdown().await.unwrap();
+}
+
+/// Another delete takes the mark off a volume type while the one that made it, whose caller has lost
+/// the role by then, goes on: a mark is not made again without the proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_type_is_not_marked_again_on_an_old_decision() {
+    let e = Env::filled().await;
+    let before = e.value(TYPE_KEY).await;
+    let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    let (marked, go) = e.store.pause_after_next_put(at(TYPE_KEY));
+    let meanwhile = async {
+        marked.await.unwrap();
+        e.revoke(&Scope::Platform, &admin).await;
+        e.put_raw(TYPE_KEY, before.clone().unwrap()).await;
+        drop(go);
+    };
+    let delete = ("DELETE", TYPE, json!({}));
+    let answer = e.call_beside(As::operator("olga"), delete, meanwhile);
+    let (status, body) = answer.await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(e.value(TYPE_KEY).await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A create sent again that undoes a volume brought back, in a project that was deleted and made
+/// again once the undo had read the volume: the answer is the new decision's, not that of another
+/// look, for which the volume is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_refused_by_a_new_decision_is_not_tried_again() {
+    let e = Env::filled().await;
+    let id = Uuid::now_v7();
+    let uri = format!("/v1/orgs/acme/projects/web/volumes?volume_id=v1&request_id={id}");
+    let create = || {
+        let body = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+        ("POST", uri.as_str(), body)
+    };
+    let answer = e.call_beside(Roles::default(), create(), async {});
+    let (status, body) = answer.await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Not the volume that its request recorded, by the time it was created.
+    let volume = e.value(VOLUME_KEY).await.unwrap();
+    let mut back: Value = serde_json::from_slice(&volume).unwrap();
+    back["metadata"]["create_time"] = json!("2026-01-01T00:00:00Z");
+    e.put(VOLUME_KEY, back).await;
+    let old = uid(&e.store, &web()).await;
+    let (found, go) = e.store.pause_after_next_get(at(VOLUME_KEY));
+    let meanwhile = async {
+        found.await.unwrap();
+        // The next is the undo's.
+        let (read, undo) = e.store.pause_after_next_get(at(VOLUME_KEY));
+        drop(go);
+        read.await.unwrap();
+        change_state(&e.st, &web(), old, Meanwhile::MadeAgain).await;
+        e.delete(VOLUME_KEY).await;
+        drop(undo);
+    };
+    let answer = e.call_beside(Roles::default(), create(), meanwhile);
+    let (status, body) = answer.await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    e.store.shutdown().await.unwrap();
+}
+
+const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";
+
+/// The delete of the project `web`, whose uid is `uid`.
+fn delete_web(uid: Uuid) -> Asked {
+    let uri = format!("/v1/orgs/acme/projects/web?uid={uid}");
+    ("DELETE", uri.leak(), json!({}), WEB_STATE)
+}
+
+/// The delete of a project by an administrator of it whose role goes between the decision and the
+/// mark: it marks nothing. Another's role that changes does not stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_s_delete_decided_before_its_grant_went_is_refused() {
+    let e = Env::new().await;
+    let asked = delete_web(uid(&e.store, &web()).await);
+    let before = e.value(WEB_STATE).await;
+    let admin = e.grant(&web(), "admin", "pat").await;
+    let taken = async || e.revoke(&web(), &admin).await;
+    let (status, body) = e.call_then(e.user("pat"), asked.clone(), taken).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(e.value(WEB_STATE).await, before);
+    e.grant(&web(), "admin", "pat").await;
+    let other = async || e.moves(&web(), Vec::new()).await;
+    let (status, body) = e.call_then(e.user("pat"), asked, other).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(e.value(WEB_STATE).await, None);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A delete that goes on from the mark of an earlier one, whose caller loses the role once it was
+/// let in, does only what that mark had decided: an empty project ends, one with something in it is
+/// active again with all it had, and one that was put back since is not marked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_sent_again_does_no_more_than_the_mark_decided() {
+    for (filled, put_back, want) in [
+        (false, false, StatusCode::OK),
+        (true, false, StatusCode::BAD_REQUEST),
+        (false, true, StatusCode::FORBIDDEN),
+    ] {
+        let what = format!("filled: {filled}, put back: {put_back}");
+        let e = if filled {
+            Env::filled().await
+        } else {
+            Env::new().await
+        };
+        let uid = uid(&e.store, &web()).await;
+        let (active, held) = (e.value(WEB_STATE).await, e.values().await);
+        change_state(&e.st, &web(), uid, Meanwhile::DeleteBegan).await;
+        let admin = e.grant(&web(), "admin", "pat").await;
+        let taken = async || {
+            e.revoke(&web(), &admin).await;
+            if put_back {
+                change_state(&e.st, &web(), uid, Meanwhile::PutBack).await;
+            }
+        };
+        let (status, body) = e.call_then(e.user("pat"), delete_web(uid), taken).await;
+        assert_eq!(status, want, "{what}: {body}");
+        let left = if want == StatusCode::OK { None } else { active };
+        assert_eq!(e.value(WEB_STATE).await, left, "{what}");
+        assert_eq!(e.values().await, held, "{what}");
+        e.store.shutdown().await.unwrap();
+    }
 }
 
 /// A change of a project moves its state key: the decision of a user reads its record.

@@ -70,6 +70,14 @@ fn uses_of_the_store() -> BTreeSet<String> {
             };
             uses.insert(format!("{file} {}: {what}", function(&code, at)));
         }
+        // Taken out of the state by a pattern, which the above does not see.
+        for (at, open) in code.match_indices("AppState {") {
+            let fields = code[at + open.len()..].split('}').next().unwrap();
+            let named = |f: &str| f.trim().trim_start_matches("ref ").starts_with("seam");
+            if fields.split(',').any(named) {
+                uses.insert(format!("{file} {}: by a pattern", function(&code, at)));
+            }
+        }
     });
     uses
 }
@@ -78,7 +86,8 @@ fn uses_of_the_store() -> BTreeSet<String> {
 /// written past it is named here: what puts back or follows a commit that the request made, and the
 /// named operations of the controller program, which take no condition of their caller's (a limit
 /// stated in docs/SECURITY-NOTES.md). A new line here is a write that a role taken away does not
-/// stop: say why.
+/// stop: say why. A second write of the same kind in a function named here is not seen, nor is a handle
+/// that a function is given under another name.
 #[test]
 fn no_handler_writes_without_its_proof() {
     let known: BTreeSet<String> = KNOWN.iter().map(|&k| k.to_owned()).collect();
@@ -110,14 +119,19 @@ const KNOWN: &[&str] = &[
     "platform/nodes.rs remove_node: clone",
     "platform/nodes.rs undecommission: put",
     // The member's record that follows a node's roles, written with proof by `update_node`, and the
-    // roles as they were when that fails.
+    // roles as they were when that fails. An update that changes nothing writes nothing, and the
+    // record follows the stored roles all the same: not proved.
     "platform/members.rs follow_roles: member_create",
     "platform/members.rs follow_roles: member_make_controller",
     "platform/members.rs follow_roles: member_set_address",
     "platform/members.rs write_spec: put",
     "platform/members.rs write_spec: to role_write",
-    // Not proved yet (#556): the controller program's named operations.
+    // What an object that is gone left, on the condition that it is gone.
+    "tenancy/delete.rs clear: to write_at",
+    "tenancy/delete.rs clear_request: to write_at",
+    // On the revision of the list at which the caller's own key was still on it (`still_held`).
     "platform/admin_keys.rs replace: replace_admin_keys",
+    // Not proved yet (#556): the controller program's named operations.
     "platform/members.rs mark_removing: member_mark_removing",
     "platform/members.rs renew: member_renew",
     "platform/removals.rs end: member_end_wait",

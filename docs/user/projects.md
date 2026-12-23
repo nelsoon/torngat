@@ -69,7 +69,7 @@ the project stays as it was. An instance or a volume that is still being deleted
   it is removed yet), send the same delete again, with the `uid`. `404 NOT_FOUND` then means that it was done. `403 PERMISSION_DENIED`
   after a delete you sent can mean the same, when your role was on the project alone and went with it: an `admin` of the
   organization can send it again. Until then the project
-  may stay `deleting`: nothing can be created in it, and what is in it can still be deleted.
+  may stay `deleting`: nothing can be created or changed in it, and what is in it can still be deleted.
 - There is no undo. The project's operations can no longer be read, and what the platform kept of the creates sent with a
   `request_id` is removed.
 - The name is free again. A project made with it is a new, empty one, with another `uid`, in which no `request_id` was used

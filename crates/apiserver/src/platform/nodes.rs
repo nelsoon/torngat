@@ -704,17 +704,16 @@ async fn finish_removal(
 /// (put back if something came), then revoked and removed in one write ([`finish_removal`]).
 async fn remove_node(
     st: AppState,
-    mut by: Authorized,
+    by: Authorized,
     n: Name,
     key: Key,
     cur: Option<Versioned>,
     enrolled: bool,
 ) -> Result<(), ApiError> {
-    // Nothing is placed on a decommissioned node; the check is done again after.
     let mut decommissioned = None;
-    if let Some(c) = &cur {
+    let first = if let Some(c) = &cur {
         let mut node: Node = decode(&st, c.clone())?;
-        let was = (node.status.phase, node.spec.placement);
+        decommissioned = Some((node.status.phase, node.spec.placement));
         node.status.phase = NodePhase::Decommissioned;
         node.spec.placement = Placement::Ineligible;
         node.metadata.etag = None;
@@ -724,14 +723,20 @@ async fn remove_node(
             Precondition::Revision(c.revision),
         )
         .await
-        .map(|_| decommissioned = Some(was))
-        .map_err(|e| match e {
-            StoreError::PreconditionFailed { .. } => {
-                ApiError::Aborted("the node changed; re-read it and retry".into())
-            }
-            e => e.into(),
-        })?;
-        by = by.finishing();
+    } else {
+        // Only its identity is left. The delete of the absent record changes nothing: it is the
+        // commit that takes the proof, before the tokens and the identity go without one.
+        by.delete(key.clone(), Precondition::Absent).await
+    };
+    first.map_err(|e| match e {
+        StoreError::PreconditionFailed { .. } => {
+            ApiError::Aborted("the node changed; re-read it and retry".into())
+        }
+        e => e.into(),
+    })?;
+    let by = by.finishing();
+    // Nothing is placed on a decommissioned node: what is on it is looked at again.
+    if let Some(was) = decommissioned {
         match on_node(&st, &n).await {
             Ok(l) if l.is_empty() => {}
             other => {
