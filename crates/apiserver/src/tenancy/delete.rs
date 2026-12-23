@@ -193,14 +193,18 @@ pub(crate) async fn delete(
                 let cleanup = (!cleared).then(|| UNFINISHED.to_owned());
                 Ok(Deleted { cleanup })
             }
-            // Another delete ended it, or found something in it and put it back; or it was frozen.
             Err(StoreError::ConditionFailed { .. }) => {
-                to_delete(st, of, Some(uid)).await?;
+                let (_, now) = to_delete(st, of, Some(uid)).await?;
+                if now != marked {
+                    // Another delete ended it, or found something in it and put it back.
+                    return Err(changed(of));
+                }
                 if is_frozen(st, of).await? {
                     put_back(st, by, of, uid, marked, FROZEN).await?;
                     return Err(frozen(of));
                 }
-                Err(changed(of))
+                // The freeze that refused the write is lifted since.
+                continue;
             }
             Err(e) => Err(e.into()),
         };
