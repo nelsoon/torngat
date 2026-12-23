@@ -1,5 +1,5 @@
-//! Organizations as the operator makes, reads, lists and deletes them (`/v1/platform/organizations`). What an
-//! organization is, and its own routes: [`crate::tenancy`].
+//! Organizations as the operator makes, reads, lists and deletes them
+//! (`/v1/platform/organizations`). What an organization is, and its own routes: [`crate::tenancy`].
 
 use std::collections::BTreeMap;
 
