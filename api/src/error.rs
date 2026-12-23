@@ -41,10 +41,13 @@ pub enum Status {
     FailedPrecondition,
     Unavailable,
     Internal,
+    /// One of a later version. Never sent.
+    #[serde(other, skip_serializing)]
+    Other,
 }
 
 impl Status {
-    /// As it is sent.
+    /// As it is sent. [`Status::Other`], which is not, has a name that no status has.
     pub fn name(self) -> &'static str {
         match self {
             Self::InvalidArgument => "INVALID_ARGUMENT",
@@ -58,6 +61,7 @@ impl Status {
             Self::FailedPrecondition => "FAILED_PRECONDITION",
             Self::Unavailable => "UNAVAILABLE",
             Self::Internal => "INTERNAL",
+            Self::Other => "OTHER",
         }
     }
 }
@@ -150,6 +154,15 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(s).unwrap(), s.name());
         }
+    }
+
+    /// A client reads an error with a status it does not know, and never sends that on.
+    #[test]
+    fn a_later_status_is_read_as_other() {
+        let text = r#"{"error":{"code":418,"message":"x","status":"LATER"}}"#;
+        let read: ErrorBody = serde_json::from_str(text).unwrap();
+        assert_eq!((read.error.code, read.error.status), (418, Status::Other));
+        assert!(serde_json::to_value(read).is_err());
     }
 
     /// A client reads an error with a detail it does not know.

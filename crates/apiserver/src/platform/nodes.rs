@@ -33,7 +33,7 @@ const NODES: Kind = Kind {
 };
 
 /// The body of a node update: an [`Update`] of a [`NodeSpec`], as it was sent, for [`node_update`]
-/// to read.
+/// to read. The one body that is free JSON (`one_body_alone_holds_free_json`).
 #[derive(Debug, Deserialize)]
 #[serde(transparent)]
 pub struct NodeUpdateBody(serde_json::Value);

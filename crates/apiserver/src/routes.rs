@@ -457,6 +457,7 @@ pub struct Call {
 pub struct Table {
     routes: Vec<Route>,
     calls: Vec<Call>,
+    unserved: Vec<(&'static str, &'static str)>,
 }
 
 impl Table {
@@ -468,6 +469,13 @@ impl Table {
     /// each of them and none for itself.
     pub fn calls(&self) -> &[Call] {
         &self.calls
+    }
+
+    /// The custom methods, path and suffix, that were given a handler and are not served, as their
+    /// route does not list them: a mistake in the table, so none
+    /// (`every_custom_method_given_is_served`).
+    pub fn unserved(&self) -> &[(&'static str, &'static str)] {
+        &self.unserved
     }
 
     /// The route of `method` on the matched `path` (axum's form); `HEAD` is answered as `GET`,
@@ -716,13 +724,15 @@ impl Routes {
         self.put(route, vec![call], handler)
     }
 
-    /// Adds the custom methods of `path`, whose one parameter is the object they are called on:
-    /// `own`, under the permission of `access`, and those of `others` that `access` lists
-    /// ([`Needs::methods`]), each under its own. One it does not list is not served: the gate would
-    /// ask the permission of `own` for it. Any other suffix, or none, is `404`, before a body is
-    /// read.
+    /// Adds the custom methods of `path`, whose last parameter is the object they are called on:
+    /// `own` and `others`, each under the permission that `access` lists for it
+    /// ([`Needs::methods`]). `own` may be left out of the list, and is then under the permission of
+    /// `access`; not where the object is the one the scope is read from, whose name would keep the
+    /// suffix (`a_custom_method_is_asked_on_its_object`). Another one that is not listed is not
+    /// served ([`Table::unserved`]): the gate would ask the permission of `own` for it. Any other
+    /// suffix, or none, is `404`, before a body is read.
     fn add_methods(
-        self,
+        mut self,
         verb: Verb,
         path: &'static str,
         group: Group,
@@ -742,13 +752,14 @@ impl Routes {
             Access::AnyCaller => &[],
             Access::Needs(needs) => needs.methods,
         };
-        let others = others.into_iter().filter_map(|m| {
-            let (_, permission) = listed.iter().find(|(suffix, _)| *suffix == m.suffix)?;
-            Some((m, Some(*permission)))
-        });
-        let (calls, served): (Vec<_>, Vec<_>) = std::iter::once((own, access.permission()))
+        let listed = |m: &Custom| listed.iter().find(|(s, _)| *s == m.suffix).map(|(_, p)| *p);
+        let own_permission = listed(&own).or(access.permission());
+        let (others, unserved): (Vec<_>, Vec<_>) =
+            others.into_iter().partition(|m| listed(m).is_some());
+        let others = others.into_iter().map(|m| (listed(&m), m));
+        let (calls, served): (Vec<_>, Vec<_>) = std::iter::once((own_permission, own))
             .chain(others)
-            .map(|(m, permission)| {
+            .map(|(permission, m)| {
                 let call = Call {
                     verb,
                     path,
@@ -761,10 +772,13 @@ impl Routes {
                 (call, (m.suffix, m.serve))
             })
             .unzip();
+        let unserved = unserved.iter().map(|m| (path, m.suffix));
+        self.table.unserved.extend(unserved);
         let served = Arc::new(served);
         let pick = async move |State(st): State<AppState>,
-                               Path(object): Path<String>,
+                               Path(params): Path<Vec<(String, String)>>,
                                mut req: Request| {
+            let object = params.last().map_or("", |(_, last)| last.as_str());
             let mut served = served.iter();
             let found = served.find_map(|(suffix, f)| Some((object.strip_suffix(suffix)?, f)));
             let Some((object, serve)) = found else {
@@ -2416,10 +2430,17 @@ mod tests {
     /// from there.
     #[test]
     fn an_operators_handler_is_in_platform() {
-        for r in table().routes() {
-            assert!(r.handler.starts_with("torngat_apiserver::"), "{r:?}");
-            let there = r.handler.starts_with("torngat_apiserver::platform::");
-            assert_eq!(there, r.sides() == [Side::Platform], "{r:?}");
+        let table = table();
+        let routes = table.routes().iter().map(|r| (r.path, r.handler));
+        let calls = table.calls().iter().map(|c| (c.path, c.handler));
+        for (path, handler) in routes.chain(calls) {
+            assert!(handler.starts_with("torngat_apiserver::"), "{handler}");
+            let there = handler.starts_with("torngat_apiserver::platform::");
+            assert_eq!(
+                there,
+                sides_of(path) == [Side::Platform],
+                "{path}: {handler}"
+            );
         }
     }
 
@@ -2594,9 +2615,11 @@ mod tests {
             let own = calls.next().unwrap();
             assert_eq!((own.verb, own.path), (r.verb, r.path));
             assert_eq!(own.suffix.is_empty(), methods.is_empty(), "{own:?}");
-            assert_eq!(own.permission, r.access.permission(), "{own:?}");
+            let its = methods.iter().find(|(suffix, _)| *suffix == own.suffix);
+            let permission = its.map(|(_, p)| *p).or(r.access.permission());
+            assert_eq!(own.permission, permission, "{own:?}");
             assert_eq!((own.handler, own.answer), (r.handler, r.answer));
-            for (suffix, permission) in methods {
+            for (suffix, permission) in methods.iter().filter(|(s, _)| *s != own.suffix) {
                 let call = calls.next().unwrap();
                 assert_eq!((call.verb, call.path), (r.verb, r.path));
                 assert_eq!((call.suffix, call.permission), (*suffix, Some(*permission)));
@@ -2681,27 +2704,138 @@ mod tests {
             (":forget", "forget", "ForgetMember", "RoleRemoval"),
         ];
         assert_eq!(found, want);
-        let a_method = |c: &&Call| !c.suffix.is_empty();
-        for c in table.calls().iter().filter(a_method) {
-            assert!(
-                c.handler.starts_with("torngat_apiserver::platform::"),
-                "{c:?}"
-            );
+    }
+
+    fn no_routes() -> Routes {
+        Routes {
+            router: Router::new(),
+            table: Table::default(),
+            only: None,
         }
     }
 
+    /// What the gate asks for each custom method of `table`, and on what, is what its call says: its
+    /// own permission, on the object without the suffix. Else the path and the suffix.
+    fn asked_wrongly(table: &Table) -> Vec<(&'static str, &'static str)> {
+        let wrong = |c: &&Call| {
+            let access = table.find(&c.verb.method(), c.path).unwrap().access;
+            let Access::Needs(needs) = access else {
+                return true;
+            };
+            let params = |suffix: &str| {
+                let names = c.path.split('/').filter_map(|s| s.strip_prefix('{'));
+                let mut params: Vec<_> = names
+                    .map(|n| (n.trim_end_matches('}').to_owned(), "x".to_owned()))
+                    .collect();
+                params.last_mut().unwrap().1.push_str(suffix);
+                params
+            };
+            let (asked, plain) = (params(c.suffix), params(""));
+            let want = needs
+                .of(&plain)
+                .map(|(_, scope)| (c.permission.unwrap(), scope));
+            needs.of(&asked) != want
+        };
+        let methods = table.calls().iter().filter(|c| !c.suffix.is_empty());
+        methods.filter(wrong).map(|c| (c.path, c.suffix)).collect()
+    }
+
+    /// Also on a project's own object, on which the table has no method yet: one that is not listed
+    /// is found.
+    #[test]
+    fn a_custom_method_is_asked_on_its_object() {
+        use crate::platform::members::renew;
+        const MOVE: Permission = Permission::TenancyProjectsUpdate;
+        const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
+        assert_eq!(asked_wrongly(&table()), []);
+        let made = |access| {
+            let (own, other) = (custom(":move", renew), custom(":stop", renew));
+            let r = no_routes();
+            r.add_methods(Verb::Post, PROJECT, Group::Writes, access, own, vec![other])
+        };
+        let project = Access::project(MOVE);
+        const STOP: (&str, Permission) = (":stop", Permission::TenancyProjectsDelete);
+        let all = made(project.with_methods(&[(":move", MOVE), STOP]));
+        assert_eq!(asked_wrongly(&all.table), []);
+        let without = made(project.with_methods(&[STOP]));
+        assert_eq!(asked_wrongly(&without.table), [(PROJECT, ":move")]);
+    }
+
+    #[test]
+    fn every_custom_method_given_is_served() {
+        assert_eq!(table().unserved(), []);
+    }
+
+    /// The object is the last of a path's parameters, and a route may list every method it has,
+    /// each with its permission.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_methods_below_an_organization_are_served() {
+        use axum::Extension;
+        use torngat_api::view::Empty;
+        use tower::ServiceExt as _;
+        type Said = Result<axum::Json<Empty>, ApiError>;
+        async fn stop(
+            Path((org, last)): Path<(String, String)>,
+            Extension(Target(x)): Extension<Target>,
+        ) -> Said {
+            Err(ApiError::NotFound(format!("stop {x} ({org}, {last})")))
+        }
+        async fn start(Extension(Target(x)): Extension<Target>) -> Said {
+            Err(ApiError::NotFound(format!("start {x}")))
+        }
+        const PATH: &str = "/v1/orgs/{org}/identityProviders/{provider}";
+        const STOP: Permission = Permission::IamProvidersDelete;
+        const START: Permission = Permission::IamProvidersUpdate;
+        let access = Access::organization(Permission::IamProvidersGet)
+            .with_methods(&[(":start", START), (":stop", STOP)]);
+        let r = no_routes().add_methods(
+            Verb::Post,
+            PATH,
+            Group::Writes,
+            access,
+            custom(":stop", stop),
+            vec![custom(":start", start)],
+        );
+        let calls = r.table.calls().iter().map(|c| (c.suffix, c.permission));
+        let calls: Vec<_> = calls.collect();
+        assert_eq!(calls, [(":stop", Some(STOP)), (":start", Some(START))]);
+        assert_eq!(
+            (r.table.unserved(), asked_wrongly(&r.table)),
+            (&[][..], vec![])
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let app = r
+            .router
+            .with_state(crate::testing::state(&store, dir.path()));
+        for (last, want) in [
+            ("corp:stop", "stop corp (acme, corp:stop) not found"),
+            ("corp:start", "start corp not found"),
+            ("corp:stop:start", "start corp:stop not found"),
+            ("corp", "resource not found"),
+            ("corp:other", "resource not found"),
+        ] {
+            let uri = format!("/v1/orgs/acme/identityProviders/{last}");
+            let request = Request::post(uri).body(axum::body::Body::empty()).unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            let body = axum::body::to_bytes(answer.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["message"], want, "{last}");
+        }
+        store.shutdown().await.unwrap();
+    }
+
     /// A custom method that the route's access does not list, so that the gate would ask another
-    /// permission for it, is not served.
+    /// permission for it, is not served, and the table says so.
     #[test]
     fn a_custom_method_without_its_permission_is_not_served() {
         use crate::platform::members::renew;
         const P: Permission = Permission::PlatformNodesUpdate;
-        let r = Routes {
-            router: Router::new(),
-            table: Table::default(),
-            only: None,
-        };
-        let r = r.add_methods(
+        let r = no_routes().add_methods(
             Verb::Post,
             "/v1/platform/x/{x}",
             Group::Writes,
@@ -2711,6 +2845,7 @@ mod tests {
         );
         let served: Vec<_> = r.table.calls().iter().map(|c| c.suffix).collect();
         assert_eq!(served, [":a", ":b"]);
+        assert_eq!(r.table.unserved(), [("/v1/platform/x/{x}", ":c")]);
     }
 
     /// A custom method's suffix is in the path's last parameter, which can be the one its scope is

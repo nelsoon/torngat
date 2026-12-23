@@ -68,7 +68,8 @@ the pages and the errors against the pinned lists (`answer/tests/mod.rs`): a new
 
 The route table also knows the types of each call, read from the handler in the same way
 (`crates/apiserver/src/shape.rs`): its query, its body and its answer. Only a type named there as one of the API's
-is known, and free JSON is not, so a handler that takes or answers it does not compile into the table. A custom method
+is known, and free JSON is not, so a handler that takes or answers it does not compile into the table. One named type
+holds free JSON, `NodeUpdateBody`, the body of a node's update, which its handler gives to the strict reader of every update. A custom method
 that shares a path (`POST {node}:<method>`) is a call of its own with a handler of its own; the table's code picks it by
 the suffix. The API's description will be written from these. The body of every error is
 `torngat_api::error::ErrorBody`, and `ApiError::kinds` is the table of the errors there are, with their HTTP status.

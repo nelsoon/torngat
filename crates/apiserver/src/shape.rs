@@ -2,7 +2,9 @@
 //!
 //! [`crate::routes`] takes a handler only if every type in it is known here ([`Typed`]), and keeps
 //! their names in the table ([`crate::routes::Call::shape`]). A type is known once it is a [`Wire`]:
-//! free JSON is not, so a handler that takes or answers it does not compile into the table.
+//! free JSON is not, so a handler that takes or answers it does not compile into the table. One type
+//! named here holds free JSON: `NodeUpdateBody`, the body of a node's update, which its handler reads
+//! with the strict reader of every update (`one_body_alone_holds_free_json`).
 //!
 //! ```
 //! # use axum::{Json, extract::rejection::JsonRejection};
@@ -73,7 +75,8 @@ pub enum Form {
 }
 
 /// A type of the API whose fields are known. Given here by name, never to a type that may hold
-/// anything (`serde_json::Value`).
+/// anything (`serde_json::Value`), but for `NodeUpdateBody`. The compiler sees the name only, not
+/// what is in the type: `one_body_alone_holds_free_json` looks.
 pub trait Wire {}
 
 /// What a handler extracts from a request.
@@ -253,3 +256,82 @@ wire!(
     UploadPart,
     version::VersionInfo,
 );
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    /// The types defined in the code of `api/` and of this crate, tests aside, with free JSON in
+    /// them: of what a call takes or answers, the node update's body alone.
+    #[test]
+    fn one_body_alone_holds_free_json() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut dirs = vec![root.join("src"), root.join("../../api/src")];
+        let (mut found, mut defined) = (Vec::new(), 0);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n != "tests") {
+                        dirs.push(path);
+                    }
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let code = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
+                for (name, body) in types(code) {
+                    defined += 1;
+                    let mut words = body.split(|c: char| !c.is_alphanumeric() && c != '_');
+                    if words.any(|w| matches!(w, "serde_json" | "Value" | "RawValue")) {
+                        found.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        assert!(defined > 200, "{defined}: the types are not found");
+        found.sort();
+        // `Stored` reads a stored node registration, and refuses the fields it so finds.
+        assert_eq!(found, ["NodeUpdateBody", "Stored"]);
+    }
+
+    /// The structures, enums and aliases of `code`, each with what is after its name.
+    fn types(code: &str) -> Vec<(&str, &str)> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        for line in code.split_inclusive('\n') {
+            let item = &code[at..];
+            at += line.len();
+            let word = line.trim_start();
+            let indent = &line[..line.len() - word.len()];
+            let word = word.strip_prefix("pub(crate) ").unwrap_or(word);
+            let word = word.strip_prefix("pub ").unwrap_or(word);
+            let kinds = ["struct ", "enum ", "type "];
+            let Some(rest) = kinds.iter().find_map(|k| word.strip_prefix(k)) else {
+                continue;
+            };
+            let after = |c: char| !c.is_alphanumeric() && c != '_';
+            let name = &rest[..rest.find(after).unwrap()];
+            // To the line that closes it at its own depth, if not this one.
+            let end = if line.trim_end().ends_with([';', '}']) {
+                line.len()
+            } else {
+                let ends = [format!("\n{indent}}}"), format!("\n{indent});")];
+                let ends = ends.iter().filter_map(|e| Some(item.find(e)? + e.len()));
+                ends.min().unwrap_or(item.len())
+            };
+            let head = line.len() - rest.len() + name.len();
+            found.push((name, &item[head..end]));
+        }
+        found
+    }
+
+    #[test]
+    fn the_types_of_a_text_are_found() {
+        let code = "type A = Value;\n    struct B {\n        c: Value,\n    }\n\
+                    pub struct C(\n    Value,\n);\npub enum D {\n    E,\n}\nfn f(_: Value) {}\n";
+        let found: Vec<_> = types(code)
+            .into_iter()
+            .map(|(name, body)| (name, body.contains("Value")))
+            .collect();
+        assert_eq!(found, [("A", true), ("B", true), ("C", true), ("D", false)]);
+    }
+}

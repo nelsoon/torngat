@@ -173,9 +173,7 @@ pub async fn delete_provider_network(
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
         .await?;
     let record = st.seam.get(&allocations_key(&n)?).await?;
-    delete_provider_network_read(&st, &n, cur, record)
-        .await
-        .map(|_| Json(Empty {}))
+    delete_provider_network_read(&st, &n, cur, record).await
 }
 
 /// Deletes the provider network `n` as read (`cur`), with its allocation record as read
@@ -190,7 +188,7 @@ async fn delete_provider_network_read(
     n: &Name,
     cur: Versioned,
     record: Option<Versioned>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let rev = cur.revision;
     let pn: ProviderNetwork = decode(st, cur)?;
     // A record of another uid is of a network deleted since: it goes with this one.
@@ -229,8 +227,8 @@ async fn delete_provider_network_read(
         ],
         vec![Operation::Delete { key }, Operation::Delete { key: rkey }],
     );
-    match by.transact(txn).await {
-        Ok(_) => Ok(Json(serde_json::json!({}))),
+    match st.seam.transact(txn).await {
+        Ok(_) => Ok(Json(Empty {})),
         Err(StoreError::ConditionFailed { failed })
             if failed
                 .iter()
@@ -320,7 +318,7 @@ mod tests {
         let Json(done) = delete_provider_network_read(&st, &by, &n, cur, empty)
             .await
             .unwrap();
-        assert_eq!(done, json!({}));
+        assert_eq!(json!(done), json!({}));
         assert!(st.seam.get(&pkey).await.unwrap().is_none());
         assert!(st.seam.get(&rkey).await.unwrap().is_none());
         let given = Transaction::new(
