@@ -1,5 +1,6 @@
-//! The JSON Schema of each type a client sends or reads, for the API's description (#562). Built
-//! only with the feature `schema`, which no release build has.
+//! The JSON Schema of each type of this crate that is read or written as JSON on the wire, for the
+//! API's description (#562); the API server has query and body types of its own. Built only with the
+//! feature `schema`, which no release build has.
 //!
 //! A schema is derived from the `serde` attributes that read and write the type. What a derive
 //! cannot know is here: the types read by code of our own, times and addresses, and the enums that

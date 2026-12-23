@@ -621,8 +621,9 @@ fn an_open_enum_is_described_open() {
     assert_eq!(open, BTreeSet::from(of_today));
 }
 
-/// E6: a type that refuses a field it does not know says so; one only answered does not, or a
-/// client would refuse a later release's answer.
+/// E6: a type whose reader refuses a field it does not know says so, and no other. That closes a
+/// few types that are only answered too (`AdminKeyList`, `RoleBinding`, `LevelSettings`): what a
+/// client is told of an answer is left open where the description is made, not here.
 #[test]
 fn a_strict_reader_is_described_strict() {
     let (reads, _) = document(Contract::Deserialize);
