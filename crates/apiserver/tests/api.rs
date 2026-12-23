@@ -8356,6 +8356,38 @@ async fn a_node_update_made_again_keeps_nothing_of_its_first_try() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A list of roles sent without an etag before another administrator took `controller` away does not
+/// give it back: refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_is_not_made_a_controller_again_by_an_older_list() {
+    let e = env().await;
+    first_member(&e.store).await;
+    member_candidate(&e.store, "c0", "tpm", "active", Some("10.0.0.10")).await;
+    let (s, v) = set_spec(&e, "c0", json!({"roles": ["controller", "compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let uri = "/v1/platform/nodes/c0";
+    let key = torngat_store::Key::new("platform", ["nodes", "c0"]).unwrap();
+    let (read, go) = e.store.pause_after_next_get(key.clone());
+    let older = json!({"spec": {"roles": ["controller", "compute", "storage"]}});
+    let ((s, v), ()) = tokio::join!(call(&e.app, "PATCH", uri, Some(older), true), async {
+        read.await.unwrap();
+        // The only voter is not taken away through the API: as another controller's would be.
+        let node = e.store.get(&key).await.unwrap().unwrap().value;
+        let mut node: Value = serde_json::from_slice(&node).unwrap();
+        node["spec"]["roles"] = json!(["compute"]);
+        let node = serde_json::to_vec(&node).unwrap();
+        let put = e
+            .store
+            .put(key.clone(), node, torngat_store::Precondition::None);
+        put.await.unwrap();
+        go.send(()).unwrap();
+    });
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert_eq!(v["spec"]["roles"], json!(["compute"]), "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// #174, first half: an update of a node that is undone, whole or in part, names the
 /// administrator key in the line that says so, as in the line of the change it undoes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

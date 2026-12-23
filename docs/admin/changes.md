@@ -45,12 +45,21 @@ A program that reads an object and sends its whole `spec` back works as before, 
 - **A body with `metadata`, `status` or `uid` is refused** (`400`); before, they were ignored, so a label changed in
   `metadata` was lost without a word. Send `spec`, `labels` and `etag` only.
 - An unknown field is refused at every depth of the `spec`, not only at its top. For an instance it was never refused.
-- Without an `etag`, a change made by someone else at the same moment no longer refuses yours with `409`: both are made.
-- For a node, a body with the roles only keeps the target host version and the placement; before, it was refused where
-  the node had one. `"host_version": null` clears the target. An empty `role_placement` changes nothing.
+  A name sent twice in one object is refused too.
+- Without an `etag`, a change made by someone else at the same moment no longer refuses yours with `409`: changes of
+  different fields are both made, and of the same field or list the last one holds. For the roles of a node, the later
+  one is refused (`409`): read the node again.
+- For a node, a body with the roles only keeps the target host version, the placement and `peer_address`; before, it was
+  refused where the node had one of the first two, and cleared the last. `"host_version": null` clears the target. An
+  empty `role_placement` changes nothing.
 
-`torngat` sends only what changes; use the one of this version with it. An earlier `torngat` does not remove labels with
-`node set-labels`, nor reopen a node with `node eligible`: its command answers as if it had.
+**Update every controller before you use the `torngat` of this version.** It sends only what changes, and an earlier
+controller takes that for the whole `spec`: `torngat org update --display-name` then empties the description, and
+`torngat node set-roles` drops the node's `peer_address`; other commands, `provider disable` among them, are refused.
+Going back to the previous version: go back to its `torngat` too.
+
+An earlier `torngat` with this version does not remove labels with `node set-labels`, nor reopen a node with
+`node eligible`: its command answers as if it had.
 
 ## Projects and organizations can be deleted
 
@@ -598,9 +607,8 @@ wait up to about 950 ms before it is answered or refused with `409`.
   or `ineligible`) and `spec.role_placement` (`{"compute": "ineligible"}`). A body that sends `unschedulable` is
   refused as an unknown field, as it was refused before as a field the update did not take. `torngat node list` shows
   `PLACEMENT` where it showed `SCHEDULABLE`.
-- **A change of either needs the node's etag.** A `PATCH /v1/platform/nodes/{node}` without one that leaves the fields
-  out is refused while the node or its `compute` is `ineligible`: read the node and send its spec back, as `set-roles`
-  does.
+- **A change of either needs the node's etag.** A `PATCH /v1/platform/nodes/{node}` that leaves the fields out keeps
+  them, with or without one.
 - The placement of `compute` goes with the role: taking `compute` away drops it, and the role given back is
   `eligible`.
 - **Update every controller before you make a node or its compute ineligible.** A controller or API server of the
@@ -1618,8 +1626,8 @@ instances on its first node under the previous version.
 ## A node's target host version
 
 A node's spec has a new optional field, `host_version`: the host image version the node is meant to run, set with
-`torngat node set-host-version <node> <version>` (`none` clears it; see [Target host version](nodes.md#target-host-version)). In the API, a `PATCH` of a node that has a
-target and leaves `host_version` out is refused; `"host_version": ""` (with the etag) clears it.
+`torngat node set-host-version <node> <version>` (`none` clears it; see [Target host version](nodes.md#target-host-version)). In the API, a `PATCH` that
+leaves `host_version` out keeps the target; `"host_version": null` (with the etag) clears it.
 `torngat node list` has a new column, `TARGET`, beside `OS`. **In the version that added it, it had no effect beyond
 being shown.** The command that writes a new image to a node and accepts only this version is described in the next
 section.

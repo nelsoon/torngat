@@ -63,6 +63,9 @@ pub async fn update_node(
     // The placement of the node and of `compute` (absent: the node does not hold it) after a
     // change of either, for the log.
     let placed = std::sync::Mutex::new(None::<(Placement, Option<Placement>)>);
+    // The roles at the first read. A list of roles replaces the one there, so without an etag it is
+    // not made on roles that another change wrote meanwhile: it would undo that change.
+    let seen = std::sync::OnceLock::new();
     let check = async |old: Node, new: NodeSpec| {
         if let Ok(mut b) = before.lock() {
             *b = Some(old.spec.clone());
@@ -72,6 +75,11 @@ pub async fn update_node(
                 "node {} is being removed",
                 old.metadata.name
             )));
+        }
+        if new.roles != old.spec.roles && seen.get() != Some(&old.spec.roles) {
+            return Err(ApiError::Aborted(
+                "the roles of the node changed meanwhile: read it again and retry".into(),
+            ));
         }
         if old.spec.profile != new.profile {
             return Err(ApiError::InvalidArgument(
@@ -169,7 +177,9 @@ pub async fn update_node(
         empty(&before);
         empty(&compute);
         empty(&placed);
-        decode(&st, v)
+        let node: Node = decode(&st, v)?;
+        seen.get_or_init(|| node.spec.roles.clone());
+        Ok(node)
     };
     let Json(mut node) = NODES
         .update_writing(&st, (&Scope::Platform, &n), upd, read, check, write)

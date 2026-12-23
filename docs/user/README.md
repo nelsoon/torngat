@@ -73,7 +73,8 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
 - `null` clears a field that can be without a value (an instance's `user_data`, a provider's `ca`), and removes a
   label; `"labels": null` removes them all. On any other field it is refused: to turn `delete_protection` off, send
   `false`.
-- A field that the object does not have is refused, wherever it is in the `spec`. So are `metadata`, `status` and `uid`:
+- A field that the object does not have is refused, wherever it is in the `spec`, and so is a name sent twice in one
+  object. So are `metadata`, `status` and `uid`:
   the platform sets them, and labels go at the top level, not in `metadata`.
 - With an `etag` (the object's `metadata.etag`), the change is made only if the object is still the one you read, else
   it is refused with `409 ABORTED`: read it again. Send it when your change depends on what you read. Without one, the

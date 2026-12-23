@@ -129,14 +129,11 @@ fetched again as long as the provider lists it.
   `--no-provider-ca`) can be done once a minute for each provider, and an organization can record or delete one provider
   a minute. Too soon, the answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
 - A provider can only be deleted when it is disabled.
-- `disable` changes nothing else of the provider, whatever another administrator changes at the same moment. If it fails,
-  it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record is
-  damaged (next points), nor when the organization is being deleted: its providers cannot be changed any more.
-  **Before you enable a provider again, check its record** as in step 3 above.
-- When another administrator changes the provider at the same moment, or disables it once more, `enable` does not try
-  again: look at the provider first, as it can have been changed for a reason.
-- `disable --acknowledge-lock-out` says that you know you may lock yourself out. Nothing asks for it yet, as nobody can
-  sign in through a provider yet.
+- `disable` changes nothing else in the record: what another administrator changes at the same moment stays. When it
+  fails, it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record
+  is damaged (next point), nor when the organization is being deleted: its providers cannot be changed any more.
+- When another administrator changes the provider at the same moment, `enable` does not try again: look at the provider
+  first, as it can have been changed for a reason.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
@@ -156,11 +153,8 @@ again, and a change of `ca` or of the client ids (`audiences`). Check them with 
 | Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}` |
 | Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
 
-A `PATCH` replaces the whole `spec`: read the provider, change its `spec`, and send it back with the `metadata.etag` you
-read. Without the etag, a change of the `spec` is refused (`400`), also while the provider is disabled: an old copy must
-not undo a sign-out, nor bring back an old certificate or client id. A `PATCH` never changes `disabled`. The answer to a
-change made too soon is `429`, with the seconds to wait in `Retry-After`.
-
-A stop is not refused because of other changes at the same moment: the controller tries it again. If they come between
-ten times in a row it answers `409`, and `503` while no controller leads or the store does not answer: send it again
-until the answer is `200`.
+A `PATCH` holds only what changes ([Changing an object](../user/README.md#changing-an-object)): `{"spec": {"disabled":
+true}}` is the emergency stop. Send any other change with the `metadata.etag` you read.
+Without the etag, a change of the `spec` is refused (`400`), unless it leaves the provider disabled and does not
+move `tokens_not_before` back or clear it: an old copy must not undo a stop. The answer to a change made too
+soon is `429`, with the seconds to wait in `Retry-After`.

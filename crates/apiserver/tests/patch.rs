@@ -295,39 +295,25 @@ async fn two_patches_of_different_fields_both_hold() {
 }
 
 /// A list of roles sent without an etag is made only on the roles it first found: on others it would
-/// undo the change made meanwhile, here a controller taken away and a removal of `compute` opened.
+/// undo the change made meanwhile, here a removal of `compute` opened. A controller taken away:
+/// `a_node_is_not_made_a_controller_again_by_an_older_list` (`tests/api.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_of_roles_never_undoes_another_change_of_them() {
     let e = env().await;
-    let store = async |roles: &Value| {
-        let node = e.store.get(&node_key()).await.unwrap().unwrap().value;
-        let mut node: Value = serde_json::from_slice(&node).unwrap();
-        node["spec"]["roles"] = roles.clone();
-        let node = serde_json::to_vec(&node).unwrap();
-        let put = e.store.put(node_key(), node, Precondition::None);
-        put.await.unwrap();
-    };
-    for (found, sent, meanwhile) in [
-        (
-            json!(["compute", "controller"]),
-            json!(["compute", "controller", "storage"]),
-            json!(["compute"]),
-        ),
-        (json!(["compute"]), json!(["compute", "storage"]), json!([])),
-    ] {
-        store(&found).await;
-        let (read, go) = e.store.pause_after_next_get(node_key());
-        let body = json!({"spec": {"roles": sent}, "labels": {"late": "1"}});
-        let ((s, v), ()) = tokio::join!(e.patch(N1, body), async {
-            reached(read).await;
-            store(&meanwhile).await;
-            go.send(()).unwrap();
-        });
-        assert_eq!(s, StatusCode::CONFLICT, "{v}");
-        let now = e.get(N1).await;
-        assert_eq!(now["spec"]["roles"], meanwhile);
-        assert_eq!(now["metadata"]["labels"].get("late"), None);
-    }
+    let (read, go) = e.store.pause_after_next_get(node_key());
+    let body = json!({"spec": {"roles": ["compute", "storage"]}, "labels": {"late": "1"}});
+    let ((s, v), taken) = tokio::join!(e.patch(N1, body), async {
+        reached(read).await;
+        let taken = e.patch(N1, json!({"spec": {"roles": []}})).await;
+        go.send(()).unwrap();
+        ok(taken)
+    });
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let now = e.get(N1).await;
+    assert_eq!(now["spec"]["roles"], json!([]));
+    assert_eq!(now["metadata"], taken["metadata"]);
+    let removal = &now["status"]["role_removals"][0]["compute"];
+    assert_eq!(removal["number"], 1, "{now}");
     e.store.shutdown().await.unwrap();
 }
 

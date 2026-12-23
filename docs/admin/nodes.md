@@ -189,7 +189,8 @@ torngat node set-roles n2 none                 # no role
 `set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"spec": {"roles": ["compute"]}}`: the list is all the roles the
 node is to have, and what the body does not name stays (the [target host version](#target-host-version), the
 [placement](#stop-placing-work-on-a-node-or-on-compute), the [labels](#labels), which the same call can change). An
-unknown role name is refused, and the `profile` of the node's spec cannot be changed.
+unknown role name is refused, and the `profile` of the node's spec cannot be changed. When someone else changes the
+roles at the same moment, yours is refused (`409`), so that it does not undo theirs: look at the node, then send it again.
 
 Removing a role means the node stops doing that role's work. Taking `compute` away is never refused for the
 instances on the node: it opens a [removal of compute](#take-compute-away-from-a-node), which stops none of them.

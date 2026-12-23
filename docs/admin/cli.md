@@ -567,8 +567,8 @@ torngat instance delete vm-1
   the phase `deleting` in `instance list` and `instance get`, until its node has stopped it. An instance that was on no node
   is removed at once: `instance vm-1 removed at once (operation ID, done)`. With `-o json` the operation is printed.
   If the node is down, the instance stays `deleting` until it is back: see [troubleshooting](troubleshooting.md).
-- `instance start`, `instance stop` and `volume resize` read the object, change one field and send it back with its etag. If someone else
-  changed it in between, they try again, up to 3 more times.
+- `instance start`, `instance stop` and `volume resize` send the one field they change and read nothing first: what
+  someone else changes at the same moment stays, and of the same field the last change holds.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
   drive your terminal.
 

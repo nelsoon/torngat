@@ -45,7 +45,8 @@ fn kinds() -> Vec<(&'static str, Patched, Value)> {
         (
             "volume type",
             patched::<VolumeTypeSpec>,
-            json!({"pools": ["a"]}),
+            json!({"pools": ["a"], "limits": {"iops": {"per_gib": 3, "min": 100},
+                "burst": {"factor": 2, "seconds": 5}}}),
         ),
         (
             "storage pool",
@@ -129,7 +130,7 @@ fn a_patch_with_an_unknown_nested_field_is_refused() {
     for (kind, patched, stored) in kinds() {
         let whole = patched(&stored, &json!({})).unwrap();
         assert_eq!(patched(&stored, &whole).as_ref(), Some(&whole), "{kind}");
-        for field in [json!(1), json!(null), json!({"a": [null]})] {
+        for field in [json!(1), json!("x"), json!(null), json!({"a": [null]})] {
             let patches = with_field_in_each(&whole, &field);
             most = most.max(patches.len());
             for patch in patches {
@@ -210,6 +211,66 @@ fn a_patch_of_another_form_is_refused() {
     ] {
         assert_eq!(patched::<VolumeSpec>(&volume, &patch), None, "{patch}");
     }
+}
+
+/// A name twice in one object of the body, at any depth: refused, not the last one taken. The same
+/// name in two objects is fine.
+#[test]
+fn a_name_sent_twice_is_refused() {
+    let read = |body: &str| serde_json::from_str::<Update<VolumeSpec>>(body);
+    for twice in [
+        r#"{"spec": {"size_gib": 1, "size_gib": 2}}"#,
+        r#"{"spec": {"size_gib": 1, "size_gib": 1}}"#,
+        r#"{"spec": {"a": [{"b": null, "b": null}]}}"#,
+        r#"{"spec": {"a": {"b": {"c": 1}, "b": {"d": 1}}}}"#,
+        r#"{"labels": {"a": "1", "a": null}}"#,
+        r#"{"spec": {}, "spec": {}}"#,
+    ] {
+        assert!(read(twice).is_err(), "{twice}");
+    }
+    let once = r#"{"labels": {"a": "1"}, "spec": {"a": 1, "b": [{"a": -1.5}, {"a": true}]}}"#;
+    let spec = read(once).unwrap().sent.spec;
+    assert_eq!(spec, Some(json!({"a": 1, "b": [{"a": -1.5}, {"a": true}]})));
+}
+
+/// A type that would take an unknown field without a word is refused whole, so that no kind can get
+/// one unseen.
+#[test]
+fn a_type_that_hides_unknown_fields_is_refused() {
+    #[derive(Deserialize)]
+    #[expect(dead_code)]
+    struct Inner {
+        a: u32,
+    }
+    #[derive(Deserialize)]
+    #[expect(dead_code)]
+    struct Flattened {
+        #[serde(flatten)]
+        inner: Inner,
+    }
+    #[derive(Deserialize)]
+    #[expect(dead_code)]
+    #[serde(tag = "kind")]
+    enum Tagged {
+        One { a: u32 },
+    }
+    #[derive(Deserialize)]
+    #[expect(dead_code)]
+    #[serde(untagged)]
+    enum Untagged {
+        One { a: u32 },
+    }
+    fn hides<T: DeserializeOwned>(value: Value) {
+        assert!(
+            serde_json::from_value::<T>(value.clone()).is_ok(),
+            "{value}"
+        );
+        assert!(known::<T>(value.clone()).is_none(), "{value}");
+    }
+    assert!(known::<Inner>(json!({"a": 1})).is_some());
+    hides::<Flattened>(json!({"a": 1}));
+    hides::<Tagged>(json!({"kind": "One", "a": 1}));
+    hides::<Untagged>(json!({"a": 1}));
 }
 
 /// Labels by key: one sent is set, `null` takes it away, there or not; `null` for all of them.

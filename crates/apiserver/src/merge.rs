@@ -4,7 +4,10 @@
 //! What is sent changes, the rest stays. An object is merged field by field, a list replaced whole.
 //! `null` clears a field that can be without a value, and is refused on any other. A field that the
 //! stored type does not have is refused at every depth, by the decoding itself ([`Known`]): there is
-//! no list of fields to keep in step.
+//! no list of fields to keep in step. A type that looks for its fields itself (tagged, untagged, with
+//! a flattened part) would hide an unknown one: a spec with such a part is refused, but for a
+//! flattened part of texts alone, which only the test of every kind finds. A name sent twice in one
+//! object is refused.
 //!
 //! [`crate::crud::update_object`] applies it, for every kind, to the object as read for that write.
 
@@ -12,9 +15,11 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use serde::de::value::{MapAccessDeserializer, MapDeserializer, SeqDeserializer};
-use serde::de::{DeserializeOwned, Error as _, IgnoredAny, IntoDeserializer, Visitor};
+use serde::de::{
+    DeserializeOwned, Error as _, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use torngat_api::Etag;
 
 use crate::ApiError;
@@ -33,9 +38,9 @@ pub struct Update<S> {
 #[serde(deny_unknown_fields)]
 struct Sent {
     etag: Option<Etag>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "distinct")]
     labels: Option<Option<BTreeMap<String, Option<String>>>>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "distinct")]
     spec: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     metadata: Option<IgnoredAny>,
@@ -48,6 +53,73 @@ struct Sent {
 /// A field that is there, `null` too.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
+}
+
+/// [`present`], with each name once in every object: serde's maps and `serde_json` keep the last.
+fn distinct<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    let Distinct(value) = Distinct::deserialize(d)?;
+    T::deserialize(value).map(Some).map_err(D::Error::custom)
+}
+
+/// A JSON value with no name twice in an object.
+struct Distinct(Value);
+
+impl<'de> Deserialize<'de> for Distinct {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(DistinctVisitor).map(Self)
+    }
+}
+
+struct DistinctVisitor;
+
+impl<'de> Visitor<'de> for DistinctVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON with no name twice in an object")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Distinct(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(items.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut fields = Map::new();
+        while let Some((name, Distinct(value))) = map.next_entry::<String, _>()? {
+            if fields.insert(name, value).is_some() {
+                return Err(A::Error::custom("a name twice in an object"));
+            }
+        }
+        Ok(fields.into())
+    }
 }
 
 impl<S> From<Sent> for Update<S> {
@@ -150,6 +222,30 @@ impl<'a> Known<'a> {
     fn part(unknown: &'a Cell<bool>) -> impl Fn(Value) -> Known<'a> {
         move |value| Known { value, unknown }
     }
+
+    /// The value in its own form.
+    fn read<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, serde_json::Error> {
+        let part = Self::part(self.unknown);
+        match self.value {
+            Value::Object(fields) => {
+                let fields = fields.into_iter().map(|(key, value)| (key, part(value)));
+                visitor.visit_map(MapDeserializer::new(fields))
+            }
+            Value::Array(items) => {
+                visitor.visit_seq(SeqDeserializer::new(items.into_iter().map(part)))
+            }
+            plain => plain.deserialize_any(visitor),
+        }
+    }
+}
+
+/// The methods of [`Known`] that take the value as it is: the visitor refuses another form.
+macro_rules! read {
+    ($($method:ident)*) => {
+        $(fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.read(visitor)
+        })*
+    };
 }
 
 impl<'de> IntoDeserializer<'de, serde_json::Error> for Known<'_> {
@@ -163,18 +259,14 @@ impl<'de> IntoDeserializer<'de, serde_json::Error> for Known<'_> {
 impl<'de> Deserializer<'de> for Known<'_> {
     type Error = serde_json::Error;
 
+    /// Asked for by a type that takes whatever comes. One that then looks for its fields itself
+    /// would hide a field it does not have, so only a text is given (a time asks so): anything else
+    /// is refused.
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let part = Self::part(self.unknown);
-        match self.value {
-            Value::Object(fields) => {
-                let fields = fields.into_iter().map(|(key, value)| (key, part(value)));
-                visitor.visit_map(MapDeserializer::new(fields))
-            }
-            Value::Array(items) => {
-                visitor.visit_seq(SeqDeserializer::new(items.into_iter().map(part)))
-            }
-            plain => plain.deserialize_any(visitor),
+        if !self.value.is_string() {
+            return Err(Self::Error::custom("a type that takes any value"));
         }
+        self.read(visitor)
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
@@ -201,7 +293,7 @@ impl<'de> Deserializer<'de> for Known<'_> {
         if !self.value.is_object() {
             return Err(Self::Error::custom("not an object"));
         }
-        self.deserialize_any(visitor)
+        self.read(visitor)
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -231,9 +323,15 @@ impl<'de> Deserializer<'de> for Known<'_> {
         }
     }
 
+    read! {
+        deserialize_bool deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64
+        deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64 deserialize_f32
+        deserialize_f64 deserialize_str deserialize_string deserialize_seq
+    }
+
+    // In no spec: refused.
     serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit
-        unit_struct seq tuple tuple_struct identifier
+        i128 u128 char bytes byte_buf unit unit_struct tuple tuple_struct identifier
     }
 }
 
