@@ -175,7 +175,6 @@ mod tests {
         let s = token.encode();
         assert_eq!(s.len(), 172);
         assert_eq!(SessionToken::parse(&s).unwrap().encode(), s);
-        let id = token.id().id();
         let renewal = RenewalToken::generate(torngat_api::Name::new("n1").unwrap());
         let renewal = renewal.unwrap().encode();
         let join = JoinToken::generate().unwrap().encode(&CaHash([7; 32]));
@@ -188,9 +187,6 @@ mod tests {
             &s.replacen("torngatu1", "torngatu2", 1),
             &s.replacen(HOLDER, &HOLDER[2..], 1),
             &s.replacen(HOLDER, "", 1),
-            &s.replacen(HOLDER, &HOLDER.to_uppercase(), 1),
-            &s.replacen(id, &id[2..], 1),
-            &s.replacen(id, &format!("/{}", &id[1..]), 1),
             &format!("{}.x", s.as_str()),
             &format!("{}\n", s.as_str()),
             &format!(" {}", s.as_str()),

@@ -935,6 +935,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `sessions` says how many there are. `api/src/session.rs` is what a client will send for one, and be
   answered, at `POST /v1/orgs/{org}/sessions`: not served yet.
 
+  A **session** (#558, being built) is what a person who signed in is to send in place of their
+  provider's token, which they exchange for it once; it ends when that token would have. The types
+  are there and nothing uses them: no route makes a session and the gate takes none. Its token is in
+  `crates/pki/src/session.rs`, beside the join token; its record (the person, their provider and the
+  generation of its record, the end; never the secret) in `crates/iam/src/session.rs`.
+
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role
