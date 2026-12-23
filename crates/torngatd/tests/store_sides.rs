@@ -2764,11 +2764,12 @@ const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
 
 /// #571: the customers' program has no TCP and no HTTP listener, until the customers' API moves into
 /// it. Its own file names none and no upload; in the functions it runs ([`reached_from`]) the words
-/// are exactly [`CUSTOMERS_PROGRAM_NAMES`]. Since the local channel it does hold uploads, which that
-/// list shows and this name no longer says. What a running one listens on is seen on a node
-/// (`image/test/hardening.sh`).
+/// are exactly [`CUSTOMERS_PROGRAM_NAMES`]: its uploads and the local socket it gives them on. Not
+/// seen: a method of a type the calling file never names, a call through a `pub use` (such as
+/// `torngat_controller::serve_join`), and tonic's own `serve(addr)`, which names no listener. What a
+/// running one listens on is seen on a node (`image/test/hardening.sh`).
 #[test]
-fn the_customers_program_names_no_listener_no_upload_and_no_tcp() {
+fn the_customers_program_names_only_its_uploads_and_no_tcp() {
     let files = read_files(&root());
     let path = "crates/torngatd/src/tenant.rs";
     let program = files.iter().find(|f| f.path == path).expect(path);

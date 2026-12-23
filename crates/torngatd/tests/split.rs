@@ -1768,7 +1768,7 @@ fn neither_client_program_killed_shows_a_node_offline() {
 /// #571: the customers' program started with no controller program waits, and writes nothing in its
 /// directory. Beside one it is connected to its own socket and makes its empty uploads directory,
 /// nothing else: it serves no customer yet
-/// (`the_customers_program_names_no_listener_no_upload_and_no_tcp`). It lives for one run of that
+/// (`the_customers_program_names_only_its_uploads_and_no_tcp`). It lives for one run of that
 /// program: killed, it ends with a failure, for its unit to start it again; told to stop, it ends
 /// with 0.
 #[test]
