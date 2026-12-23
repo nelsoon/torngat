@@ -213,9 +213,9 @@ pub async fn list_custom_roles(
     let q = query(q)?;
     let org = name("organization", &org)?;
     authorized.there()?;
-    let given_here = |r: &&torngat_iam::Role| r.is_for(NodeKind::Organization);
     let predefined = Catalogue::predefined();
-    let mut left: Vec<_> = predefined.roles().iter().filter(given_here).collect();
+    let mut left: Vec<_> = predefined.roles().iter().collect();
+    left.retain(|r| r.is_for(NodeKind::Organization));
     // The token is the last role's name, with its owner before it for one of the organization's.
     let mut after = None;
     if let Some(token) = &q.page_token {
