@@ -629,6 +629,22 @@ async fn an_identity_provider_is_recorded_changed_and_deleted() {
                 corp  https://idp.example  torngat     false\n";
     assert_eq!(listed, want);
 
+    // What people sign in with: of the record, the API given and the CA held.
+    let o = e.ok(&corp("login-file", &["--redirect-port=8250"])).await;
+    let ca = torngat_pki::pem_certs(e.ca.cert_pem().as_bytes()).unwrap();
+    let ca = torngat_pki::CaHash::of(&ca[0]).to_string();
+    assert_eq!(
+        o.json(),
+        json!({"version": 1, "apis": [e.api], "ca_fingerprint": ca, "organization": "acme",
+            "issuer": "https://idp.example", "client_id": "torngat", "scopes": [],
+            "redirect_host": "127.0.0.1", "redirect_ports": [8250]})
+    );
+    assert!(
+        o.stderr.contains(&ca) && o.stderr.contains("of this machine alone"),
+        "{}",
+        o.stderr
+    );
+
     refused(&corp("update", &[]), 1, "at least one option").await;
     let all = [
         "--client-id=a",
@@ -655,6 +671,13 @@ async fn an_identity_provider_is_recorded_changed_and_deleted() {
     }
     assert_eq!(changed["spec"], spec);
     assert_eq!(e.ok(&corp("show", &[])).await.json(), changed);
+    refused(&corp("login-file", &[]), 1, "several client ids").await;
+    refused(&corp("login-file", &["--client-id=c"]), 1, "none of the").await;
+    let o = e.ok(&corp("login-file", &["--client-id=b"])).await.json();
+    assert_eq!(
+        (&o["client_id"], &o["scopes"]),
+        (&json!("b"), &json!(["profile"]))
+    );
 
     // Within the minute: only the emergency stop.
     for args in [corp("update", &["--new-keys"]), corp("create", &new)] {
