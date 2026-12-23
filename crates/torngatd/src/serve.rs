@@ -294,9 +294,9 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     let join =
         torngat_controller::tls::listen(at.join, torngat_controller::join_service::JOIN_BACKLOG)?;
     // The liveness stream, once the control endpoint listens: a node that is up can be heard from
-    // its opening on. This and the consoles' are the last steps that can fail.
+    // its opening on. The last step that can fail.
     let heard_socket = bind_heard(a.seam_dir.as_deref())?;
-    let consoles_socket = bind_consoles(a.seam_dir.as_deref())?;
+    let consoles_socket = bind_consoles(a.seam_dir.as_deref());
 
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
@@ -355,8 +355,17 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     listeners.spawn(async move { format!("liveness stream stopped: {:?}", stream.await) });
     if let Some(socket) = consoles_socket {
         let reached = local_channel::Consoles::new(serving.seam.clone(), serving.links.clone());
-        let served = channel::consoles::Server::new(reached).serve(socket, stopped.requested());
-        listeners.spawn(async move { format!("consoles' socket stopped: {:?}", served.await) });
+        let served =
+            channel::consoles::Server::new(reached).serve(socket, stopped.clone().requested());
+        // Its end alone does not end this program, as a socket that cannot be bound does not.
+        listeners.spawn(async move {
+            let why = format!("consoles' socket stopped: {:?}", served.await);
+            if !stopped.is_requested() {
+                tracing::error!(%why, "no consoles for the customers' program");
+            }
+            stopped.requested().await;
+            why
+        });
     }
     tasks.spawn(async move {
         let leads = || leader.leading() == Leading::Me;

@@ -2653,11 +2653,120 @@ fn the_scheduling_program_names_no_listener_no_upload_and_no_tcp() {
     assert_eq!(seen, ["TcpListener", "bind"].into());
 }
 
-/// #571: nor does the customers' program, until the customers' API moves into it. This reads its
-/// own file alone, not what it calls: the wait for its controller program (`Reach::connect`), the
-/// seam's client, and the functions that bind the local socket of its finished uploads and open
-/// their directory (`bind_uploads`, `serve::uploads`): it keeps an HTTP server and TCP out. What a
-/// running one listens on is seen on a node (`image/test/hardening.sh`).
+/// The functions that those of file `path` may call, in the workspace but the store, each with the one
+/// that led to it (the file's own: themselves): calls by path as [`resolve`] follows them, `T::f()`
+/// by its name in the files that define `T`, and `x.f()` by its name in the caller's file and in
+/// those that define the types that one imports. A type the file never names (what a call returned)
+/// is not known.
+fn reached_from(files: &[File], path: &str) -> BTreeMap<(usize, usize), (usize, usize)> {
+    let start = files.iter().position(|f| f.path == path).expect(path);
+    let mut todo: Vec<_> = (0..files[start].funcs.len()).map(|k| (start, k)).collect();
+    let mut out: BTreeMap<_, _> = todo.iter().map(|n| (*n, *n)).collect();
+    let mut defined: BTreeMap<(&str, &str), BTreeSet<usize>> = BTreeMap::new();
+    for (i, f) in files.iter().enumerate() {
+        for w in f.toks.windows(2) {
+            if let [Tok::Ident(kind), Tok::Ident(ty)] = w
+                && ["struct", "enum", "trait"].contains(&kind.as_str())
+            {
+                defined.entry((&f.krate, ty)).or_default().insert(i);
+            }
+        }
+    }
+    let methods = |file: usize, name: &str| -> Vec<(usize, usize)> {
+        let funcs = files[file].funcs.iter().enumerate();
+        let named = funcs.filter(|(_, g)| g.method && g.name == name);
+        named.map(|(k, _)| (file, k)).collect()
+    };
+    while let Some(at @ (fi, k)) = todo.pop() {
+        let f = &files[fi];
+        let body = &f.toks[f.funcs[k].body.0..f.funcs[k].body.1];
+        // The files that define the type a path names, its first name imported or as it is.
+        let homes = |p: &[String]| -> BTreeSet<usize> {
+            let whole = f.imports.get(&p[0]).map_or(p, Vec::as_slice);
+            let mut names = whole.iter().chain(&p[1..]);
+            let Some(ty) = names.find(|s| s.starts_with(|c: char| c.is_uppercase())) else {
+                return BTreeSet::new();
+            };
+            let krate = match whole[0].as_str() {
+                c if c.starts_with("torngat_") => c,
+                _ => &f.krate,
+            };
+            let of = defined.get(&(krate, ty.as_str()));
+            of.cloned().unwrap_or_default()
+        };
+        let mut next = Vec::new();
+        for p in calls(body) {
+            next.extend(resolve(files, fi, &p));
+            if let [ty @ .., name] = p.as_slice()
+                && !ty.is_empty()
+            {
+                let own = (ty == ["Self"]).then_some(fi);
+                let at = homes(ty).into_iter().chain(own);
+                next.extend(at.flat_map(|h| methods(h, name)));
+            }
+        }
+        let mut known = BTreeSet::from([fi]);
+        known.extend(
+            f.imports
+                .keys()
+                .flat_map(|n| homes(std::slice::from_ref(n))),
+        );
+        for w in body.windows(3) {
+            if let [Tok::Punct('.'), Tok::Ident(name), Tok::Punct('(')] = w {
+                next.extend(known.iter().flat_map(|h| methods(*h, name)));
+            }
+        }
+        for n in next {
+            if let std::collections::btree_map::Entry::Vacant(e) = out.entry(n) {
+                e.insert(at);
+                todo.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// The words of a listener, TCP or an upload in what the customers' program runs: (file, function,
+/// words). Its uploads' directory and the local socket on which it gives them to the serving program;
+/// no TCP and no HTTP server of its own.
+const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
+    // The clean-up of its uploads.
+    ("crates/controller/src/uploads.rs", "clean_up", &["Uploads"]),
+    (
+        "crates/controller/src/uploads.rs",
+        "run_for_projects",
+        &["Uploads"],
+    ),
+    (
+        "crates/controller/src/uploads.rs",
+        "sweep_once",
+        &["Uploads"],
+    ),
+    // Their server on the local channel, and its socket.
+    ("crates/seam/src/channel/uploads.rs", "new", &["Uploads"]),
+    (
+        "crates/seam/src/server/socket.rs",
+        "bind_named",
+        &["UnixListener", "bind", "bind_named"],
+    ),
+    (
+        "crates/torngatd/src/seam_sockets.rs",
+        "bind_beside",
+        &["bind_named"],
+    ),
+    // Their directory, opened as the serving program opens its own.
+    (
+        "crates/torngatd/src/serve.rs",
+        "uploads",
+        &["Uploads", "torngat_uploads"],
+    ),
+];
+
+/// #571: the customers' program has no TCP and no HTTP listener, until the customers' API moves into
+/// it. Its own file names none and no upload; in the functions it runs ([`reached_from`]) the words
+/// are exactly [`CUSTOMERS_PROGRAM_NAMES`]. Since the local channel it does hold uploads, which that
+/// list shows and this name no longer says. What a running one listens on is seen on a node
+/// (`image/test/hardening.sh`).
 #[test]
 fn the_customers_program_names_no_listener_no_upload_and_no_tcp() {
     let files = read_files(&root());
@@ -2665,6 +2774,29 @@ fn the_customers_program_names_no_listener_no_upload_and_no_tcp() {
     let program = files.iter().find(|f| f.path == path).expect(path);
     let found = names_a_listener_tcp_or_an_upload(&program.toks);
     assert!(found.is_empty(), "{found:?}");
+
+    let mut found: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    let mut ways = String::new();
+    let reached = reached_from(&files, path);
+    for (i, k) in reached.keys().copied() {
+        let (f, g) = (&files[i], &files[i].funcs[k]);
+        let words = names_a_listener_tcp_or_an_upload(&f.toks[g.sig..g.body.1]);
+        if !words.is_empty() {
+            found.entry((&f.path, &g.name)).or_default().extend(words);
+            let mut at = (i, k);
+            while reached[&at] != at {
+                let func = &files[at.0].funcs[at.1];
+                ways += &format!("{}: {} <- ", files[at.0].path, func.name);
+                at = reached[&at];
+            }
+            ways += "its own file\n";
+        }
+    }
+    let pinned: BTreeMap<_, _> = CUSTOMERS_PROGRAM_NAMES
+        .iter()
+        .map(|(f, g, w)| ((*f, *g), w.iter().copied().collect()))
+        .collect();
+    assert_eq!(found, pinned, "found by:\n{ways}");
 }
 
 /// The words of `t` (code without comments and tests) that name a key, the CA or a link: the

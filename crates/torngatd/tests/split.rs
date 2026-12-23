@@ -1879,6 +1879,12 @@ fn the_customers_and_the_serving_program_serve_each_other_s_socket() {
         }
     };
     let gone = finished(uuid::Uuid::now_v7());
+    // What a request left when the program ended in the middle of it: gone before the clean-up, which
+    // alone would keep it beside an upload in progress.
+    let left = n
+        .tenant_dir()
+        .join(format!("uploads/{}/1.left.tmp", gone.image));
+    std::fs::write(&left, "half").unwrap();
     let mut agent = n.agent();
     n.wait_socket(&mut agent);
     let mut program = n.program();
@@ -1891,11 +1897,21 @@ fn the_customers_and_the_serving_program_serve_each_other_s_socket() {
     let ours = config("console", CONSOLE_SOCKET);
     let connected = "customers' program: connected";
     program.tenant.until_said(connected);
-    let end = Instant::now() + Duration::from_secs(30);
-    while !rt.block_on(kept.listing()).unwrap().is_empty() {
-        assert!(Instant::now() < end, "{} is kept", gone.image);
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    assert!(!left.exists());
+    let stderr = plain(&program.tenant.stderr());
+    assert!(
+        stderr.contains("temporary upload files removed"),
+        "{stderr}"
+    );
+    // Its first clean-up is over: the next one is a minute away.
+    let swept = || {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !rt.block_on(kept.listing()).unwrap().is_empty() {
+            assert!(Instant::now() < end, "an upload is kept");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    swept();
 
     let reader = uploads::Reader::new(&theirs);
     let read = |of: uploads::Recorded| {
@@ -1925,11 +1941,31 @@ fn the_customers_and_the_serving_program_serve_each_other_s_socket() {
     program.tenant.kill();
     another(&program.tenant, pid);
     program.tenant.until_said(connected);
+    swept();
     assert_eq!(read(finished(uuid::Uuid::now_v7())).unwrap(), data);
     assert_eq!(asked(), consoles::Refused::NotFound);
     assert!(theirs.path.exists() && ours.path.exists());
     term_after(&n, program);
     assert!(!theirs.path.exists() && !ours.path.exists(), "left");
+}
+
+/// #571 (fails first: the start failed): a consoles' socket that cannot be bound is said, and the
+/// serving program serves nodes and operators without it.
+#[test]
+fn consoles_that_cannot_be_bound_do_not_stop_the_serving_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    std::fs::create_dir_all(n.seam()).unwrap();
+    std::fs::write(n.seam().join("console"), "in its way").unwrap();
+    let mut program = n.program();
+    let pid = program.serving.pid();
+    n.wait_api(&mut program);
+    let said = "no consoles for the customers' program";
+    program.serving.until_said(said);
+    assert_eq!(program.serving.pid(), pid, "started again");
+    term_after(&n, program);
 }
 
 /// #571, S6-N5: `member reset` empties the customers' program's directory too, after the serving

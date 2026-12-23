@@ -167,18 +167,14 @@ pub(crate) fn bind_heard(test: Option<&Path>) -> Res<Socket> {
     bind_beside(test, HEARD, name, SCHEDULING_USER)
 }
 
-/// Binds the consoles' socket ([`torngat_seam::channel::consoles`], #571) in [`CONSOLES`]. `None`
-/// on a base image from before [`TENANT_USER`]: there is no customers' program to serve, and nodes
-/// and operators do not wait for one.
-pub(crate) fn bind_consoles(test: Option<&Path>) -> Res<Option<Socket>> {
-    if test.is_none()
-        && let Err(e) = node_user(TENANT_USER)
-    {
-        tracing::warn!(error = %e, "no consoles for the customers' program");
-        return Ok(None);
-    }
+/// Binds the consoles' socket ([`torngat_seam::channel::consoles`], #571) in [`CONSOLES`]. `None`,
+/// said, if it cannot: on a base image from before [`TENANT_USER`], or for any other reason. Nothing
+/// asks on it yet, and nodes and operators do not lose this program for it.
+pub(crate) fn bind_consoles(test: Option<&Path>) -> Option<Socket> {
     let name = torngat_seam::channel::CONSOLE_SOCKET;
-    bind_beside(test, CONSOLES, name, TENANT_USER).map(Some)
+    bind_beside(test, CONSOLES, name, TENANT_USER)
+        .inspect_err(|e| tracing::error!(error = %e, "no consoles for the customers' program"))
+        .ok()
 }
 
 /// Binds the socket of the customers' program's finished uploads

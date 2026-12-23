@@ -1861,10 +1861,11 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   the socket and checks the kernel's credentials. Since S2-6d the unit's root steps
   (`ExecStartPre=+/usr/bin/install -d`) make `/run/torngat-controller` (root, 0755), then in it
   `serve` (`torngat-controller`, group `torngat-serving`, 2750) and `schedule` (the same with the
-  group `torngat-scheduling` since S2-8c), and since #571 `tenant` (group `torngat-tenant`; this step
-  alone may fail); with the parent root's, a link put
+  group `torngat-scheduling` since S2-8c), and since #571 `tenant` (group `torngat-tenant`) and
+  `uploads-tenant`, the customers' program's own (`torngat-tenant`, group `torngat-serving`; the last
+  two steps alone may fail); with the parent root's, a link put
   where a step works (GNU `install -d` follows it and changes its target) can only be root's.
-  `/run` is read-only to the program (`ReadOnlyPaths=/run`) but for those directories
+  `/run` is read-only to the program (`ReadOnlyPaths=/run`) but for its own three, not `uploads-tenant`
   (`ReadWritePaths=`, each marked `-`: systemd sets up the namespace for the root steps too, before
   they made them). The program checks each directory's group against that of its client's user
   in `/etc/passwd`, and admits that user only. The users are in the base image's `sysusers.d`
@@ -1878,9 +1879,10 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   the host's shared memory and message queues, which it does not see (`PrivateIPC=yes`); it
   is ordered after the serving program's, so that it stops first. The serving program's unit
   (S2-6e) has no `[Install]`, names the controller program's under `After=` and `PartOf=` only, so
-  that a stop or a restart of that unit takes it along and stops it first; its one root step makes
-  the liveness stream's socket directory (S2-8b, below); its sandbox is the controller program's,
-  with `/run` read-only but for that directory and that program's directory hidden
+  that a stop or a restart of that unit takes it along and stops it first; its two root steps make
+  the socket directories of the liveness stream (S2-8b, below) and of the consoles (#571, the local
+  channel below); its sandbox is the controller program's, with `/run` read-only but for those two
+  directories and that program's directory hidden
   (`the_serving_unit_runs_it_as_its_own_user_without_the_controller_s_state`,
   `the_liveness_directory_is_made_by_root`). Since S2-8d no unit of the three programs, of the
   wipes or of the offline commands' controller half sees the host's IPC namespace, `/dev/shm` or

@@ -14,6 +14,7 @@ use tonic::{Code, Status, Streaming};
 use torngat_api::Scope;
 use torngat_api::image::{Checksum, Image};
 use torngat_controller::local_channel::{FinishedUploads, NODE_READS};
+use torngat_controller::uploads::run_for_projects;
 use torngat_controller::{Serving, Stop, TlsConfig, keys};
 use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::{ReadUploadRequest, UploadChunk};
@@ -174,4 +175,39 @@ async fn a_project_s_upload_comes_from_the_customers_program_only() {
     let refused = read(&large).await.unwrap_err();
     assert_eq!(refused.code(), Code::FailedPrecondition);
     assert!(refused.message().contains("larger than allowed"));
+}
+
+/// The clean-up of the customers' program's uploads keeps the one of a project's image that waits
+/// for it, and removes one whose image is gone and one of a platform's image, which is none of its.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_customers_clean_up_goes_by_the_projects_images_only() {
+    let e = env(vec![], false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let kept = Uploads::new(root.path().join("uploads"));
+    let live = image(&e, &project(), "live", b"x", Some(&kept)).await;
+    let platform = image(&e, &Scope::Platform, "p", b"x", Some(&kept)).await;
+    let gone = Uuid::now_v7();
+    kept.put_part(gone, 1, &b"x"[..]).await.unwrap();
+    let live = live.metadata.uid;
+    let mut all = vec![live, platform.metadata.uid, gone];
+    all.sort_unstable();
+    let held = async || {
+        let mut l = kept.listing().await.unwrap();
+        l.sort_unstable();
+        l
+    };
+    assert_eq!(held().await, all);
+
+    let of = Serving::from(e.ctl.clone());
+    let every = Duration::from_millis(50);
+    let cleanup = tokio::spawn(run_for_projects(of.seam, of.current, kept.clone(), every));
+    let end = Instant::now() + Duration::from_secs(20);
+    while held().await != [live] {
+        assert!(Instant::now() < end, "{:?}", held().await);
+        tokio::time::sleep(every).await;
+    }
+    // Some more passes.
+    tokio::time::sleep(every * 10).await;
+    assert_eq!(held().await, [live]);
+    assert!(!cleanup.is_finished());
 }
