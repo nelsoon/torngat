@@ -288,13 +288,30 @@ async fn a_minute_with_refusals_is_logged_once() {
     let all = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone());
+    // With one subscriber in the process, `tracing` asks only the thread that first reaches a log line
+    // whether the line is wanted, and keeps the answer for all. With two it asks both (#139).
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _set = tracing::subscriber::set_default(all.finish());
-    tracing::callsite::rebuild_interest_cache();
     let lines = || {
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         let of = text.lines().filter(|l| l.contains("API requests at once"));
         of.map(str::to_owned).collect::<Vec<_>>()
     };
+    // Another test's minute with a refusal, on a thread without a subscriber, is logged first.
+    let elsewhere = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build();
+        runtime.unwrap().block_on(async {
+            let p = Places::with(SMALL);
+            let _held = [(); 2].map(|()| p.take(Listener::Network, &key(1)).unwrap());
+            assert!(p.take(Listener::Network, &key(1)).is_err());
+            let log = p.log_every_minute();
+            assert!(tokio::time::timeout(2 * LOG_EVERY, log).await.is_err());
+        });
+    };
+    std::thread::spawn(elsewhere).join().unwrap();
     let p = Places::with(SMALL);
     let places = p.clone();
     let log = tokio::spawn(async move { places.log_every_minute().await });
