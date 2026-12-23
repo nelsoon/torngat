@@ -12,6 +12,11 @@
 //! **What freezes is the record's key, not its content** ([`Frozen`]): a record of another
 //! version, one that does not decode or one over a bound freezes the scope its key names all the
 //! same. Its reason is the operator's: never logged, and sent to no node.
+//!
+//! **A key is a name**, and a project's name can be another project's later. So what is frozen is
+//! not deleted (`crates/apiserver/src/tenancy/delete.rs`): a project's delete ends on the condition
+//! that no freeze is on it, and an organization's name is never used again. What writes a freeze
+//! does it on the condition that the state key is that of the object it means, and active.
 
 use std::collections::BTreeSet;
 
@@ -112,6 +117,16 @@ pub fn project_key(org: &Name, project: &Name) -> Result<Key, KeyError> {
         "holds",
         ["orgs", org.as_str(), "projects", project.as_str()],
     )
+}
+
+/// The freeze of the organization or project `of` by a record of its own (not of a project by its
+/// organization's); `None` for the platform, which has none.
+pub fn key_of(of: &Scope) -> Option<Result<Key, KeyError>> {
+    match of {
+        Scope::Organization { org } => Some(org_key(org)),
+        Scope::Project { org, project } => Some(project_key(org, project)),
+        _ => None,
+    }
 }
 
 /// Every freeze in force.
