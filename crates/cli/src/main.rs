@@ -149,7 +149,7 @@ enum Command {
     /// Projects of an organization
     #[command(subcommand)]
     Project(ProjectCmd),
-    /// Identity providers of an organization, for signing in
+    /// Identity providers of an organization, or of the platform (--platform), for signing in
     #[command(subcommand)]
     Provider(ProviderCmd),
     /// Nodes

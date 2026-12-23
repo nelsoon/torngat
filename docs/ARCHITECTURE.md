@@ -1042,6 +1042,12 @@ instance's link cleared (one transaction).
   and any port too, unlike `crates/fetch`, of which it uses the TLS setup and roots.
   `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
   answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, `whoami`, the file.
+- The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,
+  on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
+  another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and
+  `iam/platform/providerchange`. Every write puts the platform's state key, `iam/platform/state` (`{"v":1}`), again, in
+  `platform::state::transact`, the one place that writes it. The first such write makes it: a cluster made before has
+  none, which the gate takes as it is.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
@@ -2088,7 +2094,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `tenancy/` | read, write | read, write (#555) | no | no |
 | `holds/orgs/` (the operator's freezes, #552) | read, write | read (g1b's route will write) | read | read |
 | `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
-| `iam/platform/` | read, write | read, for the gate's decisions (#556) | no | no |
+| `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); read, write, for the platform's identity providers (#557) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |

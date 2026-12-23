@@ -1,0 +1,93 @@
+//! The platform's state key, `iam/platform/state` (#557, R3-8g2): its revision says that who may do
+//! what on the platform changed. Every write of what decides that (the platform's identity
+//! providers, its role bindings later) goes through [`transact`], which puts the key again; nothing
+//! else writes it. It is made by the first such write: until then there is none, which the gate
+//! ([`crate::load`]) takes as it is, so a cluster made before this has nothing to do.
+
+use serde::{Deserialize, Serialize};
+use torngat_store::{Condition, Key, Operation, StoreError, Transaction};
+
+use crate::crud::{CAS_RETRIES, retry_wait};
+use crate::handlers::store_key;
+use crate::tenancy::unreadable;
+use crate::{ApiError, AppState};
+
+/// At-rest format, version 1, JSON with no other field: `{"v":1}`. A value of another version or
+/// shape is refused, by whoever reads it, and never written over.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlatformState {
+    v: u32,
+}
+
+const VERSION: u32 = 1;
+
+pub(crate) fn key() -> Result<Key, ApiError> {
+    store_key("iam", &["platform", "state"])
+}
+
+/// Whether `value` is a state that this version reads.
+pub(crate) fn is_whole(value: &[u8]) -> bool {
+    // serde would read an array too, as the fields in their order.
+    let read = value
+        .starts_with(b"{")
+        .then(|| serde_json::from_slice::<PlatformState>(value).ok());
+    read.flatten().is_some_and(|s| s.v == VERSION)
+}
+
+/// Writes `operations` on `conditions` and puts the state key again, on the condition that it is as
+/// this read it. When that one fails, another such write came between: tried again, at most
+/// [`CAS_RETRIES`] times. Whether the caller may still write is not decided again (#556). Otherwise
+/// the store's own answer: a failed condition has its position in `conditions`.
+pub(crate) async fn transact(
+    st: &AppState,
+    conditions: Vec<Condition>,
+    operations: Vec<Operation>,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    let guard = conditions.len();
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let key = key()?;
+        let as_read = match st.seam.get(&key).await? {
+            None => Condition::Absent { key: key.clone() },
+            Some(v) if is_whole(&v.value) => Condition::Revision {
+                key: key.clone(),
+                revision: v.revision,
+            },
+            Some(_) => {
+                let why = "another version, or it does not decode";
+                return Err(unreadable(key.as_str(), why));
+            }
+        };
+        let (mut all, mut writes) = (conditions.clone(), operations.clone());
+        all.push(as_read);
+        let value = serde_json::to_vec(&PlatformState { v: VERSION })?;
+        writes.push(Operation::Put { key, value });
+        match st.seam.transact(Transaction::new(all, writes)).await {
+            Err(StoreError::ConditionFailed { failed })
+                if failed.iter().any(|f| f.position == guard) => {}
+            done => return Ok(done),
+        }
+    }
+    Err(ApiError::Aborted(
+        "who may do what on the platform changed: try again".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Version 1, byte for byte. Added, never edited.
+    #[test]
+    fn the_platform_state_known_answer() {
+        let state = serde_json::to_string(&PlatformState { v: VERSION });
+        assert_eq!(state.ok().as_deref(), Some(r#"{"v":1}"#));
+        assert!(is_whole(br#"{"v":1}"#));
+        for bad in [r#"{"v":2}"#, r#"{"v":1,"x":1}"#, "{}", "[1]", "1", ""] {
+            assert!(!is_whole(bad.as_bytes()), "{bad}");
+        }
+    }
+}

@@ -17,7 +17,6 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -30,8 +29,9 @@ use torngat_seam::Seam;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
 
 use crate::ApiError;
-use crate::handlers::{last_segment, store_key};
+use crate::handlers::last_segment;
 use crate::identity_providers::whole_record;
+use crate::platform::state;
 use crate::tenancy::{read_state, record_key, state_key};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
@@ -218,8 +218,7 @@ impl Plan {
         };
         match on {
             Scope::Platform if user => {
-                let state = store_key("iam", &["platform", "state"])?;
-                plan.nodes.push((Scope::Platform, state));
+                plan.nodes.push((Scope::Platform, state::key()?));
             }
             Scope::Platform => {}
             Scope::Organization { .. } => plan.nodes.push((on.clone(), state_key(on)?)),
@@ -263,9 +262,9 @@ impl Plan {
             let value = values.next().flatten();
             let state = match (&of, value.as_ref().filter(|_| !stranger)) {
                 (_, None) => None,
-                (Scope::Platform, Some(v)) => match object(&v.value) {
-                    Some(PlatformState { v: 1 }) => None,
-                    _ => return Err(key),
+                (Scope::Platform, Some(v)) => match state::is_whole(&v.value) {
+                    true => None,
+                    false => return Err(key),
                 },
                 (of, Some(v)) => match read_state(of, v) {
                     Ok(state) => Some(state),
@@ -326,13 +325,6 @@ fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
         }
     };
     prefix.map_err(|e| ApiError::Internal(e.to_string()))
-}
-
-/// The platform's state key: its revision says that its role bindings or providers changed.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlatformState {
-    v: u32,
 }
 
 /// A stored value that is a JSON object: serde alone reads an array too, as the fields in order.

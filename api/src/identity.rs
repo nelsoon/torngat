@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use crate::image::valid_provider_url;
 use crate::{Etag, Object};
 
-/// Most providers an organization has at once.
+/// Most providers an organization has at once, and the platform.
 pub const MAX_PROVIDERS_PER_ORGANIZATION: usize = 4;
 /// Longest issuer, client id, claim name and scope name, in bytes.
 pub const MAX_PROVIDER_TEXT_LEN: usize = 255;

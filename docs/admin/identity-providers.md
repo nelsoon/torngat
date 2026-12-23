@@ -96,13 +96,36 @@ torngat --api https://api-1.example.com:8443,https://api-2.example.com:8443 \
 Without the file, tell people the issuer and the client id, exactly as recorded, and the options they need. A provider that takes the client's
 secret only in an `Authorization` header (`client_secret_basic`) is not supported.
 
+## The platform's own providers, for operators
+
+Operators can have providers of their own, beside those of the organizations: at most 4, for signing in to
+operate the platform. **Nobody can sign in this way yet**: record them now, and keep using your administrator's key.
+
+```sh
+torngat provider create --platform ops --issuer https://login.example.com/realms/ops --client-id torngat-ops
+torngat provider list --platform
+torngat provider update --platform ops --max-token-age 1800
+torngat provider disable --platform ops
+```
+
+- Write `--platform PROVIDER` where a command above has `ORG/PROVIDER`. The options and the rules are the same.
+  There is no login file for them yet.
+- They have nothing to do with an organization's: a platform provider gives nobody access to an organization, and an
+  organization's gives nobody access to the platform. The same name or issuer can be used in both.
+- Its address must be `https`, on port 443. It can be a private address, unlike an organization's.
+- **Whoever controls such a provider will be able to sign in as any operator it knows.** Use one that only operators
+  administer.
+- **Your administrator's keys do not depend on it.** They work with every platform provider stopped or broken. Keep at
+  least two keys, in two places.
+- They are recorded and changed with an administrator's key only.
+
 ## When something is wrong
 
 **The provider's signing key is stolen.** Whoever holds it can sign in as anybody of that provider:
 
 1. **Disable the provider in every organization that uses it**: `torngat provider disable acme/corp`. Each organization
    has its own record, and `disable` stops that one only. Look for the same issuer with `torngat provider list --org`
-   for each organization.
+   for each organization, and with `torngat provider list --platform`.
 2. **Replace the key at the provider**, and see that the stolen one is gone from its key set (the address in `jwks_uri` of
    `ISSUER/.well-known/openid-configuration`). While it is listed there, it is accepted again as soon as you enable.
 3. **Check each record**: `torngat provider get acme/corp`. `ca`, `audiences`, `algorithms`, `max_token_age_seconds`,
@@ -156,10 +179,12 @@ again, and a change of `ca` or of the client ids (`audiences`). Check them with 
 | Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}` |
 | Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
 
-A `PATCH` holds only what changes ([Changing an object](../user/README.md#changing-an-object)). Send a change of the
-`spec` with the `metadata.etag` you read. Without the etag it is refused (`400`), also while the provider is disabled: an
-old copy must not undo a sign-out, nor bring back an old certificate or client id. A `PATCH` never changes `disabled`.
-The answer to a change made too soon is `429`, with the seconds to wait in `Retry-After`.
+The platform's own are at `/v1/platform/identityProviders`, with the same requests.
+
+A `PATCH` replaces the whole `spec`: read the provider, change its `spec`, and send it back with the `metadata.etag` you
+read. Without the etag, a change of the `spec` is refused (`400`), also while the provider is disabled: an old copy must
+not undo a sign-out, nor bring back an old certificate or client id. A `PATCH` never changes `disabled`. The answer to a
+change made too soon is `429`, with the seconds to wait in `Retry-After`.
 
 A stop is not refused because of other changes at the same moment: the controller tries it again. If they come between
 ten times in a row it answers `409`, and `503` while no controller leads or the store does not answer: send it again

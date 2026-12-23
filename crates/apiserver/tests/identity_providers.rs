@@ -1126,3 +1126,208 @@ async fn providers_are_listed_in_pages() {
     assert_eq!(last, json!({"items": []}));
     e.store.shutdown().await.unwrap();
 }
+
+/// The platform's providers, and where the store keeps `ops`, the time of the last one recorded or
+/// deleted, and the platform's state key.
+const OPERATORS: &str = "/v1/platform/identityProviders";
+const OPS: &str = "/v1/platform/identityProviders/ops";
+const OPS_RECORD: &str = "platform/providers/ops";
+const OPS_LAST: &str = "platform/providerchange";
+const STATE: &str = "platform/state";
+
+impl Env {
+    async fn try_create_ops(&self, name: &str, issuer: &str) -> (u16, String, Value) {
+        let uri = format!("{OPERATORS}?identity_provider_id={name}");
+        let body = json!({"spec": spec(issuer)});
+        self.call("POST", &uri, Some(body)).await
+    }
+
+    /// The times that hold back a change of the platform's providers, a minute earlier.
+    async fn a_minute_later_for_ops(&self) {
+        self.edit(OPS_LAST, |v| v["time"] = json!(ago(60))).await;
+        let time = |v: &mut Value| v["status"]["keys_time"] = json!(ago(60));
+        self.edit(OPS_RECORD, time).await;
+    }
+
+    /// The platform's state key: its revision and its value.
+    async fn state(&self) -> Option<(u64, String)> {
+        let v = self.store.get(&iam(STATE)).await.unwrap()?;
+        Some((v.revision, String::from_utf8(v.value).unwrap()))
+    }
+}
+
+/// #557: the platform's providers follow an organization's rules, among themselves alone: at most 4
+/// of 4 issuers, a name used once, one recorded or deleted a minute. Those of an organization are
+/// others, of the same name and issuer too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_platform_s_providers_follow_the_same_rules_apart() {
+    let e = Env::with_corp().await;
+    let (s, _, made) = e.try_create_ops("corp", "https://idp.example").await;
+    assert_eq!(s, 200, "{made}");
+    assert_eq!(made["metadata"]["scope"], json!({"kind": "platform"}));
+    let corp = format!("{OPERATORS}/corp");
+    assert_eq!(e.ok("GET", &corp, None).await, made);
+    let listed = e.ok("GET", OPERATORS, None).await;
+    assert_eq!(listed, json!({"items": [made]}));
+    assert_ne!(e.ok("GET", CORP, None).await, made);
+
+    // The organization does not wait for the platform, nor the platform for it.
+    e.create("acme", "b", spec("https://b.example")).await;
+    assert_waits(&e.try_create_ops("p2", "https://a.example/2").await, 60);
+    for i in 2..=4 {
+        e.a_minute_later_for_ops().await;
+        let issuer = format!("https://a.example/{i}");
+        let (s, _, v) = e.try_create_ops(&format!("p{i}"), &issuer).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    let same = refusal(&e.try_create_ops("q", "https://idp.example").await);
+    let why = "ALREADY_EXISTS: platform/identityProviders/corp has this issuer already";
+    assert_eq!(same, (409, why.into()));
+    let full = refusal(&e.try_create_ops("p5", "https://a.example/5").await);
+    let why = "FAILED_PRECONDITION: the platform has at most 4 identity providers";
+    assert_eq!(full, (400, why.into()));
+
+    e.a_minute_later_for_ops().await;
+    let (code, text) = refusal(&e.call("DELETE", &corp, None).await);
+    assert_eq!(code, 400);
+    assert!(text.contains("is not disabled"), "{text}");
+    assert_eq!(e.disable(&corp).await.0, 200);
+    assert_eq!(e.ok("DELETE", &corp, None).await, json!({}));
+    e.a_minute_later_for_ops().await;
+    let again = refusal(&e.try_create_ops("corp", "https://new.example").await);
+    let why = "ALREADY_EXISTS: platform/identityProviders/corp was deleted: its name cannot be \
+               used again";
+    assert_eq!(again, (409, why.into()));
+    // The organization's is as it was.
+    let corp = e.ok("GET", CORP, None).await;
+    assert_eq!(corp["spec"]["disabled"], json!(false));
+    let keys: Vec<String> = e.stored().await.into_iter().map(|(k, _)| k).collect();
+    assert_eq!(
+        keys,
+        [
+            "iam/gone/platform/providers/corp",
+            "iam/orgs/acme/providerchange",
+            "iam/orgs/acme/providers/b",
+            "iam/orgs/acme/providers/corp",
+            "iam/platform/providerchange",
+            "iam/platform/providers/p2",
+            "iam/platform/providers/p3",
+            "iam/platform/providers/p4",
+            "iam/platform/state",
+        ]
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// #557: every write of a platform provider puts the platform's state key, which the first one makes
+/// (a cluster made before has none, and nothing else to do); what is refused, or read, does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_write_of_a_platform_provider_moves_the_platform_s_state() {
+    let e = Env::with_corp().await;
+    assert_eq!(e.state().await, None, "an organization's moves its own");
+    let etag = async || e.ok("GET", OPS, None).await["metadata"]["etag"].take();
+    let quoted = |etag: &Value| etag.as_str().unwrap().replace('"', "%22");
+    let mut at = 0;
+    for write in [
+        "create", "labels", "spec", "disable", "enable", "disable", "delete",
+    ] {
+        let read = match write {
+            "create" => json!(null),
+            _ => etag().await,
+        };
+        let (method, uri, body) = match write {
+            "create" => {
+                let body = json!({"spec": spec("https://idp.example")});
+                let uri = format!("{OPERATORS}?identity_provider_id=ops");
+                ("POST", uri, Some(body))
+            }
+            "labels" => ("PATCH", OPS.into(), Some(json!({"labels": {"a": "b"}}))),
+            "spec" => {
+                let mut spec = e.ok("GET", OPS, None).await["spec"].take();
+                spec["max_token_age_seconds"] = json!(600);
+                let body = json!({"spec": spec, "etag": read});
+                ("PATCH", OPS.into(), Some(body))
+            }
+            "delete" => ("DELETE", format!("{OPS}?etag={}", quoted(&read)), None),
+            action => {
+                let body = (action == "enable").then(|| json!({"etag": read}));
+                ("POST", format!("{OPS}:{action}"), body)
+            }
+        };
+        let before = e.state().await;
+        assert_eq!(before.as_ref().map_or(0, |(r, _)| *r), at);
+        let (code, _, v) = e.call(method, &uri, body).await;
+        assert_eq!(code, 200, "{write}: {v}");
+        let (now, value) = e.state().await.unwrap();
+        assert!(now > at, "{write}");
+        assert_eq!(value, r#"{"v":1}"#, "{write}");
+        at = now;
+        let again = refusal(&e.try_create_ops("ops", "https://idp.example").await);
+        assert_eq!(again.0, 409, "{write}: {}", again.1);
+        e.ok("GET", OPERATORS, None).await;
+        assert_eq!(e.state().await.unwrap().0, now, "{write}: refused");
+        e.a_minute_later_for_ops().await;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A write that meets another one of the platform's state is tried again on the state as it is then.
+/// One that finds a state of another version is refused, and does not write over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_meets_another_of_the_platform_s_state_is_tried_again() {
+    let e = Env::new().await;
+    let (read, go) = e.store.pause_after_next_get(iam(STATE));
+    let ((code, _, v), ()) = tokio::join!(e.try_create_ops("ops", "https://idp.example"), async {
+        read.await.unwrap();
+        e.put(STATE, r#"{"v":1}"#).await;
+        drop(go);
+    });
+    assert_eq!(code, 200, "{v}");
+    for state in [r#"{"v":2}"#, "damaged"] {
+        e.put(STATE, state).await;
+        let before = e.state().await;
+        assert_eq!(e.disable(OPS).await.0, 503, "{state}");
+        assert_eq!(e.state().await, before);
+        let now = e.ok("GET", OPS, None).await;
+        assert_eq!(now["spec"]["disabled"], json!(false), "{state}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #557: the customers' API knows no path of the platform's providers, also while there is one: each
+/// request on them is answered as one on a path that does not exist, and changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_provider_is_an_unknown_path_for_customers() {
+    let mut e = Env::new().await;
+    let (s, _, v) = e.try_create_ops("ops", "https://idp.example").await;
+    assert_eq!(s, 200, "{v}");
+    let before = e.stored().await;
+    let dir = TempDir::new().unwrap();
+    let side = torngat_apiserver::routes::Side::Tenant;
+    e.app = testing::router_of(side, testing::state(&e.store, dir.path()));
+    let unknown = e.call("GET", "/v1/platform/nothing", None).await;
+    assert_eq!(unknown.0, 404);
+    let body = || Some(json!({"spec": spec("https://b.example")}));
+    for (method, uri, body) in [
+        ("GET", OPERATORS.to_owned(), None),
+        (
+            "POST",
+            format!("{OPERATORS}?identity_provider_id=b"),
+            body(),
+        ),
+        ("GET", OPS.into(), None),
+        ("PATCH", OPS.into(), body()),
+        ("DELETE", OPS.into(), None),
+        ("POST", format!("{OPS}:disable"), None),
+        ("POST", format!("{OPS}:enable"), Some(json!({"etag": "a"}))),
+    ] {
+        assert_eq!(e.call(method, &uri, body).await, unknown, "{method} {uri}");
+    }
+    // Nor by a name that would lead there.
+    let (code, ..) = e
+        .call("GET", "/v1/orgs/platform/identityProviders", None)
+        .await;
+    assert_eq!(code, 404);
+    assert_eq!(e.stored().await, before);
+    e.store.shutdown().await.unwrap();
+}

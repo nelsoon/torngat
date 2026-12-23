@@ -238,6 +238,9 @@ fn predefined_roles() -> [Role; 6] {
     let platform_viewer = [
         P::PlatformOrganizationsList,
         P::PlatformOrganizationsGet,
+        // Who can sign in as an operator: as an auditor reads an organization's.
+        P::PlatformIdentityProvidersList,
+        P::PlatformIdentityProvidersGet,
         P::PlatformNodesList,
         P::PlatformNodesGet,
         P::PlatformMembersList,
@@ -256,6 +259,9 @@ fn predefined_roles() -> [Role; 6] {
     let platform_admin_adds = [
         P::PlatformOrganizationsCreate,
         P::PlatformOrganizationsDelete,
+        P::PlatformIdentityProvidersCreate,
+        P::PlatformIdentityProvidersUpdate,
+        P::PlatformIdentityProvidersDelete,
         // Not the viewer's (owner's decision Q652 a): it names every project's objects.
         P::PlatformPlacementList,
         P::PlatformNodesUpdate,

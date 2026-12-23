@@ -645,6 +645,16 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'",
     ),
     (
+        "crates/apiserver/src/identity_providers.rs",
+        "has_room",
+        "the keys of the `Owner` it is given, an organization's or the platform's, from the handler's `keys`",
+    ),
+    (
+        "crates/apiserver/src/identity_providers.rs",
+        "turn",
+        "a key of the `Owner` it is given, as `has_room`",
+    ),
+    (
         "crates/apiserver/src/networks.rs",
         "exists",
         "the key of the `Kind` given, named by its caller's constant (`PROVIDER_NETWORKS`)",
@@ -724,8 +734,9 @@ const SERVING_READS: &[&str] = &[
     // The freezes in force (#552): what each node is told of them.
     "holds/orgs",
     "iam/gone/orgs",
+    "iam/gone/platform",
     "iam/orgs",
-    // The API's gate, for its decisions (#556).
+    // The API's gate, for its decisions (#556), and the platform's identity providers (#557).
     "iam/platform",
     "images",
     "network",
@@ -764,7 +775,9 @@ const SERVING_READS: &[&str] = &[
 const SERVING_WRITES: &[&str] = &[
     "compute",
     "iam/gone/orgs",
+    "iam/gone/platform",
     "iam/orgs",
+    "iam/platform",
     "images",
     "network",
     "ops",

@@ -1,4 +1,4 @@
-//! `torngat provider`: the identity providers of an organization.
+//! `torngat provider`: the identity providers of an organization, or of the platform.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -32,24 +32,48 @@ fn parse_provider(s: &str) -> Result<ProviderName, &'static str> {
     Ok(ProviderName { org, provider })
 }
 
+/// Which provider: an organization's, or the platform's.
 #[derive(Args, Debug)]
 pub(crate) struct One {
     /// ORG/PROVIDER
-    #[arg(value_parser = parse_provider)]
-    name: ProviderName,
+    #[arg(value_parser = parse_provider, required_unless_present = "platform")]
+    name: Option<ProviderName>,
+    /// The platform's provider of this name, not an organization's: for operators
+    #[arg(long, value_name = "PROVIDER", value_parser = parse_name, conflicts_with = "name")]
+    platform: Option<Name>,
 }
 
 impl One {
-    fn path(&self) -> String {
-        format!("{}/{}", collection(&self.name.org), self.name.provider)
+    /// The path of the providers it is among, and its name there.
+    fn place(&self) -> Result<(String, &Name), String> {
+        match (&self.name, &self.platform) {
+            (_, Some(provider)) => Ok((PLATFORM.into(), provider)),
+            (Some(p), None) => Ok((collection(&p.org), &p.provider)),
+            // The command line refuses it.
+            (None, None) => Err("give ORG/PROVIDER or --platform PROVIDER".into()),
+        }
     }
 
-    /// Asks for the custom method `name` of the provider.
-    async fn action(&self, c: &Client, name: &str, body: &Value) -> Result<Vec<u8>, ApiError> {
-        let path = format!("{}:{name}", self.path());
-        c.request("POST", &path, Some(body.to_string().into_bytes()))
-            .await
+    fn path(&self) -> Result<String, String> {
+        let (among, provider) = self.place()?;
+        Ok(format!("{among}/{provider}"))
     }
+
+    /// As a message calls it.
+    fn said(&self) -> String {
+        match (&self.name, &self.platform) {
+            (Some(ProviderName { org, provider }), _) => format!("{org}/{provider}"),
+            (None, Some(provider)) => format!("the platform's {provider}"),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// Asks for the custom method `name` of the provider at `path`.
+async fn action(c: &Client, path: &str, name: &str, body: &Value) -> Result<Vec<u8>, ApiError> {
+    let body = body.to_string().into_bytes();
+    c.request("POST", &format!("{path}:{name}"), Some(body))
+        .await
 }
 
 /// An RFC 3339 time. Refused here: the API does not say what of a body it cannot read.
@@ -72,6 +96,9 @@ fn parse_etag(s: &str) -> Result<String, &'static str> {
     }
     Ok(token.into())
 }
+
+/// The platform's providers.
+const PLATFORM: &str = "/v1/platform/identityProviders";
 
 fn collection(org: &Name) -> String {
     format!("/v1/orgs/{org}/identityProviders")
@@ -146,15 +173,18 @@ pub(crate) fn read_ca(file: &Path, option: &str) -> Result<String, String> {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ProviderCmd {
-    /// The identity providers of an organization
+    /// The identity providers of an organization, or of the platform
     List {
-        #[arg(long, value_parser = parse_name)]
-        org: Name,
+        #[arg(long, value_parser = parse_name, required_unless_present = "platform")]
+        org: Option<Name>,
+        /// The platform's, not an organization's: for operators
+        #[arg(long, conflicts_with = "org")]
+        platform: bool,
     },
     #[command(visible_alias = "show")]
     Get(One),
-    /// Record a provider for an organization: at most 4, and one a minute. Its name and its issuer
-    /// never change
+    /// Record a provider for an organization, or for the platform: at most 4 each, and one a minute.
+    /// Its name and its issuer never change
     Create {
         #[command(flatten)]
         one: One,
@@ -192,8 +222,9 @@ pub(crate) enum ProviderCmd {
     /// API's addresses (those given to --api: give the ones that people reach), the cluster CA's
     /// fingerprint, the organization and the provider. It holds no secret
     LoginFile {
-        #[command(flatten)]
-        one: One,
+        /// ORG/PROVIDER: the platform's own have no login file, as nobody signs in to it yet
+        #[arg(value_parser = parse_provider)]
+        name: ProviderName,
         /// The client id to sign in with, when the provider has several
         #[arg(long)]
         client_id: Option<String>,
@@ -217,7 +248,7 @@ pub(crate) enum ProviderCmd {
     /// Accept the tokens of a disabled provider again, with keys fetched again: a minute after the
     /// last change of its keys at the earliest
     Enable(One),
-    /// Delete a provider that is disabled. Its name cannot be used again in the organization
+    /// Delete a provider that is disabled. Its name cannot be used again there
     Delete {
         #[command(flatten)]
         one: One,
@@ -230,11 +261,13 @@ pub(crate) enum ProviderCmd {
 
 pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), String> {
     match cmd {
-        ProviderCmd::List { org } => {
-            show_list(c, cli, &collection(org), &output::IDENTITY_PROVIDERS).await
+        ProviderCmd::List { org, platform: _ } => {
+            // Without one the command line asks for the other.
+            let among = org.as_ref().map_or_else(|| PLATFORM.into(), collection);
+            show_list(c, cli, &among, &output::IDENTITY_PROVIDERS).await
         }
         ProviderCmd::Get(one) => {
-            print_json(&parse(&c.request("GET", &one.path(), None).await?)?);
+            print_json(&parse(&c.request("GET", &one.path()?, None).await?)?);
             Ok(())
         }
         ProviderCmd::Create {
@@ -253,8 +286,8 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             if spec.get("audiences").is_none() {
                 return Err("give --client-id".into());
             }
-            let ProviderName { org, provider } = &one.name;
-            let path = format!("{}?identity_provider_id={provider}", collection(org));
+            let (among, provider) = one.place()?;
+            let path = format!("{among}?identity_provider_id={provider}");
             let body = json!({"spec": spec}).to_string().into_bytes();
             answer(&c.request("POST", &path, Some(body)).await?);
             Ok(())
@@ -284,11 +317,12 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
                 fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
             // Of the last try: the one made.
             let taken_back = Cell::new(false);
-            patch_read(c, &one.path(), |read| {
-                let stored = &read["spec"];
-                let time = stored["tokens_not_before"].as_str();
-                taken_back.set(is_earlier(tokens_not_before.as_deref(), time));
-                let mut spec = given.clone();
+            patch_spec(c, &one.path()?, |spec| {
+                let stored = spec["tokens_not_before"].as_str();
+                taken_back.set(is_earlier(tokens_not_before.as_deref(), stored));
+                for (field, value) in &fields {
+                    spec[*field] = value.clone();
+                }
                 if *new_keys {
                     let now = stored["keys_generation"].as_u64().unwrap_or(0);
                     spec.insert("keys_generation".into(), json!(now.wrapping_add(1)));
@@ -309,25 +343,20 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             acknowledge_lock_out,
         } => disable(c, one, *acknowledge_lock_out).await,
         ProviderCmd::LoginFile {
-            one,
+            name: ProviderName { org, provider },
             client_id,
             redirect_host,
             redirect_port,
         } => {
-            let read = parse(&c.request("GET", &one.path(), None).await?)?;
+            let path = format!("{}/{provider}", collection(org));
+            let read = parse(&c.request("GET", &path, None).await?)?;
             let redirect = (*redirect_host, redirect_port.clone());
-            login_file(
-                c,
-                &one.name.org,
-                client_id.as_deref(),
-                redirect,
-                &read["spec"],
-            )
+            login_file(c, org, client_id.as_deref(), redirect, &read["spec"])
         }
         ProviderCmd::Enable(one) => enable(c, one).await,
         ProviderCmd::Delete { one, etag } => {
             let named = etag.as_ref().map(|e| format!("?etag=%22{e}%22"));
-            let path = one.path() + &named.unwrap_or_default();
+            let path = one.path()? + &named.unwrap_or_default();
             answer(&c.request("DELETE", &path, None).await?);
             Ok(())
         }
@@ -391,17 +420,17 @@ fn is_earlier(new: Option<&str>, old: Option<&str>) -> bool {
 /// Enables the provider as it was read. Not tried again when it changed meanwhile: the change can
 /// be one that must be seen first, as another stop.
 async fn enable(c: &Client, one: &One) -> Result<(), String> {
-    let path = one.path();
+    let path = one.path()?;
     let read = parse(&c.request("GET", &path, None).await?)?;
     let body = json!({"etag": read["metadata"]["etag"]});
-    let done = one.action(c, "enable", &body).await;
+    let done = action(c, &path, "enable", &body).await;
     let done = done.map_err(|e| {
         if e.status != 409 {
             return e.text;
         }
-        let ProviderName { org, provider } = &one.name;
         format!(
-            "{org}/{provider} was not enabled. It changed: look at it, then run this again ({})",
+            "{} was not enabled. It changed: look at it, then run this again ({})",
+            one.said(),
             e.text
         )
     })?;
@@ -414,16 +443,15 @@ async fn enable(c: &Client, one: &One) -> Result<(), String> {
 /// failure says whether the provider is stopped.
 async fn disable(c: &Client, one: &One, acknowledge_lock_out: bool) -> Result<(), String> {
     let body = json!({"acknowledge_lock_out": acknowledge_lock_out});
-    let done = one.action(c, "disable", &body).await;
+    let done = action(c, &one.path()?, "disable", &body).await;
     let done = done.map_err(|e| {
-        let ProviderName { org, provider } = &one.name;
         let stopped = if e.status < 500 && !e.is_unknown() {
             "NOT stopped"
         } else {
             // It may have been made.
             "not known to be stopped: look at it, or run this again"
         };
-        format!("{}. {org}/{provider} is {stopped}", e.text)
+        format!("{}. {} is {stopped}", e.text, one.said())
     })?;
     answer(&done);
     Ok(())
