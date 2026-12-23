@@ -122,6 +122,7 @@ use crate::tenancy::{
     FolderSpec, FolderStatus, OrganizationSpec, OrganizationStatus, ProjectSpec, ProjectStatus,
     TenancyPhase,
 };
+use crate::whoami::WhoAmI;
 use crate::{Etag, Name, Object, ObjectMeta, Operation, Scope};
 
 #[cfg(any(test, feature = "test-util"))]
@@ -166,6 +167,7 @@ shown!(
     TagKey,
     TagBinding,
     Operation,
+    WhoAmI,
     Upload,
     UploadPart,
     Deleted,

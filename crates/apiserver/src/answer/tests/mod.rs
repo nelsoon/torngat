@@ -1045,6 +1045,16 @@ async fn no_tenant_route_shows_an_operator_field() {
     let mut walked = 0;
     for route in table.routes().iter().filter(|r| !platform(r)) {
         let what = format!("{:?} {}", route.verb, route.path);
+        if matches!(route.access, Access::SignedIn { .. }) {
+            // It asks for no permission and reads no object.
+            let of_acme = ask(Stored::live(), "", "");
+            let at = uri(route.path, &names);
+            let (status, headers, body) = e.send(route, &at, &of_acme, false).await;
+            let (v, found) = fields(&what, &headers, &body);
+            assert_eq!((status, found), (200, set(&["kind", "name"])), "{v}");
+            walked += 1;
+            continue;
+        }
         let row = row(route).unwrap_or_else(|| panic!("{what}: the walk has no request for it"));
         // Asked with the custom method it is there for.
         let stop = route.verb == Verb::Post && route.path == PROVIDER;
@@ -1092,15 +1102,12 @@ async fn no_tenant_route_shows_an_operator_field() {
             ask.query = query;
         }
         let mut params = route.path.split(['/', ':']).filter(|s| s.starts_with('{'));
-        if let Some(last) = params.rfind(|p| *p != "{part}") {
-            let mut elsewhere = names.clone();
-            let nil = Uuid::nil().to_string();
-            elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
-            let nowhere = uri(route.path, &elsewhere) + method;
-            is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
-        } else {
-            assert_eq!(route.path, "/v1/roles");
-        }
+        let last = params.rfind(|p| *p != "{part}").unwrap();
+        let mut elsewhere = names.clone();
+        let nil = Uuid::nil().to_string();
+        elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
+        let nowhere = uri(route.path, &elsewhere) + method;
+        is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
 
         // What it answers, page by page.
         let first = ask.query.clone();

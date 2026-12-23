@@ -25,6 +25,9 @@ pub struct Person {
     pub provider_uid: Uuid,
     pub subject: Subject,
     pub groups: Groups,
+    /// Whether the provider names groups by a name that another group can have later, as its record
+    /// said when the person was checked. Nothing is decided by it.
+    pub groups_are_names: bool,
     /// When what they signed in with ends.
     pub until: OffsetDateTime,
 }

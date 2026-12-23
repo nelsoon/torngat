@@ -114,7 +114,8 @@ pub fn takes_a_place(route: Option<&Route>) -> bool {
 pub enum Credential {
     /// The administrator's key only.
     Administrator,
-    /// The administrator's key, and from R3 a token of a tenant of the route's project.
+    /// The administrator's key, and the token of a person of the organization the path names
+    /// ([`crate::sign_in`]).
     TenantOrAdministrator,
 }
 
@@ -197,10 +198,9 @@ pub enum Access {
     /// Nothing more: any authenticated caller, with no permission to hold. No route takes a caller
     /// that is not authenticated.
     AnyCaller,
-    /// No permission: any caller who belongs to what the path names ([`torngat_iam::belongs`]), so
-    /// that people without a role can ask what is for everyone there; `None`: any caller who is
-    /// authenticated at all. For reads alone. No person is let in until tokens are read (#557).
-    SignedIn { scope: Option<ScopeFrom> },
+    /// No permission: any caller who belongs to what the path names, so that people without a role
+    /// can ask who they are, and the administrator's key.
+    SignedIn { scope: ScopeFrom },
     /// A permission, on the scope the path names.
     Needs(Needs),
 }
@@ -310,6 +310,32 @@ impl Needs {
     }
 }
 
+impl ScopeFrom {
+    /// The scope that a path with the parameters `params` names; `None` as for [`Needs::of`].
+    pub(crate) fn named_in(self, params: &[(String, String)]) -> Option<Scope<'_>> {
+        self.of(|name| {
+            let mut named = params.iter();
+            named.find_map(|(n, value)| (n == name).then_some(value.as_str()))
+        })
+    }
+
+    fn of<'a>(self, param: impl Fn(&str) -> Option<&'a str>) -> Option<Scope<'a>> {
+        Some(match self {
+            ScopeFrom::Platform => Scope::Platform,
+            ScopeFrom::Organization => Scope::Organization { org: param("org")? },
+            ScopeFrom::Folder => Scope::Folder {
+                org: param("org")?,
+                folder: param("folder")?,
+            },
+            ScopeFrom::Project => Scope::Project {
+                org: param("org")?,
+                project: param("project")?,
+            },
+            ScopeFrom::Operation => Scope::Operation { id: param("id")? },
+        })
+    }
+}
+
 /// One route: a method on a path (axum's form, `{name}` for a segment), its group, what it asks of
 /// its caller, and what it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,12 +369,13 @@ impl Route {
         sides_of(self.path)
     }
 
-    /// Who may call it: a project's routes take a tenant's token too (from R3), every other (an
-    /// organization's and a folder's too, for now) the administrator's key only.
+    /// Who may call it: an organization's and a project's routes take a person's token too, every
+    /// other the administrator's key only (an operation's, whose path names no organization, and for
+    /// now a folder's). The gate asks it of every person.
     pub fn credential(&self) -> Credential {
         match self.access {
             Access::Needs(Needs {
-                scope: ScopeFrom::Project,
+                scope: ScopeFrom::Organization | ScopeFrom::Project,
                 ..
             })
             | Access::SignedIn { .. } => Credential::TenantOrAdministrator,
@@ -604,6 +631,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
         images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy,
     };
+    use crate::{console, identity_providers, images, networks, sign_in, storage, tenancy};
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
@@ -645,8 +673,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATIONS: &str = "/v1/platform/organizations";
     const PLATFORM_ORGANIZATION: &str = "/v1/platform/organizations/{org}";
     const ORGANIZATION: &str = "/v1/orgs/{org}";
-    const PLATFORM_PROVIDERS: &str = "/v1/platform/identityProviders";
-    const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
+    const WHOAMI: &str = "/v1/orgs/{org}/whoami";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const FREEZES: &str = "/v1/platform/freezes";
@@ -1427,6 +1454,15 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        WHOAMI,
+        Reads,
+        Access::SignedIn {
+            scope: ScopeFrom::Organization,
+        },
+        sign_in::whoami,
+    )
+    .add(
+        Get,
         IDENTITY_PROVIDERS,
         Reads,
         organization(IamProvidersList),
@@ -1987,13 +2023,13 @@ mod tests {
         assert!(!lacks(Verb::Post, "/v1/orgs/{org}/projects", organization));
     }
 
-    /// A tenant's token will be taken on a project's routes only: an organization's and a folder's
-    /// take the administrator's key alone until it is decided otherwise.
+    /// A person's token is taken on the routes of an organization and of a project: a folder's take
+    /// the administrator's key alone until they are there, and so does an operation's.
     #[test]
     fn the_credential_of_each_scope_known_answer() {
         for (scope, want) in [
             (ScopeFrom::Platform, Credential::Administrator),
-            (ScopeFrom::Organization, Credential::Administrator),
+            (ScopeFrom::Organization, Credential::TenantOrAdministrator),
             (ScopeFrom::Folder, Credential::Administrator),
             (ScopeFrom::Operation, Credential::Administrator),
             (ScopeFrom::Project, Credential::TenantOrAdministrator),
@@ -2029,8 +2065,8 @@ mod tests {
                     continue;
                 }
                 Access::SignedIn { scope } => {
-                    assert_eq!(r.verb, Verb::Get, "{} is for reads", r.path);
-                    signed_in.push((r.path, scope));
+                    assert_eq!(scope, ScopeFrom::Organization);
+                    signed_in.push((r.verb, r.path));
                     continue;
                 }
                 Access::Needs(needs) => needs,
@@ -2094,18 +2130,7 @@ mod tests {
             assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
-        // What every platform has, the same for everyone.
-        // And an organization's own, the same for everyone there.
-        let there = Some(ScopeFrom::Organization);
-        assert_eq!(
-            signed_in,
-            [
-                ("/v1/roles", None),
-                ("/v1/roles/{role}", None),
-                ("/v1/orgs/{org}/roles", there),
-                ("/v1/orgs/{org}/roles/{role}", there),
-            ]
-        );
+        assert_eq!(signed_in, [(Verb::Get, "/v1/orgs/{org}/whoami")]);
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
         // its own.
         let after_the_body = [
@@ -2227,23 +2252,7 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/roleBindings/{binding}
 /v1/orgs/{org}/projects/{project}/volumes
 /v1/orgs/{org}/projects/{project}/volumes/{volume}
-/v1/orgs/{org}/policy
-/v1/orgs/{org}/roleBindings
-/v1/orgs/{org}/roleBindings/{binding}
-/v1/orgs/{org}/roles
-/v1/orgs/{org}/roles/{role}
-/v1/orgs/{org}/denyRules
-/v1/orgs/{org}/denyRules/{rule}
-/v1/orgs/{org}/tagKeys
-/v1/orgs/{org}/tagKeys/{key}
-/v1/orgs/{org}/tagKeys/{key}/values
-/v1/orgs/{org}/tagKeys/{key}/values/{value}
-/v1/orgs/{org}/tagBindings
-/v1/orgs/{org}/tagBindings/{key}
-/v1/orgs/{org}/projects/{project}/tagBindings
-/v1/orgs/{org}/projects/{project}/tagBindings/{key}
-/v1/roles
-/v1/roles/{role}
+/v1/orgs/{org}/whoami
 /v1/version
 ";
         const PLATFORM: &str = "\
@@ -2498,8 +2507,7 @@ GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
 DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 GET /v1/version any-caller
-GET /v1/roles signed-in
-GET /v1/roles/{role} signed-in
+GET /v1/orgs/{org}/whoami signed-in
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
 GET /v1/platform/nodes/{node} platform.nodes.get
@@ -2798,8 +2806,7 @@ GET /v1/orgs/{org}/projects/{project}/networks/{network}: viewer, editor, admin
 PATCH /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
 DELETE /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
 GET /v1/version: any authenticated caller
-GET /v1/roles: who signed in
-GET /v1/roles/{role}: who signed in
+GET /v1/orgs/{org}/whoami: who belongs
 GET /v1/operations/{id}: the administrator's key only
 GET /v1/platform/nodes: platform.viewer, platform.admin
 GET /v1/platform/nodes/{node}: platform.viewer, platform.admin

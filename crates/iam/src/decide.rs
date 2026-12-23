@@ -537,6 +537,17 @@ fn scope_of(node: &Node) -> Scope<'_> {
     }
 }
 
+/// Whether `user` is somebody in the organization, or on the platform, that `facts` were read for,
+/// through a provider that is there and not disabled: what a route asks that asks for no permission.
+pub fn is_signed_in(facts: &Facts, user: &User) -> bool {
+    let theirs = |p: &Provider| p.uid == user.provider_uid && !p.disabled;
+    facts
+        .chain
+        .first()
+        .is_some_and(|root| is_at_home(user, root))
+        && facts.providers.iter().any(theirs)
+}
+
 /// Whether `user` belongs to the organization, or the platform, that `root` is.
 fn is_at_home(user: &User, root: &NodeFacts) -> bool {
     match user.owner {

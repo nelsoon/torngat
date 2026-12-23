@@ -62,6 +62,7 @@ pub fn person_of(owner: PersonOwner, provider: u128, subject: &str, groups: Grou
         provider_uid: uid(provider),
         subject: Subject::new(subject).unwrap(),
         groups,
+        groups_are_names: false,
         until: OffsetDateTime::UNIX_EPOCH,
     })
 }

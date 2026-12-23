@@ -165,16 +165,13 @@ impl Within {
     }
 }
 
-/// Writes `operations` on `conditions`, in what `within` says ([`transact_within`]).
-async fn write_in(
-    within: &Within,
-    conditions: Vec<Condition>,
-    operations: Vec<Operation>,
-) -> Result<Result<u64, StoreError>, ApiError> {
-    match within {
-        Within::Organization(within) => transact_within(within, conditions, operations).await,
-        Within::Platform { by, stops } => state::write(by, *stops, conditions, operations).await,
-    }
+// The keys, each written out from the keyspace on: the scan of what a program may touch
+// (`crates/torngatd/tests/store_sides.rs`) reads them here, and takes one it cannot read for the
+// whole keyspace.
+
+pub(crate) fn providers(org: &Name) -> Result<Prefix, ApiError> {
+    Prefix::new("iam", ["orgs", org.as_str(), "providers"])
+        .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// Writes `value` over what `key` held at `revision`, as [`write_in`] does.
@@ -329,10 +326,9 @@ fn status_after(
     })
 }
 
-/// How far ahead of this server's clock a request may set `tokens_not_before`: twice
-/// `torngat_oidc::LEEWAY`, once for a provider whose clock is ahead and once for ours. To be derived
-/// from it when this crate uses that one (#557 R3-8d2).
-const NOT_BEFORE_AHEAD: Duration = Duration::minutes(2);
+/// How far ahead of this server's clock a request may set `tokens_not_before`: once for a provider
+/// whose clock is ahead and once for ours.
+const NOT_BEFORE_AHEAD: Duration = Duration::seconds(2 * torngat_oidc::LEEWAY.whole_seconds());
 
 /// Refuses to set `tokens_not_before` to a time so far ahead of `now` that nobody could sign in
 /// until then. Not in `validate()`, which a stored record must pass too ([`record`]).
@@ -1058,7 +1054,8 @@ mod race_tests {
                 };
                 let mut read = None;
                 if call != "create" {
-                    let made = create(within.clone()).await.unwrap();
+                    // By a request of its own.
+                    let made = create(resolve(&st, &of).await.unwrap()).await.unwrap();
                     read = made.0.metadata.etag;
                     // The minute after it is over.
                     let last = idp(&org).owner.last_change;

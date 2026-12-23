@@ -12,7 +12,7 @@ https://api.torngat/...` (the certificate is issued for the name `api.torngat`, 
 Every request must come on a connection whose client proved a key the platform lets in: the client presents the
 key's certificate in the TLS handshake, from a file that holds the certificate and the private key (with curl,
 `--cert key.pem`; ask your administrator how your key is let in). The private key itself is never sent. Any other
-caller is refused with `401 UNAUTHENTICATED`; an `Authorization` header is not read. The command-line client does
+caller is refused with `401 UNAUTHENTICATED`, which always means that nothing was done; an `Authorization` header is not read. The command-line client does
 this from its key file ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
 
 Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds: try

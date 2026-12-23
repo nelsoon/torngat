@@ -14,6 +14,9 @@
 //! `ABORTED`; and what goes on is written on the new proof. A request is decided [`CAS_RETRIES`]
 //! times at most in all, and then told to come again.
 //!
+//! A person's token can end by its own time while the request's body arrives, which changes nothing in
+//! the store: once its time is over, it is checked again before the write is sent.
+//!
 //! Only the first commit of a request is proved. A later write that ends what that commit began is
 //! made with [`Authorized::finishing`], or on the store itself: a role taken away in between must
 //! not leave half a change. Each such place is named in this module's test, with the one that goes on
@@ -38,15 +41,18 @@ type Checking = Pin<Box<dyn Future<Output = Result<Caller, ApiError>> + Send>>;
 pub(super) struct Again(Arc<dyn Fn() -> Checking + Send + Sync>);
 
 impl Again {
-    /// The key that the connection proved (`presented`), checked as `check` says.
-    pub(super) fn by(
-        state: AppState,
-        presented: Option<AdminFingerprint>,
-        check: KeyCheck,
-    ) -> Self {
+    /// What the request came with (`presented`), a key checked as `check` says. No refusal is counted:
+    /// it was let in once.
+    pub(super) fn by(state: AppState, presented: impl Into<Credential>, check: KeyCheck) -> Self {
+        let presented = presented.into();
         Self(Arc::new(move || {
-            let state = state.clone();
-            Box::pin(async move { authenticate(&state, presented, check, None).await })
+            let (state, presented) = (state.clone(), presented.clone());
+            Box::pin(async move {
+                match presented {
+                    Credential::Key(key) => authenticate(&state, key, check, None).await,
+                    Credential::Token(token) => signed_in(&state, &token, true).await,
+                }
+            })
         }))
     }
 
@@ -104,6 +110,8 @@ struct Now {
     times: usize,
     /// The last of them refused it.
     refused: bool,
+    /// A write was made for the request, or may have been.
+    wrote: bool,
 }
 
 impl Proof {
@@ -150,6 +158,7 @@ impl Authorized {
             gives: None,
             times: 1,
             refused: false,
+            wrote: false,
         };
         Self {
             caller,
@@ -321,8 +330,40 @@ impl Authorized {
                 ));
             }
             now.times += 1;
-            (now.also.clone(), now.gives.clone())
-        };
+        }
+        self.afresh().await
+    }
+
+    /// Refuses a write by somebody whose token has ended since it was checked.
+    async fn not_over(&self) -> Result<(), ApiError> {
+        let over = self.proof.now().decided.caller.is_over();
+        if self.proof.needs != Needs::NoProof && over {
+            let again = self.proof.again.check().await;
+            again.map_err(|e| self.as_answer(e))?;
+        }
+        Ok(())
+    }
+
+    /// `e`, which refuses a write, as the request is answered: one that says that nothing was done
+    /// (a `401`, after which a client signs in again and repeats the request, or a `503` to repeat)
+    /// only when that is so.
+    fn as_answer(&self, e: ApiError) -> ApiError {
+        if e.says_nothing_was_done() && self.proof.now().wrote {
+            return ApiError::Unavailable;
+        }
+        e
+    }
+
+    /// Decides the request again, from the check of its caller on. Any answer but "it may" is the
+    /// request's, and leaves the proof as it was: it fails again. For who tries a write again, a
+    /// bounded number of times, before what it reads for that.
+    pub(crate) async fn afresh(&self) -> Result<(), ApiError> {
+        self.decide_now().await.map_err(|e| self.as_answer(e))
+    }
+
+    async fn decide_now(&self) -> Result<(), ApiError> {
+        let Proof { again, asked, .. } = &self.proof;
+        let asked_too = self.proof.now().also.clone();
         let caller = again.check().await?;
         let check = || again.check();
         let decided =
@@ -345,6 +386,10 @@ impl Authorized {
         let own = &txn.conditions;
         let mut failures = 0;
         loop {
+            if let Err(e) = self.not_over().await {
+                self.proof.now().refused = true;
+                return Err(refusal(e));
+            }
             let mut proof = self.proof.conditions();
             // A transaction has a key once among its conditions, and a delete of a project has its
             // state key among its own. Where the two differ, one is out of date: the decision's,
@@ -368,7 +413,13 @@ impl Authorized {
                 match self.gate.state.seam.transact(with).await {
                     Err(StoreError::ConditionFailed { failed })
                         if (failed.iter()).any(|f| *shared.get(f.position).unwrap_or(&true)) => {}
-                    done => return done,
+                    not_made @ Err(
+                        StoreError::ConditionFailed { .. } | StoreError::TransactionTooLarge,
+                    ) => return not_made,
+                    done => {
+                        self.proof.now().wrote = true;
+                        return done;
+                    }
                 }
             }
             failures += 1;
@@ -537,7 +588,12 @@ impl Authorized {
 /// behind the gate.
 #[cfg(feature = "test-util")]
 pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiError> {
-    let gate = test_gate(st);
+    let gate = Gate {
+        state: st.clone(),
+        table: Arc::default(),
+        evaluator: Arc::new(torngat_iam::Roles::default()),
+        tokens: None,
+    };
     let key = Some(crate::testing::admin_key().1);
     let again = Again::by(st.clone(), key, KeyCheck::Current);
     let asked = (
@@ -559,23 +615,23 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
 }
 
 #[cfg(test)]
-impl Authorized {
-    /// The same request, during which `change` happens when it is decided again for the first time:
-    /// after its handler read what its write is conditioned on, and before the write.
-    pub(crate) fn meanwhile(mut self, change: impl Future<Output = ()> + Send + 'static) -> Self {
-        let again = self.proof.again.clone();
-        let change = Arc::new(tokio::sync::Mutex::new(Some(Box::pin(change))));
-        self.proof.again = Again(Arc::new(move || {
-            let (again, change) = (again.clone(), change.clone());
-            Box::pin(async move {
-                if let Some(change) = change.lock().await.take() {
-                    change.await;
-                }
-                again.check().await
-            })
-        }));
-        self
-    }
+pub(crate) fn of(st: &AppState, principal: Principal) -> Authorized {
+    let gate = Gate {
+        state: st.clone(),
+        table: Arc::default(),
+        evaluator: Arc::new(torngat_iam::Roles::default()),
+        tokens: None,
+    };
+    let caller = Caller {
+        principal,
+        checked: None,
+    };
+    let decided = Decided {
+        caller,
+        nodes: Vec::new(),
+    };
+    let asked = (Permission::PlatformNodesUpdate, On::Node(Scope::Platform));
+    Authorized::new(gate, Again::never(), asked, decided)
 }
 
 #[cfg(test)]

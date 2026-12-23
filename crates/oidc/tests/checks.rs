@@ -799,6 +799,7 @@ fn only_a_refusal_after_the_signature_has_a_public_reason() {
         (Refusal::TokenTooOld, "TOKEN_TOO_OLD"),
         (Refusal::SignedOut, "SIGNED_OUT"),
         (Refusal::NoSubject, "NO_SUBJECT"),
+        (Refusal::BadGroups, "BAD_GROUPS"),
         (Refusal::TooManyGroups, "TOO_MANY_GROUPS"),
         (Refusal::GroupsNotInToken, "GROUPS_NOT_IN_TOKEN"),
     ];
@@ -825,7 +826,6 @@ fn only_a_refusal_after_the_signature_has_a_public_reason() {
         Refusal::KeyAlgorithm,
         Refusal::Signature,
         Refusal::BadTimes,
-        Refusal::BadGroups,
     ] {
         assert_eq!(refusal.public_reason(), None, "{refusal:?}");
     }

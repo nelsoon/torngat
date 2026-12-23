@@ -6,7 +6,9 @@
 //!
 //! Security rules enforced here (see docs/SECURITY-NOTES.md):
 //! - every request is authenticated before routing: the key its connection's client proved in the
-//!   TLS handshake must be one of the administrator keys the store keeps ([`admin_keys`]);
+//!   TLS handshake must be one of the administrator keys the store keeps ([`admin_keys`]). A person's
+//!   token is a credential too ([`sign_in`]), where the program gives the API the keys to check it
+//!   with ([`customers_router`]): none does yet;
 //! - every route names the permission it needs and the scope it is asked on, or says that any
 //!   authenticated caller may call it ([`routes::Access`]), checked before its handler runs and
 //!   before the body is read ([`auth::gate`]);
@@ -54,6 +56,7 @@ pub mod revision;
 mod role_bindings;
 mod roles;
 pub mod routes;
+pub mod sign_in;
 mod storage;
 mod tag_bindings;
 mod tags;
@@ -169,6 +172,14 @@ pub(crate) fn router_with(state: AppState, evaluator: Arc<dyn Evaluator>) -> Rou
     router_for(None, state, evaluator)
 }
 
+/// The customers' side of [`router`], which takes the tokens of the people that organizations'
+/// identity providers sign in ([`sign_in`]) on the network listener, checked with `keys`.
+pub fn customers_router(state: AppState, keys: torngat_oidc::ProviderKeys) -> Router {
+    let tokens = sign_in::SignIn::new(keys);
+    let roles = Arc::new(Roles::default());
+    gated(Some(routes::Side::Tenant), state, roles, Some(tokens))
+}
+
 /// The routes of the side `only` (`None`: of both), each request through the gate first: what is not
 /// a route of that side is an unknown path. A request the operators' side sends on goes to the
 /// leader's operators' listener: the address is chosen here, by the side that answers, never by the
@@ -178,15 +189,22 @@ pub(crate) fn router_for(
     mut state: AppState,
     evaluator: Arc<dyn Evaluator>,
 ) -> Router {
-    if only == Some(routes::Side::Platform) {
-        state.leader = state.leader.for_platform();
-    }
+    gated(only, state, evaluator, None)
+}
+
+/// [`router_for`]; with `tokens`, a person's token is a credential too.
+fn gated(
+    only: Option<routes::Side>,
+    state: AppState,
+    evaluator: Arc<dyn Evaluator>,
+    tokens: Option<sign_in::SignIn>,
+) -> Router {
     let (routes, table) = routes::all(only);
     let gate = Gate {
         state: state.clone(),
         table: Arc::new(table),
         evaluator,
-        only,
+        tokens,
     };
     routes
         // Unknown paths go through authentication too, so they cannot be used to probe the API.
@@ -202,8 +220,8 @@ pub struct Gate {
     state: AppState,
     table: Arc<routes::Table>,
     evaluator: Arc<dyn Evaluator>,
-    /// The side it is the gate of (`None`: of both, in tests), whose organizations alone it lets in.
-    only: Option<routes::Side>,
+    /// `None`: no token is a credential.
+    tokens: Option<sign_in::SignIn>,
 }
 
 #[derive(Debug, thiserror::Error)]
