@@ -19,6 +19,7 @@ mod nodes;
 mod output;
 mod placement;
 mod provider;
+mod service_account;
 mod session;
 mod settings;
 mod storage;
@@ -69,6 +70,7 @@ use nodes::{
 use output::FileArg;
 use placement::PlacementCmd;
 use provider::ProviderCmd;
+use service_account::ServiceAccountCmd;
 use settings::{
     BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
     change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
@@ -199,6 +201,9 @@ enum Command {
     /// Tags: the keys and values of an organization, attached to it (--org) or to a project (--project)
     #[command(subcommand)]
     Tag(TagCmd),
+    /// Service accounts of an organization: identities for programs, and their keys
+    #[command(subcommand)]
+    ServiceAccount(ServiceAccountCmd),
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
@@ -419,6 +424,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,
+        Command::ServiceAccount(cmd) => service_account::run(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
         Command::Member(MemberCmd::List { removed: true }) => {
             show_removals(c, cli, None, true, |r| {

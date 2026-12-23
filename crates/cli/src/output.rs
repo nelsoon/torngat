@@ -1078,6 +1078,33 @@ pub const ACCESS_ROLES: Columns = Columns {
     },
 };
 
+pub const SERVICE_ACCOUNTS: Columns = Columns {
+    headers: &["NAME", "STATE", "KEYS"],
+    row: |v| {
+        let state = if v["status"]["unreadable"] == true {
+            "unreadable"
+        } else if v["spec"]["disabled"] == true {
+            "disabled"
+        } else {
+            "active"
+        };
+        let keys = v["status"]["keys"].as_array().into_iter().flatten();
+        let keys: Vec<_> = keys
+            .map(|k| {
+                let end = field(k, "/expire_time");
+                let day = end.split('T').next().unwrap_or_default();
+                format!("{} (ends {day})", field(k, "/name"))
+            })
+            .collect();
+        let keys = if keys.is_empty() {
+            "-".into()
+        } else {
+            keys.join(", ")
+        };
+        vec![field(v, "/metadata/name"), state.into(), keys]
+    },
+};
+
 pub const POOLS: Columns = Columns {
     headers: &["NAME", "NODE", "DRIVER", "HEALTH", "CAPACITY GIB"],
     row: |v| {

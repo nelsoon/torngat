@@ -1,0 +1,371 @@
+//! `torngat service-account`: the real binary against the real API, whose answers are lost on purpose.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::IntoResponse as _;
+
+use super::*;
+
+const ACCOUNT: &str = "/v1/orgs/acme/serviceAccounts/app";
+const KEYS: &str = "/v1/orgs/acme/serviceAccounts/app/keys";
+
+/// What becomes of a request in front of the API.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fate {
+    /// Served and answered: for one before another of the same path.
+    Served,
+    /// Served, and the answer lost.
+    Lost,
+    /// Not served, and no answer.
+    Never,
+}
+
+/// By method and path.
+type Fates = Arc<Mutex<Vec<(&'static str, String, Fate)>>>;
+
+struct Accounts {
+    e: Env,
+    /// The API that treats the next requests of a method and path as told, once each.
+    api: String,
+    fates: Fates,
+    /// The bodies it got.
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl Accounts {
+    /// With the organization `acme` and its account `app`.
+    async fn new() -> Self {
+        let e = Env::new().await;
+        e.ok(&["org", "create", "acme"]).await;
+        e.ok(&["service-account", "create", "acme/app"]).await;
+        let fates: Fates = Arc::default();
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (told, got) = (fates.clone(), bodies.clone());
+        let layer = axum::middleware::from_fn(move |req: Request, next: Next| {
+            let (told, got) = (told.clone(), got.clone());
+            async move {
+                let (head, body) = req.into_parts();
+                let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                got.lock()
+                    .unwrap()
+                    .push(String::from_utf8(body.to_vec()).unwrap());
+                let fate = {
+                    let mut told = told.lock().unwrap();
+                    let at = told
+                        .iter()
+                        .position(|(m, p, _)| head.method == *m && head.uri.path() == p);
+                    at.map(|at| told.remove(at).2)
+                };
+                let lost = StatusCode::SERVICE_UNAVAILABLE.into_response();
+                if fate == Some(Fate::Never) {
+                    return lost;
+                }
+                let answer = next.run(Request::from_parts(head, body.into())).await;
+                if fate == Some(Fate::Lost) {
+                    lost
+                } else {
+                    answer
+                }
+            }
+        });
+        let app = torngat_apiserver::router(testing::state(&e.store, e.dir.path())).layer(layer);
+        let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+        let api = serve_app(app, Listener::Loopback, chain, key).await;
+        Self {
+            e,
+            api,
+            fates,
+            bodies,
+        }
+    }
+
+    fn next(&self, method: &'static str, path: &str, fate: Fate) {
+        self.fates.lock().unwrap().push((method, path.into(), fate));
+    }
+
+    /// `torngat service-account <args>`, whose output never holds a private key.
+    async fn run(&self, args: &[&str]) -> Out {
+        let args = [&["service-account"], args].concat();
+        let o = self.e.exec(&args, "key", &self.api).await;
+        assert!(!o.stdout.contains("PRIVATE") && !o.stderr.contains("PRIVATE"));
+        o
+    }
+
+    async fn ok(&self, args: &[&str]) -> Out {
+        let o = self.run(args).await;
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+        o
+    }
+
+    /// The names and fingerprints of the account's keys.
+    async fn keys(&self) -> Vec<(String, String)> {
+        let account = self.ok(&["get", "acme/app"]).await.json();
+        let keys = account["status"]["keys"].as_array().unwrap().iter();
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        keys.map(|k| (text(&k["name"]), text(&k["fingerprint"])))
+            .collect()
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.e.dir.path().join(name)
+    }
+
+    /// The fingerprint of the key in the file `name`.
+    async fn in_file(&self, name: &str) -> String {
+        let args = ["admin-key", "fingerprint"];
+        let o = self.e.exec(&args, name, &self.api).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        o.stdout.trim().to_owned()
+    }
+}
+
+/// The arguments of the command that an error says finishes the work.
+fn finishing(o: &Out) -> Vec<&str> {
+    let (_, command) = o.stderr.split_once("torngat service-account ").unwrap();
+    command.split_whitespace().collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_account_is_made_stopped_and_deleted() {
+    let a = Accounts::new().await;
+    let made = a.ok(&["create", "acme/idle", "--disabled"]).await.json();
+    assert_eq!(made["spec"]["disabled"], true);
+    let o = a.run(&["create", "acme/app"]).await;
+    assert!(o.stderr.contains("ALREADY_EXISTS"), "{}", o.stderr);
+
+    let disable = ["disable", "acme/app"];
+    assert_eq!(a.ok(&disable).await.json()["spec"]["disabled"], true);
+    // Disabling sends no etag, so that nothing is in its way; enabling needs the one read.
+    let sent = a.bodies.lock().unwrap().last().unwrap().clone();
+    assert_eq!(sent, r#"{"spec":{"disabled":true}}"#);
+    let o = a.ok(&["enable", "acme/app"]).await;
+    assert_eq!(o.json()["spec"]["disabled"], false);
+
+    a.ok(&["key", "create", "acme/app", "ci", "--out", "ci.pem"])
+        .await;
+    let listed = a.ok(&["list", "--org", "acme"]).await.stdout;
+    let rows: Vec<Vec<&str>> = listed
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows[0], ["NAME", "STATE", "KEYS"]);
+    assert_eq!(rows[1][..4], ["app", "active", "ci", "(ends"], "{listed}");
+    assert_eq!(rows[2], ["idle", "disabled", "-"], "{listed}");
+
+    // Deleted only by its name typed again.
+    let delete = ["delete", "acme/app"];
+    let o = a.run(&delete).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("give --confirm app"), "{}", o.stderr);
+    a.ok(&[&delete[..], &["--confirm", "app"]].concat()).await;
+    let o = a.run(&["get", "acme/app"]).await;
+    assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
+    for bad in ["acme", "acme/app/x", "Acme/app", "acme/"] {
+        assert_eq!(a.run(&["get", bad]).await.code, 2, "{bad}");
+    }
+}
+
+/// The key stays in its file; the API gets the fingerprint.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_account_s_key_is_made_here_and_never_sent() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let a = Accounts::new().await;
+    let create = ["key", "create", "acme/app", "ci", "--out", "keys/ci.pem"];
+    let o = a.ok(&[&create[..], &["--days", "10"]].concat()).await;
+    let file = a.file("keys/ci.pem");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&file), mode(&a.file("keys"))), (0o600, 0o700));
+    let print = a.in_file("keys/ci.pem").await;
+    assert_eq!(o.json()["fingerprint"], *print);
+    assert_eq!(a.keys().await, [("ci".into(), print)]);
+    let end = o.json()["expire_time"].as_str().unwrap().to_owned();
+    assert!(o.stderr.contains(&format!("ends at {end}")), "{}", o.stderr);
+    assert!(o.stderr.contains("the only copy"), "{}", o.stderr);
+    let rfc3339 = &time::format_description::well_known::Rfc3339;
+    let left =
+        time::OffsetDateTime::parse(&end, rfc3339).unwrap() - time::OffsetDateTime::now_utc();
+    assert_eq!(left.whole_days(), 9);
+    let text = std::fs::read_to_string(&file).unwrap();
+    for sent in a.bodies.lock().unwrap().iter() {
+        assert!(!sent.contains("BEGIN"), "{sent}");
+        assert!(text.lines().all(|line| !sent.contains(line)), "{sent}");
+    }
+
+    // Never over a file. The one there may be of a run that was cut: how to go on is said.
+    let o = a.run(&create).await;
+    assert_eq!(o.code, 1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    a.ok(&finishing(&o)).await;
+    std::fs::write(a.file("notes"), "mine").unwrap();
+    let o = a
+        .run(&["key", "create", "acme/app", "b", "--out", "notes"])
+        .await;
+    assert_eq!(o.code, 1);
+    assert!(!o.stderr.contains("--fingerprint"), "{}", o.stderr);
+    assert_eq!(std::fs::read_to_string(a.file("notes")).unwrap(), "mine");
+    assert_eq!(a.keys().await.len(), 1);
+}
+
+/// The file of a key that the API surely did not take is of no use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_is_refused_leaves_no_file() {
+    let a = Accounts::new().await;
+    let create = |account: &'static str, key: &'static str| {
+        ["key", "create", account, key, "--out", "k.pem"]
+    };
+    a.ok(&create("acme/app", "ci")).await;
+    std::fs::rename(a.file("k.pem"), a.file("ci.pem")).unwrap();
+    for (account, why) in [("acme/app", "ALREADY_EXISTS"), ("acme/none", "NOT_FOUND")] {
+        let o = a.run(&create(account, "ci")).await;
+        assert_eq!(o.code, 1);
+        assert!(o.stderr.contains(why), "{}", o.stderr);
+        assert!(o.stderr.contains("is removed"), "{}", o.stderr);
+        assert!(!a.file("k.pem").exists());
+    }
+    assert_eq!(a.keys().await.len(), 1);
+
+    // What the command line refuses is not sent, nor shown.
+    let sent = a.bodies.lock().unwrap().len();
+    let create = ["key", "create", "acme/app", "b"];
+    let both = ["--out", "k.pem", "--fingerprint", "x"];
+    let long = ["--out", "k.pem", "--days", "367"];
+    let print = ["--fingerprint", "MIGHAgEAMBMGByqGSM49"];
+    for (more, code) in [(&[][..], 2), (&both, 2), (&long, 2), (&print, 1)] {
+        let o = a.run(&[&create[..], more].concat()).await;
+        assert_eq!(o.code, code, "{more:?}: {}", o.stderr);
+        assert!(!o.stderr.contains("MIGH"), "{}", o.stderr);
+        assert!(!a.file("k.pem").exists());
+    }
+    assert_eq!(a.bodies.lock().unwrap().len(), sent);
+}
+
+/// Recorded or not, the key is in its file, and one more command always finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_create_whose_answer_is_lost_can_be_finished() {
+    let a = Accounts::new().await;
+    // The account is read: the key is there.
+    a.next("POST", KEYS, Fate::Lost);
+    let o = a
+        .ok(&["key", "create", "acme/app", "a", "--out", "a.pem"])
+        .await;
+    assert_eq!(o.json()["fingerprint"], *a.in_file("a.pem").await);
+
+    // Not known to be there: it was not recorded, or that cannot be read either.
+    for (key, fate, unread) in [("b", Fate::Never, false), ("c", Fate::Lost, true)] {
+        let file = format!("{key}.pem");
+        a.next("POST", KEYS, fate);
+        if unread {
+            a.next("GET", ACCOUNT, Fate::Never);
+        }
+        let create = [
+            "key", "create", "acme/app", key, "--out", &file, "--days", "5",
+        ];
+        let first = a.run(&create).await;
+        assert_eq!(first.code, 1);
+        let print = a.in_file(&file).await;
+        assert!(first.stderr.contains("not known"), "{}", first.stderr);
+        // The same command again says the same.
+        let again = a.run(&create).await;
+        for o in [&first, &again] {
+            let command = finishing(o);
+            assert!(command.contains(&print.as_str()), "{command:?}");
+            assert!(command.ends_with(&["--days", "5"]), "{command:?}");
+            assert_eq!(a.ok(&command).await.json()["fingerprint"], *print);
+        }
+        assert!(a.keys().await.contains(&(key.into(), print)));
+        a.ok(&["key", "delete", "acme/app", key]).await;
+    }
+}
+
+/// A delete sent again finds another account than it was sent for, or no key: the account says
+/// whether it was done. Another key that took the name meanwhile stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_delete_removes_the_key_it_saw_and_no_other() {
+    let a = Accounts::new().await;
+    let delete = ["key", "delete", "acme/app", "ci"];
+    let path = format!("{KEYS}/ci");
+    let create = |file| ["key", "create", "acme/app", "ci", "--out", file];
+    for (file, fate) in [("1.pem", Fate::Lost), ("2.pem", Fate::Never)] {
+        a.ok(&create(file)).await;
+        a.next("DELETE", &path, fate);
+        a.ok(&delete).await;
+        assert_eq!(a.keys().await, []);
+    }
+    let o = a.run(&delete).await;
+    assert!(o.stderr.contains("has no key ci"), "{}", o.stderr);
+
+    // Neither the delete nor the read after it is answered.
+    a.ok(&create("3.pem")).await;
+    a.next("DELETE", &path, Fate::Never);
+    a.next("GET", ACCOUNT, Fate::Served);
+    a.next("GET", ACCOUNT, Fate::Never);
+    let o = a.run(&delete).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("not known to be removed"), "{}", o.stderr);
+
+    // The account changes between the read and the delete, once with another key under the name.
+    for other in [false, true] {
+        let (seen, at) = (Arc::new(AtomicUsize::new(0)), a.keys().await);
+        let (e, again) = (&a.e, seen.clone());
+        let (store, dir) = (e.store.clone(), e.dir.path().to_owned());
+        let real = e.api.clone();
+        let layer = axum::middleware::from_fn(move |req: Request, next: Next| {
+            let first = *req.method() == "DELETE" && again.fetch_add(1, Ordering::SeqCst) == 0;
+            let (real, dir) = (real.clone(), dir.clone());
+            async move {
+                if first {
+                    let run = async |args: &[&str]| {
+                        let args = [&["service-account"], args].concat();
+                        let ca = dir.join(CA);
+                        let o = exec_in(&dir, &args, "key", &real, Some(&ca)).await;
+                        assert_eq!(o.code, 0, "{}", o.stderr);
+                    };
+                    if other {
+                        run(&["key", "delete", "acme/app", "ci"]).await;
+                        run(&["key", "create", "acme/app", "ci", "--out", "4.pem"]).await;
+                    } else {
+                        run(&["disable", "acme/app"]).await;
+                    }
+                }
+                next.run(req).await
+            }
+        });
+        let app = torngat_apiserver::router(testing::state(&store, e.dir.path())).layer(layer);
+        let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+        let api = serve_app(app, Listener::Loopback, chain, key).await;
+        let args = [&["service-account"], &delete[..]].concat();
+        let o = e.exec(&args, "key", &api).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(seen.load(Ordering::SeqCst), if other { 1 } else { 2 });
+        let now = a.keys().await;
+        assert_eq!(now.len(), usize::from(other));
+        assert!(now.iter().all(|key| !at.contains(key)));
+        if !other {
+            a.ok(&create("5.pem")).await;
+        }
+    }
+}
+
+/// None of its keys works, and it can only be deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_account_that_cannot_be_read_is_shown_and_deleted() {
+    let a = Accounts::new().await;
+    let record = Key::new("iam", ["orgs", "acme", "serviceaccounts", "app"]).unwrap();
+    let bytes = br#"{"v":9}"#.to_vec();
+    let put = a.e.store.put(record, bytes, Precondition::None);
+    put.await.unwrap();
+    let listed = a.ok(&["list", "--org", "acme"]).await.stdout;
+    assert!(listed.contains("app   unreadable"), "{listed}");
+    let shown = a.ok(&["get", "acme/app"]).await.json();
+    assert_eq!(shown["status"]["unreadable"], true);
+    let o = a.run(&["key", "delete", "acme/app", "ci"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("cannot be read"), "{}", o.stderr);
+    a.ok(&["delete", "acme/app", "--confirm", "app"]).await;
+    a.ok(&["create", "acme/app"]).await;
+}
