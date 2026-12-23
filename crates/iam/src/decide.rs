@@ -500,7 +500,9 @@ fn is_somebody(who: &Who, root: &NodeFacts, chain: &[NodeFacts]) -> bool {
 /// rule cannot be read), and on the platform.
 ///
 /// Every rule of the organization is looked at first: one that cannot be read could be about anyone
-/// and any node.
+/// and any node. So could one on an organization of this name and another uid: the name is never used
+/// again, so there was no such organization. A project's name is, and a rule on the one before holds
+/// nothing.
 fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
     if *who == Who::Key || matches!(scope, Scope::Platform | Scope::Operation { .. }) {
         return Ok(Vec::new());
@@ -514,7 +516,11 @@ fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
         return Err(Undecided::TooManyDenyRules);
     }
     let read = |s: &'a StoredDenyRule| {
-        let of_here = |r: &&DenyRule| r.record().node.org() == root.node.org();
+        let of_here = |r: &&DenyRule| {
+            let on = r.record();
+            on.node.org() == root.node.org()
+                && (on.node != root.node || root.uid() == Some(on.node_uid))
+        };
         s.rule.as_ref().ok().filter(of_here)
     };
     let rules: Option<Vec<&DenyRule>> = stored.iter().map(read).collect();
@@ -837,5 +843,77 @@ mod tests {
             Err(Undecided::BrokenChain)
         );
         assert_eq!(allowed(&[ALWAYS], &[FAILS], READ), Ok(false));
+    }
+
+    /// The organization's rules come after what refuses everyone and before the ceiling: whoever the
+    /// ceiling refuses is not told of a rule, and rules that cannot be read are an error all the same.
+    #[test]
+    fn a_ceiling_comes_after_the_rules_of_the_organization() {
+        const CREATE: Permission = Permission::ComputeInstancesCreate;
+        let (acme, corp, id) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let made = format!(
+            r#""v":1,"uid":"{id}","node":{{"kind":"organization","org":"acme"}},"node_uid":"{acme}","create_time":"2026-12-23T10:00:00Z","created_by":"laptop""#
+        );
+        let to =
+            format!(r#"{{"kind":"user","provider":"corp","provider_uid":"{corp}","id":"ann"}}"#);
+        let grant = format!(r#"{{{made},"origin":"direct","role":"admin","principal":{to}}}"#);
+        let grant: BindingRecord = serde_json::from_str(&grant).unwrap();
+        let rule = format!(
+            r#"{{{made},"name":"freeze","spec":{{"principals":[{to}],"sets":["changes"]}}}}"#
+        );
+        let rule: crate::DenyRuleRecord = serde_json::from_str(&rule).unwrap();
+        let rule = StoredDenyRule::decode("freeze", &rule.encode().unwrap());
+        let facts = Facts {
+            chain: vec![NodeFacts {
+                node: grant.node.clone(),
+                parent: None,
+                state: Some(StateKey {
+                    uid: acme,
+                    state: State::Active,
+                }),
+                bindings: vec![StoredBinding {
+                    id: id.to_string(),
+                    binding: Some(grant),
+                }],
+                tags: None,
+            }],
+            providers: vec![Provider {
+                uid: corp,
+                disabled: false,
+            }],
+            rules: None,
+            now: None,
+        };
+        let ann = Who::User(User {
+            owner: Owner::Organization(acme),
+            provider_uid: corp,
+            id: "ann".into(),
+            groups: Groups::NotStated,
+        });
+        let ask = |deny, ceiling, rules: &About<'_>| {
+            let outcome = Steps { deny, ceiling }.decide(&Question {
+                catalogue: &Catalogue::predefined(),
+                facts: &facts,
+                who: &ann,
+                permission: CREATE,
+                scope: Scope::Organization { org: "acme" },
+                rules,
+            })?;
+            Ok(match outcome {
+                Outcome::Allow { .. } => None,
+                Outcome::Deny { rules, .. } => Some(rules.len()),
+            })
+        };
+        let (none, freeze) = (Ok(Vec::new()), Ok(vec![rule.rule.as_ref().unwrap()]));
+        let unread = Err(Undecided::DenyRulesNotRead);
+        let refused_by_none = Ok(Some(0));
+        assert_eq!(ask(&[], &[], &none), Ok(None));
+        assert_eq!(ask(&[], &[], &freeze), Ok(Some(1)));
+        assert_eq!(ask(&[], &[ALWAYS], &freeze), refused_by_none);
+        assert_eq!(ask(&[ALWAYS], &[], &freeze), refused_by_none);
+        assert_eq!(ask(&[ALWAYS], &[], &unread), refused_by_none);
+        let not_read = Err(Undecided::DenyRulesNotRead);
+        assert_eq!(ask(&[], &[ALWAYS], &unread), not_read);
+        assert_eq!(ask(&[], &[], &unread), not_read);
     }
 }

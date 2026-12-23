@@ -9,7 +9,7 @@ use torngat_api::identity::Groups;
 use torngat_iam::{
     Account, By, Catalogue, DenyRuleDamage, DenyRuleRecord, Format, Give, MAX_DENY_RULE_RECORD_LEN,
     Misread, Outcome, Owner, Permission, Provider, Scope, StoredDenyRule, Undecided, User, Who,
-    decide, may_give,
+    decide, first_lacking, may_give,
 };
 use uuid::Uuid;
 
@@ -210,6 +210,14 @@ fn users() -> DenyPrincipal {
     DenyPrincipal::Users {}
 }
 
+fn ann_only() -> DenyPrincipal {
+    DenyPrincipal::User(Identity {
+        provider: name("corp"),
+        provider_uid: Some(uid(CORP)),
+        id: "ann".to_owned(),
+    })
+}
+
 fn group(id: &str) -> DenyPrincipal {
     DenyPrincipal::Group(Identity {
         provider: name("corp"),
@@ -288,12 +296,7 @@ fn a_rule_of_an_earlier_node_holds_nothing() {
 
 #[test]
 fn a_rule_names_a_kind_of_caller() {
-    let ann_only = DenyPrincipal::User(Identity {
-        provider: name("corp"),
-        provider_uid: Some(uid(CORP)),
-        id: "ann".to_owned(),
-    });
-    let mut elsewhere = ann_only.clone();
+    let mut elsewhere = ann_only();
     if let DenyPrincipal::User(who) = &mut elsewhere {
         who.provider_uid = Some(uid(11));
     }
@@ -308,7 +311,7 @@ fn a_rule_names_a_kind_of_caller() {
         (DenyPrincipal::All {}, true, true),
         (users(), true, false),
         (DenyPrincipal::ServiceAccounts {}, false, true),
-        (ann_only, true, false),
+        (ann_only(), true, false),
         (elsewhere, false, false),
         (account(50), false, true),
         // Made again under the name.
@@ -345,6 +348,34 @@ fn an_exception_lets_its_principal_through() {
     let w = with(vec![but_ops, rule("all", on_acme(), &[users()], &[])]);
     assert_eq!(w.ask(&of_ops, WRITE, &acme), refused_by(&["all"]));
     assert_eq!(w.ask(&ann(), WRITE, &acme), refused_by(&["all", "but-ops"]));
+}
+
+/// An account is let through by its owner and its uid together. A rule about it needs the uid alone:
+/// in doubt it applies.
+#[test]
+fn an_exception_for_an_account_needs_its_owner_too() {
+    let of = |owner| {
+        DenyPrincipal::ServiceAccount(AccountRef {
+            owner,
+            account: name("robot"),
+            account_uid: Some(uid(50)),
+        })
+    };
+    let own = of(AccountOwner::Organization { org: name("acme") });
+    let of_dev = of(AccountOwner::Project {
+        org: name("acme"),
+        project: name("dev"),
+    });
+    for (about, but, refused) in [
+        (DenyPrincipal::All {}, Some(own.clone()), false),
+        (DenyPrincipal::All {}, Some(of_dev.clone()), true),
+        (own, None, true),
+        (of_dev, None, true),
+    ] {
+        let but: Vec<_> = but.into_iter().collect();
+        let w = with(vec![rule("r", on_acme(), &[about], &but)]);
+        assert_eq!(!w.allows(&robot(), WRITE, &org("acme")), refused, "{but:?}");
+    }
 }
 
 /// Whoever does not state their groups is in every group that a rule is about, and in none that it
@@ -387,6 +418,8 @@ fn damaged() -> Vec<(Option<Vec<StoredDenyRule>>, Undecided)> {
     unknown["spec"]["permissions"] = json!(["a.b.c"]);
     let read = |v: &Value| StoredDenyRule::decode("no-prod-deletes", v.to_string().as_bytes());
     let foreign = rule("theirs", (org("umbrella"), 5), &[group("nobody")], &[]);
+    // The name of an organization is never used again, so no rule was made on another one.
+    let another = rule("another", (org("acme"), 99), &[group("nobody")], &[]);
     let one_of = |r| Some(vec![sound(0), r, sound(1)]);
     vec![
         (None, Undecided::DenyRulesNotRead),
@@ -397,6 +430,7 @@ fn damaged() -> Vec<(Option<Vec<StoredDenyRule>>, Undecided)> {
         (one_of(read(&json!({}))), Undecided::UnreadableDenyRule),
         (one_of(read(&unknown)), Undecided::UnreadableDenyRule),
         (one_of(foreign), Undecided::UnreadableDenyRule),
+        (one_of(another), Undecided::UnreadableDenyRule),
     ]
 }
 
@@ -523,4 +557,37 @@ fn nobody_gives_what_a_rule_refuses_them() {
         assert_eq!(give(&Who::Key, r, &prod), Give::Yes);
     }
     assert_eq!(give(&ann(), "viewer", &prod), Give::Yes);
+}
+
+/// The limit of the one above: a rule on a project is not asked for what is given over it. Ann, who is
+/// refused deletes in `prod`, lets Bob make them there by a role on the organization, or by adding
+/// them to a role of it that he has. A rule for everyone but some, or one on the organization, holds.
+#[test]
+fn a_rule_on_a_project_does_not_hold_what_is_given_above_it() {
+    let catalogue = Catalogue::predefined();
+    let (acme, prod) = (org("acme"), project("acme", "prod"));
+    let bob = user("bob", Groups::Stated(Vec::new()));
+    let gives = |w: &World| {
+        let facts = w.facts(&acme);
+        let role = may_give(&catalogue, &facts, &ann(), &role("editor"), scope(&acme));
+        let more = first_lacking(&catalogue, &facts, &ann(), &[DELETE].into(), scope(&acme));
+        (role.unwrap() == Give::Yes, more.unwrap().is_none())
+    };
+    let world = |on, about: &DenyPrincipal, except: &[DenyPrincipal]| {
+        let about = std::slice::from_ref(about);
+        let mut w = with(vec![rule("no-deletes", on, about, except)]);
+        w.grant(130, &acme, "editor", principal(CORP, "bob"));
+        w
+    };
+    let on_prod = || (prod.clone(), 3);
+
+    let w = world(on_prod(), &ann_only(), &[]);
+    assert_eq!(w.ask(&ann(), DELETE, &prod), refused_by(&["no-deletes"]));
+    assert_eq!(gives(&w), (true, true));
+    assert!(w.allows(&bob, DELETE, &prod));
+
+    let w = world(on_prod(), &DenyPrincipal::All {}, &[group("ops")]);
+    assert_eq!(w.ask(&bob, DELETE, &prod), refused_by(&["no-deletes"]));
+    let w = world(on_acme(), &ann_only(), &[]);
+    assert_eq!(gives(&w), (false, false));
 }

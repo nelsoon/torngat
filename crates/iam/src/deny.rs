@@ -14,6 +14,7 @@ use torngat_api::iam::Node;
 use torngat_api::identity::Groups;
 use uuid::Uuid;
 
+use crate::custom::{IMPLIES, Implies, imply};
 use crate::record::{Misread, exactly, written};
 use crate::{Format, Permission, Who};
 
@@ -63,6 +64,11 @@ impl DenyRuleRecord {
 
     /// The permissions it denies, once all it says is known to be what a rule can say.
     fn check(&self) -> Result<BTreeSet<Permission>, DenyRuleDamage> {
+        self.check_implied(IMPLIES)
+    }
+
+    /// With the parts of each permission that was split since: a rule goes on denying what it denied.
+    fn check_implied(&self, implies: Implies) -> Result<BTreeSet<Permission>, DenyRuleDamage> {
         self.spec.check_on(&self.node)?;
         let named = |p: &DenyPrincipal| match p {
             DenyPrincipal::All {} | DenyPrincipal::Users {} | DenyPrincipal::ServiceAccounts {} => {
@@ -86,6 +92,7 @@ impl DenyRuleRecord {
             let of_it = Permission::ALL.iter().filter(|p| p.is_in(*set));
             denied.extend(of_it.copied());
         }
+        imply(&mut denied, implies);
         Ok(denied)
     }
 }
@@ -151,7 +158,7 @@ impl DenyRule {
 
     /// Whether it is about `who`: one of its principals names them, and no exception does. In doubt
     /// it is: whoever does not state their groups is in each group it is about, and in none that it
-    /// lets through.
+    /// lets through; an account is let through only by its owner and its uid together.
     pub(crate) fn binds(&self, who: &Who) -> bool {
         let spec = &self.record.spec;
         spec.principals.iter().any(|p| names(p, who, true))
@@ -159,9 +166,9 @@ impl DenyRule {
     }
 }
 
-/// Whether `principal` names `who`. `unstated`: whether someone who does not state their groups is in
-/// a group.
-fn names(principal: &DenyPrincipal, who: &Who, unstated: bool) -> bool {
+/// Whether `principal` names `who`. `in_doubt`: the answer for someone who does not state their groups,
+/// of a group, and for an account of that uid, but of another owner.
+fn names(principal: &DenyPrincipal, who: &Who, in_doubt: bool) -> bool {
     match (principal, who) {
         // No rule of an organization is about the platform's own key.
         (_, Who::Key) => false,
@@ -174,12 +181,12 @@ fn names(principal: &DenyPrincipal, who: &Who, unstated: bool) -> bool {
         (DenyPrincipal::Group(to), Who::User(user)) => {
             to.provider_uid == Some(user.provider_uid)
                 && match &user.groups {
-                    Groups::NotStated => unstated,
+                    Groups::NotStated => in_doubt,
                     Groups::Stated(groups) => groups.contains(&to.id),
                 }
         }
         (DenyPrincipal::ServiceAccount(to), Who::Account(account)) => {
-            to.account_uid == Some(account.uid)
+            to.account_uid == Some(account.uid) && (in_doubt || to.owner == account.owner)
         }
         (
             DenyPrincipal::Users {} | DenyPrincipal::User(_) | DenyPrincipal::Group(_),
@@ -192,8 +199,33 @@ fn names(principal: &DenyPrincipal, who: &Who, unstated: bool) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A rule made before a permission was split denies its parts too, whether it names the
+    /// permission or a set that has it.
+    #[test]
+    fn a_rule_denies_the_parts_of_a_permission_that_was_split() {
+        const SPLIT: Permission = Permission::ComputeInstancesUpdate;
+        const PART: Permission = Permission::ComputeInstancesGet;
+        const TEST_IMPLIES: Implies = &[(SPLIT, &[PART])];
+        for says in [
+            format!(r#""permissions":["{SPLIT}"]"#),
+            r#""sets":["changes"]"#.to_owned(),
+        ] {
+            let (uid, on) = (Uuid::from_u128(1), Uuid::from_u128(2));
+            let record: DenyRuleRecord = serde_json::from_str(&format!(
+                r#"{{"v":1,"uid":"{uid}","name":"r","node":{{"kind":"organization","org":"acme"}},"node_uid":"{on}","spec":{{"principals":[{{"kind":"all"}}],{says}}},"create_time":"2026-12-23T10:00:00Z","created_by":"laptop"}}"#
+            ))
+            .unwrap();
+            for (implies, denies) in [(TEST_IMPLIES, true), (IMPLIES, false)] {
+                let denied = record.check_implied(implies).unwrap();
+                assert!(denied.contains(&SPLIT), "{says}");
+                assert_eq!(denied.contains(&PART), denies, "{says}");
+            }
+        }
+    }
 
     /// Every permission of an organization, whether a rule can deny it and whether `changes` does.
     /// Lines are only ever added.

@@ -300,9 +300,11 @@ impl Case {
     }
 
     /// Whether nothing is decided for the caller, as a rule cannot be read: it could be about anyone
-    /// of the organization.
+    /// of the organization. One on an organization `acme` before this one is no better: there never was
+    /// one.
     fn stops(&self) -> bool {
-        self.belongs() && self.rules.iter().any(|r| r.denies == Denies::Unreadable)
+        let is_damaged = |r: &Rule| r.denies == Denies::Unreadable || r.on == Acme && r.before;
+        self.belongs() && self.rules.iter().any(is_damaged)
     }
 
     /// Whether the caller is allowed.
@@ -328,7 +330,7 @@ impl Case {
     }
 
     /// Whether a rule's `whom` is the caller. `in_doubt`: whether who does not state their groups is
-    /// in one of their provider.
+    /// in one of their provider, and an account is the one of its uid and another owner.
     fn is_named(&self, whom: Whom, in_doubt: bool) -> bool {
         let is_account = matches!(self.caller, Caller::App(..));
         match (whom, self.caller) {
@@ -346,9 +348,11 @@ impl Case {
             (Whom::One(To::Group(p, _)), Caller::AnnSilent(home)) => {
                 in_doubt && p == home.first_provider()
             }
-            // By its uid alone, which every `app` has here and no two accounts have elsewhere: a rule
-            // whose owner is not the caller's is a doubt.
-            (Whom::One(To::Account(_, id)), Caller::App(..)) => id == APP,
+            // Every `app` has the same uid here, which no two accounts have elsewhere: a rule whose
+            // owner is not the caller's is a doubt.
+            (Whom::One(To::Account(of, id)), Caller::App(owner, _)) => {
+                id == APP && (in_doubt || of == owner)
+            }
             (Whom::One(_), _) => false,
         }
     }
@@ -1067,7 +1071,7 @@ fn every_question_with_one_rule() {
             RULED.ask(asked, states, sets, &mut compared);
         }
     }
-    compared.end(1_604_746, 469_582);
+    compared.end(1_604_746, 413_198);
 }
 
 /// With two rules, both ways round: either refuses, and an exception of one is none of the other.
@@ -1080,7 +1084,7 @@ fn every_question_with_two_rules() {
         let sets = twos(&rules).map(|r| (everybody(), r));
         RULED.ask(asked, &states(asked, 0, 0), sets, &mut compared);
     }
-    compared.end(413_996, 178_286);
+    compared.end(413_996, 112_334);
 }
 
 /// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.
@@ -1116,7 +1120,8 @@ fn ask_giving(
                 let agrees = match &got {
                     Ok(Give::Yes) => expected,
                     Ok(Give::NoSuchRole) => !of_this_side,
-                    Ok(Give::NotHeld(Some(p))) => lacks.contains(&p),
+                    Ok(Give::NotHeld(Some(p))) => lacks.contains(&p) && !case.stops(),
+                    Err(Undecided::UnreadableDenyRule) => of_this_side && case.stops(),
                     _ => false,
                 };
                 compared.one(case.size(), agrees, expected, || {
@@ -1167,15 +1172,14 @@ fn a_role_is_given_by_who_holds_all_of_it_by_two_grants() {
 #[test]
 fn a_role_is_not_given_by_who_a_rule_refuses_some_of_it() {
     let abouts = [Whom::All, Whom::Users, Whom::Accounts, STAFF, ACME_S_APP];
-    let mut rules = rules(&[Acme, Web], &abouts, &[None, Some(ANN), Some(STAFF)]);
-    rules.retain(|r| r.denies != Denies::Unreadable);
+    let rules = rules(&[Acme, Web], &abouts, &[None, Some(ANN), Some(STAFF)]);
     let cases = rules.iter().map(|r| Case {
         rules: vec![*r],
         ..Case::new(Web, everybody())
     });
     let mut compared = Compared::default();
     ask_giving(Web, RULED.callers, cases, &mut compared);
-    compared.end(7_920, 2_570);
+    compared.end(7_986, 1_974);
 }
 
 /// I12: a node has at most 256 grants. One more on any node of the chain, not only on the last, and

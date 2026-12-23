@@ -20,7 +20,7 @@ enum Named {
 #[derive(Debug)]
 struct Rule {
     spot: Spot,
-    /// Made on an earlier object of the name.
+    /// Made on an earlier object of the name: of a project, as an organization's name has one only.
     old: bool,
     principals: Vec<Named>,
     except: Vec<Named>,
@@ -56,9 +56,10 @@ impl Rule {
                 _ => Named::Group(r.below(2), provider),
             }
         };
+        let spot = from[r.below(from.len())];
         Self {
-            spot: from[r.below(from.len())],
-            old: r.one_in(6),
+            spot,
+            old: r.one_in(6) && matches!(spot, Spot::Place(_)),
             principals: (0..1 + r.below(2)).map(|_| named(r)).collect(),
             except: (0..r.below(2))
                 .map(|_| named(r))
