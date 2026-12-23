@@ -1,0 +1,686 @@
+//! The walk (#145): a request to every tenant's route of the table, on stored objects with every
+//! field set (`torngat_api::view::samples`), whatever comes back held against the pinned lists of
+//! what a tenant reads. A route that [`row`] does not know fails it.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes, to_bytes};
+use axum::http::{HeaderMap, Request, header};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use torngat_api::compute::Instance;
+use torngat_api::identity::IdentityProvider;
+use torngat_api::image::{Checksum, Image, ImagePhase};
+use torngat_api::network::Network;
+use torngat_api::storage::Volume;
+use torngat_api::tenancy::{Organization, Project, State, StateKey};
+use torngat_api::view::samples::{self, MARKERS, paths};
+use torngat_api::{Name, Object, Operation};
+use torngat_store::{Key, Precondition, Prefix, Store};
+use tower::ServiceExt as _;
+use uuid::Uuid;
+
+use super::Answer;
+use crate::load::tests::As;
+use crate::routes::{Route, Verb, table};
+use crate::{AppState, Consoles, Listener, testing};
+
+const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
+const PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
+const PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
+/// What the guest wrote on its console.
+const GUEST: &[u8] = b"login: ";
+/// The part that is uploaded.
+const PART: &str = "hello";
+/// In each parameter of a path: the names of the samples.
+const NAMES: [(&str, &str); 9] = [
+    ("{org}", "acme"),
+    ("{project}", "web"),
+    ("{provider}", "corp"),
+    ("{instance}", "vm"),
+    ("{volume}", "vm-boot"),
+    ("{image}", "debian"),
+    ("{network}", "net"),
+    ("{part}", "1"),
+    // `Operation::sample`'s.
+    ("{id}", "00000000-0000-0000-0000-000000000005"),
+];
+
+/// What an error says, its `details` too: the permission that is lacking, or the bound that held
+/// the request back.
+const ERROR_SHOWN: [&str; 11] = [
+    "error.code",
+    "error.details[].@type",
+    "error.details[].decided_by",
+    "error.details[].domain",
+    "error.details[].metadata.place",
+    "error.details[].permission",
+    "error.details[].reason",
+    "error.details[].resource",
+    "error.details[].roles[]",
+    "error.message",
+    "error.status",
+];
+
+/// The objects there are when a request is sent.
+struct Stored {
+    organization: Organization,
+    project: Project,
+    providers: Vec<IdentityProvider>,
+    instances: Vec<Instance>,
+    volumes: Vec<Volume>,
+    images: Vec<Image>,
+    networks: Vec<Network>,
+}
+
+fn json_of(v: &impl Serialize) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap()
+}
+
+/// The name and the stored value of each of `objects`.
+fn each<S: Serialize, St: Serialize>(objects: &[Object<S, St>]) -> Vec<(String, Vec<u8>)> {
+    let one = |o: &Object<S, St>| (o.metadata.name.to_string(), json_of(o));
+    objects.iter().map(one).collect()
+}
+
+/// `all` under names of their own: the first keeps the sample's.
+fn named<S, St>(mut all: Vec<Object<S, St>>) -> Vec<Object<S, St>> {
+    for (i, o) in all.iter_mut().enumerate().skip(1) {
+        o.metadata.name = Name::new(format!("{}-{i}", o.metadata.name)).unwrap();
+    }
+    all
+}
+
+impl Stored {
+    /// Each sample with each variant, every field set: each is being deleted too.
+    fn whole() -> Self {
+        Self {
+            organization: samples::organization(),
+            project: samples::project(),
+            providers: named(samples::identity_providers()),
+            instances: named(samples::instances()),
+            volumes: named(samples::volumes()),
+            images: named(samples::images()),
+            networks: named(samples::networks()),
+        }
+    }
+
+    /// The first of each, not being deleted, so that it can be changed.
+    fn live() -> Self {
+        fn first<S, St>(mut all: Vec<Object<S, St>>) -> Vec<Object<S, St>> {
+            all.truncate(1);
+            all[0].metadata.delete_time = None;
+            all
+        }
+        let mut s = Self::whole();
+        s.organization.metadata.delete_time = None;
+        s.project.metadata.delete_time = None;
+        Self {
+            providers: first(s.providers),
+            instances: first(s.instances),
+            volumes: first(s.volumes),
+            images: first(s.images),
+            networks: first(s.networks),
+            ..s
+        }
+    }
+
+    /// [`Stored::live`], changed by `change`.
+    fn with(change: fn(&mut Self)) -> Self {
+        let mut s = Self::live();
+        change(&mut s);
+        s
+    }
+
+    /// The image waits for its upload.
+    fn uploading() -> Self {
+        Self::with(|s| {
+            let image = &mut s.images[0];
+            image.spec.source.url = None;
+            let sum = torngat_pki::hex(&Sha256::digest(PART));
+            image.spec.source.checksum = Checksum::Sha256(sum);
+            image.status.uploaded = false;
+            image.status.phase = ImagePhase::Pending;
+        })
+    }
+
+    /// The keys and values it is stored as, with the operation [`Operation::sample`].
+    fn rows(&self) -> BTreeMap<Key, Vec<u8>> {
+        const ORG: [&str; 2] = ["organizations", "acme"];
+        const WEB: [&str; 4] = ["orgs", "acme", "projects", "web"];
+        let mut rows = BTreeMap::new();
+        let mut put = |keyspace: &str, segs: &[&str], value: Vec<u8>| {
+            rows.insert(Key::new(keyspace, segs.iter().copied()).unwrap(), value);
+        };
+        for (record, of, uid) in [
+            (
+                &ORG[..],
+                json_of(&self.organization),
+                self.organization.metadata.uid,
+            ),
+            (&WEB[..], json_of(&self.project), self.project.metadata.uid),
+        ] {
+            let state = StateKey {
+                uid,
+                state: State::Active,
+            };
+            put("tenancy", record, of);
+            put(
+                "tenancy",
+                &[&["state"], record].concat(),
+                state.encode().unwrap(),
+            );
+        }
+        for (keyspace, kind, objects) in [
+            ("compute", "instances", each(&self.instances)),
+            ("storage", "volumes", each(&self.volumes)),
+            ("images", "images", each(&self.images)),
+            ("network", "networks", each(&self.networks)),
+        ] {
+            for (name, value) in objects {
+                put(keyspace, &[&WEB[..], &[kind, &name]].concat(), value);
+            }
+        }
+        for (name, value) in each(&self.providers) {
+            put("iam", &["orgs", "acme", "providers", &name], value);
+        }
+        let op = Operation::sample();
+        let id = op.id.to_string();
+        put(
+            "ops",
+            &[&["operations"], &WEB[..], &[&id]].concat(),
+            json_of(&op),
+        );
+        rows
+    }
+}
+
+/// What is sent to a route, and what is stored then.
+struct Ask {
+    on: Stored,
+    query: String,
+    body: String,
+}
+
+fn ask(on: Stored, query: &str, body: impl ToString) -> Ask {
+    Ask {
+        on,
+        query: query.to_owned(),
+        body: body.to_string(),
+    }
+}
+
+/// A route's requests.
+struct Row {
+    /// The pinned list of what its answer may hold.
+    shown: BTreeSet<String>,
+    /// Exactly what the answer holds of it, where it is of stored objects.
+    all: Option<BTreeSet<String>>,
+    /// The request it answers with `200`.
+    ok: Option<Ask>,
+    /// Requests of its own that it refuses, and the status each gets.
+    refused: Vec<(u16, Ask)>,
+}
+
+impl Row {
+    fn new(shown: &[&[&str]], ok: Ask) -> Self {
+        Self {
+            shown: set(&shown.concat()),
+            all: None,
+            ok: Some(ok),
+            refused: Vec::new(),
+        }
+    }
+
+    /// Answers `objects`, stored so, each with all of its fields that are shown.
+    fn of(mut self, objects: &[impl Serialize]) -> Self {
+        let objects = objects.iter().map(|o| serde_json::to_value(o).unwrap());
+        let stored: BTreeSet<_> = objects.flat_map(|o| paths(&o)).collect();
+        let hidden: Vec<_> = stored.difference(&self.shown).collect();
+        assert!(!hidden.is_empty(), "nothing stored that is not shown");
+        self.all = Some(stored.intersection(&self.shown).cloned().collect());
+        self
+    }
+
+    fn refuses(mut self, status: u16, ask: Ask) -> Self {
+        self.refused.push((status, ask));
+        self
+    }
+}
+
+fn set(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(|p| (*p).to_owned()).collect()
+}
+
+/// The requests of a kind's five routes that are alike: `None` for a delete, which each kind has
+/// its own rules for.
+fn alike<S: Serialize, St: Serialize>(
+    verb: Verb,
+    single: bool,
+    shown: &[&str],
+    objects: &[Object<S, St>],
+    (new, spec): (&str, Value),
+) -> Option<Row> {
+    let row = |ok| Row::new(&[samples::META_SHOWN, shown], ok);
+    let sent = json!({"spec": spec, "labels": {"env": "dev"}});
+    let stale = crate::revision::etag(testing::cluster(), 1).0;
+    let labels = json!({"labels": {"env": "dev"}});
+    let changed = json!({"labels": {"env": "dev"}, "etag": stale});
+    Some(match (verb, single) {
+        (Verb::Get, true) => row(ask(Stored::whole(), "", "")).of(&objects[..1]),
+        (Verb::Get, false) => row(ask(Stored::whole(), "page_size=1", "")).of(objects),
+        (Verb::Post, false) => row(ask(Stored::live(), &format!("{new}=new"), &sent)).refuses(
+            409,
+            ask(
+                Stored::live(),
+                &format!("{new}={}", objects[0].metadata.name),
+                &sent,
+            ),
+        ),
+        (Verb::Patch, true) => row(ask(Stored::live(), "", labels))
+            .refuses(409, ask(Stored::live(), "", changed))
+            .refuses(400, ask(Stored::live(), "", "{")),
+        _ => return None,
+    })
+}
+
+/// The requests of `route`. `None`: nobody wrote them.
+fn row(route: &Route) -> Option<Row> {
+    let whole = Stored::whole();
+    let single = route.path.ends_with('}');
+    let below = |collection: &str| {
+        let rest = route.path.strip_prefix(PROJECT);
+        let rest = rest.and_then(|r| r.strip_prefix(collection));
+        rest.is_some_and(|r| r.is_empty() || (single && r.matches('/').count() == 1))
+    };
+    let operation = |ok| Row::new(&[samples::OPERATION_SHOWN], ok);
+    let nothing = |ok| Row::new(&[&[""]], ok);
+    let live = Stored::live;
+    let with = Stored::with;
+    let stale = {
+        let etag = crate::revision::etag(testing::cluster(), 1).0;
+        format!("etag=%22{}%22", etag.trim_matches('"'))
+    };
+
+    if below("/instances") {
+        let new = ("instance_id", json!({"vcpus": 1, "memory_mib": 512}));
+        let mut no_disks = live().instances[0].spec.clone();
+        no_disks.disks.clear();
+        let no_disks = json!({"spec": no_disks});
+        return Some(match route.verb {
+            Verb::Post => {
+                let sent = json!({"spec": new.1});
+                let id = Uuid::from_u128(9);
+                let query = format!("instance_id=new&request_id={id}");
+                operation(ask(live(), &query, &sent))
+                    .refuses(409, ask(live(), "instance_id=vm", &sent))
+            }
+            Verb::Delete => operation(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
+            verb => {
+                let shown = samples::INSTANCE_SHOWN;
+                let row = alike(verb, single, shown, &whole.instances, new)?;
+                match verb {
+                    // Its disks do not change while it runs on its node.
+                    Verb::Patch => row.refuses(400, ask(live(), "", no_disks)),
+                    _ => row,
+                }
+            }
+        });
+    }
+    if below("/volumes") {
+        let shown = samples::VOLUME_SHOWN;
+        let new = ("volume_id", json!({"volume_type": "fast", "size_gib": 1}));
+        if route.verb == Verb::Delete {
+            let free = with(|s| {
+                s.volumes[0].spec.delete_protection = false;
+                s.volumes[0].status.attached_to = None;
+            });
+            let attached = with(|s| s.volumes[0].spec.delete_protection = false);
+            return Some(
+                nothing(ask(free, "", ""))
+                    .refuses(400, ask(live(), "", ""))
+                    .refuses(400, ask(attached, "", ""))
+                    .refuses(409, ask(live(), &stale, "")),
+            );
+        }
+        // Below what it was given, which is not said.
+        let smaller = json!({"spec": {"volume_type": "fast", "size_gib": 11}});
+        let row = alike(route.verb, single, shown, &whole.volumes, new)?;
+        return Some(match route.verb {
+            Verb::Patch => row.refuses(400, ask(live(), "", smaller)),
+            _ => row,
+        });
+    }
+    if below("/images") {
+        let shown = samples::IMAGE_SHOWN;
+        let source = &whole.images[0].spec.source;
+        let new = ("image_id", json!({"volume_type": "fast", "source": source}));
+        if route.verb == Verb::Delete {
+            let copied = with(|s| s.volumes[0].status.filled = false);
+            return Some(
+                nothing(ask(live(), "", ""))
+                    .refuses(400, ask(copied, "", ""))
+                    .refuses(409, ask(live(), &stale, "")),
+            );
+        }
+        return alike(route.verb, single, shown, &whole.images, new);
+    }
+    if below("/networks") {
+        let shown = samples::NETWORK_SHOWN;
+        let new = ("network_id", json!({"private": {"cidr": "10.0.0.0/24"}}));
+        if route.verb == Verb::Delete {
+            let unused = with(|s| {
+                s.instances.clear();
+                s.networks[0].status.allocations.clear();
+            });
+            return Some(
+                nothing(ask(unused, "", ""))
+                    .refuses(400, ask(live(), "", ""))
+                    .refuses(409, ask(live(), &stale, "")),
+            );
+        }
+        return alike(route.verb, single, shown, &whole.networks, new);
+    }
+
+    if matches!(route.path, PROVIDERS | PROVIDER) {
+        let shown = samples::IDENTITY_PROVIDER_SHOWN;
+        let spec = json!({"issuer": "https://other.example", "audiences": ["torngat"]});
+        if route.verb == Verb::Delete {
+            let enabled = with(|s| s.providers[0].spec.disabled = false);
+            return Some(
+                nothing(ask(live(), "", ""))
+                    .refuses(400, ask(enabled, "", ""))
+                    .refuses(409, ask(live(), &stale, "")),
+            );
+        }
+        let new = ("identity_provider_id", spec);
+        return alike(route.verb, single, shown, &whole.providers, new);
+    }
+
+    let new = ("project_id", json!({}));
+    let projects = [whole.project];
+    let console = |ok| Row {
+        ok,
+        ..nothing(ask(live(), "", ""))
+    };
+    let nowhere = || with(|s| s.instances[0].status.node = None);
+    let image = [samples::META_SHOWN, samples::IMAGE_SHOWN];
+    Some(match (route.verb, route.path) {
+        (Verb::Get | Verb::Patch, "/v1/orgs/{org}") => {
+            let shown = samples::ORGANIZATION_SHOWN;
+            let new = ("organization_id", json!({}));
+            alike(route.verb, single, shown, &[whole.organization], new)?
+        }
+        (Verb::Get | Verb::Post, "/v1/orgs/{org}/projects")
+        | (Verb::Get | Verb::Patch, PROJECT) => {
+            alike(route.verb, single, samples::PROJECT_SHOWN, &projects, new)?
+        }
+        (Verb::Delete, PROJECT) => {
+            let empty = || {
+                with(|s| {
+                    s.instances.clear();
+                    s.volumes.clear();
+                    s.images.clear();
+                    s.networks.clear();
+                })
+            };
+            let uid = format!("uid={}", projects[0].metadata.uid);
+            let other = format!("uid={}", Uuid::from_u128(9));
+            // `{}`, or that the clean-up is not finished (`tests/project_guard.rs` has one).
+            Row::new(&[&[""], samples::DELETED_SHOWN], ask(empty(), &uid, ""))
+                .refuses(400, ask(empty(), "", ""))
+                .refuses(400, ask(live(), &uid, ""))
+                .refuses(409, ask(empty(), &other, ""))
+                .refuses(409, ask(empty(), &format!("{uid}&{stale}"), ""))
+        }
+        (Verb::Get, "/v1/operations/{id}") => {
+            let mut row = operation(ask(live(), "", ""));
+            row.all = Some(row.shown.clone());
+            row
+        }
+        // Not served without a connection to upgrade: refused as one that is no WebSocket. What a
+        // session sends is the guest's, as below.
+        (Verb::Get, "/v1/orgs/{org}/projects/{project}/instances/{instance}/console") => {
+            console(None).refuses(400, ask(live(), "", ""))
+        }
+        (Verb::Get, "/v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput") => {
+            console(Some(ask(live(), "", ""))).refuses(400, ask(nowhere(), "", ""))
+        }
+        // In the table's order: the part is there for the next two.
+        (Verb::Put, "/v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}") => {
+            Row::new(
+                &[samples::UPLOAD_PART_SHOWN],
+                ask(Stored::uploading(), "", PART),
+            )
+            .refuses(400, ask(live(), "", PART))
+        }
+        (Verb::Get, "/v1/orgs/{org}/projects/{project}/images/{image}/upload") => {
+            let mut row = Row::new(&[samples::UPLOAD_SHOWN], ask(Stored::uploading(), "", ""));
+            row.all = Some(row.shown.clone());
+            row
+        }
+        (Verb::Post, "/v1/orgs/{org}/projects/{project}/images/{image}/upload:finish") => {
+            Row::new(&image, ask(Stored::uploading(), "", "")).refuses(400, ask(live(), "", ""))
+        }
+        _ => return None,
+    })
+}
+
+struct Env {
+    st: AppState,
+    store: Store,
+    _dir: tempfile::TempDir,
+}
+
+impl Env {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = testing::open_store(dir.path()).await;
+        let mut st = testing::state(&store, dir.path());
+        st.consoles = Consoles::new(
+            |_, _, _| async { Ok(GUEST.to_vec()) },
+            |_, _, _| async { Err(crate::ConsoleError::Unreachable) },
+        );
+        let e = Self {
+            st,
+            store,
+            _dir: dir,
+        };
+        let node = &samples::instance().status;
+        let platform = |name: &Value, uid: &Value, spec| {
+            json!({
+                "metadata": {"name": name, "scope": {"kind": "platform"}, "uid": uid},
+                "spec": spec, "status": {},
+            })
+        };
+        let (name, uid) = (json!(node.node), json!(node.node_uid));
+        let node = platform(&name, &uid, json!({"roles": ["compute"]}));
+        e.put("platform", &["nodes", name.as_str().unwrap()], &node)
+            .await;
+        let fast = platform(&json!("fast"), &uid, json!({"pools": ["marker-pool"]}));
+        e.put("platform", &["volumetypes", "fast"], &fast).await;
+        e
+    }
+
+    async fn put(&self, keyspace: &str, segs: &[&str], value: &impl Serialize) {
+        let key = Key::new(keyspace, segs.iter().copied()).unwrap();
+        let put = self.store.put(key, json_of(value), Precondition::None);
+        put.await.unwrap();
+    }
+
+    /// Makes `s`, and nothing else of its kinds, what is stored.
+    async fn store(&self, s: &Stored) {
+        let mut rows = s.rows();
+        for keyspace in [
+            "compute", "storage", "images", "network", "ops", "tenancy", "iam",
+        ] {
+            let all = Prefix::new(keyspace, []).unwrap();
+            for (key, v) in self.store.list(&all, None, 1000).await.unwrap() {
+                match rows.get(&key) {
+                    None => drop(self.store.delete(key, Precondition::None).await.unwrap()),
+                    Some(value) if *value == v.value => drop(rows.remove(&key)),
+                    Some(_) => {}
+                }
+            }
+        }
+        for (key, value) in rows {
+            let put = self.store.put(key, value, Precondition::None);
+            put.await.unwrap();
+        }
+    }
+
+    /// The answer to `ask` at `uri` of the administrator's key, or of a user nobody gave a role.
+    async fn send(
+        &self,
+        route: &Route,
+        uri: &str,
+        ask: &Ask,
+        stranger: bool,
+    ) -> (u16, HeaderMap, Bytes) {
+        self.store(&ask.on).await;
+        let app = if stranger {
+            crate::router_with(self.st.clone(), Arc::new(As::of(Uuid::nil(), "ann")))
+        } else {
+            crate::router(self.st.clone())
+        };
+        let request = Request::builder()
+            .method(route.verb.method())
+            // `view` is nobody's parameter: it asks for nothing more.
+            .uri(format!("{uri}?view=whole&{}", ask.query))
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(testing::admin())
+            .extension(Listener::Network)
+            .body(Body::from(ask.body.clone()))
+            .unwrap();
+        let (head, body) = app.oneshot(request).await.unwrap().into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        (head.status.as_u16(), head.headers, body)
+    }
+}
+
+/// Whether `path` is in the pinned list `shown`, or is an empty object or list that a field of it
+/// would be in: [`paths`] gives one only when there is nothing in it.
+fn is_shown(path: &str, shown: &BTreeSet<String>) -> bool {
+    let within = |s: &String| s.strip_prefix(path)?.chars().next();
+    shown.contains(path) || shown.iter().any(|s| matches!(within(s), Some('.' | '[')))
+}
+
+/// `path` with `names` in its parameters.
+fn uri(path: &str, names: &BTreeMap<&str, &str>) -> String {
+    let segs = path.split('/').map(|seg| {
+        let (param, method) = seg.split_once(':').unwrap_or((seg, ""));
+        let value = names.get(param).copied().unwrap_or(param);
+        let colon = if method.is_empty() { "" } else { ":" };
+        format!("{value}{colon}{method}")
+    });
+    segs.collect::<Vec<_>>().join("/")
+}
+
+/// The fields of an answer, no marker in it or in its headers.
+fn fields(what: &str, headers: &HeaderMap, body: &Bytes) -> (Value, BTreeSet<String>) {
+    let text = format!("{headers:?} {}", String::from_utf8_lossy(body));
+    for m in MARKERS {
+        assert!(!text.contains(m), "{what}: {m} in {text}");
+    }
+    let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| panic!("{what}: {text}"));
+    let found = paths(&v);
+    (v, found)
+}
+
+/// `answer` is an error of `status`, and says what an error may.
+fn is_refused(what: &str, status: u16, (got, headers, body): (u16, HeaderMap, Bytes)) -> Value {
+    let what = format!("{what}: refused with {got}");
+    let (v, found) = fields(&what, &headers, &body);
+    assert_eq!(got, status, "{what}: {v}");
+    let shown = set(&ERROR_SHOWN);
+    let extra: Vec<_> = found.iter().filter(|p| !is_shown(p, &shown)).collect();
+    assert!(extra.is_empty(), "{what}: {extra:?} in {v}");
+    v
+}
+
+/// #145: what every tenant's route answers holds no field outside the pinned list of what a tenant
+/// reads, and nothing that only the operator may read: when it does what it is asked (every page of
+/// a list), and when it refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_tenant_route_shows_an_operator_field() {
+    let e = Env::new().await;
+    let names = BTreeMap::from(NAMES);
+    let table = table();
+    // What `a_tenant_route_never_answers_a_stored_object` lets answer anything.
+    let platform = |r: &&Route| r.needs_the_platform() || r.path == "/v1/version";
+    let mut walked = 0;
+    for route in table.routes().iter().filter(|r| !platform(r)) {
+        let what = format!("{:?} {}", route.verb, route.path);
+        let row = row(route).unwrap_or_else(|| panic!("{what}: the walk has no request for it"));
+        let at = uri(route.path, &names);
+        for (status, ask) in &row.refused {
+            is_refused(&what, *status, e.send(route, &at, ask, false).await);
+        }
+        let Some(mut ask) = row.ok else {
+            assert!(route.path.ends_with("/console"), "{what}: never answers");
+            continue;
+        };
+
+        // The refusals every route has: no permission, a bad parameter, too many at once, and
+        // nothing there.
+        let v = is_refused(&what, 403, e.send(route, &at, &ask, true).await);
+        let lacks = &v["error"]["details"][0];
+        assert!(lacks["permission"].is_string(), "{what}: {v}");
+        let held = testing::hold_places(&e.st.places, Listener::Network, testing::admin_key().1);
+        let v = is_refused(&what, 429, e.send(route, &at, &ask, false).await);
+        let why = &v["error"]["details"][0]["reason"];
+        assert_eq!(why, "PRINCIPAL_IN_FLIGHT", "{what}");
+        drop(held);
+        let query = std::mem::replace(&mut ask.query, "min_revision=x".to_owned());
+        is_refused(&what, 400, e.send(route, &at, &ask, false).await);
+        ask.query = query;
+        let mut params = route.path.split(['/', ':']).filter(|s| s.starts_with('{'));
+        let last = params.rfind(|p| *p != "{part}").unwrap();
+        let mut elsewhere = names.clone();
+        let nil = Uuid::nil().to_string();
+        elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
+        let nowhere = uri(route.path, &elsewhere);
+        is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
+
+        // What it answers, page by page.
+        let first = ask.query.clone();
+        let mut seen = BTreeSet::new();
+        loop {
+            let (status, headers, body) = e.send(route, &at, &ask, false).await;
+            if route.answer == Answer::Stream {
+                assert_eq!((status, &body[..]), (200, GUEST), "{what}");
+                let headers = format!("{headers:?}");
+                assert!(!MARKERS.iter().any(|m| headers.contains(m)), "{headers}");
+                break;
+            }
+            let (v, found) = fields(&what, &headers, &body);
+            assert_eq!(status, 200, "{what}: {v}");
+            let page = v.get("items").is_some();
+            for path in found {
+                let field = path.strip_prefix("items[].").unwrap_or(&path);
+                // `items` itself: the last page, when it is empty.
+                let of_page = page && matches!(path.as_str(), "items" | "next_page_token");
+                assert!(
+                    of_page || is_shown(field, &row.shown),
+                    "{what}: {path} in {v}"
+                );
+                if !of_page {
+                    seen.insert(field.to_owned());
+                }
+            }
+            match v["next_page_token"].as_str() {
+                Some(t) => ask.query = format!("{first}&page_token={t}"),
+                None => break,
+            }
+        }
+        if let Some(all) = row.all {
+            assert_eq!(seen, all, "{what}: what is stored and shown");
+        }
+        walked += 1;
+    }
+    assert!(walked > 25, "{walked}");
+    e.store.shutdown().await.unwrap();
+}

@@ -344,6 +344,36 @@ async fn cli_against_the_api() {
         )
         .await
         .unwrap();
+    // Which node it is on is the operator's to read: every project's, or --project's.
+    let o = e.ok(&run(&["instance", "list"])).await;
+    let (head, _) = o.stdout.split_once('\n').unwrap();
+    assert_eq!(
+        head.split_whitespace().collect::<Vec<_>>(),
+        ["NAME", "PHASE", "VCPUS", "MEMORY", "MIB"]
+    );
+    for args in [
+        &["placement", "instances", "--node", "n1"][..],
+        &run(&["placement", "instances", "--node", "n1"]),
+    ] {
+        let o = e.ok(args).await;
+        let rows: Vec<Vec<_>> = o
+            .stdout
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!(rows[0], ["PROJECT", "NAME", "PHASE", "NODE"]);
+        assert_eq!(rows[1..], [["acme/web", "onnode", "pending", "n1"]]);
+    }
+    let o = e
+        .ok(&["placement", "instances", "--node", "n2", "-o", "json"])
+        .await;
+    assert_eq!(o.stdout.trim(), "[]");
+    let o = e.ok(&["placement", "volumes"]).await;
+    assert!(
+        o.stdout.starts_with("PROJECT") && o.stdout.contains("POOL"),
+        "{}",
+        o.stdout
+    );
     e.ok(&["node", "set-roles", "n1", "compute"]).await;
     // Taken away also while an instance is on the node (owner's decision Q28 a, #240 RR-6): its
     // removal opens and names the instance; its force waits `--wait`, asked with the typed
@@ -478,7 +508,11 @@ async fn organizations_and_projects_against_the_api() {
     assert_eq!(changed["spec"], spec);
     let o = e.run(&["org", "update", "acme"]).await;
     assert!(o.stderr.contains("--display-name"), "{}", o.stderr);
-    assert_eq!(e.ok(&["org", "show", "acme"]).await.json(), changed);
+    // The operator's `show` has the cell, which an answer to the organization's own does not.
+    let mut shown = e.ok(&["org", "show", "acme"]).await.json();
+    let cell = shown["metadata"].as_object_mut().unwrap().remove("cell");
+    assert_eq!(cell, Some(json!("c0")));
+    assert_eq!(shown, changed);
     let want = format!(
         "NAME  UID{}PHASE   DISPLAY NAME\nacme  {uid}  active  Acme Inc.\n",
         " ".repeat(35)
