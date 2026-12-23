@@ -1,7 +1,8 @@
 //! Roles and role bindings: who may do what, and where.
 //!
 //! A role is a named list of permissions. A role binding (people say *grant*) gives one role to
-//! one user or one group on one [`Node`]: the platform, an organization, a folder or a project.
+//! one user, one group or one service account on one [`Node`]: the platform, an organization, a
+//! folder or a project.
 //! It reaches that node and everything below it. A binding is never changed: it is deleted, and
 //! another is made.
 //!
@@ -10,6 +11,9 @@
 //! have the same name: a custom role is always named with its [`RoleOwner`], and a name alone is a
 //! predefined role's.
 //!
+//! A service account is an identity for a program. It belongs to the platform, an organization or a
+//! project, and is always named with its [`AccountOwner`]: three accounts can have one name.
+//!
 //! What a role holds, and who is allowed what, is the server's to say; this module has the types
 //! of the requests and answers.
 
@@ -17,7 +21,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{Etag, Name};
@@ -38,6 +42,12 @@ pub const MAX_ROLE_TITLE_LEN: usize = 64;
 pub const MAX_ROLE_DESCRIPTION_LEN: usize = 256;
 /// Longest custom role as the server stores it, in bytes.
 pub const MAX_ROLE_RECORD_LEN: usize = 8 * 1024;
+/// Most keys of a service account: two, so that one can take the other's place.
+pub const MAX_ACCOUNT_KEYS: usize = 2;
+/// How long a service account's key works when its request names no end.
+pub const DEFAULT_ACCOUNT_KEY_LIFETIME: Duration = Duration::days(90);
+/// The longest a service account's key can work.
+pub const MAX_ACCOUNT_KEY_LIFETIME: Duration = Duration::days(366);
 
 /// What is wrong with a role's name or a role binding. No message repeats a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -54,12 +64,18 @@ pub enum RoleBindingError {
         "principal.id must be 1 to {MAX_PRINCIPAL_ID_LEN} bytes without control or hidden characters"
     )]
     PrincipalId,
-    #[error("principal.provider_uid and role_uid are set by the server")]
+    #[error("principal.provider_uid, principal.account_uid and role_uid are set by the server")]
     ServerSet,
     #[error("role_owner is \"organization\" or \"platform\", or left out for a predefined role")]
     RoleOwner,
     #[error("a role with a role_owner is named as other objects are, without a \".\"")]
     CustomRoleName,
+    #[error("a service account of a project is granted roles only in its own project")]
+    ProjectAccount,
+    #[error(
+        "a service account is granted roles only in its own organization, one of the platform only on the platform"
+    )]
+    ForeignAccount,
 }
 
 /// A role's name: a [`Name`], or `platform.` and a [`Name`] for a role of the platform.
@@ -191,6 +207,16 @@ impl Node {
             Self::Project { .. } => NodeKind::Project,
         }
     }
+
+    /// The organization it is, or is in; `None` for the platform.
+    pub fn org(&self) -> Option<&Name> {
+        match self {
+            Self::Platform {} => None,
+            Self::Organization { org } | Self::Folder { org, .. } | Self::Project { org, .. } => {
+                Some(org)
+            }
+        }
+    }
 }
 
 /// Its path: `platform`, `orgs/acme`, `orgs/acme/folders/eng`, `orgs/acme/projects/web`.
@@ -205,19 +231,21 @@ impl fmt::Display for Node {
     }
 }
 
-/// Whether a role is granted to one user or to a group of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrincipalKind {
-    User,
-    Group,
+/// Who a role is granted to. A kind that is not known is refused: a stored binding with one does not
+/// decode, and gives nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Principal {
+    User(Identity),
+    /// Every user of a group.
+    Group(Identity),
+    ServiceAccount(AccountRef),
 }
 
-/// Who a role is granted to: a user or a group of an identity provider.
+/// A user or a group of an identity provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Principal {
-    pub kind: PrincipalKind,
+pub struct Identity {
     /// The provider's name when the role was granted. Shown, and never used to decide.
     pub provider: Name,
     /// Server-set, and refused in a request: the uid of the provider's record. A provider deleted
@@ -227,6 +255,76 @@ pub struct Principal {
     /// The user's or the group's identifier, exactly as the provider gives it: compared byte for
     /// byte. Never an e-mail address or a display name for a user.
     pub id: String,
+}
+
+/// A service account, as a role binding names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountRef {
+    /// Whose account it is. Never left out: a name alone could be the organization's account or a
+    /// project's.
+    pub owner: AccountOwner,
+    /// The account's name when the role was granted. Shown, and never used to decide.
+    pub account: Name,
+    /// Server-set, and refused in a request: the account's uid. An account deleted and made again
+    /// under its name is another one, and gets none of the first one's roles.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub account_uid: Option<Uuid>,
+}
+
+/// Who a service account belongs to. It names the organization in full, so that it means the same
+/// wherever it is read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AccountOwner {
+    /// Braces, as serde lets a variant without them take any field.
+    Platform {},
+    Organization {
+        org: Name,
+    },
+    Project {
+        org: Name,
+        project: Name,
+    },
+}
+
+impl AccountOwner {
+    /// The node that it is.
+    pub fn node(&self) -> Node {
+        match self.clone() {
+            Self::Platform {} => Node::Platform {},
+            Self::Organization { org } => Node::Organization { org },
+            Self::Project { org, project } => Node::Project { org, project },
+        }
+    }
+
+    /// Whether an account of this owner can be granted a role on `node`: the one place that says
+    /// so, for a request and for a decision alike.
+    ///
+    /// To let a project's account in elsewhere in its organization (Q677 b) takes more than this
+    /// check: a decision there must also load, and a write prove, the state key of the account's
+    /// own project; the organization's switch comes in as an argument; and a grant that is only
+    /// switched off is not logged as a damaged one.
+    pub fn check_on(&self, node: &Node) -> Result<(), RoleBindingError> {
+        let own = self.node();
+        if own.org() != node.org() {
+            Err(RoleBindingError::ForeignAccount)
+        } else if own.kind() == NodeKind::Project && own != *node {
+            Err(RoleBindingError::ProjectAccount)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The full name of its account `name`, the one way an account is shown:
+    /// `orgs/acme/projects/dev/serviceAccounts/app`.
+    pub fn full_name(&self, name: &Name) -> String {
+        format!("{}/serviceAccounts/{name}", self.node())
+    }
 }
 
 /// What a role binding says. A field that is not known is refused, not left out: one of a later
@@ -254,6 +352,12 @@ pub struct RoleBindingSpec {
     pub principal: Principal,
 }
 
+/// Whether `id` can be a user's or a group's identifier: 1 to [`MAX_PRINCIPAL_ID_LEN`] bytes,
+/// without control or hidden characters.
+pub fn valid_principal_id(id: &str) -> bool {
+    (1..=MAX_PRINCIPAL_ID_LEN).contains(&id.len()) && !id.contains(crate::is_hidden)
+}
+
 /// Body of a `POST` on a node's `roleBindings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -262,9 +366,19 @@ pub struct CreateRoleBindingRequest {
 }
 
 impl CreateRoleBindingRequest {
-    /// Checks a request for a binding on a node of this kind. Whether there is such a role, and
-    /// such a provider, only the server knows.
-    pub fn validate(&self, on: NodeKind) -> Result<(), RoleBindingError> {
+    /// Checks a request for a binding on `node`. Whether there is such a role, and such a provider
+    /// or account, only the server knows.
+    pub fn validate_on(&self, node: &Node) -> Result<(), RoleBindingError> {
+        self.validate(node.kind())?;
+        match &self.spec.principal {
+            Principal::ServiceAccount(account) => account.owner.check_on(node),
+            Principal::User(_) | Principal::Group(_) => Ok(()),
+        }
+    }
+
+    /// What the kind of node is enough to check. Not public: it does not say whether a service
+    /// account can be granted a role there.
+    fn validate(&self, on: NodeKind) -> Result<(), RoleBindingError> {
         let RoleBindingSpec {
             role,
             role_owner,
@@ -275,11 +389,14 @@ impl CreateRoleBindingRequest {
             None => role.check_on(on)?,
             Some(owner) => owner.check_on(role, on)?,
         }
-        if role_uid.is_some() || principal.provider_uid.is_some() {
+        let (principal_uid, id) = match principal {
+            Principal::User(who) | Principal::Group(who) => (who.provider_uid, Some(&who.id)),
+            Principal::ServiceAccount(account) => (account.account_uid, None),
+        };
+        if role_uid.is_some() || principal_uid.is_some() {
             return Err(RoleBindingError::ServerSet);
         }
-        let id = &principal.id;
-        if id.is_empty() || id.len() > MAX_PRINCIPAL_ID_LEN || id.chars().any(crate::is_hidden) {
+        if id.is_some_and(|id| !valid_principal_id(id)) {
             return Err(RoleBindingError::PrincipalId);
         }
         Ok(())
@@ -334,6 +451,8 @@ pub enum NotApplied {
     RoleUnreadable,
     /// The role is not one that is granted on this kind of node.
     MisplacedRole,
+    /// The service account is not one that is granted roles on this node.
+    MisplacedAccount,
     /// The identity provider was deleted.
     ProviderGone,
     ProviderDisabled,
@@ -350,7 +469,7 @@ pub struct RoleBindingStatus {
     pub reason: Option<NotApplied>,
 }
 
-/// One role, given to one user or group on one node. Not an [`crate::Object`]: it has no name, no
+/// One role, given to one user, group or service account on one node. Not an [`crate::Object`]: it has no name, no
 /// labels, and can sit on a folder.
 ///
 /// A role binding only ever gives: none denies anything or narrows another. So one that cannot be
@@ -537,6 +656,100 @@ pub struct PermissionDenied {
     pub decided_by: Vec<String>,
 }
 
+/// What the server says of a service account. All of it is server-set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceAccountMeta {
+    pub name: Name,
+    pub owner: AccountOwner,
+    /// The uid of the organization or the project it belongs to; absent for the platform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<Uuid>,
+    /// An account made again under its name has another uid.
+    pub uid: Uuid,
+    pub etag: Etag,
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    pub created_by: String,
+}
+
+/// What a client says of a service account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceAccountSpec {
+    /// None of its keys works while it is set.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// A key of a service account: its holder is the account. Torngat has the fingerprint of the public
+/// key and nothing else of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceAccountKey {
+    /// The key's name, unique among the account's.
+    pub name: Name,
+    /// As [`crate::admin::AdminKeyEntry::fingerprint`].
+    pub fingerprint: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    /// It works until then, and every key has an end.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expire_time: OffsetDateTime,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceAccountStatus {
+    /// At most [`MAX_ACCOUNT_KEYS`].
+    #[serde(default)]
+    pub keys: Vec<ServiceAccountKey>,
+}
+
+/// An identity for a program, granted roles as a person is. Not an [`crate::Object`]: it can belong
+/// to an organization or to the platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceAccount {
+    pub metadata: ServiceAccountMeta,
+    pub spec: ServiceAccountSpec,
+    #[serde(default)]
+    pub status: ServiceAccountStatus,
+}
+
+/// Body of a `POST` that adds a key to a service account. The key is made where it is used: no
+/// certificate and no private key is ever sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateServiceAccountKeyRequest {
+    pub name: Name,
+    /// As [`crate::admin::AdminKeyEntry::fingerprint`]; the server checks its form.
+    pub fingerprint: String,
+    /// Left out: [`DEFAULT_ACCOUNT_KEY_LIFETIME`] from now.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub expire_time: Option<OffsetDateTime>,
+}
+
+/// The end asked for a service account's key is past, or too far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("expire_time must be later than now, and at most {} days from now", MAX_ACCOUNT_KEY_LIFETIME.whole_days())]
+pub struct KeyLifetimeError;
+
+impl CreateServiceAccountKeyRequest {
+    /// When the key ends, if it is added at `now`.
+    pub fn expires(&self, now: OffsetDateTime) -> Result<OffsetDateTime, KeyLifetimeError> {
+        let end = self
+            .expire_time
+            .unwrap_or(now + DEFAULT_ACCOUNT_KEY_LIFETIME);
+        if end > now && end - now <= MAX_ACCOUNT_KEY_LIFETIME {
+            Ok(end)
+        } else {
+            Err(KeyLifetimeError)
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -623,7 +836,10 @@ mod tests {
     #[test]
     fn a_request_that_sets_the_provider_s_uid_is_refused() {
         let mut r = request("viewer", "u");
-        r.spec.principal.provider_uid = Some(Uuid::nil());
+        let Principal::User(who) = &mut r.spec.principal else {
+            unreachable!()
+        };
+        who.provider_uid = Some(Uuid::nil());
         assert_eq!(
             r.validate(NodeKind::Project),
             Err(RoleBindingError::ServerSet)
@@ -914,5 +1130,234 @@ mod tests {
         });
         let read: PermissionDenied = serde_json::from_value(known.clone()).unwrap();
         assert_eq!(serde_json::to_value(&read).unwrap(), known);
+    }
+
+    const UID: &str = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d";
+
+    /// The three owners an account can have, as JSON, each with the full name of its `app`.
+    const OWNERS: [(&str, &str); 3] = [
+        (r#"{"kind":"platform"}"#, "platform/serviceAccounts/app"),
+        (
+            r#"{"kind":"organization","org":"acme"}"#,
+            "orgs/acme/serviceAccounts/app",
+        ),
+        (
+            r#"{"kind":"project","org":"acme","project":"dev"}"#,
+            "orgs/acme/projects/dev/serviceAccounts/app",
+        ),
+    ];
+
+    /// A request for a role that can be granted on `node`, to the account `app` of `owner`.
+    fn to_account(node: &Node, owner: &str) -> CreateRoleBindingRequest {
+        let role = match node.kind() {
+            NodeKind::Platform => "platform.viewer",
+            _ => "viewer",
+        };
+        serde_json::from_str(&format!(
+            r#"{{"spec":{{"role":"{role}","principal":{{"kind":"service_account","owner":{owner},"account":"app"}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn nodes() -> [Node; 7] {
+        let name = |s| Name::new(s).unwrap();
+        let organization = |o| Node::Organization { org: name(o) };
+        let project = |o, p| Node::Project {
+            org: name(o),
+            project: name(p),
+        };
+        [
+            Node::Platform {},
+            organization("acme"),
+            Node::Folder {
+                org: name("acme"),
+                folder: name("dev"),
+            },
+            project("acme", "dev"),
+            project("acme", "prod"),
+            organization("umbrella"),
+            project("umbrella", "dev"),
+        ]
+    }
+
+    /// S-R7, S-R22: which account can be named in a grant on which node, all of it.
+    #[test]
+    fn a_grant_cannot_name_another_organization_s_account() {
+        let (yes, away) = (Ok(()), Err(RoleBindingError::ForeignAccount));
+        let beside = Err(RoleBindingError::ProjectAccount);
+        let known = [
+            [yes, away, away, away, away, away, away],
+            [away, yes, yes, yes, yes, away, away],
+            [away, beside, beside, yes, beside, away, away],
+        ];
+        for ((owner, _), known) in OWNERS.into_iter().zip(known) {
+            for (node, known) in nodes().iter().zip(known) {
+                let got = to_account(node, owner).validate_on(node);
+                assert_eq!(got, known, "{owner} on {node}");
+            }
+        }
+    }
+
+    /// S-R22 (Q677 a), and the refusal's words.
+    #[test]
+    fn a_grant_on_one_project_cannot_name_another_s_account() {
+        let [_, _, _, dev, prod, ..] = nodes();
+        let ask = |node| to_account(node, OWNERS[2].0).validate_on(node);
+        assert_eq!(ask(&dev), Ok(()));
+        let text = ask(&prod).unwrap_err().to_string();
+        assert!(text.ends_with("only in its own project"), "{text}");
+    }
+
+    /// What is asked of a binding on a kind of node is asked on each node.
+    #[test]
+    fn a_request_is_checked_whole_on_its_node() {
+        for node in nodes() {
+            let on_platform = node.kind() == NodeKind::Platform;
+            let tenant_role = request("viewer", "u").validate_on(&node);
+            assert_eq!(tenant_role.is_ok(), !on_platform, "{node}");
+            let role = ["viewer", "platform.viewer"][usize::from(on_platform)];
+            assert_eq!(request(role, "u").validate_on(&node), Ok(()));
+            let bad = request(role, "").validate_on(&node);
+            assert_eq!(bad, Err(RoleBindingError::PrincipalId));
+        }
+    }
+
+    /// S-R7: the uid is what an account made again does not have, so a client never gives it.
+    #[test]
+    fn the_account_s_uid_is_never_taken_from_a_client() {
+        let [_, acme, ..] = nodes();
+        let mut r = to_account(&acme, OWNERS[1].0);
+        assert_eq!(r.validate_on(&acme), Ok(()));
+        let Principal::ServiceAccount(account) = &mut r.spec.principal else {
+            unreachable!()
+        };
+        account.account_uid = Some(Uuid::nil());
+        assert_eq!(r.validate_on(&acme), Err(RoleBindingError::ServerSet));
+    }
+
+    /// The grantee of a grant, as sent, stored and answered. Only ever added to.
+    #[test]
+    fn the_grant_s_principal_known_answer() {
+        let identity = format!(r#""provider":"corp","provider_uid":"{UID}","id":"u""#);
+        let mut known = vec![
+            format!(r#"{{"kind":"user",{identity}}}"#),
+            format!(r#"{{"kind":"group",{identity}}}"#),
+        ];
+        for (owner, _) in OWNERS {
+            known.push(format!(
+                r#"{{"kind":"service_account","owner":{owner},"account":"app","account_uid":"{UID}"}}"#
+            ));
+        }
+        for known in known {
+            let read: Principal = serde_json::from_str(&known).unwrap();
+            assert_eq!(serde_json::to_string(&read).unwrap(), known);
+        }
+        let reason = serde_json::to_value(NotApplied::MisplacedAccount).unwrap();
+        assert_eq!(reason, json!("misplaced_account"));
+    }
+
+    /// An account without its owner, or with one that cannot own any, is refused and never taken
+    /// for another's; so is any other form than the one that is written.
+    #[test]
+    fn an_account_without_its_owner_is_refused() {
+        let good = json!({
+            "kind": "service_account",
+            "owner": {"kind": "project", "org": "acme", "project": "dev"},
+            "account": "app",
+            "account_uid": UID,
+        });
+        let read = |v: &serde_json::Value| serde_json::from_value::<Principal>(v.clone());
+        assert!(read(&good).is_ok());
+        for field in ["kind", "owner", "account"] {
+            let mut less = good.clone();
+            less.as_object_mut().unwrap().remove(field);
+            assert!(read(&less).is_err(), "{field} left out");
+        }
+        for (field, value) in [
+            ("owner", json!(null)),
+            ("owner", json!("organization")),
+            ("owner", json!({"org": "acme"})),
+            ("owner", json!({"kind": "organization"})),
+            ("owner", json!({"kind": "project", "org": "acme"})),
+            ("owner", json!({"kind": "project", "project": "dev"})),
+            ("owner", json!({"kind": "platform", "org": "acme"})),
+            (
+                "owner",
+                json!({"kind": "organization", "org": "acme", "project": "dev"}),
+            ),
+            (
+                "owner",
+                json!({"kind": "folder", "org": "acme", "folder": "dev"}),
+            ),
+            ("account", json!("projects/dev/app")),
+            ("account_uid", json!(null)),
+            ("provider", json!("corp")),
+            ("kind", json!("user")),
+            ("kind", json!("robot")),
+        ] {
+            let mut other = good.clone();
+            other[field] = value.clone();
+            assert!(read(&other).is_err(), "{field}: {value}");
+        }
+    }
+
+    /// S-R23: accounts of one name have three full names, each under its owner.
+    #[test]
+    fn an_account_s_full_name_has_its_owner() {
+        for (owner, known) in OWNERS {
+            let owner: AccountOwner = serde_json::from_str(owner).unwrap();
+            assert_eq!(owner.full_name(&Name::new("app").unwrap()), known);
+        }
+    }
+
+    #[test]
+    fn a_service_account_known_answer() {
+        let known = json!({
+            "metadata": {
+                "name": "app",
+                "owner": {"kind": "project", "org": "acme", "project": "dev"},
+                "owner_uid": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e",
+                "uid": UID,
+                "etag": "7-abc",
+                "create_time": "2026-12-22T10:00:00Z",
+                "created_by": "laptop",
+            },
+            "spec": {"disabled": false},
+            "status": {"keys": [{
+                "name": "ci",
+                "fingerprint": format!("torngatk1-sha256:{}", "0f".repeat(32)),
+                "create_time": "2026-12-22T10:00:00Z",
+                "expire_time": "2027-03-22T10:00:00Z",
+                "created_by": "laptop",
+            }]},
+        });
+        let read: ServiceAccount = serde_json::from_value(known.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), known);
+        let more = json!({"disabled": false, "roles": []});
+        assert!(serde_json::from_value::<ServiceAccountSpec>(more).is_err());
+    }
+
+    /// Q672 a: every key ends, after 90 days when nothing is said, and at most 366.
+    #[test]
+    fn a_service_account_s_key_always_ends() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let ask = |expire_time| {
+            let request = CreateServiceAccountKeyRequest {
+                name: Name::new("ci").unwrap(),
+                fingerprint: String::new(),
+                expire_time,
+            };
+            request.expires(now)
+        };
+        assert_eq!(ask(None), Ok(now + Duration::days(90)));
+        for ok in [Duration::SECOND, Duration::days(366)] {
+            assert_eq!(ask(Some(now + ok)), Ok(now + ok));
+        }
+        let over = Duration::days(366) + Duration::NANOSECOND;
+        for bad in [-Duration::SECOND, Duration::ZERO, over] {
+            assert_eq!(ask(Some(now + bad)), Err(KeyLifetimeError), "{bad}");
+        }
+        let text = KeyLifetimeError.to_string();
+        assert!(text.ends_with("at most 366 days from now"), "{text}");
     }
 }

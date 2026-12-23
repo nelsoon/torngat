@@ -674,11 +674,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
   1. *Limits and placement* (`admit`): whether the caller's address is held back, and where the
      request is served; the caller's key is not looked at.
   2. *Authentication* (`authenticate`): the key the connection proved gives a
-     `torngat_iam::Principal`, today only `AdminKey` (its name in the store and its
-     fingerprint). Handlers read the principal; the raw key is taken off the request.
+     `torngat_iam::Principal`: an `AdminKey` (its name in the store and its fingerprint). A
+     `ServiceAccount` (#558) and a `User`, a person who signed in (`Person`, #557), are there too,
+     and nothing authenticates either yet: the gate refuses a person whatever the route, and an
+     account whatever permission it asks. Handlers read the principal; the raw key is taken off the
+     request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
-     in the path, or any authenticated caller (`GET /v1/version`). The gate reads what the
+     in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in there
+     (`SignedIn`; no route yet, and refused to all). The gate reads what the
      decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
@@ -940,9 +944,10 @@ instance's link cleared (one transaction).
   provider's key set and its ID tokens, with no I/O and the time as an argument, and fetches and holds
   the key sets (`ProviderKeys`): in memory, in the background, each program for itself. A token goes through
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
-  subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
+  subject and groups; `torngat_api::identity::Groups` tells "not stated" from "none"). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. The CLI uses its form check on a renewed
-  token; nothing else uses the crate yet.
+  token; nothing else uses the crate yet: the gate is to make a `torngat_iam::Person` of an `Identity`, and
+  `api/src/whoami.rs` is what a caller will be told of itself.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`; nobody signs in with one yet. In the
   keyspace `iam`:

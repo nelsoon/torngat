@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use torngat_api::Name;
+
 use super::*;
 
 /// Four shared places, and one in each reserve.
@@ -181,7 +183,7 @@ fn every_order_of_take_and_give_back_ends_at_zero() {
             let who = key(u8::try_from(random(4)).unwrap());
             let platform = random(2) == 0;
             let from = [Listener::Network, Listener::Loopback][random(2)];
-            let mine = |h: &&Held| h.counted == Some(who.fingerprint());
+            let mine = |h: &&Held| h.counted == Some(Caller::from(&who));
             let own = held.iter().filter(mine).count();
             let of = |part| held.iter().filter(|h| h.part == part).count();
             let room = of(Part::Shared) < 4
@@ -230,7 +232,7 @@ fn the_minute_s_summary_says_what_was_held_back_and_only_then() {
             assert!(p.take(Listener::Network, &key(i)).is_err());
         }
     }
-    let said = |i, n| (key(i).name().clone(), key(i).fingerprint(), n);
+    let said = |i, n| (key(i).name().to_string(), Caller::from(&key(i)), n);
     assert_eq!(
         p.take_summary().unwrap(),
         Summary {
@@ -248,6 +250,46 @@ fn the_minute_s_summary_says_what_was_held_back_and_only_then() {
     drop(held);
     assert!(p.take_summary().is_some(), "in flight within this one");
     assert_eq!(p.take_summary(), None);
+}
+
+/// A service account is counted by its uid, apart from another of its name and from the
+/// administrator key named as it is, and takes no place kept for who runs the platform.
+#[test]
+fn a_service_account_has_its_own_count_and_no_reserve() {
+    let p = Places::with(SMALL);
+    let [app, again] = [1, 2].map(crate::testing::service_account);
+    let take = |who: &Principal| p.take(Listener::Network, who);
+    let _held = [&app, &app, &again, &again].map(|who| take(who).unwrap());
+    assert!(matches!(take(&app), Err(ApiError::PrincipalInFlight)));
+    drop(p.take_summary());
+    let third = crate::testing::service_account(3);
+    assert!(matches!(take(&third), Err(ApiError::ApiBusy)));
+    let named = p.take_summary().unwrap().most_refused;
+    let uid = Uuid::from_u128(3);
+    assert_eq!(named, [(third.name().to_string(), Caller::Account(uid), 1)]);
+    assert!(take(&crate::testing::principal()).is_ok(), "the reserve");
+}
+
+/// A person is counted by their provider and their identifier there, so neither one identifier at
+/// two providers nor two people of one share a count; and takes no place kept for who runs the
+/// platform. The minute's line has what their provider wrote inside quotes.
+#[test]
+fn two_people_never_share_a_place_count() {
+    let p = Places::with(SMALL);
+    let take = |who: &Principal| p.take(Listener::Network, who);
+    let [ann, elsewhere, bob] = [(1, "ann"), (2, "ann"), (1, "bob")]
+        .map(|(provider, subject)| crate::testing::person(provider, subject));
+    let mut held: Vec<_> = [&ann, &ann].map(|who| take(who).unwrap()).into();
+    assert!(matches!(take(&ann), Err(ApiError::PrincipalInFlight)));
+    held.extend([&elsewhere, &bob].map(|who| take(who).unwrap()));
+    assert_eq!(free(&p), (1, 0, 1, 3));
+    drop(p.take_summary());
+    let forged = crate::testing::person(1, "x\", k1");
+    assert!(matches!(take(&forged), Err(ApiError::ApiBusy)));
+    let said = in_words(&p.take_summary().unwrap().most_refused);
+    let uid = Uuid::from_u128(1);
+    assert_eq!(said, format!(r#"user:orgs/acme/idp/"x\", k1" ({uid}): 1"#));
+    assert!(take(&crate::testing::principal()).is_ok(), "the reserve");
 }
 
 /// The refusals kept by name are bounded, whoever is refused; the counts have all.
