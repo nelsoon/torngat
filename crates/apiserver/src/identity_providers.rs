@@ -238,8 +238,9 @@ fn needs_no_etag(
     )))
 }
 
-/// How far ahead of this server's clock a request may set `tokens_not_before`: enough for a
-/// provider whose clock is ahead (`torngat_oidc::LEEWAY`) and for one of ours.
+/// How far ahead of this server's clock a request may set `tokens_not_before`: twice
+/// `torngat_oidc::LEEWAY`, once for a provider whose clock is ahead and once for ours. To be derived
+/// from it when this crate uses that one (#557 R3-8d2).
 const NOT_BEFORE_AHEAD: Duration = Duration::minutes(2);
 
 /// Refuses to set `tokens_not_before` to a time so far ahead of `now` that nobody could sign in

@@ -667,6 +667,26 @@ async fn tokens_not_before_ahead_of_now_is_refused() {
 
     let stored = json!(ago(-YEARS));
     let ahead = |v: &mut Value| v["spec"]["tokens_not_before"] = stored.clone();
+    // The emergency stop alone, without an etag, over such a time; one that also sets a time ahead
+    // is refused whole. Taking the time back needs the etag.
+    let b = format!("{ACME}/b");
+    e.edit("orgs/acme/providers/b", ahead).await;
+    let blind = async |spec: &Value| e.call("PATCH", &b, Some(json!({"spec": spec}))).await;
+    let mut stop = e.ok("GET", &b, None).await["spec"].take();
+    assert_eq!(stop["tokens_not_before"], stored);
+    stop["disabled"] = json!(true);
+    let mut both = stop.clone();
+    both["tokens_not_before"] = json!(ago(-180));
+    refused(blind(&both).await);
+    assert_eq!(e.ok("GET", &b, None).await["spec"]["disabled"], false);
+    assert_eq!(blind(&stop).await.0, 200);
+    for back in [json!(ago(0)), json!(null)] {
+        both["tokens_not_before"] = back;
+        let (code, text) = refusal(&blind(&both).await);
+        assert_eq!(code, 400, "{text}");
+        assert!(text.contains("metadata.etag"), "{text}");
+    }
+
     e.edit(RECORD, ahead).await;
     let read = e.ok("GET", CORP, None).await;
     assert_eq!(read["spec"]["tokens_not_before"], stored);
