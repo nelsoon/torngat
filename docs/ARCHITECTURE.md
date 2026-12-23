@@ -977,12 +977,15 @@ instance's link cleared (one transaction).
   which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
-- A person's session at the CLI (`crates/cli/src/session.rs`; nothing makes one yet): a file with the ID
+- A person's session at the CLI (`crates/cli/src/session.rs`): a file with the ID
   token, until when the API takes it (`whoami` says so), the refresh token and the fingerprint of the
   cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
   file for each request, renews the token a minute before that time, or once in a command after a `401`, under a lock
   on `<name>.lock`, and sends it with no client certificate. `issuer.rs` is the client for the provider's
-  token endpoint: the system's certificate authorities, and private addresses too, unlike `crates/fetch`.
+  documents and token endpoint: the system's certificate authorities or one given, and private addresses
+  and any port too, unlike `crates/fetch`, of which it uses the TLS setup and roots.
+  `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
+  answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, `whoami`, the file.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
