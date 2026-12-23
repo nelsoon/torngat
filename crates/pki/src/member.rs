@@ -7,8 +7,7 @@
 //! |---|---|---|---|
 //! | peer ([`Ca::sign_peer`]) | `<node>.peer.torngat` | server and client authentication | the node's own key (its TPM key in production), the one of its node certificate |
 //! | controller ([`MemberServer::Controller`]) | `<node>.controller.torngat` | server authentication | a key of its own, from a CSR |
-//! | operators' API ([`MemberServer::Platform`]) | `platform.torngat` | server authentication | a
-//! key of its own, from a CSR |
+//! | operators' API ([`MemberServer::Platform`]) | `platform.torngat` | server authentication | a key of its own, from a CSR |
 //!
 //! Each has exactly one DNS name, so every verifier checks an exact name: a node certificate
 //! (`<node>.node.torngat`, client authentication only) is never a member's, a file key never
