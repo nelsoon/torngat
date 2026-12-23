@@ -53,7 +53,7 @@ the pages and the errors against the pinned lists (`answer/tests/mod.rs`): a new
 
 What the platform has for every tenant is read in the catalog of an organization,
 `GET /v1/orgs/{org}/catalog/{images,volumeTypes,networks}` (`crates/apiserver/src/catalog.rs`), by whoever may read the
-organization (`tenancy.organizations.get`, in every role of a tenant), and is the same in each.
+organization (`tenancy.organizations.get`, in every predefined role of a tenant), and is the same in each.
 Its items are types of their own (`api/src/view/catalog.rs`) with less than a view: what a tenant chooses by. What a tenant
 could not use now (an image that is not ready, a provider network not open to projects, anything being deleted) is
 answered as if it did not exist, and a list reads on over it, so no page or token tells of it.

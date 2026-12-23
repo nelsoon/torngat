@@ -295,8 +295,8 @@ async fn the_stored_roles_decide() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The catalog is read in an organization (owner's decision Q718 b): with any role on it, and by the
-/// administrator's key. A role on a project of it, on another organization or on the platform is
+/// The catalog is read in an organization (owner's decision Q718 b): with each predefined role on
+/// it, and by the administrator's key. A role on a project of it, on another organization or on the platform is
 /// not enough, and that refusal is the same whether the organization is there or not. While it is
 /// being deleted it is read as before; once it is gone, or when it never was, the key is told so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

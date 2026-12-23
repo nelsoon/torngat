@@ -35,7 +35,9 @@ POST /v1/platform/providerNetworks?provider_network_id=public
   addresses from `first` to `last`; the gateway is outside that range.
 - Every customer reads the name and the `pool.scope` of a provider network with `tenants`, in the
   [catalog](../user/README.md#what-the-platform-offers). One without `tenants` is not in the catalog. A customer can still
-  find out the range of an `egress` network, with or without `tenants`: a private network that overlaps it is refused.
+  find out the range of an `egress` network, with or without `tenants`: a private network that overlaps it is refused. One
+  with an instance on a provider network also learns that instance's address there and, by DHCP, the network's `dns`;
+  instances on private networks are given the `dns` of the first `egress` network.
 - `tenants`: projects may put instances on it (with a network of theirs naming it). **There is no inbound firewall yet**:
   instances on it are reachable, and filter themselves.
 - `egress`: the nodes' NAT for private networks goes out by it.

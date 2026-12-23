@@ -583,8 +583,9 @@ torngat catalog networks --org acme
 
 `catalog` lists what every project can use, as its users read it: the platform's images that are ready, the volume types,
 and the provider networks open to projects. With a name it prints that one whole. It is the same in every organization; a
-user names one that they have a role in. What only you read (an image's import, a type's pools, a network's VLAN and addresses) is in `image --platform`, `volume-type`
-and `network --kind provider`. See the [user guide](../user/README.md#what-the-platform-offers).
+user names one that they have a role on: a role on the organization itself, not on one of its projects only. What only you
+read (an image's import, a type's pools, a network's VLAN and addresses) is in `image --platform`, `volume-type` and
+`network --kind provider`. See the [user guide](../user/README.md#what-the-platform-offers).
 
 ## Where instances, volumes and images are
 

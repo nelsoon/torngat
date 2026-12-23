@@ -78,9 +78,9 @@ async fn call(app: &Router, uri: &str) -> (u16, Value) {
     (status, serde_json::from_slice(&body).unwrap())
 }
 
-/// What is no item leaves no trace: every page, by every size and from every token, is the one of a
-/// platform that has the items alone, and an object that is no item is answered as a name that
-/// nothing has.
+/// What is no item leaves no trace: every page, by several sizes and from each token returned and
+/// each of the first ten names, is the one of a platform that has the items alone, and of those ten
+/// one that is no item is answered as a name that nothing has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_catalog_says_nothing_of_what_is_no_item() {
     let mut apps = Vec::new();

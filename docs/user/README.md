@@ -62,7 +62,8 @@ read that. The text of a `status.message` or of an operation's error can still n
 ## What the platform offers
 
 The images, volume types and provider networks that your operator made for every project are in the catalog. Read it in your
-organization, with any role on the organization itself (a role on a project only is not enough). It is the same in every one:
+organization: you need the permission `tenancy.organizations.get` on the organization itself, which the roles viewer, editor,
+admin and auditor have (a role on a project only is not enough). It is the same in every one:
 
 ```
 GET /v1/orgs/{org}/catalog/images          GET /v1/orgs/{org}/catalog/images/{image}

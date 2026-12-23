@@ -22,7 +22,7 @@ pub(crate) struct One {
     /// Print this one whole, instead of the list
     #[arg(value_parser = parse_name)]
     name: Option<Name>,
-    /// An organization you have a role in: the catalog is the same in each
+    /// An organization that you have a role on itself, not on a project only: the catalog is the same in each
     #[arg(long, value_parser = parse_name)]
     org: Name,
 }
