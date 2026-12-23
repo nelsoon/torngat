@@ -67,7 +67,7 @@ pub(crate) const FORGET: &str = ":forget";
 pub(crate) const WITHDRAW: &str = ":withdrawForce";
 
 /// `POST /v1/platform/nodes/{node}`: `{node}:forceRemoveRole` ([`force_remove_role`]), else the
-/// renewal token's method (`super::renewal_tokens::post_node`, unchanged).
+/// renewal token's method (`super::renewal_tokens::post_node`).
 pub(crate) async fn post_node(
     State(st): State<AppState>,
     Path(path): Path<String>,
@@ -84,8 +84,8 @@ pub(crate) async fn post_node(
             force_remove_role(&st, node, by, b).await.into_response()
         }
         None => {
-            let b = Json::<Only<CreateRenewalTokenRequest>>::from_request(req, &st).await;
-            super::renewal_tokens::post_node(State(st), Path(path), b)
+            let b = Json::<CreateRenewalTokenRequest>::from_request(req, &st).await;
+            super::renewal_tokens::post_node(State(st), Path(path), &by, b)
                 .await
                 .into_response()
         }

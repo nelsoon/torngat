@@ -111,9 +111,13 @@ impl v1::operations_server::Operations for Ops {
         &self,
         r: Request<v1::RenewalTokenRequest>,
     ) -> Result<Response<v1::RenewalTokenAnswer>, Status> {
-        self.op(r, Wire::from_wire, |seam, (node, record)| async move {
-            seam.renewal_token(&node, record).await.to_wire()
-        })
+        self.op(
+            r,
+            Wire::from_wire,
+            |seam, (node, record, proof)| async move {
+                seam.renewal_token(&node, record, proof).await.to_wire()
+            },
+        )
         .await
     }
 
@@ -305,11 +309,9 @@ impl v1::operations_server::Operations for Ops {
         &self,
         r: Request<v1::LevelHoldRequest>,
     ) -> Result<Response<v1::LevelAnswer>, Status> {
-        self.op(
-            r,
-            |m| Ok(m.hold),
-            |seam, hold| async move { seam.set_level_hold(hold).await.to_wire() },
-        )
+        self.op(r, Wire::from_wire, |seam, (hold, proof)| async move {
+            seam.set_level_hold(hold, proof).await.to_wire()
+        })
         .await
     }
 

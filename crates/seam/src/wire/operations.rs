@@ -13,13 +13,14 @@ use time::OffsetDateTime;
 use torngat_api::{Name, Scope};
 use torngat_pki::{RenewalTokenRecord, ServerRole};
 use torngat_proto::seam::{MAX_BACKUP_CHUNK, v1};
+use torngat_store::Condition;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{Wire, WireError, refused, required, unknown};
 use crate::{
-    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, SealedBackup,
-    Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
+    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, Proof,
+    SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
 
 impl Wire for Name {
@@ -124,16 +125,47 @@ pub fn node_from_wire(m: v1::NodeRequest) -> Result<Name, WireError> {
     Name::from_wire(m.node)
 }
 
-/// `Node.RenewalToken`: the node and the token's record (never its secret).
-impl Wire for (Name, RenewalTokenRecord) {
+/// What a request was decided from.
+impl Wire for Proof {
+    type Message = v1::Proof;
+    fn to_wire(self) -> v1::Proof {
+        let conditions = self.conditions().iter().cloned();
+        v1::Proof {
+            conditions: conditions.map(Wire::to_wire).collect(),
+        }
+    }
+    fn from_wire(m: v1::Proof) -> Result<Self, WireError> {
+        let conditions = m.conditions.into_iter().map(Condition::from_wire);
+        Ok(Proof::new(conditions.collect::<Result<_, _>>()?))
+    }
+}
+
+/// `Level.Hold`: the hold, and what the request was decided from (which must be set).
+impl Wire for (bool, Proof) {
+    type Message = v1::LevelHoldRequest;
+    fn to_wire(self) -> v1::LevelHoldRequest {
+        v1::LevelHoldRequest {
+            hold: self.0,
+            proof: Some(self.1.to_wire()),
+        }
+    }
+    fn from_wire(m: v1::LevelHoldRequest) -> Result<Self, WireError> {
+        Ok((m.hold, required(m.proof, "a proof")?))
+    }
+}
+
+/// `Node.RenewalToken`: the node, the token's record (never its secret), and what the request was
+/// decided from (which must be set).
+impl Wire for (Name, RenewalTokenRecord, Proof) {
     type Message = v1::RenewalTokenRequest;
     fn to_wire(self) -> v1::RenewalTokenRequest {
-        let (node, r) = self;
+        let (node, r, proof) = self;
         v1::RenewalTokenRequest {
             node: node.to_wire(),
             secret_sha256: r.secret_sha256,
             create_time: Some(r.create_time.to_wire()),
             expire_time: Some(r.expire_time.to_wire()),
+            proof: Some(proof.to_wire()),
         }
     }
     fn from_wire(m: v1::RenewalTokenRequest) -> Result<Self, WireError> {
@@ -144,6 +176,7 @@ impl Wire for (Name, RenewalTokenRecord) {
                 create_time: required::<OffsetDateTime>(m.create_time, "a token's time")?,
                 expire_time: required::<OffsetDateTime>(m.expire_time, "a token's expiry")?,
             },
+            required(m.proof, "a proof")?,
         ))
     }
 }

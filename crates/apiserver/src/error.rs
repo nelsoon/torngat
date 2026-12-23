@@ -448,6 +448,7 @@ impl From<OpError> for ApiError {
             | OpError::NotFound(_)) => ApiError::FailedPrecondition(e.to_string()),
             OpError::Exhausted(_) => ApiError::Unavailable,
             OpError::Conflict(m) => ApiError::Aborted(m),
+            e @ OpError::ProofMoved => ApiError::Aborted(e.to_string()),
             OpError::Invalid(m) => ApiError::InvalidArgument(m),
             OpError::Unavailable(_) => ApiError::Unavailable,
             OpError::Member(e) => crate::platform::members::member_err(e),

@@ -2055,6 +2055,7 @@ async fn every_refusal_of_an_operation_crosses_the_socket_as_itself() {
         || OpError::Store(StoreError::Unavailable),
         || OpError::Internal("internal".into()),
         || OpError::Lost("lost".into()),
+        || OpError::ProofMoved,
     ];
     for e in all {
         f.refuse(Some(*e));
@@ -2096,8 +2097,8 @@ async fn the_operations_of_s2_2_cross_the_socket_as_the_handle_gives_them() {
         let removed = alike(None, c.remove_node(&n(node)), h.remove_node(&n(node))).await;
         let token = alike(
             None,
-            c.renewal_token(&n(node), record()),
-            h.renewal_token(&n(node), record()),
+            c.renewal_token(&n(node), record(), crate::Proof::default()),
+            h.renewal_token(&n(node), record(), crate::Proof::default()),
         )
         .await;
         // The controller's own node: both refused.
@@ -2117,6 +2118,44 @@ async fn the_operations_of_s2_2_cross_the_socket_as_the_handle_gives_them() {
         h.destroy_volume_key(&project, &n("v"), uid),
     )
     .await;
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+}
+
+/// An operation's proof crosses the socket: one that does not hold, and one that names a key off the
+/// caller's read list (whether the key is there is not told), is refused as the handle refuses it, and
+/// one that holds lets the write be made (#556).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_crosses_the_socket_as_the_handle_takes_it() {
+    let s = serve(With::default()).await;
+    let c = s.client().await;
+    let h = Seam::serving(s.store.clone(), None);
+    let level = torngat_members::level::Level::new(2026, 1).unwrap();
+    torngat_members::level::write_first(&s.store, level)
+        .await
+        .unwrap();
+    let absent =
+        |at: &str| crate::Proof::new(vec![torngat_store::Condition::Absent { key: key(at) }]);
+    let node = s
+        .store
+        .put(key("platform/nodes/n1"), vec![1], Precondition::None);
+    node.await.unwrap();
+    let moved = || absent("platform/nodes/n1");
+    let secret = || absent("keys/platform");
+    for (proof, want) in [
+        (moved(), "Err(ProofMoved)"),
+        (secret(), "Err(Store(Refused("),
+    ] {
+        let shown = alike(
+            None,
+            c.set_level_hold(true, proof.clone()),
+            h.set_level_hold(true, proof),
+        )
+        .await;
+        assert!(shown.starts_with(want), "{shown}");
+    }
+    let holds = absent("iam/platform/state");
+    assert!(c.set_level_hold(true, holds).await.unwrap().hold);
     assert_eq!(c.fault(), None);
     s.stop().await;
 }
@@ -2965,7 +3004,10 @@ async fn the_member_operations_cross_the_socket_as_the_handle_gives_them() {
     // Level.Hold.
     let level = Level::new(2026, 1).unwrap();
     level::write_first(store, level).await.unwrap();
-    let held = c.set_level_hold(true).await.unwrap();
+    let held = c
+        .set_level_hold(true, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!((held.level, held.hold), (level, true));
     assert_eq!(
         level::read(store).await.unwrap().map(|(v, _)| v),
@@ -3147,7 +3189,12 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     );
     // Level.Hold: a store without a level (Internal).
     check(
-        alike(None, c.set_level_hold(true), h.set_level_hold(true)).await,
+        alike(
+            None,
+            c.set_level_hold(true, crate::Proof::default()),
+            h.set_level_hold(true, crate::Proof::default()),
+        )
+        .await,
         "Internal",
     );
     // A member record that cannot be read: refused by `Members.Create` (the member gate) and
@@ -3289,7 +3336,10 @@ async fn the_eight_are_refused_to_another_caller_before_their_body() {
         revision: 1,
     };
     denied(ops.admin_keys_replace(keys).await.unwrap_err(), "AdminKeys");
-    let hold = v1::LevelHoldRequest { hold: true };
+    let hold = v1::LevelHoldRequest {
+        hold: true,
+        proof: Some(v1::Proof::default()),
+    };
     denied(ops.level_hold(hold).await.unwrap_err(), "Level");
     let (rows, _) = s.store.read_prefixes(&[prefix("platform")]).await.unwrap();
     assert!(rows.is_empty(), "{rows:?}");

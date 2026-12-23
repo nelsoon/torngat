@@ -25,6 +25,7 @@
 use std::pin::Pin;
 use std::sync::{MutexGuard, PoisonError};
 
+use torngat_seam::OpError;
 use torngat_store::{
     Condition, FailedCondition, Key, Kv, Leadership, NodeId, Operation, Precondition, Prefix, Rows,
     StoreError, Transaction, Versioned,
@@ -424,10 +425,37 @@ impl Authorized {
                 }
             }
             failures += 1;
-            retry_wait(failures).await;
-            let decided = self.decide_again().await;
-            self.proof.now().refused = decided.is_err();
-            decided.map_err(refusal)?;
+            self.decide_after(failures).await.map_err(refusal)?;
+        }
+    }
+
+    /// Decides the request again once its write failed for the proof, for the `failures`th time.
+    async fn decide_after(&self, failures: usize) -> Result<(), ApiError> {
+        retry_wait(failures).await;
+        let decided = self.decide_again().await;
+        self.proof.now().refused = decided.is_err();
+        decided
+    }
+
+    /// Asks the controller program an operation that writes only while the proof it is given holds.
+    /// When it does not, nothing was written: the request is decided again, and `ask` called with
+    /// the new proof. Any other answer, a lost one too, is the request's.
+    pub(crate) async fn operate<T, F>(
+        &self,
+        ask: impl Fn(torngat_seam::Proof) -> F,
+    ) -> Result<T, ApiError>
+    where
+        F: Future<Output = Result<T, OpError>>,
+    {
+        let mut failures = 0;
+        loop {
+            let proof = torngat_seam::Proof::new(self.proof.conditions());
+            match ask(proof).await {
+                Err(OpError::ProofMoved) => {}
+                done => return Ok(done?),
+            }
+            failures += 1;
+            self.decide_after(failures).await?;
         }
     }
 

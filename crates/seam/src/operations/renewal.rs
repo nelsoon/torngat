@@ -3,10 +3,11 @@
 use torngat_api::Name;
 use torngat_api::join::MAX_TTL_SECONDS;
 use torngat_api::node::{Node, NodePhase};
+use torngat_members::proved::{self, PutError};
 use torngat_pki::{NodeIdentity, RenewalTokenRecord};
-use torngat_store::{Key, Precondition, Store, StoreError};
+use torngat_store::{Key, Store};
 
-use super::OpError;
+use super::{OpError, Proof};
 
 /// `Node.RenewalToken`: puts `record` as node `node`'s renewal token in its identity, in place of
 /// any it had; whether it replaced one. The serving program made the token and sends its record
@@ -15,7 +16,8 @@ use super::OpError;
 /// is made for it), a node with no record, one being removed (decommissioned) or one with no
 /// identity, and for a record that is not one the API makes (a hash that is not SHA-256 in
 /// lowercase hex, an expiry not after its creation or beyond the longest time a token is given).
-/// It changes the token field only, on the condition that the identity is as read.
+/// It changes the token field only, on the condition that the identity is as read and that `proof`
+/// holds ([`OpError::ProofMoved`] when it does not).
 ///
 /// Not covered: the write is conditioned on the identity alone, not on the node record it read, so
 /// a node decommissioned between the two reads and the write still gets the token (its identity
@@ -25,6 +27,7 @@ pub async fn set_renewal_token(
     own: Option<&Name>,
     node: &Name,
     record: RenewalTokenRecord,
+    proof: &Proof,
 ) -> Result<bool, OpError> {
     if own == Some(node) {
         return Err(OpError::Refused(format!(
@@ -64,21 +67,16 @@ pub async fn set_renewal_token(
     let replaced = ident.renewal_token.replace(record).is_some();
     // On the identity read: a node removed meanwhile gets no token, and one renewed meanwhile
     // keeps its new expiry.
-    match store
-        .put(
-            at,
-            serde_json::to_vec(&ident)?,
-            Precondition::Revision(iv.revision),
-        )
-        .await
-    {
-        Ok(_) => {
+    let value = serde_json::to_vec(&ident)?;
+    match proved::put(store, at, value, iv.revision, proof.conditions()).await {
+        Ok(()) => {
             tracing::info!(node = %node, %expire_time, replaced, "renewal token recorded");
             Ok(replaced)
         }
-        Err(StoreError::PreconditionFailed { .. }) => Err(OpError::Conflict(
+        Err(PutError::Changed) => Err(OpError::Conflict(
             "the node's identity changed; retry".into(),
         )),
-        Err(e) => Err(e.into()),
+        Err(PutError::ProofMoved) => Err(OpError::ProofMoved),
+        Err(PutError::Store(e)) => Err(e.into()),
     }
 }

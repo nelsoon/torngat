@@ -726,6 +726,9 @@ message OpFailure {
     StoreFailure store = 12;
     string internal = 13;
     string lost = 14;
+    // What the request was decided from (`Proof`) is not as it was read (protocol 13): nothing was
+    // written, and the serving program decides the request again.
+    Unit proof_moved = 15;
   }
 }
 
@@ -896,12 +899,22 @@ message Time {
   uint32 nanos = 2;
 }
 
+// What a request of the API was decided from (protocol 13, #556): the state keys that the decision
+// read and what the caller's check rested on, each at the revision read or absent. The operation
+// writes only while all of them hold, and answers `OpFailure.proof_moved` when one does not. Each
+// key must be on the caller's read list. The serving program's word: the controller program checks
+// that they hold, not that they are what a decision needs.
+message Proof {
+  repeated Condition conditions = 1;
+}
+
 message RenewalTokenRequest {
   string node = 1;
   // The token's record: SHA-256 of its secret (hex), never the secret.
   string secret_sha256 = 2;
   Time create_time = 3;
   Time expire_time = 4;
+  Proof proof = 5;
 }
 
 message RenewalTokenAnswer {
@@ -1190,6 +1203,7 @@ message AdminKeysReplaceRequest {
 
 message LevelHoldRequest {
   bool hold = 1;
+  Proof proof = 2;
 }
 
 // `torngat_members::Record`, field by field.

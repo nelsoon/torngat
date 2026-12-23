@@ -135,13 +135,31 @@ const KNOWN: &[&str] = &[
     "tenancy/delete.rs clear_request: to write_at",
     // On the revision of the list at which the caller's own key was still on it (`still_held`).
     "platform/admin_keys.rs replace: replace_admin_keys",
-    // Not proved yet (#556): the controller program's named operations.
+    // Named operations of the controller program that write only while the proof they are given
+    // holds (`Authorized::operate`; the proof is made nowhere else, below).
+    "platform/renewal_tokens.rs post_node: renewal_token",
+    "platform/settings.rs put_level: set_level_hold",
+    // Not proved yet (#556): the other named operations.
     "platform/members.rs mark_removing: member_mark_removing",
     "platform/members.rs renew: member_renew",
     "platform/removals.rs end: member_end_wait",
-    "platform/renewal_tokens.rs post_node: renewal_token",
-    "platform/settings.rs put_level: set_level_hold",
 ];
+
+/// The proof that a named operation of the controller program is given is the request's own: no
+/// handler makes one, which could be empty.
+#[test]
+fn a_proof_for_an_operation_is_made_from_the_decision_only() {
+    let mut found = Vec::new();
+    each_file(|file, code| {
+        for (at, _) in code.match_indices("Proof::") {
+            found.push(format!("{file} {}", function(code, at)));
+        }
+        // By another name.
+        let mut taken = code.split(';').filter(|s| s.contains("use torngat_seam"));
+        assert!(!taken.any(|s| s.contains("Proof")), "{file}");
+    });
+    assert_eq!(found, ["auth/proof.rs operate"]);
+}
 
 /// What a request writes without the proof follows its first commit: in each function that goes on
 /// without it, that is said right after a write with it was made, and nowhere else. The one that may

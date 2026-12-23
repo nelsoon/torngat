@@ -1702,7 +1702,7 @@ mod level_tests {
         let s = one(dir.path()).await;
         assert!(level::read(&s).await.unwrap().is_none());
         assert!(matches!(
-            level::set_hold(&s, true).await,
+            level::set_hold(&s, true, &[]).await,
             Err(LevelError::Missing)
         ));
         level::write_first(&s, lv(2026, 2)).await.unwrap();
@@ -1728,14 +1728,17 @@ mod level_tests {
         assert_eq!(now.level, lv(2026, 3));
 
         // Held: kept, not raised; the level stays.
-        assert_eq!(level::set_hold(&s, true).await.unwrap().level, lv(2026, 3));
+        assert_eq!(
+            level::set_hold(&s, true, &[]).await.unwrap().level,
+            lv(2026, 3)
+        );
         let (held, rev3) = level::read(&s).await.unwrap().unwrap();
         assert!(held.hold && rev3 > rev2);
         assert!(!level::raise(&s, held, rev3, lv(2027, 1)).await.unwrap());
         // Setting what is set writes nothing.
-        level::set_hold(&s, true).await.unwrap();
+        level::set_hold(&s, true, &[]).await.unwrap();
         assert_eq!(level::read(&s).await.unwrap().unwrap(), (held, rev3));
-        level::set_hold(&s, false).await.unwrap();
+        level::set_hold(&s, false, &[]).await.unwrap();
         let (open, rev4) = level::read(&s).await.unwrap().unwrap();
         assert_eq!((open.level, open.hold), (lv(2026, 3), false));
         assert!(level::raise(&s, open, rev4, lv(2027, 1)).await.unwrap());
@@ -1745,7 +1748,7 @@ mod level_tests {
             .await
             .unwrap();
         assert!(matches!(level::read(&s).await, Err(LevelError::Format(_))));
-        assert!(level::set_hold(&s, true).await.is_err());
+        assert!(level::set_hold(&s, true, &[]).await.is_err());
         s.shutdown().await.unwrap();
     }
 }

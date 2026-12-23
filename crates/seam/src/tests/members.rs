@@ -725,16 +725,22 @@ async fn the_administrator_keys_are_replaced_only_over_the_revision_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hold_is_set_through_the_operation_and_keeps_the_level() {
     let (_dir, store, seam) = env().await;
-    let r = seam.set_level_hold(true).await;
+    let r = seam.set_level_hold(true, crate::Proof::default()).await;
     assert!(matches!(r, Err(OpError::Internal(_))), "{r:?}");
     assert_eq!(level::read(&store).await.unwrap(), None);
     let at = Level::new(2026, 1).unwrap();
     level::write_first(&store, at).await.unwrap();
-    let held = seam.set_level_hold(true).await.unwrap();
+    let held = seam
+        .set_level_hold(true, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!((held.level, held.hold), (at, true));
     let stored = level::read(&store).await.unwrap().unwrap().0;
     assert_eq!(stored, held);
-    let free = seam.set_level_hold(false).await.unwrap();
+    let free = seam
+        .set_level_hold(false, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!((free.level, free.hold), (at, false));
     store.shutdown().await.unwrap();
 }

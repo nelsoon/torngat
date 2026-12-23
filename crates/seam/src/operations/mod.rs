@@ -20,6 +20,9 @@
 //!   keys ([`AdminKeys`]);
 //! - `Level.Hold` ([`set_level_hold`]).
 //!
+//! `Node.RenewalToken` and `Level.Hold` are asked with what the request was decided from ([`Proof`],
+//! #556) and write only while it holds.
+//!
 //! The operations that sign ([`Operations`]) are implemented in `torngat_controller`, which holds
 //! the CA: `Node.RenewCertificate` and `Member.FirstCertificates` (S2-3a-1), and the join's five,
 //! `Join.FileKey`, `Join.Begin`, `Join.Finish`, `Join.Resume` and `Join.RenewWithToken` (S2-3a-2,
@@ -51,6 +54,7 @@ mod member_certs;
 mod members;
 mod platform;
 mod project;
+mod proof;
 mod remove;
 mod renewal;
 mod signing;
@@ -77,6 +81,7 @@ pub(crate) use project::PROJECT_END_BUSY;
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) use project::end_between;
 pub use project::end_project;
+pub use proof::Proof;
 #[cfg(test)]
 pub(crate) use remove::remove_between;
 pub use remove::remove_node;
@@ -144,6 +149,10 @@ pub enum OpError {
     /// whose record is gone): definite, nothing was written. Its text is the caller's to show.
     #[error("{0}")]
     Lost(String),
+    /// What the caller's request was decided from ([`Proof`]) is not as it was read: definite,
+    /// nothing was written. The caller decides the request again.
+    #[error("what the request was decided from changed: send it again")]
+    ProofMoved,
 }
 
 impl OpError {

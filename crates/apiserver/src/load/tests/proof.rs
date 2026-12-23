@@ -22,7 +22,8 @@ const TYPE_KEY: &str = "platform/volumetypes/fast";
 const NODE: &str = "/v1/platform/nodes/n1";
 const NODE_KEY: &str = "platform/nodes/n1";
 const IDENTITY_KEY: &str = "platform/nodeidentities/n1";
-pub(super) const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
+const LEVEL_KEY: &str = "platform/settings/level";
+const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
 const FINISH: &str = "/v1/orgs/acme/projects/web/images/up/upload:finish";
 pub(super) const CORP_KEY: &str = "iam/orgs/acme/providers/corp";
 const NEW_OPS: &str = "/v1/platform/identityProviders?identity_provider_id=new";
@@ -724,9 +725,9 @@ async fn what_a_missing_project_left_is_still_changed_and_deleted() {
     }
 }
 
-/// Allows everything, and changes the organization's state key after each decision.
+/// Allows everything, and changes the key after each decision.
 #[derive(Debug)]
-struct Storm(Store, AtomicUsize);
+struct Storm(Store, Key, AtomicUsize);
 
 impl Evaluator for Storm {
     fn decide(
@@ -736,8 +737,8 @@ impl Evaluator for Storm {
         _: Permission,
         _: torngat_iam::Scope<'_>,
     ) -> Result<Outcome, Undecided> {
-        self.1.fetch_add(1, Ordering::SeqCst);
-        let key = state_key(&org()).unwrap();
+        self.2.fetch_add(1, Ordering::SeqCst);
+        let key = self.1.clone();
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let value = self.0.get(&key).await.unwrap().unwrap().value;
@@ -759,8 +760,32 @@ async fn a_write_is_decided_again_ten_times_at_most() {
         let what = format!("{method} {uri}");
         let e = Env::filled().await;
         let before = e.values().await;
-        let storm = Arc::new(Storm(e.store.clone(), AtomicUsize::new(0)));
-        let app = crate::router_with(e.st.clone(), storm.clone());
+        e.gives_up(state_key(&org()).unwrap(), method, uri, body)
+            .await;
+        assert_eq!(e.values().await, before, "{what}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// The requests that the controller program writes for, on the proof of their decision
+/// ([`crate::auth::Authorized::operate`]), and the key that each changes. The first key read once
+/// the request was let in is the handler's or the operation's.
+fn operations() -> [(Asked, &'static str); 2] {
+    const TOKEN: &str = "/v1/platform/nodes/n1:renewalToken";
+    const LEVEL: &str = "/v1/platform/settings/level";
+    let hold = json!({"hold": true});
+    [
+        (("POST", TOKEN, json!({}), NODE_KEY), IDENTITY_KEY),
+        (("PUT", LEVEL, hold, LEVEL_KEY), LEVEL_KEY),
+    ]
+}
+
+impl Env {
+    /// The request is `ABORTED` after ten decisions, each followed by a change of `state`.
+    async fn gives_up(&self, state: Key, method: &str, uri: &str, body: Value) {
+        let what = format!("{method} {uri}");
+        let storm = Arc::new(Storm(self.store.clone(), state, AtomicUsize::new(0)));
+        let app = crate::router_with(self.st.clone(), storm.clone());
         let r = Request::builder()
             .method(method)
             .uri(uri)
@@ -773,8 +798,65 @@ async fn a_write_is_decided_again_ten_times_at_most() {
         let body = String::from_utf8_lossy(&body);
         assert_eq!(head.status, StatusCode::CONFLICT, "{what}: {body}");
         assert!(body.contains("ABORTED"), "{what}: {body}");
-        assert_eq!(storm.1.load(Ordering::SeqCst), 10, "{what}");
-        assert_eq!(e.values().await, before, "{what}");
+        assert_eq!(storm.2.load(Ordering::SeqCst), 10, "{what}");
+    }
+
+    /// [`Env::new`], whose cluster level is not held, with the node `n1`, enrolled.
+    async fn enrolled() -> Self {
+        let e = Self::new().await;
+        write_node(&e, &["compute"]).await;
+        let identity = json!({
+            "spki_sha256": "cd".repeat(32), "key_storage": "file", "node_uid": Uuid::from_u128(1),
+            "issue_time": "2026-12-01T00:00:00Z", "not_after": "2027-12-01T00:00:00Z",
+        });
+        e.put(IDENTITY_KEY, identity).await;
+        e
+    }
+}
+
+/// A role or a key taken away between the decision and an operation of the controller program: the
+/// operation writes nothing, and the request is refused. A change of another's role does not stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_decided_before_its_grant_went_writes_nothing() {
+    let olga = || As::operator("olga");
+    let ours = AdminKeys::new(vec![admin_key("test", testing::admin_key().1)]).unwrap();
+    let other = AdminKeys::new(vec![admin_key("other", OTHER_KEY)]).unwrap();
+    for (asked, key) in operations() {
+        let what = format!("{} {}", asked.0, asked.1);
+        let e = Env::enrolled().await;
+        let before = e.value(key).await;
+        let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let taken = async || e.revoke(&Scope::Platform, &admin).await;
+        let (status, body) = e.call_then(olga(), asked.clone(), taken).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+        assert_eq!(e.value(key).await, before, "{what}");
+        let removed = async || testing::write_keys(&e.store, &other).await;
+        let answer = e.call_then(Roles::default(), asked.clone(), removed);
+        let (status, body) = answer.await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {body}");
+        assert_eq!(e.value(key).await, before, "{what}");
+        testing::write_keys(&e.store, &ours).await;
+        // A refusal is from a list kept for a second.
+        e.st.admin_keys.forget().await;
+        e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let moved = async || e.moves(&Scope::Platform, Vec::new()).await;
+        let (status, body) = e.call_then(olga(), asked, moved).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        assert_ne!(e.value(key).await, before, "{what}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// An operation whose request's decision never holds is asked ten times in all, and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_is_decided_again_ten_times_at_most() {
+    for ((method, uri, body, _), key) in operations() {
+        let e = Env::enrolled().await;
+        let before = e.value(key).await;
+        // What the key of an administrator is decided from on the platform: the list of the keys.
+        let list = at("platform/settings/adminkeys");
+        e.gives_up(list, method, uri, body).await;
+        assert_eq!(e.value(key).await, before, "{uri}");
         e.store.shutdown().await.unwrap();
     }
 }

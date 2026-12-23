@@ -480,6 +480,8 @@ pub(crate) fn op_status(e: OpError) -> Status {
         e @ (OpError::Member(_) | OpError::Internal(_)) => internal(e),
         // The node shows it (`Volume.Key`'s key gone for good): its own text.
         OpError::Lost(m) => Status::internal(m),
+        // Of the API's operations only.
+        e @ OpError::ProofMoved => Status::aborted(e.to_string()),
     }
 }
 

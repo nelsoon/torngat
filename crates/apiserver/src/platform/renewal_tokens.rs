@@ -15,6 +15,7 @@ use torngat_api::join::{CreateRenewalTokenRequest, RenewalTokenInfo};
 use torngat_api::node::{Node, NodePhase};
 use torngat_pki::RenewalToken;
 
+use crate::auth::Authorized;
 use crate::handlers::{body, decode, name, node_key};
 use crate::merge::Only;
 use crate::{ApiError, AppState};
@@ -28,7 +29,8 @@ const METHOD: &str = ":renewalToken";
 pub async fn post_node(
     State(st): State<AppState>,
     Path(path): Path<String>,
-    b: Result<Json<Only<CreateRenewalTokenRequest>>, JsonRejection>,
+    by: &Authorized,
+    b: Result<Json<CreateRenewalTokenRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Some(node) = path.strip_suffix(METHOD) else {
         return Err(ApiError::NotFound("resource".into()));
@@ -59,8 +61,9 @@ pub async fn post_node(
     // `Node.RenewalToken` (owner's decision Q322 a): the controller program checks the node again
     // and puts the record (the hash of the secret, never the secret) in its identity, on the
     // identity read: a node removed meanwhile gets no token, and one renewed meanwhile keeps its new
-    // expiry.
-    let replaced = st.seam.renewal_token(&n, rec.clone()).await?;
+    // expiry. And only while what let the request in holds.
+    let ask = |proof| st.seam.renewal_token(&n, rec.clone(), proof);
+    let replaced = by.operate(ask).await?;
     tracing::info!(node = %n, expire_time = %rec.expire_time, replaced, "renewal token created");
     // The secret appears in this response only: never cache it.
     Ok((

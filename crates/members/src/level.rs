@@ -18,9 +18,10 @@
 //!    hold was set cannot be written after it.
 
 use serde::{Deserialize, Serialize};
-use torngat_store::{Key, KeyError, Kv, Precondition, Store, StoreError};
+use torngat_store::{Condition, Key, KeyError, Kv, Precondition, Store, StoreError};
 
 use crate::ATTEMPTS;
+use crate::proved::{self, PutError};
 
 /// The format version of the value.
 const VERSION: u32 = 1;
@@ -107,6 +108,9 @@ pub enum LevelError {
     /// Other writers kept changing it.
     #[error("the cluster level kept changing: try again")]
     Contended,
+    /// What the request for the hold was decided from changed: nothing was written.
+    #[error("what the request was decided from changed")]
+    ProofMoved,
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
@@ -175,22 +179,24 @@ pub async fn raise(
     }
 }
 
-/// Sets or clears the hold, keeping the level, by compare-and-swap on what was read. Returns what
-/// is stored after.
-pub async fn set_hold(store: &Store, hold: bool) -> Result<Stored, LevelError> {
+/// Sets or clears the hold, keeping the level, by compare-and-swap on what was read and while
+/// `proof`, what the request was decided from, holds. Returns what is stored after.
+pub async fn set_hold(
+    store: &Store,
+    hold: bool,
+    proof: &[Condition],
+) -> Result<Stored, LevelError> {
     for _ in 0..ATTEMPTS {
         let (stored, revision) = read(store).await?.ok_or(LevelError::Missing)?;
         if stored.hold == hold {
             return Ok(stored);
         }
         let now = Stored { hold, ..stored };
-        match store
-            .put(key()?, encode(&now)?, Precondition::Revision(revision))
-            .await
-        {
-            Ok(_) => return Ok(now),
-            Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
+        match proved::put(store, key()?, encode(&now)?, revision, proof).await {
+            Ok(()) => return Ok(now),
+            Err(PutError::Changed) => {}
+            Err(PutError::ProofMoved) => return Err(LevelError::ProofMoved),
+            Err(PutError::Store(e)) => return Err(e.into()),
         }
     }
     Err(LevelError::Contended)
