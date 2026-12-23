@@ -21,13 +21,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use torngat_api::tenancy::{
     Organization, OrganizationSpec, OrganizationStatus, Project, ProjectSpec, ProjectStatus,
-    State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, validate_organization_name,
+    State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, Unreadable,
+    validate_organization_name,
 };
 use torngat_api::{Name, Object, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
 use uuid::Uuid;
 
+use crate::auth::Authorized;
 use crate::crud::{
     CAS_RETRIES, Input, Kind, Params, Update, invalid, new_object, retry_wait, strict,
 };
@@ -83,7 +85,13 @@ fn state_segments<'a>(kind: &Kind, scope: &'a Scope) -> Vec<&'a str> {
     segs
 }
 
-fn state_key(of: &Scope) -> Result<Key, ApiError> {
+/// The key of the record of an organization or a project.
+pub(crate) fn record_key(of: &Scope) -> Result<Key, ApiError> {
+    let (kind, scope, n) = record_of(of)?;
+    kind.key(&scope, n)
+}
+
+pub(crate) fn state_key(of: &Scope) -> Result<Key, ApiError> {
     record_of(of)?;
     torngat_seam::tenancy_state_key(of).map_err(|e| ApiError::Internal(e.to_string()))
 }
@@ -95,12 +103,17 @@ pub(crate) fn unreadable(of: &str, why: impl std::fmt::Display) -> ApiError {
     ApiError::Unavailable
 }
 
-fn decode_state(of: &Scope, v: &Versioned) -> Result<StateKey, ApiError> {
+/// The state key of the organization or project `of`.
+pub(crate) fn read_state(of: &Scope, v: &Versioned) -> Result<StateKey, Unreadable> {
     let kind = match of {
         Scope::Project { .. } => TenancyKind::Project,
         _ => TenancyKind::Organization,
     };
-    StateKey::decode(kind, &v.value).map_err(|e| unreadable(&path(of), e))
+    StateKey::decode(kind, &v.value)
+}
+
+fn decode_state(of: &Scope, v: &Versioned) -> Result<StateKey, ApiError> {
+    read_state(of, v).map_err(|e| unreadable(&path(of), e))
 }
 
 /// The record of `of`. Why it does not decode is not said, as that may quote its texts.
@@ -137,17 +150,17 @@ impl Resolved {
     }
 }
 
-/// The organization or project `of`, to write in it or on it: refused when there is none
-/// (`NOT_FOUND`) and while it is being deleted (`FAILED_PRECONDITION`).
-pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiError> {
+/// The organization or project `of`, to write in it or on it, from its state key as read and its
+/// revision: refused when there is none (`NOT_FOUND`) and while it is being deleted
+/// (`FAILED_PRECONDITION`).
+pub(crate) fn resolved(of: &Scope, read: Option<(StateKey, u64)>) -> Result<Resolved, ApiError> {
     let missing = || ApiError::NotFound(path(of));
-    let v = st.seam.get(&state_key(of)?).await?.ok_or_else(missing)?;
-    let state = decode_state(of, &v)?;
+    let (state, revision) = read.ok_or_else(missing)?;
     match state.state {
         Life::Active => Ok(Resolved {
             of: of.clone(),
             uid: state.uid,
-            revision: v.revision,
+            revision,
             again: false,
         }),
         Life::Deleting(_) => Err(ApiError::FailedPrecondition(format!(
@@ -156,6 +169,14 @@ pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiEr
         ))),
         Life::Gone(_) => Err(missing()),
     }
+}
+
+/// [`resolved`], from a read now: for a write tried again, whose request's own read
+/// ([`crate::auth::Authorized::within`]) no longer holds.
+pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiError> {
+    let v = st.seam.get(&state_key(of)?).await?;
+    let read = v.map(|v| Ok::<_, ApiError>((decode_state(of, &v)?, v.revision)));
+    resolved(of, read.transpose()?)
 }
 
 /// The uid of the organization or project that has the name `of` now, also while it is being
@@ -679,14 +700,13 @@ pub async fn list_organizations(
 pub async fn update_organization(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
-    Path(org): Path<String>,
+    Extension(authorized): Extension<Authorized>,
     b: Body<Update<OrganizationSpec>>,
 ) -> Result<Json<Organization>, ApiError> {
-    let within = organization(&org)?;
     let upd = body(b)?;
     let check = async |_: Organization, new: OrganizationSpec| Ok(new.validate()?);
     in_own_task(async move {
-        let within = resolve(&st, &within).await?;
+        let within = authorized.within()?;
         update(&st, &by, within, upd, check).await
     })
     .await
@@ -702,6 +722,7 @@ pub struct CreateProjectQuery {
 pub async fn create_project(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<CreateProjectQuery>,
     b: Body<Input<ProjectSpec>>,
@@ -716,7 +737,7 @@ pub async fn create_project(
         ));
     }
     in_own_task(async move {
-        let within = resolve(&st, &Scope::Organization { org: org.clone() }).await?;
+        let within = authorized.within()?;
         create_project_in(&st, &by, within, (org, n), input).await
     })
     .await
@@ -777,10 +798,9 @@ pub async fn list_projects(
 pub async fn update_project(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
-    Path((org, p)): Path<(String, String)>,
+    Extension(authorized): Extension<Authorized>,
     b: Body<Update<ProjectSpec>>,
 ) -> Result<Json<Project>, ApiError> {
-    let of = project_scope(&org, &p)?;
     let upd = body(b)?;
     let check = async |old: Project, new: ProjectSpec| {
         new.validate()?;
@@ -793,7 +813,7 @@ pub async fn update_project(
         Ok(())
     };
     in_own_task(async move {
-        let within = resolve(&st, &of).await?;
+        let within = authorized.within()?;
         update(&st, &by, within, upd, check).await
     })
     .await

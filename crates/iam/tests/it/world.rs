@@ -166,6 +166,8 @@ impl World {
             },
             spec: RoleBindingSpec {
                 role: role(r),
+                role_owner: None,
+                role_uid: None,
                 principal: to,
             },
             status: Default::default(),
