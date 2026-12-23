@@ -1,4 +1,4 @@
-//! `GET /v1/platform/placement/...` (#145): the stored objects of every project, by where they are.
+//! `GET /v1/platform/placement/...` (#145): every project's objects, by where they are.
 #![allow(clippy::unwrap_used)]
 
 use axum::Router;
@@ -11,6 +11,9 @@ use torngat_apiserver::testing;
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+/// In every stored field that a customer writes and no placement shows.
+const CUSTOMER: &str = "marker-customer";
 
 struct Env {
     app: Router,
@@ -71,7 +74,8 @@ impl Env {
             // Of an earlier node of that name: on no node.
             ("beta/web", "a", "n1", "old"),
         ] {
-            let spec = json!({"vcpus": 1, "memory_mib": 64});
+            let spec = json!({"vcpus": 1, "memory_mib": 64, "user_data": CUSTOMER,
+                "ssh_keys": [CUSTOMER]});
             let status = json!({"phase": "running", "node": node,
                 "node_uid": node_uid(uid), "runtime": "qemu"});
             e.object("compute", "instances", at, name, spec, status)
@@ -90,7 +94,9 @@ impl Env {
         }
         for (at, node) in [("acme/web", "n1"), ("platform", "n2")] {
             let sum = json!({"sha256": "00".repeat(32)});
-            let spec = json!({"volume_type": "fast", "source": {"checksum": sum}});
+            let url = format!("https://images.example/?token={CUSTOMER}");
+            let spec = json!({"volume_type": "fast", "description": CUSTOMER,
+                "source": {"url": url, "checksum": sum}});
             let status = json!({"phase": "importing", "node": node, "node_uid": node_uid(node)});
             e.object("images", "images", at, "a", spec, status).await;
         }
@@ -113,7 +119,7 @@ impl Env {
         status: Value,
     ) {
         let (scope, mut segs) = match at.split_once('/') {
-            None => (json!({"kind": "platform"}), vec!["platform"]),
+            None => (json!({"kind": "platform"}), vec![]),
             Some((org, project)) => (
                 json!({"kind": "project", "org": org, "project": project}),
                 vec!["orgs", org, "projects", project],
@@ -121,7 +127,8 @@ impl Env {
         };
         segs.extend([kind, name]);
         let v = json!({
-            "metadata": {"name": name, "scope": scope, "uid": Uuid::now_v7(), "cell": "c0"},
+            "metadata": {"name": name, "scope": scope, "uid": Uuid::now_v7(), "cell": "c0",
+                "labels": {"a": CUSTOMER}},
             "spec": spec, "status": status,
         });
         self.put(keyspace, &segs, &v).await;
@@ -136,6 +143,8 @@ impl Env {
         let r = self.app.clone().oneshot(r).await.unwrap();
         let status = r.status().as_u16();
         let body = r.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains(CUSTOMER), "{uri}: {text}");
         (status, serde_json::from_slice(&body).unwrap())
     }
 
@@ -150,17 +159,16 @@ impl Env {
 
 fn names(v: &Value) -> Vec<String> {
     let one = |o: &Value| {
-        let (scope, name) = (&o["metadata"]["scope"], o["metadata"]["name"].as_str());
-        let at = match scope["org"].as_str() {
-            Some(org) => format!("{org}/{}", scope["project"].as_str().unwrap()),
-            None => "platform".to_owned(),
-        };
-        format!("{at}/{}", name.unwrap())
+        let name = o["name"].as_str().unwrap();
+        match o["organization"].as_str() {
+            Some(org) => format!("{org}/{}/{name}", o["project"].as_str().unwrap()),
+            None => format!("platform/{name}"),
+        }
     };
     v["items"].as_array().unwrap().iter().map(one).collect()
 }
 
-/// Every project's objects, whole, and each filter alone and with others. A name nobody has gives
+/// Every project's objects, and each filter alone and with others. A name nobody has gives
 /// an empty list; a filter that means nothing for the kind is refused, not passed over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn placement_filters() {
@@ -199,22 +207,21 @@ async fn placement_filters() {
         ("volumes?node=n2", &["acme/web/b"]),
         ("volumes?node=n2&pool=p1", &[]),
         ("volumes?node=n9", &[]),
-        ("images", &["acme/web/a", "platform/a"]),
+        ("images", &["platform/a", "acme/web/a"]),
         ("images?node=n2", &["platform/a"]),
     ] {
         assert_eq!(e.found(uri).await, want, "{uri}");
     }
     let (_, v) = e.get("instances?name=b").await;
     let one = &v["items"][0];
-    assert_eq!(one["status"]["node"], "n2");
-    assert_eq!(one["status"]["runtime"], "qemu");
-    assert_eq!(one["metadata"]["cell"], "c0");
-    assert!(one["metadata"]["etag"].is_string(), "{v}");
-    let uid = one["metadata"]["uid"].as_str().unwrap();
+    assert_eq!(one["node"], "n2");
+    assert_eq!(one["runtime"], "qemu");
+    assert_eq!(one["cell"], "c0");
+    let uid = one["uid"].as_str().unwrap();
     let by_uid = e.found(&format!("instances?uid={uid}")).await;
     assert_eq!(by_uid, ["acme/web/b"]);
     let (_, v) = e.get("volumes?name=b").await;
-    assert_eq!(v["items"][0]["status"]["granted_bytes"], 7);
+    assert_eq!(v["items"][0]["granted_bytes"], 7);
 
     for bad in [
         "instances?project=web",

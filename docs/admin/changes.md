@@ -66,8 +66,11 @@ of its reads, lists, creates and changes:
 | volume | `status.pool`, `status.granted_bytes`, `status.formatted`, `status.format_started`, `status.open`, `status.fill.volume`, `status.fill.size_bytes` |
 | image | `status.node`, `status.node_uid` |
 
-- Read them with the operator's new lists, `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, or
-  [`torngat placement`](cli.md#where-instances-volumes-and-images-are). They show every project.
+- The operator's new lists, `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, or
+  [`torngat placement`](cli.md#where-instances-volumes-and-images-are), show for every project the cell, the node, the
+  runtime, the pool, `granted_bytes`, `formatted` and `open`. The other fields of the table are shown nowhere any more.
+- `status.message` and the error of an operation are still shown as the platform wrote them, and can hold the words of a
+  node: a device, a path or the name of a pool.
 - `torngat instance list` has no `NODE` column any more: use `torngat placement instances`.
 - A script that reads one of these fields from a path under `/v1/orgs/` finds nothing there and gets no error: change it
   before the update. What a script sends does not change.

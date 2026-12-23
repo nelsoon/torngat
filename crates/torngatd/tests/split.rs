@@ -1491,9 +1491,9 @@ fn the_scheduling_program_killed_mid_burst_places_nothing_twice() {
         let placed = format!("/v1/platform/placement/instances?name=vm-{i}");
         let (_, vm) = n.call("GET", &placed, None);
         let vm = &vm["items"][0];
-        let uid = vm["metadata"]["uid"].as_str().unwrap();
+        let uid = vm["uid"].as_str().unwrap();
         let on = if one.contains(uid) { "w1" } else { "w2" };
-        assert_eq!(vm["status"]["node"], on, "{vm}");
+        assert_eq!(vm["node"], on, "{vm}");
     }
 
     // Killed between the steps of the deletes.

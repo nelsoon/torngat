@@ -59,12 +59,12 @@ fn path(
 /// Gives each volume, for the table, the node of its pool. One whose pool is gone gets none.
 fn add_nodes(volumes: &mut [Value], pools: &[Value]) {
     for v in volumes {
-        let pool = v.pointer("/status/pool/uid");
+        let pool = v.pointer("/pool/uid");
         let node = pools
             .iter()
             .find(|p| pool.is_some() && p.pointer("/metadata/uid") == pool)
             .and_then(|p| p.pointer("/spec/node"));
-        v["status"]["node"] = json!(node);
+        v["node"] = json!(node);
     }
 }
 
@@ -127,19 +127,16 @@ mod tests {
     #[test]
     fn a_volume_s_node_is_its_pool_s() {
         let pool = |uid: &str, node: &str| json!({"metadata": {"name": "p", "uid": uid}, "spec": {"node": node}});
-        let scope = json!({"kind": "project", "org": "acme", "project": "web"});
         let volume = |pool: Value| {
-            json!({
-                "metadata": {"name": "v", "scope": scope},
-                "status": {"phase": "ready", "pool": pool, "formatted": true},
-            })
+            json!({"organization": "acme", "project": "web", "name": "v", "phase": "ready",
+                "pool": pool, "formatted": true})
         };
         let mut volumes = [
             volume(json!({"name": "p", "uid": "u2"})),
             volume(json!({"name": "p", "uid": "u3"})),
             volume(Value::Null),
         ];
-        volumes[2]["metadata"]["scope"] = json!({"kind": "platform"});
+        volumes[2]["project"] = Value::Null;
         add_nodes(&mut volumes, &[pool("u1", "n1"), pool("u2", "n2")]);
         assert_eq!(
             output::render(&output::PLACED_VOLUMES, &volumes),

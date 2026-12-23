@@ -550,11 +550,16 @@ storage pool. `placement` shows it, for every project and the platform, or for t
 
 - `--node` shows only what is on that node, and `--pool` only the volumes of that storage pool. A volume is on the node of
   its pool. A name that does not exist gives an empty list. What was on an earlier node of the same name, since removed,
-  is not on this one: it is in the list without `--node` only.
-- `-o json` prints each object with every field, among them `status.node`, and for a volume `status.pool`,
-  `status.formatted` and `status.open` (its node has it open).
+  is not on this one: it is in the list without `--node` only. If the node is removed while the list is being read, the
+  list ends early.
+- `-o json` prints for each object its `kind`, `organization`, `project`, `name`, `uid`, `generation`, `cell` and
+  `phase`; for an instance or an image `node` and `node_uid`; for an instance `runtime`; for a volume `pool`,
+  `granted_bytes`, `formatted`, `open` (its node has it open) and `attached_to`; for a volume or an image `size_bytes`.
+  What a customer wrote is not there but for the names: no user data, SSH keys, labels, descriptions or image URLs.
+- Only the platform's administrator reads it (`platform.admin`), not its viewer.
 - The API: `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, with `org`, `project` (with its `org`),
-  `name`, `uid`, `node`, `pool` (volumes only), `page_size` and `page_token` in the query.
+  `name`, `uid`, `node`, `pool` (volumes only), `page_size` and `page_token` in the query. A page can hold fewer than
+  `page_size`, or none, and still not be the last: read on until an answer has no `next_page_token`.
 
 ## Images
 

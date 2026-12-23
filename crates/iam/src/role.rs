@@ -154,10 +154,11 @@ fn predefined_roles() -> [Role; 6] {
         P::PlatformProviderNetworksGet,
         P::PlatformImagesList,
         P::PlatformImagesGet,
-        P::PlatformPlacementList,
     ];
     let platform_admin_adds = [
         P::PlatformOrganizationsCreate,
+        // Not the viewer's (owner's decision Q652 a): it names every project's objects.
+        P::PlatformPlacementList,
         P::PlatformNodesUpdate,
         P::PlatformNodesDelete,
         P::PlatformNodesCreateRenewalToken,

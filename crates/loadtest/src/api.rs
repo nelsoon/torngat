@@ -421,7 +421,7 @@ impl Api {
             .all::<Item>(&list)
             .await?
             .into_iter()
-            .map(|i| (i.metadata.uid, (i.status.node, i.metadata.generation)))
+            .map(|i| (i.uid, (i.node, i.generation)))
             .collect();
         self.stats.time("api.list_all", started.elapsed());
         Ok(view)
@@ -478,19 +478,8 @@ struct Page<T> {
 
 #[derive(Deserialize)]
 struct Item {
-    metadata: Meta,
-    #[serde(default)]
-    status: Status,
-}
-
-#[derive(Deserialize)]
-struct Meta {
     uid: Uuid,
     generation: u64,
-}
-
-#[derive(Deserialize, Default)]
-struct Status {
     node: Option<String>,
 }
 

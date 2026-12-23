@@ -81,7 +81,7 @@ async fn delete(
     scope: Scope,
     image: &str,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(), ApiError> {
     let n = name("image", image)?;
     let cur = IMAGES.find_for_delete(st, &scope, &n, query(q)?).await?;
     let rev = cur.revision;
@@ -146,7 +146,8 @@ pub async fn delete_platform_image(
     Path(image): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    delete(&st, Scope::Platform, &image, q).await
+    delete(&st, Scope::Platform, &image, q).await?;
+    Ok(Json(serde_json::json!({})))
 }
 
 // ---------- project ----------
@@ -190,8 +191,8 @@ pub async fn delete_image(
     Path((org, project, image)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
 ) -> Result<Show<Empty>, ApiError> {
-    let deleted = delete(&st, project_scope(&org, &project)?, &image, q).await;
-    deleted.map(|_| Show(Empty {}))
+    delete(&st, project_scope(&org, &project)?, &image, q).await?;
+    Ok(Show(Empty {}))
 }
 
 // ---------- uploads ----------

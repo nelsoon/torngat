@@ -246,10 +246,12 @@ async fn an_organization_s_create_is_repeated_safely() {
     let changed = json!({"spec": {"display_name": "Acme"}});
     let changed = e.ok("PATCH", ACME, Some(changed)).await;
     // Compared with what was asked, not with the organization as it is now.
-    let shown = e.get(&format!("{ORGS}/acme")).await;
-    assert_eq!(shown["metadata"]["etag"], changed["metadata"]["etag"]);
-    assert_eq!(shown["spec"], changed["spec"]);
+    let mut shown = e.get(&format!("{ORGS}/acme")).await;
     assert_eq!(create(empty()).await, shown);
+    // The answer to the organization's own is the operator's without the cell.
+    let cell = shown["metadata"].as_object_mut().unwrap().remove("cell");
+    assert_eq!(cell, Some(json!("c0")));
+    assert_eq!(shown, changed);
     let before = e.stored().await;
     let mut taken = Vec::new();
     for (org, body) in [

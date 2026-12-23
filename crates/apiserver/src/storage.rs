@@ -178,7 +178,10 @@ pub async fn delete_pool(
     }
     // The controller removes it, once its node removed its mark and nothing uses it: a type may
     // have been given it meanwhile.
-    POOLS.delete_later(&st, &Scope::Platform, &n, rev, p).await
+    POOLS
+        .delete_later(&st, &Scope::Platform, &n, rev, p)
+        .await?;
+    Ok(Json(serde_json::json!({})))
 }
 
 // ---------- volume types ----------
@@ -263,7 +266,10 @@ pub async fn delete_type(
             "{n} is used by images"
         )));
     }
-    TYPES.delete(&st, &Scope::Platform, &n, cur.revision).await
+    TYPES
+        .delete(&st, &Scope::Platform, &n, cur.revision)
+        .await?;
+    Ok(Json(serde_json::json!({})))
 }
 
 // ---------- volumes ----------
@@ -551,10 +557,10 @@ pub async fn delete_volume(
     if v.status.pool.is_some() {
         // Its blocks, then its reservation, are released first.
         v.status.phase = VolumePhase::Deleting;
-        let marked = VOLUMES.delete_later(&st, &scope, &n, rev, v).await;
-        return marked.map(|_| Show(Empty {}));
+        VOLUMES.delete_later(&st, &scope, &n, rev, v).await?;
+        return Ok(Show(Empty {}));
     }
     // A pool chosen after this read changes the revision, so the delete fails.
-    let deleted = VOLUMES.delete(&st, &scope, &n, rev).await;
-    deleted.map(|_| Show(Empty {}))
+    VOLUMES.delete(&st, &scope, &n, rev).await?;
+    Ok(Show(Empty {}))
 }

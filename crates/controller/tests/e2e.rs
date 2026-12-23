@@ -341,8 +341,8 @@ async fn placed_on(api: &axum::Router, name: &str) -> Value {
     let (s, v) = call(api, "GET", "/v1/platform/placement/instances", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
-    assert_eq!(v["items"][0]["metadata"]["name"], name, "{v}");
-    v["items"][0]["status"]["node"].clone()
+    assert_eq!(v["items"][0]["name"], name, "{v}");
+    v["items"][0]["node"].clone()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

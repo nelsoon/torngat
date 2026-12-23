@@ -260,12 +260,17 @@ pub struct Route {
     pub path: &'static str,
     pub group: Group,
     pub access: Access,
-    /// Of its handler: the platform's routes alone may answer a stored object
+    /// Of its handler: only a route under a permission on the platform may answer a stored object
     /// (`a_tenant_route_never_answers_a_stored_object`).
     pub answer: Answer,
 }
 
 impl Route {
+    /// Whether it asks for a permission on the platform, which no role of a tenant holds.
+    pub fn needs_the_platform(&self) -> bool {
+        matches!(self.access, Access::Needs(n) if n.scope == ScopeFrom::Platform)
+    }
+
     /// Who may call it: a project's routes take a tenant's token too (from R3), every other (an
     /// organization's and a folder's too, for now) the administrator's key only.
     pub fn credential(&self) -> Credential {
@@ -1503,14 +1508,14 @@ mod tests {
     }
 
     /// #145: what a tenant reads is a type `api/` lets a tenant read, or a guest's console. A stored
-    /// object, or a type that says nothing of what it holds, is answered under `/v1/platform/` only,
-    /// and by the version, which has no stored object behind it.
+    /// object, or a type that says nothing of what it holds, is answered only under a permission on
+    /// the platform, whatever its path, and by the version, which has no stored object behind it.
     #[test]
     fn a_tenant_route_never_answers_a_stored_object() {
         let table = table();
         let of = |answer| {
             let routes = table.routes().iter().filter(move |r| r.answer == answer);
-            let tenants = routes.filter(|r| !r.path.starts_with("/v1/platform/"));
+            let tenants = routes.filter(|r| !r.needs_the_platform());
             tenants.map(|r| (r.verb, r.path)).collect::<Vec<_>>()
         };
         assert_eq!(of(Answer::Whole), [(Verb::Get, "/v1/version")]);
@@ -1931,9 +1936,9 @@ DELETE /v1/platform/images/{image}: platform.admin
 GET /v1/platform/images/{image}/upload: platform.admin
 PUT /v1/platform/images/{image}/upload/parts/{part}: platform.admin
 POST /v1/platform/images/{image}/upload:finish: platform.admin
-GET /v1/platform/placement/instances: platform.viewer, platform.admin
-GET /v1/platform/placement/volumes: platform.viewer, platform.admin
-GET /v1/platform/placement/images: platform.viewer, platform.admin
+GET /v1/platform/placement/instances: platform.admin
+GET /v1/platform/placement/volumes: platform.admin
+GET /v1/platform/placement/images: platform.admin
 ";
         let mut found = Vec::new();
         for r in table().routes() {
@@ -1957,7 +1962,8 @@ GET /v1/platform/placement/images: platform.viewer, platform.admin
     }
 
     /// `platform.viewer` holds what lists or gets on the platform outside the security settings,
-    /// keys and tokens and the backup: all of it, and nothing else.
+    /// keys and tokens and the backup: all of it, and nothing else, but for where the projects'
+    /// objects are (owner's decision Q652 a).
     #[test]
     fn the_platform_viewer_rule_holds_both_ways() {
         let catalogue = Catalogue::predefined();
@@ -1970,7 +1976,8 @@ GET /v1/platform/placement/images: platform.viewer, platform.admin
             };
             let name = needs.permission.name();
             let reads = name.ends_with(".get") || name.ends_with(".list");
-            let guarded = matches!(r.group, Group::Security | Group::Backup);
+            let guarded = matches!(r.group, Group::Security | Group::Backup)
+                || needs.permission == Permission::PlatformPlacementList;
             if needs.scope == ScopeFrom::Platform && reads && !guarded {
                 by_rule.insert(needs.permission);
             }

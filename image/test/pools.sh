@@ -50,7 +50,7 @@ vm() { call GET "$base/instances/vm"; }
 # Whether the node has it open: the operator's list says it, the project's own answer does not.
 opened() {
   [ "$(call GET "/v1/platform/placement/volumes?org=acme&project=web&name=vm-boot" 2>/dev/null |
-    jq -r '.items[0].status.open')" = true ]
+    jq -r '.items[0].open')" = true ]
 }
 for _ in $(seq 120); do opened && break; sleep 1; done
 opened || {

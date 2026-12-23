@@ -801,9 +801,9 @@ pub const INSTANCES: Columns = Columns {
 
 /// The project of an object, as `--project` takes it, or `platform`.
 fn project(v: &Value) -> String {
-    match field(v, "/metadata/scope/project") {
+    match field(v, "/project") {
         none if none == "-" => "platform".into(),
-        project => format!("{}/{project}", field(v, "/metadata/scope/org")),
+        project => format!("{}/{project}", field(v, "/organization")),
     }
 }
 
@@ -813,24 +813,24 @@ pub const PLACED: Columns = Columns {
     row: |v| {
         vec![
             project(v),
-            field(v, "/metadata/name"),
-            field(v, "/status/phase"),
-            field(v, "/status/node"),
+            field(v, "/name"),
+            field(v, "/phase"),
+            field(v, "/node"),
         ]
     },
 };
 
-/// Volumes of every project, each given its pool's node as `status.node`.
+/// Volumes of every project, each given its pool's node as `node`.
 pub const PLACED_VOLUMES: Columns = Columns {
     headers: &["PROJECT", "NAME", "PHASE", "POOL", "NODE", "FORMATTED"],
     row: |v| {
         vec![
             project(v),
-            field(v, "/metadata/name"),
-            field(v, "/status/phase"),
-            field(v, "/status/pool/name"),
-            field(v, "/status/node"),
-            yes_no(v.pointer("/status/formatted") == Some(&Value::Bool(true))),
+            field(v, "/name"),
+            field(v, "/phase"),
+            field(v, "/pool/name"),
+            field(v, "/node"),
+            yes_no(v["formatted"] == true),
         ]
     },
 };

@@ -682,7 +682,7 @@ async fn create_get_update_delete() {
         "00000000-0000-0000-0000-000000000001"
     );
     assert_eq!(vm["metadata"]["generation"], 1);
-    assert_eq!(placed(&e, "instances").await["metadata"]["cell"], "c0");
+    assert_eq!(placed(&e, "instances").await["cell"], "c0");
     let etag = vm["metadata"]["etag"].as_str().unwrap().to_owned();
 
     // Duplicate create.
@@ -1147,8 +1147,8 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     assert!(vm["metadata"]["delete_time"].is_string(), "{vm}");
     assert_eq!(vm["metadata"]["generation"], 2);
     let there = placed(&e, "instances").await;
-    assert_eq!(there["status"]["node"], "n1");
-    assert_eq!(there["status"]["phase"], "deleting");
+    assert_eq!(there["node"], "n1");
+    assert_eq!(there["phase"], "deleting");
     assert_eq!(vm["status"]["pending_operation"], op["id"]);
     assert_eq!(vm["metadata"]["uid"], before["metadata"]["uid"]);
     let (_, list) = call(&e.app, "GET", BASE, None, true).await;
@@ -3668,7 +3668,7 @@ async fn volumes() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["phase"], "pending");
     assert_eq!(v["metadata"]["name"], "v1");
-    assert_eq!(placed(&e, "volumes").await["status"].get("pool"), None);
+    assert_eq!(placed(&e, "volumes").await.get("pool"), None);
     for bad in [
         json!({"volume_type": "nope", "size_gib": 10}),
         json!({"volume_type": "fast", "size_gib": 0}),
@@ -4691,9 +4691,9 @@ async fn the_api_strips_a_node_uid_a_client_sends() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let v = placed(&e, "instances").await;
-    assert_eq!(v["metadata"]["name"], "vm-1");
-    assert!(v["status"].get("node_uid").is_none(), "{v}");
-    assert!(v["status"].get("node").is_none(), "{v}");
+    assert_eq!(v["name"], "vm-1");
+    assert!(v.get("node_uid").is_none(), "{v}");
+    assert!(v.get("node").is_none(), "{v}");
     e.store.shutdown().await.unwrap();
 }
 
@@ -7593,7 +7593,7 @@ async fn boot_checks_are_shown_to_administrators_only() {
     assert_eq!(vm["metadata"]["name"], "vm-1");
     assert!(vm["status"].get("node").is_none(), "{vm}");
     let there = placed(&e, "instances").await;
-    assert_eq!(there["status"]["node"], "n1", "{there}");
+    assert_eq!(there["node"], "n1", "{there}");
     for v in [vm, there] {
         let text = v.to_string();
         assert!(

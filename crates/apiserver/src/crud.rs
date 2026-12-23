@@ -485,7 +485,7 @@ impl Kind {
         n: &Name,
         revision: u64,
         mut obj: Object<S, So>,
-    ) -> Result<Json<serde_json::Value>, ApiError>
+    ) -> Result<(), ApiError>
     where
         S: Serialize,
         So: Serialize,
@@ -501,7 +501,7 @@ impl Kind {
                 )
                 .await?;
         }
-        Ok(Json(serde_json::json!({})))
+        Ok(())
     }
 
     /// Deletes the object unless it changed since `revision`.
@@ -511,7 +511,7 @@ impl Kind {
         scope: &Scope,
         n: &Name,
         revision: u64,
-    ) -> Result<Json<serde_json::Value>, ApiError> {
+    ) -> Result<(), ApiError> {
         st.seam
             .delete(self.key(scope, n)?, Precondition::Revision(revision))
             .await
@@ -521,7 +521,7 @@ impl Kind {
                 }
                 e => e.into(),
             })?;
-        Ok(Json(serde_json::json!({})))
+        Ok(())
     }
 }
 

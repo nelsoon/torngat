@@ -564,9 +564,8 @@ async fn no_tenant_route_shows_an_operator_field() {
     let e = Env::new().await;
     let names = BTreeMap::from(NAMES);
     let table = table();
-    // What `a_tenant_route_never_answers_a_stored_object` lets answer anything: the platform's
-    // routes and the version.
-    let platform = |r: &&Route| r.path.starts_with("/v1/platform/") || r.path == "/v1/version";
+    // What `a_tenant_route_never_answers_a_stored_object` lets answer anything.
+    let platform = |r: &&Route| r.needs_the_platform() || r.path == "/v1/version";
     let mut walked = 0;
     for route in table.routes().iter().filter(|r| !platform(r)) {
         let what = format!("{:?} {}", route.verb, route.path);

@@ -188,7 +188,8 @@ pub async fn delete_host_network(
         .await?;
     HOST_NETWORKS
         .delete(&st, &Scope::Platform, &n, cur.revision)
-        .await
+        .await?;
+    Ok(Json(serde_json::json!({})))
 }
 
 // ---------- provider networks ----------
@@ -479,8 +480,8 @@ pub async fn delete_network(
             "{n} is used by instances"
         )));
     }
-    let deleted = NETWORKS.delete(&st, &scope, &n, rev).await;
-    deleted.map(|_| Show(Empty {}))
+    NETWORKS.delete(&st, &scope, &n, rev).await?;
+    Ok(Show(Empty {}))
 }
 
 #[cfg(all(test, feature = "test-util"))]

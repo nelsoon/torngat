@@ -60,8 +60,8 @@ Today every read is current, so it is always met. After your operator recovered 
 of its controllers, an `etag` from before is still accepted, though the change it names may have been lost: read
 the object again.
 
-An answer does not say on which node of the platform an instance, a volume or an image is: only the operator can read
-that.
+No field of an answer says on which node of the platform an instance, a volume or an image is: only the operator can
+read that. The text of a `status.message` or of an operation's error can still name a part of the platform.
 
 ## Projects
 
@@ -97,8 +97,9 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
   `running`, `stopping`, `stopped`, `failed` or `deleting` (see [Deleting an instance](#deleting-an-instance)).
 - Organization, project and instance names: lowercase letters, digits and `-`, starting with a letter, at
   most 63 characters.
-- `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused: someone
-  else changed it. A `PATCH` without an `etag` applies to the object as it is when the request is handled,
+- `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused (`409`): someone
+  else changed it, or the platform did (its `status`).
+  A `PATCH` without an `etag` applies to the object as it is when the request is handled,
   whatever changed since you last read it. While the request is handled, the platform updating `status`
   does not refuse it (it tries again, a few times); it is refused with `409 ABORTED` if someone else
   changes `spec` or `labels` during the request, or if `status` keeps changing through every try. Send
