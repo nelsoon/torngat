@@ -8347,7 +8347,10 @@ async fn a_node_update_made_again_keeps_nothing_of_its_first_try() {
     });
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["metadata"]["labels"], json!({"a": "b"}), "{v}");
-    assert_eq!(v["status"]["role_removals"][0]["number"], 1, "{v}");
+    assert_eq!(
+        v["status"]["role_removals"][0]["compute"]["number"], 1,
+        "{v}"
+    );
     let text = logs.text();
     assert_eq!(text.matches("roles changed").count(), 1, "{text}");
     e.store.shutdown().await.unwrap();
