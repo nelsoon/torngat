@@ -723,6 +723,7 @@ mod tests {
             roles: ["editor", "admin"]
                 .map(|r| RoleName::new(r).unwrap())
                 .into(),
+            custom_roles: Vec::new(),
             decided_by: Vec::new(),
         };
         assert_eq!(

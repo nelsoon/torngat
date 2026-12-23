@@ -520,6 +520,8 @@ mod tests {
             },
             spec: RoleBindingSpec {
                 role: RoleName::new("platform.admin").unwrap(),
+                role_owner: None,
+                role_uid: None,
                 principal: torngat_api::iam::Principal {
                     kind: PrincipalKind::User,
                     provider: Name::new("operators").unwrap(),
