@@ -305,8 +305,10 @@ impl AccountOwner {
     /// Whether an account of this owner can be granted a role on `node`: the one place that says
     /// so, for a request and for a decision alike.
     ///
-    /// To let a project's account in elsewhere takes more than this check: a decision there must
-    /// also read whether that project is still the same one.
+    /// To let a project's account in elsewhere in its organization (Q677 b) takes more than this
+    /// check: a decision there must also load, and a write prove, the state key of the account's
+    /// own project; the organization's switch comes in as an argument; and a grant that is only
+    /// switched off is not logged as a damaged one.
     pub fn check_on(&self, node: &Node) -> Result<(), RoleBindingError> {
         let own = self.node();
         if own.org() != node.org() {
