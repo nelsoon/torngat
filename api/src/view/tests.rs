@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -298,7 +299,10 @@ enum Named {
     ByTheServer,
 }
 
-/// Every field of what a project holds that names another object. None is ever looked up in another
+/// Every field of the spec and the status of what a project holds that names another object. (Of its
+/// metadata, `scope` says where it is itself, and labels are the customer's words.) This is what was
+/// decided of each field, for whoever adds one: that the code does so is held by the tests of the
+/// lookups (docs/SECURITY-NOTES.md, **compute**). None is ever looked up in another
 /// project: that would be a way in for whoever may write the one and not read the other. A project's
 /// role reaches the project, and what an instance names goes with it unasked.
 fn named(kind: &str) -> Vec<(&'static str, Named)> {
@@ -395,7 +399,7 @@ fn names_nothing(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// Every kind of object there is: what a project holds, and the rest. A new one is in neither list, so
+/// Every kind of object there is: what a project holds, and the rest. A new one is in no list, so
 /// this fails until somebody says which it is.
 #[test]
 fn every_field_that_names_an_object_says_where_it_is_looked_up() {
@@ -415,11 +419,12 @@ fn every_field_that_names_an_object_says_where_it_is_looked_up() {
         "ProviderNetwork",
         "StoragePool",
         "VolumeType",
-        // Types alone: neither is stored, and no route takes one.
-        "NetworkInterface",
-        "ResourceClaim",
     ];
-    let mut kinds: BTreeSet<String> = others.map(str::to_owned).into();
+    // Neither stored nor served: nothing outside this crate has them.
+    let types_alone = ["NetworkInterface", "ResourceClaim"];
+    let mut kinds: BTreeSet<String> = (others.iter().chain(&types_alone))
+        .map(|k| (*k).to_owned())
+        .collect();
     for (kind, stored) in of_projects {
         kinds.insert(kind.to_owned());
         let named = named(kind);
@@ -438,20 +443,87 @@ fn every_field_that_names_an_object_says_where_it_is_looked_up() {
         assert_eq!(stored, once, "{kind}: stored, against what is said here");
     }
 
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = BTreeSet::new();
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for file in std::fs::read_dir(src).unwrap() {
-        let path = file.unwrap().path();
-        if path.is_dir() {
-            continue;
+    for (path, text) in sources(&here.join("src")) {
+        // This file writes the pattern that is looked for.
+        if !path.ends_with("view/tests.rs") {
+            found.extend(kinds_in(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display())));
         }
-        let text = std::fs::read_to_string(path).unwrap();
-        let types = text.lines().filter_map(|l| l.strip_prefix("pub type "));
-        found.extend(types.filter_map(|t| Some(t.split_once(" = Object<")?.0.to_owned())));
     }
     assert_eq!(found, kinds);
+
+    let elsewhere = sources(&here.join("../crates"));
+    assert!(elsewhere.len() > 100, "the other crates are read");
+    for (path, text) in elsewhere {
+        for kind in types_alone {
+            assert!(
+                !text.contains(kind),
+                "{} uses {kind}: say of its fields what they name",
+                path.display()
+            );
+        }
+    }
 }
 
+/// The names of the kinds that `text`, of Rust, defines: `type X = Object<..>;`. An error for an
+/// object with a spec of its own that has no such name.
+fn kinds_in(text: &str) -> Result<Vec<String>, String> {
+    let code = text.lines().map(|l| l.split("//").next().unwrap_or(l));
+    let words: Vec<&str> = code.flat_map(str::split_whitespace).collect();
+    let code = words.join(" ").replace("Object <", "Object<");
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("Object<") {
+        let (before, args) = (&code[..at], &code[at + "Object<".len()..]);
+        // The type itself, and what is written for all of them: `Object<S, St>`.
+        if args.trim_start().starts_with("S,") {
+            continue;
+        }
+        // Without the path the type is written with.
+        let before = before.trim_end_matches(|c: char| c.is_alphanumeric() || "_:".contains(c));
+        let name = (before.trim_end().strip_suffix('=')).and_then(|b| b.rsplit_once("type "));
+        match name {
+            Some((_, name)) if name.trim().chars().all(char::is_alphanumeric) => {
+                out.push(name.trim().to_owned());
+            }
+            _ => return Err(format!("an object without a name: Object<{args:.60}")),
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn a_kind_is_found_however_it_is_written() {
+    for text in [
+        "pub type Disk = Object<DiskSpec, DiskStatus>;",
+        "pub(crate) type Disk =\n    Object<\n        DiskSpec,\n    >;",
+        "pub type Disk = crate::Object<DiskSpec>;",
+    ] {
+        assert_eq!(kinds_in(text), Ok(vec!["Disk".to_owned()]), "{text}");
+    }
+    for text in [
+        "impl<S, St> From<Object<S, St>> for V {}",
+        "// an Object<DiskSpec>",
+    ] {
+        assert_eq!(kinds_in(text), Ok(vec![]), "{text}");
+    }
+    assert!(kinds_in("pub struct Made { disk: Object<DiskSpec> }").is_err());
+}
+
+/// Every Rust file under `dir`, with its text.
+fn sources(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(sources(&path));
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            out.push((path, text));
+        }
+    }
+    out
+}
 /// The [`paths`] of the spec and the status of these.
 fn stored_paths(objects: &[impl Serialize]) -> BTreeSet<String> {
     let all = objects.iter().flat_map(|o| paths(&to_json(o)));

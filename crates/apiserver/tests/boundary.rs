@@ -259,6 +259,11 @@ fn forge(mut body: Value) -> Value {
         "granted_bytes": 99, "formatted": true, "format_started": true, "capacity_bytes": 99,
         "allocations": {"10.0.0.9": FORGED_ID}, "agent_version": "forged",
         "keys_generation": 99, "keys_time": FORGED_TIME,
+        "interfaces": [{"network": "forged", "network_uid": FORGED_ID, "ip": "10.0.0.9",
+                        "mac": "02:00:00:00:00:09"}],
+        "owner": {"instance": FORGED_ID, "delete_with_it": true}, "attached_to": FORGED_ID,
+        "fill": {"image": FORGED_ID, "volume": FORGED_ID, "size_bytes": 99},
+        "pool": {"name": "forged", "uid": FORGED_ID},
     });
     for k in [
         "uid",

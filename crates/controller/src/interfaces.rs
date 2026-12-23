@@ -1458,6 +1458,10 @@ mod tests {
         interfaces_once(ctl.sched()).await.unwrap();
         let b = instance_of(&store, "b").await;
         assert_eq!(b.status.message.as_deref(), Some("there is no network lan"));
+        let key = keys::network(&other, &n("lan")).unwrap();
+        let theirs = store.get(&key).await.unwrap().unwrap();
+        let theirs: Value = serde_json::from_slice(&theirs.value).unwrap();
+        assert_eq!(theirs, lan, "no address given on the other project's");
         store.shutdown().await.unwrap();
     }
 
