@@ -577,7 +577,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         removals, settings, volume_types,
     };
     use crate::{
-        catalog, console, identity_providers, images, networks, role_bindings, roles, storage,
+        console, custom_roles, identity_providers, images, networks, role_bindings, roles, storage,
         tenancy,
     };
     use Group::*;
@@ -586,6 +586,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     let (platform, project, operation) = (Access::platform, Access::project, Access::operation);
     let organization = Access::organization;
     let signed_in = Access::SignedIn { scope: None };
+    let of_organization = Access::SignedIn {
+        scope: Some(ScopeFrom::Organization),
+    };
     // The methods that share `POST {node}:<method>`: one the handler does not know is `404`.
     let node_methods = platform(PlatformNodesCreateRenewalToken).with_methods(&[
         (removals::WITHDRAW, PlatformNodesWithdrawForce),
@@ -626,6 +629,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATION_BINDING: &str = "/v1/orgs/{org}/roleBindings/{binding}";
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
+    const CUSTOM_ROLES: &str = "/v1/orgs/{org}/roles";
+    const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
     const ORGANIZATION_POLICY: &str = "/v1/orgs/{org}/policy";
     const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
@@ -1386,6 +1391,41 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        CUSTOM_ROLES,
+        Reads,
+        of_organization,
+        custom_roles::list_custom_roles,
+    )
+    .add(
+        Post,
+        CUSTOM_ROLES,
+        Writes,
+        organization(IamRolesCreate),
+        custom_roles::create_custom_role,
+    )
+    .add(
+        Get,
+        CUSTOM_ROLE,
+        Reads,
+        of_organization,
+        custom_roles::get_custom_role,
+    )
+    .add(
+        Patch,
+        CUSTOM_ROLE,
+        Writes,
+        organization(IamRolesUpdate),
+        custom_roles::update_custom_role,
+    )
+    .add(
+        Delete,
+        CUSTOM_ROLE,
+        Writes,
+        organization(IamRolesDelete),
+        custom_roles::delete_custom_role,
+    )
+    .add(
+        Get,
         ORGANIZATION_POLICY,
         Reads,
         organization(IamPolicyGet),
@@ -1785,10 +1825,11 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
-                || r.path.starts_with("/v1/orgs/{org}/catalog/")
+                || r.path == "/v1/orgs/{org}/roles"
+                || r.path == "/v1/orgs/{org}/roles/{role}"
             {
                 // The organization itself, the collection of its projects, its identity providers,
-                // the role bindings on it, the catalog as it is read in it.
+                // its own roles, the role bindings on it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -1816,7 +1857,17 @@ mod tests {
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
         // What every platform has, the same for everyone.
-        assert_eq!(signed_in, [("/v1/roles", None), ("/v1/roles/{role}", None)]);
+        // And an organization's own, the same for everyone there.
+        let there = Some(ScopeFrom::Organization);
+        assert_eq!(
+            signed_in,
+            [
+                ("/v1/roles", None),
+                ("/v1/roles/{role}", None),
+                ("/v1/orgs/{org}/roles", there),
+                ("/v1/orgs/{org}/roles/{role}", there),
+            ]
+        );
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
         // its own.
         let after_the_body = [
@@ -1938,6 +1989,8 @@ mod tests {
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/roleBindings
 /v1/orgs/{org}/roleBindings/{binding}
+/v1/orgs/{org}/roles
+/v1/orgs/{org}/roles/{role}
 /v1/roles
 /v1/roles/{role}
 /v1/version
@@ -2144,6 +2197,11 @@ POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.providers.update
 DELETE /v1/orgs/{org}/identityProviders/{provider} iam.providers.delete
 GET /v1/orgs/{org}/policy iam.policy.get
 GET /v1/orgs/{org}/projects/{project}/policy iam.policy.get
+GET /v1/orgs/{org}/roles signed-in
+POST /v1/orgs/{org}/roles iam.roles.create
+GET /v1/orgs/{org}/roles/{role} signed-in
+PATCH /v1/orgs/{org}/roles/{role} iam.roles.update
+DELETE /v1/orgs/{org}/roles/{role} iam.roles.delete
 GET /v1/orgs/{org}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/roleBindings/{binding} iam.roleBindings.get
@@ -2381,6 +2439,11 @@ POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
 GET /v1/orgs/{org}/policy: admin, auditor
 GET /v1/orgs/{org}/projects/{project}/policy: admin, auditor
+GET /v1/orgs/{org}/roles: who belongs
+POST /v1/orgs/{org}/roles: admin
+GET /v1/orgs/{org}/roles/{role}: who belongs
+PATCH /v1/orgs/{org}/roles/{role}: admin
+DELETE /v1/orgs/{org}/roles/{role}: admin
 GET /v1/orgs/{org}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/roleBindings: admin
 GET /v1/orgs/{org}/roleBindings/{binding}: admin, auditor

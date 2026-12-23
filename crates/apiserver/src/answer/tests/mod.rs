@@ -20,7 +20,7 @@ use torngat_api::storage::{Volume, VolumeType};
 use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
-use torngat_iam::{BindingRecord, Format};
+use torngat_iam::{BindingRecord, Format, StoredRole};
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -240,6 +240,24 @@ impl Stored {
         for (name, value) in each(&self.providers) {
             put("iam", &["orgs", "acme", "providers", &name], value);
         }
+        // An own role under a predefined one's name, with a permission that is set aside.
+        let time = samples::role_binding().metadata.create_time.unwrap();
+        let role = StoredRole {
+            v: Format,
+            uid: Uuid::from_u128(13),
+            name: RoleName::new("viewer").unwrap(),
+            title: "Viewer".to_owned(),
+            description: "Reads networks".to_owned(),
+            permissions: ["network.networks.get", "later.things.get"]
+                .map(str::to_owned)
+                .into(),
+            create_time: time,
+            created_by: MARKERS[0].to_owned(),
+            update_time: time,
+            updated_by: MARKERS[0].to_owned(),
+        };
+        let role = role.encode().unwrap().unwrap();
+        put("iam", &["orgs", "acme", "roles", "viewer"], role);
         let acme = Node::Organization {
             org: Name::new("acme").unwrap(),
         };
@@ -502,25 +520,32 @@ fn row(route: &Route) -> Option<Row> {
         return alike(route.verb, single, shown, &whole.providers, new);
     }
 
-    // An item, alone or in a list that says nothing of the other.
-    let item = |shown| {
-        let query = if single { "" } else { "page_size=1" };
-        Row::new(
-            &[samples::CATALOG_META_SHOWN, shown],
-            ask(live(), query, ""),
-        )
-    };
-    match route.path {
-        "/v1/orgs/{org}/catalog/images" | "/v1/orgs/{org}/catalog/images/{image}" => {
-            return Some(item(samples::CATALOG_IMAGE_SHOWN).of(&whole.platform_images));
-        }
-        "/v1/orgs/{org}/catalog/volumeTypes" | "/v1/orgs/{org}/catalog/volumeTypes/{type}" => {
-            return Some(item(samples::CATALOG_VOLUME_TYPE_SHOWN).of(&whole.volume_types));
-        }
-        "/v1/orgs/{org}/catalog/networks" | "/v1/orgs/{org}/catalog/networks/{network}" => {
-            return Some(item(samples::CATALOG_NETWORK_SHOWN).of(&whole.provider_networks));
-        }
-        _ => {}
+    if route.path.starts_with("/v1/orgs/{org}/roles") {
+        let row = |ok| Row::new(&[samples::ROLE_SHOWN], ok);
+        let asked = json!({"title": "New", "permissions": ["network.networks.get"]});
+        let stale_too =
+            json!({"title": "New", "etag": crate::revision::etag(testing::cluster(), 1)});
+        return Some(match route.verb {
+            Verb::Get => {
+                // Who made it is not said, and it can be read.
+                let mut all = set(samples::ROLE_SHOWN);
+                for not in ["created_by", "updated_by", "unreadable"] {
+                    assert!(all.remove(not), "{not}");
+                }
+                Row {
+                    all: Some(all),
+                    ..row(ask(live(), "", ""))
+                }
+            }
+            Verb::Post => row(ask(live(), "role_id=new", &asked))
+                .refuses(400, ask(live(), "role_id=new", "{"))
+                .refuses(409, ask(live(), "role_id=viewer", &asked)),
+            Verb::Patch => row(ask(live(), "", &asked))
+                .refuses(400, ask(live(), "", "{"))
+                .refuses(409, ask(live(), "", stale_too)),
+            Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
+            _ => return None,
+        });
     }
 
     // What a predefined role has: nothing of it is stored.

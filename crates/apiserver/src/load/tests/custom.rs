@@ -1,6 +1,6 @@
 //! The roles that an organization makes for itself: read for a decision, given, and changed while
-//! something was decided by them. No route makes one yet: they are written into the store by hand,
-//! as a route is to, with the organization's state key.
+//! something was decided by them. They are written into the store by hand, as the routes do it
+//! (`custom_routes`), with the organization's state key.
 
 use std::sync::Mutex;
 
@@ -14,7 +14,7 @@ use super::*;
 const NETWORK: &str = "/v1/orgs/acme/projects/web/networks/n1";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
 const DEV_NETWORKS: &str = "/v1/orgs/acme/projects/dev/networks";
-const READS: &[&str] = &["network.networks.list", "network.networks.get"];
+pub(super) const READS: &[&str] = &["network.networks.list", "network.networks.get"];
 
 /// The write of the custom role `name` of `acme`, which holds `permissions`.
 fn put_role(name: &str, uid: u128, permissions: &[&str]) -> Operation {
@@ -31,14 +31,14 @@ fn put_role(name: &str, uid: u128, permissions: &[&str]) -> Operation {
 }
 
 /// A request for a role binding of `acme`'s own `role` to the user `id`.
-fn give_own(role: &str, id: &str) -> Value {
+pub(super) fn give_own(role: &str, id: &str) -> Value {
     let mut body = give(role, "user", id);
     body["spec"]["role_owner"] = json!("organization");
     body
 }
 
 impl Env {
-    async fn role(&self, name: &str, uid: u128, permissions: &[&str]) {
+    pub(super) async fn role(&self, name: &str, uid: u128, permissions: &[&str]) {
         let put = put_role(name, uid, permissions);
         self.moves(&org(), vec![put]).await;
     }
@@ -55,7 +55,7 @@ impl Env {
     }
 
     /// The administrator's key gives `acme`'s own `role` to the user `id` at `uri`: the id.
-    async fn give_own(&self, uri: &str, role: &str, id: &str) -> String {
+    pub(super) async fn give_own(&self, uri: &str, role: &str, id: &str) -> String {
         let (status, made) = self.asks(Roles::default(), uri, give_own(role, id)).await;
         assert_eq!(status, StatusCode::OK, "{made}");
         made["metadata"]["uid"].as_str().unwrap().to_owned()
@@ -562,10 +562,15 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         // No text.
         "role_bindings.rs: role: b.role,",
         "role_bindings.rs: let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;",
-        // Paths: of a predefined role, of a role binding.
+        "custom_roles.rs: (&named.role, uid),",
+        "custom_roles.rs: let role = catalogue.role(&self.role).cloned();",
+        "custom_roles.rs: return Ok(Show(shown(&st, &named.org, named.role, &stored)));",
+        // Paths: of a predefined role, of an organization's own, of a role binding.
         r#"access.rs: let path = format!("/v1/roles/{role}");"#,
         r#"access.rs: let path = format!("{roles}/{}", encode(id));"#,
+        r#"custom_roles.rs: format!("orgs/{}/roles/{}", self.org, self.role)"#,
         r#"routes.rs: .add(Get, "/v1/roles/{role}", Reads, signed_in, roles::get_role)"#,
+        r#"routes.rs: const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";"#,
         // The table of role bindings, where one has an owner.
         r#"output.rs: role = format!("{role} ({owner}'s)");"#,
         // `role_as` itself.

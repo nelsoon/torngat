@@ -16,6 +16,7 @@ mod permission;
 mod person;
 mod role;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -206,6 +207,18 @@ pub trait Evaluator: fmt::Debug + Send + Sync {
         Ok(Give::NotHeld(None))
     }
 
+    /// The first of `permissions` that `who` does not hold on `scope`, without which they put it in no
+    /// role ([`first_lacking`]). By an evaluator that does not say, nobody holds any.
+    fn first_lacking(
+        &self,
+        _facts: &Facts,
+        _who: &Who,
+        permissions: &BTreeSet<Permission>,
+        _scope: Scope<'_>,
+    ) -> Result<Option<Permission>, Undecided> {
+        Ok(permissions.first().copied())
+    }
+
     /// The custom roles to name to `who` in a refusal of `permission` ([`custom_roles_for`]).
     fn custom_roles(&self, _: &Facts, _: &Who, _: Permission, _: Scope<'_>) -> Vec<RoleName> {
         Vec::new()
@@ -262,6 +275,16 @@ impl Evaluator for Roles {
         scope: Scope<'_>,
     ) -> Result<Give, Undecided> {
         may_give_role(&self.0, facts, who, role, owner, scope)
+    }
+
+    fn first_lacking(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permissions: &BTreeSet<Permission>,
+        scope: Scope<'_>,
+    ) -> Result<Option<Permission>, Undecided> {
+        first_lacking(&self.0, facts, who, permissions, scope)
     }
 
     fn custom_roles(

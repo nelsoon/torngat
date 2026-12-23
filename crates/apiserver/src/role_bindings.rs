@@ -31,7 +31,7 @@ use torngat_store::{Condition, Key, Operation, Prefix, ReadSet, StoreError, Vers
 use uuid::Uuid;
 
 use crate::answer::Show;
-use crate::auth::{Authorized, Own, no_such_role};
+use crate::auth::{Authorized, Gives, Own, no_such_role};
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query,
@@ -92,22 +92,15 @@ struct Given {
 }
 
 impl Given {
-    /// What is there now of the node that the request was decided on: [`changed`] when another
-    /// object has its name, `NOT_FOUND` when none has. The state key is read first: a change made on
-    /// its revision is made on all that is read after it.
+    /// What is there now of the node that the request was decided on ([`still_there`]). The state
+    /// key is read first: a change made on its revision is made on all that is read after it.
     ///
     /// `whole`: with no bound on how much there is, so that a node with more than one read takes can
     /// be repaired. The few such reads at once are shared with the controller program, so it is for
     /// a removal alone.
     async fn read(st: &AppState, decided: &NodeRead, whole: bool) -> Result<Self, ApiError> {
         let of = decided.of.clone();
-        let there = |s: &StateKey| !matches!(s.state, Life::Gone(_));
-        let now = state_now(st, &of).await?.filter(|(s, _)| there(s));
-        let (state, at) = match (decided.state.filter(there), now) {
-            (Some(was), Some((now, _))) if was.uid != now.uid => return Err(changed(&of)),
-            (Some(_), Some(now)) => now,
-            _ => return Err(ApiError::NotFound(path(&of))),
-        };
+        let (state, at) = still_there(st, decided).await?;
         let root = match &of {
             Scope::Platform => return Err(ApiError::Internal("not of the platform".into())),
             Scope::Organization { org } | Scope::Project { org, .. } => {
@@ -353,14 +346,46 @@ impl Given {
         change: Operation,
         log: impl FnOnce(&Result<u64, StoreError>),
     ) -> Result<bool, ApiError> {
-        let state = state_as(&self.of, self.state.uid, self.state.state)?;
-        let done = write_at(by, &self.of, Some(self.at), more, vec![change, state]).await?;
-        log(&done);
-        match done {
-            Ok(_) => Ok(true),
-            Err(StoreError::ConditionFailed { .. }) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        let at = (self.state, self.at);
+        let done = write_on(by, &self.of, at, more, change, log).await?;
+        Ok(done.is_some())
+    }
+}
+
+/// The state key of the node that a request was decided on as it is now, and its revision:
+/// [`changed`] when another object has its name, `NOT_FOUND` when none has.
+pub(crate) async fn still_there(
+    st: &AppState,
+    decided: &NodeRead,
+) -> Result<(StateKey, u64), ApiError> {
+    let of = &decided.of;
+    let there = |s: &StateKey| !matches!(s.state, Life::Gone(_));
+    let now = state_now(st, of).await?.filter(|(s, _)| there(s));
+    match (decided.state.filter(there), now) {
+        (Some(was), Some((now, _))) if was.uid != now.uid => Err(changed(of)),
+        (Some(_), Some(now)) => Ok(now),
+        _ => Err(ApiError::NotFound(path(of))),
+    }
+}
+
+/// Writes `change` on `more` and on the state key of `of` as it was read at that revision, which is
+/// put again as it is: what a decision reads changes with it. The revision written; `None`: something
+/// moved, to be read again.
+pub(crate) async fn write_on(
+    by: &Authorized,
+    of: &Scope,
+    (state, at): (StateKey, u64),
+    more: Vec<Condition>,
+    change: Operation,
+    log: impl FnOnce(&Result<u64, StoreError>),
+) -> Result<Option<u64>, ApiError> {
+    let state = state_as(of, state.uid, state.state)?;
+    let done = write_at(by, of, Some(at), more, vec![change, state]).await?;
+    log(&done);
+    match done {
+        Ok(revision) => Ok(Some(revision)),
+        Err(StoreError::ConditionFailed { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -375,26 +400,27 @@ pub(crate) fn role_as(role: &RoleName, owner: Option<RoleOwner>) -> String {
     }
 }
 
-/// How many role bindings a refused delete of a provider names.
+/// How many role bindings a refused delete of a provider or a custom role names.
 const NAMED: usize = 10;
 /// How many rows one read of the search for them has.
 const SEARCH: usize = 500;
 
-/// The role bindings that give a role to a user or a group of the provider with this `uid`, on its
-/// owner `root` and in it: their paths, one more than [`NAMED`] at most. Of the platform's, only
-/// those on the platform itself: an organization's role bindings name its own providers alone.
+/// The role bindings, on the organization `org` and in it, that `rests` on what is being deleted:
+/// their paths, one more than [`NAMED`] at most.
 ///
-/// Not among them are those that cannot be read, as nobody can say whom they name: how many is
+/// Not among them are those that cannot be read, as nobody can say what they name: how many is
 /// logged. Nor are those of an object that is gone or was made again, which give nothing.
 ///
 /// Every place that has role bindings is searched: those of folders must join it with the first
 /// route that makes one there.
-async fn of_provider(st: &AppState, root: &Scope, uid: Uuid) -> Result<Vec<String>, ApiError> {
-    let mut places = vec![given_on(root, "bindings")?];
-    if let Scope::Organization { org } = root {
-        let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"]);
-        places.push(below.map_err(|e| ApiError::Internal(e.to_string()))?);
-    }
+async fn resting(
+    st: &AppState,
+    org: &Name,
+    rests: impl Fn(&BindingRecord) -> bool,
+) -> Result<Vec<String>, ApiError> {
+    let root = Scope::Organization { org: org.clone() };
+    let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"])
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
     let (mut found, mut damaged) = (Vec::new(), 0_u32);
     // The node of the last one found and, if it is there, what a role binding on it has as the
     // node's uid: the platform has none.
@@ -412,10 +438,7 @@ async fn of_provider(st: &AppState, root: &Scope, uid: Uuid) -> Result<Vec<Strin
                     damaged += 1;
                     continue;
                 };
-                let (Grantee::User(who) | Grantee::Group(who)) = &binding.principal else {
-                    continue;
-                };
-                if who.provider_uid != Some(uid) {
+                if !rests(&binding) {
                     continue;
                 }
                 let there = match &last {
@@ -442,8 +465,8 @@ async fn of_provider(st: &AppState, root: &Scope, uid: Uuid) -> Result<Vec<Strin
         }
     }
     if damaged > 0 {
-        tracing::warn!(owner = %path(root), damaged,
-            "role bindings that cannot be read do not hold back the delete of an identity provider");
+        tracing::warn!(%org, damaged,
+            "role bindings that cannot be read do not hold back a delete");
     }
     Ok(found)
 }
@@ -480,26 +503,73 @@ pub(crate) async fn none_names(
     uid: Uuid,
     what: &str,
 ) -> Result<(), ApiError> {
-    let Some(_turn) = st.loads.search(root) else {
+    let found = searched(st, org, |b| match &b.principal {
+        Grantee::User(who) | Grantee::Group(who) => who.provider_uid == Some(uid),
+        Grantee::ServiceAccount(_) => false,
+    });
+    let found = found.await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::FailedPrecondition(format!(
+        "{what} has users or groups with a role, remove these role bindings first: {}",
+        some_of(found)
+    )))
+}
+
+/// [`resting`], in its turn.
+async fn searched(
+    st: &AppState,
+    org: &Name,
+    rests: impl Fn(&BindingRecord) -> bool,
+) -> Result<Vec<String>, ApiError> {
+    let Some(_turn) = st.loads.search() else {
         return Err(ApiError::TooSoon {
-            why: "another delete of an identity provider is looking for the roles that rest on it"
+            why: "another delete is looking for the role bindings that rest on what it deletes"
                 .into(),
             wait: 1,
         });
     };
-    let mut found = of_provider(st, root, uid).await?;
-    if found.is_empty() {
-        return Ok(());
-    }
+    resting(st, org, rests).await
+}
+
+fn some_of(mut found: Vec<String>) -> String {
     let more = if found.len() > NAMED {
         ", and more"
     } else {
         ""
     };
     found.truncate(NAMED);
+    format!("{}{more}", found.join(", "))
+}
+
+/// Refuses the delete of the organization's own role `what`, while a role binding gives it. One of an
+/// earlier role of the name, by its uid, does not hold it back: it gives nothing. With no uid, the
+/// role cannot be read, and every one that names it does. Which they are is said to a caller who may
+/// list them all.
+pub(crate) async fn none_gives(
+    st: &AppState,
+    by: &Authorized,
+    org: &Name,
+    (role, uid): (&RoleName, Option<Uuid>),
+    what: &str,
+) -> Result<(), ApiError> {
+    let found = searched(st, org, |b| {
+        b.role_owner == Some(RoleOwner::Organization)
+            && b.role == *role
+            && uid.is_none_or(|uid| b.role_uid == Some(uid))
+    });
+    let found = found.await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let root = Scope::Organization { org: org.clone() };
+    let these = match by.also(Permission::IamRoleBindingsList, &root).await {
+        Ok(()) => format!(": {}", some_of(found)),
+        Err(_) => String::new(),
+    };
     Err(ApiError::FailedPrecondition(format!(
-        "{what} has users or groups with a role, remove these role bindings first: {}{more}",
-        found.join(", ")
+        "{what} is given to someone, remove the role bindings that give it first{these}"
     )))
 }
 
@@ -633,8 +703,8 @@ async fn create_in(
     on: &NodeRead,
     CreateRoleBindingRequest { spec }: CreateRoleBindingRequest,
 ) -> Result<Show<RoleBinding>, ApiError> {
-    let gives = (spec.role.clone(), spec.role_owner);
-    authorized.giving(gives.clone()).await?;
+    let gives = Gives::Role(spec.role.clone(), spec.role_owner);
+    authorized.giving(gives).await?;
     let uid = Uuid::now_v7();
     let key = binding_key(&on.of, &uid.to_string())?;
     for failed in 0..CAS_RETRIES {

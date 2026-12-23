@@ -725,7 +725,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
      in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in
      (`SignedIn`; for reads alone): at all (`GET /v1/roles`), or to the organization in the path
      (`torngat_iam::belongs`: its own users through a provider that is not disabled, and the
-     administrator's key; no route yet). The gate reads what the
+     administrator's key; its custom roles). The gate reads what the
      decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
@@ -774,13 +774,23 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the catalogue, the same for every caller; nothing is read.
 
   A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
-  operators, for itself; no route makes one yet. It is told from a predefined role by its owner, a
+  operators, for itself (no route makes one of the platform's yet). It is told from a predefined role by its owner, a
   field beside the name in a grant (`role_owner`, with the role's uid), as the two can have the
   same name. A catalogue is the predefined roles, shared, and beside them the custom ones of the one
   owner the request is about, decoded from their records (`iam/orgs/<org>/roles/<name>`,
   `iam/platform/roles/<name>`): made for one decision (`Evaluator::with_stored`) and dropped with it. A
   grant of one is written on the revision of the role's record too, and has its uid. Whoever writes a role
   puts its owner's state key again. `Permission::class` says which permissions a custom role may hold.
+
+  An organization's are made, listed, read, changed and deleted at `/v1/orgs/{org}/roles`
+  (`crates/apiserver/src/custom_roles.rs`): written with `iam.roles.create`, `update` and `delete`, read by
+  everyone who belongs to the organization. The two reads also answer the predefined roles that can be
+  given there, which have no `owner`. A release can add a predefined role under a name in use: read by that
+  name it is the organization's own role, and the predefined one is in the list. A create, and a change that
+  adds permissions, also ask in the same decision that the caller holds each of those on the organization
+  (`Gives::Permissions`). Each write is made on the revision of the organization's state key, read before
+  its roles, so the bound of 64 is exact. A
+  delete looks first for role bindings in the organization that give the role, and is refused while there is one.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the

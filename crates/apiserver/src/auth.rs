@@ -15,7 +15,7 @@
 //! #157). The loopback listener ([`crate::Listener::Loopback`]) has neither limit: it is the
 //! operator's way in when their network address is held back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -648,8 +648,14 @@ async fn permit(
 /// before the decision's own read.
 const CALLER_CHECKS: usize = 3;
 
-/// A role that a request gives, and its owner.
-pub(crate) type Gives = (RoleName, Option<RoleOwner>);
+/// What a request gives of what its caller holds themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Gives {
+    /// A role, and its owner, to someone.
+    Role(RoleName, Option<RoleOwner>),
+    /// Permissions, to a role that is made or changed.
+    Permissions(BTreeSet<Permission>),
+}
 
 /// Whether `caller` has `permission` on `on`, and all of what they give ([`decide`]); with no
 /// permission, whether they belong there ([`belongs`]). When what
@@ -728,7 +734,7 @@ async fn belongs(
 }
 
 /// Whether `caller` has `permission` on `on`, from what the store says now, and from the same read
-/// whether they hold all of the role that they give there (`gives`). Only an allow goes on:
+/// whether they hold all of what they give there (`gives`). Only an allow goes on:
 /// a denial is `403`, what cannot be read or decided `503`. `None`: what the caller was checked
 /// against is another now. `later`: some time after that check, which is then looked at also where
 /// nothing else is read.
@@ -785,7 +791,10 @@ async fn decide(
         let custom = all.custom_roles(&read.facts, &who, lacks, scope);
         Ok::<_, ApiError>(WouldDo { predefined, custom })
     };
-    let given = gives.map(|(role, _)| role.as_str());
+    let given = match gives {
+        Some(Gives::Role(role, _)) => Some(role.as_str()),
+        Some(Gives::Permissions(_)) | None => None,
+    };
     let stored = read.roles(|name| given == Some(name) || read.binds(name));
     let unread = stored
         .damaged
@@ -795,9 +804,27 @@ async fn decide(
     state.loads.log_damaged(&evaluator.damaged(&read.facts));
     match evaluator.decide(&read.facts, &who, permission, scope) {
         Ok(Outcome::Allow { by }) => {
-            // The administrator's key gives any role there is, and no custom role is read for it
-            // here: whether this one is there is what the write is made on.
-            if let Some((role, owner)) = gives.filter(|_| who != Who::Key) {
+            let not_held = |lacks| {
+                state.places.denied(&caller.principal);
+                match evaluator.decide(&read.facts, &who, lacks, scope) {
+                    Ok(Outcome::Deny { held_by }) => would_do(lacks, held_by),
+                    _ => Err(ApiError::PermissionUnchecked),
+                }
+            };
+            // The administrator's key holds everything, and gives any role there is; no custom role
+            // is read for it here: whether this one is there is what the write is made on.
+            let gives = gives.filter(|_| who != Who::Key);
+            if let Some(Gives::Permissions(added)) = gives {
+                let lacks = evaluator.first_lacking(&read.facts, &who, added, scope);
+                if let Some(lacks) = lacks.map_err(|e| unchecked(&e))? {
+                    return Err(ApiError::PermissionNotHeld {
+                        permission: lacks,
+                        resource: scope.to_string(),
+                        roles: not_held(lacks)?,
+                    });
+                }
+            }
+            if let Some(Gives::Role(role, owner)) = gives {
                 let may = |owner| {
                     let may = evaluator.may_give(&read.facts, &who, role, owner, scope);
                     may.map_err(|e| unchecked(&e))
@@ -813,16 +840,11 @@ async fn decide(
                         return Err(no_such_role(role, *owner, own, scope));
                     }
                     Give::NotHeld(Some(lacks)) => {
-                        state.places.denied(&caller.principal);
-                        let holding = evaluator.decide(&read.facts, &who, lacks, scope);
-                        let Ok(Outcome::Deny { held_by: roles }) = holding else {
-                            return Err(ApiError::PermissionUnchecked);
-                        };
                         return Err(ApiError::RoleNotHeld {
                             role: role_as(role, *owner),
                             permission: lacks,
                             resource: scope.to_string(),
-                            roles: would_do(lacks, roles)?,
+                            roles: not_held(lacks)?,
                         });
                     }
                     Give::InactivePermission => {
@@ -2253,7 +2275,8 @@ mod tests {
         }
 
         /// Every route that names a permission is refused when the evaluator denies it, and when
-        /// it cannot decide: never served. The version and the roles, which name none, are answered.
+        /// it cannot decide: never served. The version and the roles, which name none, are answered;
+        /// those of an organization by whether it is there, as the administrator's key belongs to all.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_evaluator_error_refuses() {
             let e = env().await;
@@ -2268,6 +2291,8 @@ mod tests {
                         let one = r.path.ends_with("/{role}");
                         let want = if one { 404 } else { 200 };
                         assert_eq!(answer.0.status(), want, "{r:?}");
+                    } else if matches!(r.access, Access::SignedIn { scope: Some(_) }) {
+                        assert_eq!(answer.0.status(), StatusCode::NOT_FOUND, "{r:?}");
                     } else {
                         assert_refused(evaluator, &answer, &format!("{r:?}"));
                     }

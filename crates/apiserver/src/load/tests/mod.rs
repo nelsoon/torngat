@@ -90,6 +90,16 @@ impl Evaluator for As {
         self.1.may_give(facts, who, role, owner, scope)
     }
 
+    fn first_lacking(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permissions: &BTreeSet<Permission>,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<Option<Permission>, Undecided> {
+        self.1.first_lacking(facts, who, permissions, scope)
+    }
+
     fn with_stored(
         &self,
         stored: StoredRoles,
@@ -1343,5 +1353,6 @@ fn no_decision_is_kept_between_requests() {
 }
 
 mod custom;
+mod custom_routes;
 mod grants;
 mod proof;
