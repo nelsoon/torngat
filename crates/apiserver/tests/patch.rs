@@ -248,22 +248,25 @@ async fn a_patch_with_only_an_etag_checks_it() {
 }
 
 /// E19: two patches of different fields, the second written between the first's read and its write:
-/// both hold, for the instance and for the node. With the etag the first is refused.
+/// both hold, for the instance and for the node (all but its roles needs the etag). With the etag the
+/// first is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_patches_of_different_fields_both_hold() {
     let e = env().await;
-    for (uri, key, one, two) in [
+    for (uri, key, one, two, generation) in [
         (
             VM,
             vm_key(),
             json!({"spec": {"vcpus": 2}, "labels": {"one": "1"}}),
             json!({"spec": {"memory_mib": 128}, "labels": {"two": "2"}}),
+            3,
         ),
         (
             N1,
             node_key(),
             json!({"spec": {"roles": ["compute", "storage"]}, "labels": {"one": "1"}}),
-            json!({"spec": {"roles": ["compute", "gateway"]}, "labels": {"two": "2"}}),
+            json!({"labels": {"two": "2"}}),
+            2,
         ),
     ] {
         let (read, go) = e.store.pause_after_next_get(key.clone());
@@ -274,21 +277,56 @@ async fn two_patches_of_different_fields_both_hold() {
             second
         });
         let (first, second) = (ok(first), ok(second));
-        assert_eq!(first["metadata"]["generation"], 3, "{first}");
+        assert_eq!(first["metadata"]["generation"], generation, "{first}");
         assert_eq!(first["metadata"]["labels"]["one"], "1");
         assert_eq!(first["metadata"]["labels"]["two"], "2");
         if uri == VM {
             assert_eq!(first["spec"]["vcpus"], 2);
             assert_eq!(first["spec"]["memory_mib"], 128);
         } else {
-            // The same list in both: the last one written is what holds.
             assert_eq!(first["spec"]["roles"], one["spec"]["roles"]);
         }
-        assert_eq!(second["metadata"]["generation"], 2, "{second}");
         let mut late = one;
         late["etag"] = second["metadata"]["etag"].clone();
         let (s, v) = e.patch(uri, late).await;
         assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A list of roles sent without an etag is made only on the roles it first found: on others it would
+/// undo the change made meanwhile, here a controller taken away and a removal of `compute` opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_roles_never_undoes_another_change_of_them() {
+    let e = env().await;
+    let store = async |roles: &Value| {
+        let node = e.store.get(&node_key()).await.unwrap().unwrap().value;
+        let mut node: Value = serde_json::from_slice(&node).unwrap();
+        node["spec"]["roles"] = roles.clone();
+        let node = serde_json::to_vec(&node).unwrap();
+        let put = e.store.put(node_key(), node, Precondition::None);
+        put.await.unwrap();
+    };
+    for (found, sent, meanwhile) in [
+        (
+            json!(["compute", "controller"]),
+            json!(["compute", "controller", "storage"]),
+            json!(["compute"]),
+        ),
+        (json!(["compute"]), json!(["compute", "storage"]), json!([])),
+    ] {
+        store(&found).await;
+        let (read, go) = e.store.pause_after_next_get(node_key());
+        let body = json!({"spec": {"roles": sent}, "labels": {"late": "1"}});
+        let ((s, v), ()) = tokio::join!(e.patch(N1, body), async {
+            reached(read).await;
+            store(&meanwhile).await;
+            go.send(()).unwrap();
+        });
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        let now = e.get(N1).await;
+        assert_eq!(now["spec"]["roles"], meanwhile);
+        assert_eq!(now["metadata"]["labels"].get("late"), None);
     }
     e.store.shutdown().await.unwrap();
 }
@@ -328,13 +366,17 @@ async fn a_node_keeps_what_a_patch_leaves_out() {
                       "role_placement": {"compute": "ineligible"}});
     ok(e.patch(N1, json!({"etag": etag().await, "spec": spec}))
         .await);
-    for body in [
-        json!({"spec": {"roles": ["compute", "storage"]}}),
-        json!({"etag": etag().await, "spec": {"roles": ["compute", "storage"], "role_placement": {}}}),
+    for (roles, with_etag) in [
+        (json!(["compute", "storage"]), false),
+        (json!(["compute", "gateway"]), true),
     ] {
-        let _ = e.patch(N1, body).await;
+        let mut body = json!({"spec": {"roles": roles, "role_placement": {}}});
+        if with_etag {
+            body["etag"] = etag().await;
+        }
+        ok(e.patch(N1, body).await);
         let now = e.get(N1).await["spec"].take();
-        assert_eq!(now["roles"], json!(["compute", "storage"]));
+        assert_eq!(now["roles"], roles);
         for (field, value) in spec.as_object().unwrap() {
             assert_eq!(&now[field], value, "{now}");
         }
