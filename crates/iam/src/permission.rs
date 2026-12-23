@@ -24,6 +24,14 @@ macro_rules! catalogue {
                     $(Self::$variant => $name,)*
                 }
             }
+
+            /// The permission of this name, if there is one.
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
         }
     };
 }
@@ -59,6 +67,7 @@ catalogue! {
     TenancyProjectsCreate = "tenancy.projects.create",
     TenancyProjectsGet = "tenancy.projects.get",
     TenancyProjectsUpdate = "tenancy.projects.update",
+    TenancyProjectsDelete = "tenancy.projects.delete",
     IamProvidersList = "iam.providers.list",
     IamProvidersCreate = "iam.providers.create",
     IamProvidersGet = "iam.providers.get",
@@ -67,10 +76,12 @@ catalogue! {
     PlatformOrganizationsList = "platform.organizations.list",
     PlatformOrganizationsCreate = "platform.organizations.create",
     PlatformOrganizationsGet = "platform.organizations.get",
+    PlatformOrganizationsDelete = "platform.organizations.delete",
     PlatformNodesList = "platform.nodes.list",
     PlatformNodesGet = "platform.nodes.get",
     PlatformNodesUpdate = "platform.nodes.update",
     PlatformNodesDelete = "platform.nodes.delete",
+    PlatformNodesMakeController = "platform.nodes.makeController",
     PlatformNodesCreateRenewalToken = "platform.nodes.createRenewalToken",
     PlatformNodesForceRemoveRole = "platform.nodes.forceRemoveRole",
     PlatformNodesWithdrawForce = "platform.nodes.withdrawForce",
@@ -184,6 +195,7 @@ mod tests {
             "tenancy.projects.create",
             "tenancy.projects.get",
             "tenancy.projects.update",
+            "tenancy.projects.delete",
             "iam.providers.list",
             "iam.providers.create",
             "iam.providers.get",
@@ -192,10 +204,12 @@ mod tests {
             "platform.organizations.list",
             "platform.organizations.create",
             "platform.organizations.get",
+            "platform.organizations.delete",
             "platform.nodes.list",
             "platform.nodes.get",
             "platform.nodes.update",
             "platform.nodes.delete",
+            "platform.nodes.makeController",
             "platform.nodes.createRenewalToken",
             "platform.nodes.forceRemoveRole",
             "platform.nodes.withdrawForce",

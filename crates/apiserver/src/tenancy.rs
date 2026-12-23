@@ -10,7 +10,7 @@
 //! object while it is not being deleted, or not at all. No revision is stored: revisions start
 //! again after a restore.
 //!
-//! Nothing here deletes yet (R3-2d), and there are no folders (R3-2e): a `parent` is refused.
+//! The deletes are in [`delete`]. There are no folders yet (R3-2e): a `parent` is refused.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -21,13 +21,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use torngat_api::tenancy::{
     Organization, OrganizationSpec, OrganizationStatus, Project, ProjectSpec, ProjectStatus,
-    State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, validate_organization_name,
+    State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, Unreadable,
+    validate_organization_name,
 };
 use torngat_api::{Name, Object, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
 use uuid::Uuid;
 
+use crate::auth::Authorized;
 use crate::crud::{
     CAS_RETRIES, Input, Kind, Params, Update, invalid, new_object, retry_wait, strict,
 };
@@ -37,6 +39,10 @@ use crate::handlers::{
 };
 use crate::revision::etag;
 use crate::{ApiError, AppState};
+
+mod delete;
+
+pub use delete::{delete_organization, delete_project};
 
 pub(crate) type Body<T> = Result<Json<T>, JsonRejection>;
 
@@ -83,7 +89,13 @@ fn state_segments<'a>(kind: &Kind, scope: &'a Scope) -> Vec<&'a str> {
     segs
 }
 
-fn state_key(of: &Scope) -> Result<Key, ApiError> {
+/// The key of the record of an organization or a project.
+pub(crate) fn record_key(of: &Scope) -> Result<Key, ApiError> {
+    let (kind, scope, n) = record_of(of)?;
+    kind.key(&scope, n)
+}
+
+pub(crate) fn state_key(of: &Scope) -> Result<Key, ApiError> {
     record_of(of)?;
     torngat_seam::tenancy_state_key(of).map_err(|e| ApiError::Internal(e.to_string()))
 }
@@ -95,12 +107,17 @@ pub(crate) fn unreadable(of: &str, why: impl std::fmt::Display) -> ApiError {
     ApiError::Unavailable
 }
 
-fn decode_state(of: &Scope, v: &Versioned) -> Result<StateKey, ApiError> {
+/// The state key of the organization or project `of`.
+pub(crate) fn read_state(of: &Scope, v: &Versioned) -> Result<StateKey, Unreadable> {
     let kind = match of {
         Scope::Project { .. } => TenancyKind::Project,
         _ => TenancyKind::Organization,
     };
-    StateKey::decode(kind, &v.value).map_err(|e| unreadable(&path(of), e))
+    StateKey::decode(kind, &v.value)
+}
+
+fn decode_state(of: &Scope, v: &Versioned) -> Result<StateKey, ApiError> {
+    read_state(of, v).map_err(|e| unreadable(&path(of), e))
 }
 
 /// The record of `of`. Why it does not decode is not said, as that may quote its texts.
@@ -124,6 +141,15 @@ pub(crate) struct Resolved {
     again: bool,
 }
 
+/// The state key of `of`, if there is one, and its revision. One that cannot be read is an error,
+/// never "none".
+async fn state_now(st: &AppState, of: &Scope) -> Result<Option<(StateKey, u64)>, ApiError> {
+    let Some(v) = st.seam.get(&state_key(of)?).await? else {
+        return Ok(None);
+    };
+    Ok(Some((decode_state(of, &v)?, v.revision)))
+}
+
 impl Resolved {
     /// The write made in it puts the state key again, as it is: it moves its revision. For a write
     /// that changes who may do what in the object, so that another one that was allowed before it
@@ -137,17 +163,17 @@ impl Resolved {
     }
 }
 
-/// The organization or project `of`, to write in it or on it: refused when there is none
-/// (`NOT_FOUND`) and while it is being deleted (`FAILED_PRECONDITION`).
-pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiError> {
+/// The organization or project `of`, to write in it or on it, from its state key as read and its
+/// revision: refused when there is none (`NOT_FOUND`) and while it is being deleted
+/// (`FAILED_PRECONDITION`).
+pub(crate) fn resolved(of: &Scope, read: Option<(StateKey, u64)>) -> Result<Resolved, ApiError> {
     let missing = || ApiError::NotFound(path(of));
-    let v = st.seam.get(&state_key(of)?).await?.ok_or_else(missing)?;
-    let state = decode_state(of, &v)?;
+    let (state, revision) = read.ok_or_else(missing)?;
     match state.state {
         Life::Active => Ok(Resolved {
             of: of.clone(),
             uid: state.uid,
-            revision: v.revision,
+            revision,
             again: false,
         }),
         Life::Deleting(_) => Err(ApiError::FailedPrecondition(format!(
@@ -158,15 +184,18 @@ pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiEr
     }
 }
 
+/// [`resolved`], from a read now: for a write tried again, whose request's own read
+/// ([`crate::auth::Authorized::within`]) no longer holds.
+pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiError> {
+    resolved(of, state_now(st, of).await?)
+}
+
 /// The uid of the organization or project that has the name `of` now, also while it is being
 /// deleted; `None`: there is none. For a write that makes nothing in it, which [`resolve`]'s
 /// refusals are not for. A state key that cannot be read is an error, never "none".
 pub(crate) async fn uid_now(st: &AppState, of: &Scope) -> Result<Option<Uuid>, ApiError> {
-    let Some(v) = st.seam.get(&state_key(of)?).await? else {
-        return Ok(None);
-    };
-    let state = decode_state(of, &v)?;
-    Ok((!matches!(state.state, Life::Gone(_))).then_some(state.uid))
+    let now = state_now(st, of).await?;
+    Ok(now.and_then(|(s, _)| (!matches!(s.state, Life::Gone(_))).then_some(s.uid)))
 }
 
 fn changed(of: &Scope) -> ApiError {
@@ -217,6 +246,27 @@ pub(crate) async fn transact_within(
         }
     }
     Err(changed(&within.of))
+}
+
+/// Writes `operations` on the condition that the state key of `of` is at the revision `at`
+/// (`None`: that there is none), and on `more`. The store's own answer. For a delete, which writes
+/// the state key, or writes when there is none any more; every other write goes through
+/// [`transact_within`].
+async fn write_at(
+    st: &AppState,
+    of: &Scope,
+    at: Option<u64>,
+    more: Option<Condition>,
+    operations: Vec<Operation>,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    let key = state_key(of)?;
+    let state = match at {
+        Some(revision) => Condition::Revision { key, revision },
+        None => Condition::Absent { key },
+    };
+    let conditions = [state].into_iter().chain(more).collect();
+    let txn = Transaction::new(conditions, operations);
+    Ok(st.seam.transact(txn).await)
 }
 
 /// Writes `value` over what `key` held at `revision`, as [`transact_within`] does; the answer is a
@@ -402,7 +452,7 @@ fn write_of_new<S: Serialize, So: Serialize>(
 
 /// Logs a write of `of`, whose object has `uid`, once the store answered: made, or not known to be
 /// (it may still be made). One that the store refused changed nothing and logs nothing. `change`:
-/// "created" or "changed".
+/// "created", "changed", "deleted", or a step of a delete.
 fn log_write(
     by: &Principal,
     of: &Scope,
@@ -457,12 +507,12 @@ where
     So: DeserializeOwned + Default + Phased,
 {
     let what = path(of);
-    let Some(v) = st.seam.get(&state_key(of)?).await? else {
+    let Some((state, _)) = state_now(st, of).await? else {
         // Its delete ended since, unless a record is left alone.
         load::<S, So>(st, of).await?;
         return Ok(ApiError::Aborted(format!("{what} changed: try again")));
     };
-    Ok(match (decode_state(of, &v)?.state, of) {
+    Ok(match (state.state, of) {
         (Life::Deleting(_), Scope::Project { .. }) => {
             ApiError::NameTaken(format!("{what} is being deleted: finish its delete first"))
         }
@@ -679,14 +729,13 @@ pub async fn list_organizations(
 pub async fn update_organization(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
-    Path(org): Path<String>,
+    Extension(authorized): Extension<Authorized>,
     b: Body<Update<OrganizationSpec>>,
 ) -> Result<Json<Organization>, ApiError> {
-    let within = organization(&org)?;
     let upd = body(b)?;
     let check = async |_: Organization, new: OrganizationSpec| Ok(new.validate()?);
     in_own_task(async move {
-        let within = resolve(&st, &within).await?;
+        let within = authorized.within()?;
         update(&st, &by, within, upd, check).await
     })
     .await
@@ -702,6 +751,7 @@ pub struct CreateProjectQuery {
 pub async fn create_project(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<CreateProjectQuery>,
     b: Body<Input<ProjectSpec>>,
@@ -716,7 +766,7 @@ pub async fn create_project(
         ));
     }
     in_own_task(async move {
-        let within = resolve(&st, &Scope::Organization { org: org.clone() }).await?;
+        let within = authorized.within()?;
         create_project_in(&st, &by, within, (org, n), input).await
     })
     .await
@@ -733,6 +783,7 @@ pub(crate) async fn create_project_in(
     let object = (within.of.clone(), project.clone(), Uuid::now_v7());
     let of = Scope::Project { org, project };
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
+    delete::clear_before_create(st, &of).await?;
     let (conditions, writes) = write_of_new(&of, &obj)?;
     let done = transact_within(st, within, conditions, writes).await?;
     log_write(by, &of, obj.metadata.uid, "created", &done);
@@ -777,10 +828,9 @@ pub async fn list_projects(
 pub async fn update_project(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
-    Path((org, p)): Path<(String, String)>,
+    Extension(authorized): Extension<Authorized>,
     b: Body<Update<ProjectSpec>>,
 ) -> Result<Json<Project>, ApiError> {
-    let of = project_scope(&org, &p)?;
     let upd = body(b)?;
     let check = async |old: Project, new: ProjectSpec| {
         new.validate()?;
@@ -793,7 +843,7 @@ pub async fn update_project(
         Ok(())
     };
     in_own_task(async move {
-        let within = resolve(&st, &of).await?;
+        let within = authorized.within()?;
         update(&st, &by, within, upd, check).await
     })
     .await

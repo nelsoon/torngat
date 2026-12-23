@@ -2,13 +2,14 @@
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::Scope;
 use torngat_api::image::{Image, ImageError, ImagePhase, ImageSpec, image_volume, staging_volume};
 use torngat_api::storage::Volume;
 use uuid::Uuid;
 
+use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query,
@@ -36,7 +37,7 @@ pub struct CreateImageQuery {
 
 async fn create(
     st: &AppState,
-    scope: Scope,
+    project: Option<&Authorized>,
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
 ) -> Result<Json<Image>, ApiError> {
@@ -45,7 +46,8 @@ async fn create(
     input.spec.validate()?;
     image_volume(&n)?;
     staging_volume(&n)?;
-    IMAGES.create(st, scope, n, Uuid::now_v7(), input).await
+    let within = project.map(Authorized::within).transpose()?;
+    IMAGES.create(st, within, n, Uuid::now_v7(), input).await
 }
 
 async fn get(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>, ApiError> {
@@ -54,10 +56,10 @@ async fn get(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>, Ap
 
 async fn list(
     st: &AppState,
-    scope: Scope,
+    scope: &Scope,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<Image>>, ApiError> {
-    IMAGES.list(st, &scope, q).await
+    IMAGES.list(st, scope, q).await
 }
 
 async fn update(
@@ -111,7 +113,7 @@ pub async fn create_platform_image(
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
 ) -> Result<Json<Image>, ApiError> {
-    create(&st, Scope::Platform, q, b).await
+    create(&st, None, q, b).await
 }
 
 pub async fn get_platform_image(
@@ -125,7 +127,7 @@ pub async fn list_platform_images(
     State(st): State<AppState>,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<Image>>, ApiError> {
-    list(&st, Scope::Platform, q).await
+    list(&st, &Scope::Platform, q).await
 }
 
 pub async fn update_platform_image(
@@ -148,11 +150,11 @@ pub async fn delete_platform_image(
 
 pub async fn create_image(
     State(st): State<AppState>,
-    Path((org, project)): Path<(String, String)>,
+    Extension(authorized): Extension<Authorized>,
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
 ) -> Result<Json<Image>, ApiError> {
-    create(&st, project_scope(&org, &project)?, q, b).await
+    create(&st, Some(&authorized), q, b).await
 }
 
 pub async fn get_image(
@@ -164,10 +166,10 @@ pub async fn get_image(
 
 pub async fn list_images(
     State(st): State<AppState>,
-    Path((org, project)): Path<(String, String)>,
+    Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<Image>>, ApiError> {
-    list(&st, project_scope(&org, &project)?, q).await
+    list(&st, authorized.there()?, q).await
 }
 
 pub async fn update_image(
