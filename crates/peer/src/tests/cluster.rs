@@ -476,8 +476,10 @@ async fn a_learner_installs_a_snapshot_and_reads_behind_the_leaders_read_index()
     let got = read.get(&key("after")).unwrap().unwrap();
     assert_eq!((got.revision, got.value.as_slice()), (r, &b"after"[..]));
 
-    // A follower does not give read indexes.
+    // A follower does not give read indexes. It is asked once it has the write that came after
+    // member 4: until it knows that member, it refuses it as not in its membership (#139).
     let follower = (1..=3).find(|i| *i != leader).unwrap();
+    applied(c.store(follower), r).await;
     let ch = c.nodes[&4].dialer.channel(follower).unwrap();
     let s = ask_read_index(ch, envelope(&c.uid, 4, follower))
         .await

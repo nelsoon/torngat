@@ -1559,6 +1559,46 @@ async fn rejects_invalid_input() {
     e.store.shutdown().await.unwrap();
 }
 
+/// No claim is stored, by a create or by a change; an instance that an earlier version stored with
+/// one can be read, relabelled, and changed without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claims_are_refused_at_a_create_and_at_a_change() {
+    let e = env().await;
+    let refused = |(s, v): (StatusCode, Value)| {
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{v}");
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(said.contains("claims are not available yet"), "{said}");
+    };
+    let mut claims = spec();
+    claims["claims"] = json!(["gpu"]);
+    let with = json!({"spec": claims});
+    let without = json!({"spec": spec()});
+    let uri = format!("{BASE}?instance_id=vm-1");
+    refused(call(&e.app, "POST", &uri, Some(with.clone()), true).await);
+    let one = format!("{BASE}/vm-1");
+    let (s, _) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, v) = call(&e.app, "POST", &uri, Some(without.clone()), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    refused(call(&e.app, "PATCH", &one, Some(with.clone()), true).await);
+
+    edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+        assert_eq!(v["spec"]["claims"], json!([]));
+        v["spec"]["claims"] = json!(["gpu"]);
+    })
+    .await;
+    let (s, v) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!((s, &v["spec"]["claims"]), (StatusCode::OK, &json!(["gpu"])));
+    refused(call(&e.app, "PATCH", &one, Some(with), true).await);
+    let labels = json!({"labels": {"env": "dev"}});
+    for (body, claims) in [(labels, json!(["gpu"])), (without, json!([]))] {
+        let (s, v) = call(&e.app, "PATCH", &one, Some(body), true).await;
+        assert_eq!((s, &v["spec"]["claims"]), (StatusCode::OK, &claims), "{v}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssh_keys_and_user_data() {
     let e = env().await;

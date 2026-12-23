@@ -1270,6 +1270,14 @@ mod tests {
         .unwrap()
     }
 
+    /// Not the scope of any [`object`].
+    fn another_project() -> Scope {
+        Scope::Project {
+            org: Name::new("acme").unwrap(),
+            project: Name::new("other").unwrap(),
+        }
+    }
+
     /// A volume that is formatted and ready, with `status` besides.
     fn ready_volume(name: &str, mut status: serde_json::Value) -> Volume {
         status["phase"] = "ready".into();
@@ -1323,8 +1331,8 @@ mod tests {
         assert_eq!(disks.waiting, None);
     }
 
-    /// Of the volumes open on the node, an instance gets those it lists that the controller
-    /// attached to it, and no other.
+    /// Of the volumes open on the node, an instance gets those of its own project that it lists and
+    /// that the controller attached to it, and no other.
     #[test]
     fn an_instance_gets_only_the_volumes_it_lists_that_are_attached_to_it() {
         let inst: Instance = object(
@@ -1340,7 +1348,11 @@ mod tests {
                 serde_json::json!({"phase": "ready", "formatted": true, "attached_to": attached}),
             )
         };
+        // First, so that it is the one found if the name were enough.
+        let mut elsewhere = volume("own", Some(inst.metadata.uid));
+        elsewhere.metadata.scope = another_project();
         let volumes = [
+            elsewhere,
             volume("own", Some(inst.metadata.uid)),
             volume("others", Some(Uuid::now_v7())),
             volume("free", None),
@@ -1359,7 +1371,7 @@ mod tests {
         };
         let disks = s.disks(Some(&a), &inst);
         let ready: Vec<Uuid> = disks.ready.iter().map(|d| d.volume).collect();
-        assert_eq!(ready, [volumes[0].metadata.uid]);
+        assert_eq!(ready, [volumes[1].metadata.uid]);
         assert_eq!(disks.waiting.as_deref(), Some("waiting for volume others"));
     }
 
@@ -1735,6 +1747,8 @@ mod tests {
         assert_eq!(with(|v| v.status.filled = true), (true, false), "filled");
         let gone = with(|v| v.status.attached_to = Some(Uuid::now_v7()));
         assert_eq!(gone, (false, false), "of an instance not here");
+        let across = with(|v| v.metadata.scope = another_project());
+        assert_eq!(across, (false, false), "of another project");
         let deleting = with(|v| v.status.phase = VolumePhase::Deleting);
         assert_eq!(deleting, (false, false), "being deleted");
         let elsewhere = with(|v| v.status.pool.as_mut().unwrap().uid = Uuid::now_v7());
