@@ -106,7 +106,7 @@ POST /v1/platform/volumeTypes?volume_type_id=fast
 - A volume gets its node when an instance first uses it (an image's, when the image gets its node). An instance's boot disk is a volume `<instance>-boot`
   whose `status.owner` names the instance; it is deleted once the instance is gone (not while it is `deleting`) unless the
   instance keeps it.
-- `status.open`: the node has it open for an instance. A volume is released from its instance only once closed, so
+- `open` (shown by [`torngat placement volumes -o json`](cli.md#where-instances-volumes-and-images-are)): the node has it open for an instance. A volume is released from its instance only once closed, so
   that two instances never have it at once. If its node is lost, it stays with its instance. An instance being deleted
   (`deleting`) keeps its volumes until its node has stopped it and closed them.
 
@@ -197,7 +197,7 @@ POST /v1/platform/images?image_id=debian-13
 ```
 
 - An image is imported on one node: the controller picks the live node with the most room in a pool of the image's volume
-  type, and shows it in `status.node`. That node downloads it into the volume `<image>-staging`, the size of the download,
+  type (shown by [`torngat placement images`](cli.md#where-instances-volumes-and-images-are)). That node downloads it into the volume `<image>-staging`, the size of the download,
   and copies it into the volume `<image>-image`, the size of its disk. Both are volumes of the image's scope (platform
   images have platform volumes) with `status.owner.image`, and take space like any volume. The staging volume is deleted
   once the image is ready, or failed.
@@ -212,7 +212,8 @@ POST /v1/platform/images?image_id=debian-13
   and the image must be uploaded again. The parts already sent stay on the controller that took them while the image is
   pending.
 - A volume type that an image uses cannot be deleted.
-- A boot disk made from an image goes on the image's node (`status.fill` names the image and its volume), and that node
+- A boot disk made from an image goes on the image's node (`status.fill` names the image;
+  [`torngat placement`](cli.md#where-instances-volumes-and-images-are) shows the nodes), and that node
   copies the image into it at its first use, with `qemu-img` in the same sandbox, before the instance starts
   (`status.filled`). Copies across nodes come later: an instance from an image runs on the image's node.
 - Deleting an image deletes its volumes first; the image goes once they are gone.

@@ -273,8 +273,29 @@ fn forge(mut body: Value) -> Value {
     body
 }
 
+/// What is stored of the object at `one`, if it is of a tenant: its routes do not show it whole.
+async fn stored(e: &Env, one: &str) -> Option<Value> {
+    let mut segs: Vec<_> = one.strip_prefix("/v1/orgs/")?.split('/').collect();
+    let (keyspace, above) = match segs[..] {
+        [_] => ("tenancy", "organizations"),
+        [_, "projects", _] => ("tenancy", "orgs"),
+        [_, "identityProviders", _] => {
+            segs[1] = "providers";
+            ("iam", "orgs")
+        }
+        [_, _, _, "instances", _] => ("compute", "orgs"),
+        [_, _, _, "volumes", _] => ("storage", "orgs"),
+        [_, _, _, "images", _] => ("images", "orgs"),
+        [_, _, _, "networks", _] => ("network", "orgs"),
+        _ => panic!("{one}: where is it stored?"),
+    };
+    let key = Key::new(keyspace, [&[above], &segs[..]].concat()).unwrap();
+    let v = e.store.get(&key).await.unwrap().unwrap();
+    Some(serde_json::from_slice(&v.value).unwrap())
+}
+
 /// Every object as read back after its create and after an update, each body passed through
-/// `send` first.
+/// `send` first; a tenant's also as it is stored.
 async fn made(send: fn(Value) -> Value) -> Vec<Value> {
     let e = env().await;
     let mut out = Vec::new();
@@ -291,6 +312,7 @@ async fn made(send: fn(Value) -> Value) -> Vec<Value> {
             let (s, v) = call(&e.app, Method::GET, &k.one, None).await;
             assert_eq!(s, StatusCode::OK, "{uri}: {v}");
             out.push(v);
+            out.extend(stored(&e, &k.one).await);
         }
     }
     e.store.shutdown().await.unwrap();
