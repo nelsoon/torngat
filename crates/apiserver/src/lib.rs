@@ -29,8 +29,8 @@
 #![forbid(unsafe_code)]
 
 pub mod admin_keys;
+mod answer;
 pub mod auth;
-mod backup;
 pub mod body_time;
 mod console;
 mod creates;
@@ -39,18 +39,12 @@ mod error;
 mod handlers;
 mod identity_providers;
 mod images;
-mod join_tokens;
 pub mod load;
-mod members;
 mod networks;
-mod node_records;
 pub mod places;
-mod registrations;
-mod removals;
-mod renewal_tokens;
+mod platform;
 pub mod revision;
 pub mod routes;
-mod settings;
 mod storage;
 mod tenancy;
 #[cfg(feature = "test-util")]
@@ -74,11 +68,11 @@ use torngat_iam::{Evaluator, Roles};
 use tower::ServiceExt;
 
 pub use auth::{Authorized, ClientKey};
-pub use backup::Backup;
 pub use console::{
     ConsoleError, ConsoleNode, Consoles, LEADS_EVERY, NO_LONGER_LEADS, Session as ConsoleSession,
 };
 pub use error::ApiError;
+pub use platform::backup::Backup;
 pub use tenancy::{
     LOOK_EVERY, PlatformOrganization, ensure_platform_organization, ensure_while_leading,
 };
@@ -158,7 +152,17 @@ pub fn router(state: AppState) -> Router {
 
 /// [`router`], its permissions decided by `evaluator`.
 pub(crate) fn router_with(state: AppState, evaluator: Arc<dyn Evaluator>) -> Router {
-    let (routes, table) = routes::all();
+    router_for(None, state, evaluator)
+}
+
+/// The routes of the side `only` (`None`: of both), each request through the gate first: what is not
+/// a route of that side is an unknown path.
+pub(crate) fn router_for(
+    only: Option<routes::Side>,
+    state: AppState,
+    evaluator: Arc<dyn Evaluator>,
+) -> Router {
+    let (routes, table) = routes::all(only);
     let gate = Gate {
         state: state.clone(),
         table: Arc::new(table),

@@ -514,7 +514,7 @@ fn refusal(e: torngat_members::admit::Refusal) -> ApiError {
 pub(crate) struct Undo {
     pub before: NodeSpec,
     pub generation: u64,
-    pub by: Name,
+    pub by: String,
 }
 
 /// Writes `node` (read at `rev`) with `spec`, by compare-and-swap: `false` if it changed since it
@@ -542,8 +542,8 @@ async fn write_spec(
             .put(key, value, torngat_store::Precondition::Revision(rev))
             .await
     } else {
-        let change = crate::handlers::compute_change(st, &name, had).await?;
-        crate::handlers::role_write(st, key, value, rev, change).await?
+        let change = super::nodes::compute_change(st, &name, had).await?;
+        super::nodes::role_write(st, key, value, rev, change).await?
     };
     match written {
         Ok(_) => Ok(true),
@@ -1211,7 +1211,7 @@ mod tests {
         let undo = Undo {
             before: old.spec.clone(),
             generation: 4,
-            by: Name::new("test").unwrap(),
+            by: "test".into(),
         };
         let e = follow_roles(&st, &n1, Some(&undo)).await.unwrap_err();
         assert!(
@@ -1317,7 +1317,7 @@ mod tests {
                 ..Default::default()
             },
             generation: 4,
-            by: Name::new("test").unwrap(),
+            by: "test".into(),
         };
         let gave = undo(&[Role::Compute]);
         let e = follow_roles(&st, &n1, Some(&gave)).await.unwrap_err();
@@ -1505,7 +1505,7 @@ mod tests {
         let undo = Undo {
             before: old.spec.clone(),
             generation: 4,
-            by: Name::new("test").unwrap(),
+            by: "test".into(),
         };
         let e = follow_roles(&st, &n1, Some(&undo)).await.unwrap_err();
         assert!(
@@ -1752,7 +1752,7 @@ mod tests {
         let undo = Undo {
             before: old.spec.clone(),
             generation: new.metadata.generation,
-            by: Name::new("test").unwrap(),
+            by: "test".into(),
         };
         // The boot setting loses its signers while the operation reads it.
         let (reached, release) = store.pause_next_get(boot_key.clone());
@@ -2150,7 +2150,7 @@ mod tests {
         let undo = Undo {
             before: old.spec.clone(),
             generation: new.metadata.generation,
-            by: Name::new("test").unwrap(),
+            by: "test".into(),
         };
         boot_setting(&store, signers).await;
         over.seam.client().unwrap().lose_answers(lost);

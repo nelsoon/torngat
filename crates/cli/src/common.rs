@@ -121,7 +121,7 @@ pub(crate) const NETWORK: Kind = Kind {
 };
 
 impl Kind {
-    fn collection_path(&self, project: Option<&str>) -> Result<String, String> {
+    pub(crate) fn collection_path(&self, project: Option<&str>) -> Result<String, String> {
         let base = if self.project {
             project_path(project)?
         } else {
@@ -180,11 +180,12 @@ pub(crate) fn encode_to(out: &mut String, s: &str) {
     }
 }
 
-async fn list_all(c: &Client, path: &str) -> Result<Vec<Value>, String> {
+pub(crate) async fn list_all(c: &Client, path: &str) -> Result<Vec<Value>, String> {
     let mut items = Vec::new();
     let mut token: Option<String> = None;
+    let more = if path.contains('?') { '&' } else { '?' };
     loop {
-        let mut url = format!("{path}?page_size={PAGE_SIZE}");
+        let mut url = format!("{path}{more}page_size={PAGE_SIZE}");
         if let Some(t) = &token {
             let _ = write!(url, "&page_token={}", encode(t));
         }
@@ -206,13 +207,16 @@ pub(crate) async fn show_list(
     path: &str,
     columns: &Columns,
 ) -> Result<(), String> {
-    let items = list_all(c, path).await?;
+    show_items(cli, list_all(c, path).await?, columns);
+    Ok(())
+}
+
+pub(crate) fn show_items(cli: &Cli, items: Vec<Value>, columns: &Columns) {
     if cli.output == Some(Format::Json) {
         print_json(&Value::Array(items));
     } else {
         print(&output::render(columns, &items));
     }
-    Ok(())
 }
 
 pub(crate) async fn crud(c: &Client, kind: &Kind, cli: &Cli, cmd: &Crud) -> Result<(), String> {

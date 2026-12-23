@@ -362,7 +362,7 @@ impl Kind {
         S: Serialize,
         So: Serialize,
     {
-        let read = crate::handlers::require_node(st, node).await?;
+        let read = crate::platform::nodes::require_node(st, node).await?;
         self.create_on_node_from(st, object, input, (node, read), status)
             .await
     }
@@ -393,7 +393,7 @@ impl Kind {
             }
             let (record, revision) = match read.take() {
                 Some(r) => r,
-                None => crate::handlers::require_node(st, node).await?,
+                None => crate::platform::nodes::require_node(st, node).await?,
             };
             let id = record.metadata.uid;
             if id != first {
@@ -496,7 +496,7 @@ impl Kind {
         n: &Name,
         revision: u64,
         mut obj: Object<S, So>,
-    ) -> Result<Json<serde_json::Value>, ApiError>
+    ) -> Result<(), ApiError>
     where
         S: Serialize,
         So: Serialize,
@@ -512,7 +512,7 @@ impl Kind {
                 )
                 .await?;
         }
-        Ok(Json(serde_json::json!({})))
+        Ok(())
     }
 
     /// Deletes the object unless it changed since `revision`.
@@ -522,7 +522,7 @@ impl Kind {
         scope: &Scope,
         n: &Name,
         revision: u64,
-    ) -> Result<Json<serde_json::Value>, ApiError> {
+    ) -> Result<(), ApiError> {
         st.seam
             .delete(self.key(scope, n)?, Precondition::Revision(revision))
             .await
@@ -532,7 +532,7 @@ impl Kind {
                 }
                 e => e.into(),
             })?;
-        Ok(Json(serde_json::json!({})))
+        Ok(())
     }
 }
 
@@ -724,9 +724,10 @@ mod tests {
     use torngat_api::storage::{StoragePoolSpec, StoragePoolStatus};
 
     use super::*;
-    use crate::handlers::{node_key, require_node};
-    use crate::networks::HOST_NETWORKS;
-    use crate::storage::POOLS;
+    use crate::handlers::node_key;
+    use crate::platform::host_networks::HOST_NETWORKS;
+    use crate::platform::nodes::require_node;
+    use crate::platform::pools::POOLS;
 
     fn n(s: &str) -> Name {
         Name::new(s).unwrap()

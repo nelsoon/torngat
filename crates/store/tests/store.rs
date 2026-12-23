@@ -2371,57 +2371,61 @@ fn wait_applied_is_called_only_where_allowed() {
 /// read its entry, so every member runs a release that reads it (alpha: all are updated together).
 /// Its callers are pinned by file: its definition (`crates/store/src/lib.rs`), the store's tests,
 /// the join (`crates/controller/src/join.rs`, #258: a token spent and a node enrolled in one
-/// write), the API's node handlers (`crates/apiserver/src/handlers.rs`, #240 RR-6: a change
-/// of `compute` with its removal record, and a node's deletion, in one write each), the leader's
+/// write), the API's node handlers (`crates/apiserver/src/platform/nodes.rs`, #240 RR-6: a change
+/// of `compute` with its removal record, and a node's deletion, in one write each) and its delete
+/// of an instance (`crates/apiserver/src/handlers.rs`), the leader's
 /// removal pass (`crates/controller/src/removals.rs`, #240 RR-6: a removal of `compute` opened
 /// on the condition that its node record is as read), the API's node registrations
-/// (`crates/apiserver/src/registrations.rs`, #167: a registration made on the condition that the
-/// name has no identity, no node record and no registration), the controller's placements on a
-/// node (`crates/controller/src/node_refs.rs`, #181: an instance or an import placed on the
+/// (`crates/apiserver/src/platform/registrations.rs`, #167: a registration made on the condition
+/// that the name has no identity, no node record and no registration), the controller's placements
+/// on a node (`crates/controller/src/node_refs.rs`, #181: an instance or an import placed on the
 /// condition that its node record is as read), the API's objects made on a node
 /// (`crates/apiserver/src/crud.rs`, #181: a pool or a host network made on the condition that
-/// its node record is as read), the API's join tokens (`crates/apiserver/src/join_tokens.rs`,
-/// #181: a token bound to a name made on the condition that the name has no node record and no
-/// identity), the node index's tests (`crates/controller/src/node_index/tests.rs`: a
-/// transaction's changes reach a node whole), the leader's operation pass
-/// (`crates/controller/src/ops.rs`, #157: an operation done and its instance's link cleared in one
-/// write, on the condition that the instance is as read), the serving program's handle
-/// (`crates/seam/src/lib.rs`, #144 S2-2: it passes a transaction on once its conditions are on
-/// its read list and its operations on its write list) with its tests (`crates/seam/src/tests.rs`),
-/// `Node.Remove` (`crates/seam/src/operations/remove.rs`, the API's node deletion of #240 RR-6
-/// moved to the controller program's side) and the scheduler view's tests
-/// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1: a change of two keys in one
-/// entry reaches the view whole), and the seam's server and client (`crates/seam/src/server/mod.rs`,
-/// `crates/seam/src/client/mod.rs`, #144 S2-5b: the handle's `transact` spoken over the seam's
-/// socket) with the server's tests (`crates/seam/src/server/tests.rs`), the scheduling caller's
-/// tests (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a: its lists hold for a transaction
-/// too), and the provider networks' address allocations (#144 S2-4n): the interface pass
+/// its node record is as read), the API's join tokens
+/// (`crates/apiserver/src/platform/join_tokens.rs`, #181: a token bound to a name made on the
+/// condition that the name has no node record and no identity), the node index's tests
+/// (`crates/controller/src/node_index/tests.rs`: a transaction's changes reach a node whole), the
+/// leader's operation pass (`crates/controller/src/ops.rs`, #157: an operation done and its
+/// instance's link cleared in one write, on the condition that the instance is as read), the
+/// serving program's handle (`crates/seam/src/lib.rs`, #144 S2-2: it passes a transaction on once
+/// its conditions are on its read list and its operations on its write list) with its tests
+/// (`crates/seam/src/tests.rs`), `Node.Remove` (`crates/seam/src/operations/remove.rs`, the API's
+/// node deletion of #240 RR-6 moved to the controller program's side) and the scheduler view's
+/// tests (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1: a change of two keys in
+/// one entry reaches the view whole), and the seam's server and client
+/// (`crates/seam/src/server/mod.rs`, `crates/seam/src/client/mod.rs`, #144 S2-5b: the handle's
+/// `transact` spoken over the seam's socket) with the server's tests
+/// (`crates/seam/src/server/tests.rs`), the scheduling caller's tests
+/// (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a: its lists hold for a transaction too), and
+/// the provider networks' address allocations (#144 S2-4n): the interface pass
 /// (`crates/controller/src/interfaces.rs`, an address given on the condition that the provider
 /// network and its record are as read) and the API's provider networks
-/// (`crates/apiserver/src/networks.rs`, a provider network deleted with its record, on the
-/// condition that both are as read), the removal of an instance's record
+/// (`crates/apiserver/src/platform/provider_networks.rs`, a provider network deleted with its
+/// record, on the condition that both are as read), the removal of an instance's record
 /// (`crates/seam/src/remove_instance.rs`, #602: with what becomes of its boot volume, on the
 /// condition that both are as read), the volumes the scheduling passes make
 /// (`crates/controller/src/disks.rs`, #145: an instance's boot volume and, by its `create_volume`
 /// called from `crates/controller/src/images.rs`, an image's volumes, each made on the condition
 /// that its owner's record is as read), and the API's organizations and projects
-/// (`crates/apiserver/src/tenancy.rs`, #555: a record made with its state key, on the condition
-/// that neither is there, and a write in one on the condition that its state key is as read), the
-/// platform's own (`crates/apiserver/src/tenancy/platform.rs`, #553, made in the same way), and
-/// `Volume.Key` (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a
-/// volume's, on the condition that the project's state key is as read). A change that adds a
-/// caller adds its file here by name.
+/// (`crates/apiserver/src/tenancy.rs` and `crates/apiserver/src/platform/organizations.rs`, #555: a
+/// record made with its state key, on the condition that neither is there, and a write in one on
+/// the condition that its state key is as read), the platform's own
+/// (`crates/apiserver/src/tenancy/platform.rs`, #553, made in the same way), and `Volume.Key`
+/// (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a volume's, on the
+/// condition that the project's state key is as read). A change that adds a caller adds its file
+/// here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 25] = [
+    const ALLOWED: [&str; 27] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "crates/controller/src/removals.rs",
-        "crates/apiserver/src/registrations.rs",
+        "crates/apiserver/src/platform/registrations.rs",
         "crates/controller/src/node_refs.rs",
         "crates/apiserver/src/crud.rs",
-        "crates/apiserver/src/join_tokens.rs",
+        "crates/apiserver/src/platform/join_tokens.rs",
         "crates/controller/src/node_index/tests.rs",
         "crates/controller/src/ops.rs",
         "crates/seam/src/lib.rs",
@@ -2433,11 +2437,12 @@ fn transact_is_called_only_where_allowed() {
         "crates/seam/src/server/tests.rs",
         "crates/seam/src/tests/scheduling.rs",
         "crates/controller/src/interfaces.rs",
-        "crates/apiserver/src/networks.rs",
+        "crates/apiserver/src/platform/provider_networks.rs",
         "crates/seam/src/remove_instance.rs",
         "crates/controller/src/disks.rs",
         "crates/apiserver/src/tenancy.rs",
         "crates/apiserver/src/tenancy/platform.rs",
+        "crates/apiserver/src/platform/organizations.rs",
         "crates/controller/src/volume_keys.rs",
     ];
     let found = files_using("transact");
@@ -2467,12 +2472,13 @@ fn transact_is_called_only_where_allowed() {
 /// `Transaction::check`. So the files that name the entry's variant or make a transaction are
 /// pinned too: the store, its tests, the peer transport's append check and its tests, the join
 /// (`crates/controller/src/join.rs`, which makes the one it sends to `transact`), the API's
-/// node handlers (`crates/apiserver/src/handlers.rs`, #240 RR-6, likewise), the leader's removal
+/// node handlers (`crates/apiserver/src/platform/nodes.rs`, #240 RR-6, likewise) and its delete of
+/// an instance (`crates/apiserver/src/handlers.rs`, likewise), the leader's removal
 /// pass (`crates/controller/src/removals.rs`, likewise), the API's node registrations
-/// (`crates/apiserver/src/registrations.rs`, #167, likewise), the controller's placements on a
-/// node (`crates/controller/src/node_refs.rs`, #181, likewise), the API's objects made on a node
-/// (`crates/apiserver/src/crud.rs`, #181, likewise), the API's join tokens
-/// (`crates/apiserver/src/join_tokens.rs`, #181, likewise), the node index's tests
+/// (`crates/apiserver/src/platform/registrations.rs`, #167, likewise), the controller's placements
+/// on a node (`crates/controller/src/node_refs.rs`, #181, likewise), the API's objects made on a
+/// node (`crates/apiserver/src/crud.rs`, #181, likewise), the API's join tokens
+/// (`crates/apiserver/src/platform/join_tokens.rs`, #181, likewise), the node index's tests
 /// (`crates/controller/src/node_index/tests.rs`), the leader's operation pass
 /// (`crates/controller/src/ops.rs`, #157, likewise), `Node.Remove`
 /// (`crates/seam/src/operations/remove.rs`, #144 S2-2, likewise), the serving program's
@@ -2482,11 +2488,12 @@ fn transact_is_called_only_where_allowed() {
 /// handle) and the scheduler view's tests
 /// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1), the interface pass
 /// (`crates/controller/src/interfaces.rs`, #144 S2-4n, likewise), the API's provider networks
-/// (`crates/apiserver/src/networks.rs`, #144 S2-4n, likewise), the removal of an instance's
-/// record (`crates/seam/src/remove_instance.rs`, #602, likewise), the volumes of instances and
-/// images (`crates/controller/src/disks.rs`, #145, likewise, for
+/// (`crates/apiserver/src/platform/provider_networks.rs`, #144 S2-4n, likewise), the removal of an
+/// instance's record (`crates/seam/src/remove_instance.rs`, #602, likewise), the volumes of
+/// instances and images (`crates/controller/src/disks.rs`, #145, likewise, for
 /// `crates/controller/src/images.rs` too), the API's organizations and projects
-/// (`crates/apiserver/src/tenancy.rs`, #555, likewise), the platform's own
+/// (`crates/apiserver/src/tenancy.rs` and
+/// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), the platform's own
 /// (`crates/apiserver/src/tenancy/platform.rs`, #553, likewise) and `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555, likewise). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
@@ -2499,11 +2506,12 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f.starts_with("crates/peer/src/tests/")
             || f == "crates/controller/src/join.rs"
             || f == "crates/apiserver/src/handlers.rs"
+            || f == "crates/apiserver/src/platform/nodes.rs"
             || f == "crates/controller/src/removals.rs"
-            || f == "crates/apiserver/src/registrations.rs"
+            || f == "crates/apiserver/src/platform/registrations.rs"
             || f == "crates/controller/src/node_refs.rs"
             || f == "crates/apiserver/src/crud.rs"
-            || f == "crates/apiserver/src/join_tokens.rs"
+            || f == "crates/apiserver/src/platform/join_tokens.rs"
             || f == "crates/controller/src/node_index/tests.rs"
             || f == "crates/controller/src/ops.rs"
             || f == "crates/seam/src/operations/remove.rs"
@@ -2512,11 +2520,12 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"
             || f == "crates/controller/src/interfaces.rs"
-            || f == "crates/apiserver/src/networks.rs"
+            || f == "crates/apiserver/src/platform/provider_networks.rs"
             || f == "crates/seam/src/remove_instance.rs"
             || f == "crates/controller/src/disks.rs"
             || f == "crates/apiserver/src/tenancy.rs"
             || f == "crates/apiserver/src/tenancy/platform.rs"
+            || f == "crates/apiserver/src/platform/organizations.rs"
             || f == "crates/controller/src/volume_keys.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {

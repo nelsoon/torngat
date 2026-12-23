@@ -3,6 +3,7 @@
 use std::fmt;
 
 use time::{Duration, OffsetDateTime};
+use torngat_api::identity::Groups;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -277,15 +278,15 @@ impl Signed<'_> {
         Ok(expires.min(too_old_after))
     }
 
-    fn groups(&self) -> Result<Vec<String>, Refusal> {
+    fn groups(&self) -> Result<Groups, Refusal> {
         let Some(name) = self.provider.groups_claim.as_deref() else {
-            return Ok(Vec::new());
+            return Ok(Groups::NotStated);
         };
         if self.groups_are_elsewhere(name) {
             return Err(Refusal::GroupsNotInToken);
         }
         let groups = match self.claims.get(name) {
-            None => return Ok(Vec::new()),
+            None => return Ok(Groups::NotStated),
             Some(Json::List(groups)) => groups,
             Some(_) => return Err(Refusal::BadGroups),
         };
@@ -301,6 +302,7 @@ impl Signed<'_> {
                     .map(str::to_owned)
             })
             .collect::<Option<_>>()
+            .map(Groups::Stated)
             .ok_or(Refusal::BadGroups)
     }
 
@@ -338,7 +340,7 @@ impl fmt::Debug for SubjectKey {
 pub struct Identity {
     provider: Uuid,
     subject: String,
-    groups: Vec<String>,
+    groups: Groups,
     until: OffsetDateTime,
 }
 
@@ -353,8 +355,8 @@ impl Identity {
         &self.subject
     }
 
-    /// The groups, as the token lists them.
-    pub fn groups(&self) -> &[String] {
+    /// The groups, as the token lists them, or that it says nothing of them.
+    pub fn groups(&self) -> &Groups {
         &self.groups
     }
 

@@ -21,6 +21,7 @@ use serde::Deserialize;
 use torngat_api::Name;
 use uuid::Uuid;
 
+use crate::answer::Stream;
 use crate::handlers::load_instance;
 use crate::{ApiError, AppState};
 
@@ -187,7 +188,7 @@ pub async fn get_console_output(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
     q: Result<Query<OutputQuery>, QueryRejection>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Stream, ApiError> {
     let Query(q) = q.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let bytes = q.bytes.unwrap_or(DEFAULT_BYTES);
     if !(1..=MAX_BYTES).contains(&bytes) {
@@ -204,7 +205,7 @@ pub async fn get_console_output(
         (header::CACHE_CONTROL, "no-store"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
-    Ok((headers, out))
+    Ok(Stream((headers, out).into_response()))
 }
 
 /// A session closes after this long without a message from its client (pings count).
@@ -237,7 +238,7 @@ pub async fn console_session(
     Path((org, project, instance)): Path<(String, String, String)>,
     q: Result<Query<SessionQuery>, QueryRejection>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Stream, ApiError> {
     let Query(q) = q.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let ws = ws.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let (node, uid) = placed(&st, &org, &project, &instance).await?;
@@ -247,7 +248,7 @@ pub async fn console_session(
         .map_err(api_error)?;
     let what = format!("orgs/{org}/projects/{project}/instances/{instance}");
     tracing::info!(instance = %what, node = %node.name, mode = ?q.mode, "console session opened");
-    Ok(ws
+    let upgraded = ws
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
         .write_buffer_size(WRITE_BUFFER)
@@ -267,7 +268,8 @@ pub async fn console_session(
             if let Some(ended) = &st.consoles.ended {
                 ended(end);
             }
-        }))
+        });
+    Ok(Stream(upgraded))
 }
 
 /// How often a session looks whether its controller still leads.

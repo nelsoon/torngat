@@ -1,4 +1,5 @@
-//! Images: of the platform (operator API) and of a project (tenant API).
+//! Images of a project (tenant API), and what those of the platform share with them
+//! ([`crate::platform::images`]).
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -6,9 +7,13 @@ use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::Scope;
 use torngat_api::image::{Image, ImageError, ImagePhase, ImageSpec, image_volume, staging_volume};
+use torngat_api::settings::ImageSettings;
 use torngat_api::storage::Volume;
+use torngat_api::view::{Empty, ImageView, Upload, UploadPart};
+use torngat_store::Key;
 use uuid::Uuid;
 
+use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
 use crate::handlers::{
@@ -35,7 +40,7 @@ pub struct CreateImageQuery {
     image_id: String,
 }
 
-async fn create(
+pub(crate) async fn create(
     st: &AppState,
     project: Option<&Authorized>,
     q: Params<CreateImageQuery>,
@@ -50,11 +55,11 @@ async fn create(
     IMAGES.create(st, within, n, Uuid::now_v7(), input).await
 }
 
-async fn get(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>, ApiError> {
+pub(crate) async fn get(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>, ApiError> {
     IMAGES.get(st, &scope, &name("image", image)?).await
 }
 
-async fn list(
+pub(crate) async fn list(
     st: &AppState,
     scope: &Scope,
     q: Params<ListQuery>,
@@ -62,7 +67,7 @@ async fn list(
     IMAGES.list(st, scope, q).await
 }
 
-async fn update(
+pub(crate) async fn update(
     st: &AppState,
     scope: Scope,
     image: &str,
@@ -73,12 +78,12 @@ async fn update(
     IMAGES.update(st, &scope, &n, body(b)?, check).await
 }
 
-async fn delete(
+pub(crate) async fn delete(
     st: &AppState,
     scope: Scope,
     image: &str,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(), ApiError> {
     let n = name("image", image)?;
     let cur = IMAGES.find_for_delete(st, &scope, &n, query(q)?).await?;
     let rev = cur.revision;
@@ -106,89 +111,61 @@ async fn delete(
     IMAGES.delete_later(st, &scope, &n, rev, i).await
 }
 
-// ---------- platform ----------
-
-pub async fn create_platform_image(
-    State(st): State<AppState>,
-    q: Params<CreateImageQuery>,
-    b: Body<Input<ImageSpec>>,
-) -> Result<Json<Image>, ApiError> {
-    create(&st, None, q, b).await
-}
-
-pub async fn get_platform_image(
-    State(st): State<AppState>,
-    Path(image): Path<String>,
-) -> Result<Json<Image>, ApiError> {
-    get(&st, Scope::Platform, &image).await
-}
-
-pub async fn list_platform_images(
-    State(st): State<AppState>,
-    q: Params<ListQuery>,
-) -> Result<Json<ListResponse<Image>>, ApiError> {
-    list(&st, &Scope::Platform, q).await
-}
-
-pub async fn update_platform_image(
-    State(st): State<AppState>,
-    Path(image): Path<String>,
-    b: Body<Update<ImageSpec>>,
-) -> Result<Json<Image>, ApiError> {
-    update(&st, Scope::Platform, &image, b).await
-}
-
-pub async fn delete_platform_image(
-    State(st): State<AppState>,
-    Path(image): Path<String>,
-    q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    delete(&st, Scope::Platform, &image, q).await
-}
-
-// ---------- project ----------
-
 pub async fn create_image(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
-) -> Result<Json<Image>, ApiError> {
-    create(&st, Some(&authorized), q, b).await
+) -> Result<Show<ImageView>, ApiError> {
+    create(&st, Some(&authorized), q, b).await.map(Into::into)
 }
 
 pub async fn get_image(
     State(st): State<AppState>,
     Path((org, project, image)): Path<(String, String, String)>,
-) -> Result<Json<Image>, ApiError> {
-    get(&st, project_scope(&org, &project)?, &image).await
+) -> Result<Show<ImageView>, ApiError> {
+    let found = get(&st, project_scope(&org, &project)?, &image).await;
+    found.map(Into::into)
 }
 
 pub async fn list_images(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
-) -> Result<Json<ListResponse<Image>>, ApiError> {
-    list(&st, authorized.there()?, q).await
+) -> Result<Show<ListResponse<ImageView>>, ApiError> {
+    list(&st, authorized.there()?, q).await.map(Into::into)
 }
 
 pub async fn update_image(
     State(st): State<AppState>,
     Path((org, project, image)): Path<(String, String, String)>,
     b: Body<Update<ImageSpec>>,
-) -> Result<Json<Image>, ApiError> {
-    update(&st, project_scope(&org, &project)?, &image, b).await
+) -> Result<Show<ImageView>, ApiError> {
+    let changed = update(&st, project_scope(&org, &project)?, &image, b).await;
+    changed.map(Into::into)
 }
 
 pub async fn delete_image(
     State(st): State<AppState>,
     Path((org, project, image)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    delete(&st, project_scope(&org, &project)?, &image, q).await
+) -> Result<Show<Empty>, ApiError> {
+    delete(&st, project_scope(&org, &project)?, &image, q).await?;
+    Ok(Show(Empty {}))
 }
 
 // ---------- uploads ----------
+
+pub(crate) fn images_key() -> Result<Key, ApiError> {
+    Key::new("platform", ["settings", "images"]).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+pub(crate) async fn image_settings(st: &AppState) -> Result<ImageSettings, ApiError> {
+    Ok(match st.seam.get(&images_key()?).await? {
+        Some(v) => serde_json::from_slice(&v.value)?,
+        None => ImageSettings::default(),
+    })
+}
 
 impl From<torngat_uploads::UploadError> for ApiError {
     fn from(e: torngat_uploads::UploadError) -> Self {
@@ -233,13 +210,13 @@ fn store_of(st: &AppState) -> Result<&torngat_uploads::Uploads, ApiError> {
         .ok_or_else(|| ApiError::FailedPrecondition("uploads are not enabled".into()))
 }
 
-async fn put(
+pub(crate) async fn put(
     st: &AppState,
     scope: Scope,
     image: &str,
     part: u32,
     body: axum::body::Body,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<UploadPart, ApiError> {
     use futures_util::TryStreamExt;
     let uploads = store_of(st)?;
     let (i, _) = uploading(st, &scope, image).await?;
@@ -251,32 +228,31 @@ async fn put(
             tokio_util::io::StreamReader::new(stream),
         )
         .await?;
-    Ok(Json(serde_json::json!({"part": part, "bytes": bytes})))
+    Ok(UploadPart { part, bytes })
 }
 
-async fn received(
-    st: &AppState,
-    scope: Scope,
-    image: &str,
-) -> Result<Json<serde_json::Value>, ApiError> {
+pub(crate) async fn received(st: &AppState, scope: Scope, image: &str) -> Result<Upload, ApiError> {
     let uploads = store_of(st)?;
     let n = name("image", image)?;
     let i: Image = IMAGES.get(st, &scope, &n).await?.0;
-    let parts: Vec<_> = uploads
-        .parts(i.metadata.uid)
-        .await?
-        .into_iter()
-        .map(|(part, bytes)| serde_json::json!({"part": part, "bytes": bytes}))
-        .collect();
-    Ok(Json(
-        serde_json::json!({"parts": parts, "uploaded": i.status.uploaded}),
-    ))
+    let parts = uploads.parts(i.metadata.uid).await?;
+    let parts = parts.into_iter();
+    Ok(Upload {
+        parts: parts
+            .map(|(part, bytes)| UploadPart { part, bytes })
+            .collect(),
+        uploaded: i.status.uploaded,
+    })
 }
 
-async fn finish(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>, ApiError> {
+pub(crate) async fn finish(
+    st: &AppState,
+    scope: Scope,
+    image: &str,
+) -> Result<Json<Image>, ApiError> {
     let uploads = store_of(st)?;
     let (i, _) = uploading(st, &scope, image).await?;
-    let settings = crate::settings::image_settings(st).await?;
+    let settings = image_settings(st).await?;
     let len = uploads
         .finish(
             i.metadata.uid,
@@ -321,46 +297,29 @@ async fn finish(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>,
     Err(ApiError::Aborted("the image changed; retry".into()))
 }
 
-pub async fn put_platform_part(
-    State(st): State<AppState>,
-    Path((image, part)): Path<(String, u32)>,
-    body: axum::body::Body,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    put(&st, Scope::Platform, &image, part, body).await
-}
-
-pub async fn get_platform_upload(
-    State(st): State<AppState>,
-    Path(image): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    received(&st, Scope::Platform, &image).await
-}
-
-pub async fn finish_platform_upload(
-    State(st): State<AppState>,
-    Path(image): Path<String>,
-) -> Result<Json<Image>, ApiError> {
-    finish(&st, Scope::Platform, &image).await
-}
-
 pub async fn put_part(
     State(st): State<AppState>,
     Path((org, project, image, part)): Path<(String, String, String, u32)>,
     body: axum::body::Body,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    put(&st, project_scope(&org, &project)?, &image, part, body).await
+) -> Result<Show<UploadPart>, ApiError> {
+    put(&st, project_scope(&org, &project)?, &image, part, body)
+        .await
+        .map(Show)
 }
 
 pub async fn get_upload(
     State(st): State<AppState>,
     Path((org, project, image)): Path<(String, String, String)>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    received(&st, project_scope(&org, &project)?, &image).await
+) -> Result<Show<Upload>, ApiError> {
+    received(&st, project_scope(&org, &project)?, &image)
+        .await
+        .map(Show)
 }
 
 pub async fn finish_upload(
     State(st): State<AppState>,
     Path((org, project, image)): Path<(String, String, String)>,
-) -> Result<Json<Image>, ApiError> {
-    finish(&st, project_scope(&org, &project)?, &image).await
+) -> Result<Show<ImageView>, ApiError> {
+    let finished = finish(&st, project_scope(&org, &project)?, &image).await;
+    finished.map(Into::into)
 }

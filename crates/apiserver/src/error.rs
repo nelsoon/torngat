@@ -82,6 +82,9 @@ pub enum ApiError {
         /// holds.
         roles: Vec<torngat_api::iam::RoleName>,
     },
+    /// The change is an administrator key's alone, and its caller is somebody else.
+    #[error("only an administrator key can make this change")]
+    AdminKeyOnly,
     /// Whether the caller has the permission could not be decided (logged): nothing was done,
     /// `503` with `Retry-After`. Never an allow.
     #[error("the permission this request needs cannot be checked now: retry")]
@@ -106,7 +109,9 @@ impl ApiError {
             | ApiError::ApiBusy
             | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
-            ApiError::PermissionDenied { .. } => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
+            ApiError::PermissionDenied { .. } | ApiError::AdminKeyOnly => {
+                (StatusCode::FORBIDDEN, "PERMISSION_DENIED")
+            }
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             ApiError::AlreadyExists(_) | ApiError::NameTaken(_) => {
                 (StatusCode::CONFLICT, "ALREADY_EXISTS")
@@ -206,7 +211,7 @@ impl From<OpError> for ApiError {
             OpError::Conflict(m) => ApiError::Aborted(m),
             OpError::Invalid(m) => ApiError::InvalidArgument(m),
             OpError::Unavailable(_) => ApiError::Unavailable,
-            OpError::Member(e) => crate::members::member_err(e),
+            OpError::Member(e) => crate::platform::members::member_err(e),
             OpError::Store(e) => e.into(),
             OpError::Internal(m) | OpError::Unimplemented(m) | OpError::Lost(m) => {
                 ApiError::Internal(m)
