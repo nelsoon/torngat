@@ -32,6 +32,7 @@ fn not_found(n: &Name) -> ApiError {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateQuery {
     node_registration_id: String,
 }

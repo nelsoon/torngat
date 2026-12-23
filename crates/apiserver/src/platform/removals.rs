@@ -436,6 +436,8 @@ fn ended_err(n: &Name, e: MemberError) -> ApiError {
 
 /// The query of [`list`]: `state`, `running` (the default) or `ended`.
 #[derive(Debug, serde::Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RemovalsQuery {
     #[serde(default)]
     state: Option<String>,

@@ -488,6 +488,7 @@ pub(crate) async fn get(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateIdentityProviderQuery {
     pub(crate) identity_provider_id: String,
 }

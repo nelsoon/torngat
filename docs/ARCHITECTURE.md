@@ -89,8 +89,17 @@ not the stored objects: nothing a customer wrote is in it but the names. A reque
 at most 10,000 objects and then answers what it found, so a page can be short, or empty, with a
 token: only a page without one is the last.
 
-The types of `api/` can say what they are as JSON Schema 2020-12 (#562, being built: it is what the
-API's description will be made of): `schemars::JsonSchema`, only with the feature `schema` of
+**The API's description** (#562; `api/openapi/`): OpenAPI 3.1, one document for the customers' API
+and one for the operators', each with its side's routes and only the types they reach.
+`crates/apiserver/src/describe.rs` makes them from the route table (path, permission, scope, the
+types a handler takes and answers) and the errors' table, with the feature `describe`, which no release
+build has; a test compares them with the committed files. What is sent is described as strictly as
+the server reads it, what is answered open: a later release may add a field, a value or a kind. A
+type that differs has two schemas, the one that is sent named `...Input`. Every sentence in the files is
+of `api/` (Apache-2.0): the first paragraph of a type's or a field's doc comment, which is
+written for the public, or a text in `api/src/describe.rs`. Nothing serves the files yet.
+
+The types of `api/` say what they are as JSON Schema 2020-12: `schemars::JsonSchema`, only with the feature `schema` of
 `torngat-api`, which no release build has (`scripts/test-no-schemas.sh`). Most schemas are derived
 from the attributes `serde` uses; those of the types read by code of our own, and of the enums that
 read a value they do not know, are in `api/src/schema.rs`. See docs/TESTING.md.

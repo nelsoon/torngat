@@ -41,6 +41,7 @@ const READS: Reads = Reads {
 
 /// Which objects, and which page of them.
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct PlacementQuery {
     page_size: Option<usize>,
     /// The key of the last object before the page, without its keyspace: its name alone does not

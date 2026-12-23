@@ -31,6 +31,16 @@ const NODES: Kind = Kind {
     path: "nodes",
 };
 
+/// The body of a node update: an [`Update`] of a [`NodeSpec`], as it was sent, for [`node_update`]
+/// to read. The one body that is free JSON (`one_body_alone_holds_free_json`).
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "describe", schemars(inline))]
+pub struct NodeUpdateBody(
+    #[cfg_attr(feature = "describe", schemars(with = "Update<NodeSpec>"))] serde_json::Value,
+);
+
 /// Changes a node's roles, target host version and placement (#167 PR 5), the only parts of its
 /// spec that an administrator sets here, and its labels (#167, owner's decision Q254 b; checked
 /// as every object's, read by nothing in this release). They come from this call alone, never
@@ -245,9 +255,23 @@ pub async fn update_node(
     Ok(Json(node))
 }
 
-/// Forgets what an earlier attempt of an update found.
-fn empty<T>(found: &std::sync::Mutex<Option<T>>) {
-    *found.lock().unwrap_or_else(PoisonError::into_inner) = None;
+/// The body of a node update, read as every update's (strict reader) once the forms of
+/// `eligible` the stored spec never holds are taken out (owner's decision Q277 c):
+/// `"placement": "eligible"` and an empty `"role_placement"` read as the field left out.
+pub(crate) fn node_update(mut v: serde_json::Value) -> Result<Update<NodeSpec>, ApiError> {
+    if let Some(spec) = v.get_mut("spec").and_then(serde_json::Value::as_object_mut) {
+        if spec.get("placement").and_then(serde_json::Value::as_str) == Some("eligible") {
+            spec.remove("placement");
+        }
+        if spec
+            .get("role_placement")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            spec.remove("role_placement");
+        }
+    }
+    serde_json::from_value(v).map_err(|_| ApiError::InvalidArgument(UNREADABLE_BODY.into()))
 }
 
 /// The placement rules of a node update (#167 PR 5; owner's decisions Q257 a, Q264, the

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# No release binary holds the crates that write the API's schemas (#562): the feature `schema` of
-# torngat-api is for tests and tools. Asks cargo what each binary of scripts/release/
-# build-binaries.sh is built from, with the features and the target it is built with there.
-# Needs the crates of Cargo.lock on the machine (it downloads none): run it after a build.
+# No release binary holds the crates that write the API's schemas (#562): the features `schema` of
+# torngat-api and `describe` of torngat-apiserver are for tests and tools. Asks
+# cargo what each binary of scripts/release/build-binaries.sh is built from, with the features and
+# the target it is built with there. Needs the crates of Cargo.lock on the machine (it
+# downloads none): run it after a build.
 # Usage: scripts/test-no-schemas.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -31,6 +32,7 @@ check() {
 check "torngatd has no crate of the schemas" no -p torngatd
 check "the CLI has no crate of the schemas" no -p torngat-cli --target x86_64-unknown-linux-musl
 check "with the feature, they are found" yes -p torngat-api --features schema
+check "with the API server's feature, torngatd has them" yes -p torngatd --features torngat-apiserver/describe
 
 # The first two are what a release builds: another package or a feature there is checked here too.
 released=$(grep -oE 'cargo build .*' scripts/release/build-binaries.sh)

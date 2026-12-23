@@ -15,7 +15,7 @@ use torngat_api::Object;
 use torngat_api::view::{List, Shown, View};
 
 use crate::ApiError;
-use crate::shape::{BYTES, Form, Wire};
+use crate::shape::{BYTES, Described, Form, Wire};
 
 /// What a route's answer may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,13 +91,19 @@ pub trait Answered {
     const ANSWER: Answer;
     const FORM: Form;
 
+    /// Writes the schema of the type that is sent as JSON.
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = None;
+
     /// The type that is sent as JSON, by its full name; [`BYTES`] for another form.
     fn holds() -> &'static str;
 }
 
-impl<T: Shown> Answered for Show<T> {
+impl<T: Shown + Described> Answered for Show<T> {
     const ANSWER: Answer = Answer::Shown;
     const FORM: Form = Form::Json;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = Some(|g| g.subschema_for::<T>());
 
     fn holds() -> &'static str {
         type_name::<T>()
@@ -107,6 +113,8 @@ impl<T: Shown> Answered for Show<T> {
 impl<T: Wire> Answered for Json<T> {
     const ANSWER: Answer = Answer::Whole;
     const FORM: Form = Form::Json;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = Some(|g| g.subschema_for::<T>());
 
     fn holds() -> &'static str {
         type_name::<T>()
@@ -116,6 +124,8 @@ impl<T: Wire> Answered for Json<T> {
 impl<T: Wire> Answered for Once<T> {
     const ANSWER: Answer = Answer::Whole;
     const FORM: Form = Form::Json;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = Some(|g| g.subschema_for::<T>());
 
     fn holds() -> &'static str {
         type_name::<T>()
@@ -149,6 +159,8 @@ not_json!(Bytes, Whole, Bytes);
 impl<T: Answered> Answered for Result<T, ApiError> {
     const ANSWER: Answer = T::ANSWER;
     const FORM: Form = T::FORM;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = T::SCHEMA;
 
     fn holds() -> &'static str {
         T::holds()

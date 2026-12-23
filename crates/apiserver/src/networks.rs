@@ -55,6 +55,7 @@ pub(crate) async fn exists<
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateNetworkQuery {
     network_id: String,
 }

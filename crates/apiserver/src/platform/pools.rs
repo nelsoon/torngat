@@ -23,6 +23,7 @@ pub(crate) const POOLS: Kind = Kind {
 };
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreatePoolQuery {
     storage_pool_id: String,
 }

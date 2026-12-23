@@ -108,6 +108,7 @@ const UNFINISHED: &str = "deleted, but what it left is not all removed yet: send
 const CREATE_PAGES: usize = 64;
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct DeleteTenancyQuery {
     uid: Option<Uuid>,
     etag: Option<String>,

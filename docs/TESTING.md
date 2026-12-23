@@ -276,6 +276,26 @@ a schema by hand and its values in `what_a_name_s_reader_refuses_its_schema_refu
 `crate::validate` checks a value against a schema with the keywords the description uses, and
 fails on any other.
 
+## The API's description
+
+`api/openapi/customer.json` and `operator.json` are generated and committed. After a change of a
+route, of a type of `api/` or of its doc comments:
+
+```sh
+cargo run -p torngat-apiserver --features describe --example describe
+```
+
+`the_committed_description_is_the_generated_one` fails until then and shows the first lines that
+differ. The other tests are in `crates/apiserver/src/describe/tests.rs`
+(`cargo test -p torngat-apiserver --all-features describe`). They pin the names that a client's
+generated code has: the operations' ids (a permission's name, or a method in `SHARED` where several
+calls share one) and the schemas'.
+
+The first paragraph of a doc comment in `api/` is published: say there what a user of the API needs,
+and after an empty line what is for who changes the code. An issue or decision in parentheses is
+left out; `no_description_says_anything_internal` fails on any other, on a link or a name of the code.
+A new parameter needs its text in `api/src/describe.rs`.
+
 ## Tests cited by docs/SECURITY-NOTES.md
 
 Each sub-point (the leaf bullet) of `docs/SECURITY-NOTES.md` names the test that enforces it after
