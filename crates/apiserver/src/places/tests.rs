@@ -280,20 +280,22 @@ impl std::io::Write for Logs {
 }
 
 /// What this thread logs until the guard is dropped: the lines with `text`.
-fn logged(text: &'static str) -> (tracing::subscriber::DefaultGuard, impl Fn() -> Vec<String>) {
+fn logged(text: &'static str) -> (impl Sized, impl Fn() -> Vec<String>) {
     let logs = Logs::default();
     let writer = logs.clone();
     let all = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone());
+    // With one subscriber in the process, `tracing` asks only the thread that first reaches a log line
+    // whether the line is wanted, and keeps the answer for all. With two it asks both (#139).
+    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let set = tracing::subscriber::set_default(all.finish());
-    tracing::callsite::rebuild_interest_cache();
     let lines = move || {
         let all = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         let of = all.lines().filter(|l| l.contains(text));
         of.map(str::to_owned).collect()
     };
-    (set, lines)
+    ((second, set), lines)
 }
 
 /// The log has one line at the end of a minute in which something was refused, with the counts and
@@ -301,6 +303,21 @@ fn logged(text: &'static str) -> (tracing::subscriber::DefaultGuard, impl Fn() -
 #[tokio::test(start_paused = true)]
 async fn a_minute_with_refusals_is_logged_once() {
     let (_set, lines) = logged("API requests at once");
+    // Another test's minute with a refusal, on a thread without a subscriber, is logged first.
+    let elsewhere = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build();
+        runtime.unwrap().block_on(async {
+            let p = Places::with(SMALL);
+            let _held = [(); 2].map(|()| p.take(Listener::Network, &key(1)).unwrap());
+            assert!(p.take(Listener::Network, &key(1)).is_err());
+            let log = p.log_every_minute();
+            assert!(tokio::time::timeout(2 * LOG_EVERY, log).await.is_err());
+        });
+    };
+    std::thread::spawn(elsewhere).join().unwrap();
     let p = Places::with(SMALL);
     let places = p.clone();
     let log = tokio::spawn(async move { places.log_every_minute().await });
