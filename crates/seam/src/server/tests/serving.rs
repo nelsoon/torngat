@@ -708,7 +708,14 @@ async fn a_replaced_relay_call_gives_its_place_back() {
     );
     assert_eq!(waiting.await.unwrap(), Err(RelayFailure::NotConnected));
     eventually_attached(&over).await;
-    // The first connection opens a relay call again: it has its place back.
+    // The first connection (the oldest) has its place back, though the proof is still held: its
+    // client can see the call's end a moment before the server's task ends (#139).
+    eventually(async || {
+        let first = s.conns.lock().unwrap()[0].upgrade();
+        first.is_some_and(|c| c.relays.available_permits() == crate::bounds::RELAYS)
+    })
+    .await;
+    // It opens a relay call again.
     let again = tokio::spawn({
         let c = c.clone();
         async move { c.serve_relay(Arc::new(Quoting::with(&[(n1, 1)]))).await }
