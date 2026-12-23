@@ -1722,57 +1722,153 @@ async fn a_project_whose_state_cannot_be_read_is_not_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
-/// #553: the platform's own organization is read, listed and changed, and holds projects, like any
-/// other; it is not deleted, also when it is empty, and takes no identity provider. A refusal
-/// writes nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_platform_organization_is_not_deleted_and_takes_no_provider() {
-    const SYSTEM: &str = "/v1/platform/organizations/system";
-    let e = Env::new().await;
-    let found = torngat_apiserver::ensure_platform_organization(&e.store).await;
-    assert_eq!(
-        found.unwrap(),
-        torngat_apiserver::PlatformOrganization::Made
-    );
-    let (s, system) = e.call("GET", SYSTEM, None).await;
-    assert_eq!((s, &system["status"]["phase"]), (200, &json!("active")));
-    let before = e.store.export().await.unwrap();
-    let refused = |why: &str| {
-        let own = "orgs/system is the platform's own organization";
-        (400, format!("{own}: {why}"))
-    };
-    let uid = system["metadata"]["uid"].as_str().unwrap();
-    for uri in [SYSTEM.to_owned(), format!("{SYSTEM}?uid={uid}")] {
-        assert_eq!(
-            e.answer("DELETE", &uri).await,
-            refused("it cannot be deleted")
-        );
+// ---------- the project's key goes with it (#555 R3-3c) ----------
+
+impl Env {
+    /// The key record of the project `uid`.
+    async fn project_key(&self, uid: Uuid) -> Option<Value> {
+        let at = Key::new("keys", ["projects", &uid.to_string()]).unwrap();
+        let v = self.store.get(&at).await.unwrap()?;
+        Some(serde_json::from_slice(&v.value).unwrap())
     }
-    let provider = json!({"spec": {
-        "issuer": "https://login.example.com",
-        "audiences": ["torngat"],
-    }});
-    let uri = "/v1/orgs/system/identityProviders?identity_provider_id=corp";
-    let (s, v) = e.call("POST", uri, Some(provider)).await;
-    let why = "it has no identity provider of its own, the people in it are the platform's";
-    let text = v["error"]["message"].as_str().unwrap().to_owned();
-    assert_eq!((s, text), refused(why));
-    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
-    assert_eq!(e.store.export().await.unwrap(), before);
-    // The name is taken as before.
-    let again = "/v1/platform/organizations?organization_id=system";
-    assert_eq!(e.answer("POST", again).await.0, 400);
-    let project = "/v1/orgs/system/projects";
-    e.ok("POST", &format!("{project}?project_id=tools")).await;
-    let (_, tools) = e.call("GET", &format!("{project}/tools"), None).await;
-    let uid = tools["metadata"]["uid"].as_str().unwrap();
-    e.ok("DELETE", &format!("{project}/tools?uid={uid}")).await;
-    let (s, _) = e
-        .call(
-            "PATCH",
-            "/v1/orgs/system",
-            Some(json!({"spec": {"display_name": "Us"}})),
-        )
-        .await;
-    assert_eq!(s, 200);
+
+    /// The key record of a volume of `acme/web`, `wrapped` or a tombstone, as the controller program
+    /// writes it.
+    async fn volume_key(&self, volume: Uuid, wrapped: Value) {
+        let scope = json!({"kind": "project", "org": "acme", "project": "web"});
+        let record = json!({"scope": scope, "name": "data", "project_key": Uuid::now_v7(),
+                            "wrapped": wrapped});
+        self.put("keys", &["volumes", &volume.to_string()], &record)
+            .await;
+    }
+
+    async fn phase(&self) -> Value {
+        self.call("GET", WEB, None).await.1["status"]["phase"].take()
+    }
+}
+
+/// A project's delete leaves a tombstone in the place of its key, and the project made next under
+/// the name is another: it takes a volume, and its delete leaves its own tombstone and the first
+/// one as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_leaves_the_tombstone_of_the_project_s_key() {
+    let e = Env::with_project().await;
+    let old = e.web_uid().await;
+    e.ok("DELETE", &delete_of(old)).await;
+    let tombstone = e.project_key(old).await.unwrap();
+    assert!(tombstone["destroyed"].is_string(), "{tombstone}");
+
+    e.ok("POST", NEW_WEB).await;
+    let new = e.web_uid().await;
+    assert_ne!(new, old);
+    assert_eq!(e.project_key(new).await, None);
+    let (uri, body) = creates().swap_remove(1);
+    let (s, v) = e.call("POST", &uri, Some(body)).await;
+    assert_eq!(s, 200, "{v}");
+    e.ok("DELETE", &one(&uri)).await;
+    e.ok("DELETE", &delete_of(new)).await;
+    assert!(e.project_key(new).await.is_some());
+    assert_eq!(e.project_key(old).await, Some(tombstone));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A delete that the controller program refuses, as a volume's key of the project is still there or
+/// a volume's key record cannot be read, says why and leaves the project active, with all it had;
+/// the same delete sent again once that is gone ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_refused_for_a_volume_s_key_puts_the_project_back() {
+    let e = Env::with_project().await;
+    let uid = e.web_uid().await;
+    e.leave_operations(1).await;
+    let left = e.of_web().await;
+    let volume = Uuid::now_v7();
+    for (wrapped, want) in [
+        (json!("c0ffee"), "still has the key of volume"),
+        (json!(7), "cannot be read"),
+    ] {
+        e.volume_key(volume, wrapped).await;
+        let (s, v) = e.call("DELETE", &delete_of(uid), None).await;
+        assert_eq!(
+            (s, &v["error"]["status"]),
+            (400, &json!("FAILED_PRECONDITION"))
+        );
+        let why = v["error"]["message"].as_str().unwrap();
+        assert!(why.contains(want) && why.contains(&volume.to_string()));
+        assert_eq!(e.phase().await, "active", "{why}");
+        assert_eq!(e.web_uid().await, uid);
+        assert_eq!(e.project_key(uid).await, None);
+        assert_eq!(e.of_web().await, left);
+        let (uri, body) = creates().swap_remove(3);
+        assert_eq!(e.call("POST", &uri, Some(body)).await.0, 200);
+        e.ok("DELETE", &one(&uri)).await;
+        assert_eq!(e.of_web().await, left);
+    }
+    e.volume_key(volume, Value::Null).await;
+    e.ok("DELETE", &delete_of(uid)).await;
+    assert_eq!(e.of_web().await, Vec::<String>::new());
+    e.store.shutdown().await.unwrap();
+}
+
+/// A project whose key record cannot be read is not deleted: an internal error, its reason in the
+/// log only, and the project stays marked. The delete sent again once the record is right goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_stopped_by_damage_stays_marked_and_goes_on() {
+    let e = Env::with_project().await;
+    let uid = e.web_uid().await;
+    let at = uid.to_string();
+    e.put("keys", &["projects", &at], &json!({"v": 9})).await;
+    let (s, why) = e.answer("DELETE", &delete_of(uid)).await;
+    assert_eq!((s, why.as_str()), (500, "internal error"));
+    assert_eq!(e.phase().await, "deleting");
+    assert_eq!(e.project_key(uid).await, Some(json!({"v": 9})));
+    e.remove(&format!("keys/projects/{uid}")).await;
+    e.ok("DELETE", &delete_of(uid)).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// An end whose answer did not come is not a refusal: the project may be gone, so the delete writes
+/// nothing more and does not put it back. Sent again, it ends well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_whose_answer_is_lost_is_not_put_back() {
+    let e = Env::with_project().await;
+    let uid = e.web_uid().await;
+    e.leave_operations(1).await;
+    // As a delete cut after its mark, so that the end is this one's only write.
+    e.set_state(Some(uid), true).await;
+    let second = std::time::Duration::from_secs(1);
+    let hasty = e.store.clone().with_timeouts(10 * second, second);
+    let app = router(testing::state(&hasty, e._dir.path()));
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(delete_of(uid))
+        .extension(testing::admin())
+        .body(Body::empty())
+        .unwrap();
+    let volumes = Key::new("keys", ["projects", &uid.to_string()]).unwrap();
+    let (reached, release) = e.store.pause_after_next_get(volumes);
+    let writes = e.store.op_counts().1;
+    let stall = async {
+        reached.await.unwrap();
+        let until = tokio::time::Instant::now() + 4 * second;
+        e.store.stall_apply_until(until).unwrap();
+        release.send(()).unwrap();
+    };
+    let (resp, ()) = tokio::join!(app.oneshot(req), stall);
+    assert_eq!(resp.unwrap().status().as_u16(), 503);
+    assert_eq!(
+        e.store.op_counts().1,
+        writes + 1,
+        "the end, and no put back"
+    );
+    // Answered once the end, which was on its way, is applied.
+    let (s, why) = loop {
+        match e.answer("DELETE", &delete_of(uid)).await {
+            (503, _) => {}
+            other => break other,
+        }
+    };
+    assert_eq!((s, why.as_str()), (404, "orgs/acme/projects/web not found"));
+    assert!(e.project_key(uid).await.is_some());
+    assert_eq!(e.of_web().await, Vec::<String>::new());
+    e.store.shutdown().await.unwrap();
 }

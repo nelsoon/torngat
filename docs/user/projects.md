@@ -62,18 +62,16 @@ torngat project delete acme/web
 Delete what is in it first: instances, then volumes, images and networks. A delete never deletes them for you, nor their
 data: while one is there it is refused with `400 FAILED_PRECONDITION`, which lists what is left (`instances, volumes`), and
 the project stays as it was. An instance or a volume that is still being deleted counts too: wait until it is gone.
+An answer that says the project "still has the key of volume" means the same: send the delete again a little later.
 
 - Send the project's `uid`. `torngat project delete` reads it for you, and prints it; in a script, give `--uid UID`. If
   another project has the name by then, the answer is `409 ABORTED` and nothing is deleted.
 - If no answer comes, or `503`, or an answer with a `cleanup` text (the project is deleted, but not all that was kept of
-  it is removed yet), send the same delete again, with the `uid`. `404 NOT_FOUND` then means that it was done. `403 PERMISSION_DENIED`
-  after a delete you sent can mean the same, when your role was on the project alone and went with it: an `admin` of the
-  organization can send it again. Until then the project
-  may stay `deleting`: nothing can be created or changed in it, and what is in it can still be deleted. A role on it can
-  still be taken away, and none can be given.
-- The roles given on the project go with it. If many of them are taken away while the delete runs, it can answer
-  `409 ABORTED`: send it again.
-- There is no undo. The project's operations can no longer be read, and what the platform kept of the creates sent with a
+  it is removed yet), send the same delete again, with the `uid`. `404 NOT_FOUND` then means that it was done. Until then the project
+  may stay `deleting`: nothing can be created in it, and what is in it can still be deleted.
+- There is no undo. The key that protects the project's disks is no longer given out by the platform. A backup that the
+  operator made before still holds it.
+- The project's operations can no longer be read, and what the platform kept of the creates sent with a
   `request_id` is removed.
 - The name is free again. A project made with it is a new, empty one, with another `uid`, in which no `request_id` was used
   yet: do not send a create of the old project again. The create may answer `503` with `Retry-After` while the old

@@ -82,10 +82,13 @@ API that sends `{"spec": {"claims": []}}`. It can be deleted as it is.
 - The name of a deleted project can be used again; the name of a deleted organization never:
   `torngat org delete` asks you to type it, or takes it with `--confirm`.
 - What the platform kept of the creates made in a project (request ids with what was sent) and its operations go with
-  the project, and an organization's identity providers with it. Backups made before still hold them.
-- In a project or an organization that is `deleting`, also one left so by a delete that was cut short, nothing can be
-  created or changed any more, also with an administrator key: `400 FAILED_PRECONDITION`. What is in a project can still
-  be deleted. Send the delete again: it ends, or makes the object active again, and then the change goes through.
+  the project. Backups made before still hold them.
+- The key of a deleted project, which protects the keys of its disks, is no longer given out, and none is made for that
+  project again; the controller log says `project key destroyed`. Backups made before still hold it. A project is only
+  deleted once the keys of all its volumes are destroyed, so a delete sent while a volume is still being deleted is
+  refused, and the project is as it was: send it again.
+- Projects deleted with a test build from before this change keep their key in the cluster's store. Nothing uses it, and
+  nothing removes it.
 - The create of a volume sent again after the volume was deleted always answers `404 NOT_FOUND`. Before, it could make the
   volume again, empty and never usable, if the first create had been cut short.
 

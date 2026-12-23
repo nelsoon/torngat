@@ -95,14 +95,17 @@ torngat org delete acme
   the delete of its projects.
 - A refused delete changes nothing, and does not disturb what runs in the project.
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
-  that were sent), its operations and the roles given on it. With an organization go the record of its own request id,
-  its identity providers and the roles given on it. None of these hold a delete back. Backups made before still hold
-  them.
-- While a project is `deleting`, a role on it can still be taken away, and none can be given. While an organization is
-  `deleting`, neither can be done.
-- There is no way back, but for a [restore](backup.md). `torngat org delete` therefore asks you to type the organization's
-  name again: that name can never be used again. In a script, give it with
-  `--confirm acme`.
+  that were sent) and its operations. With an organization goes the record of its own request id. Backups made before
+  still hold them.
+- With a project goes its key, which protects the keys of its disks: the platform no longer gives it out, and never makes
+  another for that project. It is not erased from everything the cluster ever wrote: a backup made before, and for a time
+  the controllers' own disks, still hold it, encrypted. Delete old backups that you no longer need.
+- A project whose volumes were just deleted can be refused for a moment more, "still has the key of volume ...": the
+  delete of the volume is not over. Send the project's delete again a little later.
+- The controller log (`torngat-controller`) has one line for each project deleted, `project key destroyed`, with its `uid`.
+- The delete of a project reads one record for each volume that the cluster ever had, so it takes longer on an old, large
+  cluster: seconds, for tens of thousands of volumes. If no answer comes in time, send the same delete again.
+- There is no way back, but for a [restore](backup.md).
 - A delete that was cut short (a controller that stopped, no answer, `503`) can leave the object `deleting`: nothing can be
   made or changed in it, and what is in it can still be deleted. Send the delete again: it goes on, or makes the object
   active again if something is in it. Do that also before you change something in it, such as the protection of a volume.
@@ -152,8 +155,10 @@ organization: it answers the one the first request made, as it is now.
 | `200` | deleted. With a `cleanup` text: send the same delete again, until `404`, to remove the rest of what was kept of it |
 | `503`, "what the deleted ... left is still being removed" | deleted by an earlier try, and what was kept of it is still being removed: send the same delete again |
 | `404 NOT_FOUND` | there is none of this name: it was deleted, perhaps by an earlier try of yours |
-| `403 PERMISSION_DENIED` | the caller has no right to delete it, or, for a project, had it by a role on the project that an earlier try already deleted |
-| `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Or it is `system`, which cannot be deleted. Nothing was changed |
+| `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Nothing was changed |
+| `400 FAILED_PRECONDITION`, "still has the key of volume" | a volume of the project is still being deleted. The project is active again, with all it had: send the delete again once the volume is gone. If it stays so, see [Troubleshooting](troubleshooting.md) |
+| `400 FAILED_PRECONDITION`, "the key record of volume ... cannot be read" | a stored record is damaged, and until it is repaired no project can be deleted: see [Troubleshooting](troubleshooting.md). The project is active again |
+| `409 ABORTED`, "the delete of a project is being finished" | another project's delete is at its last step, and one ends at a time: send this one again |
 | `409 ABORTED`, "has another uid" | the name is another object's now. Yours is gone |
 | `409 ABORTED`, "changed: read it again" | other deletes of it ran at the same time, or roles on it were taken away again and again meanwhile. Read it, and send the delete again if it is still there |
 | `409 ABORTED`, "etag mismatch" | it was changed since you read the `etag` you sent. Nothing was deleted: read it again |
@@ -205,7 +210,7 @@ one again. **Before you create any organization after a restore, compare `tornga
 billing system or your own list**, and stop the program that creates organizations until you have. An organization that
 is missing can be made again under its name, but has a new `uid`.
 
-What was deleted since the backup is back. An organization deleted since is `active` again: delete it again, or its name
-is in use. The name of one that was both made and deleted since the backup is free again.
+What was deleted since the backup is back. A project deleted since is there again, with its key: delete it again. An
+organization deleted since is `active` again: delete it again, or its name is in use. The name of one that was both made and deleted since the backup is free again.
 
 A request id from after the backup is forgotten too: sent again, it makes the organization, with a new `uid`.
