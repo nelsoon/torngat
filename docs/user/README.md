@@ -35,12 +35,8 @@ makes nothing twice: it answers what the first one made (for an instance, its op
 name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
 is not known: try again with the same `request_id`. Once it was used, the same `request_id` for another name, `spec` or
 labels is refused with `400 INVALID_ARGUMENT`; a create that was refused did not use it. In a project that was deleted
-and made again with the same name, no `request_id` was used yet. A volume of that name that came back after you deleted
-the one your create made (a slow attempt of the same create; it has another `create_time`) is deleted by your next
-retry, which answers `404 NOT_FOUND`, unless it is attached to an instance or has `delete_protection`: then it stays,
-and you delete it like any volume. If a volume's create was cut short just after it made the volume (no answer, or
-`503`), and you delete that volume without sending the create again first, sending it again later makes the volume
-again, empty, and it may never become usable: delete it, and create it with a new `request_id`.
+and made again with the same name, no `request_id` was used yet. A volume that you deleted
+is not made again by its create sent again: that answers `404 NOT_FOUND`, also when the first one was cut short.
 
 Every read today is answered with the current state. Any request may carry `consistency=leader` in its query: it
 asks that the request be answered current, never from data a few seconds old, and it stays so if the platform later
@@ -266,8 +262,7 @@ POST /v1/orgs/acme/projects/web/volumes?volume_id=data
 - A `PATCH` replaces the whole `spec`: send `delete_protection` again, or it is turned off. Send the `etag` too.
 - It is placed on a node at its first use by an instance, and stays on that node.
 - A volume in an instance's `disks` cannot be deleted. Remove it from the instance (stopped) first.
-- After you deleted a volume, do not send its create again with its `request_id`: if that create was cut short, the volume
-  is made again, empty, and may never become usable: delete it, and create it with a new `request_id`.
+- To make a deleted volume again, empty, use a new `request_id`: with the old one the create answers `404 NOT_FOUND`.
 
 ## Images
 

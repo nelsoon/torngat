@@ -133,8 +133,8 @@ pub struct CreateQuery {
 /// What the request id of an instance's create was used for: what was asked, and its operation.
 /// Written with the instance, and never after: the instance may change since.
 ///
-/// The user data is kept as its SHA-256 only: nothing removes the record, and it must not hold what
-/// a tenant wrote there once the instance is deleted.
+/// The user data is kept as its SHA-256 only: the record goes only with its project, and it must not
+/// hold what a tenant wrote there once the instance is deleted.
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct RequestRecord {
     target: String,

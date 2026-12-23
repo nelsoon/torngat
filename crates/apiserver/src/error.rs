@@ -86,6 +86,10 @@ pub enum ApiError {
     /// `503` with `Retry-After`. Never an allow.
     #[error("the permission this request needs cannot be checked now: retry")]
     PermissionUnchecked,
+    /// A project cannot be made yet: what an earlier one of its name left is still being removed,
+    /// and each request removes a part. It was not made, `503` with `Retry-After`.
+    #[error("what the deleted {0} left is still being removed: retry")]
+    NotCleared(String),
     /// Details are logged, never returned to the client.
     #[error("internal error")]
     Internal(String),
@@ -113,7 +117,8 @@ impl ApiError {
             | ApiError::NoLeader
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
-            | ApiError::PermissionUnchecked => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
+            | ApiError::PermissionUnchecked
+            | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         }
     }
@@ -256,6 +261,7 @@ impl IntoResponse for ApiError {
                 | ApiError::NotCaughtUp
                 | ApiError::KeyUnchecked
                 | ApiError::PermissionUnchecked
+                | ApiError::NotCleared(_)
                 | ApiError::TooManyInFlight
                 | ApiError::PrincipalInFlight
                 | ApiError::ApiBusy

@@ -60,19 +60,32 @@ at most 10,000 objects and then answers what it found, so a page can be short, o
 token: only a page without one is the last.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
-read and changed; no delete and no folder yet). In the keyspace `tenancy`:
+read, changed and deleted; no folder yet). In the keyspace `tenancy`:
 
 | Key | Holds |
 |---|---|
 | `organizations/<org>`, `orgs/<org>/projects/<project>` | the object, its status left empty |
 | `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
-| `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; nothing removes it yet |
+| `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; it goes with the organization |
 
 A create writes them in one transaction, on the condition that none is there; a change writes the object only.
 So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
 conditioned on the revision that the API's gate read for the request (`Authorized::within`, `transact_within`; `tenancy::resolve`
 reads it again only when the write has to be tried again): it lands in that object while it is not being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
+
+**A delete** (`crates/apiserver/src/tenancy/delete.rs`) is refused at once, with nothing written, when something is in the
+object. Else it ends the object first and cleans up after, each step one write on
+the state key's revision: *mark* (`deleting`); read again what is in the object, which can only get less while the mark
+stands; *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
+state key with it (a project) or `gone` for ever (an organization). Only then what it left is removed: an
+organization's own request record, all that `iam` holds of it (its identity providers, which do not keep it from being
+deleted, and role bindings), then the rows of `LEFT` (request records, operations), in pages of one transaction,
+each on the condition that its owner is gone (no project has the name; the organization's state key is `gone` as read). A delete cut short is sent again by its caller and goes on; a create of a
+project clears first what a cut delete left, so a new project starts with nothing. What is in a project is what is
+under its path in `compute`, `images`, `storage` and `network`: a new keyspace must be listed there, or a test fails.
+The project's key record (`keys/projects/<uid>`) stays for now, unused: a project made again under the name has another uid,
+so another key.
 
 **What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the

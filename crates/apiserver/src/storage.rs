@@ -527,11 +527,11 @@ pub(crate) async fn create_requested(
         }
         // The first attempt fixed the uid, so every attempt creates or finds the same volume.
         rec = earlier;
-        if let Some(v) = find_by_uid(&st, scope, &n, rec.uid).await? {
-            break (v, revision);
-        }
-        if rec.created.is_some() {
-            return Err(ApiError::NotFound(target));
+        // The volume and the record were one write: a volume that is not there was deleted since,
+        // whatever the record says of when it was made (owner's decision Q664 a).
+        match find_by_uid(&st, scope, &n, rec.uid).await? {
+            Some(v) => break (v, revision),
+            None => return Err(ApiError::NotFound(target)),
         }
     };
     if rec.created.is_none() {
@@ -549,8 +549,10 @@ pub(crate) async fn create_requested(
         {
             Ok(_) => return Ok(volume),
             Err(StoreError::PreconditionFailed { .. }) => {
+                // Gone, or another project's: it went with its project, which was deleted once the
+                // volume was.
                 let now = request.earlier(&st).await?;
-                rec = now.ok_or(ApiError::Unavailable)?.0;
+                rec = now.ok_or_else(|| ApiError::NotFound(target.clone()))?.0;
             }
             Err(e) => return Err(e.into()),
         }
