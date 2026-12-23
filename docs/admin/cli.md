@@ -549,7 +549,8 @@ storage pool. `placement` shows it, for every project and the platform, or for t
 `TORNGAT_PROJECT`) alone.
 
 - `--node` shows only what is on that node, and `--pool` only the volumes of that storage pool. A volume is on the node of
-  its pool. A name that does not exist gives an empty list.
+  its pool. A name that does not exist gives an empty list. What was on an earlier node of the same name, since removed,
+  is not on this one: it is in the list without `--node` only.
 - `-o json` prints each object with every field, among them `status.node`, and for a volume `status.pool`,
   `status.formatted` and `status.open` (its node has it open).
 - The API: `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, with `org`, `project` (with its `org`),

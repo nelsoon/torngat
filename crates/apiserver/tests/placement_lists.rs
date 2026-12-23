@@ -18,6 +18,15 @@ struct Env {
     _dir: TempDir,
 }
 
+/// The uid of a node; `old` was an earlier `n1`.
+fn node_uid(name: &str) -> Uuid {
+    Uuid::from_u128(match name {
+        "n1" => 11,
+        "n2" => 12,
+        _ => 13,
+    })
+}
+
 /// Pools: `p1` is on `n1`, `p2` on `n2`. `old` is the uid of an earlier `p1`, on another node.
 fn pool_uid(name: &str) -> Uuid {
     Uuid::from_u128(match name {
@@ -40,21 +49,31 @@ impl Env {
             store,
             _dir: dir,
         };
+        for node in ["n1", "n2"] {
+            let v = json!({
+                "metadata": {"name": node, "scope": {"kind": "platform"}, "uid": node_uid(node)},
+                "spec": {"roles": ["compute"]}, "status": {},
+            });
+            e.put("platform", &["nodes", node], &v).await;
+        }
         for (pool, node) in [("p1", "n1"), ("p2", "n2")] {
             let v = json!({
                 "metadata": {"name": pool, "scope": {"kind": "platform"}, "uid": pool_uid(pool)},
                 "spec": {"node": node, "driver": "lvm", "source": "data"},
+                "status": {"node_uid": node_uid(node)},
             });
             e.put("platform", &["storagepools", pool], &v).await;
         }
-        for (at, name, node) in [
-            ("acme/web", "a", Some("n1")),
-            ("acme/web", "b", Some("n2")),
-            ("acme/webs", "a", Some("n1")),
-            ("beta/web", "a", None),
+        for (at, name, node, uid) in [
+            ("acme/web", "a", "n1", "n1"),
+            ("acme/web", "b", "n2", "n2"),
+            ("acme/webs", "a", "n1", "n1"),
+            // Of an earlier node of that name: on no node.
+            ("beta/web", "a", "n1", "old"),
         ] {
             let spec = json!({"vcpus": 1, "memory_mib": 64});
-            let status = json!({"phase": "running", "node": node, "runtime": "qemu"});
+            let status = json!({"phase": "running", "node": node,
+                "node_uid": node_uid(uid), "runtime": "qemu"});
             e.object("compute", "instances", at, name, spec, status)
                 .await;
         }
@@ -72,7 +91,7 @@ impl Env {
         for (at, node) in [("acme/web", "n1"), ("platform", "n2")] {
             let sum = json!({"sha256": "00".repeat(32)});
             let spec = json!({"volume_type": "fast", "source": {"checksum": sum}});
-            let status = json!({"phase": "importing", "node": node});
+            let status = json!({"phase": "importing", "node": node, "node_uid": node_uid(node)});
             e.object("images", "images", at, "a", spec, status).await;
         }
         e

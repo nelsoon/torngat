@@ -647,8 +647,8 @@ async fn compute_given_back_starts_what_was_held() {
 
     let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let vm = in_phase(&api, "vm-2", "running").await;
-    assert_eq!(vm["status"]["node"], "n2");
+    in_phase(&api, "vm-2", "running").await;
+    assert_eq!(on_node(&api, "vm-2").await.as_deref(), Some("n2"));
     assert_eq!(runtime.running().await.len(), 2);
     assert!(!second.is_finished(), "it ran its guest paths all along");
     e.store.shutdown().await.unwrap();
@@ -1159,8 +1159,8 @@ async fn last_instance_gone_then(datapath: Recording, give_back: bool) -> Record
         let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         create_instance(&api, "vm-2").await;
-        let vm = in_phase(&api, "vm-2", "running").await;
-        assert_eq!(vm["status"]["node"], "n2");
+        in_phase(&api, "vm-2", "running").await;
+        assert_eq!(on_node(&api, "vm-2").await.as_deref(), Some("n2"));
         assert!(!second.is_finished(), "it kept its guest paths");
         e.store.shutdown().await.unwrap();
         return datapath;

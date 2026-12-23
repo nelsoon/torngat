@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::crud::{Kind, Params, any, invalid};
 use crate::handlers::{
-    DEFAULT_PAGE, ListResponse, MAX_PAGE, decode, name, project_scope, query, shown,
+    DEFAULT_PAGE, ListResponse, MAX_PAGE, decode, name, node_uid, project_scope, query, shown,
 };
 use crate::images::IMAGES;
 use crate::storage::{POOLS, VOLUMES};
@@ -46,13 +46,28 @@ pub struct PlacementQuery {
     pool: Option<String>,
 }
 
-impl PlacementQuery {
-    /// The filter by node of a kind that has no pool.
-    fn node_only(&self) -> Result<Option<Name>, ApiError> {
-        if self.pool.is_some() {
+/// The node that is asked for, by its id (#181): what names an earlier node of the same name is not
+/// on it. Of a name that no node has, nothing is.
+struct On(Option<Uuid>);
+
+impl On {
+    async fn asked(st: &AppState, q: &PlacementQuery) -> Result<Option<Self>, ApiError> {
+        match filter("node", q.node.as_ref())? {
+            Some(node) => Ok(Some(Self(node_uid(st, &node).await?))),
+            None => Ok(None),
+        }
+    }
+
+    /// [`On::asked`] for a kind that has no pool.
+    async fn asked_alone(st: &AppState, q: &PlacementQuery) -> Result<Option<Self>, ApiError> {
+        if q.pool.is_some() {
             return Err(invalid("pool: only volumes are listed by pool"));
         }
-        filter("node", self.node.as_ref())
+        Self::asked(st, q).await
+    }
+
+    fn is(&self, node_uid: Option<Uuid>) -> bool {
+        self.0.is_some() && self.0 == node_uid
     }
 }
 
@@ -131,8 +146,8 @@ pub async fn list_instances(
     q: Params<PlacementQuery>,
 ) -> Result<Json<ListResponse<Instance>>, ApiError> {
     let q = query(q)?;
-    let node = q.node_only()?;
-    let on = |i: &Instance| is(node.as_ref(), i.status.node.as_ref());
+    let node = On::asked_alone(&st, &q).await?;
+    let on = |i: &Instance| node.as_ref().is_none_or(|n| n.is(i.status.node_uid));
     let Json(mut page) = list(&st, &INSTANCES, &q, on).await?;
     page.items = page.items.into_iter().map(shown).collect();
     Ok(Json(page))
@@ -143,8 +158,8 @@ pub async fn list_images(
     q: Params<PlacementQuery>,
 ) -> Result<Json<ListResponse<Image>>, ApiError> {
     let q = query(q)?;
-    let node = q.node_only()?;
-    let on = |i: &Image| is(node.as_ref(), i.status.node.as_ref());
+    let node = On::asked_alone(&st, &q).await?;
+    let on = |i: &Image| node.as_ref().is_none_or(|n| n.is(i.status.node_uid));
     list(&st, &IMAGES, &q, on).await
 }
 
@@ -155,7 +170,7 @@ pub async fn list_volumes(
 ) -> Result<Json<ListResponse<Volume>>, ApiError> {
     let q = query(q)?;
     let pool = filter("storage pool", q.pool.as_ref())?;
-    let pools = match filter("node", q.node.as_ref())? {
+    let pools = match On::asked(&st, &q).await? {
         Some(node) => Some(pools_of(&st, &node).await?),
         None => None,
     };
@@ -167,11 +182,11 @@ pub async fn list_volumes(
     list(&st, &VOLUMES, &q, there).await
 }
 
-/// The uids of the storage pools of `node`.
-async fn pools_of(st: &AppState, node: &Name) -> Result<Vec<Uuid>, ApiError> {
+/// The uids of the storage pools that are on `node`.
+async fn pools_of(st: &AppState, node: &On) -> Result<Vec<Uuid>, ApiError> {
     let found = Mutex::new(Vec::new());
     any(st, &POOLS.prefix(&Scope::Platform)?, |p: &StoragePool| {
-        if p.spec.node == *node {
+        if node.is(p.status.node_uid) {
             let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
             found.push(p.metadata.uid);
         }

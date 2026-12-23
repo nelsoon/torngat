@@ -18,9 +18,7 @@ use torngat_api::storage::Volume;
 use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
-use torngat_store::{
-    Key, MAX_OPERATIONS, Operation as Write, Precondition, Prefix, Store, Transaction,
-};
+use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
@@ -473,24 +471,19 @@ impl Env {
     /// Makes `s`, and nothing else of its kinds, what is stored.
     async fn store(&self, s: &Stored) {
         let mut rows = s.rows();
-        let mut writes = Vec::new();
         for keyspace in ["compute", "storage", "images", "network", "ops", "tenancy"] {
             let all = Prefix::new(keyspace, []).unwrap();
             for (key, v) in self.store.list(&all, None, 1000).await.unwrap() {
-                match rows.remove(&key) {
-                    None => writes.push(Write::Delete { key }),
-                    Some(value) if value != v.value => writes.push(Write::Put { key, value }),
+                match rows.get(&key) {
+                    None => drop(self.store.delete(key, Precondition::None).await.unwrap()),
+                    Some(value) if *value == v.value => drop(rows.remove(&key)),
                     Some(_) => {}
                 }
             }
         }
-        writes.extend(
-            rows.into_iter()
-                .map(|(key, value)| Write::Put { key, value }),
-        );
-        for some in writes.chunks(MAX_OPERATIONS) {
-            let txn = Transaction::new(Vec::new(), some.to_vec());
-            self.store.transact(txn).await.unwrap();
+        for (key, value) in rows {
+            let put = self.store.put(key, value, Precondition::None);
+            put.await.unwrap();
         }
     }
 

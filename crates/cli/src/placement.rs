@@ -34,8 +34,13 @@ pub(crate) struct On {
     node: Option<Name>,
 }
 
-/// The route of `kind`, asked for what is on `node`, in `pool`, in `project`.
-fn path(kind: &str, project: Option<&str>, on: &On, pool: Option<&Name>) -> Result<String, String> {
+/// The list at `route`, asked for what is on `node`, in `pool`, in `project`.
+fn path(
+    route: &str,
+    project: Option<&str>,
+    on: &On,
+    pool: Option<&Name>,
+) -> Result<String, String> {
     let mut query = Vec::new();
     if let Some(p) = project {
         let (org, project) =
@@ -44,7 +49,7 @@ fn path(kind: &str, project: Option<&str>, on: &On, pool: Option<&Name>) -> Resu
     }
     query.extend(on.node.as_ref().map(|n| format!("node={n}")));
     query.extend(pool.map(|p| format!("pool={p}")));
-    let mut path = format!("/v1/platform/placement/{kind}");
+    let mut path = route.to_owned();
     if !query.is_empty() {
         let _ = write!(path, "?{}", query.join("&"));
     }
@@ -67,12 +72,15 @@ pub(crate) async fn placement(c: &Client, cli: &Cli, cmd: &PlacementCmd) -> Resu
     let project = cli.project.as_deref();
     let (path, columns) = match cmd {
         PlacementCmd::Instances(on) => {
-            let path = path("instances", project, on, None)?;
+            let path = path("/v1/platform/placement/instances", project, on, None)?;
             (path, &output::PLACED)
         }
-        PlacementCmd::Images(on) => (path("images", project, on, None)?, &output::PLACED),
+        PlacementCmd::Images(on) => (
+            path("/v1/platform/placement/images", project, on, None)?,
+            &output::PLACED,
+        ),
         PlacementCmd::Volumes { on, pool } => {
-            let path = path("volumes", project, on, pool.as_ref())?;
+            let path = path("/v1/platform/placement/volumes", project, on, pool.as_ref())?;
             (path, &output::PLACED_VOLUMES)
         }
     };
@@ -98,14 +106,20 @@ mod tests {
             node: Some(n("n1")),
         };
         assert_eq!(
-            path("images", None, &all, None).unwrap(),
+            path("/v1/platform/placement/images", None, &all, None).unwrap(),
             "/v1/platform/placement/images"
         );
         assert_eq!(
-            path("volumes", Some("acme/web"), &on, Some(&n("p1"))).unwrap(),
+            path(
+                "/v1/platform/placement/volumes",
+                Some("acme/web"),
+                &on,
+                Some(&n("p1"))
+            )
+            .unwrap(),
             "/v1/platform/placement/volumes?org=acme&project=web&node=n1&pool=p1"
         );
-        assert!(path("volumes", Some("acme"), &all, None).is_err());
+        assert!(path("/v1/platform/placement/volumes", Some("acme"), &all, None).is_err());
     }
 
     /// A volume is on the node of its pool, found by the pool's uid: a pool made again under the
