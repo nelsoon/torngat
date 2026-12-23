@@ -1470,7 +1470,7 @@ mod tests {
     fn the_setting_is_read_only_in_the_join() {
         const ALLOWED: [&str; 5] = [
             "crates/controller/src/join.rs",
-            "crates/apiserver/src/settings.rs",
+            "crates/apiserver/src/platform/settings.rs",
             "crates/apiserver/src/routes.rs",
             "crates/cli/src/settings.rs",
             "api/src/settings.rs",
@@ -1897,7 +1897,7 @@ mod tests {
         const ALLOWED: [&str; 6] = [
             "crates/controller/src/keys.rs",
             "crates/controller/src/join.rs",
-            "crates/apiserver/src/registrations.rs",
+            "crates/apiserver/src/platform/registrations.rs",
             "api/src/registration.rs",
             "crates/torngatd/src/backup.rs",
             "crates/seam/src/lib.rs",

@@ -304,14 +304,19 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
     if platform != on_platform {
         return false;
     }
+    // Who can sign in and who may do what.
+    let access = permission.starts_with("iam.");
     match role {
-        "viewer" => !platform && reads,
-        // What an organization or a project says of itself is its administrator's to change.
+        "viewer" => !platform && !access && reads,
+        // An organization or a project itself is its administrator's to change and to delete.
         "editor" => {
-            !platform && !(permission.starts_with("tenancy.") && permission.ends_with(".update"))
+            let itself = [".update", ".delete"]
+                .iter()
+                .any(|v| permission.ends_with(v));
+            !platform && !access && !(permission.starts_with("tenancy.") && itself)
         }
         "admin" => !platform,
-        "auditor" => permission.starts_with("tenancy.") && reads,
+        "auditor" => (access || permission.starts_with("tenancy.")) && reads,
         "net-ops" => permission.starts_with("network."),
         "platform.viewer" => {
             let secret = [
@@ -319,10 +324,20 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
                 "joinTokens.",
                 "nodeRegistrations.",
                 "adminKeys.",
+                // Not secret, but every project's (owner's decision Q652 a).
+                "placement.list",
             ];
             platform && reads && !any(&secret)
         }
-        "platform.admin" => platform && !any(&["adminKeys.", "backup.", "members.forget"]),
+        "platform.admin" => {
+            platform
+                && !any(&[
+                    "adminKeys.",
+                    "backup.",
+                    "members.forget",
+                    "nodes.makeController",
+                ])
+        }
         _ => false,
     }
 }

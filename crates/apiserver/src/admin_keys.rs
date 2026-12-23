@@ -22,19 +22,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
-use axum::{Extension, Json};
 use tokio::time::Instant;
 use torngat_api::Name;
-use torngat_api::admin::{AdminKeyEntry, AdminKeyList, RemoveAdminKey};
-use torngat_iam::Principal;
 use torngat_pki::admin::AdminFingerprint;
 use torngat_seam::Seam;
 use torngat_store::{Cached, KeyError, Kv, Versioned};
 
-use crate::handlers::{body, query};
-use crate::{ApiError, AppState};
+use crate::ApiError;
 
 // The format is the controller program's operation's (#144 S2-3c), named here as before.
 pub use torngat_seam::operations::admin_keys::{
@@ -55,17 +49,6 @@ pub(crate) async fn read(kv: &impl Kv) -> Result<(AdminKeys, u64), ApiError> {
 /// caller (never a refusal of the caller's key, which cannot be checked).
 fn missing() -> ApiError {
     ApiError::Internal("the administrator keys are missing from the store, or unreadable".into())
-}
-
-/// Refuses a change of the keys unless `keys` (the list read for its compare-and-swap) still holds
-/// the key the request was made with: one removed after the request was let in changes nothing.
-/// The key itself, never its name: another key may have taken that since.
-fn still_held(keys: &AdminKeys, by: &Principal) -> Result<(), ApiError> {
-    if keys.holds(&by.fingerprint()) {
-        Ok(())
-    } else {
-        Err(ApiError::Unauthenticated)
-    }
 }
 
 /// The name `keys` hold `fingerprint` under.
@@ -109,14 +92,15 @@ impl KeyCache {
         })
     }
 
-    /// The name `fingerprint` is kept under: `None`, no key of the list, from the list read at most
-    /// [`CACHE_MAX_AGE`] ago if it is not there, else from a linearizable read. `503` when the
-    /// store cannot answer, `500` when the keys are missing or unreadable.
+    /// The name `fingerprint` is kept under and the revision of the list that says so: `None`, no
+    /// key of the list, from the list read at most [`CACHE_MAX_AGE`] ago if it is not there, else
+    /// from a linearizable read. `503` when the store cannot answer, `500` when the keys are
+    /// missing or unreadable.
     pub(crate) async fn name_of(
         &self,
         kv: &impl Kv,
         fingerprint: &AdminFingerprint,
-    ) -> Result<Option<Name>, ApiError> {
+    ) -> Result<Option<(Name, u64)>, ApiError> {
         let cached = self
             .current
             .get(kv, |v| v.and_then(AdminKeys::decode))
@@ -127,7 +111,8 @@ impl KeyCache {
         if !keys.holds(fingerprint) {
             return Ok(None);
         }
-        Ok(name_in(&read(kv).await?.0, fingerprint))
+        let (keys, revision) = read(kv).await?;
+        Ok(name_in(&keys, fingerprint).map(|name| (name, revision)))
     }
 
     /// The name `fingerprint` is kept under in the keys as this replica has applied them (the name
@@ -188,117 +173,6 @@ async fn local_keys(seam: &Seam) -> Result<Option<AdminKeys>, ApiError> {
         .into_stale_value()
         .map(|v| AdminKeys::decode(&v.value).ok_or_else(missing))
         .transpose()
-}
-
-fn list(keys: &AdminKeys) -> Json<AdminKeyList> {
-    Json(AdminKeyList {
-        keys: keys
-            .keys()
-            .iter()
-            .map(|k| AdminKeyEntry {
-                name: k.name.clone(),
-                fingerprint: k.fingerprint.to_string(),
-            })
-            .collect(),
-    })
-}
-
-/// Writes `keys` over the value of `revision`, through the controller program's operation
-/// `AdminKeys.Replace` (#144 S2-3c): `409` if it changed since.
-async fn replace(st: &AppState, keys: &AdminKeys, revision: u64) -> Result<(), ApiError> {
-    let written = st.seam.replace_admin_keys(keys, revision).await;
-    // Whatever the outcome: a write whose outcome is unknown may have been made.
-    st.admin_keys.forget().await;
-    Ok(written?)
-}
-
-pub async fn get_keys(State(st): State<AppState>) -> Result<Json<AdminKeyList>, ApiError> {
-    Ok(list(&read(&st.seam).await?.0))
-}
-
-/// Adds a key: refused for a name or a key already kept, and past [`MAX_ADMIN_KEYS`].
-pub async fn add_key(
-    State(st): State<AppState>,
-    Extension(by): Extension<Principal>,
-    b: Result<Json<AdminKeyEntry>, JsonRejection>,
-) -> Result<Json<AdminKeyList>, ApiError> {
-    let req = body(b)?;
-    let fingerprint =
-        AdminFingerprint::parse(&req.fingerprint).map_err(ApiError::InvalidArgument)?;
-    let (keys, revision) = read(&st.seam).await?;
-    still_held(&keys, &by)?;
-    if keys.keys().iter().any(|k| k.name == req.name) {
-        return Err(ApiError::AlreadyExists(format!(
-            "platform/adminKeys/{}",
-            req.name
-        )));
-    }
-    if keys.holds(&fingerprint) {
-        return Err(ApiError::AlreadyExists(format!("the key {fingerprint}")));
-    }
-    let keys = keys
-        .with(AdminKey {
-            name: req.name.clone(),
-            fingerprint,
-        })
-        .map_err(ApiError::FailedPrecondition)?;
-    replace(&st, &keys, revision).await?;
-    tracing::info!(
-        name = %req.name,
-        %fingerprint,
-        by = %by.fingerprint(),
-        "administrator key added"
-    );
-    Ok(list(&keys))
-}
-
-/// Removes a key: refused for the last one and for the key the request was made with (so that the
-/// caller's key remains after any removal), and, with `?fingerprint=`, unless the key under that
-/// name has that fingerprint (`409`).
-pub async fn remove_key(
-    State(st): State<AppState>,
-    Extension(by): Extension<Principal>,
-    Path(name): Path<String>,
-    q: Result<Query<RemoveAdminKey>, QueryRejection>,
-) -> Result<Json<AdminKeyList>, ApiError> {
-    let not_found = || ApiError::NotFound(format!("platform/adminKeys/{name}"));
-    let n = Name::new(name.as_str()).map_err(|_| not_found())?;
-    let expected = query(q)?
-        .fingerprint
-        .map(|f| AdminFingerprint::parse(&f).map_err(ApiError::InvalidArgument))
-        .transpose()?;
-    let (keys, revision) = read(&st.seam).await?;
-    still_held(&keys, &by)?;
-    let removed = keys
-        .keys()
-        .iter()
-        .find(|k| k.name == n)
-        .ok_or_else(not_found)?
-        .fingerprint;
-    if let Some(e) = expected
-        && e != removed
-    {
-        return Err(ApiError::Aborted(format!(
-            "the key named {n} is not {e}: it changed since it was read"
-        )));
-    }
-    if by.fingerprint() == removed {
-        return Err(ApiError::FailedPrecondition(format!(
-            "{n} is the key this request was made with: remove it with another key"
-        )));
-    }
-    let keys = keys
-        .without(&n)
-        .ok_or_else(not_found)?
-        .map_err(ApiError::FailedPrecondition)?;
-    replace(&st, &keys, revision).await?;
-    tracing::info!(
-        name = %n,
-        fingerprint = %removed,
-        by = %by.fingerprint(),
-        "administrator key removed"
-    );
-    Ok(list(&keys))
 }
 
 #[cfg(test)]
@@ -416,115 +290,6 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         assert!(!fewer.holds(&AdminFingerprint([1; 32])));
         assert!(fewer.holds(&AdminFingerprint([2; 32])));
-    }
-
-    /// A change by a key that the list read for its compare-and-swap no longer holds (removed after
-    /// its request was let in, so the handler is called straight here) is refused `401` and
-    /// changes nothing: neither an add nor a removal.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_key_removed_in_flight_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
-        let (keys, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
-        let gone = Principal::AdminKey {
-            name: name("test"),
-            fingerprint: AdminFingerprint([9; 32]),
-        };
-        let entry = AdminKeyEntry {
-            name: name("k2"),
-            fingerprint: AdminFingerprint([2; 32]).to_string(),
-        };
-        let r = add_key(State(st.clone()), Extension(gone.clone()), Ok(Json(entry))).await;
-        assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
-        let r = remove_key(
-            State(st.clone()),
-            Extension(gone),
-            Path("test".into()),
-            Ok(Query(RemoveAdminKey::default())),
-        )
-        .await;
-        assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
-        let (now, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
-        assert_eq!(now, keys, "nothing changed");
-        // The administrator's own key, held: let through.
-        let entry = AdminKeyEntry {
-            name: name("k2"),
-            fingerprint: AdminFingerprint([2; 32]).to_string(),
-        };
-        let r = add_key(
-            State(st),
-            Extension(crate::testing::principal()),
-            Ok(Json(entry)),
-        )
-        .await;
-        assert!(r.is_ok(), "{r:?}");
-        store
-            .shutdown()
-            .await
-            .unwrap_or_else(|e| unreachable!("{e}"));
-    }
-
-    /// A key is its fingerprint, never its name: when the caller's key was removed after its request
-    /// was let in, and another added under the same name, the caller's change is refused `401` and
-    /// changes nothing, an add and a removal alike.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_key_replaced_under_its_name_in_flight_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
-        let by = crate::testing::principal();
-        let replaced = AdminKeys::new(vec![key("test", 9), key("spare", 3)])
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(by.name(), &replaced.keys()[0].name);
-        crate::testing::write_keys(&store, &replaced).await;
-        let entry = AdminKeyEntry {
-            name: name("k2"),
-            fingerprint: AdminFingerprint([2; 32]).to_string(),
-        };
-        let r = add_key(State(st.clone()), Extension(by.clone()), Ok(Json(entry))).await;
-        assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
-        let r = remove_key(
-            State(st),
-            Extension(by),
-            Path("spare".into()),
-            Ok(Query(RemoveAdminKey::default())),
-        )
-        .await;
-        assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
-        let (now, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
-        assert_eq!(now, replaced, "nothing changed");
-        store
-            .shutdown()
-            .await
-            .unwrap_or_else(|e| unreachable!("{e}"));
-    }
-
-    /// A change made on a list read before another change committed is refused (`409`), and the
-    /// other change stays: the compare-and-swap on the revision read, without a race to win.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_change_of_a_stale_list_is_aborted() {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
-        let (keys, stale) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
-        let other = keys
-            .with(key("other", 2))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        replace(&st, &other, stale)
-            .await
-            .unwrap_or_else(|e| unreachable!("{e:?}"));
-        let mine = keys
-            .with(key("mine", 3))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        let r = replace(&st, &mine, stale).await;
-        assert!(matches!(r, Err(ApiError::Aborted(_))), "{r:?}");
-        let (now, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
-        assert_eq!(now, other, "the first change stays");
-        store
-            .shutdown()
-            .await
-            .unwrap_or_else(|e| unreachable!("{e}"));
     }
 
     /// This replica's copy, as the leader's cache: a key not in a copy read less than its age ago

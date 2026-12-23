@@ -483,6 +483,8 @@ fn backup_and_restore() {
 fn a_backup_carries_the_tenancy_keyspace() {
     const ORG: &str = "/v1/orgs/acme";
     const WEB: &str = "/v1/orgs/acme/projects/web";
+    // As the operator reads it, and as its create answers: with its cell.
+    const WHOLE: &str = "/v1/platform/organizations/acme";
     const TAKEN: &str = "/v1/platform/organizations?organization_id=acme";
     let new = format!("{TAKEN}&request_id=0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b");
     // Revisions start again after a restore, and etags with them.
@@ -498,7 +500,7 @@ fn a_backup_carries_the_tenancy_keyspace() {
     let asked = r#"{"spec": {"display_name": "Acme"}}"#;
     r.post(&new, asked);
     r.post("/v1/orgs/acme/projects?project_id=web", r#"{"spec": {}}"#);
-    let before = [ORG, WEB].map(|p| parsed(&r.get(p)));
+    let before = [ORG, WEB, WHOLE].map(|p| parsed(&r.get(p)));
     let file = dir.path().join("backup");
     std::fs::write(&file, r.backup()).unwrap();
     drop(r);
@@ -507,12 +509,12 @@ fn a_backup_carries_the_tenancy_keyspace() {
     let confirmed = format!("{first}\nyes\n");
     ok(torngatd_with(&restore_args(&file), &b, &confirmed));
     let r = run(&b);
-    assert_eq!([ORG, WEB].map(|p| parsed(&r.get(p))), before);
+    assert_eq!([ORG, WEB, WHOLE].map(|p| parsed(&r.get(p))), before);
     let create = |path: &str| r.send(Some(&r.key), "POST", path, asked);
     assert_eq!(create(TAKEN).0, 409);
     let (status, again) = create(&new);
     assert_eq!(status, 200);
-    assert_eq!(parsed(std::str::from_utf8(&again).unwrap()), before[0]);
+    assert_eq!(parsed(std::str::from_utf8(&again).unwrap()), before[2]);
 }
 
 /// `restore --peer-address` writes the restored node's own `spec.peer_address` with its member

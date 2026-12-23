@@ -35,12 +35,8 @@ makes nothing twice: it answers what the first one made (for an instance, its op
 name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
 is not known: try again with the same `request_id`. Once it was used, the same `request_id` for another name, `spec` or
 labels is refused with `400 INVALID_ARGUMENT`; a create that was refused did not use it. In a project that was deleted
-and made again with the same name, no `request_id` was used yet. A volume of that name that came back after you deleted
-the one your create made (a slow attempt of the same create; it has another `create_time`) is deleted by your next
-retry, which answers `404 NOT_FOUND`, unless it is attached to an instance or has `delete_protection`: then it stays,
-and you delete it like any volume. If a volume's create was cut short just after it made the volume (no answer, or
-`503`), and you delete that volume without sending the create again first, sending it again later makes the volume
-again, empty, and it may never become usable: delete it, and create it with a new `request_id`.
+and made again with the same name, no `request_id` was used yet. A volume that you deleted
+is not made again by its create sent again: that answers `404 NOT_FOUND`, also when the first one was cut short.
 
 Every read today is answered with the current state. Any request may carry `consistency=leader` in its query: it
 asks that the request be answered current, never from data a few seconds old, and it stays so if the platform later
@@ -59,6 +55,9 @@ instance), a number, or the parameter given twice is refused with `400 INVALID_A
 Today every read is current, so it is always met. After your operator recovered the platform from the loss of most
 of its controllers, an `etag` from before is still accepted, though the change it names may have been lost: read
 the object again.
+
+No field of an answer says on which node of the platform an instance, a volume or an image is: only the operator can
+read that. The text of a `status.message` or of an operation's error can still name a part of the platform.
 
 ## Projects
 
@@ -94,8 +93,9 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
   `running`, `stopping`, `stopped`, `failed` or `deleting` (see [Deleting an instance](#deleting-an-instance)).
 - Organization, project and instance names: lowercase letters, digits and `-`, starting with a letter, at
   most 63 characters.
-- `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused: someone
-  else changed it. A `PATCH` without an `etag` applies to the object as it is when the request is handled,
+- `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused (`409`): someone
+  else changed it, or the platform did (its `status`).
+  A `PATCH` without an `etag` applies to the object as it is when the request is handled,
   whatever changed since you last read it. While the request is handled, the platform updating `status`
   does not refuse it (it tries again, a few times); it is refused with `409 ABORTED` if someone else
   changes `spec` or `labels` during the request, or if `status` keeps changing through every try. Send
@@ -262,8 +262,7 @@ POST /v1/orgs/acme/projects/web/volumes?volume_id=data
 - A `PATCH` replaces the whole `spec`: send `delete_protection` again, or it is turned off. Send the `etag` too.
 - It is placed on a node at its first use by an instance, and stays on that node.
 - A volume in an instance's `disks` cannot be deleted. Remove it from the instance (stopped) first.
-- After you deleted a volume, do not send its create again with its `request_id`: if that create was cut short, the volume
-  is made again, empty, and may never become usable: delete it, and create it with a new `request_id`.
+- To make a deleted volume again, empty, use a new `request_id`: with the old one the create answers `404 NOT_FOUND`.
 
 ## Images
 

@@ -6,7 +6,6 @@ from a program such as a billing system.
 
 ## What does not work yet
 
-- **Nothing can be deleted**: neither an organization nor a project. Choose names with care.
 - **There are no folders** to group projects in. Every project is directly under its organization.
 - **There are no accounts for tenants.** Only an administrator's key can use the API, for these objects too.
 
@@ -20,9 +19,10 @@ Each organization and each project has three things that say which one it is:
 | Display name | a text for people, at most 128 bytes; may be empty. Two organizations can have the same one: it proves nothing | yes |
 | `uid` | given by the platform when the object is made; no other object ever has it | never |
 
-- An organization's name is unique on the platform. It is meant for that organization for ever: once organizations can
-  be deleted, the name of a deleted one is not given to another.
-- A project's name is unique in its organization. Two organizations can each have a project `web`.
+- An organization's name is unique on the platform. It is that organization's for ever: the name of a deleted one is never
+  given to another. Choose it with care.
+- A project's name is unique in its organization. Two organizations can each have a project `web`. The name of a deleted
+  project can be used again, by a new project with another `uid`.
 - No organization can be named `platform`, `system`, `torngat` or `default`.
 
 There is also a description, at most 256 bytes, which can change, and labels (`metadata.labels`), which a program can set.
@@ -48,7 +48,36 @@ torngat project show acme/web
 torngat project update acme/web --description "public site"
 ```
 
-`status.phase` is `active`. It is `deleting` while an object is being deleted, which nothing does yet.
+`status.phase` is `active`, or `deleting` while the object is being deleted.
+
+## Delete
+
+```sh
+torngat project delete acme/web
+torngat org delete acme
+```
+
+- **Only what is empty is deleted.** The delete of a project in which there is an instance, a volume, an image or a
+  network is refused, and says which of them are there; so is the delete of an organization with a project. Delete them
+  first, from the inside out. A project's delete never deletes a volume.
+- What the platform's operator froze is not deleted while a freeze is on it.
+- A refused delete changes nothing, and does not disturb what runs in the project.
+- With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
+  that were sent) and its operations. With an organization go the record of its own request id and its identity providers,
+  which do not hold its delete back. Backups made before still hold them.
+- There is no way back, but for a [restore](backup.md). `torngat org delete` therefore asks you to type the organization's
+  name again: that name can never be used again. In a script, give it with
+  `--confirm acme`.
+- A delete that was cut short (a controller that stopped, no answer, `503`) can leave the object `deleting`: nothing can be
+  made in it, and what is in it can still be deleted. Send the delete again: it goes on, or makes the object active again
+  if something is in it.
+
+`torngat project delete` reads the project's `uid`, deletes that project only, and prints the command that sends the same
+delete again, with `--uid UID`. In a script, give the `uid` yourself: by then, another project may have the name.
+
+An answer with a `cleanup` text means that the object is deleted, but that not all that was kept of it is removed yet: send
+the same delete again (a project's with `--uid`), until it answers `404`. A `403` after a project's delete can mean that it
+succeeded and that the caller's role went with the project: an `admin` of the organization can send it again to finish.
 
 ## From a program
 
@@ -67,7 +96,8 @@ organization: it answers the one the first request made, as it is now.
 | `200` | the organization exists, made by this request or by an earlier one with the same request id |
 | `409 ALREADY_EXISTS` | another create took the name: yours made nothing. Choose another name; the request id can be used again |
 | `400 INVALID_ARGUMENT`, "request_id was already used for a different request" | the same request id was sent before with another name, display name, description or labels: a fault in the program. Nothing was made or changed |
-| `404 NOT_FOUND` | the organization this request id made was deleted since |
+| `409 ALREADY_EXISTS`, "belonged to a deleted organization" | the name was a deleted organization's, maybe the one that this request id made. It is never given again |
+| `404 NOT_FOUND` | the organization this request id made was deleted a moment ago |
 | `503 UNAVAILABLE` | not known: send the same request again |
 
 - Send the same content each time: the request id stands for the whole request (name, display name, description, labels).
@@ -78,14 +108,30 @@ organization: it answers the one the first request made, as it is now.
 - To compare all of them, read `GET /v1/platform/organizations`. A page has 100 organizations, or `page_size` (at most
   1000); while the answer has a `next_page_token`, ask again with `page_token` set to it.
 - A project's create takes no request id. Sent again after it was made, it answers `409 ALREADY_EXISTS`: read the project.
+  `503` with a `Retry-After` header can mean that a deleted project of that name is still being cleaned up: send it again.
+- To delete a project, send its `uid`; without it the answer is `400`. An organization's `uid` can be left out, but send it
+  if you have it. Send the same delete again if the answer does not come, or is `503`.
+
+| Answer to a delete | Meaning |
+|---|---|
+| `200` | deleted. With a `cleanup` text: send the same delete again, until `404`, to remove the rest of what was kept of it |
+| `503`, "what the deleted ... left is still being removed" | deleted by an earlier try, and what was kept of it is still being removed: send the same delete again |
+| `404 NOT_FOUND` | there is none of this name: it was deleted, perhaps by an earlier try of yours |
+| `403 PERMISSION_DENIED` | the caller has no right to delete it, or, for a project, had it by a role on the project that an earlier try already deleted |
+| `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Nothing was changed |
+| `409 ABORTED`, "has another uid" | the name is another object's now. Yours is gone |
+| `409 ABORTED`, "changed: read it again" | other deletes of it ran at the same time. Read it, and send the delete again if it is still there |
+| `409 ABORTED`, "etag mismatch" | it was changed since you read the `etag` you sent. Nothing was deleted: read it again |
 
 | Operation | Request |
 |---|---|
 | Create, list | `POST /v1/platform/organizations?organization_id={name}`, `GET /v1/platform/organizations` |
-| Read | `GET /v1/platform/organizations/{name}`, or `GET /v1/orgs/{name}` (the same answer) |
+| Read | `GET /v1/platform/organizations/{name}`, or `GET /v1/orgs/{name}` (what the customer reads: without `metadata.cell`) |
 | Change | `PATCH /v1/orgs/{name}` |
 | Create, list projects | `POST /v1/orgs/{org}/projects?project_id={name}`, `GET /v1/orgs/{org}/projects` |
 | Read, change a project | `GET`, `PATCH /v1/orgs/{org}/projects/{name}` |
+| Delete a project | `DELETE /v1/orgs/{org}/projects/{name}?uid={uid}`, and `&etag={etag}` to delete it only as you read it |
+| Delete an organization | `DELETE /v1/platform/organizations/{name}`, with `uid` and `etag` if you want |
 
 A `PATCH` replaces the whole `spec`: read the object, change its `spec`, and send it back with the `metadata.etag` you
 read. A text you leave out becomes empty.
@@ -99,19 +145,21 @@ Nothing is created in a project that nobody made: an instance, a volume, an imag
 the update ([Updates and changes](changes.md#the-disks-of-projects-are-lost-at-this-update-breaking)).
 
 Instances, volumes, images and networks made before projects could be made are in projects that are only names in an
-address. They can still be read, changed and deleted. For each `ORG/PROJECT` you use, make the organization,
-then the project, with the same names. This changes nothing in what is already there, and `torngat --project ORG/PROJECT
-instance list` lists it as before.
+address. Each can still be read, changed and deleted by its name, but they are not listed: a list in a project that
+nobody made is refused with `404 NOT_FOUND` too. **List what is in them before the update, and note the names.** For each
+`ORG/PROJECT` you use, make the organization, then the project, with the same names. This changes nothing in what is
+already there, and `torngat --project ORG/PROJECT instance list` lists it as before.
 
 If the `ORG` you use is `default`, `platform`, `system` or `torngat`, it cannot be made: these names are reserved. What is
-under it can still be listed, stopped and deleted, but nothing new is created there. Nothing
-can be moved to another organization, so:
+under it can still be read, stopped and deleted by its name, but it is no longer listed, and nothing new is created there.
+Nothing can be moved to another organization, so:
 
-1. Before the update, copy the data from inside the instances to a place outside the cluster.
+1. Before the update, list the instances, volumes, images and networks of each project under it (for example `torngat --project
+   ORG/PROJECT instance list`), note the names, and copy the data from inside the instances to a place outside the cluster.
 2. After it, make an organization with another name, and its projects.
 3. Create the networks, images, volumes and instances again there, and copy the data back. The new
    instances get other addresses: change what points to the old ones (DNS, firewalls, clients).
-4. Delete the old ones.
+4. Delete the old ones, by the names you noted.
 
 ## After a restore
 
@@ -120,5 +168,8 @@ since the backup is unknown, and its name is free: another organization could be
 one again. **Before you create any organization after a restore, compare `torngat org list`, names and `uid`s, with your
 billing system or your own list**, and stop the program that creates organizations until you have. An organization that
 is missing can be made again under its name, but has a new `uid`.
+
+What was deleted since the backup is back. An organization deleted since is `active` again: delete it again, or its name
+is in use. The name of one that was both made and deleted since the backup is free again.
 
 A request id from after the backup is forgotten too: sent again, it makes the organization, with a new `uid`.

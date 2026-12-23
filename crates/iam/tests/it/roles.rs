@@ -29,7 +29,7 @@ fn holds(r: &str) -> BTreeSet<Permission> {
 /// I1: every permission, and the roles that hold it. Lines are only ever added: a role a line loses
 /// is an access someone loses, and one it gains is an access everyone with that role gains.
 ///
-/// `auditor` reads the structure and the settings: the grants and the identity providers have no
+/// `auditor` reads the structure, the settings and the identity providers: the grants have no
 /// permission yet.
 #[test]
 fn the_role_catalogue_known_answer() {
@@ -64,13 +64,21 @@ tenancy.projects.list: viewer, editor, admin, auditor
 tenancy.projects.create: editor, admin
 tenancy.projects.get: viewer, editor, admin, auditor
 tenancy.projects.update: admin
+tenancy.projects.delete: admin
+iam.providers.list: admin, auditor
+iam.providers.create: admin
+iam.providers.get: admin, auditor
+iam.providers.update: admin
+iam.providers.delete: admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
+platform.organizations.delete: platform.admin
 platform.nodes.list: platform.viewer, platform.admin
 platform.nodes.get: platform.viewer, platform.admin
 platform.nodes.update: platform.admin
 platform.nodes.delete: platform.admin
+platform.nodes.makeController: the administrator's key only
 platform.nodes.createRenewalToken: platform.admin
 platform.nodes.forceRemoveRole: platform.admin
 platform.nodes.withdrawForce: platform.admin
@@ -130,6 +138,7 @@ platform.images.get: platform.viewer, platform.admin
 platform.images.update: platform.admin
 platform.images.delete: platform.admin
 platform.images.upload: platform.admin
+platform.placement.list: platform.admin
 ";
     let catalogue = Catalogue::predefined();
     let mut found = String::new();

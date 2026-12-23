@@ -51,9 +51,9 @@ use torngat_members::removal::Removal;
 use torngat_members::{MemberError, Members, removal};
 use torngat_seam::{EndWait, OpError};
 
+use super::members::{logged, member_err, nodes};
+use super::node_records::NodeRecords;
 use crate::handlers::{body, name, node_key, query};
-use crate::members::{logged, member_err, nodes};
-use crate::node_records::NodeRecords;
 use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:forceRemoveRole`.
@@ -64,7 +64,7 @@ pub(crate) const FORGET: &str = ":forget";
 pub(crate) const WITHDRAW: &str = ":withdrawForce";
 
 /// `POST /v1/platform/nodes/{node}`: `{node}:forceRemoveRole` ([`force_remove_role`]), else the
-/// renewal token's method (`crate::renewal_tokens::post_node`, unchanged).
+/// renewal token's method (`super::renewal_tokens::post_node`, unchanged).
 pub(crate) async fn post_node(
     State(st): State<AppState>,
     Path(path): Path<String>,
@@ -82,7 +82,7 @@ pub(crate) async fn post_node(
         }
         None => {
             let b = Json::<CreateRenewalTokenRequest>::from_request(req, &st).await;
-            crate::renewal_tokens::post_node(State(st), Path(path), b)
+            super::renewal_tokens::post_node(State(st), Path(path), b)
                 .await
                 .into_response()
         }
@@ -90,7 +90,7 @@ pub(crate) async fn post_node(
 }
 
 /// `POST /v1/platform/members/{node}`: `{node}:forget` ([`forget`]), else the renewal's method
-/// (`crate::members::renew`, unchanged).
+/// (`super::members::renew`, unchanged).
 pub(crate) async fn post_member(
     State(st): State<AppState>,
     Path(path): Path<String>,
@@ -102,7 +102,7 @@ pub(crate) async fn post_member(
             let b = Json::<ForgetMember>::from_request(req, &st).await;
             forget(&st, node, by, b).await.into_response()
         }
-        None => crate::members::renew(State(st), Path(path))
+        None => super::members::renew(State(st), Path(path))
             .await
             .into_response(),
     }
@@ -299,7 +299,7 @@ async fn shown(
 /// (#181), so an instance that only names the node (on no node) holds none. The instances are
 /// read first, then the nodes: an instance placed on a node removed and joined again after a node
 /// read made first would hold nothing on its new record. A node record that does not decode
-/// fails the whole listing on purpose ([`crate::handlers::node_uids`]): no holder is shown, or
+/// fails the whole listing on purpose ([`super::nodes::node_uids`]): no holder is shown, or
 /// missed, from a partial reading.
 pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalHolder>>, ApiError> {
     let instances = torngat_store::Prefix::new("compute", ["orgs"])
@@ -326,7 +326,7 @@ pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalH
         false
     })
     .await?;
-    let uids = crate::handlers::node_uids(st).await?;
+    let uids = super::nodes::node_uids(st).await?;
     let mut by_node = BTreeMap::<Name, Vec<RemovalHolder>>::new();
     let found = found
         .into_inner()
@@ -509,7 +509,7 @@ pub(crate) async fn list(
         removal::removals_prefix().map_err(|e| ApiError::Internal(e.to_string()))?;
     let node_prefix = torngat_store::Prefix::new("platform", ["nodes"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let prefixes = crate::members::view_and([node_prefix, removals_prefix.clone()])?;
+    let prefixes = super::members::view_and([node_prefix, removals_prefix.clone()])?;
     let (records, rows): (Vec<_>, Vec<_>) = st
         .seam
         .read_prefixes(&prefixes)

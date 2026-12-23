@@ -2,7 +2,8 @@
 //! group needs and where it is served) and what it asks of its caller ([`Access`]: a permission and
 //! the scope it is asked on, or nothing more than to be authenticated). A route is added only
 //! through [`Routes::add`], which takes both, so that no route exists without them
-//! (`every_route_has_a_group`, `every_route_names_its_permission`).
+//! (`every_route_has_a_group`, `every_route_names_its_permission`). What it answers, a type a
+//! tenant may read or a stored object, is read from its handler's type ([`Answer`]).
 //!
 //! Where a request is served is decided per group ([`Group::served`]), after its caller is
 //! authenticated ([`crate::auth::gate`]). In this version every group but the server's
@@ -13,6 +14,10 @@
 //! The credential a route takes follows from the scope it declares ([`Route::credential`]): a project's routes
 //! will take a tenant's token too (R3); every route takes the administrator's key, and until
 //! tenant tokens exist nothing else.
+//!
+//! Each route is on one side of the API, the customers' or the operators' ([`Side`]), which its
+//! path says ([`sides_of`]). One router serves both sides today; each gets a listener, then a
+//! program, of its own (#571).
 
 use std::net::SocketAddr;
 
@@ -24,6 +29,8 @@ use torngat_iam::{Permission, Scope};
 use torngat_members::leader::{Known, Leading};
 
 use crate::AppState;
+pub use crate::answer::Answer;
+use crate::answer::Answers;
 
 /// What a route does, and so where it may be served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +114,34 @@ pub enum Credential {
     Administrator,
     /// The administrator's key, and from R3 a token of a tenant of the route's project.
     TenantOrAdministrator,
+}
+
+/// A side of the API: whose routes they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The customers': an organization, and what is in it.
+    Tenant,
+    /// The operators': the platform (`/v1/platform/...`).
+    Platform,
+}
+
+/// The sides that serve the route on `path` (axum's form): one, but for the version, which both do.
+/// The one place that says it. A path it does not know is on none, and no side's router serves it.
+pub fn sides_of(path: &str) -> &'static [Side] {
+    let one_or_below = |of: &str| {
+        path.strip_prefix(of)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    };
+    if path == "/v1/version" {
+        &[Side::Tenant, Side::Platform]
+    } else if path.starts_with("/v1/platform/") {
+        &[Side::Platform]
+    } else if one_or_below("/v1/orgs/{org}") || path == "/v1/operations/{id}" {
+        // An operation is of a project, which its path does not say until R3-4b.
+        &[Side::Tenant]
+    } else {
+        &[]
+    }
 }
 
 /// The HTTP methods routes use.
@@ -249,17 +284,32 @@ impl Needs {
     }
 }
 
-/// One route: a method on a path (axum's form, `{name}` for a segment), its group, and what it
-/// asks of its caller.
+/// One route: a method on a path (axum's form, `{name}` for a segment), its group, what it asks of
+/// its caller, and what it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     pub verb: Verb,
     pub path: &'static str,
     pub group: Group,
     pub access: Access,
+    /// Of its handler: only a route under a permission on the platform may answer a stored object
+    /// (`a_tenant_route_never_answers_a_stored_object`).
+    pub answer: Answer,
+    /// The handler, by its full path in the code; only the tests ask.
+    pub handler: &'static str,
 }
 
 impl Route {
+    /// Whether it asks for a permission on the platform, which no role of a tenant holds.
+    pub fn needs_the_platform(&self) -> bool {
+        matches!(self.access, Access::Needs(n) if n.scope == ScopeFrom::Platform)
+    }
+
+    /// The sides that serve it ([`sides_of`]).
+    pub fn sides(&self) -> &'static [Side] {
+        sides_of(self.path)
+    }
+
     /// Who may call it: a project's routes take a tenant's token too (from R3), every other (an
     /// organization's and a folder's too, for now) the administrator's key only.
     pub fn credential(&self) -> Credential {
@@ -291,7 +341,7 @@ impl Route {
     }
 }
 
-/// Every route of the API, with its group and what it asks of its caller.
+/// Every route of the API, with its group, what it asks of its caller and what it answers.
 #[derive(Debug, Clone, Default)]
 pub struct Table(Vec<Route>);
 
@@ -466,10 +516,13 @@ pub fn wants_on(runs: crate::Runs, allows: Option<CopyRead>) -> torngat_members:
 struct Routes {
     router: Router<AppState>,
     table: Vec<Route>,
+    /// The side whose routes alone are taken; `None`: every route.
+    only: Option<Side>,
 }
 
 impl Routes {
-    /// Adds `handler` for `verb` on `path`, in `group`, for the callers `access` says.
+    /// Adds `handler` for `verb` on `path`, in `group`, for the callers `access` says; not a route
+    /// of the other side alone.
     fn add<H, T>(
         mut self,
         verb: Verb,
@@ -479,27 +532,37 @@ impl Routes {
         handler: H,
     ) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Handler<T, AppState> + Answers<T>,
         T: 'static,
     {
+        if self
+            .only
+            .is_some_and(|side| !sides_of(path).contains(&side))
+        {
+            return self;
+        }
         self.router = self.router.route(path, on(verb.filter(), handler));
         self.table.push(Route {
             verb,
             path,
             group,
             access,
+            answer: H::ANSWER,
+            handler: std::any::type_name::<H>(),
         });
         self
     }
 }
 
-/// Every route of the API, without the layers ([`crate::router`] adds them), and its table.
-pub(crate) fn all() -> (Router<AppState>, Table) {
+/// Every route of the API, or those of the side `only`, without the layers ([`crate::router`] adds
+/// them), and their table.
+pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
-    use crate::{
-        admin_keys, backup, console, images, join_tokens, members, networks, registrations,
-        removals, settings, storage, tenancy,
+    use crate::platform::{
+        self, admin_keys, backup, host_networks, join_tokens, members, nodes, organizations,
+        placement, pools, provider_networks, registrations, removals, settings, volume_types,
     };
+    use crate::{console, identity_providers, images, networks, storage, tenancy};
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
@@ -535,12 +598,16 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     const NETWORKS: &str = "/v1/orgs/{org}/projects/{project}/networks";
     const NETWORK: &str = "/v1/orgs/{org}/projects/{project}/networks/{network}";
     const ORGANIZATIONS: &str = "/v1/platform/organizations";
+    const PLATFORM_ORGANIZATION: &str = "/v1/platform/organizations/{org}";
     const ORGANIZATION: &str = "/v1/orgs/{org}";
+    const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
+    const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
         router: Router::new(),
         table: Vec::new(),
+        only,
     }
     .add(
         Get,
@@ -604,22 +671,28 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         "/v1/platform/nodes",
         Nodes,
         platform(PlatformNodesList),
-        list_nodes,
+        nodes::list_nodes,
     )
-    .add(Get, NODE, Nodes, platform(PlatformNodesGet), get_node)
+    .add(
+        Get,
+        NODE,
+        Nodes,
+        platform(PlatformNodesGet),
+        nodes::get_node,
+    )
     .add(
         Patch,
         NODE,
         Nodes,
         platform(PlatformNodesUpdate),
-        update_node,
+        nodes::update_node,
     )
     .add(
         Delete,
         NODE,
         Nodes,
         platform(PlatformNodesDelete),
-        delete_node,
+        nodes::delete_node,
     )
     // `{node}:renewalToken`, `{node}:forceRemoveRole`
     .add(Post, NODE, Security, node_methods, removals::post_node)
@@ -834,70 +907,70 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         POOLS,
         Reads,
         platform(PlatformStoragePoolsList),
-        storage::list_pools,
+        pools::list_pools,
     )
     .add(
         Post,
         POOLS,
         Writes,
         platform(PlatformStoragePoolsCreate),
-        storage::create_pool,
+        pools::create_pool,
     )
     .add(
         Get,
         POOL,
         Reads,
         platform(PlatformStoragePoolsGet),
-        storage::get_pool,
+        pools::get_pool,
     )
     .add(
         Patch,
         POOL,
         Writes,
         platform(PlatformStoragePoolsUpdate),
-        storage::update_pool,
+        pools::update_pool,
     )
     .add(
         Delete,
         POOL,
         Writes,
         platform(PlatformStoragePoolsDelete),
-        storage::delete_pool,
+        pools::delete_pool,
     )
     .add(
         Get,
         TYPES,
         Reads,
         platform(PlatformVolumeTypesList),
-        storage::list_types,
+        volume_types::list_types,
     )
     .add(
         Post,
         TYPES,
         Writes,
         platform(PlatformVolumeTypesCreate),
-        storage::create_type,
+        volume_types::create_type,
     )
     .add(
         Get,
         TYPE,
         Reads,
         platform(PlatformVolumeTypesGet),
-        storage::get_type,
+        volume_types::get_type,
     )
     .add(
         Patch,
         TYPE,
         Writes,
         platform(PlatformVolumeTypesUpdate),
-        storage::update_type,
+        volume_types::update_type,
     )
     .add(
         Delete,
         TYPE,
         Writes,
         platform(PlatformVolumeTypesDelete),
-        storage::delete_type,
+        volume_types::delete_type,
     )
     .add(
         Get,
@@ -939,56 +1012,56 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         PLATFORM_IMAGES,
         Reads,
         platform(PlatformImagesList),
-        images::list_platform_images,
+        platform::images::list_platform_images,
     )
     .add(
         Post,
         PLATFORM_IMAGES,
         Writes,
         platform(PlatformImagesCreate),
-        images::create_platform_image,
+        platform::images::create_platform_image,
     )
     .add(
         Get,
         PLATFORM_IMAGE,
         Reads,
         platform(PlatformImagesGet),
-        images::get_platform_image,
+        platform::images::get_platform_image,
     )
     .add(
         Patch,
         PLATFORM_IMAGE,
         Writes,
         platform(PlatformImagesUpdate),
-        images::update_platform_image,
+        platform::images::update_platform_image,
     )
     .add(
         Delete,
         PLATFORM_IMAGE,
         Writes,
         platform(PlatformImagesDelete),
-        images::delete_platform_image,
+        platform::images::delete_platform_image,
     )
     .add(
         Put,
         "/v1/platform/images/{image}/upload/parts/{part}",
         Upload,
         platform(PlatformImagesUpload),
-        images::put_platform_part,
+        platform::images::put_platform_part,
     )
     .add(
         Get,
         "/v1/platform/images/{image}/upload",
         Upload,
         platform(PlatformImagesUpload),
-        images::get_platform_upload,
+        platform::images::get_platform_upload,
     )
     .add(
         Post,
         "/v1/platform/images/{image}/upload:finish",
         Upload,
         platform(PlatformImagesUpload),
-        images::finish_platform_upload,
+        platform::images::finish_platform_upload,
     )
     .add(
         Put,
@@ -1051,70 +1124,70 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         HOST_NETWORKS,
         Reads,
         platform(PlatformHostNetworksList),
-        networks::list_host_networks,
+        host_networks::list_host_networks,
     )
     .add(
         Post,
         HOST_NETWORKS,
         Writes,
         platform(PlatformHostNetworksCreate),
-        networks::create_host_network,
+        host_networks::create_host_network,
     )
     .add(
         Get,
         HOST_NETWORK,
         Reads,
         platform(PlatformHostNetworksGet),
-        networks::get_host_network,
+        host_networks::get_host_network,
     )
     .add(
         Patch,
         HOST_NETWORK,
         Writes,
         platform(PlatformHostNetworksUpdate),
-        networks::update_host_network,
+        host_networks::update_host_network,
     )
     .add(
         Delete,
         HOST_NETWORK,
         Writes,
         platform(PlatformHostNetworksDelete),
-        networks::delete_host_network,
+        host_networks::delete_host_network,
     )
     .add(
         Get,
         PROVIDER_NETWORKS,
         Reads,
         platform(PlatformProviderNetworksList),
-        networks::list_provider_networks,
+        provider_networks::list_provider_networks,
     )
     .add(
         Post,
         PROVIDER_NETWORKS,
         Writes,
         platform(PlatformProviderNetworksCreate),
-        networks::create_provider_network,
+        provider_networks::create_provider_network,
     )
     .add(
         Get,
         PROVIDER_NETWORK,
         Reads,
         platform(PlatformProviderNetworksGet),
-        networks::get_provider_network,
+        provider_networks::get_provider_network,
     )
     .add(
         Patch,
         PROVIDER_NETWORK,
         Writes,
         platform(PlatformProviderNetworksUpdate),
-        networks::update_provider_network,
+        provider_networks::update_provider_network,
     )
     .add(
         Delete,
         PROVIDER_NETWORK,
         Writes,
         platform(PlatformProviderNetworksDelete),
-        networks::delete_provider_network,
+        provider_networks::delete_provider_network,
     )
     .add(
         Get,
@@ -1156,21 +1229,28 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         ORGANIZATIONS,
         Reads,
         platform(PlatformOrganizationsList),
-        tenancy::list_organizations,
+        organizations::list_organizations,
     )
     .add(
         Post,
         ORGANIZATIONS,
         Writes,
         platform(PlatformOrganizationsCreate),
-        tenancy::create_organization,
+        organizations::create_organization,
     )
     .add(
         Get,
-        "/v1/platform/organizations/{org}",
+        PLATFORM_ORGANIZATION,
         Reads,
         platform(PlatformOrganizationsGet),
-        tenancy::get_organization,
+        organizations::get_platform_organization,
+    )
+    .add(
+        Delete,
+        PLATFORM_ORGANIZATION,
+        Writes,
+        platform(PlatformOrganizationsDelete),
+        organizations::delete_organization,
     )
     .add(
         Get,
@@ -1185,6 +1265,41 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         Writes,
         organization(TenancyOrganizationsUpdate),
         tenancy::update_organization,
+    )
+    .add(
+        Get,
+        IDENTITY_PROVIDERS,
+        Reads,
+        organization(IamProvidersList),
+        identity_providers::list_identity_providers,
+    )
+    .add(
+        Post,
+        IDENTITY_PROVIDERS,
+        Writes,
+        organization(IamProvidersCreate),
+        identity_providers::create_identity_provider,
+    )
+    .add(
+        Get,
+        IDENTITY_PROVIDER,
+        Reads,
+        organization(IamProvidersGet),
+        identity_providers::get_identity_provider,
+    )
+    .add(
+        Patch,
+        IDENTITY_PROVIDER,
+        Writes,
+        organization(IamProvidersUpdate),
+        identity_providers::update_identity_provider,
+    )
+    .add(
+        Delete,
+        IDENTITY_PROVIDER,
+        Writes,
+        organization(IamProvidersDelete),
+        identity_providers::delete_identity_provider,
     )
     .add(
         Get,
@@ -1213,19 +1328,47 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         Writes,
         project(TenancyProjectsUpdate),
         tenancy::update_project,
+    )
+    .add(
+        Delete,
+        PROJECT,
+        Writes,
+        project(TenancyProjectsDelete),
+        tenancy::delete::delete_project,
+    )
+    .add(
+        Get,
+        "/v1/platform/placement/instances",
+        Reads,
+        platform(PlatformPlacementList),
+        placement::list_instances,
+    )
+    .add(
+        Get,
+        "/v1/platform/placement/volumes",
+        Reads,
+        platform(PlatformPlacementList),
+        placement::list_volumes,
+    )
+    .add(
+        Get,
+        "/v1/platform/placement/images",
+        Reads,
+        platform(PlatformPlacementList),
+        placement::list_images,
     );
     (r.router, Table(r.table))
 }
 
 /// Every route of the API with its group: for tests that go through each one.
 pub fn table() -> Table {
-    all().1
+    all(None).1
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use serde_json::json;
     use torngat_api::iam::RoleName;
@@ -1363,6 +1506,8 @@ mod tests {
                 path,
                 group: Group::Writes,
                 access,
+                answer: Answer::Shown,
+                handler: "",
             })
         };
         let organization = Access::needs(ScopeFrom::Organization, MOVE);
@@ -1399,6 +1544,8 @@ mod tests {
                 path: "/v1/x",
                 group: Group::Reads,
                 access: Access::needs(scope, Permission::ComputeInstancesGet),
+                answer: Answer::Shown,
+                handler: "",
             };
             assert_eq!(route.credential(), want, "{scope:?}");
         }
@@ -1412,7 +1559,7 @@ mod tests {
     fn every_route_names_its_permission() {
         let table = table();
         let mut any_caller = Vec::new();
-        let mut used = std::collections::BTreeSet::new();
+        let mut used = BTreeSet::new();
         for r in table.routes() {
             let needs = match r.access {
                 Access::AnyCaller => {
@@ -1431,8 +1578,12 @@ mod tests {
                 .collect();
             let want = if r.path.starts_with("/v1/platform/") {
                 Scope::Platform
-            } else if r.path == "/v1/orgs/{org}" || r.path == "/v1/orgs/{org}/projects" {
-                // The organization itself, and the collection of its projects.
+            } else if r.path == "/v1/orgs/{org}"
+                || r.path == "/v1/orgs/{org}/projects"
+                || r.path == "/v1/orgs/{org}/identityProviders"
+                || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
+            {
+                // The organization itself, the collection of its projects, its identity providers.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -1459,8 +1610,172 @@ mod tests {
             assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
-        let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();
+        // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
+        // its own.
+        let after_the_body = [
+            // `making_a_controller_is_the_administrator_key_s_alone`
+            Permission::PlatformNodesMakeController,
+        ];
+        for p in after_the_body {
+            assert!(used.insert(p), "{p}: a route names it");
+        }
+        let all: BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
+    }
+
+    /// #571: every route is on one side, the version alone on both, and the side is the one of what
+    /// the route asks: the operators' routes are asked on the platform, with a permission of the
+    /// platform; the customers' on an organization or what is in it, with none of the platform's.
+    #[test]
+    fn every_route_has_one_side() {
+        for r in table().routes() {
+            let want: &[Side] = match r.access {
+                Access::AnyCaller => {
+                    assert_eq!(r.path, "/v1/version", "both sides serve {r:?}");
+                    &[Side::Tenant, Side::Platform]
+                }
+                Access::Needs(needs) => {
+                    let want: &[Side] = match needs.scope {
+                        ScopeFrom::Platform => &[Side::Platform],
+                        ScopeFrom::Organization
+                        | ScopeFrom::Folder
+                        | ScopeFrom::Project
+                        | ScopeFrom::Operation => &[Side::Tenant],
+                    };
+                    let methods = needs.methods.iter().map(|(_, p)| *p);
+                    for p in methods.chain([needs.permission]) {
+                        let platform = p.name().starts_with("platform.");
+                        assert_eq!(platform, want == [Side::Platform], "{p}: {r:?}");
+                    }
+                    want
+                }
+            };
+            assert_eq!(r.sides(), want, "{r:?}");
+        }
+    }
+
+    /// The handlers of the operators' routes are in [`crate::platform`], and no other route has one
+    /// from there.
+    #[test]
+    fn an_operators_handler_is_in_platform() {
+        for r in table().routes() {
+            assert!(r.handler.starts_with("torngat_apiserver::"), "{r:?}");
+            let there = r.handler.starts_with("torngat_apiserver::platform::");
+            assert_eq!(there, r.sides() == [Side::Platform], "{r:?}");
+        }
+    }
+
+    /// A path that is of no side says so: nothing is taken for the customers' or the operators'
+    /// because it is not the other's.
+    #[test]
+    fn a_path_that_is_not_known_is_on_no_side() {
+        for path in [
+            "/v1/platform",
+            "/v1/platforms/x",
+            "/v1/orgs",
+            "/v1/orgs/{other}",
+            "/v1/orgs/{org}s",
+            "/v1/operations",
+            "/v1/operations/{id}/x",
+            "/v1/version/x",
+            "/v2/orgs/{org}",
+            "/",
+        ] {
+            assert_eq!(sides_of(path), [], "{path}");
+        }
+        assert_eq!(sides_of("/v1/orgs/{org}/folders"), [Side::Tenant]);
+    }
+
+    /// The paths of each side, all of them (#571). A path added has no line until someone has decided
+    /// whose it is.
+    #[test]
+    fn the_paths_of_each_side_known_answer() {
+        const TENANT: &str = "\
+/v1/operations/{id}
+/v1/orgs/{org}
+/v1/orgs/{org}/identityProviders
+/v1/orgs/{org}/identityProviders/{provider}
+/v1/orgs/{org}/projects
+/v1/orgs/{org}/projects/{project}
+/v1/orgs/{org}/projects/{project}/images
+/v1/orgs/{org}/projects/{project}/images/{image}
+/v1/orgs/{org}/projects/{project}/images/{image}/upload
+/v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}
+/v1/orgs/{org}/projects/{project}/images/{image}/upload:finish
+/v1/orgs/{org}/projects/{project}/instances
+/v1/orgs/{org}/projects/{project}/instances/{instance}
+/v1/orgs/{org}/projects/{project}/instances/{instance}/console
+/v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput
+/v1/orgs/{org}/projects/{project}/networks
+/v1/orgs/{org}/projects/{project}/networks/{network}
+/v1/orgs/{org}/projects/{project}/volumes
+/v1/orgs/{org}/projects/{project}/volumes/{volume}
+/v1/version
+";
+        const PLATFORM: &str = "\
+/v1/version
+/v1/platform/adminKeys
+/v1/platform/adminKeys/{name}
+/v1/platform/backup
+/v1/platform/hostNetworks
+/v1/platform/hostNetworks/{network}
+/v1/platform/images
+/v1/platform/images/{image}
+/v1/platform/images/{image}/upload
+/v1/platform/images/{image}/upload/parts/{part}
+/v1/platform/images/{image}/upload:finish
+/v1/platform/joinTokens
+/v1/platform/joinTokens/{id}
+/v1/platform/members
+/v1/platform/members/{node}
+/v1/platform/nodeRegistrations
+/v1/platform/nodeRegistrations/{node}
+/v1/platform/nodes
+/v1/platform/nodes/{node}
+/v1/platform/organizations
+/v1/platform/organizations/{org}
+/v1/platform/placement/images
+/v1/platform/placement/instances
+/v1/platform/placement/volumes
+/v1/platform/providerNetworks
+/v1/platform/providerNetworks/{network}
+/v1/platform/roleRemovals
+/v1/platform/settings/boot
+/v1/platform/settings/images
+/v1/platform/settings/level
+/v1/platform/settings/newnodes
+/v1/platform/settings/nodestreams
+/v1/platform/settings/nodewrites
+/v1/platform/settings/tpm
+/v1/platform/storagePools
+/v1/platform/storagePools/{pool}
+/v1/platform/volumeTypes
+/v1/platform/volumeTypes/{type}
+";
+        for (side, known) in [(Side::Tenant, TENANT), (Side::Platform, PLATFORM)] {
+            let (_, table) = all(Some(side));
+            let found: BTreeSet<_> = table.routes().iter().map(|r| r.path).collect();
+            assert_eq!(found, known.lines().collect(), "{side:?}");
+        }
+    }
+
+    /// #145: what a tenant reads is a type `api/` lets a tenant read, or a guest's console. A stored
+    /// object, or a type that says nothing of what it holds, is answered only under a permission on
+    /// the platform, whatever its path, and by the version, which has no stored object behind it.
+    #[test]
+    fn a_tenant_route_never_answers_a_stored_object() {
+        let table = table();
+        let of = |answer| {
+            let routes = table.routes().iter().filter(move |r| r.answer == answer);
+            let tenants = routes.filter(|r| !r.needs_the_platform());
+            tenants.map(|r| (r.verb, r.path)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(Answer::Whole), [(Verb::Get, "/v1/version")]);
+        const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
+        let streams = ["console", "consoleOutput"].map(|s| format!("{INSTANCE}/{s}"));
+        let found = of(Answer::Stream);
+        assert!(found.iter().map(|(_, p)| *p).eq(&streams), "{found:?}");
+        assert!(of(Answer::Shown).len() > 25);
     }
 
     /// A custom method's suffix is in the path's last parameter, which can be the one its scope is
@@ -1574,12 +1889,19 @@ DELETE /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.del
 GET /v1/platform/organizations platform.organizations.list
 POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
+DELETE /v1/platform/organizations/{org} platform.organizations.delete
 GET /v1/orgs/{org} tenancy.organizations.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
+GET /v1/orgs/{org}/identityProviders iam.providers.list
+POST /v1/orgs/{org}/identityProviders iam.providers.create
+GET /v1/orgs/{org}/identityProviders/{provider} iam.providers.get
+PATCH /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
+DELETE /v1/orgs/{org}/identityProviders/{provider} iam.providers.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
+DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 GET /v1/version any-caller
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
@@ -1647,6 +1969,9 @@ DELETE /v1/platform/images/{image} platform.images.delete
 GET /v1/platform/images/{image}/upload platform.images.upload
 PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.upload
 POST /v1/platform/images/{image}/upload:finish platform.images.upload
+GET /v1/platform/placement/instances platform.placement.list
+GET /v1/platform/placement/volumes platform.placement.list
+GET /v1/platform/placement/images platform.placement.list
 ";
         let mut found = Vec::new();
         for r in table().routes() {
@@ -1761,9 +2086,8 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
         may.join(", ")
     }
 
-    /// Who may call each route, one line a route, a custom method's with its suffix. The roles
-    /// decide nothing yet: until the gate asks them, the administrator's key alone calls every
-    /// route, and it always may. A route added has no line until someone has decided who may call
+    /// Who may call each route, one line a route, a custom method's with its suffix. The
+    /// administrator's key always may. A route added has no line until someone has decided who may call
     /// it.
     ///
     /// An operation is the key's alone until its path says which project it is of.
@@ -1773,12 +2097,19 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
 GET /v1/platform/organizations: platform.viewer, platform.admin
 POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
+DELETE /v1/platform/organizations/{org}: platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
+GET /v1/orgs/{org}/identityProviders: admin, auditor
+POST /v1/orgs/{org}/identityProviders: admin
+GET /v1/orgs/{org}/identityProviders/{provider}: admin, auditor
+PATCH /v1/orgs/{org}/identityProviders/{provider}: admin
+DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/projects/{project}: admin
+DELETE /v1/orgs/{org}/projects/{project}: admin
 GET /v1/orgs/{org}/projects/{project}/instances: viewer, editor, admin
 POST /v1/orgs/{org}/projects/{project}/instances: editor, admin
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}: viewer, editor, admin
@@ -1871,6 +2202,9 @@ DELETE /v1/platform/images/{image}: platform.admin
 GET /v1/platform/images/{image}/upload: platform.admin
 PUT /v1/platform/images/{image}/upload/parts/{part}: platform.admin
 POST /v1/platform/images/{image}/upload:finish: platform.admin
+GET /v1/platform/placement/instances: platform.admin
+GET /v1/platform/placement/volumes: platform.admin
+GET /v1/platform/placement/images: platform.admin
 ";
         let mut found = Vec::new();
         for r in table().routes() {
@@ -1894,20 +2228,22 @@ POST /v1/platform/images/{image}/upload:finish: platform.admin
     }
 
     /// `platform.viewer` holds what lists or gets on the platform outside the security settings,
-    /// keys and tokens and the backup: all of it, and nothing else.
+    /// keys and tokens and the backup: all of it, and nothing else, but for where the projects'
+    /// objects are (owner's decision Q652 a).
     #[test]
     fn the_platform_viewer_rule_holds_both_ways() {
         let catalogue = Catalogue::predefined();
         let viewer = RoleName::new("platform.viewer").unwrap();
         let held = &catalogue.role(&viewer).unwrap().permissions;
-        let mut by_rule = std::collections::BTreeSet::new();
+        let mut by_rule = BTreeSet::new();
         for r in table().routes() {
             let Access::Needs(needs) = r.access else {
                 continue;
             };
             let name = needs.permission.name();
             let reads = name.ends_with(".get") || name.ends_with(".list");
-            let guarded = matches!(r.group, Group::Security | Group::Backup);
+            let guarded = matches!(r.group, Group::Security | Group::Backup)
+                || needs.permission == Permission::PlatformPlacementList;
             if needs.scope == ScopeFrom::Platform && reads && !guarded {
                 by_rule.insert(needs.permission);
             }
