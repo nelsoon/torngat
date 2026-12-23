@@ -111,7 +111,8 @@ pub(crate) struct Vouches {
     provider: torngat_oidc::Provider,
     name: Name,
     uid: Uuid,
-    ca: Option<String>,
+    /// What its server's certificate is checked with, when it says.
+    certificate: Option<String>,
     groups_are_names: bool,
     /// The record as it was read.
     stamp: Stamp,
@@ -160,7 +161,7 @@ impl Presented {
         let record = Record {
             provider: &by.provider,
             organization,
-            ca: by.ca.as_deref(),
+            certificate: by.certificate.as_deref(),
         };
         let (keys, asked) = (&self.by.0.keys, std::time::Instant::now());
         let Some(held) = keys.keys(record, asked) else {
@@ -326,7 +327,7 @@ impl Vouches {
             provider,
             name: record.metadata.name,
             uid: record.metadata.uid,
-            ca: record.spec.ca,
+            certificate: record.spec.trusted_certificate().map(str::to_owned),
             groups_are_names: record.spec.groups_are_names,
             stamp,
         }

@@ -95,7 +95,7 @@ impl Bench {
         Record {
             provider,
             organization: ORGANIZATION,
-            ca: Some(self.double.ca()),
+            certificate: Some(self.double.ca()),
         }
     }
 
@@ -489,7 +489,7 @@ async fn an_organization_that_holds_its_place_too_long_waits_for_the_next() {
         let record = Record {
             provider: &provider,
             organization: Uuid::from_u128(organization),
-            ca: None,
+            certificate: None,
         };
         let before = lock(&keys.0.held).fetches;
         assert!(keys.keys(record, now).is_none());
@@ -697,7 +697,7 @@ async fn one_organization_holds_one_fetch_place() {
         let record = Record {
             provider: &provider,
             organization: Uuid::from_u128(organization),
-            ca: None,
+            certificate: None,
         };
         assert!(keys.keys(record, now).is_none());
     };

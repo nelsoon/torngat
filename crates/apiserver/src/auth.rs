@@ -36,9 +36,9 @@ use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
 use crate::load::{NodeRead, Stamp};
 use crate::routes::{self, Access, Place};
-use crate::sign_in::{self, Presented};
 use crate::tenancy::path;
-use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
+use crate::tokens::{self, Presented};
+use crate::{ApiError, AppState, Gate, Listener, body_time, places};
 
 pub(crate) mod proof;
 
@@ -450,7 +450,7 @@ impl From<Option<AdminFingerprint>> for Credential {
 /// key: a key beside a token is judged alone. Every other request is one without a token.
 async fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Credential {
     let key = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
-    let token = sign_in::take_token(req.headers_mut());
+    let token = tokens::take_token(req.headers_mut());
     let network = req.extensions().get::<Listener>() == Some(&Listener::Network);
     let here = admitted.place == Place::Here && admitted.check == KeyCheck::Current;
     if let (None, Some(token), Some(tokens), true) = (key, token, &gate.tokens, network && here) {

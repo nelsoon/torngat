@@ -1,4 +1,4 @@
-//! A person's token through the gate (`crate::sign_in`), against a provider on loopback.
+//! A person's token through the gate (`crate::tokens`), against a provider on loopback.
 
 use axum::http::{HeaderMap, HeaderValue};
 use torngat_oidc::ProviderKeys;
@@ -9,7 +9,7 @@ use super::*;
 use crate::Listener;
 use crate::auth::{Limited, RefusalLimit, Source};
 use crate::handlers::now;
-use crate::sign_in::{MAX_KEPT, READS, SignIn, take_token};
+use crate::tokens::{MAX_KEPT, READS, SignIn, take_token};
 
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
@@ -359,7 +359,7 @@ async fn a_provider_changed_before_the_decision_is_checked_again() {
             // As it was, but for what the keys held go by.
             s.change(|r| *r = serde_json::from_slice(&was).unwrap())
                 .await;
-            tokio::time::sleep(crate::sign_in::KEPT).await;
+            tokio::time::sleep(crate::tokens::KEPT).await;
             let _ = s.get(uri, &ann).await;
             s.keys.settled().await;
         }
@@ -571,7 +571,7 @@ async fn made_up_organizations_cost_a_bounded_number_of_reads() {
     drop(held);
     let nobody = providers(&name(0)).await.unwrap();
     assert!(Arc::ptr_eq(&nobody, &providers(&name(0)).await.unwrap()));
-    tokio::time::sleep(crate::sign_in::KEPT).await;
+    tokio::time::sleep(crate::tokens::KEPT).await;
     let later = providers(&acme).await.unwrap();
     assert!(!Arc::ptr_eq(&first, &later), "read again after a second");
     // Names that were asked for and are over make room.

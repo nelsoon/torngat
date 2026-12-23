@@ -115,7 +115,7 @@ pub enum Credential {
     /// The administrator's key only.
     Administrator,
     /// The administrator's key, and the token of a person of the organization the path names
-    /// ([`crate::sign_in`]).
+    /// ([`crate::tokens`]).
     TenantOrAdministrator,
 }
 
@@ -631,7 +631,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
         images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy,
     };
-    use crate::{console, identity_providers, images, networks, sign_in, storage, tenancy};
+    use crate::{console, identity_providers, images, networks, storage, tenancy, tokens};
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
@@ -1459,7 +1459,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Access::SignedIn {
             scope: ScopeFrom::Organization,
         },
-        sign_in::whoami,
+        tokens::whoami,
     )
     .add(
         Get,

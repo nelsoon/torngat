@@ -744,7 +744,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   unknown keys costs one read per second) and confirms a listed key with a linearizable read: a
   removed key is refused from its next request; an added one is taken at once on the controller
   that wrote it, within 1 s elsewhere. `Authorization` is taken off every
-  request, and read by no program yet (`sign_in.rs`, below). A store without readable keys
+  request, and read by no program yet (`tokens.rs`, below). A store without readable keys
   is refused by `torngatd run`.
 - Every request passes the API's gate (`auth::gate`, `crates/apiserver/src/auth.rs`) in three steps,
   before its handler and before its body is read (#554):
@@ -753,7 +753,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   2. *Authentication* (`authenticate`): the key the connection proved gives a
      `torngat_iam::Principal`: an `AdminKey` (its name in the store and its fingerprint). A
      `User` is a person who signed in (`Person`, #557: of an organization or of the platform, by whose
-     provider vouched for them): `sign_in.rs` makes one of the token in
+     provider vouched for them): `tokens.rs` makes one of the token in
      `Authorization`, checked with `crates/oidc` against the identity providers of the organization
      in the path. Only a gate that was given the keys to check with does (`customers_router`), and no
      program makes one yet. A `ServiceAccount` (#558) is there too, and nothing authenticates it.
@@ -1168,7 +1168,7 @@ instance's link cleared (one transaction).
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups; `torngat_api::identity::Groups` tells "not stated" from "none"). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. The API's gate makes a
-  `torngat_iam::Person` of an `Identity` (`crates/apiserver/src/sign_in.rs`; no program has it do so
+  `torngat_iam::Person` of an `Identity` (`crates/apiserver/src/tokens.rs`; no program has it do so
   yet), and `api/src/whoami.rs` is what a caller is told of itself.
   The providers of an organization are read once a second at most before a token's signature is checked;
   the decision's own read then has the provider's record in it, and at another revision the token is

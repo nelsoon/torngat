@@ -56,7 +56,7 @@ pub struct Record<'a> {
     /// The organization whose record it is.
     pub organization: Uuid,
     /// The one certificate trusted for its fetches (PEM). `None`: the system's.
-    pub ca: Option<&'a str>,
+    pub certificate: Option<&'a str>,
 }
 
 /// The key sets of organizations' providers.
@@ -241,7 +241,7 @@ impl ProviderKeys {
         let target = Target {
             source,
             issuer: record.provider.issuer.clone(),
-            ca: record.ca.map(str::to_owned),
+            ca: record.certificate.map(str::to_owned),
         };
         held.forget_unused(now);
         let inner = self.0.clone();
