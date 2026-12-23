@@ -140,7 +140,7 @@ fn trusting(ca: &str) -> Option<Arc<rustls::ClientConfig>> {
 /// port 443, so that no fetch is aimed at another service (the platform's own API among them).
 fn address(url: &str) -> Option<Uri> {
     let uri: Uri = url.parse().ok().filter(|_| valid_url(url))?;
-    let (host, authority) = (uri.host()?, uri.authority()?.as_str());
+    let (host, authority) = (Uri::host(&uri)?, uri.authority()?.as_str());
     let port = authority.strip_prefix(host)?;
     matches!(port, "" | ":443").then_some(uri)
 }
