@@ -66,8 +66,15 @@ impl Login {
         self.visit(&self.answer("code=code-secret%2B1%2F%3D"))
     }
 
+    /// What it said and wrote, without the address's random values: `eyJ`, by which
+    /// `checked_output` knows a token, can be in one. Each is shorter than any token.
     fn end(mut self) -> Out {
+        let random = ["state", "nonce", "code_challenge"].map(|name| self.asked(name));
         let (mut stdout, mut stderr) = (String::new(), self.said);
+        for value in random {
+            assert_eq!(value.len(), 43, "{value}");
+            stderr = stderr.replace(&value, "");
+        }
         self.stderr.read_to_string(&mut stderr).unwrap();
         let mut out = self.child.stdout.take().unwrap();
         out.read_to_string(&mut stdout).unwrap();
