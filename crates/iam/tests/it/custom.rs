@@ -187,7 +187,8 @@ fn no_custom_role_reaches_what_is_closed() {
             seen += 1;
         }
     }
-    assert!(seen >= 10, "{seen}");
+    // Each is closed to the other side, at least.
+    assert!(seen >= Permission::ALL.len(), "{seen}");
 }
 
 /// A permission that only predefined roles hold is set aside in a stored role, as one that is not
@@ -234,31 +235,62 @@ fn a_permission_closed_since_is_set_aside_alone() {
     assert!(seen >= 5, "{seen}");
 }
 
-/// X16: what a request for a role is refused for, a stored one is damaged for. A name that is there
-/// twice is there once.
+/// A stored role keeps its holders whatever its title and description are: a release can come to
+/// refuse a character that was accepted. A text out of its bounds is blank to who reads the role,
+/// and stays as it is in the record.
+#[test]
+fn a_text_never_damages_a_stored_role() {
+    for (max, is_title) in [
+        (MAX_ROLE_TITLE_LEN, true),
+        (MAX_ROLE_DESCRIPTION_LEN, false),
+    ] {
+        let (longest, over) = ("a".repeat(max), "a".repeat(max + 1));
+        for (text, shown) in [
+            (longest.as_str(), longest.as_str()),
+            (&over, ""),
+            ("a\nb", ""),
+            ("a\u{202E}b", ""),
+        ] {
+            let mut stored = record("ops", ROLE, &[READ.name()]);
+            stored.description = "Reads.".to_owned();
+            let one = if is_title {
+                &mut stored.title
+            } else {
+                &mut stored.description
+            };
+            text.clone_into(one);
+            let value = stored.encode().unwrap().unwrap();
+            let read = decode_roles(&acme(), [("ops", value.as_slice())]);
+            assert_eq!(read.damaged, [], "{text:?}");
+            let role = &read.roles[0];
+            assert_eq!(role.permissions, [READ].into());
+            let texts = (role.title.as_str(), role.description.as_str());
+            let want = if is_title {
+                (shown, "Reads.")
+            } else {
+                ("Billing", shown)
+            };
+            assert_eq!(texts, want, "{text:?}");
+            assert_eq!(StoredRole::decode("ops", &value), Ok(stored));
+        }
+    }
+}
+
+/// X16: a stored role has as many permissions as a request may name, or is damaged. A name that is
+/// there twice is there once.
 #[test]
 fn a_stored_role_keeps_to_the_bounds_of_a_request() {
-    let is_read = |change: &dyn Fn(&mut StoredRole)| {
-        let mut stored = record("ops", ROLE, &[READ.name()]);
-        change(&mut stored);
+    let is_read = |permissions| {
+        let mut stored = record("ops", ROLE, &[]);
+        stored.permissions = permissions;
         let value = stored.encode().unwrap().unwrap();
         StoredRole::decode("ops", &value).is_ok()
     };
     let named = |n: usize| (0..n).map(|i| format!("a.b.c{i}")).collect();
-    assert!(is_read(&|r| r.title = "a".repeat(MAX_ROLE_TITLE_LEN)));
-    assert!(!is_read(&|r| r.title = "a".repeat(MAX_ROLE_TITLE_LEN + 1)));
-    assert!(!is_read(&|r| r.title = "a\u{202E}b".to_owned()));
-    let longest = MAX_ROLE_DESCRIPTION_LEN;
-    assert!(is_read(&|r| r.description = "a".repeat(longest)));
-    assert!(!is_read(&|r| r.description = "a".repeat(longest + 1)));
-    assert!(!is_read(&|r| r.description = "a\nb".to_owned()));
-    assert!(is_read(&|r| r.permissions = named(MAX_ROLE_PERMISSIONS)));
-    assert!(!is_read(
-        &|r| r.permissions = named(MAX_ROLE_PERMISSIONS + 1)
-    ));
-    assert!(!is_read(
-        &|r| r.permissions = ["a.b.c\u{200B}".to_owned()].into()
-    ));
+    assert!(!is_read(named(0)));
+    assert!(is_read(named(MAX_ROLE_PERMISSIONS)));
+    assert!(!is_read(named(MAX_ROLE_PERMISSIONS + 1)));
+    assert!(!is_read(["a.b.c\u{200B}".to_owned()].into()));
 
     let value = record("ops", ROLE, &[READ.name()]).encode().unwrap();
     let text = String::from_utf8(value.unwrap()).unwrap();
