@@ -570,6 +570,31 @@ impl Env {
         found
     }
 
+    /// Makes [`VM`] and takes its record out of the store: what [`Env::put_vm`] puts back in a
+    /// project being deleted, where no create of the API lands.
+    async fn set_aside_instance(&self) -> Value {
+        self.create_instance().await;
+        let vm = self.store.get(&vm_key()).await.unwrap().unwrap();
+        self.remove(vm_key().as_str()).await;
+        serde_json::from_slice(&vm.value).unwrap()
+    }
+
+    async fn put_vm(&self, vm: &Value) {
+        let value = vm.to_string().into_bytes();
+        let put = self.store.put(vm_key(), value, Precondition::None);
+        put.await.unwrap();
+    }
+
+    /// All that the store holds of organizations and projects, as text.
+    async fn tenancy_text(&self) -> String {
+        let all = Prefix::new("tenancy", []).unwrap();
+        let rows = self.store.list(&all, None, 1000).await.unwrap();
+        let text = |(_, v): &(Key, torngat_store::Versioned)| {
+            String::from_utf8_lossy(&v.value).into_owned()
+        };
+        rows.iter().map(text).collect()
+    }
+
     /// Ends the project as its delete does and stops before it clears anything.
     async fn end_uncleared(&self) {
         self.remove("tenancy/orgs/acme/projects/web").await;
@@ -592,6 +617,15 @@ impl Env {
 
 fn web_op(id: &str) -> Key {
     Key::new("ops", ["operations", "orgs", "acme", "projects", "web", id]).unwrap()
+}
+
+fn vm_key() -> Key {
+    let segs = ["orgs", "acme", "projects", "web", "instances", "new"];
+    Key::new("compute", segs).unwrap()
+}
+
+fn web_record() -> Key {
+    Key::new("tenancy", ["orgs", "acme", "projects", "web"]).unwrap()
 }
 
 /// The address of the object that the create `uri` makes.
@@ -664,6 +698,23 @@ async fn a_delete_names_what_remains() {
                 instances, images, volumes, networks";
     assert_eq!((s, why.as_str()), (400, want));
     assert_eq!(e.stored().await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The delete of a project or an organization in use writes nothing at all: no create in it is
+/// refused, nor tried again, because of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_delete_writes_nothing() {
+    let e = Env::new().await;
+    e.ok("POST", NEW_ORG).await;
+    e.ok("POST", NEW_WEB).await;
+    e.create_instance().await;
+    let before = e.store.export().await.unwrap();
+    for uri in [ORG, &delete_of(e.web_uid().await)] {
+        let (s, why) = e.answer("DELETE", uri).await;
+        assert_eq!(s, 400, "{why}");
+        assert_eq!(e.store.export().await.unwrap(), before, "{uri}");
+    }
     e.store.shutdown().await.unwrap();
 }
 
@@ -811,6 +862,48 @@ async fn a_delete_cut_after_its_mark_is_continued() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A delete that finds something in the project after its mark, and whose put back comes too late
+/// as another delete put it back, or ended it, since: it writes nothing, neither over the mark of a
+/// later delete nor in the project made again, and answers what is so now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_back_that_comes_too_late_writes_nothing() {
+    let not_empty = "orgs/acme/projects/web is not empty, delete what is in it first: instances";
+    let another = "orgs/acme/projects/web has another uid: it is not the one to delete";
+    let none = "orgs/acme/projects/web not found";
+    for (i, want) in [(400, not_empty), (404, none), (409, another)]
+        .into_iter()
+        .enumerate()
+    {
+        let e = Env::with_project().await;
+        let uid = e.web_uid().await;
+        let vm = e.set_aside_instance().await;
+        let (reached, release) = e.store.pause_after_next_put(web_state());
+        let others = async {
+            reached.await.unwrap();
+            if i == 0 {
+                e.put_vm(&vm).await;
+                assert_eq!(e.answer("DELETE", &delete_of(uid)).await.0, 400);
+                // Marked again by a third delete.
+                e.set_state(Some(uid), true).await;
+            } else {
+                e.ok("DELETE", &delete_of(uid)).await;
+                if i == 2 {
+                    e.ok("POST", NEW_WEB).await;
+                }
+                e.put_vm(&vm).await;
+            }
+            let before = e.store.export().await.unwrap();
+            release.send(()).unwrap();
+            before
+        };
+        let uri = delete_of(uid);
+        let ((s, why), before) = tokio::join!(e.answer("DELETE", &uri), others);
+        assert_eq!((s, why.as_str()), want);
+        assert_eq!(e.store.export().await.unwrap(), before, "{want:?}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
 /// While the delete holds its mark nothing is removed yet, and nothing can be made. What another
 /// request does in that time decides the end: the project put back by a delete that found
 /// something in it is not deleted, though it is empty by then; one that is deleted, or deleted and
@@ -826,11 +919,12 @@ async fn a_state_put_back_stops_an_older_delete() {
     for meanwhile in [Meanwhile::PutBack, Meanwhile::Deleted, Meanwhile::MadeAgain] {
         let e = Env::with_project().await;
         let uid = e.web_uid().await;
-        e.create_instance().await;
+        let vm = e.set_aside_instance().await;
         let (reached, release) = e.store.pause_after_next_put(web_state());
         let uri = delete_of(uid);
         let others = async {
             reached.await.unwrap();
+            e.put_vm(&vm).await;
             let (uri, body) = creates().swap_remove(1);
             let (s, v) = e.call("POST", &uri, Some(body)).await;
             assert_eq!(s, 400, "{v}");
@@ -873,8 +967,7 @@ async fn an_old_delete_does_not_mark_the_new_project() {
     let uid = e.web_uid().await;
     let etag = e.call("GET", WEB, None).await.1["metadata"]["etag"].clone();
     // With an etag, the delete reads the record after the state key and before it marks.
-    let record = Key::new("tenancy", ["orgs", "acme", "projects", "web"]).unwrap();
-    let (reached, release) = e.store.pause_next_get(record);
+    let (reached, release) = e.store.pause_next_get(web_record());
     let uri = format!("{}&etag={}", delete_of(uid), quoted(&etag));
     let made_again = async {
         reached.await.unwrap();
@@ -893,6 +986,116 @@ async fn an_old_delete_does_not_mark_the_new_project() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A change of the project between the delete's look at its etag and its mark stops the delete: the
+/// project changed is not the one the caller read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_before_the_mark_stops_a_delete_with_an_etag() {
+    let e = Env::with_project().await;
+    let etag = e.call("GET", WEB, None).await.1["metadata"]["etag"].clone();
+    let (reached, release) = e.store.pause_after_next_get(web_record());
+    let uri = format!("{}&etag={}", delete_of(e.web_uid().await), quoted(&etag));
+    let change = async {
+        reached.await.unwrap();
+        let labels = json!({"labels": {"a": "b"}});
+        assert_eq!(e.call("PATCH", WEB, Some(labels)).await.0, 200);
+        let before = e.store.export().await.unwrap();
+        release.send(()).unwrap();
+        before
+    };
+    let ((s, why), before) = tokio::join!(e.answer("DELETE", &uri), change);
+    assert_eq!(s, 409, "{why}");
+    assert_eq!(e.store.export().await.unwrap(), before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A delete with an etag that finds no record reads the state again: the project ended since, by
+/// another delete, is `404`; one that has a state and no record is damaged, `503`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_went_with_its_project_is_not_damage() {
+    let e = Env::with_project().await;
+    let uid = e.web_uid().await;
+    let etag = e.call("GET", WEB, None).await.1["metadata"]["etag"].clone();
+    let uri = format!("{}&etag={}", delete_of(uid), quoted(&etag));
+    let (reached, release) = e.store.pause_next_get(web_record());
+    let ended = async {
+        reached.await.unwrap();
+        e.ok("DELETE", &delete_of(uid)).await;
+        release.send(()).unwrap();
+    };
+    let ((s, why), ()) = tokio::join!(e.answer("DELETE", &uri), ended);
+    let none = "orgs/acme/projects/web not found";
+    assert_eq!((s, why.as_str()), (404, none));
+
+    e.set_state(Some(uid), false).await;
+    assert_eq!(e.answer("DELETE", &uri).await.0, 503);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A name under which there are resources from before projects were objects: its delete is `404` and
+/// removes none of their request records and operations. Those go once no resource is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_a_name_without_a_project_leaves_its_resources_records() {
+    let e = Env::with_project().await;
+    e.create_instance().await;
+    e.leave_operations(3).await;
+    e.end_uncleared().await;
+    let before = e.store.export().await.unwrap();
+    let uri = delete_of(Uuid::now_v7());
+    assert_eq!(e.answer("DELETE", &uri).await.0, 404);
+    assert_eq!(e.store.export().await.unwrap(), before);
+    e.remove(vm_key().as_str()).await;
+    assert_eq!(e.answer("DELETE", &uri).await.0, 404);
+    assert_eq!(e.of_web().await, Vec::<String>::new());
+    e.store.shutdown().await.unwrap();
+}
+
+/// A clean-up that takes too long stops, and its delete says so: the first one that the object is
+/// deleted, a repeated one `503` with `Retry-After`; sent again it goes on, and is `404` at its end.
+/// The record with an organization's texts is gone before the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_says_that_its_clean_up_is_not_finished() {
+    // Longer than a delete clears.
+    let held = async |e: &Env, uri: &str| {
+        let (reached, release) = e.store.pause_after_next_put(web_op("old-00000"));
+        let hold = async {
+            reached.await.unwrap();
+            assert!(!e.tenancy_text().await.contains("secret"));
+            tokio::time::sleep(std::time::Duration::from_millis(10_100)).await;
+            release.send(()).unwrap();
+        };
+        let (answer, ()) = tokio::join!(e.call("DELETE", uri, None), hold);
+        assert_eq!(e.of_web().await.len(), 4);
+        answer
+    };
+    let organization = async {
+        let e = Env::new().await;
+        let uri = format!("{NEW_ORG}&request_id={}", Uuid::now_v7());
+        let body = json!({"spec": {"display_name": "secret"}});
+        assert_eq!(e.call("POST", &uri, Some(body)).await.0, 200);
+        assert!(e.tenancy_text().await.contains("secret"));
+        e.leave_operations(20).await;
+        let (s, v) = held(&e, ORG).await;
+        assert_eq!(s, 200, "{v}");
+        let why = v["cleanup"].as_str().unwrap();
+        assert!(why.contains("send the same delete again"), "{why}");
+        assert_eq!(e.answer("DELETE", ORG).await.0, 404);
+        assert_eq!(e.of_web().await, Vec::<String>::new());
+        e.store.shutdown().await.unwrap();
+    };
+    let project = async {
+        let e = Env::with_project().await;
+        let uri = delete_of(e.web_uid().await);
+        e.leave_operations(20).await;
+        e.end_uncleared().await;
+        let (s, v) = held(&e, &uri).await;
+        assert_eq!(s, 503, "{v}");
+        assert_eq!(e.answer("DELETE", &uri).await.0, 404);
+        assert_eq!(e.of_web().await, Vec::<String>::new());
+        e.store.shutdown().await.unwrap();
+    };
+    tokio::join!(organization, project);
+}
+
 /// Creates sent at the same time as deletes: what a create made is in a project that is there, and
 /// where the project is gone, nothing of it is left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -905,7 +1108,7 @@ async fn creates_racing_a_delete_leave_nothing_in_a_deleted_project() {
             .into_iter()
             .enumerate()
             .map(async |(i, (uri, body))| {
-                tokio::time::sleep(std::time::Duration::from_millis(i as u64 * 2)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(5 + i as u64 * 2)).await;
                 let uri = match i {
                     ..WITH_REQUEST_ID => format!("{uri}&request_id={}", Uuid::now_v7()),
                     _ => uri,
@@ -936,7 +1139,8 @@ async fn creates_racing_a_delete_leave_nothing_in_a_deleted_project() {
             }
         }
     }
-    println!("{deleted} of 12 deletes ended the project");
+    // The first is sent before any create.
+    assert!(deleted > 0);
     e.store.shutdown().await.unwrap();
 }
 
@@ -1063,6 +1267,11 @@ async fn a_cut_clean_up_goes_on_with_the_delete_sent_again() {
         &json!({}),
     )
     .await;
+    // Directly under the organization, before and after the projects.
+    for own in ["a", "users"] {
+        let own = ["requests", "orgs", "acme", own, "x"];
+        e.put("ops", &own, &json!({})).await;
+    }
     // Another organization's, which the delete must not touch.
     let other = ["requests", "orgs", "acme-2", "projects", "web", "x"];
     e.put("ops", &other, &json!({})).await;

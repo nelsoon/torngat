@@ -7935,8 +7935,9 @@ async fn a_tenancy_change_is_logged_with_its_uid() {
 }
 
 /// Every step of a delete of an organization or a project that is written is logged with its path,
-/// its uid and the administrator key's name: the mark, the end, or that the object is active again
-/// as something is in it. A delete that wrote nothing logs no such line.
+/// its uid and the administrator key's name: the mark, the end, or, here for a delete that goes on
+/// from the mark of one cut short, that the object is active again as something is in it. A delete
+/// that wrote nothing, as one refused before its mark, logs no such line.
 #[tokio::test]
 async fn a_tenancy_delete_is_logged_with_its_uid() {
     let e = env_without_projects().await;
@@ -7951,8 +7952,19 @@ async fn a_tenancy_delete_is_logged_with_its_uid() {
     let web = format!("/v1/orgs/acme/projects/web?uid={}", uids[1]);
     let mut want = Vec::new();
     let marked = "marked for deletion";
+    let back = "active again, as it is not empty";
+    edit(
+        &e.store,
+        &["state", "organizations", "acme"],
+        "tenancy",
+        |v| {
+            v["deleting"] = json!("2026-12-14T10:00:00Z");
+        },
+    )
+    .await;
     for (uri, code, steps) in [
-        (org, 400, &[marked, "active again, as it is not empty"][..]),
+        (org, 400, &[back][..]),
+        (org, 400, &[]),
         ("/v1/orgs/acme/projects/web", 400, &[]),
         (&web, 200, &[marked, "deleted"]),
         (&web, 404, &[]),
