@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -283,4 +284,249 @@ fn a_new_field_must_be_named() {
             assert!(!text.contains(word), "{word} in a sample");
         }
     }
+}
+
+/// Where the object is looked up that a field of a stored object names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Named {
+    /// In the project of the object that has the field, and nowhere else.
+    InItsProject,
+    /// Among what the operator offers to every project.
+    OnThePlatform,
+    /// In one of the two, as the field `platform` beside it says.
+    InItsProjectOrOnThePlatform,
+    /// Nowhere: the platform wrote it of what it had found itself, and no request can.
+    ByTheServer,
+}
+
+/// Every field of the spec and the status of what a project holds that names another object. (Of its
+/// metadata, `scope` says where it is itself, and labels are the customer's words.) This is what was
+/// decided of each field, for whoever adds one: that the code does so is held by the tests of the
+/// lookups (docs/SECURITY-NOTES.md, **compute**). None is ever looked up in another
+/// project: that would be a way in for whoever may write the one and not read the other. A project's
+/// role reaches the project, and what an instance names goes with it unasked.
+fn named(kind: &str) -> Vec<(&'static str, Named)> {
+    use Named::*;
+    match kind {
+        "Instance" => vec![
+            ("spec.boot_disk.image.name", InItsProjectOrOnThePlatform),
+            ("spec.boot_disk.volume_type", OnThePlatform),
+            // Of a kind that is not served yet: nothing looks one up.
+            ("spec.claims[]", InItsProject),
+            ("spec.disks[].volume", InItsProject),
+            ("spec.interfaces[].network", InItsProject),
+            ("status.interfaces[].network", ByTheServer),
+            ("status.interfaces[].network_uid", ByTheServer),
+            ("status.node", ByTheServer),
+            ("status.node_uid", ByTheServer),
+            ("status.pending_operation", ByTheServer),
+        ],
+        "Volume" => vec![
+            ("spec.volume_type", OnThePlatform),
+            ("status.attached_to", ByTheServer),
+            ("status.fill.image", ByTheServer),
+            ("status.fill.volume", ByTheServer),
+            ("status.owner.image", ByTheServer),
+            ("status.owner.instance", ByTheServer),
+            ("status.pool.name", ByTheServer),
+            ("status.pool.uid", ByTheServer),
+        ],
+        "Image" => vec![
+            ("spec.volume_type", OnThePlatform),
+            ("status.node", ByTheServer),
+            ("status.node_uid", ByTheServer),
+        ],
+        "Network" => vec![
+            ("spec.provider.network", OnThePlatform),
+            ("status.allocations.*", ByTheServer),
+        ],
+        _ => unreachable!("{kind}"),
+    }
+}
+
+/// The fields that name no object.
+fn names_nothing(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "Instance" => &[
+            // Which of the two places the image is in.
+            "spec.boot_disk.image.platform",
+            "spec.boot_disk.keep",
+            "spec.boot_disk.size_gib",
+            "spec.capabilities[]",
+            "spec.memory_mib",
+            "spec.power_state",
+            "spec.ssh_keys[]",
+            // The guest's: nothing here reads it.
+            "spec.user_data",
+            "spec.vcpus",
+            "status.interfaces[].ip",
+            "status.interfaces[].mac",
+            "status.message",
+            "status.observed_generation",
+            "status.phase",
+            "status.runtime",
+        ],
+        "Volume" => &[
+            "spec.delete_protection",
+            "spec.size_gib",
+            "status.fill.size_bytes",
+            "status.filled",
+            "status.format_started",
+            "status.formatted",
+            "status.granted_bytes",
+            "status.message",
+            "status.open",
+            "status.owner.delete_with_it",
+            "status.phase",
+            "status.size_bytes",
+        ],
+        "Image" => &[
+            "spec.description",
+            "spec.source.checksum.sha256",
+            "spec.source.checksum.sha512",
+            // An address outside, which may be anyone's: `torngat_fetch` says which are reached.
+            "spec.source.url",
+            "status.download_bytes",
+            "status.format",
+            "status.message",
+            "status.phase",
+            "status.progress_time",
+            "status.size_bytes",
+            "status.uploaded",
+        ],
+        "Network" => &["spec.private.cidr", "status.message"],
+        _ => unreachable!("{kind}"),
+    }
+}
+
+/// Every kind of object there is: what a project holds, and the rest. A new one is in no list, so
+/// this fails until somebody says which it is.
+#[test]
+fn every_field_that_names_an_object_says_where_it_is_looked_up() {
+    let of_projects = [
+        ("Image", stored_paths(&samples::images())),
+        ("Instance", stored_paths(&samples::instances())),
+        ("Network", stored_paths(&samples::networks())),
+        ("Volume", stored_paths(&samples::volumes())),
+    ];
+    let others = [
+        "Folder",
+        "HostNetwork",
+        "IdentityProvider",
+        "Node",
+        "Organization",
+        "Project",
+        "ProviderNetwork",
+        "StoragePool",
+        "VolumeType",
+    ];
+    // Neither stored nor served: nothing outside this crate has them.
+    let types_alone = ["NetworkInterface", "ResourceClaim"];
+    let mut kinds: BTreeSet<String> = (others.iter().chain(&types_alone))
+        .map(|k| (*k).to_owned())
+        .collect();
+    for (kind, stored) in of_projects {
+        kinds.insert(kind.to_owned());
+        let named = named(kind);
+        for (field, at) in &named {
+            let is_written_by_the_server = field.starts_with("status.");
+            assert_eq!(
+                *at == Named::ByTheServer,
+                is_written_by_the_server,
+                "{kind} {field}"
+            );
+        }
+        let nothing = names_nothing(kind).iter().copied();
+        let said: Vec<_> = named.into_iter().map(|n| n.0).chain(nothing).collect();
+        let once: BTreeSet<String> = said.iter().map(|f| (*f).to_owned()).collect();
+        assert_eq!(once.len(), said.len(), "{kind}: a field is there twice");
+        assert_eq!(stored, once, "{kind}: stored, against what is said here");
+    }
+
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = BTreeSet::new();
+    for (path, text) in sources(&here.join("src")) {
+        // This file writes the pattern that is looked for.
+        if !path.ends_with("view/tests.rs") {
+            let named = kinds_in(&text).map_err(|e| format!("{}: {e}", path.display()));
+            found.extend(named.unwrap());
+        }
+    }
+    assert_eq!(found, kinds);
+
+    let elsewhere = sources(&here.join("../crates"));
+    assert!(elsewhere.len() > 100, "the other crates are read");
+    for (path, text) in elsewhere {
+        for kind in types_alone {
+            assert!(
+                !text.contains(kind),
+                "{} uses {kind}: say of its fields what they name",
+                path.display()
+            );
+        }
+    }
+}
+
+/// The names of the kinds that `text`, of Rust, defines: `type X = Object<..>;`. An error for an
+/// object with a spec of its own that has no such name.
+fn kinds_in(text: &str) -> Result<Vec<String>, String> {
+    let code = text.lines().map(|l| l.split("//").next().unwrap_or(l));
+    let words: Vec<&str> = code.flat_map(str::split_whitespace).collect();
+    let code = words.join(" ").replace("Object <", "Object<");
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("Object<") {
+        let (before, args) = (&code[..at], &code[at + "Object<".len()..]);
+        // The type itself, and what is written for all of them: `Object<S, St>`.
+        if args.trim_start().starts_with("S,") {
+            continue;
+        }
+        // Without the path the type is written with.
+        let before = before.trim_end_matches(|c: char| c.is_alphanumeric() || "_:".contains(c));
+        let name = (before.trim_end().strip_suffix('=')).and_then(|b| b.rsplit_once("type "));
+        match name {
+            Some((_, name)) if name.trim().chars().all(char::is_alphanumeric) => {
+                out.push(name.trim().to_owned());
+            }
+            _ => return Err(format!("an object without a name: Object<{args:.60}")),
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn a_kind_is_found_however_it_is_written() {
+    for text in [
+        "pub type Disk = Object<DiskSpec, DiskStatus>;",
+        "pub(crate) type Disk =\n    Object<\n        DiskSpec,\n    >;",
+        "pub type Disk = crate::Object<DiskSpec>;",
+    ] {
+        assert_eq!(kinds_in(text), Ok(vec!["Disk".to_owned()]), "{text}");
+    }
+    for text in [
+        "impl<S, St> From<Object<S, St>> for V {}",
+        "// an Object<DiskSpec>",
+    ] {
+        assert_eq!(kinds_in(text), Ok(vec![]), "{text}");
+    }
+    assert!(kinds_in("pub struct Made { disk: Object<DiskSpec> }").is_err());
+}
+
+/// Every Rust file under `dir`, with its text.
+fn sources(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(sources(&path));
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            out.push((path, text));
+        }
+    }
+    out
+}
+/// The [`paths`] of the spec and the status of these.
+fn stored_paths(objects: &[impl Serialize]) -> BTreeSet<String> {
+    let all = objects.iter().flat_map(|o| paths(&to_json(o)));
+    all.filter(|p| !p.starts_with("metadata.")).collect()
 }
