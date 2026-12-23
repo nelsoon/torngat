@@ -13,6 +13,10 @@
 //! The credential a route takes follows from the scope it declares ([`Route::credential`]): a project's routes
 //! will take a tenant's token too (R3); every route takes the administrator's key, and until
 //! tenant tokens exist nothing else.
+//!
+//! Each route is on one side of the API, the customers' or the operators' ([`Side`]), which its
+//! path says ([`sides_of`]). One router serves both sides today; each gets a listener, then a
+//! program, of its own (#571).
 
 use std::net::SocketAddr;
 
@@ -107,6 +111,34 @@ pub enum Credential {
     Administrator,
     /// The administrator's key, and from R3 a token of a tenant of the route's project.
     TenantOrAdministrator,
+}
+
+/// A side of the API: whose routes they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The customers': an organization, and what is in it.
+    Tenant,
+    /// The operators': the platform (`/v1/platform/...`).
+    Platform,
+}
+
+/// The sides that serve the route on `path` (axum's form): one, but for the version, which both do.
+/// The one place that says it. A path it does not know is on none, and no side's router serves it.
+pub fn sides_of(path: &str) -> &'static [Side] {
+    let one_or_below = |of: &str| {
+        path.strip_prefix(of)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    };
+    if path == "/v1/version" {
+        &[Side::Tenant, Side::Platform]
+    } else if path.starts_with("/v1/platform/") {
+        &[Side::Platform]
+    } else if one_or_below("/v1/orgs/{org}") || path == "/v1/operations/{id}" {
+        // An operation is of a project, which its path does not say until R3-4b.
+        &[Side::Tenant]
+    } else {
+        &[]
+    }
 }
 
 /// The HTTP methods routes use.
@@ -260,6 +292,11 @@ pub struct Route {
 }
 
 impl Route {
+    /// The sides that serve it ([`sides_of`]).
+    pub fn sides(&self) -> &'static [Side] {
+        sides_of(self.path)
+    }
+
     /// Who may call it: a project's routes take a tenant's token too (from R3), every other (an
     /// organization's and a folder's too, for now) the administrator's key only.
     pub fn credential(&self) -> Credential {
@@ -466,10 +503,13 @@ pub fn wants_on(runs: crate::Runs, allows: Option<CopyRead>) -> torngat_members:
 struct Routes {
     router: Router<AppState>,
     table: Vec<Route>,
+    /// The side whose routes alone are taken; `None`: every route.
+    only: Option<Side>,
 }
 
 impl Routes {
-    /// Adds `handler` for `verb` on `path`, in `group`, for the callers `access` says.
+    /// Adds `handler` for `verb` on `path`, in `group`, for the callers `access` says; not a route
+    /// of the other side alone.
     fn add<H, T>(
         mut self,
         verb: Verb,
@@ -482,6 +522,12 @@ impl Routes {
         H: Handler<T, AppState>,
         T: 'static,
     {
+        if self
+            .only
+            .is_some_and(|side| !sides_of(path).contains(&side))
+        {
+            return self;
+        }
         self.router = self.router.route(path, on(verb.filter(), handler));
         self.table.push(Route {
             verb,
@@ -493,8 +539,9 @@ impl Routes {
     }
 }
 
-/// Every route of the API, without the layers ([`crate::router`] adds them), and its table.
-pub(crate) fn all() -> (Router<AppState>, Table) {
+/// Every route of the API, or those of the side `only`, without the layers ([`crate::router`] adds
+/// them), and their table.
+pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
         self, admin_keys, backup, host_networks, join_tokens, members, nodes, organizations, pools,
@@ -544,6 +591,7 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     let r = Routes {
         router: Router::new(),
         table: Vec::new(),
+        only,
     }
     .add(
         Get,
@@ -1263,13 +1311,13 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
 
 /// Every route of the API with its group: for tests that go through each one.
 pub fn table() -> Table {
-    all().1
+    all(None).1
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use serde_json::json;
     use torngat_api::iam::RoleName;
@@ -1456,7 +1504,7 @@ mod tests {
     fn every_route_names_its_permission() {
         let table = table();
         let mut any_caller = Vec::new();
-        let mut used = std::collections::BTreeSet::new();
+        let mut used = BTreeSet::new();
         for r in table.routes() {
             let needs = match r.access {
                 Access::AnyCaller => {
@@ -1516,8 +1564,130 @@ mod tests {
         for p in after_the_body {
             assert!(used.insert(p), "{p}: a route names it");
         }
-        let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();
+        let all: BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
+    }
+
+    /// #571: every route is on one side, the version alone on both, and the side is the one of what
+    /// the route asks: the operators' routes are asked on the platform, with a permission of the
+    /// platform; the customers' on an organization or what is in it, with none of the platform's.
+    #[test]
+    fn every_route_has_one_side() {
+        for r in table().routes() {
+            let want: &[Side] = match r.access {
+                Access::AnyCaller => {
+                    assert_eq!(r.path, "/v1/version", "both sides serve {r:?}");
+                    &[Side::Tenant, Side::Platform]
+                }
+                Access::Needs(needs) => {
+                    let want: &[Side] = match needs.scope {
+                        ScopeFrom::Platform => &[Side::Platform],
+                        ScopeFrom::Organization
+                        | ScopeFrom::Folder
+                        | ScopeFrom::Project
+                        | ScopeFrom::Operation => &[Side::Tenant],
+                    };
+                    let methods = needs.methods.iter().map(|(_, p)| *p);
+                    for p in methods.chain([needs.permission]) {
+                        let platform = p.name().starts_with("platform.");
+                        assert_eq!(platform, want == [Side::Platform], "{p}: {r:?}");
+                    }
+                    want
+                }
+            };
+            assert_eq!(r.sides(), want, "{r:?}");
+        }
+    }
+
+    /// A path that is of no side says so: nothing is taken for the customers' or the operators'
+    /// because it is not the other's.
+    #[test]
+    fn a_path_that_is_not_known_is_on_no_side() {
+        for path in [
+            "/v1/platform",
+            "/v1/platforms/x",
+            "/v1/orgs",
+            "/v1/orgs/{other}",
+            "/v1/orgs/{org}s",
+            "/v1/operations",
+            "/v1/operations/{id}/x",
+            "/v1/version/x",
+            "/v2/orgs/{org}",
+            "/",
+        ] {
+            assert_eq!(sides_of(path), [], "{path}");
+        }
+        assert_eq!(sides_of("/v1/orgs/{org}/folders"), [Side::Tenant]);
+    }
+
+    /// The paths of each side, all of them (#571). A path added has no line until someone has decided
+    /// whose it is.
+    #[test]
+    fn the_paths_of_each_side_known_answer() {
+        const TENANT: &str = "\
+/v1/operations/{id}
+/v1/orgs/{org}
+/v1/orgs/{org}/identityProviders
+/v1/orgs/{org}/identityProviders/{provider}
+/v1/orgs/{org}/projects
+/v1/orgs/{org}/projects/{project}
+/v1/orgs/{org}/projects/{project}/images
+/v1/orgs/{org}/projects/{project}/images/{image}
+/v1/orgs/{org}/projects/{project}/images/{image}/upload
+/v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}
+/v1/orgs/{org}/projects/{project}/images/{image}/upload:finish
+/v1/orgs/{org}/projects/{project}/instances
+/v1/orgs/{org}/projects/{project}/instances/{instance}
+/v1/orgs/{org}/projects/{project}/instances/{instance}/console
+/v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput
+/v1/orgs/{org}/projects/{project}/networks
+/v1/orgs/{org}/projects/{project}/networks/{network}
+/v1/orgs/{org}/projects/{project}/volumes
+/v1/orgs/{org}/projects/{project}/volumes/{volume}
+/v1/version
+";
+        const PLATFORM: &str = "\
+/v1/version
+/v1/platform/adminKeys
+/v1/platform/adminKeys/{name}
+/v1/platform/backup
+/v1/platform/hostNetworks
+/v1/platform/hostNetworks/{network}
+/v1/platform/images
+/v1/platform/images/{image}
+/v1/platform/images/{image}/upload
+/v1/platform/images/{image}/upload/parts/{part}
+/v1/platform/images/{image}/upload:finish
+/v1/platform/joinTokens
+/v1/platform/joinTokens/{id}
+/v1/platform/members
+/v1/platform/members/{node}
+/v1/platform/nodeRegistrations
+/v1/platform/nodeRegistrations/{node}
+/v1/platform/nodes
+/v1/platform/nodes/{node}
+/v1/platform/organizations
+/v1/platform/organizations/{org}
+/v1/platform/providerNetworks
+/v1/platform/providerNetworks/{network}
+/v1/platform/roleRemovals
+/v1/platform/settings/boot
+/v1/platform/settings/images
+/v1/platform/settings/level
+/v1/platform/settings/newnodes
+/v1/platform/settings/nodestreams
+/v1/platform/settings/nodewrites
+/v1/platform/settings/tpm
+/v1/platform/storagePools
+/v1/platform/storagePools/{pool}
+/v1/platform/volumeTypes
+/v1/platform/volumeTypes/{type}
+";
+        for (side, known) in [(Side::Tenant, TENANT), (Side::Platform, PLATFORM)] {
+            let (_, table) = all(Some(side));
+            let found: BTreeSet<_> = table.routes().iter().map(|r| r.path).collect();
+            assert_eq!(found, known.lines().collect(), "{side:?}");
+        }
     }
 
     /// A custom method's suffix is in the path's last parameter, which can be the one its scope is
@@ -1966,7 +2136,7 @@ POST /v1/platform/images/{image}/upload:finish: platform.admin
         let catalogue = Catalogue::predefined();
         let viewer = RoleName::new("platform.viewer").unwrap();
         let held = &catalogue.role(&viewer).unwrap().permissions;
-        let mut by_rule = std::collections::BTreeSet::new();
+        let mut by_rule = BTreeSet::new();
         for r in table().routes() {
             let Access::Needs(needs) = r.access else {
                 continue;

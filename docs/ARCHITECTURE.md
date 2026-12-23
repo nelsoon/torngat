@@ -709,6 +709,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   and a permission that only the body shows to be needed is asked with `also`: today
   `platform.nodes.makeController`, when a change of a node gives it `controller` or
   `standby-controller`, which is the administrator key's alone.
+- Every route is on one side of the API, the customers' or the operators' (`Side` and `sides_of`,
+  `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators',
+  `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` is on
+  both. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
+  object, but for the read of one organization, which both sides share (`tenancy.rs`). `routes::all` makes the
+  router of both sides or of one. In this version the router of both is served, on both listeners; each side
+  gets a listener, then a program, of its own (#571).
 - An authenticated request that is served here takes a place, or is answered `429` at once
   (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
   listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the

@@ -148,7 +148,17 @@ pub fn router(state: AppState) -> Router {
 
 /// [`router`], its permissions decided by `evaluator`.
 pub(crate) fn router_with(state: AppState, evaluator: Arc<dyn Evaluator>) -> Router {
-    let (routes, table) = routes::all();
+    gated(None, state, evaluator)
+}
+
+/// The routes of the side `only` (`None`: of both), each request through the gate first: what is not
+/// a route of that side is an unknown path.
+pub(crate) fn gated(
+    only: Option<routes::Side>,
+    state: AppState,
+    evaluator: Arc<dyn Evaluator>,
+) -> Router {
+    let (routes, table) = routes::all(only);
     let gate = Gate {
         state: state.clone(),
         table: Arc::new(table),
