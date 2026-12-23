@@ -471,9 +471,9 @@ async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleE
 
     for v in w.volumes.values().flat_map(BTreeMap::values) {
         let lists = |i: &&Instance| {
-            i.spec
-                .volumes(&i.metadata.name)
-                .is_ok_and(|names| names.contains(&v.metadata.name))
+            i.metadata.scope == v.metadata.scope
+                && (i.spec.volumes(&i.metadata.name))
+                    .is_ok_and(|names| names.contains(&v.metadata.name))
         };
         // Released once its node closed it.
         if let Some(u) = v.status.attached_to
@@ -1635,6 +1635,28 @@ mod tests {
             fx.pass().await;
             assert_eq!(fx.user_of("data").await, None, "{what}, closed");
         }
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// A volume attached to an instance of another project, which can only be a fault, is released
+    /// though that instance lists the name: the one it lists is its own project's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_volume_attached_across_projects_is_released() {
+        let fx = Fx::new().await;
+        let app = fx.instance("app", &["data"], Some("node-1")).await;
+        let user = json!({"phase": "ready", "attached_to": app.metadata.uid});
+        let other = json!({"kind": "project", "org": "acme", "project": "other"});
+        let spec = json!({"volume_type": "fast", "size_gib": 1});
+        let theirs: Volume = obj("data", other, spec, user);
+        let key = keys::volume(&theirs.metadata.scope, &n("data")).unwrap();
+        fx.put(key.clone(), serde_json::to_vec(&theirs).unwrap())
+            .await;
+        let own = json!({"attached_to": app.metadata.uid});
+        fx.volume("data", &fx.pools[0], own).await;
+        fx.pass().await;
+        let theirs: Volume = fx.read(key).await.unwrap();
+        assert_eq!(theirs.status.attached_to, None);
+        assert_eq!(fx.user_of("data").await, Some(app.metadata.uid), "its own");
         fx.store.shutdown().await.unwrap();
     }
 
