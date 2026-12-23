@@ -312,11 +312,17 @@ impl Model {
 
     /// What runs while `held` is: up to three operations of any kind, or, as often, those that would
     /// break the rules if `held` wrote on what it read before them.
-    fn beside(&mut self, held: &Op) -> Vec<Op> {
+    /// `uid` is its project's.
+    fn beside(&mut self, held: &Op, uid: Uuid) -> Vec<Op> {
+        let v = self.rng.below(VOLUMES);
         match *held {
-            Op::End { p, .. } if self.rng.one_in(2) => {
-                let v = self.rng.below(VOLUMES);
+            Op::End { p, .. } if self.rng.one_in(3) => {
                 vec![Op::PutBack(p), Op::Key(p, v, self.volumes[p][v])]
+            }
+            Op::End { p, .. } if self.rng.one_in(2) => {
+                let (p, deleting) = ((p + 1) % PATHS, false);
+                let forge = Op::Forge { p, uid, deleting };
+                vec![forge, Op::Key(p, v, self.volumes[p][v])]
             }
             Op::Key(p, ..) if self.rng.one_in(2) => vec![Op::Mark(p), Op::End { p, stale: false }],
             _ => (0..self.rng.below(4)).map(|_| self.op()).collect(),
@@ -371,7 +377,11 @@ impl Model {
                 r = reached => r.is_ok(),
                 () = finished.notified() => false,
             };
-            let beside = if held { self.beside(&op) } else { vec![] };
+            let beside = if held {
+                self.beside(&op, state.uid)
+            } else {
+                vec![]
+            };
             for op in beside {
                 println!("{}:     {op:?}", self.seed);
                 let done = self.w.clone().run(&op, async || {}).await;
