@@ -49,7 +49,7 @@ torngat project delete acme/web
 - A create sent again after it was made answers `409 ALREADY_EXISTS`: read the project to see it. In an organization that
   does not exist, it answers `404 NOT_FOUND`.
 - Make the project before what is in it: creating an instance, a volume, an image or a network in a project that does not
-  exist answers `404 NOT_FOUND`, naming the project.
+  exist answers `404 NOT_FOUND`, naming the project. So does listing them there.
 - A `PATCH` replaces the whole `spec`: read the project, change its `spec`, and send it back with the `metadata.etag` you
   read. A text you leave out becomes empty. `409 ABORTED` means that it changed since: read it again.
 - `status.phase` is `active`, or `deleting` while the project is being deleted. `status.ancestors`, in the answer when you read one project, lists the folders above it: always

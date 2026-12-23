@@ -494,6 +494,8 @@ torngat project delete acme/web [--uid UID]
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
+- The customer can read and change the description and labels of its organization and its projects, once there are
+  accounts for customers: write nothing there that it should not see.
 
 See [organizations and projects](organizations.md).
 

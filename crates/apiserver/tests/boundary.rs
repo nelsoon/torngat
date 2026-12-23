@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
-use torngat_api::{compute, image, network, node, storage, tenancy};
+use torngat_api::{compute, identity, image, network, node, storage, tenancy};
 use torngat_apiserver::{router, routes, testing};
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
@@ -149,6 +149,14 @@ fn kinds() -> Vec<Kind> {
             refusal!(tenancy::ProjectSpec),
         ),
         kind(
+            "/v1/orgs/acme/identityProviders".into(),
+            "identity_provider_id",
+            "corp",
+            json!({"issuer": "https://idp.example", "audiences": ["torngat"]}),
+            ("issuer", json!("https://idp.example:8443")),
+            refusal!(identity::IdentityProviderSpec),
+        ),
+        kind(
             "/v1/platform/nodes".into(),
             "",
             "n1",
@@ -250,6 +258,7 @@ fn forge(mut body: Value) -> Value {
         "message": "forged", "observed_generation": 99, "pending_operation": FORGED_ID,
         "granted_bytes": 99, "formatted": true, "format_started": true, "capacity_bytes": 99,
         "allocations": {"10.0.0.9": FORGED_ID}, "agent_version": "forged",
+        "keys_generation": 99, "keys_time": FORGED_TIME,
     });
     for k in [
         "uid",
@@ -303,6 +312,7 @@ async fn what_the_server_sets_is_never_taken_from_a_client() {
             ("metadata", "create_time", FORGED_TIME),
             ("metadata", "update_time", FORGED_TIME),
             ("status", "pending_operation", FORGED_ID),
+            ("status", "keys_time", FORGED_TIME),
         ] {
             assert_ne!(f[part][field], json!(bad), "{f}");
             for v in [&mut h, &mut f] {
@@ -555,7 +565,7 @@ fn the_api_is_served_only_over_tls() {
     assert_eq!(
         mounts,
         [
-            "apiserver/src/lib.rs: router_with(state, Arc::new(AllowEvery))",
+            "apiserver/src/lib.rs: router_with(state, Arc::new(Roles::default()))",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, (stop, grace)).await",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, never).await",
         ]

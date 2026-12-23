@@ -1,4 +1,5 @@
-//! What a tenant reads: per tenant kind, a view that lists the fields it shows.
+//! What a tenant reads: per kind of object a tenant has, its organization, folders and projects
+//! too, a view that lists the fields it shows.
 //!
 //! The stored objects also say what is the operator's alone (the node, the storage pool, the
 //! state of a device). A view is made from the stored object by conversions that name every field
@@ -18,18 +19,25 @@
 //! a view is one:
 //!
 //! ```
-//! use torngat_api::view::{ImageView, InstanceView, NetworkView, Shown, VolumeView};
+//! use torngat_api::view::{FolderView, ImageView, InstanceView, NetworkView};
+//! use torngat_api::view::{OrganizationView, ProjectView, Shown, VolumeView};
 //! fn answer<T: Shown>(_: T) {}
 //! fn get(
 //!     i: torngat_api::compute::Instance,
 //!     v: torngat_api::storage::Volume,
 //!     m: torngat_api::image::Image,
 //!     n: torngat_api::network::Network,
+//!     o: torngat_api::tenancy::Organization,
+//!     f: torngat_api::tenancy::Folder,
+//!     p: torngat_api::tenancy::Project,
 //! ) {
 //!     answer(InstanceView::from(i));
 //!     answer(VolumeView::from(v));
 //!     answer(ImageView::from(m));
 //!     answer(NetworkView::from(n));
+//!     answer(OrganizationView::from(o));
+//!     answer(FolderView::from(f));
+//!     answer(ProjectView::from(p));
 //! }
 //! ```
 //!
@@ -60,6 +68,27 @@
 //!     answer(o);
 //! }
 //! ```
+//!
+//! ```compile_fail,E0277
+//! fn answer<T: torngat_api::view::Shown>(_: T) {}
+//! fn get(o: torngat_api::tenancy::Organization) {
+//!     answer(o);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn answer<T: torngat_api::view::Shown>(_: T) {}
+//! fn get(o: torngat_api::tenancy::Folder) {
+//!     answer(o);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn answer<T: torngat_api::view::Shown>(_: T) {}
+//! fn get(o: torngat_api::tenancy::Project) {
+//!     answer(o);
+//! }
+//! ```
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -72,6 +101,10 @@ use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
+use crate::tenancy::{
+    FolderSpec, FolderStatus, OrganizationSpec, OrganizationStatus, ProjectSpec, ProjectStatus,
+    TenancyPhase,
+};
 use crate::{Etag, Name, Object, ObjectMeta, Operation, Scope};
 
 #[cfg(any(test, feature = "test-util"))]
@@ -100,6 +133,9 @@ shown!(
     VolumeView,
     ImageView,
     NetworkView,
+    OrganizationView,
+    FolderView,
+    ProjectView,
     Operation,
     Empty
 );
@@ -132,6 +168,11 @@ pub type InstanceView = View<InstanceSpec, InstanceStatusView>;
 pub type VolumeView = View<VolumeSpec, VolumeStatusView>;
 pub type ImageView = View<ImageSpec, ImageStatusView>;
 pub type NetworkView = View<NetworkSpec, NetworkStatusView>;
+/// The operator writes an organization's description and labels at the create; the organization's
+/// administrators can read and change them.
+pub type OrganizationView = View<OrganizationSpec, OrganizationStatusView>;
+pub type FolderView = View<FolderSpec, FolderStatusView>;
+pub type ProjectView = View<ProjectSpec, ProjectStatusView>;
 
 impl<S, St, V: From<St>> From<Object<S, St>> for View<S, V> {
     fn from(o: Object<S, St>) -> Self {
@@ -448,6 +489,53 @@ impl From<NetworkStatus> for NetworkStatusView {
             message: _,
         } = s;
         Self { allocations }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrganizationStatusView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<TenancyPhase>,
+}
+
+impl From<OrganizationStatus> for OrganizationStatusView {
+    fn from(s: OrganizationStatus) -> Self {
+        let OrganizationStatus { phase } = s;
+        Self { phase }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderStatusView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<TenancyPhase>,
+    /// The folders above it, nearest first; empty when it is directly under the organization. Only
+    /// in the answer to a get.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestors: Option<Vec<Name>>,
+}
+
+impl From<FolderStatus> for FolderStatusView {
+    fn from(s: FolderStatus) -> Self {
+        let FolderStatus { phase, ancestors } = s;
+        Self { phase, ancestors }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStatusView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<TenancyPhase>,
+    /// The folders above it, nearest first; empty when it is directly under the organization. Only
+    /// in the answer to a get.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestors: Option<Vec<Name>>,
+}
+
+impl From<ProjectStatus> for ProjectStatusView {
+    fn from(s: ProjectStatus) -> Self {
+        let ProjectStatus { phase, ancestors } = s;
+        Self { phase, ancestors }
     }
 }
 

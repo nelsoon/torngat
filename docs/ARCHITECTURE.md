@@ -39,10 +39,11 @@ that does not decode is a bad request. An update without an etag is read-modify-
 compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
-What a tenant may read of an instance, a volume, an image or a network is a type of its own, a
-view (`api/src/view.rs`): it lists the fields shown, and leaves out what is the operator's (the
-node, the pool, the format state). A field added to the stored metadata or status is hidden until
-it is added to the view and to the pinned list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
+What a tenant may read of an instance, a volume, an image or a network, and of its organization,
+folders and projects, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
+and leaves out what is the operator's (the node, the pool, the format state, the cell). A field
+added to the stored metadata or status is hidden until it is added to the view and to the pinned
+list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
 answer the stored objects.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
@@ -56,8 +57,8 @@ read, changed and deleted; no folder yet). In the keyspace `tenancy`:
 
 A create writes them in one transaction, on the condition that none is there; a change writes the object only.
 So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
-conditioned on the revision the request read (`tenancy::resolve`, `transact_within`): it lands in that object while it is not
-being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
+conditioned on the revision that the API's gate read for the request (`Authorized::within`, `transact_within`; `tenancy::resolve`
+reads it again only when the write has to be tried again): it lands in that object while it is not being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
 
 **A delete** (`crates/apiserver/src/tenancy/delete.rs`) is refused at once, with nothing written, when something is in the
@@ -284,7 +285,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only in the last health of an offline node's role), a
   pinned lowercase `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each
   read (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
-  `status.role_removals`, never stores it and never takes it from input. `compute` is `removing` while its removal
+  `status.role_removals`, never stores it and never takes it from input. A page of nodes reads what the server keeps
+  apart from their records (the removals of `compute`, the boot checks, the identities) together (#160,
+  `crates/apiserver/src/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
+  to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
+  it); each record is linearizable, the kinds and the nodes are not one view. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
   is `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while
   its kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held`
@@ -672,17 +677,18 @@ Only the API writes a type's record; the controller's passes read it, whether it
      fingerprint). Handlers read the principal; the raw key is taken off the request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
-     in the path, or any authenticated caller (`GET /v1/version`). The evaluator
-     (`torngat_iam::Evaluator`) decides; only an allow goes on, a denial is `403`, an evaluation
-     that fails `503`. Then the request is served here or sent to the leader. (A path that does
+     in the path, or any authenticated caller (`GET /v1/version`). The gate reads what the
+     decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
+     an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
-  wildcard) and the evaluator, and does no I/O. The gate's one evaluator, `AllowEvery`, allows the
-  administrator's key everything. A custom method that shares a
+  wildcard) and the evaluator, and does no I/O. The gate's evaluator is `Roles`: `decide` with the
+  predefined catalogue, which allows the administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 
-  **Roles** are in the same crate, and nothing calls them yet. A role is a named list of
+  **Roles** are in the same crate. No user can sign in and no role binding can be made yet, so in
+  this version they decide for the administrator's key alone. A role is a named list of
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
@@ -696,6 +702,24 @@ Only the API writes a type's record; the controller's passes read it, whether it
   fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
+
+  **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
+  and nothing of it is kept for another: for the administrator's key the state keys of the
+  organization and the project in the path; for a user also the role
+  bindings on each, the organization's identity providers and the project's record, or the
+  platform's state key, bindings and providers. A state, record or provider that cannot be read
+  refuses (`503`); so does a project in a folder, whose bindings nothing reads yet. Below the root,
+  that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
+  most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s
+  from the wait for its turn on. The set has in it the key that the caller's check rested on (for an
+  administrator's key, the list of them); when that is at another revision, the caller is checked
+  again first. For the administrator's key on the platform the gate reads nothing.
+  The handler gets an `Authorized`: the caller, and the nodes of the path with their state and the
+  revision (or absence) of each state key. A create takes the project it writes in from there
+  (`within`) and so reads it once, a list its scope (`there`: `404` when the project is not there),
+  and a permission that only the body shows to be needed is asked with `also`: today
+  `platform.nodes.makeController`, when a change of a node gives it `controller` or
+  `standby-controller`, which is the administrator key's alone.
 - An authenticated request that is served here takes a place, or is answered `429` at once
   (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
   listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the
@@ -910,6 +934,22 @@ instance's link cleared (one transaction).
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
+- An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
+  recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`; nobody signs in with one yet. In the
+  keyspace `iam`:
+
+  | Key | Holds |
+  |---|---|
+  | `orgs/<org>/providers/<name>` | the provider |
+  | `gone/orgs/<org>/providers/<name>` | that a provider of this name was deleted (its uid if its record could be read, when): the name is never used again |
+  | `orgs/<org>/providerchange` | when the organization last recorded or deleted a provider |
+
+  A create or a delete writes the last one on the condition that it is as read, in one transaction with the
+  record: they come one after the other, at most one a minute. A create takes no request id, as a project's
+  does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is,
+  which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
+  `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
+  (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
@@ -1629,7 +1669,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   asked after the call, on any replica: every key and prefix checked against the caller's list
   before anything is asked, at most 256 rows under each prefix and 2 MiB of keys and values in
   all, one message, whole or an error that names the bound passed. It is a call among the calls in
-  flight, not a full reading. Nothing calls it yet: the load of a principal's grants will (R3-5c).
+  flight, not a full reading. The API's gate reads with it what a decision needs.
   `Backup.Make` is a stream: its length, then chunks of at most 1 MiB that must add up to it; one
   at a time on the server, a second answered `conflict` with the API's text, and one of the 4
   full readings until its last part has left the server's queue for the transport. Its head is
@@ -1954,6 +1994,8 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
+| `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
+| `iam/platform/` | read, write | read, for the gate's decisions (#556) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |
