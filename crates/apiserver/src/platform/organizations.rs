@@ -11,10 +11,11 @@ use torngat_api::tenancy::{
 };
 use torngat_api::view::Deleted;
 use torngat_api::{Name, Scope};
-use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, StoreError, Transaction};
 use uuid::Uuid;
 
+use crate::auth::Authorized;
+use crate::auth::proof::answered;
 use crate::crud::{Input, Params, invalid, new_object, strict};
 use crate::handlers::{ListQuery, ListResponse, body, in_own_task, name, query, store_key};
 use crate::tenancy::delete::{DeleteTenancyQuery, delete};
@@ -92,7 +93,7 @@ async fn repeated(
 
 pub async fn create_organization(
     State(st): State<AppState>,
-    Extension(by): Extension<Principal>,
+    Extension(by): Extension<Authorized>,
     q: Params<CreateOrganizationQuery>,
     b: Body<Input<OrganizationSpec>>,
 ) -> Result<Json<Organization>, ApiError> {
@@ -107,7 +108,7 @@ pub async fn create_organization(
 /// client goes away meanwhile. As the three other writes here.
 pub(crate) async fn create_organization_as(
     st: &AppState,
-    by: &Principal,
+    by: &Authorized,
     n: Name,
     input: Input<OrganizationSpec>,
     request_id: Option<Uuid>,
@@ -143,8 +144,8 @@ pub(crate) async fn create_organization_as(
             value: serde_json::to_vec(asked)?,
         });
     }
-    let done = st.seam.transact(Transaction::new(conditions, writes)).await;
-    log_write(by, &of, uid, "created", &done);
+    let done = answered(by.transact(Transaction::new(conditions, writes)).await)?;
+    log_write(by.principal(), &of, uid, "created", &done);
     match done {
         Ok(revision) => Ok(created(st, obj, revision)),
         Err(StoreError::ConditionFailed { .. }) => {

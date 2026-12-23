@@ -228,8 +228,9 @@ async fn a_project_being_deleted_takes_deletes_only() {
             let begins = async || change_state(&e.st, &web(), uid, Meanwhile::DeleteBegan).await;
             let (status, body) = if before {
                 begins().await;
-                e.call_then(Roles::default(), asked.clone(), async || {})
-                    .await
+                let (method, uri, body, _) = asked.clone();
+                let (status, _, body) = e.call(Roles::default(), method, uri, body).await;
+                (status, body)
             } else {
                 e.call_then(Roles::default(), asked.clone(), begins).await
             };

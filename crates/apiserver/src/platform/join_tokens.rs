@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use torngat_api::Name;
@@ -11,6 +11,7 @@ use torngat_pki::{JoinToken, JoinTokenRecord};
 use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction};
 
 use super::nodes::identity_key;
+use crate::auth::Authorized;
 use crate::handlers::{ListQuery, ListResponse, body, node_key, query};
 use crate::{ApiError, AppState};
 
@@ -60,7 +61,11 @@ const DELETE_PAGE: usize = 100;
 /// administrator deletes it by its id. One gone meanwhile (redeemed, revoked, expired) is gone
 /// already; one that changed fails the call. Each deletion is logged with the token's id. Returns
 /// how many it deleted.
-pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, ApiError> {
+pub(crate) async fn delete_bound_to(
+    st: &AppState,
+    by: &Authorized,
+    n: &Name,
+) -> Result<usize, ApiError> {
     let prefix = prefix()?;
     let mut after = None;
     let mut deleted = 0;
@@ -78,8 +83,7 @@ pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, Ap
             if record.node.as_ref() != Some(n) {
                 continue;
             }
-            match st
-                .seam
+            match by
                 .delete(k.clone(), Precondition::Revision(v.revision))
                 .await
             {
@@ -107,7 +111,12 @@ const IDENTITY_CONDITION: usize = 1;
 /// that the name has neither a node record nor an identity: a token never admits another node
 /// than one made after it, and the removal of a node deletes the tokens bound to its name
 /// (`handlers::remove_node`). A registration of the name is neither, and does not refuse it.
-async fn create_bound(st: &AppState, n: &Name, tkey: Key, value: Vec<u8>) -> Result<(), ApiError> {
+async fn create_bound(
+    by: &Authorized,
+    n: &Name,
+    tkey: Key,
+    value: Vec<u8>,
+) -> Result<(), ApiError> {
     let txn = Transaction::new(
         vec![
             Condition::Absent { key: node_key(n)? },
@@ -118,7 +127,7 @@ async fn create_bound(st: &AppState, n: &Name, tkey: Key, value: Vec<u8>) -> Res
         ],
         vec![Operation::Put { key: tkey, value }],
     );
-    match st.seam.transact(txn).await {
+    match by.transact(txn).await {
         Ok(_) => Ok(()),
         Err(StoreError::ConditionFailed { failed })
             if failed
@@ -137,6 +146,7 @@ async fn create_bound(st: &AppState, n: &Name, tkey: Key, value: Vec<u8>) -> Res
 
 pub async fn create_join_token(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     b: Result<Json<CreateJoinTokenRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let req = body(b)?;
@@ -149,9 +159,9 @@ pub async fn create_join_token(
     match &req.node {
         // Bound to no node: nothing to check.
         None => {
-            st.seam.put(tkey, value, Precondition::Absent).await?;
+            by.put(tkey, value, Precondition::Absent).await?;
         }
-        Some(n) => create_bound(&st, n, tkey, value).await?,
+        Some(n) => create_bound(&by, n, tkey, value).await?,
     }
     tracing::info!(id = %rec.id, node = ?rec.node, ek = ?rec.ek_sha256, "join token created");
     let text = token.encode(&st.ca_hash);
@@ -218,6 +228,7 @@ pub async fn get_join_token(
 
 pub async fn delete_join_token(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if !torngat_pki::token::valid_id(&id) {
@@ -225,8 +236,7 @@ pub async fn delete_join_token(
     }
     let k = key(&id)?;
     let v = st.seam.get(&k).await?.ok_or_else(|| not_found(&id))?;
-    st.seam
-        .delete(k, Precondition::Revision(v.revision))
+    by.delete(k, Precondition::Revision(v.revision))
         .await
         .map_err(|e| match e {
             StoreError::PreconditionFailed { current: None } => not_found(&id),

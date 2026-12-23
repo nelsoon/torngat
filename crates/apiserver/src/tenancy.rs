@@ -5,9 +5,10 @@
 //! `orgs/<org>/projects/<project>`, and beside it a state key, under `state/`
 //! ([`torngat_api::tenancy::StateKey`]): which object has the name now (its uid), and whether it is
 //! being deleted. A create writes both in one transaction, on the condition that the state key is
-//! absent; a change of the record leaves the state key as it is. So the revision of a state key
-//! names one object in one state, and a write conditioned on it ([`transact_within`]) is made in that
-//! object while it is not being deleted, or not at all. No revision is stored: revisions start
+//! absent; what changes who may do what in the object, or the record of a project, writes the state
+//! key again as it is. So the revision of a state key names one object in one state as one decision
+//! read it, and a write conditioned on it ([`transact_within`], [`crate::auth::proof`]) is made in
+//! that object, by a caller who still may, or not at all. No revision is stored: revisions start
 //! again after a restore.
 //!
 //! The deletes are in [`delete`], the platform's own organization in [`platform`]. There
@@ -32,7 +33,8 @@ use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
-use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, invalid, new_object, retry_wait};
+use crate::auth::proof::{answered, one_failed};
+use crate::crud::{Input, Kind, Params, Update, invalid, new_object};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
     project_scope, query,
@@ -133,14 +135,14 @@ where
     decode(st, v).map_err(|_| unreadable(&path(of), "its record does not decode"))
 }
 
-/// An organization or a project that is not being deleted, as this request found it: the condition
-/// of every write the request makes in it.
+/// An organization or a project that is there and is not being deleted, as this request found it: every
+/// write that the request makes in it is on that condition too ([`crate::auth::proof`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Resolved {
     pub(crate) of: Scope,
     pub(crate) uid: Uuid,
-    /// The state key's, for this request only.
-    revision: u64,
+    /// What its writes are made with.
+    pub(crate) by: Authorized,
     /// [`Resolved::put_again`].
     again: bool,
 }
@@ -155,10 +157,14 @@ async fn state_now(st: &AppState, of: &Scope) -> Result<Option<(StateKey, u64)>,
 }
 
 impl Resolved {
+    pub(crate) fn new(of: Scope, uid: Uuid, by: Authorized) -> Self {
+        let again = false;
+        Self { of, uid, by, again }
+    }
+
     /// The write made in it puts the state key again, as it is: it moves its revision. For a write
-    /// that changes who may do what in the object, so that another one that was allowed before it
-    /// can see that and be decided again: nothing decides again yet, [`transact_within`] only
-    /// resolves again (#556).
+    /// of what a decision about the object reads (its role bindings and providers, the record of a
+    /// project), so that a write that was let in before it is decided again.
     pub(crate) fn put_again(self) -> Self {
         Self {
             again: true,
@@ -181,19 +187,13 @@ impl Resolved {
     }
 }
 
-/// The organization or project `of`, to write in it or on it, from its state key as read and its
-/// revision: refused when there is none (`NOT_FOUND`) and while it is being deleted
-/// (`FAILED_PRECONDITION`).
-pub(crate) fn resolved(of: &Scope, read: Option<(StateKey, u64)>) -> Result<Resolved, ApiError> {
+/// The uid of the organization or project `of`, to write in it or on it, from its state as read:
+/// refused when there is none (`NOT_FOUND`) and while it is being deleted (`FAILED_PRECONDITION`).
+pub(crate) fn resolved(of: &Scope, state: Option<StateKey>) -> Result<Uuid, ApiError> {
     let missing = || ApiError::NotFound(path(of));
-    let (state, revision) = read.ok_or_else(missing)?;
+    let state = state.ok_or_else(missing)?;
     match state.state {
-        Life::Active => Ok(Resolved {
-            of: of.clone(),
-            uid: state.uid,
-            revision,
-            again: false,
-        }),
+        Life::Active => Ok(state.uid),
         Life::Deleting(_) => Err(ApiError::FailedPrecondition(format!(
             "{} is being deleted",
             path(of)
@@ -202,10 +202,10 @@ pub(crate) fn resolved(of: &Scope, read: Option<(StateKey, u64)>) -> Result<Reso
     }
 }
 
-/// [`resolved`], from a read now: for a write tried again, whose request's own read
-/// ([`crate::auth::Authorized::within`]) no longer holds.
+/// The organization or project `of` as a request of the test's administrator finds it now.
+#[cfg(feature = "test-util")]
 pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiError> {
-    resolved(of, state_now(st, of).await?)
+    crate::auth::proof::let_in(st, of).await?.within()
 }
 
 /// The uid of the organization or project that has the name `of` now, also while it is being
@@ -216,47 +216,28 @@ pub(crate) async fn uid_now(st: &AppState, of: &Scope) -> Result<Option<Uuid>, A
     Ok(now.and_then(|(s, _)| (!matches!(s.state, Life::Gone(_))).then_some(s.uid)))
 }
 
-fn changed(of: &Scope) -> ApiError {
+/// Another object has the name `of` now.
+pub(crate) fn changed(of: &Scope) -> ApiError {
     ApiError::Aborted(format!("{} changed: read it again", path(of)))
 }
 
-/// Writes `operations` on `conditions` and on the condition that `within` is still as it was
-/// resolved. When that one fails, `within` is resolved again: the same object, active again (its
-/// delete was refused meanwhile), is tried again, at most [`CAS_RETRIES`] times; another object of
-/// that name is `ABORTED`, none `NOT_FOUND`, one being deleted `FAILED_PRECONDITION`. Whether the
-/// caller may still write is not decided again (#556). Otherwise
-/// the store's own answer: a failed condition has its position in `conditions`.
+/// Writes `operations` on `conditions` and on what let the request write in `within`
+/// ([`Authorized::transact`]): in the same object, active, or not at all. Otherwise the store's own
+/// answer: a failed condition has its position in `conditions`.
 pub(crate) async fn transact_within(
-    st: &AppState,
-    mut within: Resolved,
+    within: &Resolved,
     conditions: Vec<Condition>,
-    operations: Vec<Operation>,
+    mut operations: Vec<Operation>,
 ) -> Result<Result<u64, StoreError>, ApiError> {
-    let guard = conditions.len();
-    for failed in 0..CAS_RETRIES {
-        if failed > 0 {
-            retry_wait(failed).await;
-            within = within.afresh(st).await?;
-        }
-        let key = state_key(&within.of)?;
-        let (mut all, mut writes) = (conditions.clone(), operations.clone());
-        all.push(Condition::Revision {
-            key: key.clone(),
-            revision: within.revision,
+    if within.again {
+        let (uid, state) = (within.uid, Life::Active);
+        operations.push(Operation::Put {
+            key: state_key(&within.of)?,
+            value: StateKey { uid, state }.encode()?,
         });
-        if within.again {
-            let (uid, state) = (within.uid, Life::Active);
-            let value = StateKey { uid, state }.encode()?;
-            writes.push(Operation::Put { key, value });
-        }
-        let txn = Transaction::new(all, writes);
-        match st.seam.transact(txn).await {
-            Err(StoreError::ConditionFailed { failed })
-                if failed.iter().any(|f| f.position == guard) => {}
-            done => return Ok(done),
-        }
     }
-    Err(changed(&within.of))
+    let txn = Transaction::new(conditions, operations);
+    answered(within.by.transact(txn).await)
 }
 
 /// Writes `operations` on the condition that the state key of `of` is at the revision `at`
@@ -283,8 +264,7 @@ async fn write_at(
 /// Writes `value` over what `key` held at `revision`, as [`transact_within`] does; the answer is a
 /// plain compare-and-swap's, `PreconditionFailed` when the key changed.
 pub(crate) async fn put_within(
-    st: &AppState,
-    within: Resolved,
+    within: &Resolved,
     key: Key,
     value: Vec<u8>,
     revision: u64,
@@ -294,13 +274,8 @@ pub(crate) async fn put_within(
         revision,
     };
     let put = Operation::Put { key, value };
-    let done = transact_within(st, within, vec![read], vec![put]).await?;
-    Ok(done.map_err(|e| match e {
-        StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
-            current: failed.first().and_then(|f| f.current),
-        },
-        e => e,
-    }))
+    let done = transact_within(within, vec![read], vec![put]).await?;
+    Ok(done.map_err(one_failed))
 }
 
 // ---------- what both kinds share ----------
@@ -547,10 +522,15 @@ where
     So: Serialize + DeserializeOwned + Default + PartialEq + Clone + Phased,
     F: Future<Output = Result<(), ApiError>>,
 {
+    // The record of a project is read for each decision about it.
+    let within = match within.of {
+        Scope::Project { .. } => within.put_again(),
+        _ => within,
+    };
     let of = &within.of;
     let (kind, scope, n) = record_of(of)?;
     let write = async |key: Key, value: Vec<u8>, revision: u64| {
-        let done = put_within(st, within.clone(), key, value, revision).await?;
+        let done = put_within(&within, key, value, revision).await?;
         log_write(by, of, within.uid, "changed", &done);
         Ok(done)
     };
@@ -658,7 +638,7 @@ pub(crate) async fn create_project_in(
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
     delete::clear_before_create(st, &of).await?;
     let (conditions, writes) = write_of_new(&of, &obj)?;
-    let done = transact_within(st, within, conditions, writes).await?;
+    let done = transact_within(&within, conditions, writes).await?;
     log_write(by, &of, obj.metadata.uid, "created", &done);
     match done {
         Ok(revision) => Ok(created(st, obj, revision)),
@@ -731,9 +711,8 @@ pub(crate) mod race_tests {
     use torngat_store::Precondition;
 
     use super::*;
-    use crate::platform::organizations::{
-        CreateOrganizationQuery, create_organization, create_organization_as,
-    };
+    use crate::auth::proof::let_in;
+    use crate::platform::organizations::{CreateOrganizationQuery, create_organization};
 
     /// What is written to the state key between a request's reading of it and its write.
     #[derive(Debug, Clone, Copy)]
@@ -823,7 +802,7 @@ pub(crate) mod race_tests {
                 request_id: None,
             });
             let b: Input<OrganizationSpec> = serde_json::from_value(json!({"spec": {}})).unwrap();
-            let by = Extension(by.clone());
+            let by = Extension(let_in(&st, &Scope::Platform).await.unwrap());
             let made = create_organization(State(st.clone()), by, Ok(q), Ok(Json(b))).await;
             made.unwrap().0.metadata.uid
         };
@@ -843,7 +822,7 @@ pub(crate) mod race_tests {
                 Err(ApiError::FailedPrecondition(m)) => m,
                 Err(ApiError::NotFound(m)) => format!("no {m}"),
                 Err(ApiError::Aborted(m)) => m,
-                Err(ApiError::Unavailable) => "unavailable".into(),
+                Err(ApiError::PermissionUnchecked) => "unavailable".into(),
                 Err(e) => panic!("{change:?}: {e:?}"),
             };
             let want = |of: &str, name: &str| match change {

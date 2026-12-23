@@ -465,8 +465,9 @@ async fn a_delete_s_operation_carries_its_project_s_uid() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A delete reads its project after its instance: the uid it records is of the project that holds
-/// the instance it deletes, not of an earlier one of that name.
+/// A delete reads its project after its instance, and deletes nothing when that is not the project
+/// it was let in for: the uid it records is of the project that holds the instance it deletes, never
+/// of another one of that name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delete_reads_its_project_after_its_instance() {
     let e = Env::with_project().await;
@@ -479,7 +480,18 @@ async fn a_delete_reads_its_project_after_its_instance() {
         e.set_state(Some(new), false).await;
         release.send(()).unwrap();
     };
-    let ((s, op), ()) = tokio::join!(e.call("DELETE", VM, None), made_again);
+    let ((s, v), ()) = tokio::join!(e.call("DELETE", VM, None), made_again);
+    assert_eq!((s, &v["error"]["status"]), (409, &json!("ABORTED")), "{v}");
+    let why = v["error"]["message"].as_str().unwrap();
+    assert!(why.contains("read it again"), "{v}");
+    let (s, vm) = e.call("GET", VM, None).await;
+    assert_eq!(
+        (s, &vm["metadata"]["delete_time"]),
+        (200, &Value::Null),
+        "{vm}"
+    );
+    // Sent again, it is about the project there is.
+    let (s, op) = e.call("DELETE", VM, None).await;
     assert_eq!((s, &op["project_uid"]), (200, &json!(new)), "{op}");
     e.store.shutdown().await.unwrap();
 }

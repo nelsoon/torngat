@@ -1,0 +1,253 @@
+#![allow(clippy::unwrap_used)]
+use std::collections::BTreeSet;
+use std::path::Path as File;
+
+use super::*;
+
+/// What of `source` runs: without its tests, its comments and its white space.
+fn code(source: &str) -> String {
+    let end = ["#[cfg(test)]\nmod", "#[cfg(all(test", "#[cfg(test)]\npub"];
+    let end = end.iter().filter_map(|at| source.find(at)).min();
+    let code = &source[..end.unwrap_or(source.len())];
+    let lines = code.lines().map(|l| l.split("//").next().unwrap_or(l));
+    lines
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Calls `f` with each file of the crate's source, by its path, and what of it runs. What only
+/// tests use is left out.
+fn each_file(mut f: impl FnMut(&str, &str)) {
+    let src = File::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![src.clone()];
+    let mut files = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(&src).unwrap().to_string_lossy();
+            let of_tests = name.contains("tests") || name == "testing.rs";
+            if path.is_dir() {
+                dirs.push(path);
+            } else if !of_tests {
+                files += 1;
+                f(&name, &code(&std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    assert!(files > 20, "{files}");
+}
+
+/// The function that byte `at` of `code` is in.
+fn function(code: &str, at: usize) -> &str {
+    let (_, named) = code[..at].rsplit_once("fn ").unwrap();
+    named.split(['(', '<']).next().unwrap()
+}
+
+/// What each file of the crate does with the store's handle, but for reading: the function, and what
+/// is called on the handle, or what it is handed to (for one that is given a name, whatever call is
+/// open there).
+fn uses_of_the_store() -> BTreeSet<String> {
+    const READS: [&str; 4] = ["get", "list", "read_prefixes", "node"];
+    let mut uses = BTreeSet::new();
+    each_file(|file, code| {
+        // A line that breaks before the dot is one call.
+        let code = code.replace(" .", ".").replace("( ", "(");
+        for (at, _) in code.match_indices(".seam") {
+            let (before, after) = (&code[..at], &code[at + ".seam".len()..]);
+            if after.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let called = after.strip_prefix('.').and_then(|a| a.split_once('('));
+            let what = match called {
+                Some((method, _)) if READS.contains(&method) => continue,
+                Some((method, _)) => method.to_owned(),
+                None => {
+                    let open = before.rsplit_once('(').map_or(before, |(call, _)| call);
+                    let name = |c: char| !c.is_alphanumeric() && c != '_';
+                    format!("to {}", open.rsplit(name).next().unwrap())
+                }
+            };
+            uses.insert(format!("{file} {}: {what}", function(&code, at)));
+        }
+    });
+    uses
+}
+
+/// I8: every handler writes with its request's [`Authorized`], whose first commit is proved. What is
+/// written past it is named here: what puts back or follows a commit that the request made, and the
+/// named operations of the controller program, which take no condition of their caller's (a limit
+/// stated in docs/SECURITY-NOTES.md). A new line here is a write that a role taken away does not
+/// stop: say why.
+#[test]
+fn no_handler_writes_without_its_proof() {
+    let known: BTreeSet<String> = KNOWN.iter().map(|&k| k.to_owned()).collect();
+    assert_eq!(uses_of_the_store(), known);
+}
+
+const KNOWN: &[&str] = &[
+    // The proof itself, and who leads.
+    "auth/proof.rs confirm_leader: confirm_leader",
+    "auth/proof.rs id: to id",
+    "auth/proof.rs known_leader: to known_leader",
+    "auth/proof.rs transact: transact",
+    // Reads by a function of its own: the caller's key, the state for a decision, the list of keys,
+    // the level, the members, whether something is on a node.
+    "auth.rs authenticate: to ",
+    "auth.rs decide: to read",
+    "platform/admin_keys.rs add_key: to read",
+    "platform/admin_keys.rs get_keys: to read",
+    "platform/admin_keys.rs remove_key: to read",
+    "platform/members.rs joins: to admissible",
+    "platform/members.rs read: to read_view",
+    "platform/members.rs renew: to renewable",
+    "platform/nodes.rs on_node: to on_node",
+    "platform/settings.rs get_level: to read",
+    // A node's removal, begun by a proved write (`remove_node`): its end, in the controller program,
+    // and the mark taken back when that fails.
+    "platform/nodes.rs finish_removal: clone",
+    "platform/nodes.rs finish_removal: remove_node",
+    "platform/nodes.rs remove_node: clone",
+    "platform/nodes.rs undecommission: put",
+    // The member's record that follows a node's roles, written with proof by `update_node`, and the
+    // roles as they were when that fails.
+    "platform/members.rs follow_roles: member_create",
+    "platform/members.rs follow_roles: member_make_controller",
+    "platform/members.rs follow_roles: member_set_address",
+    "platform/members.rs write_spec: put",
+    "platform/members.rs write_spec: to role_write",
+    // Not proved yet (#556): the controller program's named operations.
+    "platform/admin_keys.rs replace: replace_admin_keys",
+    "platform/members.rs mark_removing: member_mark_removing",
+    "platform/members.rs renew: member_renew",
+    "platform/removals.rs end: member_end_wait",
+    "platform/renewal_tokens.rs post_node: renewal_token",
+    "platform/settings.rs put_level: set_level_hold",
+];
+
+/// What a request writes without the proof follows its first commit: in each function that goes on
+/// without it, that is said right after a write with it was made, and nowhere else.
+#[test]
+fn a_second_write_follows_its_first_commit() {
+    let mut found = Vec::new();
+    each_file(|file, code| {
+        for (at, _) in code.match_indices(".finishing()") {
+            let name = function(code, at);
+            let body = &code[code[..at].rfind("fn ").unwrap()..at];
+            // The latest write before it, with the request's own handle.
+            let writes = ["by.put(", "by .put(", "VOLUMES.create_in("];
+            let first = writes.iter().filter_map(|w| body.rfind(w)).max();
+            assert!(first.is_some(), "{file} {name}: nothing was written before");
+            found.push(format!("{file} {name}"));
+        }
+    });
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "platform/nodes.rs remove_node",
+            "platform/volume_types.rs delete_type_then",
+            "storage.rs create_requested",
+        ]
+    );
+}
+
+#[cfg(feature = "test-util")]
+mod stored {
+    use super::*;
+
+    /// How many conditions the proof is, each key once: the organization's and the project's state
+    /// keys and what the caller was checked against. With the four folders there can be above a
+    /// project it stays at seven, which `the_largest_create_leaves_room_for_a_quota` counts with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_proof_takes_at_most_seven_conditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let org = torngat_api::Name::new("acme").unwrap();
+        let project = torngat_api::Name::new("web").unwrap();
+        let web = Scope::Project {
+            org: org.clone(),
+            project,
+        };
+        let acme = Scope::Organization { org };
+        let keys = async |on: &Scope| {
+            let by = let_in(&st, on).await.unwrap();
+            // A second question about what was read already takes no more.
+            by.also(Permission::TenancyProjectsUpdate, on)
+                .await
+                .unwrap();
+            let conditions = by.proof.conditions();
+            let keys: Vec<String> = conditions.iter().map(|c| c.key().to_string()).collect();
+            assert!(by.finishing().proof.conditions().is_empty());
+            keys
+        };
+        let state = [
+            "tenancy/state/organizations/acme",
+            "tenancy/state/orgs/acme/projects/web",
+        ];
+        let list = "platform/settings/adminkeys";
+        assert_eq!(keys(&web).await, [state[0], state[1], list]);
+        assert_eq!(keys(&acme).await, [state[0], list]);
+        assert_eq!(keys(&Scope::Platform).await, [list]);
+        store.shutdown().await.unwrap();
+    }
+
+    /// A second question about something else is part of the proof: what it read, changed before the
+    /// write, decides it again too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_was_also_asked_is_part_of_the_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let org = torngat_api::Name::new("acme").unwrap();
+        let acme = Scope::Organization { org };
+        let by = let_in(&st, &Scope::Platform).await.unwrap();
+        by.also(Permission::TenancyOrganizationsGet, &acme)
+            .await
+            .unwrap();
+        let state = crate::tenancy::state_key(&acme).unwrap();
+        let value = store.get(&state).await.unwrap().unwrap().value;
+        let move_it = store.put(state, value, Precondition::None);
+        let moved = move_it.await.unwrap();
+        let key = Key::new("platform", ["settings", "images"]).unwrap();
+        by.put(key, b"{}".to_vec(), Precondition::None)
+            .await
+            .unwrap();
+        let read = {
+            let now = by.proof.now();
+            (now.times, now.also[0].2[0].stamp.revision)
+        };
+        assert_eq!(read, (2, Some(moved)));
+        store.shutdown().await.unwrap();
+    }
+
+    /// A failure of the handler's own condition is the handler's, as the store gives it, once the
+    /// proof holds; a plain put and delete answer as the store's own do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failure_of_the_handler_s_own_condition_is_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let by = let_in(&st, &Scope::Platform).await.unwrap();
+        let key = Key::new("platform", ["settings", "images"]).unwrap();
+        let put = |p| by.put(key.clone(), b"{}".to_vec(), p);
+        let made = put(Precondition::Absent).await.unwrap();
+        let current = |r: Result<u64, StoreError>| match r {
+            Err(StoreError::PreconditionFailed { current }) => current,
+            r => unreachable!("{r:?}"),
+        };
+        assert_eq!(current(put(Precondition::Absent).await), Some(made));
+        let at = |revision| Precondition::Revision(revision);
+        assert_eq!(
+            current(by.delete(key.clone(), at(made + 1)).await),
+            Some(made)
+        );
+        by.delete(key.clone(), at(made)).await.unwrap();
+        assert_eq!(current(by.delete(key.clone(), at(made)).await), None);
+        assert_eq!(by.proof.now().times, 1, "not decided again");
+        store.shutdown().await.unwrap();
+    }
+}

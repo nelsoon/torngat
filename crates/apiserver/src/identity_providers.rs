@@ -176,7 +176,7 @@ async fn turn(
                     // It logs it.
                     let _ = unreadable(key.as_str(), "another version, or it does not decode");
                     let now = serde_json::to_vec(&LastChange { v: VERSION, time })?;
-                    put_within(st, within.clone(), key.clone(), now, v.revision).await??;
+                    put_within(within, key.clone(), now, v.revision).await??;
                     time
                 }
             };
@@ -397,7 +397,7 @@ async fn create_in(
     ];
     let value = serde_json::to_vec(&obj)?;
     let writes = vec![Operation::Put { key, value }, take_turn];
-    let done = transact_within(st, within.put_again(), conditions, writes).await?;
+    let done = transact_within(&within.put_again(), conditions, writes).await?;
     log_change(by, KIND, &what, obj.metadata.uid, "created", &done);
     match done {
         Ok(revision) => {
@@ -512,7 +512,7 @@ async fn update_in(
     };
     let write = async |key: Key, value: Vec<u8>, revision: u64| {
         let within = within.clone().put_again();
-        let done = put_within(st, within, key, value, revision).await?;
+        let done = put_within(&within, key, value, revision).await?;
         let uid = uid.get().copied().unwrap_or_default();
         log_change(by, KIND, &what, uid, "changed", &done);
         Ok(done)
@@ -638,7 +638,7 @@ pub async fn delete_identity_provider(
     let within = authorized.within()?;
     in_own_task(async move {
         let found = to_delete(&st, &within, &p, q).await?;
-        delete_in(&st, &by, within, p, found).await
+        delete_in(&by, within, p, found).await
     })
     .await
 }
@@ -690,7 +690,6 @@ async fn to_delete(
 
 /// Deletes the provider `p` as it was `found`, in its organization as resolved.
 async fn delete_in(
-    st: &AppState,
     by: &Principal,
     within: Resolved,
     p: ProviderName,
@@ -715,7 +714,7 @@ async fn delete_in(
         },
         take_turn,
     ];
-    let done = transact_within(st, within.put_again(), vec![as_read, turn], writes).await?;
+    let done = transact_within(&within.put_again(), vec![as_read, turn], writes).await?;
     let (uid, change) = match found.uid {
         Some(uid) => (uid, "deleted"),
         None => (Uuid::nil(), "with an unreadable record deleted"),
@@ -879,7 +878,7 @@ mod race_tests {
                     }
                     _ => {
                         let found = found.unwrap();
-                        let done = delete_in(&st, &by, within, idp(&org), found).await;
+                        let done = delete_in(&by, within, idp(&org), found).await;
                         done.map(drop)
                     }
                 };
@@ -889,7 +888,7 @@ mod race_tests {
                         | (Meanwhile::DeleteBegan, Err(ApiError::FailedPrecondition(_)))
                         | (Meanwhile::Deleted, Err(ApiError::NotFound(_)))
                         | (Meanwhile::MadeAgain, Err(ApiError::Aborted(_)))
-                        | (Meanwhile::Unreadable, Err(ApiError::Unavailable))
+                        | (Meanwhile::Unreadable, Err(ApiError::PermissionUnchecked))
                 );
                 assert!(as_wanted, "{call} {change:?}: {done:?}");
                 assert_eq!(stored().await != before, done.is_ok(), "{call} {change:?}");
@@ -934,7 +933,7 @@ mod race_tests {
                 let same = store.get(key).await.unwrap().unwrap().value;
                 put(key, &same).await;
             }
-            let done = delete_in(&st, &by, within, p.clone(), found).await;
+            let done = delete_in(&by, within, p.clone(), found).await;
             let left = store.get(&key).await.unwrap();
             let gone = store.get(&gone_key(&p).unwrap()).await.unwrap();
             let refused = meanwhile.is_some();

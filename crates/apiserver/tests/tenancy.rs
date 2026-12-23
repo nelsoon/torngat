@@ -177,8 +177,9 @@ async fn an_organization_and_a_project_are_made_read_listed_and_changed() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A create writes the record, without a status, and the state key, in one write; a change leaves
-/// the state key at its revision.
+/// A create writes the record, without a status, and the state key, in one write; a change of an
+/// organization leaves the state key at its revision, and one of a project, whose record is read for
+/// each decision about it, writes it again as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_writes_the_record_and_the_state_key_in_one_write() {
     let e = Env::new().await;
@@ -220,7 +221,10 @@ async fn a_create_writes_the_record_and_the_state_key_in_one_write() {
         e.ok("PATCH", path, Some(change)).await;
     }
     let after = e.stored().await;
-    assert!(after.contains(&org_state) && after.contains(&web_state));
+    assert!(after.contains(&org_state), "{after:?}");
+    let web_after = after.iter().find(|(k, ..)| *k == web_state.0).unwrap();
+    assert_eq!((&web_after.0, &web_after.2), (&web_state.0, &web_state.2));
+    assert!(web_after.1 > web_state.1, "{after:?}");
     e.store.shutdown().await.unwrap();
 }
 

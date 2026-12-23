@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::compute::Instance;
 use torngat_api::image::Image;
@@ -13,6 +13,7 @@ use torngat_store::{Precondition, Prefix, StoreError};
 use uuid::Uuid;
 
 use super::pools::POOLS;
+use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Input, Params, Update, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, now, query,
@@ -44,13 +45,14 @@ async fn check_type(
 
 pub async fn create_type(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     q: Params<CreateTypeQuery>,
     b: Body<Input<VolumeTypeSpec>>,
 ) -> Result<Json<VolumeType>, ApiError> {
     let n = name("volume type", &query(q)?.volume_type_id)?;
     let input = body(b)?;
     check_type(&st, &input.spec, &Default::default()).await?;
-    TYPES.create(&st, None, n, Uuid::now_v7(), input).await
+    TYPES.create(&st, &by, n, Uuid::now_v7(), input).await
 }
 
 pub async fn get_type(
@@ -70,6 +72,7 @@ pub async fn list_types(
 
 pub async fn update_type(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(t): Path<String>,
     b: Body<Update<VolumeTypeSpec>>,
 ) -> Result<Json<VolumeType>, ApiError> {
@@ -77,7 +80,7 @@ pub async fn update_type(
     let check =
         async |old: VolumeType, new: VolumeTypeSpec| check_type(&st, &new, &old.spec.pools).await;
     TYPES
-        .update(&st, &Scope::Platform, &n, body(b)?, check)
+        .update(&st, &by, &Scope::Platform, &n, body(b)?, check)
         .await
 }
 
@@ -92,13 +95,14 @@ pub async fn update_type(
 /// what that delete began, and nothing changes a marked type.
 pub async fn delete_type(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(t): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let n = name("volume type", &t)?;
     let sent = query(q)?.etag.map(Etag);
     // In a task of its own: a client that goes away must not leave the mark.
-    in_own_task(async move { delete_type_then(&st, &n, sent, async |_| {}).await }).await
+    in_own_task(async move { delete_type_then(&st, &by, &n, sent, async |_| {}).await }).await
 }
 
 /// Where [`delete_type_then`] is, for its tests.
@@ -116,12 +120,13 @@ pub(crate) enum Step {
 /// there).
 pub(crate) async fn delete_type_then(
     st: &AppState,
+    by: &Authorized,
     n: &Name,
     sent: Option<Etag>,
     mut at: impl AsyncFnMut(Step),
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let key = TYPES.key(&Scope::Platform, n)?;
-    let mut asked = None;
+    let (mut by, mut asked) = (by.clone(), None);
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -142,9 +147,10 @@ pub(crate) async fn delete_type_then(
             at(Step::Mark).await;
             t.metadata.delete_time = Some(now());
             let as_read = Precondition::Revision(revision);
-            let put = st.seam.put(key.clone(), serde_json::to_vec(&t)?, as_read);
+            let put = by.put(key.clone(), serde_json::to_vec(&t)?, as_read);
             match put.await {
-                Ok(marked) => revision = marked,
+                // What follows takes the mark off, or ends the delete.
+                Ok(marked) => (revision, by) = (marked, by.finishing()),
                 Err(StoreError::PreconditionFailed { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -153,14 +159,14 @@ pub(crate) async fn delete_type_then(
         // The delete and the end of the mark are both on the marked revision: of the deletes that
         // go on from one mark, one decides, and the others look again.
         let Err(refused) = refuse_named(st, n, async || at(Step::Volumes).await).await else {
-            match TYPES.delete(st, &Scope::Platform, n, revision).await {
+            match TYPES.delete(&by, &Scope::Platform, n, revision).await {
                 Err(ApiError::Aborted(_)) => continue,
                 done => return done.map(|()| Json(serde_json::json!({}))),
             }
         };
         t.metadata.delete_time = None;
         let marked = Precondition::Revision(revision);
-        let put = st.seam.put(key, serde_json::to_vec(&t)?, marked);
+        let put = by.put(key, serde_json::to_vec(&t)?, marked);
         return match put.await {
             Ok(_) | Err(StoreError::PreconditionFailed { .. }) => Err(refused),
             Err(e) => Err(e.into()),

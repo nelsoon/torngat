@@ -95,7 +95,7 @@ pub async fn update_node(
         let makes = |r| new.roles.contains(&r) && !old.spec.roles.contains(&r);
         if makes(Role::Controller) || makes(Role::StandbyController) {
             let may = Permission::PlatformNodesMakeController;
-            authorized.also(&st, may, &Scope::Platform).await?;
+            authorized.also(may, &Scope::Platform).await?;
         }
         // Leaving the target out never clears it: a request that sets only the roles must not
         // drop a setting it did not mean to touch.
@@ -176,8 +176,10 @@ pub async fn update_node(
         };
         let change = compute.lock().ok().and_then(|mut c| c.take());
         match change {
-            None => Ok(st.seam.put(key, value, Precondition::Revision(rev)).await),
-            Some(change) => role_write(&st, key, value, rev, change).await,
+            None => Ok(authorized
+                .put(key, value, Precondition::Revision(rev))
+                .await),
+            Some(change) => role_write(&st, &authorized, key, value, rev, change).await,
         }
     };
     let read = |v| decode(&st, v);
@@ -419,13 +421,14 @@ fn role_transaction(
 /// read again: the value there is this write's, or the error stands.
 pub(crate) async fn role_write(
     st: &AppState,
+    by: &impl torngat_store::Kv,
     key: Key,
     value: Vec<u8>,
     rev: u64,
     change: ComputeChange,
 ) -> Result<Result<u64, StoreError>, ApiError> {
     let txn = role_transaction(key.clone(), value.clone(), rev, &change);
-    match st.seam.transact(txn).await {
+    match by.transact(txn).await {
         Ok(r) => {
             log_compute_change(&change);
             Ok(Ok(r))
@@ -701,6 +704,7 @@ async fn finish_removal(
 /// (put back if something came), then revoked and removed in one write ([`finish_removal`]).
 async fn remove_node(
     st: AppState,
+    mut by: Authorized,
     n: Name,
     key: Key,
     cur: Option<Versioned>,
@@ -714,20 +718,20 @@ async fn remove_node(
         node.status.phase = NodePhase::Decommissioned;
         node.spec.placement = Placement::Ineligible;
         node.metadata.etag = None;
-        st.seam
-            .put(
-                key.clone(),
-                serde_json::to_vec(&node).map_err(|e| ApiError::Internal(e.to_string()))?,
-                Precondition::Revision(c.revision),
-            )
-            .await
-            .map(|_| decommissioned = Some(was))
-            .map_err(|e| match e {
-                StoreError::PreconditionFailed { .. } => {
-                    ApiError::Aborted("the node changed; re-read it and retry".into())
-                }
-                e => e.into(),
-            })?;
+        by.put(
+            key.clone(),
+            serde_json::to_vec(&node).map_err(|e| ApiError::Internal(e.to_string()))?,
+            Precondition::Revision(c.revision),
+        )
+        .await
+        .map(|_| decommissioned = Some(was))
+        .map_err(|e| match e {
+            StoreError::PreconditionFailed { .. } => {
+                ApiError::Aborted("the node changed; re-read it and retry".into())
+            }
+            e => e.into(),
+        })?;
+        by = by.finishing();
         match on_node(&st, &n).await {
             Ok(l) if l.is_empty() => {}
             other => {
@@ -743,7 +747,7 @@ async fn remove_node(
     // The join tokens bound to its name go first (#181, owner's decision Q185 a): none is made
     // while its record or identity is there, so none comes after. A removal that fails from here
     // on leaves them deleted.
-    match super::join_tokens::delete_bound_to(&st, &n).await {
+    match super::join_tokens::delete_bound_to(&st, &by, &n).await {
         Ok(0) => {}
         Ok(count) => tracing::info!(node = %n, count, "join tokens bound to the node deleted"),
         Err(e) => {
@@ -768,6 +772,7 @@ async fn remove_node(
 /// goes.
 pub async fn delete_node(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(node): Path<String>,
     q: Result<Query<DeleteQuery>, QueryRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -796,7 +801,7 @@ pub async fn delete_node(
         return Err(still_has(&n, &left));
     }
     // From here on in a task of its own: the caller going away does not leave it half done.
-    in_own_task(remove_node(st, n, key, cur, enrolled)).await?;
+    in_own_task(remove_node(st, by, n, key, cur, enrolled)).await?;
     Ok(Json(serde_json::json!({})))
 }
 
@@ -910,7 +915,7 @@ mod tests {
         .await
         .unwrap();
         let given = with_roles(&value, json!(["compute"]));
-        match role_write(&st, key.clone(), given, rev, change).await {
+        match role_write(&st, &st.seam, key.clone(), given, rev, change).await {
             Err(ApiError::FailedPrecondition(m)) => {
                 assert!(m.contains("withdraw the force first"), "{m}")
             }
@@ -1066,7 +1071,7 @@ mod tests {
         let mut at = 0;
         for step in [
             "match on_node(&st, &n).await {",
-            "match super::join_tokens::delete_bound_to(&st, &n).await {",
+            "match super::join_tokens::delete_bound_to(&st, &by, &n).await {",
             "undecommission(st.seam.clone(), key, was).await;",
             "return Err(e);",
             "finish_removal(&st, &n, key, decommissioned).await?;",

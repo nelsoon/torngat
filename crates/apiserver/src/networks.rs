@@ -89,10 +89,9 @@ pub async fn create_network(
             }
         }
     }
-    let within = Some(authorized.within()?);
-    let made = NETWORKS.create(&st, within, n, Uuid::now_v7(), input);
-    let made: Json<Network> = made.await?;
-    Ok(made.into())
+    NETWORKS
+        .create(&st, &authorized, n, Uuid::now_v7(), input)
+        .await
 }
 
 pub async fn get_network(
@@ -115,19 +114,28 @@ pub async fn list_networks(
 
 pub async fn update_network(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, net)): Path<(String, String, String)>,
     b: Body<Update<NetworkSpec>>,
 ) -> Result<Show<NetworkView>, ApiError> {
     let n = name("network", &net)?;
     let check = async |old: Network, new: NetworkSpec| Ok(old.spec.validate_update(&new)?);
     NETWORKS
-        .update(&st, &project_scope(&org, &project)?, &n, body(b)?, check)
+        .update(
+            &st,
+            &by,
+            &project_scope(&org, &project)?,
+            &n,
+            body(b)?,
+            check,
+        )
         .await
         .map(Into::into)
 }
 
 pub async fn delete_network(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, net)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
 ) -> Result<Show<Empty>, ApiError> {
@@ -147,6 +155,5 @@ pub async fn delete_network(
             "{n} is used by instances"
         )));
     }
-    NETWORKS.delete(&st, &scope, &n, rev).await?;
-    Ok(Show(Empty {}))
+    NETWORKS.delete(&by, &scope, &n, rev).await
 }
