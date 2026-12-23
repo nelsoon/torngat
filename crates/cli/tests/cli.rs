@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use torngat_apiserver::{Listener, testing};
 use torngat_store::{Key, Precondition};
 
+#[path = "cli/session.rs"]
+mod session;
+
 /// The file, in the test's directory, of the CA that [`Env`]'s API is verified against.
 const CA: &str = "cluster-ca.pem";
 
@@ -102,6 +105,11 @@ impl Env {
 /// Runs the binary in the directory `dir` (its key file `key_file`, HOME under it), set up
 /// through the environment, against `api`, with the CA file `ca` or none (the default).
 async fn exec_in(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Out {
+    output(command(dir, args, key_file, api, ca)).await
+}
+
+/// The command of [`exec_in`], not run yet.
+fn command(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
     // HOME is the test's: no file of the user's (`~/.config/torngat/ca.pem`) is a default.
     // In the test's directory: a path given as a relative one lands there, never in the tree.
@@ -111,11 +119,17 @@ async fn exec_in(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Optio
         // Relative to the test's directory, or any text (a key pasted there by mistake).
         .env("TORNGAT_KEY_FILE", key_file)
         .env("HOME", dir.join("home"))
+        .env_remove("TORNGAT_SESSION")
         .env_remove("TORNGAT_PROJECT");
     match ca {
         Some(ca) => cmd.env("TORNGAT_CA_FILE", ca),
         None => cmd.env_remove("TORNGAT_CA_FILE"),
     };
+    cmd
+}
+
+/// Runs `cmd` to its end.
+async fn output(mut cmd: Command) -> Out {
     let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
         .await
         .unwrap();

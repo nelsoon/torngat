@@ -82,6 +82,10 @@ no option to skip the check.
 - `--key-file PATH` (`TORNGAT_KEY_FILE`): the administrator's key file (its certificate, then its key, PEM), default
   `~/.config/torngat/admin.pem`. The key is never taken on the command line, never printed, and never sent: the
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
+- `--session NAME` (`TORNGAT_SESSION`): act as the person of a [session](../user/sign-in.md), not with the
+  administrator's key. Without it, the key file is used if there is one (given, or at its default place), else the one
+  session there is. **No session can be made yet.** `torngat whoami` says who the API takes you for (with a key, give
+  `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
@@ -214,7 +218,7 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   when its host is an IP address or a DNS name in lowercase; any other is called "an address given to --api".
 - If a key file, or a line of one, is pasted by mistake into an option, no error or other message of `torngat` repeats
   any part of it. PEM armour (`-----`, the dashes around `BEGIN PRIVATE KEY`) in any argument, or in
-  `TORNGAT_API`, `TORNGAT_PROJECT`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
+  `TORNGAT_API`, `TORNGAT_PROJECT`, `TORNGAT_SESSION`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
   a message that shows none of it, and nothing is sent (exit code 2). Where a
   path or `--label` goes, text that is clearly a key is refused with `this looks like key text, not a file path`: a
   line break or other control character, a space at either end, or more than 1024 bytes. A single line of a
