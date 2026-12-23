@@ -29,6 +29,13 @@ pub const FROZEN: &str =
 /// What an instance that waits for the node to be told of the freezes is reported with.
 pub const NOT_TOLD: &str = "waiting for the platform's controllers";
 
+/// How many frozen instances are being stopped at once. A guest that ignores the request to shut
+/// down holds its stop for `QemuConfig::stop_timeout` (10 s), and one freeze can cover every
+/// instance of a node: one after the other, the starts of the node's other customers would wait
+/// for the sum. Each stop asks systemd for its unit's state four times a second, a process each
+/// time: 16 are at most about 64 a second.
+pub const STOPS_AT_ONCE: usize = 16;
+
 /// The freezes the node was last told of. Cloned with each view.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Holds {
