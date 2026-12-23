@@ -5,9 +5,10 @@
 use std::sync::Mutex;
 
 use torngat_api::iam::MAX_CUSTOM_ROLES_NAMED;
-use torngat_store::{Operation, Transaction};
+use torngat_store::Operation;
 
-use super::grants::{WEB, WEB_STATE, give, parsed, with_granter};
+use super::grants::{ACME, WEB, WEB_STATE, give, parsed, with_granter};
+use super::proof::moves;
 use super::*;
 
 const NETWORK: &str = "/v1/orgs/acme/projects/web/networks/n1";
@@ -61,9 +62,9 @@ impl Env {
     }
 }
 
-/// Writes something, once, right after what a change of role bindings rests on was read: such a
-/// read asks for no key.
-struct ThenWrites(Store, Mutex<Option<Vec<Operation>>>);
+/// Writes something in `acme`, once, right after what a change of role bindings rests on was read:
+/// such a read asks for no key.
+struct ThenWrites(Store, Mutex<Option<Operation>>);
 
 impl ReadIndexed for ThenWrites {
     fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
@@ -73,13 +74,12 @@ impl ReadIndexed for ThenWrites {
     fn read_set(&self, set: ReadSet, _: Instant) -> Answer<'_, SetRead> {
         Box::pin(async move {
             let read = self.0.read_set(&set).await?;
-            let writes = match set.keys() {
+            let write = match set.keys() {
                 [] => self.1.lock().unwrap().take(),
                 _ => None,
             };
-            if let Some(writes) = writes {
-                let txn = Transaction::new(Vec::new(), writes);
-                self.0.transact(txn).await?;
+            if let Some(write) = write {
+                moves(&self.0, &org(), vec![write]).await;
             }
             Ok(read)
         })
@@ -87,14 +87,9 @@ impl ReadIndexed for ThenWrites {
 }
 
 impl Env {
-    /// Has `write`, and the organization's state key again, written as [`ThenWrites`] says.
-    async fn once_read(&mut self, write: Operation) {
-        let state = Operation::Put {
-            key: state_key(&org()).unwrap(),
-            value: self.state(&org()).await.value,
-        };
-        let writes = Mutex::new(Some(vec![write, state]));
-        let source = Arc::new(ThenWrites(self.store.clone(), writes));
+    /// Has `write` made as [`ThenWrites`] says.
+    fn once_read(&mut self, write: Operation) {
+        let source = Arc::new(ThenWrites(self.store.clone(), Mutex::new(Some(write))));
         self.st.seam = self.st.seam.clone().with_read_index(source);
     }
 }
@@ -217,7 +212,7 @@ async fn a_grant_decided_before_its_role_was_widened_is_decided_again() {
             let pat = e.user("pat");
             let asked = ("POST", WEB, give_own("ops", "x"));
             let (status, body) = if after {
-                e.once_read(put_role("ops", 2, wider)).await;
+                e.once_read(put_role("ops", 2, wider));
                 let (status, _, body) = e.call(pat, asked.0, asked.1, asked.2).await;
                 (status, body)
             } else {
@@ -248,11 +243,7 @@ async fn a_grant_decided_before_its_role_was_widened_is_decided_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_made_again_while_it_is_given_is_not_given_as_the_old_one() {
     for on in [web(), org()] {
-        let uri = if on == web() {
-            WEB
-        } else {
-            super::grants::ACME
-        };
+        let uri = if on == web() { WEB } else { ACME };
         for again in [true, false] {
             let mut e = Env::new().await;
             e.role("ops", 1, READS).await;
@@ -263,7 +254,7 @@ async fn a_role_made_again_while_it_is_given_is_not_given_as_the_old_one() {
                     key: at("iam/orgs/acme/roles/ops"),
                 }
             };
-            e.once_read(write).await;
+            e.once_read(write);
             let asked = e.asks(Roles::default(), uri, give_own("ops", "ann"));
             let (status, v) = asked.await;
             if again {
@@ -473,6 +464,7 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         r#"role_bindings.rs: Some(RoleOwner::Platform) => format!("{role} of the platform"),"#,
         r#"role_bindings.rs: Some(RoleOwner::Other) => format!("{role} of an owner that is not known"),"#,
     ];
-    (printed.sort(), known.sort());
+    printed.sort();
+    known.sort();
     assert_eq!(printed, known);
 }

@@ -843,8 +843,8 @@ fn allowed_by(by: &By, facts: &Facts) -> String {
     let By::Binding { id, node, role } = by else {
         return "the administrator's key".into();
     };
-    let mut on = facts.chain.iter().filter(|on| on.node == *node);
-    let stored = on.find_map(|on| on.bindings.iter().find(|b| b.id == id.to_string()));
+    let mut stored = facts.chain.iter().flat_map(|on| &on.bindings);
+    let stored = stored.find(|b| b.id == id.to_string());
     let owner = stored.and_then(|b| b.binding.as_ref()?.role_owner);
     format!("the role {}, by {id} on {node}", role_as(role, owner))
 }

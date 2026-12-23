@@ -58,6 +58,19 @@ fn in_project() -> [Asked; 5] {
     ]
 }
 
+/// [`Env::moves`] in `store`.
+pub(super) async fn moves(store: &Store, on: &Scope, and: Vec<Operation>) {
+    let key = match on {
+        Scope::Platform => at("iam/platform/state"),
+        on => state_key(on).unwrap(),
+    };
+    let value = store.get(&key).await.unwrap().unwrap().value;
+    let mut writes = vec![Operation::Put { key, value }];
+    writes.extend(and);
+    let moved = store.transact(Transaction::new(Vec::new(), writes));
+    moved.await.unwrap();
+}
+
 impl Env {
     /// [`Env::new`] with the volume type `fast`, and a network and an instance of `web`.
     async fn filled() -> Self {
@@ -142,15 +155,7 @@ impl Env {
 
     /// Writes `on`'s state key as it is, with `and`, as every writer of a role binding is to.
     pub(super) async fn moves(&self, on: &Scope, and: Vec<Operation>) {
-        let key = match on {
-            Scope::Platform => at("iam/platform/state"),
-            on => state_key(on).unwrap(),
-        };
-        let value = self.store.get(&key).await.unwrap().unwrap().value;
-        let mut writes = vec![Operation::Put { key, value }];
-        writes.extend(and);
-        let moved = self.store.transact(Transaction::new(Vec::new(), writes));
-        moved.await.unwrap();
+        moves(&self.store, on, and).await;
     }
 
     pub(super) async fn revoke(&self, on: &Scope, binding: &str) {

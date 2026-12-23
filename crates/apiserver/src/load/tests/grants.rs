@@ -95,7 +95,7 @@ impl Env {
         uid
     }
 
-    pub(super) async fn state(&self, on: &Scope) -> Versioned {
+    async fn state(&self, on: &Scope) -> Versioned {
         let read = self.store.get(&state_key(on).unwrap()).await;
         read.unwrap().unwrap()
     }
