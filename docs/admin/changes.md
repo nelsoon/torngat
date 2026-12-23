@@ -187,6 +187,13 @@ a project made later under the same name never gets the key of an earlier one. K
 - An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
   one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
 
+## The command-line client can keep a person's sign-in
+
+- `torngat --session NAME`, `torngat whoami` and `torngat logout` use a sign-in kept in `~/.config/torngat/sessions`
+  ([Signing in](../user/sign-in.md)). **No command makes one yet**, and the API takes none yet.
+- Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
+  named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
+
 ## The log names the administrator key that changed a node
 
 - These log lines of the API say which administrator key made the change, `by_name=`, the key's name in

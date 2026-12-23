@@ -1066,12 +1066,25 @@ async fn each_opening_is_logged_with_its_count() {
     let logged = Logged::default();
     let writer = logged.clone();
     // This test's runtime runs on this thread alone, its client included.
+    let _second = crate::tests::second_subscriber();
     let _on = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish(),
     );
+    // Another test's opening, on a thread without a subscriber, reaches the log line first.
+    let elsewhere = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        runtime.unwrap().block_on(async {
+            let (server, _table, _) = served(HEARD_TIMING);
+            let l = listen(server.config(), HEARD_TIMING);
+            until("opened", || l.since().is_some()).await;
+        });
+    };
+    std::thread::spawn(elsewhere).join().unwrap();
     let (server, table, _) = served(HEARD_TIMING);
     let l = listen(server.config(), HEARD_TIMING);
     for n in 1..=3 {

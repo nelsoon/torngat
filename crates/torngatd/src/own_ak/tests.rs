@@ -222,13 +222,20 @@ fn with_an_endorsement_certificate_the_key_is_proven_by_the_join_s_challenge() {
         return;
     };
     let logs = Logs::default();
+    // With one subscriber in the process, `tracing` asks only the thread that first reaches a log line
+    // whether the line is wanted, and keeps the answer for all. With two it asks both (#139).
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _logged = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
             .with_writer(logs.clone())
             .finish(),
     );
-    tracing::info!("the logs of this test are read");
+    // Reached first on another test's thread, without a subscriber, as any line of the code may be:
+    // a line lost so could show a secret that this test then misses.
+    let known = || tracing::info!("the logs of this test are read");
+    std::thread::spawn(known).join().unwrap();
+    known();
     let vendor = std::env::var("TORNGAT_TEST_EK_CA").expect("TORNGAT_TEST_EK_CA");
     let vendor = torngat_pki::pem_certs(&std::fs::read(vendor).unwrap()).unwrap();
     let other = vec![torngat_pki::Ca::generate().unwrap().cert_der().to_vec()];
