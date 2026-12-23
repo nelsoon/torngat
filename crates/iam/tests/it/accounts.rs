@@ -1,9 +1,12 @@
 //! Service accounts: what an account's key can do, and what never makes one account another.
 
-use torngat_api::iam::{AccountOwner, AccountRef, Node, NotApplied, Principal, RoleBinding};
+use torngat_api::iam::{
+    AccountOwner, AccountRef, MAX_ROLE_BINDINGS_PER_NODE, Node, NotApplied, Principal, RoleBinding,
+};
 use torngat_iam::{
     Account, Catalogue, Custom, CustomOwner, Give, Outcome, Owner, Permission, Provider, Role,
-    User, Who, custom_roles_for, damaged, decide, is_last_administrator, may_give, standing,
+    Undecided, User, Who, custom_roles_for, damaged, decide, is_last_administrator, may_give,
+    standing,
 };
 use uuid::Uuid;
 
@@ -345,6 +348,23 @@ fn a_refusal_tells_an_account_nothing_of_another() {
         assert_eq!(w.ask(&app, WRITE, &dev), refusal, "{owner}");
         assert_eq!(named(&app), [], "{owner}");
     }
+}
+
+/// What is stored on a node where an account is nobody is not looked at for it: a refusal, as for
+/// anyone else who is nobody there, and not an error that tells of too many grants.
+#[test]
+fn an_account_is_refused_before_another_s_grants_are_counted() {
+    let theirs = project("umbrella", "dev");
+    let mut w = world();
+    for id in 0..=MAX_ROLE_BINDINGS_PER_NODE as u128 {
+        w.grant(100 + id, &theirs, "viewer", principal(CORP, "bob"));
+    }
+    let acme = account(&org("acme"), 50);
+    let refused = w.ask(&who(&acme), READ, &theirs);
+    assert!(matches!(refused, Ok(Outcome::Deny { .. })), "{refused:?}");
+    let own = account(&theirs, 51);
+    let too_many = Err(Undecided::TooManyBindings(theirs.clone()));
+    assert_eq!(w.ask(&who(&own), READ, &theirs), too_many);
 }
 
 /// An account has no provider: its grant stands whatever the organization's are.

@@ -20,7 +20,6 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
-use crate::admin_keys::author;
 use crate::creates::{NotMade, RequestId, create_in};
 use crate::crud::{CAS_RETRIES, Input, Kind, Update, new_object, retry_wait};
 use crate::revision::{check_etag, etag};
@@ -733,7 +732,7 @@ pub async fn update_node(
     b: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
-    let (by_name, by) = author(&by)?;
+    let by_name = by.name();
     let mut upd = node_update(body(b)?)?;
     // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
     // strict reader): it is read here, once, and the spec checked and stored has no target.
@@ -834,7 +833,7 @@ pub async fn update_node(
         let joining = old.status.phase == NodePhase::Joining;
         if had != new.roles.contains(&Role::Compute) && !(had && joining) {
             let mut change = compute_change(&st, &old.metadata.name, had).await?;
-            change.by = Some(by_name.clone());
+            change.by = Some(by_name.to_string());
             if let Ok(mut c) = compute.lock() {
                 *c = Some(change);
             }
@@ -889,15 +888,16 @@ pub async fn update_node(
     if let Some((node_placement, compute)) =
         placed.into_inner().unwrap_or_else(PoisonError::into_inner)
     {
+        let by = by.admin_key().map(|(_, key)| tracing::field::display(key));
         tracing::info!(node = %n, placement = node_placement.name(),
-            compute = compute.map(Placement::name), %by,
+            compute = compute.map(Placement::name), by,
             %by_name, "placement changed");
     }
     // The member record follows the roles written (and any written since).
     let undo = before.map(|before| crate::members::Undo {
         before,
         generation: node.metadata.generation,
-        by: by_name.clone(),
+        by: by_name.to_string(),
     });
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     with_server_status(&st, &mut node, &members, &mut None).await?;
@@ -973,9 +973,9 @@ pub(crate) struct ComputeChange {
     /// The removal opened (taken away) or cancelled (given back), for the log.
     number: Option<u64>,
     away: bool,
-    /// The administrator key whose request it is, for the log. `None`: the server undoes an update
+    /// Who asked for it, for the log. `None`: the server undoes an update
     /// it could not follow (`members::follow_roles`), and the line that says so names it.
-    by: Option<Name>,
+    by: Option<String>,
 }
 
 /// Decides what the change of `compute` on node `n` writes with its record, from its removal

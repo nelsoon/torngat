@@ -419,14 +419,13 @@ fn is_at_home(user: &User, root: &NodeFacts) -> bool {
 }
 
 impl Account {
-    /// Whether it belongs to the organization, or the platform, that `chain` starts with. Its owner
-    /// made again under its name, where the chain has it, is another.
+    /// Whether `chain` has its owner, the very object it belongs to: one made again under the name is
+    /// another. A project's account is nobody where its project is not in the chain, as nothing
+    /// there says whether that project is still the same.
     fn is_at_home(&self, chain: &[NodeFacts]) -> bool {
         let owner = self.owner.node();
-        let is_owner_s = |n: &NodeFacts| n.node != owner || n.uid() == self.owner_uid;
-        chain
-            .iter()
-            .all(|n| n.node.org() == owner.org() && is_owner_s(n))
+        let is_owner = |n: &NodeFacts| n.node == owner && n.uid() == self.owner_uid;
+        chain.iter().any(is_owner)
     }
 }
 
@@ -666,6 +665,40 @@ mod tests {
         assert_eq!(allowed(&[WRITES], &[], READ), Ok(true));
         assert_eq!(allowed(&[FAILS], &[], WRITE), Err(Undecided::BrokenChain));
         assert!(STEPS.deny.is_empty() && STEPS.ceiling.is_empty());
+    }
+
+    /// S-R7, S-R22: an account is at home where the chain has its owner, by uid, and nowhere else. A
+    /// chain without the account's project says nothing of whether that project is still there.
+    #[test]
+    fn an_account_is_at_home_only_with_its_owner_in_the_chain() {
+        let name = |s| Name::new(s).unwrap();
+        let on = |node, uid| NodeFacts {
+            node,
+            parent: None,
+            state: Some(StateKey {
+                uid: Uuid::from_u128(uid),
+                state: State::Active,
+            }),
+            bindings: Vec::new(),
+        };
+        let project = |p| Node::Project {
+            org: name("acme"),
+            project: name(p),
+        };
+        let acme = || on(Node::Organization { org: name("acme") }, 1);
+        let dev = Account {
+            owner: torngat_api::iam::AccountOwner::Project {
+                org: name("acme"),
+                project: name("dev"),
+            },
+            owner_uid: Some(Uuid::from_u128(2)),
+            name: name("app"),
+            uid: Uuid::from_u128(9),
+        };
+        assert!(dev.is_at_home(&[acme(), on(project("dev"), 2)]));
+        assert!(!dev.is_at_home(&[acme(), on(project("dev"), 3)]));
+        assert!(!dev.is_at_home(&[acme(), on(project("prod"), 2)]));
+        assert!(!dev.is_at_home(&[acme()]));
     }
 
     /// I15: what a credential is limited to holds whoever uses it, and is asked after the deny

@@ -59,6 +59,9 @@ pub enum ApiError {
         permission: torngat_iam::Permission,
         resource: String,
     },
+    /// The change is an administrator key's alone, and its caller is somebody else.
+    #[error("only an administrator key can make this change")]
+    AdminKeyOnly,
     /// Whether the caller has the permission could not be decided (logged): nothing was done,
     /// `503` with `Retry-After`. Never an allow.
     #[error("the permission this request needs cannot be checked now: retry")]
@@ -76,7 +79,9 @@ impl ApiError {
             ApiError::TooManyRefusals | ApiError::TooManyInFlight => {
                 (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
             }
-            ApiError::PermissionDenied { .. } => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
+            ApiError::PermissionDenied { .. } | ApiError::AdminKeyOnly => {
+                (StatusCode::FORBIDDEN, "PERMISSION_DENIED")
+            }
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             ApiError::AlreadyExists(_) | ApiError::NameTaken(_) => {
                 (StatusCode::CONFLICT, "ALREADY_EXISTS")

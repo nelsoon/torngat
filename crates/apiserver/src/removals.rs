@@ -49,6 +49,7 @@ use torngat_iam::Principal;
 use torngat_members::cleared::How;
 use torngat_members::removal::Removal;
 use torngat_members::{MemberError, Members, removal};
+use torngat_pki::admin::AdminFingerprint;
 use torngat_seam::{EndWait, OpError};
 
 use crate::admin_keys::author;
@@ -118,6 +119,7 @@ async fn force_remove_role(
     by: Principal,
     b: Result<Json<ForceRemoveRole>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
+    let by = author(&by)?;
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
@@ -197,7 +199,7 @@ async fn force_compute(
     n: &Name,
     number: u64,
     wait_seconds: u64,
-    by: Principal,
+    (by_name, by): (&Name, AdminFingerprint),
 ) -> Result<Json<RoleRemoval>, ApiError> {
     // A node that holds `compute` again has nothing to force: its removal is ended `cancelled`
     // by the leader's round (the API gives the role back and cancels in one write; this is a
@@ -223,7 +225,6 @@ async fn force_compute(
     let wait = i64::try_from(wait_seconds)
         .map(Duration::seconds)
         .map_err(|_| ApiError::InvalidArgument("`wait_seconds` is out of range".into()))?;
-    let (by_name, by) = author(&by)?;
     let (r, applied) = compute_step(st, n, |l| {
         (l.number == number && !l.is_over() && l.force_started.is_none())
             .then(|| l.with_force(now, Some(by), wait))
@@ -260,7 +261,6 @@ async fn withdraw_force(
     if st.seam.get(&node_key(&n)?).await?.is_none() {
         return Err(ApiError::NotFound(format!("platform/nodes/{n}")));
     }
-    let (by_name, by) = author(&by)?;
     let number = req.number;
     let (r, applied) = compute_step(st, &n, |l| {
         (l.number == number && l.force_waits()).then(|| l.without_force())
@@ -270,7 +270,8 @@ async fn withdraw_force(
         Some(r) if applied && r.number == number && r.forced.is_none() => r,
         other => return Err(not_applied(&n, number, other.as_ref(), "withdrawn")),
     };
-    tracing::info!(node = %n, number, %by, %by_name,
+    let by_key = by.admin_key().map(|(_, key)| tracing::field::display(key));
+    tracing::info!(node = %n, number, by = by_key, by_name = %by.name(),
         "the force of a removal of compute was withdrawn: a normal removal again");
     shown(st, &n, &r, OffsetDateTime::now_utc()).await
 }
@@ -400,6 +401,7 @@ async fn forget(
     by: Principal,
     b: Result<Json<ForgetMember>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
+    let by = author(&by)?;
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
@@ -425,10 +427,9 @@ async fn end(
     id: torngat_store::NodeId,
     how: How,
     kind: Option<MemberKind>,
-    by: Principal,
+    (by_name, by): (&Name, AdminFingerprint),
     drop_report_time: bool,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let (by_name, by) = author(&by)?;
     let ending = EndWait {
         how,
         kind,
@@ -584,4 +585,49 @@ pub(crate) async fn list(
         removals.extend(entry);
     }
     Ok(Json(RoleRemovalList { removals }))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use axum::http::StatusCode;
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+
+    use super::*;
+
+    fn sent<T: DeserializeOwned>(body: serde_json::Value) -> Result<Json<T>, JsonRejection> {
+        Ok(Json(serde_json::from_value(body).unwrap()))
+    }
+
+    /// A change whose record keeps an administrator key as its author is refused `403` to a service
+    /// account, before anything is read; one whose author only the log names is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_account_is_the_author_of_no_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let app = || crate::testing::service_account(1);
+        let member = sent(json!({"role": "controller", "member": 2}));
+        let compute = sent(json!({"role": "compute", "number": 1}));
+        for refused in [
+            force_remove_role(&st, "n1", app(), member).await,
+            force_remove_role(&st, "n1", app(), compute).await,
+            forget(&st, "n1", app(), sent(json!({"member": 2}))).await,
+        ] {
+            let e = refused.unwrap_err();
+            assert!(matches!(e, ApiError::AdminKeyOnly), "{e:?}");
+            assert_eq!(e.into_response().status(), StatusCode::FORBIDDEN);
+        }
+        let withdrawn = withdraw_force(
+            &st,
+            "n1",
+            app(),
+            sent(json!({"role": "compute", "number": 1})),
+        )
+        .await;
+        let e = withdrawn.unwrap_err();
+        assert!(matches!(e, ApiError::NotFound(_)), "{e:?}");
+        store.shutdown().await.unwrap();
+    }
 }

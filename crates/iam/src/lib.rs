@@ -57,7 +57,8 @@ pub enum Principal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub owner: AccountOwner,
-    /// The uid of the organization or the project that owns it; `None` for the platform.
+    /// The uid of the organization or the project that owns it; `None` for the platform alone. An
+    /// account of another owner that has none here is allowed nothing.
     pub owner_uid: Option<Uuid>,
     pub name: Name,
     pub uid: Uuid,

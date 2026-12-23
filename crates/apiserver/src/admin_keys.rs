@@ -61,19 +61,18 @@ fn missing() -> ApiError {
 /// the key the request was made with: one removed after the request was let in changes nothing.
 /// The key itself, never its name: another key may have taken that since. The answer is that key.
 fn still_held(keys: &AdminKeys, by: &Principal) -> Result<AdminFingerprint, ApiError> {
-    let held = by.admin_key().map(|(_, key)| key);
-    held.filter(|key| keys.holds(key))
-        .ok_or(ApiError::Unauthenticated)
+    let (_, key) = author(by)?;
+    if keys.holds(&key) {
+        Ok(key)
+    } else {
+        Err(ApiError::Unauthenticated)
+    }
 }
 
-/// The administrator key `by` proved, its name and itself, for a change whose record keeps them as
-/// its author. Anyone else is refused: the record has no place for them, and none is made up.
+/// The administrator key `by` proved, its name and itself, for a change that is a key's alone or
+/// whose record keeps the key as its author. Anyone else is refused, and no key is made up.
 pub(crate) fn author(by: &Principal) -> Result<(&Name, AdminFingerprint), ApiError> {
-    by.admin_key().ok_or_else(|| {
-        ApiError::FailedPrecondition(
-            "this change records the administrator key that asks for it: ask with one".into(),
-        )
-    })
+    by.admin_key().ok_or(ApiError::AdminKeyOnly)
 }
 
 /// The name `keys` hold `fingerprint` under.
@@ -473,25 +472,35 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
     }
 
-    /// S-R23: a service account, even one named as an administrator key is, with a key of that name
-    /// too, changes no keys and is the author of no record that keeps an administrator's.
-    #[test]
-    fn a_service_account_is_no_administrator_key() {
-        let keys = AdminKeys::new(vec![key("test", 9), key("spare", 3)])
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        let app = Principal::ServiceAccount {
-            account: torngat_iam::Account {
-                owner: torngat_api::iam::AccountOwner::Platform {},
-                owner_uid: None,
-                name: name("test"),
-                uid: uuid::Uuid::from_u128(1),
-            },
-            key: name("test"),
+    /// S-R23: a service account, one named as an administrator key is and with a key of that name
+    /// too, is refused `403` and changes no administrator key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_account_is_no_administrator_key() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let (keys, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
+        let app = crate::testing::service_account(1);
+        let entry = AdminKeyEntry {
+            name: name("k2"),
+            fingerprint: AdminFingerprint([2; 32]).to_string(),
         };
-        let held = still_held(&keys, &app);
-        assert!(matches!(held, Err(ApiError::Unauthenticated)), "{held:?}");
-        let by = author(&app);
-        assert!(matches!(by, Err(ApiError::FailedPrecondition(_))), "{by:?}");
+        let r = add_key(State(st.clone()), Extension(app.clone()), Ok(Json(entry))).await;
+        assert!(matches!(r, Err(ApiError::AdminKeyOnly)), "{r:?}");
+        let r = remove_key(
+            State(st.clone()),
+            Extension(app),
+            Path("test".into()),
+            Ok(Query(RemoveAdminKey::default())),
+        )
+        .await;
+        assert!(matches!(r, Err(ApiError::AdminKeyOnly)), "{r:?}");
+        let (now, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(now, keys, "nothing changed");
+        store
+            .shutdown()
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
     }
 
     /// A key is its fingerprint, never its name: when the caller's key was removed after its request
