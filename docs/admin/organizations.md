@@ -77,6 +77,9 @@ go on working, but **listing organizations can fail for everyone**: a page that 
 [backup](backup.md) from before has it whole, but a restore puts back the whole cluster, not this alone. One that is
 deleted cannot be made again: make an organization under another name for your own machines.
 
+If `system` stays `deleting` once every controller is updated, restart the controller that leads: a leader puts it back
+when it starts.
+
 ## Delete
 
 ```sh

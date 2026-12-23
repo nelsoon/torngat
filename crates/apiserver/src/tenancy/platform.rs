@@ -104,8 +104,9 @@ pub async fn ensure_platform_organization(kv: &impl Kv) -> Result<PlatformOrgani
 }
 
 /// [`ensure_platform_organization`] on `kv` once this replica leads (`leads`), looked at every
-/// `every`: for a cluster set up before there was one. Ends once it is known what is there: no
-/// delete of it is taken, so once is enough.
+/// `every`: for a cluster set up before there was one. Ends once it is known what is there, as no
+/// delete of it is taken. While controllers are updated one can be: the lead goes to one that does
+/// not refuse it and marks it, and comes back here, where nobody looks again until the next start.
 pub async fn ensure_while_leading(
     kv: &impl Kv,
     leads: impl Fn() -> bool,
