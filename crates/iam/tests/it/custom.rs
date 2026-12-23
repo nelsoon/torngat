@@ -83,7 +83,7 @@ fn custom(r: &str, owner: CustomOwner, id: u128, permissions: &[Permission]) -> 
         custom: Some(Custom {
             owner,
             uid: uid(id),
-            unknown: BTreeSet::new(),
+            inactive: BTreeSet::new(),
         }),
     }
 }
@@ -218,7 +218,7 @@ fn a_permission_closed_since_is_set_aside_alone() {
         let (name, owner) = (role("ops"), Some(RoleOwner::Platform));
         let ops = catalogue.find(&name, owner).unwrap();
         assert_eq!(ops.permissions, [NODES].into());
-        let aside = &ops.custom.as_ref().unwrap().unknown;
+        let aside = &ops.custom.as_ref().unwrap().inactive;
         assert_eq!(aside, &[p.name().to_owned()].into());
 
         assert!(allows(&w, &catalogue, &ann, NODES, &platform));
@@ -228,7 +228,7 @@ fn a_permission_closed_since_is_set_aside_alone() {
         assert_eq!(named, [], "{p}");
         let give =
             |who| may_give_role(&catalogue, &facts, who, &name, owner, Scope::Platform).unwrap();
-        assert_eq!(give(&bob), Give::UnknownPermission, "{p}");
+        assert_eq!(give(&bob), Give::InactivePermission, "{p}");
         assert_eq!(give(&Who::Key), Give::Yes, "{p}");
         seen += 1;
     }
@@ -368,7 +368,7 @@ fn a_stored_permission_this_version_does_not_know_is_passed_over_alone() {
 
     let catalogue = read(&[("ops", &value)]);
     let ops = catalogue.find(&role("ops"), Some(RoleOwner::Organization));
-    let unknown = &ops.unwrap().custom.as_ref().unwrap().unknown;
+    let unknown = &ops.unwrap().custom.as_ref().unwrap().inactive;
     assert_eq!(unknown, &["compute.instances.dance".to_owned()].into());
     let web = project("acme", "web");
     let mut w = world();
@@ -581,7 +581,7 @@ fn a_role_with_an_unknown_permission_is_not_given() {
     assert_eq!(give(&[READ.name()], &of_acme("ann")), Give::Yes);
     for permissions in [&[READ.name(), unknown][..], &[unknown]] {
         let got = give(permissions, &of_acme("ann"));
-        assert_eq!(got, Give::UnknownPermission);
+        assert_eq!(got, Give::InactivePermission);
         assert_eq!(give(permissions, &Who::Key), Give::Yes);
     }
 }

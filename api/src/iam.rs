@@ -489,10 +489,11 @@ pub struct Role {
     pub granted_on: Vec<NodeKind>,
     /// The names of the permissions it holds (`compute.instances.get`), sorted.
     pub permissions: Vec<String>,
-    /// Permissions it was stored with that this server does not know, or no longer lets a custom
-    /// role hold: they give nothing here.
+    /// Permissions it was stored with that give nothing on this server: it does not know them (a
+    /// later release's), or only predefined roles may hold them by now. None is a typing mistake:
+    /// those are refused when a role is made or changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unknown_permissions: Vec<String>,
+    pub inactive_permissions: Vec<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -885,7 +886,7 @@ mod tests {
             ("owner", json!("organization")),
             ("uid", json!("0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e")),
             ("etag", json!("7-abc")),
-            ("unknown_permissions", json!(["compute.instances.dance"])),
+            ("inactive_permissions", json!(["compute.instances.dance"])),
             ("create_time", json!("2026-12-22T10:00:00Z")),
             ("created_by", json!("laptop")),
             ("update_time", json!("2026-12-22T11:00:00Z")),

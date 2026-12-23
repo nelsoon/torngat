@@ -10,7 +10,7 @@
 //! left out, a role binding that is damaged, or names a role that is not known or cannot be read:
 //! a binding and a role only ever give, so without one nobody gets more, and the others go on.
 //! Where leaving a permission of a role out would make a check easier to pass, the check fails
-//! ([`Give::UnknownPermission`]).
+//! ([`Give::InactivePermission`]).
 
 use std::collections::BTreeSet;
 
@@ -166,9 +166,9 @@ pub enum Give {
     /// The caller lacks this permission of the role there; `None` for a role that holds nothing
     /// yet, which nobody can show they hold.
     NotHeld(Option<Permission>),
-    /// The role holds a permission that is set aside ([`crate::Custom::unknown`]), so whether the
+    /// The role holds a permission that is set aside ([`crate::Custom::inactive`]), so whether the
     /// caller holds all of it cannot be said: another controller may give that permission.
-    UnknownPermission,
+    InactivePermission,
 }
 
 /// Whether `who` may give `role`, which has no owner, on `scope`: see [`may_give_role`].
@@ -197,8 +197,8 @@ pub fn may_give_role(
         return Ok(Give::NoSuchRole);
     };
     if *who != Who::Key {
-        if role.custom.as_ref().is_some_and(|c| !c.unknown.is_empty()) {
-            return Ok(Give::UnknownPermission);
+        if role.custom.as_ref().is_some_and(|c| !c.inactive.is_empty()) {
+            return Ok(Give::InactivePermission);
         }
         if role.permissions.is_empty() {
             return Ok(Give::NotHeld(None));

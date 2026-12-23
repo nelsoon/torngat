@@ -77,7 +77,7 @@ pub struct Custom {
     /// The permissions it was stored with that are set aside: those this version does not know,
     /// unless they were retired, and those that only predefined roles hold, which a release can
     /// come to say of one that was open. They give nothing here.
-    pub unknown: BTreeSet<String>,
+    pub inactive: BTreeSet<String>,
 }
 
 /// The version of [`StoredRole`]'s format: `1`, and no other is read.
@@ -162,7 +162,6 @@ impl StoredRole {
         if role.name.as_str() != name {
             return Err(RoleDamage::AnotherName);
         }
-        validate_role_texts(&role.title, &role.description)?;
         validate_role_permissions(role.permissions.iter())?;
         Ok(role)
     }
@@ -173,22 +172,30 @@ impl StoredRole {
         Ok((value.len() <= MAX_ROLE_RECORD_LEN).then_some(value))
     }
 
-    /// As a decision reads it.
-    fn role(self, owner: CustomOwner, retired: &[&str]) -> Role {
-        let (mut permissions, mut unknown) = (BTreeSet::new(), BTreeSet::new());
+    /// As a decision and an answer read it. A title or a description that no request could have is
+    /// left blank, and takes nothing from the role's holders: a release can come to refuse a
+    /// character that was accepted.
+    fn role(mut self, owner: CustomOwner, retired: &[&str]) -> Role {
+        let (mut permissions, mut inactive) = (BTreeSet::new(), BTreeSet::new());
         let on_platform = owner == CustomOwner::Platform;
+        if validate_role_texts(&self.title, "").is_err() {
+            self.title.clear();
+        }
+        if validate_role_texts("", &self.description).is_err() {
+            self.description.clear();
+        }
         for name in self.permissions {
             match Permission::from_name(&name) {
                 // One of the other side was never open to this owner: the role is refused for it.
                 Some(p) if p.class() == Class::PredefinedOnly && p.is_platform() == on_platform => {
-                    unknown.insert(name);
+                    inactive.insert(name);
                 }
                 Some(p) => {
                     permissions.insert(p);
                 }
                 None if retired.contains(&name.as_str()) => {}
                 None => {
-                    unknown.insert(name);
+                    inactive.insert(name);
                 }
             }
         }
@@ -200,7 +207,7 @@ impl StoredRole {
             custom: Some(Custom {
                 owner,
                 uid: self.uid,
-                unknown,
+                inactive,
             }),
         }
     }
@@ -396,7 +403,7 @@ mod tests {
         };
         let both = format!("[\"{SPLIT}\",\"{retired}\"]");
         assert_eq!(give(&both, &[retired], &who), Give::Yes);
-        assert_eq!(give(&both, &[], &who), Give::UnknownPermission);
+        assert_eq!(give(&both, &[], &who), Give::InactivePermission);
         let alone = format!("[\"{retired}\"]");
         assert_eq!(give(&alone, &[retired], &who), Give::NotHeld(None));
         assert_eq!(give(&alone, &[retired], &Who::Key), Give::Yes);
