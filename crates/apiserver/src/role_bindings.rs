@@ -11,6 +11,7 @@
 //! that cannot be read gives nothing; it is listed, and removed by its id, as any other.
 
 use axum::extract::{Extension, Path, State};
+use tokio::sync::OwnedSemaphorePermit;
 use torngat_api::iam::{
     CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE,
     NotApplied, Origin, Principal as Grantee, RoleBinding, RoleBindingError, RoleBindingMeta,
@@ -35,7 +36,7 @@ use crate::handlers::{
     store_key,
 };
 use crate::identity_providers::whole_record;
-use crate::load::{LOAD_WITHIN, NodeRead, decoded, given_on, node};
+use crate::load::{NodeRead, decoded, given_on, node};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
 use crate::{ApiError, AppState};
@@ -80,6 +81,8 @@ struct Given {
     on: NodeFacts,
     providers: Vec<ProviderRead>,
     catalogue: Catalogue,
+    /// Given back with what was read ([`crate::load::Loads::given`]).
+    _turn: Option<OwnedSemaphorePermit>,
 }
 
 impl Given {
@@ -107,16 +110,17 @@ impl Given {
         };
         let of_node = given_on(&of, "bindings")?;
         let prefixes = vec![of_node.clone(), given_on(&root, "providers")?];
-        let rows = if whole {
-            st.seam.read_prefixes(&prefixes).await?.0
+        let (rows, turn) = if whole {
+            (st.seam.read_prefixes(&prefixes).await?.0, None)
         } else {
             let set = ReadSet::new(Vec::new(), prefixes)?;
-            let by = tokio::time::Instant::now() + LOAD_WITHIN;
+            let (turn, by) = st.loads.given(&of).await?;
             let read = st.seam.read_set(set, by).await.map_err(|e| match e {
                 e @ StoreError::SetTooLarge(_) => unreadable(&path(&of), e),
                 e => e.into(),
             })?;
-            read.prefixes.into_iter().flatten().collect()
+            let rows = read.prefixes.into_iter().flatten().collect();
+            (rows, Some(turn))
         };
         let (bindings, providers): (Vec<_>, Vec<_>) = rows
             .into_iter()
@@ -140,6 +144,7 @@ impl Given {
             },
             providers: providers.into_iter().map(provider).collect(),
             catalogue: Catalogue::predefined(),
+            _turn: turn,
             of,
         })
     }
@@ -318,13 +323,16 @@ const SEARCH: usize = 500;
 /// The role bindings, on the organization `org` and in it, that give a role to a user or a group of
 /// the provider with this `uid`: their paths, one more than [`NAMED`] at most.
 ///
-/// Not among them are those that cannot be read, as nobody can say whom they name, and those of an
-/// object that is gone or was made again, which give nothing.
+/// Not among them are those that cannot be read, as nobody can say whom they name: how many is
+/// logged. Nor are those of an object that is gone or was made again, which give nothing.
+///
+/// Every place that has role bindings is searched: those of folders must join it with the first
+/// route that makes one there.
 async fn of_provider(st: &AppState, org: &Name, uid: Uuid) -> Result<Vec<String>, ApiError> {
     let root = Scope::Organization { org: org.clone() };
     let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let mut found = Vec::new();
+    let (mut found, mut damaged) = (Vec::new(), 0_u32);
     // The node of the last one found, and its uid if it is there.
     let mut last: Option<(Scope, Option<Uuid>)> = None;
     for prefix in [given_on(&root, "bindings")?, below] {
@@ -337,6 +345,7 @@ async fn of_provider(st: &AppState, org: &Name, uid: Uuid) -> Result<Vec<String>
                 };
                 let id = last_segment(key);
                 let Some(binding) = StoredBinding::decode(id, &v.value).binding else {
+                    damaged += 1;
                     continue;
                 };
                 let (Grantee::User(who) | Grantee::Group(who)) = &binding.principal else {
@@ -367,6 +376,10 @@ async fn of_provider(st: &AppState, org: &Name, uid: Uuid) -> Result<Vec<String>
             after = rows.into_iter().next_back().map(|(key, _)| key);
         }
     }
+    if damaged > 0 {
+        tracing::warn!(%org, damaged,
+            "role bindings that cannot be read do not hold back the delete of an identity provider");
+    }
     Ok(found)
 }
 
@@ -392,12 +405,22 @@ fn node_of(root: &Scope, key: &Key) -> Option<Scope> {
 /// The caller read the provider disabled before this, and deletes it on the condition that its
 /// record is still the one it read. A role binding is made only for a provider that is not disabled,
 /// on the same condition: so none is made after this search that the delete does not see.
+///
+/// One search at a time, as each reads every role binding of an organization and goes on when its
+/// client is gone.
 pub(crate) async fn none_names(
     st: &AppState,
     org: &Name,
     uid: Uuid,
     what: &str,
 ) -> Result<(), ApiError> {
+    let Some(_turn) = st.loads.search() else {
+        return Err(ApiError::TooSoon {
+            why: "another delete of an identity provider is looking for the roles that rest on it"
+                .into(),
+            wait: 1,
+        });
+    };
     let mut found = of_provider(st, org, uid).await?;
     if found.is_empty() {
         return Ok(());

@@ -679,10 +679,10 @@ async fn to_delete(
             )));
         }
     };
+    let turn = turn(st, within, &p.org).await?;
     if let Some(uid) = uid {
         none_names(st, &p.org, uid, &p.path()).await?;
     }
-    let turn = turn(st, within, &p.org).await?;
     Ok(Found {
         revision,
         uid,

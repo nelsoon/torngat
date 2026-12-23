@@ -745,9 +745,13 @@ async fn the_search_for_who_names_a_provider_is_whole() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains(&id.to_string()), "{body}");
     assert!(!body.contains("and more"), "{body}");
-    for i in 0..10 {
+    for i in 0..9 {
         e.grant(&org(), "viewer", &format!("u{i}")).await;
     }
+    let (_, body) = e.delete_provider().await;
+    assert_eq!(body.matches("roleBindings/").count(), 10, "{body}");
+    assert!(!body.contains("and more"), "{body}");
+    e.grant(&org(), "viewer", "u9").await;
     let (_, body) = e.delete_provider().await;
     assert_eq!(body.matches("roleBindings/").count(), 10, "{body}");
     assert!(body.contains(", and more"), "{body}");
@@ -760,10 +764,14 @@ async fn the_search_for_who_names_a_provider_is_whole() {
 async fn a_role_given_while_its_provider_is_deleted_keeps_the_provider() {
     for (stop, want) in [
         (IDP_KEY, StatusCode::BAD_REQUEST),
-        ("iam/orgs/acme/providerchange", StatusCode::CONFLICT),
+        (WEB_STATE, StatusCode::CONFLICT),
     ] {
         let e = Env::new().await;
         e.put_provider(true).await;
+        // The search looks up the project of this one, once it has read the project's.
+        let (id, earlier) = (Uuid::now_v7(), Some(Uuid::from_u128(5)));
+        e.put_given(&web(), id, grant(id, &web(), earlier, "viewer", "ann"))
+            .await;
         let (reached, go) = e.store.pause_after_next_get(at(stop));
         let given = async {
             reached.await.unwrap();
@@ -777,6 +785,32 @@ async fn a_role_given_while_its_provider_is_deleted_keeps_the_provider() {
         assert!(e.store.get(&at(IDP_KEY)).await.unwrap().is_some());
         e.store.shutdown().await.unwrap();
     }
+}
+
+/// One delete at a time looks for the roles that rest on a provider: another is told to come again,
+/// and one that comes less than a minute after a change of the organization's providers does not
+/// look at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_search_for_who_names_a_provider_at_a_time() {
+    let e = Env::new().await;
+    e.given(&org(), "viewer", "vera").await;
+    e.put_provider(true).await;
+    let too_many = StatusCode::TOO_MANY_REQUESTS;
+    let search = e.st.loads.search().unwrap();
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, too_many, "{body}");
+    assert!(body.contains("another delete"), "{body}");
+    drop(search);
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let rfc3339 = &time::format_description::well_known::Rfc3339;
+    let time = crate::handlers::now().format(rfc3339).unwrap();
+    let change = json!({"v": 1, "time": time});
+    e.put("iam/orgs/acme/providerchange", change).await;
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, too_many, "{body}");
+    assert!(body.contains("less than a minute ago"), "{body}");
+    e.store.shutdown().await.unwrap();
 }
 
 /// A provider whose record cannot be read keeps every user of the organization out: role bindings do

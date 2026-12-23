@@ -40,6 +40,8 @@ use crate::tenancy::{read_state, record_key, state_key};
 pub const SETS: usize = 32;
 /// The same for the administrator's keys, whose reads are three small records at most.
 pub const KEY_SETS: usize = 32;
+/// Reads at once of what the routes of role bindings answer and change ([`Loads::given`]).
+const GIVEN: usize = 16;
 /// How long a decision waits for its read, the wait for its turn included.
 pub const LOAD_WITHIN: Duration = Duration::from_secs(3);
 /// How often one damaged role binding is logged, at most, and how many of them in that time.
@@ -51,6 +53,8 @@ const DAMAGED_LOGGED: usize = 32;
 pub struct Loads {
     sets: Arc<Semaphore>,
     key_sets: Arc<Semaphore>,
+    given: Arc<Semaphore>,
+    search: Arc<Semaphore>,
     within: Duration,
     /// The damaged role bindings logged since the time beside them.
     damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,
@@ -96,6 +100,8 @@ impl Loads {
         Self {
             sets: Arc::new(Semaphore::new(sets)),
             key_sets: Arc::new(Semaphore::new(key_sets)),
+            given: Arc::new(Semaphore::new(GIVEN)),
+            search: Arc::new(Semaphore::new(1)),
             within,
             damaged: Arc::new(Mutex::new((Instant::now(), BTreeSet::new()))),
         }
@@ -143,6 +149,26 @@ impl Loads {
             _permit: Some(permit),
             ..found
         })
+    }
+
+    /// A turn to read the role bindings on `on`, held for as long as what was read, and by when the
+    /// read must be over.
+    pub(crate) async fn given(
+        &self,
+        on: &Scope,
+    ) -> Result<(OwnedSemaphorePermit, Instant), ApiError> {
+        let by = Instant::now() + self.within;
+        let waited = tokio::time::timeout_at(by, self.given.clone().acquire_owned()).await;
+        match waited {
+            Ok(Ok(turn)) => Ok((turn, by)),
+            _ => Err(unavailable(on, "too many reads of role bindings at once")),
+        }
+    }
+
+    /// The one turn there is to search an organization for the role bindings that name a provider,
+    /// a read of all of them; `None` while another search has it.
+    pub(crate) fn search(&self) -> Option<OwnedSemaphorePermit> {
+        self.search.clone().try_acquire_owned().ok()
     }
 
     /// Logs the role bindings a decision passed over, each at most once every [`DAMAGED_EVERY`],
