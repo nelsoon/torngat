@@ -23,8 +23,8 @@ use crate::common::{ca_file, config_file};
 use crate::http::{ClusterCa, address, fetch_ca};
 use crate::issuer::https;
 use crate::login::{LoginArgs, RedirectHost};
-use crate::output::FileArg;
-use crate::session::Place;
+use crate::output::{FileArg, sanitize};
+use crate::session::{Place, Session};
 
 const VERSION: u32 = 1;
 /// Largest file.
@@ -221,15 +221,17 @@ pub(crate) async fn confirmed(
     }
 
     let name = cli.session.as_ref().unwrap_or(&file.organization);
-    let kept = Place::new(config_file("sessions")?, name.clone()).kept();
+    let kept = Place::new(config_file("sessions")?, name.clone()).kept_for(&file);
+    let kept = kept.map_err(|e| format!("{e}. Nothing was contacted"))?;
     let known = kept.as_ref().is_some_and(|s| s.was_made_with(&file));
     let repeated = a.ca_fingerprint.is_some() && a.issuer.is_some() && a.organization.is_some();
-    let mut replaced = None;
-    if !known && !repeated {
-        replaced = kept.map(|s| s.cluster);
-        replaced = replaced.filter(|cluster| *cluster != file.ca_fingerprint);
-        ask(name, replaced.as_deref())?;
-    }
+    let replaced = if known || repeated {
+        None
+    } else {
+        let replaced = kept.filter(|s| s.cluster != file.ca_fingerprint);
+        ask(name, &file, replaced.as_ref())?;
+        replaced.map(|s| s.cluster)
+    };
     let ca = match given {
         Some(ca) => ca,
         None => {
@@ -240,8 +242,9 @@ pub(crate) async fn confirmed(
     Ok((file, ca, replaced))
 }
 
-/// The person's yes, at a terminal; also to replace the session `name` of the cluster `replaced`.
-fn ask(name: &Name, replaced: Option<&str>) -> Result<(), String> {
+/// The person's yes to `file`, at a terminal; also to put it in the place of the session `name`,
+/// `replaced`, of another cluster.
+fn ask(name: &Name, file: &LoginFile, replaced: Option<&Session>) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Err(
             "nobody can be asked without a terminal: repeat what your operator told you with \
@@ -249,13 +252,19 @@ fn ask(name: &Name, replaced: Option<&str>) -> Result<(), String> {
                 .into(),
         );
     }
-    if let Some(cluster) = replaced {
-        eprintln!(
+    if let Some(old) = replaced {
+        let mut text = format!(
             "This sign-in takes the place of the session {name}, whose cluster CA is another one:\n  \
-             {cluster}\n\
-             That is right if your operator told you of a new CA certificate. If these are two \
-             clusters, stop, and give this one another name with --session."
+             {}\n",
+            old.cluster
         );
+        if old.apis != file.apis {
+            text += &format!("and whose API address is:\n  {}\n", old.apis.join(", "));
+        }
+        text += "That is right if your operator told you of a new CA certificate. If only the \
+                 message with this file told you, stop and ask your operator. If these are two \
+                 clusters, stop, and give this one another name with --session.\n";
+        eprint!("{}", sanitize(text.as_bytes()));
     }
     eprint!(
         "A forged file would hand your sign-in to somebody else. Before you go on:\n\

@@ -607,8 +607,7 @@ impl Client {
                 .await
                 .map_err(|e| {
                     let hint = if self.session.is_some() {
-                        ". If the cluster has a new CA certificate, sign in again with its new \
-                         login file"
+                        ". If the address is right, ask your operator"
                     } else {
                         ""
                     };

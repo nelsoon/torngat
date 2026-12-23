@@ -873,15 +873,19 @@ async fn a_login_file_is_repeated_or_known_where_nobody_can_be_asked() {
     let l = s.begin(s.file_command(&file, &[]));
     l.visit(&l.answer("error=access_denied"));
     assert_eq!(l.end().code, 1);
-    for (field, value) in [
-        ("apis", json!([s.api, "https://other.test"])),
-        ("organization", json!("other")),
-        ("issuer", json!("https://other.test")),
-        ("client_id", json!("other")),
+    for (field, value, why) in [
+        ("apis", json!([s.api, "https://other.test"]), unasked),
+        ("organization", json!("other"), "of the organization acme"),
+        (
+            "issuer",
+            json!("https://other.test"),
+            "of another identity provider",
+        ),
+        ("client_id", json!("other"), unasked),
     ] {
         let mut changed = file.clone();
         changed[field] = value;
-        refused(&changed, &["--session", "acme"], unasked).await;
+        refused(&changed, &["--session", "acme"], why).await;
     }
 }
 
@@ -925,6 +929,43 @@ async fn a_login_file_cannot_replace_the_ca() {
     assert_eq!(held, other.cert_pem());
 }
 
+/// A forged "new CA" must not get as far as its own provider's page: with or without the question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_a_login_file_cannot_replace_ends_it_before_anything() {
+    let s = Signed::unsigned().await;
+    let session = s.session(&s.token("1", "https://idp.test"), Some(ahead(3600)));
+    s.keep(&session);
+    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = |l: &std::net::TcpListener| format!("https://{}", l.local_addr().unwrap());
+    let (api, idp) = (listen(), listen());
+    let other = torngat_pki::Ca::generate().unwrap();
+    let mut file = s.login_file();
+    file["apis"] = json!([address(&api)]);
+    file["ca_fingerprint"] = json!(fingerprint(&other));
+    let (mut issuer, mut organization) = (file.clone(), file);
+    issuer["issuer"] = json!(address(&idp));
+    organization["issuer"] = session["issuer"].clone();
+    organization["organization"] = json!("other");
+    for (file, why) in [
+        (issuer, "of another identity provider"),
+        (organization, "of the organization acme"),
+    ] {
+        for repeated in [&[][..], &repeats(&file)] {
+            let args = [repeated, &["--session", "acme"]].concat();
+            let o = checked_output(output(s.file_command(&file, &args)).await);
+            assert_eq!(o.code, 1);
+            assert!(o.stderr.contains(why), "{}", o.stderr);
+            assert!(o.stderr.contains("Nothing was contacted"), "{}", o.stderr);
+            assert_eq!(s.kept(), session);
+        }
+    }
+    for listener in [api, idp] {
+        listener.set_nonblocking(true).unwrap();
+        let none = listener.accept().unwrap_err();
+        assert_eq!(none.kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
+
 /// The cluster has a new CA: the person signs in with its new login file, and that is all. A session
 /// of another person stays, as it does without a new CA.
 #[tokio::test(flavor = "multi_thread")]
@@ -935,10 +976,13 @@ async fn a_new_ca_takes_one_confirmed_sign_in() {
         let mut session = s.session(&s.token_of(subject, "1", &s.issuer()), Some(ahead(3600)));
         session["issuer"] = json!(s.issuer());
         session["ca"] = json!(kept_ca(&old));
+        session["apis"] = json!(["https://192.0.2.1:8443"]);
         s.keep(&session);
         let l = s.answered(&s.login_file(), "yes");
         let shown = l.said.contains("takes the place of the session acme");
         assert!(shown && l.said.contains(&fingerprint(&old)), "{}", l.said);
+        assert!(l.said.contains("https://192.0.2.1:8443\r\n"), "{}", l.said);
+        assert!(l.said.contains("stop and ask your operator"), "{}", l.said);
         s.signs_in(&l, &json!({}));
         l.succeed();
         let o = l.end();

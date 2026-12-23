@@ -25,7 +25,10 @@ when the file names what your session was made with.
 
 - **Two clusters**: sign in to each with its own login file and its own name, `--session NAME`. The sessions work side by side.
 - **Your cluster has a new CA certificate**: your operator tells you its fingerprint, and gives you a new login file. Sign in
-  with it, `torngat login --file NEW-FILE`: that is the one step. The client says which session the new one replaces.
+  with it, `torngat login --file NEW-FILE`, with the same `--session NAME` if you gave one: that is the one step. The client
+  says which session the new one replaces. Compare the fingerprint here too: **if only the message with the file told you of a
+  new certificate, stop and ask your operator**. Without a login file, run `torngat logout`, compare the new certificate's
+  fingerprint with the one your operator told you, and sign in with it (`--ca-file`).
 
 In a script, where nobody can be asked, repeat all three: `--ca-fingerprint sha256:... --issuer https://...
 --organization acme`. **Write them yourself, from what you know**: do not run a whole command that somebody sent you.

@@ -89,7 +89,7 @@ pub struct Session {
     #[serde(skip)]
     pub cluster: String,
     /// The API's addresses at the sign-in: used when none is given.
-    apis: Vec<String>,
+    pub apis: Vec<String>,
     organization: Name,
     pub issuer: String,
     pub client_id: String,
@@ -492,7 +492,7 @@ impl Place {
                 if s.cluster != c.ca().cluster().to_string()
                     && replaced != Some(s.cluster.as_str()) =>
             {
-                "of another cluster".into()
+                "of another cluster".to_owned()
             }
             Ok(s) if s.organization != *organization => {
                 format!("of the organization {}", s.organization)
@@ -502,11 +502,7 @@ impl Place {
             }
             _ => return Ok(()),
         };
-        Err(format!(
-            "there is a session {} {other}: give this one another name with --session, or remove \
-             that one first with `torngat --session {} logout`",
-            self.name, self.name
-        ))
+        Err(self.taken(&other))
     }
 
     /// Where the session was made: the API's addresses and the cluster's CA.
@@ -516,9 +512,28 @@ impl Place {
         Ok((s.apis, ca))
     }
 
-    /// The session, if there is one that can be used.
-    pub fn kept(&self) -> Option<Session> {
-        self.read().ok()
+    /// The session kept, if it can be used. Refused where a sign-in with `file` could never take its
+    /// place, so that the person is not sent to the file's provider for nothing, or for a forger.
+    pub fn kept_for(&self, file: &LoginFile) -> Result<Option<Session>, String> {
+        let Ok(s) = self.read() else {
+            return Ok(None);
+        };
+        if s.organization != file.organization {
+            return Err(self.taken(&format!("of the organization {}", s.organization)));
+        }
+        if s.issuer != file.issuer {
+            return Err(self.taken("of another identity provider"));
+        }
+        Ok(Some(s))
+    }
+
+    /// Why a sign-in cannot have this name.
+    fn taken(&self, other: &str) -> String {
+        format!(
+            "there is a session {} {other}: give this one another name with --session, or remove \
+             that one first with `torngat --session {} logout`",
+            self.name, self.name
+        )
     }
 
     /// Keeps `new`, in place of the session there was ([`Place::is_free_for`]), if the API takes its token: for whom (its

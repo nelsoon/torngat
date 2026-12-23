@@ -636,7 +636,7 @@ async fn a_session_whose_certificate_is_not_the_server_s_sends_no_token() {
         let o = checked_output(output(cmd).await);
         assert_eq!(o.code, 1);
         assert!(o.stderr.contains("TLS with"), "{}", o.stderr);
-        assert!(o.stderr.contains("new login file"), "{}", o.stderr);
+        assert!(o.stderr.contains("ask your operator"), "{}", o.stderr);
         assert_eq!(s.sent(), []);
     }
 }
