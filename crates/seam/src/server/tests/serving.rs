@@ -810,19 +810,20 @@ const PLACING: SchedulerStatus = SchedulerStatus {
     since: None,
 };
 
-/// Until `says` shows `want`.
-async fn eventually_shown(says: &SchedulerSays, want: Option<SchedulerStatus>) {
+/// Until `says` shows [`PLACING`], or, not `placing`, until it no longer does: then nothing, or
+/// after 5 s that no scheduling program runs.
+async fn eventually_shown(says: &SchedulerSays, placing: bool) {
     let shown = async {
-        while says.shown() != want {
+        while (says.shown() == Some(PLACING)) != placing {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
     let within = tokio::time::timeout(Duration::from_secs(20), shown).await;
-    assert!(within.is_ok(), "never shown: {want:?}");
+    assert!(within.is_ok(), "placing is not {placing}");
 }
 
 /// The scheduler's state (protocol 11) is the scheduling socket's only: the serving socket and one
-/// of each side of the API refuse it by name, and what was said there is not taken. A scheduling
+/// of each side of the API refuse it by name, before a call is taken. A scheduling
 /// server given no place to keep it answers that it takes none.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_scheduler_s_state_is_the_scheduling_socket_s_only() {
@@ -841,7 +842,7 @@ async fn the_scheduler_s_state_is_the_scheduling_socket_s_only() {
         handle.set(Some(PLACING));
         let reported = s.client().await.report_scheduler(handle).await;
         assert!(reported.is_err(), "{api:?}: {reported:?}");
-        assert_eq!(says.shown(), None, "{api:?}");
+        assert_eq!(says.calls(), 0, "{api:?}: a call was taken");
         s.stop().await;
     }
     let s = serve(With {
@@ -880,14 +881,14 @@ async fn the_scheduler_s_state_outlives_the_bound_of_a_call_and_is_taken_slowly(
     );
     let began = std::time::Instant::now();
     let mut answers = rpc.state(sent).await.unwrap().into_inner();
-    eventually_shown(&says, Some(PLACING)).await;
+    eventually_shown(&says, true).await;
     assert!(began.elapsed() >= Duration::from_millis(500));
     let ended = tokio::time::timeout(Duration::from_millis(1500), answers.message()).await;
     assert!(ended.is_err(), "not open any more: {ended:?}");
     assert_eq!(says.shown(), Some(PLACING));
     // The server's end is the end of what was said.
     s.stop().await;
-    eventually_shown(&says, None).await;
+    eventually_shown(&says, false).await;
 }
 
 /// A scheduling program that hangs with its connection open is noticed by the server's HTTP/2
@@ -912,14 +913,8 @@ async fn a_scheduling_program_that_hangs_says_nothing_any_more() {
     let handle = SchedulerStatusHandle::default();
     handle.set(Some(PLACING));
     let _call = tokio::spawn(async move { c.report_scheduler(handle).await });
-    eventually_shown(&says, Some(PLACING)).await;
+    eventually_shown(&says, true).await;
     hang.send_replace(true);
-    let gone = async {
-        while says.shown() == Some(PLACING) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let gone = tokio::time::timeout(Duration::from_secs(20), gone).await;
-    assert!(gone.is_ok(), "still shown");
+    eventually_shown(&says, false).await;
     s.stop().await;
 }

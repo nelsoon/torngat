@@ -41,13 +41,22 @@ fn paused(reason: &str) -> Option<SchedulerStatus> {
 }
 
 async fn shows(seam: &Seam, want: &Option<SchedulerStatus>) {
+    until(seam, |s| s == want).await;
+}
+
+async fn until(seam: &Seam, right: impl Fn(&Option<SchedulerStatus>) -> bool) {
+    let mut last = None;
     let shown = async {
-        while seam.scheduler_state().await.unwrap() != *want {
+        loop {
+            last = seam.scheduler_state().await.unwrap();
+            if right(&last) {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    let within = tokio::time::timeout(Duration::from_secs(10), shown).await;
-    assert!(within.is_ok(), "never shown: {want:?}");
+    let within = tokio::time::timeout(Duration::from_secs(20), shown).await;
+    assert!(within.is_ok(), "never shown; the last: {last:?}");
 }
 
 /// What the scheduling program says on its socket is what the operators' API and the serving
@@ -103,9 +112,9 @@ async fn the_scheduler_s_state_goes_through_the_controller_program() {
     let ended = tokio::time::timeout(Duration::from_secs(10), call).await;
     assert_eq!(ended.unwrap().unwrap().ok(), Some(Ended::Replaced));
     shows(&operators.seam, &placing()).await;
-    // Its task ends, and its client with it: nothing said is left.
+    // Its task ends, and its client with it: nothing said is left (after 5 s, that none runs).
     other.abort();
-    shows(&operators.seam, &None).await;
+    until(&operators.seam, |s| *s != placing()).await;
 
     let customers = over(&store, handle(Caller::Tenant)).await;
     let customers_here = handle(Caller::Tenant);
@@ -144,7 +153,41 @@ fn a_replaced_call_counts_for_nothing() {
     new.said(state(paused("Not a token")));
     assert_eq!(says.shown(), paused("store_unanswered"));
     drop(new);
-    assert_eq!(says.shown(), None);
+    assert_ne!(says.shown(), paused("store_unanswered"));
+}
+
+/// A pause whose time is ahead of the controller program's clock by more than it takes is dropped;
+/// said again without a change, it is shown once its time may be, and never as one to come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_is_said_again_until_it_is_taken() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let says = SchedulerSays::default();
+    let scheduling = Seam::scheduling(store.clone()).with_scheduler_says(says.clone());
+    let scheduling = over(&store, scheduling).await;
+    let operators = Seam::serving(store.clone(), None).with_scheduler_says(says);
+    let operators = over(&store, operators).await;
+    let state = SchedulerStatusHandle::default();
+    let ahead = time::OffsetDateTime::now_utc() + Duration::from_secs(7);
+    state.set(paused("store_unanswered").map(|s| SchedulerStatus {
+        since: Some(ahead),
+        ..s
+    }));
+    let client = scheduling.seam.client().unwrap().clone();
+    let call = tokio::spawn(async move { client.report_scheduler(state).await });
+    until(&operators.seam, |s| {
+        let taken = s
+            .as_ref()
+            .is_some_and(|s| s.reason.as_deref() == Some("store_unanswered"));
+        let to_come = s.as_ref().and_then(|s| s.since);
+        assert!(to_come.is_none_or(|t| t <= time::OffsetDateTime::now_utc()));
+        taken
+    })
+    .await;
+    assert!(!call.is_finished());
+    call.abort();
+    drop((scheduling, operators));
+    store.shutdown().await.unwrap();
 }
 
 /// A controller that does not lead answers that, whatever its scheduling program said.

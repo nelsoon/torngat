@@ -28,6 +28,10 @@ pub(crate) const TAKEN_EVERY: Duration = Duration::from_millis(50);
 /// The least time between two states the client sends; the changes between are coalesced.
 pub(crate) const SAID_EVERY: Duration = Duration::from_millis(100);
 
+/// How long the client waits for a change before it says the state again: the server drops one that
+/// fails its checks, as a pause whose time is ahead of its clock, which may pass them later.
+pub(crate) const SAID_AGAIN: Duration = Duration::from_secs(5);
+
 /// The least time between two warnings of states that failed their checks.
 const WARN_EVERY: Duration = Duration::from_secs(60);
 
@@ -76,17 +80,32 @@ impl Told {
     }
 
     /// What is shown at `now` on a controller that leads: what the open call said; without one, for
-    /// [`AWAY_AFTER`] nothing, then that no scheduling program runs, since when.
-    fn shown(&self, now: Instant) -> Option<SchedulerStatus> {
-        if self.open.is_some() {
-            return self.said.clone();
+    /// [`AWAY_AFTER`] nothing, then that no scheduling program runs, since when. A time is never
+    /// ahead of `now`: after a step back of the wall clock who asks would refuse it.
+    fn shown(&self, now: Moment) -> Option<SchedulerStatus> {
+        let away = now.0.saturating_duration_since(self.there.0) >= AWAY_AFTER;
+        let mut shown = if self.open.is_some() {
+            self.said.clone()
+        } else {
+            away.then(|| SchedulerStatus {
+                state: SchedulerRunState::Paused,
+                reason: Some(SCHEDULER_NOT_RUNNING.into()),
+                since: Some(self.there.1),
+            })
+        }?;
+        shown.since = shown.since.map(|s| s.min(now.1));
+        Some(shown)
+    }
+
+    /// Whether to warn at `now` of a state that failed its checks: once each [`WARN_EVERY`].
+    fn warns(&mut self, now: Instant) -> bool {
+        let due = self
+            .warned
+            .is_none_or(|w| now.saturating_duration_since(w) >= WARN_EVERY);
+        if due {
+            self.warned = Some(now);
         }
-        let away = now.saturating_duration_since(self.there.0) >= AWAY_AFTER;
-        away.then(|| SchedulerStatus {
-            state: SchedulerRunState::Paused,
-            reason: Some(SCHEDULER_NOT_RUNNING.into()),
-            since: Some(self.there.1),
-        })
+        due
     }
 }
 
@@ -122,7 +141,13 @@ impl SchedulerSays {
 
     /// What is shown now on a controller that leads.
     pub(crate) fn shown(&self) -> Option<SchedulerStatus> {
-        self.0.borrow().shown(Instant::now())
+        self.0.borrow().shown(now())
+    }
+
+    /// How many calls came.
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> u64 {
+        self.0.borrow().call
     }
 }
 
@@ -144,14 +169,14 @@ impl Call {
             }
             match state {
                 Ok(s) => t.said = s,
-                Err(e) if t.warned.is_none_or(|w| w.elapsed() >= WARN_EVERY) => {
-                    t.warned = Some(Instant::now());
-                    tracing::warn!(
-                        error = %e,
-                        "the scheduling program said a state that fails its checks: not shown"
-                    );
+                Err(e) => {
+                    if t.warns(Instant::now()) {
+                        tracing::warn!(
+                            error = %e,
+                            "the scheduling program said a state that fails its checks: not shown"
+                        );
+                    }
                 }
-                Err(_) => {}
             }
         });
     }
@@ -240,28 +265,62 @@ mod tests {
             said: None,
             warned: None,
         };
-        assert_eq!(t.shown(at(4).0), None);
-        assert_eq!(t.shown(at(5).0), away(0));
+        assert_eq!(t.shown(at(4)), None);
+        assert_eq!(t.shown(at(5)), away(0));
         let first = t.came(at(10));
-        assert_eq!(t.shown(at(30).0), None, "it said nothing yet");
+        assert_eq!(t.shown(at(30)), None, "it said nothing yet");
         t.said = placing.clone();
-        assert_eq!(t.shown(at(30).0), placing);
+        assert_eq!(t.shown(at(30)), placing);
         t.ended(first, at(40));
-        assert_eq!(t.shown(at(44).0), None);
-        assert_eq!(t.shown(at(45).0), away(40));
+        assert_eq!(t.shown(at(44)), None);
+        assert_eq!(t.shown(at(45)), away(40));
         // Two seconds are not a program that is there.
         let short = t.came(at(50));
         t.ended(short, at(52));
-        assert_eq!(t.shown(at(53).0), away(40));
+        assert_eq!(t.shown(at(53)), away(40));
         // Replaced: the older's end counts for nothing, nor does what it said.
         let old = t.came(at(60));
         t.said = placing;
         let new = t.came(at(70));
-        assert_eq!(t.shown(at(71).0), None);
+        assert_eq!(t.shown(at(71)), None);
         t.ended(old, at(80));
         assert!(t.open.is_some());
         t.ended(new, at(90));
-        assert_eq!(t.shown(at(100).0), away(90));
+        assert_eq!(t.shown(at(100)), away(90));
+        // The wall clock stepped back by a minute: no time shown is ahead of it.
+        let back = (at(100).0, at(40).1);
+        assert_eq!(t.shown(back), away(40));
+        t.came(at(100));
+        t.said = away(95);
+        assert_eq!(t.shown(back), away(40));
+        assert_eq!(t.shown(at(100)), away(95));
+    }
+
+    /// States that fail their checks are warned of once a minute, and the warning's error repeats
+    /// none of what the other program said.
+    #[test]
+    fn a_failing_state_is_warned_of_once_a_minute_without_its_text() {
+        let mut t = Told {
+            call: 0,
+            open: None,
+            there: now(),
+            said: None,
+            warned: None,
+        };
+        let zero = Instant::now();
+        let warned = [0, 1, 59, 60, 61, 119, 120].map(|s| t.warns(zero + Duration::from_secs(s)));
+        assert_eq!(warned, [true, false, false, true, false, false, true]);
+        for (reason, since_unix_ms) in [("Quokka 4242", 1), ("quokka", -4242)] {
+            let state = Some(v1::scheduler_state::State::Paused(v1::SchedulerPaused {
+                reason: reason.into(),
+                since_unix_ms,
+            }));
+            let error = <Option<SchedulerStatus>>::from_wire(v1::SchedulerState { state })
+                .unwrap_err()
+                .to_string();
+            assert!(!error.to_lowercase().contains("quokka"), "{error}");
+            assert!(!error.contains("4242"), "{error}");
+        }
     }
 
     /// A state crosses as it is, to the millisecond; one left unset, or a pause whose reason or
