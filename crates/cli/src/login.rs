@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 use crate::Cli;
 use crate::common::{ca_file, config_file, parse_name, print};
-use crate::http::{Client, TIMEOUT};
+use crate::http::Client;
 use crate::input::path_arg;
 use crate::issuer::{Issuer, known_error};
 use crate::output::sanitize;
@@ -109,7 +109,8 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     // What can be refused is refused before the person is sent to a browser.
     let api = Client::anonymous(&cli.api, &ca_file(cli))?;
     place.is_free_for(&api, &a.organization)?;
-    is_answered(&api).await?;
+    let there = api.is_there().await;
+    there.map_err(|e| format!("the API cannot be used, so nobody was asked to sign in: {e}"))?;
     let secret = a.client_secret_file.as_deref().map(read_secret);
     let secret = secret.transpose()?;
     let ca = a.issuer_ca_file.as_deref();
@@ -197,20 +198,6 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         eprintln!("note: there is a key file, which is used first: give --session {name}");
     }
     Ok(())
-}
-
-/// Whether the API can be reached and is the cluster's, before the person is sent to a browser. A
-/// refusal is an answer: nobody has signed in yet.
-async fn is_answered(api: &Client) -> Result<(), String> {
-    match api
-        .rounds(&Method::GET, "/v1/version", None, TIMEOUT, None)
-        .await
-    {
-        Err(e) if !(400..500).contains(&e.status) => Err(format!(
-            "the API cannot be used, so nobody was asked to sign in: {e}"
-        )),
-        _ => Ok(()),
-    }
 }
 
 /// The client's secret in `file`, without the line's end. An error never shows it.

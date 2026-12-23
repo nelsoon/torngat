@@ -243,10 +243,6 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         }
     };
     axum::Router::new().fallback(move |req: Request| async move {
-        // Asked before a sign-in, of anybody: not what the tests count.
-        if req.uri().path() == "/v1/version" {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
         let answer = answer(&state, &req);
         while req.uri().path() != WHOAMI && state.lock().unwrap().holds {
             tokio::time::sleep(Duration::from_millis(5)).await;

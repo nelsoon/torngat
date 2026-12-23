@@ -454,14 +454,19 @@ impl Place {
         self.is_free(c, organization, None)
     }
 
-    /// With the ID token of the sign-in to keep, also where the session kept is another person's.
-    fn is_free(&self, c: &Client, organization: &Name, new: Option<&Secret>) -> Result<(), String> {
+    /// With the sign-in to keep, also where the session kept is another person's.
+    fn is_free(
+        &self,
+        c: &Client,
+        organization: &Name,
+        new: Option<&SignedIn>,
+    ) -> Result<(), String> {
         let other = match self.read() {
             Ok(s) if s.cluster != c.cluster().to_string() => "of another cluster".into(),
             Ok(s) if s.organization != *organization => {
                 format!("of the organization {}", s.organization)
             }
-            Ok(s) if new.is_some_and(|new| is_of_another(&s.token, new)) => {
+            Ok(s) if new.is_some_and(|new| is_of_another(&s, new)) => {
                 "of another person than the one who signed in now".into()
             }
             _ => return Ok(()),
@@ -485,7 +490,7 @@ impl Place {
         make_folder_of(&self.file("json"))?;
         self.has_folder()?;
         let lock = self.lock().await?;
-        self.is_free(c, &new.organization, Some(&new.token))?;
+        self.is_free(c, &new.organization, Some(&new))?;
         let s = Session {
             version: VERSION,
             cluster: c.cluster().to_string(),
@@ -514,10 +519,12 @@ impl Place {
     }
 }
 
-/// Whether both tokens can be read and name two persons.
-fn is_of_another(kept: &Secret, new: &Secret) -> bool {
-    let [kept, new] = [kept, new].map(|token| Unverified::parse(token.expose().as_bytes()));
-    matches!((kept, new), (Ok(kept), Ok(new)) if !new.same_subject(&kept))
+/// Whether `new` is of another person than `kept`: a subject names one person at one issuer only. A
+/// kept token that cannot be read is of nobody.
+fn is_of_another(kept: &Session, new: &SignedIn) -> bool {
+    let tokens = [&kept.token, &new.token];
+    let [old, now] = tokens.map(|token| Unverified::parse(token.expose().as_bytes()));
+    kept.issuer != new.issuer || matches!((old, now), (Ok(old), Ok(now)) if !now.same_subject(&old))
 }
 
 /// Removes `file` if it is there.

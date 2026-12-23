@@ -34,6 +34,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
+use tokio_rustls::client::TlsStream;
 
 use crate::output::FileArg;
 use crate::session::{Place, Secret};
@@ -551,6 +552,45 @@ impl Client {
         Err(ApiError { status, text })
     }
 
+    /// A verified connection to `api`: nothing is sent on it yet.
+    async fn connect(&self, api: &Api) -> Result<TlsStream<TcpStream>, String> {
+        let connect = async {
+            let tcp = dial(&api.host, api.port)
+                .await
+                .map_err(|e| format!("cannot connect to {api}: {e}"))?;
+            let name =
+                ServerName::try_from(torngat_pki::API_NAME).map_err(|e| format!("TLS: {e}"))?;
+            tokio_rustls::TlsConnector::from(self.tls.clone())
+                .connect(name, tcp)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "TLS with {} failed, verified as {} against the CA in {} (no request was \
+                         sent): {e}",
+                        api,
+                        torngat_pki::API_NAME,
+                        self.ca_file
+                    )
+                })
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, connect)
+            .await
+            .map_err(|_| format!("cannot connect to {api}: timed out"))?
+    }
+
+    /// Whether one of the addresses is this cluster's API, by a verified connection alone: a
+    /// request without a caller would count against this machine's address.
+    pub async fn is_there(&self) -> Result<(), String> {
+        let mut failed = Vec::new();
+        for api in &self.apis {
+            match self.connect(api).await {
+                Ok(_) => return Ok(()),
+                Err(e) => failed.push(e),
+            }
+        }
+        Err(failed.join("; "))
+    }
+
     /// The request to `api`, and its redirects to the leader.
     async fn follow(
         &self,
@@ -653,28 +693,7 @@ impl Client {
             .body(Full::new(body.cloned().unwrap_or_default()))
             .map_err(|e| not_sent(format!("bad request: {e}")))?;
 
-        let connect = async {
-            let tcp = dial(&api.host, api.port)
-                .await
-                .map_err(|e| not_sent(format!("cannot connect to {api}: {e}")))?;
-            let name = ServerName::try_from(torngat_pki::API_NAME)
-                .map_err(|e| not_sent(format!("TLS: {e}")))?;
-            tokio_rustls::TlsConnector::from(self.tls.clone())
-                .connect(name, tcp)
-                .await
-                .map_err(|e| {
-                    not_sent(format!(
-                        "TLS with {} failed, verified as {} against the CA in {} (no request was \
-                         sent): {e}",
-                        api,
-                        torngat_pki::API_NAME,
-                        self.ca_file
-                    ))
-                })
-        };
-        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connect)
-            .await
-            .map_err(|_| not_sent(format!("cannot connect to {api}: timed out")))??;
+        let tls = self.connect(api).await.map_err(not_sent)?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(|e| not_sent(format!("cannot talk to {api}: {e}")))?;

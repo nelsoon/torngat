@@ -341,19 +341,21 @@ async fn a_refused_sign_in_keeps_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_is_not_replaced_by_another_person_s() {
     let s = Signed::unsigned().await;
-    let session = s.session(
-        &s.token_of("bob", "1", "https://idp.test"),
-        Some(ahead(3600)),
-    );
-    s.keep(&session);
-    let l = s.login(&[]);
-    s.signs_in(&l, &json!({}));
-    l.succeed();
-    let o = l.end();
-    assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("of another person"), "{}", o.stderr);
-    assert!(o.stderr.contains("--session acme logout"), "{}", o.stderr);
-    assert_eq!(s.kept(), session);
+    // Bob of the same provider; and the one that another provider calls ada too.
+    let mut session = Value::Null;
+    for (subject, issuer) in [("bob", s.issuer()), ("ada", "https://idp.test".to_owned())] {
+        session = s.session(&s.token_of(subject, "1", &issuer), Some(ahead(3600)));
+        session["issuer"] = json!(issuer);
+        s.keep(&session);
+        let l = s.login(&[]);
+        s.signs_in(&l, &json!({}));
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, 1, "{subject}");
+        assert!(o.stderr.contains("of another person"), "{}", o.stderr);
+        assert!(o.stderr.contains("--session acme logout"), "{}", o.stderr);
+        assert_eq!(s.kept(), session);
+    }
 
     let l = s.login(&["--session", "mine"]);
     s.signs_in(&l, &json!({}));
@@ -584,8 +586,15 @@ async fn login_stops_at_a_document_or_a_session_that_is_not_ours() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_waits_for_a_renewal_and_replaces_it() {
     let s = Signed::unsigned().await;
-    s.keep(&s.session(&s.token("1", "https://idp.test"), Some(ahead(-5))));
-    s.renews();
+    let mut session = s.session(&s.token("1", &s.issuer()), Some(ahead(-5)));
+    session["issuer"] = json!(s.issuer());
+    s.keep(&session);
+    let renewed = s.token("2", &s.issuer());
+    s.state().takes.insert(renewed.clone(), ahead(3600));
+    s.renews_with(
+        200,
+        json!({"id_token": renewed, "refresh_token": "refresh-secret-2"}),
+    );
     s.state().hold = true;
     let sign_in = async {
         until(|| !s.state().forms.is_empty()).await;
@@ -626,4 +635,29 @@ async fn the_browser_gets_the_address_as_one_argument() {
     s.signs_in(&l, &json!({}));
     l.succeed();
     assert_eq!(l.end().code, 0);
+}
+
+/// A request without a caller is a refusal, which counts against the machine's address.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_is_only_connected_to_before_the_browser() {
+    use tokio::io::AsyncReadExt as _;
+    let s = Signed::unsigned().await;
+    let config = testing::server_config(&s.e.api_tls.0, &s.e.api_tls.1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("https://{}", listener.local_addr().unwrap());
+    let seen = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut sent = Vec::new();
+        // However the client closes it.
+        let _ = tls.read_to_end(&mut sent).await;
+        sent
+    });
+    let mut cmd = s.login_command(&["--no-browser"]);
+    cmd.env("TORNGAT_API", api);
+    let l = s.begin(cmd);
+    assert_eq!(seen.await.unwrap(), b"");
+    l.visit(&l.answer("error=access_denied"));
+    assert_eq!(l.end().code, 1);
 }
