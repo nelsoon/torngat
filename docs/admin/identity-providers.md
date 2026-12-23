@@ -4,8 +4,8 @@ An **identity provider** is the service where an organization's people already h
 Entra ID, Google, Okta, Zitadel, Kanidm. An organization can record its own (OpenID Connect), so that its people sign in
 to Torngat with that account.
 
-**Nobody can sign in this way yet.** A provider can be recorded, changed and deleted; until sign-in works, an
-administrator's key is still the only way in, for these commands too.
+**Nobody can sign in this way yet.** A provider can be recorded, changed and deleted, and `torngat login` can ask it for
+a sign-in, which the API does not take yet; an administrator's key is still the only way in, for these commands too.
 
 ## Before you record one
 
@@ -16,7 +16,8 @@ administrator's key is still the only way in, for these commands too.
   it is compared byte for byte, and it can never be changed.
 - **A client registration of its own.** Register a new application at the provider, for signing in to Torngat and nothing
   else, and give its client id with `--client-id`. Never give the client id of another application, nor one that programs
-  use: every token made for it would be accepted. Torngat needs no client secret: do not give it one.
+  use: every token made for it would be accepted. Torngat needs no client secret: do not give it one. (Some providers want one from the
+  command-line client: [below](#for-the-command-line-client).)
 - If the same provider also gives tokens to CI jobs (GitLab does), the author of a job can have a token made for any
   client id. Such a token counts as an identity of its own: never grant it, or a group it is in, any access.
 
@@ -59,6 +60,42 @@ again in that organization.
 | Zitadel | the one your application signs with | `sub` | what you set up there. Its tokens last 12 hours; Torngat refuses them after `--max-token-age` all the same |
 | Kanidm | `ES256` | `sub` | each group by its UUID and by its name: grant access to the UUID, as a name can be used again |
 
+## For the command-line client
+
+People sign in with [`torngat login`](../user/sign-in.md): the authorization code flow with PKCE (`S256`), as a native
+application. The browser comes back to a port of the person's own machine. In the client registration:
+
+- Make it a **native** (desktop, public) client, without a secret where the provider allows it.
+- Register the redirect address `http://127.0.0.1` or `http://localhost`, **without a path**. `torngat login` uses the
+  first, or the second with `--redirect-host localhost`, and any free port. Where the provider compares the port, register
+  a few, as `http://127.0.0.1:8250`, and tell people to give them with `--redirect-port`.
+- To let sessions be renewed, allow refresh tokens. Many providers give one only for the scope `offline_access`.
+
+| | At the provider |
+|---|---|
+| Microsoft Entra ID | platform "Mobile and desktop applications", redirect address `http://localhost`: its port is not compared, its path is. The port of `http://127.0.0.1` is compared, and the portal does not take that address |
+| Google | client type "Desktop app": no redirect address to register. It comes with a secret, which people give with `--client-secret-file`; Google itself does not take it for confidential |
+| Okta | a native application, with the exact addresses; refresh tokens are given for `offline_access` only |
+| Kanidm | a public client, and `kanidm system oauth2 enable-localhost-redirects NAME` |
+
+Then make the **login file** that people sign in with, and give it to them:
+
+```sh
+torngat --api https://api-1.example.com:8443,https://api-2.example.com:8443 \
+  provider login-file acme/corp --redirect-host localhost > acme-login.json
+```
+
+- Give `--api` with the addresses that people reach: the file names them. It also names the cluster CA's fingerprint, the
+  organization, the issuer, the client id (`--client-id` if the provider has several), the provider's scopes and the redirect
+  address (`--redirect-host`, `--redirect-port`). It holds no secret.
+- **Tell people the fingerprint another way than with the file**: the command shows it. The client asks them to compare, and
+  somebody who can change the file on its way can change a message beside it.
+- Give a client secret, or the certificate of a provider's own authority, apart from the file: people name them with
+  `--client-secret-file` and `--issuer-ca-file`.
+
+Without the file, tell people the issuer and the client id, exactly as recorded, and the options they need. A provider that takes the client's
+secret only in an `Authorization` header (`client_secret_basic`) is not supported.
+
 ## When something is wrong
 
 **The provider's signing key is stolen.** Whoever holds it can sign in as anybody of that provider:
@@ -85,18 +122,21 @@ fetched again as long as the provider lists it.
 
 - **Give `--tokens-not-before` a time 60 seconds ahead**, as the command above does. The provider's clock can be up to a
   minute ahead of yours, and with the time of now a token it has just made would still pass. For that minute, nobody can
-  sign in with this provider. `date -d` is that of Linux (GNU): elsewhere, write the time yourself, in UTC, as
+  sign in with this provider. More than 120 seconds after the controller's time is refused: if your time of now is, the
+  controller's clock is behind. In an emergency, disable the provider first: no clock holds that back. `date -d` is that of Linux (GNU): elsewhere, write the time yourself, in UTC, as
   `2026-12-22T10:01:00Z`. A time earlier than the one there takes that sign-out back: the command does it, and says so.
 - Disabling works at any time. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`,
   `--no-provider-ca`) can be done once a minute for each provider, and an organization can record or delete one provider
   a minute. Too soon, the answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
 - A provider can only be deleted when it is disabled.
-- When another administrator changes the provider at the same moment, `disable` tries again, at most 4 times in all. If it
-  fails, it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record
-  is damaged (next point), nor when the organization is being deleted: its providers cannot be changed any more.
-  `disable` can undo the other change: **before you enable a provider again, check its record** as in step 3 above.
-- When another administrator changes the provider at the same moment, `enable` does not try again: look at the provider
-  first, as it can have been changed for a reason.
+- `disable` changes nothing else of the provider, whatever another administrator changes at the same moment. If it fails,
+  it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record is
+  damaged (next points), nor when the organization is being deleted: its providers cannot be changed any more.
+  **Before you enable a provider again, check its record** as in step 3 above.
+- When another administrator changes the provider at the same moment, or disables it once more, `enable` does not try
+  again: look at the provider first, as it can have been changed for a reason.
+- `disable --acknowledge-lock-out` says that you know you may lock yourself out. Nothing asks for it yet, as nobody can
+  sign in through a provider yet.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
@@ -113,8 +153,14 @@ again, and a change of `ca` or of the client ids (`audiences`). Check them with 
 |---|---|
 | Create, list | `POST /v1/orgs/{org}/identityProviders?identity_provider_id={name}`, `GET /v1/orgs/{org}/identityProviders` |
 | Read, change, delete | `GET`, `PATCH`, `DELETE /v1/orgs/{org}/identityProviders/{name}` |
+| Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}` |
+| Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
 
 A `PATCH` replaces the whole `spec`: read the provider, change its `spec`, and send it back with the `metadata.etag` you
-read. Without the etag, a change of the `spec` is refused (`400`), unless it leaves the provider disabled and does not
-move `tokens_not_before` back or clear it: an old copy must not undo a stop. The answer to a change made too
-soon is `429`, with the seconds to wait in `Retry-After`.
+read. Without the etag, a change of the `spec` is refused (`400`), also while the provider is disabled: an old copy must
+not undo a sign-out, nor bring back an old certificate or client id. A `PATCH` never changes `disabled`. The answer to a
+change made too soon is `429`, with the seconds to wait in `Retry-After`.
+
+A stop is not refused because of other changes at the same moment: the controller tries it again. If they come between
+ten times in a row it answers `409`, and `503` while no controller leads or the store does not answer: send it again
+until the answer is `200`.

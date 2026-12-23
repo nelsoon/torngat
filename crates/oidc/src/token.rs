@@ -222,6 +222,21 @@ impl Signed<'_> {
         }
     }
 
+    /// Whether the token is of the sign-in that was asked for with `nonce` (OpenID Connect Core,
+    /// 3.1.3.7), for the client that asked. The API is given no nonce to compare.
+    pub fn has_nonce(&self, nonce: &str) -> bool {
+        self.claims.text("nonce") == Some(nonce)
+    }
+
+    /// What the provider calls the person, to be shown to them beside the subject. Many providers let
+    /// people choose it, so it decides nothing.
+    pub fn shown_name(&self) -> Option<&str> {
+        ["preferred_username", "email", "name"]
+            .into_iter()
+            .filter_map(|claim| self.claims.text(claim))
+            .find(|name| is_name(name))
+    }
+
     fn subject(&self) -> Option<&str> {
         self.claims
             .text(self.provider.subject_claim.name())

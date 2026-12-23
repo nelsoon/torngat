@@ -158,6 +158,20 @@ impl Resolved {
             ..self
         }
     }
+
+    /// The same one as it is now ([`resolve`]), for a write tried again: `ABORTED` when another one
+    /// has the name by now.
+    pub(crate) async fn afresh(self, st: &AppState) -> Result<Self, ApiError> {
+        // On the heap: in the future of every write here, it passes the compiler's limit of depth.
+        let now = Box::pin(resolve(st, &self.of)).await?;
+        if now.uid != self.uid {
+            return Err(changed(&self.of));
+        }
+        Ok(Self {
+            again: self.again,
+            ..now
+        })
+    }
 }
 
 /// The organization or project `of`, to write in it or on it, from its state key as read and its
@@ -215,14 +229,7 @@ pub(crate) async fn transact_within(
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
-            let now = resolve(st, &within.of).await?;
-            if now.uid != within.uid {
-                return Err(changed(&within.of));
-            }
-            within = Resolved {
-                again: within.again,
-                ..now
-            };
+            within = within.afresh(st).await?;
         }
         let key = state_key(&within.of)?;
         let (mut all, mut writes) = (conditions.clone(), operations.clone());
