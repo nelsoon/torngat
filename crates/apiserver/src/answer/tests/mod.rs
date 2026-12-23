@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_api::compute::Instance;
+use torngat_api::iam::{Node, RoleBinding, RoleName};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
 use torngat_api::network::{Network, ProviderNetwork};
@@ -19,6 +20,7 @@ use torngat_api::storage::{Volume, VolumeType};
 use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
+use torngat_iam::{BindingRecord, Format};
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -31,6 +33,9 @@ use crate::{AppState, Consoles, Listener, testing};
 const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
 const PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
 const PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
+/// The role binding on the organization, and on the project ([`samples::role_binding`]). Beside it is
+/// one that gives `viewer`.
+const BINDING: &str = "00000000-0000-0000-0000-00000000000a";
 /// What the guest wrote on its console.
 const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
@@ -46,18 +51,20 @@ const NAMES: [(&str, &str); 10] = [
     ("{network}", "net"),
     ("{type}", "fast"),
     ("{part}", "1"),
+    ("{binding}", BINDING),
     // `Operation::sample`'s.
     ("{id}", "00000000-0000-0000-0000-000000000005"),
 ];
 
-/// What an error says, its `details` too: the permission that is lacking, or the bound that held
-/// the request back.
-const ERROR_SHOWN: [&str; 11] = [
+/// What an error says, its `details` too: the permission that is lacking, the bound that held the
+/// request back, or the role binding that gives the same.
+const ERROR_SHOWN: [&str; 12] = [
     "error.code",
     "error.details[].@type",
     "error.details[].decided_by",
     "error.details[].domain",
     "error.details[].metadata.place",
+    "error.details[].metadata.role_binding",
     "error.details[].permission",
     "error.details[].reason",
     "error.details[].resource",
@@ -228,6 +235,46 @@ impl Stored {
         }
         for (name, value) in each(&self.providers) {
             put("iam", &["orgs", "acme", "providers", &name], value);
+        }
+        let acme = Node::Organization {
+            org: Name::new("acme").unwrap(),
+        };
+        for (of, node, uid) in [
+            (&WEB[..2], acme, self.organization.metadata.uid),
+            (
+                &WEB[..],
+                samples::role_binding().metadata.node,
+                self.project.metadata.uid,
+            ),
+        ] {
+            let RoleBinding { metadata, spec, .. } = samples::role_binding();
+            let spec = spec.unwrap();
+            let mut stored = BindingRecord {
+                v: Format,
+                uid: metadata.uid.parse().unwrap(),
+                node,
+                node_uid: Some(uid),
+                role: spec.role,
+                role_owner: spec.role_owner,
+                role_uid: spec.role_uid,
+                principal: spec.principal,
+                create_time: metadata.create_time.unwrap(),
+                created_by: metadata.created_by.unwrap(),
+                origin: metadata.origin.unwrap(),
+            };
+            let mut put_stored = |b: &BindingRecord| {
+                let value = b.encode().unwrap().unwrap();
+                put(
+                    "iam",
+                    &[of, &["bindings", &b.uid.to_string()]].concat(),
+                    value,
+                );
+            };
+            put_stored(&stored);
+            stored.uid = Uuid::from_u128(12);
+            stored.role = RoleName::new("viewer").unwrap();
+            (stored.role_owner, stored.role_uid) = (None, None);
+            put_stored(&stored);
         }
         let op = Operation::sample();
         let id = op.id.to_string();
@@ -447,25 +494,31 @@ fn row(route: &Route) -> Option<Row> {
         return alike(route.verb, single, shown, &whole.providers, new);
     }
 
-    // An item, alone or in a list that says nothing of the other.
-    let item = |shown| {
-        let query = if single { "" } else { "page_size=1" };
-        Row::new(
-            &[samples::CATALOG_META_SHOWN, shown],
-            ask(live(), query, ""),
-        )
-    };
-    match route.path {
-        "/v1/orgs/{org}/catalog/images" | "/v1/orgs/{org}/catalog/images/{image}" => {
-            return Some(item(samples::CATALOG_IMAGE_SHOWN).of(&whole.platform_images));
-        }
-        "/v1/orgs/{org}/catalog/volumeTypes" | "/v1/orgs/{org}/catalog/volumeTypes/{type}" => {
-            return Some(item(samples::CATALOG_VOLUME_TYPE_SHOWN).of(&whole.volume_types));
-        }
-        "/v1/orgs/{org}/catalog/networks" | "/v1/orgs/{org}/catalog/networks/{network}" => {
-            return Some(item(samples::CATALOG_NETWORK_SHOWN).of(&whole.provider_networks));
-        }
-        _ => {}
+    if route.path.contains("/roleBindings") {
+        let row = |ok| Row::new(&[samples::ROLE_BINDING_SHOWN], ok);
+        let give = |id: &str| {
+            let principal = json!({"kind": "user", "provider": "corp", "id": id});
+            json!({"spec": {"role": "viewer", "principal": principal}})
+        };
+        let enabled = || with(|s| s.providers[0].spec.disabled = false);
+        return Some(match route.verb {
+            Verb::Get => {
+                let mut all = set(samples::ROLE_BINDING_SHOWN);
+                if !route.path.starts_with(PROJECT) {
+                    all.remove("metadata.node.project");
+                }
+                Row {
+                    all: Some(all),
+                    ..row(ask(live(), "", ""))
+                }
+            }
+            Verb::Post => row(ask(enabled(), "", give("bob")))
+                .refuses(400, ask(live(), "", give("bob")))
+                .refuses(400, ask(enabled(), "", "{"))
+                .refuses(409, ask(enabled(), "", give("ann"))),
+            Verb::Delete => nothing(ask(live(), "", "")),
+            _ => return None,
+        });
     }
 
     let new = ("project_id", json!({}));

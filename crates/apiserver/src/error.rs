@@ -82,6 +82,24 @@ pub enum ApiError {
         /// holds.
         roles: Vec<torngat_api::iam::RoleName>,
     },
+    /// The caller gives a role of which they lack this permission there themselves. What it says is
+    /// what [`ApiError::PermissionDenied`] says.
+    #[error(
+        "the role {role} is given only by who holds all of it: {permission} is not granted on {resource}"
+    )]
+    RoleNotHeld {
+        role: torngat_api::iam::RoleName,
+        permission: torngat_iam::Permission,
+        resource: String,
+        roles: Vec<torngat_api::iam::RoleName>,
+    },
+    /// The same role is given to the same user, group or account there already, by the role binding
+    /// `id`.
+    #[error("{what} already exists: role binding {id} gives the same")]
+    AlreadyGiven { what: String, id: String },
+    /// Without it, nobody could administer the organization any more: the message says why.
+    #[error("{0}")]
+    WouldLockOut(String),
     /// The change is an administrator key's alone, and its caller is somebody else.
     #[error("only an administrator key can make this change")]
     AdminKeyOnly,
@@ -109,13 +127,14 @@ impl ApiError {
             | ApiError::ApiBusy
             | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
-            ApiError::PermissionDenied { .. } | ApiError::AdminKeyOnly => {
-                (StatusCode::FORBIDDEN, "PERMISSION_DENIED")
-            }
+            ApiError::PermissionDenied { .. }
+            | ApiError::RoleNotHeld { .. }
+            | ApiError::AdminKeyOnly => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
-            ApiError::AlreadyExists(_) | ApiError::NameTaken(_) => {
+            ApiError::AlreadyExists(_) | ApiError::NameTaken(_) | ApiError::AlreadyGiven { .. } => {
                 (StatusCode::CONFLICT, "ALREADY_EXISTS")
             }
+            ApiError::WouldLockOut(_) => (StatusCode::CONFLICT, "WOULD_LOCK_OUT"),
             ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
             ApiError::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
             ApiError::Unavailable
@@ -129,16 +148,27 @@ impl ApiError {
     }
 
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once
-    /// ([`crate::places`]) refused the request, as the `reason` of an `ErrorInfo`; or the permission
-    /// it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]).
+    /// ([`crate::places`]) refused the request, as the `reason` of an `ErrorInfo`, or which role binding
+    /// gives the same; or the permission it lacks and the roles that would do
+    /// ([`torngat_api::iam::PermissionDenied`]).
     fn detail(&self) -> Option<Value> {
-        let reason = match self {
-            ApiError::PrincipalInFlight => "PRINCIPAL_IN_FLIGHT",
-            ApiError::ApiBusy => "API_BUSY",
+        let of_request = json!({"place": "request"});
+        let (reason, metadata) = match self {
+            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", of_request),
+            ApiError::ApiBusy => ("API_BUSY", of_request),
+            ApiError::AlreadyGiven { id, .. } => {
+                ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
+            }
             ApiError::PermissionDenied {
                 permission,
                 resource,
                 roles,
+            }
+            | ApiError::RoleNotHeld {
+                permission,
+                resource,
+                roles,
+                ..
             } => {
                 return Some(json!({
                     "@type": format!("{}/PermissionDenied", torngat_pki::API_NAME),
@@ -154,7 +184,7 @@ impl ApiError {
             "@type": "type.googleapis.com/google.rpc.ErrorInfo",
             "reason": reason,
             "domain": torngat_pki::API_NAME,
-            "metadata": {"place": "request"},
+            "metadata": metadata,
         }))
     }
 

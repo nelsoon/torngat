@@ -10,9 +10,10 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use torngat_api::iam::{CreateRoleBindingRequest, Node};
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
-use torngat_api::{compute, identity, image, network, node, storage, tenancy};
+use torngat_api::{Name, compute, identity, image, network, node, storage, tenancy};
 use torngat_apiserver::{router, routes, testing};
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
@@ -427,7 +428,21 @@ async fn every_validate_runs_at_the_create_and_at_the_update() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_validate_runs_on_the_other_requests() {
     let e = env().await;
-    let cases: [(Method, &str, Value, Refusal); 7] = [
+    // On the node that the path names, which `validate_on` is given.
+    let given: Refusal = |body| {
+        let asked: CreateRoleBindingRequest = serde_json::from_value(body.clone()).unwrap();
+        let org = Name::new("acme").unwrap();
+        let refused = asked.validate_on(&Node::Organization { org });
+        refused.err().map(|e| e.to_string())
+    };
+    let cases: [(Method, &str, Value, Refusal); 8] = [
+        (
+            Method::POST,
+            "/v1/orgs/acme/roleBindings",
+            json!({"spec": {"role": "platform.viewer",
+                            "principal": {"kind": "user", "provider": "corp", "id": "ann"}}}),
+            given,
+        ),
         (
             Method::POST,
             "/v1/platform/joinTokens",
@@ -481,8 +496,8 @@ async fn every_validate_runs_on_the_other_requests() {
 
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
-/// and a status: node registrations, administrator keys, join tokens and the settings (`PUT`);
-/// those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
+/// and a status: node registrations, administrator keys, join tokens, role bindings and the
+/// settings (`PUT`); those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
 #[test]
 fn the_kinds_checked_are_every_kind_a_client_writes() {
     let kinds = kinds();
@@ -508,6 +523,9 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
         .collect();
     assert!(written.len() > 15, "{written:?}");
     for path in written {
+        if path.ends_with("/roleBindings") {
+            continue;
+        }
         assert!(
             checked(path),
             "{path} is written by clients and not in `kinds`"

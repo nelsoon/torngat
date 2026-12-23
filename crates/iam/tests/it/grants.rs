@@ -262,3 +262,45 @@ fn a_role_binding_of_an_unknown_owner_is_read_and_not_written() {
     assert_eq!(record.role_owner, Some(RoleOwner::Other));
     assert_eq!(encoded(&record), None);
 }
+
+/// So with a word for how the role was given: read as `Other` it would be lost, so the record is
+/// neither read nor written.
+#[test]
+fn a_role_binding_of_an_unknown_origin_is_neither_read_nor_written() {
+    let later = KNOWN[0].replace(r#""origin":"setup_code""#, r#""origin":"other""#);
+    assert_ne!(later, KNOWN[0]);
+    assert_eq!(read(later.as_bytes()), None);
+    let mut record = read(KNOWN[0].as_bytes()).unwrap();
+    record.origin = Origin::Other;
+    assert_eq!(encoded(&record), None);
+}
+
+/// Two give the same when all that a request says is equal: what the server sets of them, the node
+/// too, does not tell them apart; the role, its owner, the kind of whom it is for, their identifier
+/// and their provider do.
+#[test]
+fn what_gives_the_same_is_told() {
+    let known: Value = serde_json::from_str(KNOWN[1]).unwrap();
+    let one = read(KNOWN[1].as_bytes()).unwrap();
+    let other = uid(77).to_string();
+    let web = json!({"kind": "project", "org": "acme", "project": "db"});
+    for (at, value, same) in [
+        ("/uid", json!(other), true),
+        ("/node_uid", json!(other), true),
+        ("/node", web, true),
+        ("/create_time", json!("2027-01-01T00:00:00Z"), true),
+        ("/created_by", json!("ada"), true),
+        ("/origin", json!("recovery"), true),
+        ("/role", json!("ops"), false),
+        ("/role_uid", json!(other), false),
+        ("/principal/kind", json!("group"), false),
+        ("/principal/id", json!("Ann"), false),
+        ("/principal/provider_uid", json!(other), false),
+    ] {
+        let mut changed = known.clone();
+        *changed.pointer_mut(at).unwrap() = value;
+        let changed = read(changed.to_string().as_bytes()).unwrap();
+        assert_eq!(one.gives_as(&changed), same, "{at}");
+        assert_eq!(changed.gives_as(&one), same, "{at}");
+    }
+}

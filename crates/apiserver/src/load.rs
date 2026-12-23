@@ -297,7 +297,7 @@ impl Plan {
                 node: node(&n.of),
                 parent: None,
                 state: n.state,
-                bindings: bindings(rows.next().unwrap_or_default()),
+                bindings: decoded(rows.next().unwrap_or_default()),
             });
         }
         for (key, v) in rows.next().unwrap_or_default() {
@@ -353,7 +353,7 @@ fn in_no_folder(record: Option<Versioned>, state: Option<StateKey>) -> bool {
     }
 }
 
-fn node(of: &Scope) -> Node {
+pub(crate) fn node(of: &Scope) -> Node {
     match of.clone() {
         Scope::Platform => Node::Platform {},
         Scope::Organization { org } => Node::Organization { org },
@@ -362,7 +362,7 @@ fn node(of: &Scope) -> Node {
 }
 
 /// The role bindings in `rows`, each with the id in its key; one that does not decode too.
-fn bindings(rows: Rows) -> Vec<StoredBinding> {
+pub(crate) fn decoded(rows: Rows) -> Vec<StoredBinding> {
     let decode = |(key, v): (Key, Versioned)| StoredBinding::decode(last_segment(&key), &v.value);
     rows.into_iter().map(decode).collect()
 }

@@ -673,7 +673,8 @@ fn delete_of(uid: Uuid) -> String {
 
 /// Every collection of a project, from the route table, keeps it from being deleted while it holds
 /// one object, and the refusal names it; the object and the request records stay, and the project
-/// is active again. A collection added without a body in [`creates`] fails here.
+/// is active again. A collection added without a body in [`creates`] fails here. Only the role
+/// bindings on it do not hold it back: they go with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_project_collection_blocks_its_project_s_delete() {
     let e = Env::with_project().await;
@@ -687,6 +688,9 @@ async fn every_project_collection_blocks_its_project_s_delete() {
         }) else {
             continue;
         };
+        if collection == "roleBindings" {
+            continue;
+        }
         collections += 1;
         let start = format!("{WEB}/{collection}?");
         let (uri, body) = creates()
@@ -708,6 +712,7 @@ async fn every_project_collection_blocks_its_project_s_delete() {
         e.ok("DELETE", &one(&uri)).await;
     }
     assert_eq!(collections, creates().len());
+    e.leave_bindings(1).await;
     e.ok("DELETE", &delete_of(uid)).await;
     assert_eq!(e.answer("GET", WEB).await.0, 404);
     assert_eq!(e.of_web().await, Vec::<String>::new());

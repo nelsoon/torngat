@@ -35,7 +35,7 @@ fn admin_key(name: &str, fingerprint: AdminFingerprint) -> AdminKey {
 }
 
 /// A request: its method and URI, its body, and the first key its handler reads.
-type Asked = (&'static str, &'static str, Value, &'static str);
+pub(super) type Asked = (&'static str, &'static str, Value, &'static str);
 
 fn labels() -> Value {
     json!({"labels": {"env": "dev"}})
@@ -99,7 +99,7 @@ impl Env {
     }
 
     /// The answer to `asked`, with `meanwhile` run beside it.
-    async fn call_beside(
+    pub(super) async fn call_beside(
         &self,
         who: impl Evaluator + 'static,
         (method, uri, body): (&str, &str, Value),
@@ -125,7 +125,7 @@ impl Env {
     }
 
     /// The answer to `asked`, with `change` made between its decision and its handler's first read.
-    async fn call_then(
+    pub(super) async fn call_then(
         &self,
         who: impl Evaluator + 'static,
         (method, uri, body, key): Asked,
@@ -141,7 +141,7 @@ impl Env {
     }
 
     /// Writes `on`'s state key as it is, with `and`, as every writer of a role binding is to.
-    async fn moves(&self, on: &Scope, and: Vec<Operation>) {
+    pub(super) async fn moves(&self, on: &Scope, and: Vec<Operation>) {
         let key = match on {
             Scope::Platform => at("iam/platform/state"),
             on => state_key(on).unwrap(),
@@ -153,7 +153,7 @@ impl Env {
         moved.await.unwrap();
     }
 
-    async fn revoke(&self, on: &Scope, binding: &str) {
+    pub(super) async fn revoke(&self, on: &Scope, binding: &str) {
         let gone = Operation::Delete { key: at(binding) };
         self.moves(on, vec![gone]).await;
     }

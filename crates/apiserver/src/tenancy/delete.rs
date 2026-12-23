@@ -22,6 +22,10 @@
 //! That one is decided at the gate alone. A project's end is to be made by another program (R3-3c),
 //! which cannot carry this one's proof, and a new mark to carry it would stop an end still being made.
 //!
+//! The removal of a role binding on the object puts its state key again as it is, also while that
+//! says `deleting` ([`crate::role_bindings`]): the delete then goes on from step 2, at the new
+//! revision.
+//!
 //! A delete cut between two steps is sent again: one left `deleting` goes on from step 2; where the
 //! object is gone, the clear goes on. A create of a project clears first too
 //! ([`clear_before_create`]). Nothing deletes in the background, and no delete removes a resource.
@@ -171,35 +175,33 @@ pub(crate) async fn delete(
             },
             None => None,
         };
-        let marked = if state.state == Life::Active {
-            if is_frozen(st, of).await? {
-                // Unless the freeze is of another object, which got the name since.
-                to_delete(st, of, Some(uid)).await?;
-                return Err(frozen(of));
-            }
+        let (mark, marked) = if state.state == Life::Active {
             let left = what_is_in(st, of).await?;
             if !left.is_empty() {
                 // Unless it is in another object, which got the name since.
                 to_delete(st, of, Some(uid)).await?;
                 return Err(not_empty(of, &left));
             }
-            let mark = state_as(of, uid, Life::Deleting(now()))?;
-            let done = write_at(by, of, Some(at), as_asked, vec![mark]).await?;
+            let mark = Life::Deleting(now());
+            let put = vec![state_as(of, uid, mark)?];
+            let done = write_at(by, of, Some(at), as_asked, put).await?;
             log_write(by.principal(), of, uid, "marked for deletion", &done);
             match done {
                 Err(StoreError::ConditionFailed { .. }) => continue,
-                done => done?,
+                done => (mark, done?),
             }
         } else {
-            at
+            (state.state, at)
         };
         // What follows only ends what the mark began, or takes it off. The right to that was proved
         // when the mark was made, also where an earlier delete made it.
         let by = by.finishing();
         let left = what_is_in(st, of).await?;
         if !left.is_empty() {
-            put_back(st, &by, of, uid, marked, NOT_EMPTY).await?;
-            return Err(not_empty(of, &left));
+            if put_back(st, &by, of, (uid, mark), marked).await? {
+                return Err(not_empty(of, &left));
+            }
+            continue;
         }
         let done = end(&by, of, uid, marked).await?;
         log_write(by.principal(), of, uid, "deleted", &done);
@@ -211,17 +213,11 @@ pub(crate) async fn delete(
                 Ok(Deleted { cleanup })
             }
             Err(StoreError::ConditionFailed { .. }) => {
-                let (_, now) = to_delete(st, of, Some(uid)).await?;
-                if now != marked {
-                    // Another delete ended it, or found something in it and put it back.
-                    return Err(changed(of));
+                let (now, _) = to_delete(st, of, Some(uid)).await?;
+                if now.state == mark {
+                    continue;
                 }
-                if is_frozen(st, of).await? {
-                    put_back(st, &by, of, uid, marked, FROZEN).await?;
-                    return Err(frozen(of));
-                }
-                // The freeze that refused the write is lifted since.
-                continue;
+                Err(changed(of))
             }
             Err(e) => Err(e.into()),
         };
@@ -254,7 +250,7 @@ fn not_empty(of: &Scope, left: &[String]) -> ApiError {
 }
 
 /// The write that makes `state` the state of `of`, whose object has `uid`.
-pub(super) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
+pub(crate) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
     let value = StateKey { uid, state }.encode()?;
     let key = state_key(of)?;
     Ok(Operation::Put { key, value })
@@ -265,28 +261,26 @@ const NOT_EMPTY: &str = "active again, as it is not empty";
 const FROZEN: &str = "active again, as it is frozen";
 
 /// Makes `of` active again, on the condition that its state key is still at `marked`: it was not
-/// empty after its mark, or a freeze is on it. `Ok` also when another delete put it back or marked
-/// it again since; one that ended it, or that the name has another object, is [`to_delete`]'s error.
+/// empty after its mark. Done also when another delete put it back or marked it again since; one
+/// that ended it, or that the name has another object, is [`to_delete`]'s error. Not done (`false`)
+/// when it still has this very `mark`, at another revision: a role binding on it was removed.
 async fn put_back(
     st: &AppState,
     by: &Authorized,
     of: &Scope,
-    uid: Uuid,
+    (uid, mark): (Uuid, Life),
     marked: u64,
-    why: &'static str,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let active = vec![state_as(of, uid, Life::Active)?];
     let done = write_at(by, of, Some(marked), None, active).await?;
     log_write(by.principal(), of, uid, why, &done);
     match done {
         Err(StoreError::ConditionFailed { .. }) => {
-            to_delete(st, of, Some(uid)).await?;
+            let (now, _) = to_delete(st, of, Some(uid)).await?;
+            Ok(now.state != mark)
         }
-        done => {
-            done?;
-        }
+        done => Ok(done.map(|_| true)?),
     }
-    Ok(())
 }
 
 /// The condition that the record of `of` is still the one whose etag the request sent. `None`:

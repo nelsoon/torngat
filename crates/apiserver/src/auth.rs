@@ -26,8 +26,9 @@ use axum::http::{Extensions, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use torngat_api::Scope;
+use torngat_api::iam::{RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
-use torngat_iam::{Evaluator, Outcome, Permission, Principal, Who};
+use torngat_iam::{Evaluator, Give, Outcome, Permission, Principal, Who};
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
@@ -625,7 +626,7 @@ async fn permit(
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
         Asked::For(permission, on) => {
             let check = || again.check();
-            let decided = authorize(gate, caller, check, permission, &on).await?;
+            let decided = authorize(gate, caller, check, permission, &on, None).await?;
             let caller = decided.caller.clone();
             let authorized = Authorized::new(gate.clone(), again, (permission, on), decided);
             req.extensions_mut().insert(authorized);
@@ -638,22 +639,27 @@ async fn permit(
 /// before the decision's own read.
 const CALLER_CHECKS: usize = 3;
 
-/// Whether `caller` has `permission` on `on` ([`decide`]). When what their credential was checked
-/// against has changed since, they are checked `again`, by the same credential, before anything is
-/// decided: a decision never joins the caller of one moment and the grants of another.
+/// A role that a request gives, and its owner.
+pub(crate) type Gives = (RoleName, Option<RoleOwner>);
+
+/// Whether `caller` has `permission` on `on`, and all of what they give ([`decide`]). When what
+/// their credential was checked against has changed since, they are checked `again`, by the same
+/// credential, before anything is decided: a decision never joins the caller of one moment and the
+/// grants of another.
 async fn authorize<F>(
     gate: &Gate,
     mut caller: Caller,
     again: impl Fn() -> F,
     permission: Permission,
     on: &On,
+    gives: Option<&Gives>,
 ) -> Result<Decided, ApiError>
 where
     F: Future<Output = Result<Caller, ApiError>>,
 {
     let (state, evaluator) = (&gate.state, &gate.evaluator);
     for checks in 1..=CALLER_CHECKS {
-        let decided = decide(state, evaluator, &caller, permission, on, false).await?;
+        let decided = decide(state, evaluator, &caller, permission, on, gives, false).await?;
         if let Some(decided) = decided {
             return Ok(decided);
         }
@@ -664,7 +670,8 @@ where
     Err(ApiError::PermissionUnchecked)
 }
 
-/// Whether `caller` has `permission` on `on`, from what the store says now. Only an allow goes on:
+/// Whether `caller` has `permission` on `on`, from what the store says now, and from the same read
+/// whether they hold all of the role that they give there (`gives`). Only an allow goes on:
 /// a denial is `403`, what cannot be read or decided `503`. `None`: what the caller was checked
 /// against is another now. `later`: some time after that check, which is then looked at also where
 /// nothing else is read.
@@ -674,6 +681,7 @@ async fn decide(
     caller: &Caller,
     permission: Permission,
     on: &On,
+    gives: Option<&Gives>,
     later: bool,
 ) -> Result<Option<Decided>, ApiError> {
     let who = evaluator.who(&caller.principal);
@@ -707,8 +715,37 @@ async fn decide(
     }
     state.loads.log_damaged(&evaluator.damaged(&read.facts));
     let scope = on.scope();
+    let unchecked = |e| {
+        tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
+        ApiError::PermissionUnchecked
+    };
     match evaluator.decide(&read.facts, &who, permission, scope) {
         Ok(Outcome::Allow { by }) => {
+            if let Some((role, owner)) = gives {
+                let may = evaluator.may_give(&read.facts, &who, role, *owner, scope);
+                match may.map_err(unchecked)? {
+                    Give::Yes => {}
+                    Give::NoSuchRole => return Err(no_such_role(role, *owner, scope)),
+                    Give::NotHeld(Some(lacks)) => {
+                        state.places.denied(&caller.principal);
+                        let holding = evaluator.decide(&read.facts, &who, lacks, scope);
+                        let Ok(Outcome::Deny { held_by: roles }) = holding else {
+                            return Err(ApiError::PermissionUnchecked);
+                        };
+                        return Err(ApiError::RoleNotHeld {
+                            role: role.clone(),
+                            permission: lacks,
+                            resource: scope.to_string(),
+                            roles,
+                        });
+                    }
+                    // Nobody can show that they hold all of it.
+                    Give::NotHeld(None) | Give::InactivePermission => {
+                        state.places.denied(&caller.principal);
+                        return Err(ApiError::AdminKeyOnly);
+                    }
+                }
+            }
             tracing::debug!(caller = %caller.principal.name(), %permission, ?scope, ?by, "allowed");
             Ok(Some(Decided {
                 caller: caller.clone(),
@@ -716,11 +753,17 @@ async fn decide(
             }))
         }
         Ok(Outcome::Deny { held_by }) => Err(denied(held_by)),
-        Err(e) => {
-            tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
-            Err(ApiError::PermissionUnchecked)
-        }
+        Err(e) => Err(unchecked(e)),
     }
+}
+
+pub(crate) fn no_such_role(
+    role: &RoleName,
+    owner: Option<RoleOwner>,
+    on: impl std::fmt::Display,
+) -> ApiError {
+    let custom = if owner.is_some() { "custom " } else { "" };
+    crate::crud::invalid(format!("there is no {custom}role {role} to give on {on}"))
 }
 
 /// What an allow rests on.
@@ -748,7 +791,8 @@ impl Authorized {
         &self.caller.principal
     }
 
-    fn node(&self) -> Result<&NodeRead, ApiError> {
+    /// The organization or project in the request's path as it was decided on.
+    pub(crate) fn node(&self) -> Result<&NodeRead, ApiError> {
         let node = self.nodes.last();
         node.ok_or_else(|| ApiError::Internal("no organization or project was read".into()))
     }
@@ -2235,7 +2279,7 @@ mod tests {
                 checked,
             };
             let (read, on) = (Permission::TenancyOrganizationsGet, On::Node(acme()));
-            let decided = authorize(&gate, caller, again, read, &on).await?;
+            let decided = authorize(&gate, caller, again, read, &on, None).await?;
             let key = Some(crate::testing::admin_key().1);
             let again = Again::by(e.state.clone(), key, KeyCheck::Current);
             Ok(Authorized::new(gate, again, (read, on), decided))

@@ -448,14 +448,18 @@ pub enum Origin {
     SetupCode,
     /// By the platform's operator, for an organization that had lost its administrators.
     Recovery,
+    /// Any word this version does not know, one of a later release: in an answer alone.
+    #[serde(other)]
+    Other,
 }
 
 /// What the server says of a role binding. All of it is server-set. Of one that cannot be read
 /// ([`NotApplied::Unreadable`]) there is only the id, which revokes it, and the node it is on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleBindingMeta {
-    /// The binding's id, in paths too. Never used again.
-    pub uid: Uuid,
+    /// The binding's id, in paths too. Never used again. A UUID in every binding that the server
+    /// makes; of one that cannot be read, whatever is in its place, which revokes it all the same.
+    pub uid: String,
     pub node: Node,
     /// The uid the node had when the role was granted: a node deleted and made again under its
     /// name is another one, where the binding gives nothing. Absent on the platform.
@@ -495,6 +499,9 @@ pub enum NotApplied {
     /// The identity provider was deleted.
     ProviderGone,
     ProviderDisabled,
+    /// Any word this version does not know, one of a later release: in an answer alone.
+    #[serde(other)]
+    Other,
 }
 
 /// Computed when a role binding is read, never stored.
@@ -896,6 +903,17 @@ mod tests {
         let read: RoleBinding = serde_json::from_str(KNOWN).unwrap();
         assert_eq!(serde_json::to_string(&read).unwrap(), KNOWN);
         let known: serde_json::Value = serde_json::from_str(KNOWN).unwrap();
+        for at in ["/metadata/origin", "/status/reason"] {
+            let mut later = known.clone();
+            *later.pointer_mut(at).unwrap() = json!("of_a_later_release");
+            let later = serde_json::from_value::<RoleBinding>(later).unwrap();
+            let origin = later.metadata.origin == Some(Origin::Other);
+            let reason = later.status.reason == Some(NotApplied::Other);
+            assert_eq!(
+                (origin, reason),
+                (at == "/metadata/origin", at == "/status/reason")
+            );
+        }
         for at in ["", "/metadata", "/spec", "/status"] {
             let mut later = known.clone();
             later.pointer_mut(at).unwrap()["note"] = json!("of a later release");
