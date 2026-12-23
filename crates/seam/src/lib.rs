@@ -1286,6 +1286,8 @@ impl Seam {
             Form::There(c) => return c.transact_in(lead, fence, txn).await,
         };
         let table = self.fence_of(h, "write pinned to a lead")?;
+        // The rule on an organization's state key ([`organization_state`]) is not run here: this call
+        // never goes on the customers' caller's list without it.
         self.may_transact(&txn)?;
         let _admitted = table.admit(fence)?;
         h.store.transact_in(lead, txn).await

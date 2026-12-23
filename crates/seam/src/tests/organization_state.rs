@@ -156,6 +156,17 @@ async fn the_customers_caller_changes_no_organization_s_state() {
                 ),
             ),
             (
+                "as it is, then ended",
+                Transaction::new(vec![at(&k, first)], vec![put(&k, &active), put(&k, &gone)]),
+            ),
+            (
+                "as it is, then freed",
+                Transaction::new(
+                    vec![at(&k, first)],
+                    vec![put(&k, &active), Operation::Delete { key: k.clone() }],
+                ),
+            ),
+            (
                 "two at once",
                 Transaction::new(
                     vec![at(&k, first), at(&other, others)],
