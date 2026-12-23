@@ -1,10 +1,11 @@
-//! The catalog (`/v1/catalog/...`): the platform's images, volume types and provider networks, for
-//! every authenticated caller to read, without a permission, and the same for each (owner's decision
-//! Q571 a). What an item shows, and what is one, is in [`torngat_api::view::catalog`].
+//! The catalog (`/v1/orgs/{org}/catalog/...`): the platform's images, volume types and provider
+//! networks, for whoever may read the organization, and the same in each (owner's decisions Q571 a,
+//! Q718 b). What an item shows, and what is one, is in [`torngat_api::view::catalog`].
 //!
 //! What is no item is not there: its name is answered as one that nothing has, and a list says
 //! nothing of it, in its page's length or its token either.
 
+use axum::Extension;
 use axum::extract::{Path, State};
 use serde::de::DeserializeOwned;
 use torngat_api::view::Shown;
@@ -12,6 +13,7 @@ use torngat_api::view::catalog::{CatalogImage, CatalogNetwork, CatalogVolumeType
 use torngat_api::{Object, Scope};
 
 use crate::answer::Show;
+use crate::auth::Authorized;
 use crate::crud::{Kind, Params};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, decode, last_segment, name, query,
@@ -24,9 +26,11 @@ use crate::{ApiError, AppState};
 /// How many objects a list reads at a time.
 const CHUNK: usize = 100;
 
-/// The object `n` of the platform's `kind`, as the item that `of` makes it.
+/// The object `n` of the platform's `kind`, as the item that `of` makes it, read in the organization
+/// of the request.
 async fn get<S, So, V>(
     st: &AppState,
+    authorized: &Authorized,
     kind: &Kind,
     n: &str,
     of: impl Fn(Object<S, So>) -> Option<V>,
@@ -37,17 +41,19 @@ where
     V: Shown,
 {
     let n = name(kind.path, n)?;
+    authorized.there()?;
     let found = kind.get(st, &Scope::Platform, &n).await?;
     let none = || ApiError::NotFound(kind.full_name(&Scope::Platform, &n));
     of(found.0).map(Show).ok_or_else(none)
 }
 
-/// One page of the platform's `kind`, each as the item that `of` makes it. It reads on over what is
-/// no item, so a page is full unless it is the last, and its token, the name of its last item, is
-/// there only when another item follows. How much it reads is so bounded only by how many of the
-/// kind the operator made; it holds one chunk of them at a time.
+/// One page of the platform's `kind`, each as [`get`] answers it. It reads on over what is no item,
+/// so a page is full unless it is the last, and its token, the name of its last item, is there only
+/// when another item follows. How much it reads is so bounded only by how many of the kind the
+/// operator made; it holds one chunk of them at a time.
 async fn list<S, So, V>(
     st: &AppState,
+    authorized: &Authorized,
     kind: &Kind,
     q: Params<ListQuery>,
     of: impl Fn(Object<S, So>) -> Option<V>,
@@ -58,6 +64,7 @@ where
     V: Shown,
 {
     let q = query(q)?;
+    authorized.there()?;
     let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let prefix = kind.prefix(&Scope::Platform)?;
     let key_of = |token: &str| kind.key(&Scope::Platform, &name("page_token", token)?);
@@ -90,44 +97,57 @@ where
 
 pub async fn list_images(
     State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
 ) -> Result<Show<ListResponse<CatalogImage>>, ApiError> {
-    list(&st, &IMAGES, q, CatalogImage::of).await
+    list(&st, &authorized, &IMAGES, q, CatalogImage::of).await
 }
 
 pub async fn get_image(
     State(st): State<AppState>,
-    Path(image): Path<String>,
+    Extension(authorized): Extension<Authorized>,
+    Path((_, image)): Path<(String, String)>,
 ) -> Result<Show<CatalogImage>, ApiError> {
-    get(&st, &IMAGES, &image, CatalogImage::of).await
+    get(&st, &authorized, &IMAGES, &image, CatalogImage::of).await
 }
 
 pub async fn list_volume_types(
     State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
 ) -> Result<Show<ListResponse<CatalogVolumeType>>, ApiError> {
-    list(&st, &TYPES, q, CatalogVolumeType::of).await
+    list(&st, &authorized, &TYPES, q, CatalogVolumeType::of).await
 }
 
 pub async fn get_volume_type(
     State(st): State<AppState>,
-    Path(t): Path<String>,
+    Extension(authorized): Extension<Authorized>,
+    Path((_, t)): Path<(String, String)>,
 ) -> Result<Show<CatalogVolumeType>, ApiError> {
-    get(&st, &TYPES, &t, CatalogVolumeType::of).await
+    get(&st, &authorized, &TYPES, &t, CatalogVolumeType::of).await
 }
 
 pub async fn list_networks(
     State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
 ) -> Result<Show<ListResponse<CatalogNetwork>>, ApiError> {
-    list(&st, &PROVIDER_NETWORKS, q, CatalogNetwork::of).await
+    list(&st, &authorized, &PROVIDER_NETWORKS, q, CatalogNetwork::of).await
 }
 
 pub async fn get_network(
     State(st): State<AppState>,
-    Path(network): Path<String>,
+    Extension(authorized): Extension<Authorized>,
+    Path((_, network)): Path<(String, String)>,
 ) -> Result<Show<CatalogNetwork>, ApiError> {
-    get(&st, &PROVIDER_NETWORKS, &network, CatalogNetwork::of).await
+    get(
+        &st,
+        &authorized,
+        &PROVIDER_NETWORKS,
+        &network,
+        CatalogNetwork::of,
+    )
+    .await
 }
 
 #[cfg(all(test, feature = "test-util"))]

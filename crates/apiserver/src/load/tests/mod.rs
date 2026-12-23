@@ -295,6 +295,81 @@ async fn the_stored_roles_decide() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The catalog is read in an organization (owner's decision Q718 b): with any role on it, and by the
+/// administrator's key. A role on a project of it, on another organization or on the platform is
+/// not enough, and that refusal is the same whether the organization is there or not. While it is
+/// being deleted it is read as before; once it is gone, or when it never was, the key is told so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalog_is_read_with_a_role_on_the_organization() {
+    use StatusCode as S;
+    let e = Env::new().await;
+    testing::write_project(&e.store, "other", "web").await;
+    let mut fast = torngat_api::view::samples::volume_type();
+    fast.metadata.name = Name::new("fast").unwrap();
+    fast.metadata.delete_time = None;
+    e.put("platform/volumetypes/fast", json!(fast)).await;
+    let roles = ["viewer", "editor", "admin", "auditor"];
+    for role in roles {
+        e.grant(&org(), role, role).await;
+    }
+    e.grant(&web(), "admin", "pat").await;
+    e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    let refused = [e.user("pat"), e.user("nobody"), As::operator("olga")];
+    let state = state_key(&org()).unwrap();
+    let kinds = [
+        ("images", S::OK),
+        ("volumeTypes", S::OK),
+        ("networks", S::OK),
+        ("images/none", S::NOT_FOUND),
+        ("volumeTypes/fast", S::OK),
+        ("networks/none", S::NOT_FOUND),
+    ];
+    let ask = async |who: As, org: &str, of: &str| {
+        let uri = format!("/v1/orgs/{org}/catalog/{of}");
+        let (status, _, body) = e.call(who, "GET", &uri, json!(null)).await;
+        (status, body.replace(&format!("orgs/{org}"), "orgs/ORG"))
+    };
+    let key = async |org: &str, of: &str| {
+        let uri = format!("/v1/orgs/{org}/catalog/{of}");
+        e.call(Roles::default(), "GET", &uri, json!(null)).await
+    };
+    let of_state = |state| StateKey { uid: e.acme, state };
+    let at = time::OffsetDateTime::UNIX_EPOCH;
+    for being_deleted in [false, true] {
+        if being_deleted {
+            let deleting = of_state(torngat_api::tenancy::State::Deleting(at));
+            e.put_raw(state.as_str(), deleting.encode().unwrap()).await;
+        }
+        for (of, want) in kinds {
+            for role in roles {
+                let (status, body) = ask(e.user(role), "acme", of).await;
+                assert_eq!(status, want, "{role} {of}, {being_deleted}: {body}");
+                // Its own, and not another one's.
+                let (status, body) = ask(e.user(role), "other", of).await;
+                assert_eq!(status, S::FORBIDDEN, "{role} {of}: {body}");
+            }
+            let (status, _, body) = key("acme", of).await;
+            assert_eq!(status, want, "the key, {of}, {being_deleted}: {body}");
+            for who in &refused {
+                let there = ask(who.clone(), "acme", of).await;
+                assert_eq!(there.0, S::FORBIDDEN, "{} {of}: {}", who.0.id, there.1);
+                assert_eq!(there, ask(who.clone(), "none", of).await, "{of}");
+            }
+        }
+    }
+    let gone = of_state(torngat_api::tenancy::State::Gone(at));
+    e.put_raw(state.as_str(), gone.encode().unwrap()).await;
+    for (of, _) in kinds {
+        for org in ["acme", "none"] {
+            let (status, _, body) = key(org, of).await;
+            assert_eq!(status, S::NOT_FOUND, "{org} {of}: {body}");
+            assert!(body.contains(&format!("orgs/{org}")), "{of}: {body}");
+        }
+        assert_eq!(ask(e.user("viewer"), "acme", of).await.0, S::FORBIDDEN);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// Who deletes a project: an administrator of it; an organization: the platform's. The caller is
 /// decided on once, so a delete that ends its caller's own role still clears what is left. Sent
 /// again it needs the right again: a role on the project went with it, one on its organization did

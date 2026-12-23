@@ -22,20 +22,20 @@ pub(crate) struct One {
     /// Print this one whole, instead of the list
     #[arg(value_parser = parse_name)]
     name: Option<Name>,
+    /// An organization you have a role in: the catalog is the same in each
+    #[arg(long, value_parser = parse_name)]
+    org: Name,
 }
 
 pub(crate) async fn catalog(c: &Client, cli: &Cli, cmd: &CatalogCmd) -> Result<(), String> {
-    let (path, one, columns) = match cmd {
-        CatalogCmd::Images(one) => ("/v1/catalog/images", one, &output::CATALOG_IMAGES),
-        CatalogCmd::VolumeTypes(one) => (
-            "/v1/catalog/volumeTypes",
-            one,
-            &output::CATALOG_VOLUME_TYPES,
-        ),
-        CatalogCmd::Networks(one) => ("/v1/catalog/networks", one, &output::CATALOG_NETWORKS),
+    let (kind, one, columns) = match cmd {
+        CatalogCmd::Images(one) => ("images", one, &output::CATALOG_IMAGES),
+        CatalogCmd::VolumeTypes(one) => ("volumeTypes", one, &output::CATALOG_VOLUME_TYPES),
+        CatalogCmd::Networks(one) => ("networks", one, &output::CATALOG_NETWORKS),
     };
+    let path = format!("/v1/orgs/{}/catalog/{kind}", one.org);
     let Some(name) = &one.name else {
-        return show_list(c, cli, path, columns).await;
+        return show_list(c, cli, &path, columns).await;
     };
     let found = c.request("GET", &format!("{path}/{name}"), None).await?;
     print_json(&parse(&found)?);

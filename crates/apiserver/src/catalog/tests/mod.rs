@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
-
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
@@ -12,16 +10,14 @@ use torngat_api::image::ImagePhase;
 use torngat_api::view::samples;
 use torngat_store::Precondition;
 use tower::ServiceExt as _;
-use uuid::Uuid;
 
 use super::*;
-use crate::load::tests::As;
 use crate::testing;
 
 const PATHS: [&str; 3] = [
-    "/v1/catalog/images",
-    "/v1/catalog/volumeTypes",
-    "/v1/catalog/networks",
+    "/v1/orgs/acme/catalog/images",
+    "/v1/orgs/acme/catalog/volumeTypes",
+    "/v1/orgs/acme/catalog/networks",
 ];
 /// Two chunks and more of each kind, one in five an item.
 const THERE: usize = 2 * CHUNK + 30;
@@ -70,7 +66,6 @@ async fn fill(st: &AppState, all: bool) {
     }
 }
 
-/// The answer to somebody of an organization who has no role.
 async fn call(app: &Router, uri: &str) -> (u16, Value) {
     let request = Request::builder()
         .uri(uri)
@@ -85,7 +80,7 @@ async fn call(app: &Router, uri: &str) -> (u16, Value) {
 
 /// What is no item leaves no trace: every page, by every size and from every token, is the one of a
 /// platform that has the items alone, and an object that is no item is answered as a name that
-/// nothing has. No role is needed.
+/// nothing has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_catalog_says_nothing_of_what_is_no_item() {
     let mut apps = Vec::new();
@@ -95,8 +90,8 @@ async fn the_catalog_says_nothing_of_what_is_no_item() {
         let store = testing::open_store(dir.path()).await;
         let st = testing::state(&store, dir.path());
         fill(&st, all).await;
-        let nobody = Arc::new(As::of(Uuid::from_u128(1), "ann"));
-        apps.push(crate::router_with(st, nobody));
+        testing::write_project(&store, "acme", "web").await;
+        apps.push(crate::router(st));
         open.push((store, dir));
     }
     let items: Vec<_> = (0..THERE).filter(|i| is_item(*i)).map(name_of).collect();

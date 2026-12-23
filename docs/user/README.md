@@ -61,13 +61,13 @@ read that. The text of a `status.message` or of an operation's error can still n
 
 ## What the platform offers
 
-The images, volume types and provider networks that your operator made for every project are in the catalog. It is the same
-for everyone, and needs no role:
+The images, volume types and provider networks that your operator made for every project are in the catalog. Read it in your
+organization, with any role on the organization itself (a role on a project only is not enough). It is the same in every one:
 
 ```
-GET /v1/catalog/images          GET /v1/catalog/images/{image}
-GET /v1/catalog/volumeTypes     GET /v1/catalog/volumeTypes/{type}
-GET /v1/catalog/networks        GET /v1/catalog/networks/{network}
+GET /v1/orgs/{org}/catalog/images          GET /v1/orgs/{org}/catalog/images/{image}
+GET /v1/orgs/{org}/catalog/volumeTypes     GET /v1/orgs/{org}/catalog/volumeTypes/{type}
+GET /v1/orgs/{org}/catalog/networks        GET /v1/orgs/{org}/catalog/networks/{network}
 ```
 
 - **Images** to make a boot disk from (`"image": {"name": "debian-13", "platform": true}`): `spec.description`, and
@@ -80,8 +80,8 @@ GET /v1/catalog/networks        GET /v1/catalog/networks/{network}
 - Each has its `metadata.name`, `uid` and `create_time`. An image that is not ready, a network that is not open to
   projects, and anything being deleted is not in the catalog: it answers `404 NOT_FOUND`.
 - Lists take `page_size` (100, at most 1000) and `page_token`: while an answer has a `next_page_token`, ask again with it.
-- With the [command-line client](../admin/cli.md#what-the-platform-offers): `torngat catalog images`,
-  `catalog volume-types`, `catalog networks`, and with a name, such as `catalog images debian-13`, that one whole.
+- With the [command-line client](../admin/cli.md#what-the-platform-offers): `torngat catalog images --org acme`,
+  `catalog volume-types`, `catalog networks`, and with a name, such as `catalog images debian-13 --org acme`, that one whole.
 
 ## Projects
 

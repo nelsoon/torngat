@@ -2071,8 +2071,7 @@ mod tests {
         }
 
         /// Every route that names a permission is refused when the evaluator denies it, and when
-        /// it cannot decide: never served. The version and the catalog, which name none, are answered
-        /// (`404` for one item: there is none).
+        /// it cannot decide: never served. The version, which names none, is answered.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_evaluator_error_refuses() {
             let e = env().await;
@@ -2082,13 +2081,7 @@ mod tests {
                     let uri = r.path.replace(['{', '}'], "");
                     let answer = send(&app, request(r.verb.method(), &uri, Body::empty())).await;
                     if r.access == Access::AnyCaller {
-                        let one = r.path.ends_with('}');
-                        let want = if one {
-                            StatusCode::NOT_FOUND
-                        } else {
-                            StatusCode::OK
-                        };
-                        assert_eq!(answer.0.status(), want, "{r:?}");
+                        assert_eq!(answer.0.status(), StatusCode::OK, "{r:?}");
                     } else {
                         assert_refused(evaluator, &answer, &format!("{r:?}"));
                     }

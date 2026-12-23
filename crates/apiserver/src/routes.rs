@@ -119,8 +119,7 @@ pub enum Credential {
 /// A side of the API: whose routes they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// The customers': an organization, and what is in it; and the catalog, what the platform has for
-    /// all of them.
+    /// The customers': an organization, and what is in it.
     Tenant,
     /// The operators': the platform (`/v1/platform/...`).
     Platform,
@@ -137,10 +136,7 @@ pub fn sides_of(path: &str) -> &'static [Side] {
         &[Side::Tenant, Side::Platform]
     } else if path.starts_with("/v1/platform/") {
         &[Side::Platform]
-    } else if one_or_below("/v1/orgs/{org}")
-        || path.starts_with("/v1/catalog/")
-        || path == "/v1/operations/{id}"
-    {
+    } else if one_or_below("/v1/orgs/{org}") || path == "/v1/operations/{id}" {
         // An operation is of a project, which its path does not say until R3-4b.
         &[Side::Tenant]
     } else {
@@ -1377,44 +1373,44 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        "/v1/catalog/images",
+        "/v1/orgs/{org}/catalog/images",
         Reads,
-        Access::AnyCaller,
+        organization(TenancyOrganizationsGet),
         catalog::list_images,
     )
     .add(
         Get,
-        "/v1/catalog/images/{image}",
+        "/v1/orgs/{org}/catalog/images/{image}",
         Reads,
-        Access::AnyCaller,
+        organization(TenancyOrganizationsGet),
         catalog::get_image,
     )
     .add(
         Get,
-        "/v1/catalog/volumeTypes",
+        "/v1/orgs/{org}/catalog/volumeTypes",
         Reads,
-        Access::AnyCaller,
+        organization(TenancyOrganizationsGet),
         catalog::list_volume_types,
     )
     .add(
         Get,
-        "/v1/catalog/volumeTypes/{type}",
+        "/v1/orgs/{org}/catalog/volumeTypes/{type}",
         Reads,
-        Access::AnyCaller,
+        organization(TenancyOrganizationsGet),
         catalog::get_volume_type,
     )
     .add(
         Get,
-        "/v1/catalog/networks",
+        "/v1/orgs/{org}/catalog/networks",
         Reads,
-        Access::AnyCaller,
+        organization(TenancyOrganizationsGet),
         catalog::list_networks,
     )
     .add(
         Get,
-        "/v1/catalog/networks/{network}",
+        "/v1/orgs/{org}/catalog/networks/{network}",
         Reads,
-        Access::AnyCaller,
+        organization(TenancyOrganizationsGet),
         catalog::get_network,
     );
     (r.router, Table(r.table))
@@ -1611,18 +1607,6 @@ mod tests {
         }
     }
 
-    /// The routes that ask for no permission, in the table's order: the version, and the catalog,
-    /// which is the same for every caller (owner's decision Q571 a).
-    const ANY_CALLER: [&str; 7] = [
-        "/v1/version",
-        "/v1/catalog/images",
-        "/v1/catalog/images/{image}",
-        "/v1/catalog/volumeTypes",
-        "/v1/catalog/volumeTypes/{type}",
-        "/v1/catalog/networks",
-        "/v1/catalog/networks/{network}",
-    ];
-
     /// N1 (#554): every route says what it asks of its caller. The routes that ask for no
     /// permission are named here, one by one. The scope each other one declares is the one its path
     /// is under, its path has the parameters that scope is read from, and the custom methods of a
@@ -1655,8 +1639,10 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/projects"
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
+                || r.path.starts_with("/v1/orgs/{org}/catalog/")
             {
-                // The organization itself, the collection of its projects, its identity providers.
+                // The organization itself, the collection of its projects, its identity providers,
+                // the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -1682,7 +1668,7 @@ mod tests {
             assert_eq!(needs.of(&[]).is_none(), want != Scope::Platform, "{r:?}");
             assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
-        assert_eq!(any_caller, ANY_CALLER.map(|path| (Verb::Get, path)));
+        assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
         // its own.
         let after_the_body = [
@@ -1696,7 +1682,7 @@ mod tests {
         assert_eq!(used, all, "a permission that no route needs");
     }
 
-    /// #571: every route is on one side, the version alone on both, the catalog on the customers', and the side is the one of what
+    /// #571: every route is on one side, the version alone on both, and the side is the one of what
     /// the route asks: the operators' routes are asked on the platform, with a permission of the
     /// platform; the customers' on an organization or what is in it, with none of the platform's.
     #[test]
@@ -1712,7 +1698,6 @@ mod tests {
         };
         for r in table().routes() {
             let want: &[Side] = match r.access {
-                Access::AnyCaller if ANY_CALLER[1..].contains(&r.path) => &[Side::Tenant],
                 Access::AnyCaller => {
                     assert_eq!(r.path, "/v1/version", "both sides serve {r:?}");
                     &[Side::Tenant, Side::Platform]
@@ -1756,8 +1741,7 @@ mod tests {
             "/v1/operations",
             "/v1/operations/{id}/x",
             "/v1/version/x",
-            "/v1/catalog",
-            "/v1/catalogs/x",
+            "/v1/catalog/images",
             "/v2/orgs/{org}",
             "/",
         ] {
@@ -1771,14 +1755,14 @@ mod tests {
     #[test]
     fn the_paths_of_each_side_known_answer() {
         const TENANT: &str = "\
-/v1/catalog/images
-/v1/catalog/images/{image}
-/v1/catalog/networks
-/v1/catalog/networks/{network}
-/v1/catalog/volumeTypes
-/v1/catalog/volumeTypes/{type}
 /v1/operations/{id}
 /v1/orgs/{org}
+/v1/orgs/{org}/catalog/images
+/v1/orgs/{org}/catalog/images/{image}
+/v1/orgs/{org}/catalog/networks
+/v1/orgs/{org}/catalog/networks/{network}
+/v1/orgs/{org}/catalog/volumeTypes
+/v1/orgs/{org}/catalog/volumeTypes/{type}
 /v1/orgs/{org}/identityProviders
 /v1/orgs/{org}/identityProviders/{provider}
 /v1/orgs/{org}/projects
@@ -1992,12 +1976,6 @@ GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
 DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 GET /v1/version any-caller
-GET /v1/catalog/images any-caller
-GET /v1/catalog/images/{image} any-caller
-GET /v1/catalog/volumeTypes any-caller
-GET /v1/catalog/volumeTypes/{type} any-caller
-GET /v1/catalog/networks any-caller
-GET /v1/catalog/networks/{network} any-caller
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
 GET /v1/platform/nodes/{node} platform.nodes.get
@@ -2067,6 +2045,12 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
 GET /v1/platform/placement/instances platform.placement.list
 GET /v1/platform/placement/volumes platform.placement.list
 GET /v1/platform/placement/images platform.placement.list
+GET /v1/orgs/{org}/catalog/images tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/images/{image} tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/volumeTypes tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/volumeTypes/{type} tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/networks tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
 ";
         let mut found = Vec::new();
         for r in table().routes() {
@@ -2235,12 +2219,6 @@ GET /v1/orgs/{org}/projects/{project}/networks/{network}: viewer, editor, admin
 PATCH /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
 DELETE /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
 GET /v1/version: any authenticated caller
-GET /v1/catalog/images: any authenticated caller
-GET /v1/catalog/images/{image}: any authenticated caller
-GET /v1/catalog/volumeTypes: any authenticated caller
-GET /v1/catalog/volumeTypes/{type}: any authenticated caller
-GET /v1/catalog/networks: any authenticated caller
-GET /v1/catalog/networks/{network}: any authenticated caller
 GET /v1/operations/{id}: the administrator's key only
 GET /v1/platform/nodes: platform.viewer, platform.admin
 GET /v1/platform/nodes/{node}: platform.viewer, platform.admin
@@ -2310,6 +2288,12 @@ POST /v1/platform/images/{image}/upload:finish: platform.admin
 GET /v1/platform/placement/instances: platform.admin
 GET /v1/platform/placement/volumes: platform.admin
 GET /v1/platform/placement/images: platform.admin
+GET /v1/orgs/{org}/catalog/images: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/images/{image}: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/volumeTypes: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/volumeTypes/{type}: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/networks: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/networks/{network}: viewer, editor, admin, auditor
 ";
         let mut found = Vec::new();
         for r in table().routes() {

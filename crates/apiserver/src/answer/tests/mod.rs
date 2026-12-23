@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::Answer;
 use crate::load::tests::As;
-use crate::routes::{Access, Route, Verb, table};
+use crate::routes::{Route, Verb, table};
 use crate::{AppState, Consoles, Listener, testing};
 
 const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
@@ -458,13 +458,13 @@ fn row(route: &Route) -> Option<Row> {
         )
     };
     match route.path {
-        "/v1/catalog/images" | "/v1/catalog/images/{image}" => {
+        "/v1/orgs/{org}/catalog/images" | "/v1/orgs/{org}/catalog/images/{image}" => {
             return Some(item(samples::CATALOG_IMAGE_SHOWN).of(&whole.platform_images));
         }
-        "/v1/catalog/volumeTypes" | "/v1/catalog/volumeTypes/{type}" => {
+        "/v1/orgs/{org}/catalog/volumeTypes" | "/v1/orgs/{org}/catalog/volumeTypes/{type}" => {
             return Some(item(samples::CATALOG_VOLUME_TYPE_SHOWN).of(&whole.volume_types));
         }
-        "/v1/catalog/networks" | "/v1/catalog/networks/{network}" => {
+        "/v1/orgs/{org}/catalog/networks" | "/v1/orgs/{org}/catalog/networks/{network}" => {
             return Some(item(samples::CATALOG_NETWORK_SHOWN).of(&whole.provider_networks));
         }
         _ => {}
@@ -697,16 +697,9 @@ async fn no_tenant_route_shows_an_operator_field() {
 
         // The refusals every route has: no permission, a bad parameter, too many at once, and
         // nothing there.
-        let stranger = e.send(route, &at, &ask, true).await;
-        if route.access == Access::AnyCaller {
-            // The catalog: the same for one who has no role.
-            let known = e.send(route, &at, &ask, false).await;
-            assert_eq!((stranger.0, stranger.2), (200, known.2), "{what}");
-        } else {
-            let v = is_refused(&what, 403, stranger);
-            let lacks = &v["error"]["details"][0];
-            assert!(lacks["permission"].is_string(), "{what}: {v}");
-        }
+        let v = is_refused(&what, 403, e.send(route, &at, &ask, true).await);
+        let lacks = &v["error"]["details"][0];
+        assert!(lacks["permission"].is_string(), "{what}: {v}");
         let held = testing::hold_places(&e.st.places, Listener::Network, testing::admin_key().1);
         let v = is_refused(&what, 429, e.send(route, &at, &ask, false).await);
         let why = &v["error"]["details"][0]["reason"];
@@ -716,15 +709,12 @@ async fn no_tenant_route_shows_an_operator_field() {
         is_refused(&what, 400, e.send(route, &at, &ask, false).await);
         ask.query = query;
         let mut params = route.path.split(['/', ':']).filter(|s| s.starts_with('{'));
+        let last = params.rfind(|p| *p != "{part}").unwrap();
+        let mut elsewhere = names.clone();
         let nil = Uuid::nil().to_string();
-        if let Some(last) = params.rfind(|p| *p != "{part}") {
-            let mut elsewhere = names.clone();
-            elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
-            let nowhere = uri(route.path, &elsewhere);
-            is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
-        } else {
-            assert_eq!(route.access, Access::AnyCaller, "{what}: in nothing");
-        }
+        elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
+        let nowhere = uri(route.path, &elsewhere);
+        is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
 
         // What it answers, page by page.
         let first = ask.query.clone();
