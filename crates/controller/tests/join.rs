@@ -1033,7 +1033,10 @@ async fn register_never_makes_a_node_record() {
 async fn delete_node(e: &Env, node: &str) -> axum::http::StatusCode {
     use tower::ServiceExt;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(torngat_apiserver::testing::state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(torngat_apiserver::testing::state(
+        &e.store,
+        dir.path(),
+    ));
     let req = axum::http::Request::builder()
         .method("DELETE")
         .uri(format!("/v1/platform/nodes/{node}"))

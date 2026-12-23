@@ -117,7 +117,7 @@ async fn env() -> Env {
     tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
     torngat_apiserver::testing::write_admin_key(&store).await;
     torngat_apiserver::testing::write_project(&store, "acme", "web").await;
-    let api = torngat_apiserver::router(AppState {
+    let api = torngat_apiserver::testing::both_sides(AppState {
         seam: torngat_seam::Seam::serving(store.clone(), None),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
         ca_hash: pki.ca.hash(),

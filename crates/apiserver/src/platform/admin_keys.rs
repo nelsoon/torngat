@@ -166,7 +166,7 @@ mod tests {
     async fn a_key_removed_in_flight_changes_nothing() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let (keys, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
         let gone = Principal::AdminKey {
             name: name("test"),
@@ -254,7 +254,7 @@ mod tests {
     async fn a_key_replaced_under_its_name_in_flight_changes_nothing() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let by = crate::testing::principal();
         let replaced = AdminKeys::new(vec![key("test", 9), key("spare", 3)])
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -293,7 +293,7 @@ mod tests {
     async fn a_change_of_a_stale_list_is_aborted() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let (keys, stale) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
         let other = keys
             .with(key("other", 2))

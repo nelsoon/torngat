@@ -11,8 +11,9 @@
 //! A starting judgement, not the result of a load run: S2-7 sets the values from its runs, with
 //! the classes of calls and the write rate, which are not here. The constants below without a
 //! caller's name are the serving caller's ([`SERVING`]); the scheduling caller's differ in its
-//! calls in flight and its watches ([`SCHEDULING`], S2-5d-3). The connections, the full
-//! readings, the backups and the watch's queues are the same for both.
+//! calls in flight and its watches ([`SCHEDULING`], S2-5d-3), and each side of the API has a set
+//! of its own ([`TENANT`], [`PLATFORM`], #571). The connections and the watch's queues are the
+//! same for all.
 
 use std::time::Duration;
 
@@ -101,7 +102,14 @@ pub const SCHEDULING_CALLS_IN_FLIGHT: usize = PLACE_WINDOW + COMPLETE_WINDOW + 6
 /// prefixes, and a view is built again (a new watch) before the last one's is dropped.
 pub const SCHEDULING_WATCHES: usize = 8;
 
+/// The operators' API's calls in flight on one connection (#571): few people and their scripts.
+pub const PLATFORM_CALLS_IN_FLIGHT: usize = 256;
+
+/// The operators' API's full readings in flight on its socket (#571), its backup among them.
+pub const PLATFORM_FULL_READINGS: usize = 2;
+
 /// The bounds of one caller's connections, which its server refuses past and its client queues at.
+/// Zero: of a call that is not on the caller's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     /// Calls in flight on one connection, the streams aside.
@@ -112,6 +120,10 @@ pub struct Bounds {
     pub views: usize,
     /// Full readings in flight on one socket.
     pub full_readings: usize,
+    /// Backups in flight on one socket.
+    pub backups: usize,
+    /// `Project.End`s running on one socket.
+    pub project_ends: usize,
 }
 
 /// The serving caller's: [`CALLS_IN_FLIGHT`], [`WATCHES`], [`VIEWS`], [`FULL_READINGS`].
@@ -120,6 +132,24 @@ pub const SERVING: Bounds = Bounds {
     watches: WATCHES,
     views: VIEWS,
     full_readings: FULL_READINGS,
+    backups: BACKUPS,
+    project_ends: PROJECT_ENDS,
+};
+
+/// The customers' API's (#571): the serving caller's, on a socket of its own, so that its requests
+/// take no place of another side's; no backup.
+pub const TENANT: Bounds = Bounds {
+    backups: 0,
+    ..SERVING
+};
+
+/// The operators' API's (#571): [`PLATFORM_CALLS_IN_FLIGHT`], [`PLATFORM_FULL_READINGS`]; no
+/// `Project.End`.
+pub const PLATFORM: Bounds = Bounds {
+    calls_in_flight: PLATFORM_CALLS_IN_FLIGHT,
+    full_readings: PLATFORM_FULL_READINGS,
+    project_ends: 0,
+    ..SERVING
 };
 
 /// The scheduling caller's: [`SCHEDULING_CALLS_IN_FLIGHT`], [`SCHEDULING_WATCHES`], [`VIEWS`],
@@ -129,6 +159,8 @@ pub const SCHEDULING: Bounds = Bounds {
     watches: SCHEDULING_WATCHES,
     views: VIEWS,
     full_readings: FULL_READINGS,
+    backups: 0,
+    project_ends: 0,
 };
 
 impl Bounds {
@@ -137,6 +169,8 @@ impl Bounds {
         match caller {
             Caller::Serving => SERVING,
             Caller::Scheduling => SCHEDULING,
+            Caller::Tenant => TENANT,
+            Caller::Platform => PLATFORM,
         }
     }
 

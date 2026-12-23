@@ -246,7 +246,7 @@ async fn several_passes() {
 async fn a_joined_node_has_no_role_until_an_administrator_gives_compute() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let runtime = FakeRuntime::default();
     join_and_run(&e, "n2", runtime.clone()).await;
     assert!(stored(&e, "n2").await.spec.roles.is_empty());
@@ -299,7 +299,7 @@ async fn a_joined_node_has_no_role_until_an_administrator_gives_compute() {
 async fn register_cannot_carry_or_keep_roles() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = join_and_run(&e, "n2", FakeRuntime::default()).await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
     // Whether it is refused or its extra fields ignored, the node still has no role.
@@ -369,7 +369,7 @@ async fn a_new_node_runs_its_guest_paths_once_it_is_told_compute() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     let first = start(&cfg, None::<FakeRuntime>);
     e.wait_active("n2").await;
@@ -404,7 +404,7 @@ async fn roles_without_compute_stop_no_instance() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     let first = start(&cfg, None::<FakeRuntime>);
     e.wait_active("n2").await;
@@ -533,7 +533,7 @@ async fn a_node_whose_compute_is_being_removed_starts_no_instance() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     let first = start(&cfg, None::<FakeRuntime>);
     e.wait_active("n2").await;
@@ -617,7 +617,7 @@ async fn compute_given_back_starts_what_was_held() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     let first = start(&cfg, None::<FakeRuntime>);
     e.wait_active("n2").await;
@@ -1151,7 +1151,7 @@ async fn the_sweep_does_not_hold_the_session_s_loop() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     std::fs::write(
         data.path().join(torngat_agent::roles::ROLES_FILE),
@@ -1205,7 +1205,7 @@ async fn tables_that_cannot_be_emptied_keep_the_removal_in_progress() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     let first = start(&cfg, None::<FakeRuntime>);
     e.wait_active("n2").await;
@@ -1271,7 +1271,7 @@ async fn roles_that_arrive_during_a_start_restart_nothing_once_the_instance_runs
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     let first = start(&cfg, None::<FakeRuntime>);
     e.wait_active("n2").await;
@@ -1332,7 +1332,7 @@ async fn a_force_during_a_start_holds_the_next_start_and_the_swept() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     let first = start(&cfg, None::<FakeRuntime>);
     e.wait_active("n2").await;
@@ -1465,7 +1465,7 @@ async fn last_instance_gone_then(datapath: Recording, give_back: bool) -> Record
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     let first = start(&cfg, None::<FakeRuntime>);
     e.wait_active("n2").await;
@@ -1547,7 +1547,7 @@ async fn a_node_restarted_with_an_instance_starts_it_again_without_roles_kept() 
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     let first = start(&cfg, None::<FakeRuntime>);
     e.wait_active("n2").await;
@@ -1587,7 +1587,7 @@ async fn a_session_that_ends_for_its_roles_writes_no_ready_marker() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
     // Registered, and given `compute`, before its agent first runs.
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
@@ -1653,7 +1653,7 @@ async fn a_node_without_the_kind_is_sent_no_roles() {
     use torngat_proto::v1::Kind;
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     // No agent of its own: the test's streams would replace its stream, and it theirs.
     let cfg = joined(&e, "n2").await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
@@ -1690,7 +1690,7 @@ async fn a_joined_node_is_joining_until_its_first_registration() {
     use torngat_api::node::NodePhase;
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = joined(&e, "n2").await;
     let node = stored(&e, "n2").await;
     assert_eq!(node.status.phase, NodePhase::Joining);
@@ -1722,7 +1722,7 @@ async fn nothing_is_placed_on_a_joining_node() {
     use torngat_proto::v1::{HeartbeatRequest, HostTargetRequest};
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = joined(&e, "n2").await;
     assert_eq!(
         stored(&e, "n2").await.status.phase,
@@ -1756,7 +1756,7 @@ async fn nothing_is_placed_on_a_joining_node() {
 async fn an_agent_without_acceleration_reports_it_and_gets_no_instance() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = common::keeping(&e, joined(&e, "n2").await, "n2");
     let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -1830,7 +1830,7 @@ async fn set_new_nodes(api: &axum::Router, roles: Value) {
 async fn a_new_node_gets_the_roles_of_the_setup() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     set_new_nodes(&api, json!(["compute"])).await;
     let cfg = joined(&e, "n2").await;
     let node = stored(&e, "n2").await;
@@ -1853,7 +1853,7 @@ async fn a_new_node_gets_the_roles_of_the_setup() {
 async fn a_node_that_exists_is_never_given_roles_by_the_setup() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = joined(&e, "n2").await;
     assert!(stored(&e, "n2").await.spec.roles.is_empty());
     let first = start(&cfg, FakeRuntime::default());
@@ -1885,7 +1885,7 @@ async fn a_node_that_exists_is_never_given_roles_by_the_setup() {
 async fn an_operators_change_is_not_undone_by_the_setup() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     set_new_nodes(&api, json!(["compute"])).await;
     let cfg = joined(&e, "n2").await;
     assert_eq!(stored(&e, "n2").await.spec.roles, [Role::Compute].into());
@@ -1940,7 +1940,7 @@ async fn an_operators_change_is_not_undone_by_the_setup() {
 async fn a_role_given_at_the_join_opens_no_removal() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     set_new_nodes(&api, json!(["compute"])).await;
     let cfg = joined(&e, "n2").await;
     assert_eq!(stored(&e, "n2").await.spec.roles, [Role::Compute].into());
@@ -1992,7 +1992,7 @@ async fn is_registered(e: &Env, node: &str) -> bool {
 async fn a_node_registered_in_advance_joins_with_its_roles_and_labels() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     set_new_nodes(&api, json!(["storage"])).await;
     register_in_advance(&api, "n2", json!(["compute"]), json!({"rack": "r12"})).await;
     let text = e.token(Some("n2"), DAY, None).await;
@@ -2025,7 +2025,7 @@ async fn a_node_registered_in_advance_joins_with_its_roles_and_labels() {
 async fn a_registered_name_is_joined_only_with_a_token_bound_to_it() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     register_in_advance(&api, "n2", json!(["compute"]), json!({})).await;
     for bound in [None, Some("n3")] {
         let text = e.token(bound, DAY, None).await;
@@ -2055,7 +2055,7 @@ async fn a_registered_name_is_joined_only_with_a_token_bound_to_it() {
 async fn a_new_node_of_a_removed_nodes_name_inherits_no_registration() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     register_in_advance(&api, "n2", json!(["compute"]), json!({"rack": "r12"})).await;
     let text = e.token(Some("n2"), DAY, None).await;
     joined_with(&e, "n2", &text).await.unwrap();
@@ -2081,7 +2081,7 @@ async fn a_new_node_of_a_removed_nodes_name_inherits_no_registration() {
 async fn a_report_cannot_set_labels() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = join_and_run(&e, "n2", FakeRuntime::default()).await;
     let body = Some(json!({"labels": {"rack": "r1"}}));
     let (s, v) = call(&api, "PATCH", "/v1/platform/nodes/n2", body).await;
@@ -2113,7 +2113,7 @@ async fn a_report_cannot_set_labels() {
 async fn a_node_report_cannot_change_a_placement() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = join_and_run(&e, "n2", FakeRuntime::default()).await;
     let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
     assert_eq!(s, StatusCode::OK, "{v}");

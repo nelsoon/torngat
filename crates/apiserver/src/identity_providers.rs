@@ -1026,7 +1026,7 @@ mod race_tests {
     async fn a_provider_is_written_only_in_the_organization_the_request_saw() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
         let by = crate::testing::principal();
         let spec = |disabled: bool| {
             json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"],
@@ -1106,7 +1106,7 @@ mod race_tests {
     async fn a_delete_is_of_what_it_read() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
         let by = crate::testing::principal();
         crate::testing::write_project(&store, "acme", "web").await;
         let p = idp("acme");

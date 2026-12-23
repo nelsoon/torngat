@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::Name;
 use torngat_api::node::{Node, NodePhase, Placement, Role};
-use torngat_apiserver::{router, testing};
+use torngat_apiserver::testing;
 use torngat_members::removal::{self, Removal};
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
@@ -30,7 +30,7 @@ struct Env {
 async fn env() -> Env {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
-    let app = router(testing::state(&store, dir.path()));
+    let app = testing::both_sides(testing::state(&store, dir.path()));
     Env {
         app,
         store,

@@ -91,6 +91,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use torngat_seam::Caller;
+
 /// The program that makes a call once the controller is split (docs/ARCHITECTURE.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
@@ -2940,6 +2942,126 @@ fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
     assert!(!torngat_seam::SERVING_READS.holds_prefix("platform/raft"));
     assert!(!torngat_seam::SERVING_WRITES.holds_prefix("platform/nodeidentities"));
 }
+
+/// The sides of the API (#571) that run the functions of each file of the API which reaches the
+/// store: the operators' alone in their directory, both in what is shared, else the customers'. A new
+/// file is the customers', the narrower lists.
+fn api_sides(file: &str) -> &'static [Caller] {
+    const SHARED: [&str; 5] = [
+        "admin_keys.rs",
+        "auth.rs",
+        "crud.rs",
+        "images.rs",
+        "load.rs",
+    ];
+    match file.strip_prefix("crates/apiserver/src/") {
+        None => &[],
+        Some(f) if f.starts_with("platform/") => &[Caller::Platform],
+        Some(f) if SHARED.contains(&f) => &[Caller::Tenant, Caller::Platform],
+        Some(_) => &[Caller::Tenant],
+    }
+}
+
+/// What each side of the API touches, as the scan finds it, is on its caller's lists (#571), but
+/// what [`API_OFF_LIST`] says why. The scan
+/// tells keys apart by keyspace alone where a list goes by `orgs`: that a request stays there is
+/// proven by the API's tests, each side's on its caller's handle (`testing::both_sides`).
+#[test]
+fn the_api_s_sides_keys_are_on_their_callers_lists() {
+    // `compute` is on a list that holds any part of it.
+    let on = |list: &torngat_seam::List, family: &str| {
+        let f = family.trim_end_matches('/');
+        list.holds_prefix(f)
+            || (!f.contains('/') && list.allowed.iter().any(|a| a.starts_with(&format!("{f}/"))))
+    };
+    let mut off = BTreeSet::new();
+    let mut seen = [0, 0];
+    for ((f, g), s) in &SCAN.sites {
+        for caller in api_sides(f) {
+            seen[usize::from(*caller == Caller::Platform)] += 1;
+            for family in &s.families {
+                let written = s.writes
+                    && !CONDITION_ONLY.contains(&(f.as_str(), g.as_str(), family.as_str()));
+                let held = on(caller.reads(), family)
+                    && (!written
+                        || on(caller.writes(), family)
+                        || on(caller.deletes_only(), family));
+                if !held {
+                    off.insert((
+                        f.as_str(),
+                        g.as_str(),
+                        format!("{caller:?}"),
+                        family.as_str(),
+                    ));
+                }
+            }
+        }
+    }
+    let known = API_OFF_LIST
+        .iter()
+        .map(|(f, g, c, k, _)| (*f, *g, (*c).to_owned(), *k));
+    assert_eq!(
+        off,
+        known.collect(),
+        "off its side's list, or listed and gone"
+    );
+    assert!(seen.iter().all(|n| *n > 10), "{seen:?}");
+}
+
+/// The keys that a function names and its side's caller may not touch so: (file, function, caller,
+/// family, why). `Caller::Platform` here: named in a function that writes, and only read.
+const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "crates/apiserver/src/crud.rs",
+        "create_on_node_from",
+        "Tenant",
+        "platform/nodes",
+        "of the operators' creates only (a pool, a host network)",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "node_uid",
+        "Tenant",
+        "platform/nodes",
+        "an instance's console and console output: refused on the customers' handle until the \
+         node-facing side makes this check (#571)",
+    ),
+    (
+        "crates/apiserver/src/images.rs",
+        "delete",
+        "Platform",
+        "storage",
+        "read only: the boot disks an image fills",
+    ),
+    (
+        "crates/apiserver/src/load.rs",
+        "new",
+        "Tenant",
+        "iam/platform",
+        "of a decision on the platform, which no customers' route asks",
+    ),
+    (
+        "crates/apiserver/src/platform/pools.rs",
+        "delete_pool",
+        "Platform",
+        "storage",
+        "read only: the volumes on the pool",
+    ),
+    (
+        "crates/apiserver/src/routes.rs",
+        "all",
+        "Tenant",
+        "platform/hostnetworks",
+        "the table of every route: a side's router has its own only",
+    ),
+    (
+        "crates/apiserver/src/routes.rs",
+        "all",
+        "Tenant",
+        "platform/storagepools",
+        "the table of every route: a side's router has its own only",
+    ),
+];
 
 /// S2-2 (owner's decision Q331 a): every use of `Seam::unbuilt_operation` is listed in
 /// [`UNBUILT`] with the operation it hands the store to and the pull request that builds that

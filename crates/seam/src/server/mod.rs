@@ -11,7 +11,8 @@
 //! away (owner's decision Q413 a): a write or an operation runs to its end and holds its place
 //! until then; a read stops.
 //!
-//! A server serves one caller, the one of the handle it is given: the serving program's or, since
+//! A server serves one caller, the one of the handle it is given: the serving program's, a side's
+//! of the API (#571: [`TENANT_CALLS`], [`PLATFORM_CALLS`]; no socket is theirs yet) or, since
 //! S2-5d-3, the scheduling program's, with its own list of calls ([`SCHEDULING_CALLS`]: the store's
 //! shared calls and its four of its own) and its own bounds ([`crate::bounds::Bounds::of`]). The
 //! fence of its barriers and pinned writes is the handle's, as every rule.
@@ -70,7 +71,7 @@ macro_rules! operations {
     ($($c:literal),* $(,)?) => { &[$(concat!("/torngat.seam.v1.Operations/", $c)),*] };
 }
 
-/// The calls of the `Store` service both callers may make.
+/// The calls of the `Store` service every caller may make.
 const SHARED_CALLS: &[&str] = store_calls![
     "Describe",
     "Get",
@@ -90,7 +91,7 @@ const SHARED_CALLS: &[&str] = store_calls![
 /// and its state.
 pub const SERVING_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
-    store_calls!["LocalGet", "ApplyReadIndex", "ReadBehindLeader", "ReadSet"],
+    API_CALLS,
     operations![
         "VolumeDestroyKey",
         "NodeRenewalToken",
@@ -121,6 +122,40 @@ pub const SERVING_CALLS: &[&[&str]] = &[
     ],
 ];
 
+/// The calls of the `Store` service a side of the API makes beside the shared ones (#571).
+const API_CALLS: &[&str] =
+    store_calls!["LocalGet", "ApplyReadIndex", "ReadBehindLeader", "ReadSet"];
+
+/// The calls the customers' API may make (#571): of the operations its own server certificate and
+/// one other. An operation may be here only if it takes no evidence that the controller program
+/// does not read again itself, uses no key, signs nothing and answers no secret.
+pub const TENANT_CALLS: &[&[&str]] = &[
+    SHARED_CALLS,
+    API_CALLS,
+    operations!["ServerCertificate", "ProjectEnd"],
+];
+
+/// The calls the operators' API may make (#571): the administrator's operations and its own server
+/// certificate; none that a node's request asks (a join, a renewal, a volume's key).
+pub const PLATFORM_CALLS: &[&[&str]] = &[
+    SHARED_CALLS,
+    API_CALLS,
+    operations![
+        "ServerCertificate",
+        "NodeRenewalToken",
+        "NodeRemove",
+        "BackupMake",
+        "MembersCreate",
+        "MembersMarkRemoving",
+        "MembersRenew",
+        "MembersSetAddress",
+        "MembersMakeController",
+        "MembersEndWait",
+        "AdminKeysReplace",
+        "LevelHold",
+    ],
+];
+
 /// The calls the scheduling program may make (`seam.proto`): the shared calls of `Store` and its
 /// four of its own (S2-5d-3), no serving-only call of `Store`, no operation.
 pub const SCHEDULING_CALLS: &[&[&str]] = &[
@@ -133,6 +168,8 @@ fn calls(caller: Caller) -> &'static [&'static [&'static str]] {
     match caller {
         Caller::Serving => SERVING_CALLS,
         Caller::Scheduling => SCHEDULING_CALLS,
+        Caller::Tenant => TENANT_CALLS,
+        Caller::Platform => PLATFORM_CALLS,
     }
 }
 
@@ -444,8 +481,8 @@ impl Server {
             bounds,
             readings: Arc::new(Semaphore::new(bounds.full_readings)),
             running: Arc::new(Semaphore::new(bounds.running())),
-            backups: Arc::new(Semaphore::new(crate::bounds::BACKUPS)),
-            project_ends: Arc::new(Semaphore::new(crate::bounds::PROJECT_ENDS)),
+            backups: Arc::new(Semaphore::new(bounds.backups)),
+            project_ends: Arc::new(Semaphore::new(bounds.project_ends)),
             stopping: tokio::sync::watch::Sender::new(false),
             conns: Conns::default(),
             grace: CALL_WITHIN,
@@ -627,6 +664,8 @@ impl Server {
             assert!(
                 crate::bounds::SERVING.running() <= u32::MAX as usize
                     && crate::bounds::SCHEDULING.running() <= u32::MAX as usize
+                    && crate::bounds::TENANT.running() <= u32::MAX as usize
+                    && crate::bounds::PLATFORM.running() <= u32::MAX as usize
             )
         };
         if tokio::time::timeout_at(until, running.acquire_many(bounds.running() as u32))

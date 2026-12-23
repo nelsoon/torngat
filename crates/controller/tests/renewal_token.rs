@@ -66,7 +66,10 @@ fn leaf(pem: &[u8]) -> Vec<u8> {
 /// `POST /v1/platform/nodes/{node}:renewalToken` on the API, over the controller's store.
 async fn api_token(e: &Env, node: &str, body: Value) -> (StatusCode, Value) {
     let dir = tempfile::tempdir().unwrap();
-    let app = torngat_apiserver::router(torngat_apiserver::testing::state(&e.store, dir.path()));
+    let app = torngat_apiserver::testing::both_sides(torngat_apiserver::testing::state(
+        &e.store,
+        dir.path(),
+    ));
     let req = Request::builder()
         .method("POST")
         .uri(format!("/v1/platform/nodes/{node}:renewalToken"))

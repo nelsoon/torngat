@@ -1663,7 +1663,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 9 since #555 R3-3c, with its conversions in
+(`crates/proto/proto/seam.proto`, protocol 9 since #571, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -1679,7 +1679,14 @@ operation and the read behind the leader check the caller's list of calls (the o
 serves) in both forms, so a scheduling handle is refused each. Since S2-5d-3 (protocol 5) the
 scheduling caller has its socket too: its four calls cross it, and only its socket answers them;
 since S2-6d the controller program binds it (below), and since S2-8c the scheduling program
-connects to it. Since S2-4b
+connects to it. Since protocol 9 (#571) the handle knows two more callers, for the API's two sides:
+the customers' (`Caller::Tenant`) and the operators' (`Caller::Platform`), each with its own lists
+of keys to read, to write and to delete only, its own calls (`TENANT_CALLS`, `PLATFORM_CALLS`), its
+own bounds and the one server certificate it may ask for. Nothing connects as either yet: both
+sides run in the serving program, on its handle. The API's tests give each side's routes that
+side's handle, so a route that needs a key off its side's list fails there; two do and are refused,
+an instance's console and its console output, which read the node's record (the node-facing side
+will). Since S2-4b
 the scheduling code runs on that handle: its passes are given a context of their own
 (`torngat_controller::Sched`: the scheduling handle, the liveness source, the scheduler's run, its
 placements in flight and its views), not the controller; it holds no store, no key, no CA and no
@@ -1928,7 +1935,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   answers its own, and a client that finds another caller's socket does not connect
   (`Fault::OtherCaller`); its bounds are its caller's (`bounds::Bounds::of`: the scheduling
   caller's are 192 calls in flight on a connection, the scheduler's two windows of 64 and 64 more
-  for the round's passes, and 8 watches; the rest as the serving caller's). The fence's pair and
+  for the round's passes, and 8 watches; the operators' API's 256 calls and 2 full readings, with no
+  `Project.End`; the customers' API's no backup; the rest as the serving caller's). The fence's pair and
   the lead cross with each barrier and pinned write (`Fence`, a run's 16 bytes and the view's
   number; `Lead`, the token's two parts, `LeadToken::parts`, which is the whole of it); the
   fence stays behind the server's handle of the first form, so its rules are the same in one
@@ -2069,7 +2077,9 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
 - **The server certificates' operation** (Q364 c; built, asked by the serving program over the seam): `Server.Certificate`,
   on the same trait and the same `Signing`, for a voter's own two server certificates
   (`controller.torngat`, the control and join endpoints'; `api.torngat`, the API's listeners').
-  It takes a role (one of two, by type) and a CSR of the caller's key, and answers a chain and
+  A third, `platform.torngat`, is the operators' side of the API's (#571), which no listener
+  presents yet; a caller is given its own role's only.
+  It takes a role (one of three, by type) and a CSR of the caller's key, and answers a chain and
   its expiry: `torngat_controller::signing::server_certificate` signs with
   `Ca::sign_server_csr`, from its own clock, the certificate the CA made from the key itself
   before (same profile, held to the same bytes by a known answer). The serving half,
@@ -2083,7 +2093,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `crates/torngatd/src/own_certs.rs`: its own node's certificate. No leader guard, by design: every voter serves both roles, a
   controller promoted makes its first pair while still a learner, and a leader just deposed
   must still renew. Limit (S2-N7): the operation checks the CSR and nothing else and has no
-  bound, so a taken-over serving program can have either name signed for a key of its own, as
+  bound, so a taken-over serving program can have any of the names signed for a key of its own, as
   often as it asks; it already holds both keys. The member's form (a member without the CA,
   which asks the leader on its peer connection) is on the serving socket since S2-6b
   (`torngat_seam::FromLeader`), and its serving program uses it since S2-6e.

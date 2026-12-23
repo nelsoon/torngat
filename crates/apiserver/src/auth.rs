@@ -1419,7 +1419,7 @@ mod tests {
             Duration::from_secs(10),
         );
         assert!(state.current.read_from(Arc::new(Slow)));
-        let app = crate::router(state);
+        let app = crate::testing::both_sides(state);
         let limit = RefusalLimit::default();
         let source = ip("192.0.2.1");
         let request = || {
@@ -1575,7 +1575,7 @@ mod tests {
             crate::testing::write_admin_key(&store).await;
             let state = crate::testing::state(&store, dir.path());
             let keys = state.admin_keys.clone();
-            let app = crate::router(state);
+            let app = crate::testing::both_sides(state);
             Self {
                 app,
                 store,
@@ -1633,7 +1633,7 @@ mod tests {
         let mut state = crate::testing::state(&store, dir.path());
         state.runs = runs;
         assert!(state.current.read_from(Arc::new(Answers)));
-        let app = crate::router(state);
+        let app = crate::testing::both_sides(state);
         let limit = RefusalLimit::default();
         let source = ip("192.0.2.1");
         let status = |key| send_version(&app, &limit, source, key);
@@ -1714,7 +1714,7 @@ mod tests {
             .delete(key, torngat_store::Precondition::None)
             .await
             .unwrap_or_else(|_| unreachable!());
-        let app = crate::router(crate::testing::state(&store, dir.path()));
+        let app = crate::testing::both_sides(crate::testing::state(&store, dir.path()));
         let limit = RefusalLimit::default();
         let source = ip("192.0.2.1");
         for i in 0..MAX_REFUSALS {

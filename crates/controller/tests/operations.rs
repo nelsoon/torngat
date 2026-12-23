@@ -415,9 +415,10 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     (out, text)
 }
 
-const ROLES: [torngat_pki::ServerRole; 2] = [
+const ROLES: [torngat_pki::ServerRole; 3] = [
     torngat_pki::ServerRole::Controller,
     torngat_pki::ServerRole::Api,
+    torngat_pki::ServerRole::Platform,
 ];
 
 /// #144 Q364 c: `Server.Certificate` signs a server certificate for the CSR's key under the

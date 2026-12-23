@@ -79,9 +79,10 @@ use torngat_members::Record;
 use torngat_members::cleared::Mark;
 use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
+use torngat_pki::ServerRole;
 use torngat_store::{
-    GroupView, Key, KeyError, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, ReadSet,
-    Rows, SetRead, Store, StoreError, Transaction, TypeConfig, Unconfirmed, Versioned,
+    GroupView, Key, KeyError, Kv, LeadToken, Leadership, NodeId, Operation, Precondition, Prefix,
+    ReadSet, Rows, SetRead, Store, StoreError, Transaction, TypeConfig, Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
@@ -125,6 +126,11 @@ pub enum Caller {
     /// The scheduling program (`torngatd schedule`, user `torngat-scheduling`; #144 S2-4): the
     /// leader's passes over resources.
     Scheduling,
+    /// The customers' API (#571): a program of its own later, until then the serving program's
+    /// work. Nothing connects as it yet.
+    Tenant,
+    /// The operators' API (#571), as [`Caller::Tenant`].
+    Platform,
 }
 
 impl Caller {
@@ -133,6 +139,8 @@ impl Caller {
         match self {
             Caller::Serving => &SERVING_READS,
             Caller::Scheduling => &SCHEDULING_READS,
+            Caller::Tenant => &TENANT_READS,
+            Caller::Platform => &PLATFORM_READS,
         }
     }
 
@@ -141,6 +149,16 @@ impl Caller {
         match self {
             Caller::Serving => &SERVING_WRITES,
             Caller::Scheduling => &SCHEDULING_WRITES,
+            Caller::Tenant => &TENANT_WRITES,
+            Caller::Platform => &PLATFORM_WRITES,
+        }
+    }
+
+    /// What it may delete and not put, beside [`Caller::writes`].
+    pub fn deletes_only(self) -> &'static List {
+        match self {
+            Caller::Serving | Caller::Scheduling | Caller::Tenant => &NOTHING,
+            Caller::Platform => &PLATFORM_DELETES_ONLY,
         }
     }
 
@@ -148,8 +166,25 @@ impl Caller {
     /// ([`Seam::local_get`]): exact keys.
     pub fn local_gets(self) -> &'static [&'static str] {
         match self {
-            Caller::Serving => SERVING_LOCAL_GETS,
+            // Each checks an administrator key, on a member that does not lead too.
+            Caller::Serving | Caller::Tenant | Caller::Platform => SERVING_LOCAL_GETS,
             Caller::Scheduling => &[],
+        }
+    }
+
+    /// The server certificates it may ask for ([`Seam::server_certificate`]): those of the
+    /// listeners its program has. The serving program has the node-facing endpoints and, until each
+    /// API has a program, both sides of the API (#571).
+    pub fn server_roles(self) -> &'static [ServerRole] {
+        match self {
+            Caller::Serving => &[
+                ServerRole::Controller,
+                ServerRole::Api,
+                ServerRole::Platform,
+            ],
+            Caller::Scheduling => &[],
+            Caller::Tenant => &[ServerRole::Api],
+            Caller::Platform => &[ServerRole::Platform],
         }
     }
 }
@@ -334,9 +369,122 @@ pub const SCHEDULING_WRITES: List = List {
     but: &[],
 };
 
-/// What the serving program may read from its replica's copy without the leader: the
-/// administrator keys, for the API's check on a member that does not lead (SECURITY-NOTES, the
-/// local reads).
+/// What the customers' API may read (#571): what is under an organization, and of the platform the
+/// images, volume types and provider networks customers use, the limits of an image, and the
+/// administrator keys while its listener takes one. No node, no pool, no member, no join token, no
+/// other setting: a read off it is refused, so a customers' route that needs more is seen in its
+/// test, and the list is not widened for it without the owner.
+pub const TENANT_READS: List = List {
+    allowed: &[
+        "compute/orgs",
+        "iam/gone/orgs",
+        "iam/orgs",
+        "images/images",
+        "images/orgs",
+        "network/orgs",
+        "ops",
+        "platform/providernetworks",
+        "platform/settings/adminkeys",
+        "platform/settings/images",
+        "platform/volumetypes",
+        "storage/orgs",
+        "tenancy",
+    ],
+    but: &[],
+};
+
+/// What the customers' API may write (#571): nothing of the platform, and in the keyspaces of
+/// resources nothing outside `orgs` (no platform image, no allocation of a provider network).
+pub const TENANT_WRITES: List = List {
+    allowed: &[
+        "compute/orgs",
+        "iam/gone/orgs",
+        "iam/orgs",
+        "images/orgs",
+        "network/orgs",
+        "ops",
+        "storage/orgs",
+        "tenancy",
+    ],
+    but: &[],
+};
+
+/// What the operators' API may read (#571): the platform's records, and every customer's resources,
+/// as the delete of a pool, of a volume type or of a node looks for what uses it. Not the node
+/// index's history nor the members' key pins, which the node-facing side alone uses.
+pub const PLATFORM_READS: List = List {
+    allowed: &[
+        "compute",
+        "iam/gone/orgs",
+        "iam/orgs",
+        "iam/platform",
+        "images",
+        "network",
+        "ops",
+        "platform/bootchecks",
+        "platform/hostnetworks",
+        "platform/jointokens",
+        "platform/nodeidentities",
+        "platform/noderegistrations",
+        "platform/nodes",
+        "platform/providernetworks",
+        "platform/raft/cleared",
+        "platform/raft/first",
+        "platform/raft/members",
+        "platform/raft/nextid",
+        "platform/roleremovals",
+        "platform/settings",
+        "platform/storagepools",
+        "platform/volumetypes",
+        "storage",
+        "tenancy",
+    ],
+    but: &["platform/settings/admintoken", "platform/settings/tpmroots"],
+};
+
+/// What the operators' API may write (#571): the platform's records but those the controller
+/// program's operations write, the platform's images, and organizations. No customer's resource.
+pub const PLATFORM_WRITES: List = List {
+    allowed: &[
+        "images/images",
+        "platform/hostnetworks",
+        "platform/jointokens",
+        "platform/noderegistrations",
+        "platform/nodes",
+        "platform/providernetworks",
+        "platform/roleremovals",
+        "platform/settings",
+        "platform/storagepools",
+        "platform/volumetypes",
+        "tenancy",
+    ],
+    but: SERVING_WRITES.but,
+};
+
+/// What the operators' API may delete and never put (#571): what a deleted organization left (its
+/// operations, request records, providers and grants), and the record of a deleted provider
+/// network's allocations.
+pub const PLATFORM_DELETES_ONLY: List = List {
+    allowed: &[
+        "iam/gone/orgs",
+        "iam/orgs",
+        "network/allocations",
+        "ops/operations/orgs",
+        "ops/requests/orgs",
+        "ops/volumerequests/orgs",
+    ],
+    but: &[],
+};
+
+/// The list of nothing.
+const NOTHING: List = List {
+    allowed: &[],
+    but: &[],
+};
+
+/// What the serving program, and each side of the API, may read from its replica's copy without the
+/// leader: the administrator keys, for the API's check on a member that does not lead
+/// (SECURITY-NOTES, the local reads).
 pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
 
 /// The scheduler's state as the leader's scheduling side last told it, read by the serving side
@@ -657,6 +805,15 @@ impl Seam {
         self
     }
 
+    /// Tests: this handle as `caller`'s, with what it was given; in the second form unchanged.
+    #[cfg(feature = "test-util")]
+    pub fn of_caller(mut self, caller: Caller) -> Self {
+        if let Form::Here(_) = self.form {
+            self.caller = caller;
+        }
+        self
+    }
+
     /// The operations that sign, for the operation `call` of the caller's list, or the refusal
     /// `missing`: in the second form the client's, when `Describe` said the controller program has
     /// them.
@@ -746,13 +903,34 @@ impl Seam {
         self.check(self.caller.writes().holds_key(k), "write", k)
     }
 
+    fn may_delete(&self, key: &Key) -> Result<(), StoreError> {
+        let k = key.as_str();
+        let may = self.caller.writes().holds_key(k) || self.caller.deletes_only().holds_key(k);
+        self.check(may, "delete", k)
+    }
+
+    /// Each condition of `txn` on the read list, each put on the write list, each delete on that
+    /// or on the list of deletes.
+    fn may_transact(&self, txn: &Transaction) -> Result<(), StoreError> {
+        for c in &txn.conditions {
+            self.may_read_key(c.key())?;
+        }
+        for o in &txn.operations {
+            match o {
+                Operation::Put { key, .. } => self.may_write(key)?,
+                Operation::Delete { key } => self.may_delete(key)?,
+            }
+        }
+        Ok(())
+    }
+
     /// `Ok` when the caller's list of calls, the one its socket serves
-    /// ([`server::SERVING_CALLS`], [`server::SCHEDULING_CALLS`]), holds the call `name` of
+    /// ([`server::SERVING_CALLS`] and the others), holds the call `name` of
     /// `service`; its refusal otherwise, logged. In both forms, before anything is sent: every
-    /// call that is not on both callers' lists checks it (each named operation, the local get, the
+    /// call that is not on every caller's list checks it (each named operation, the local get, the
     /// read behind the leader, the scheduling caller's four), so for them one list rules both
     /// forms, and across the socket the server's gate checks it again; the shared calls of `Store`
-    /// are on both lists and check their keys instead.
+    /// are on every list and check their keys instead.
     fn may_call(&self, service: &str, name: &str) -> Result<(), StoreError> {
         if server::may_call(self.caller, service, name) {
             return Ok(());
@@ -961,11 +1139,12 @@ impl Seam {
         }
     }
 
-    /// `Delete`: as [`Store::delete`], for a key of the write list.
+    /// `Delete`: as [`Store::delete`], for a key of the write list or of the deletes'
+    /// ([`Caller::deletes_only`]).
     pub async fn delete(&self, key: Key, precondition: Precondition) -> Result<u64, StoreError> {
         match &self.form {
             Form::Here(h) => {
-                self.may_write(&key)?;
+                self.may_delete(&key)?;
                 h.store.delete(key, precondition).await
             }
             Form::There(c) => c.delete(key, precondition).await,
@@ -973,16 +1152,12 @@ impl Seam {
     }
 
     /// `Transact`: as [`Store::transact`]. Each condition's key must be on the read list and each
-    /// operation's on the write list; one that is not refuses the whole of it, before it is sent.
+    /// operation's on the write list (a delete's: that or the deletes'); one that is not refuses the
+    /// whole of it, before it is sent.
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
         match &self.form {
             Form::Here(h) => {
-                for c in &txn.conditions {
-                    self.may_read_key(c.key())?;
-                }
-                for o in &txn.operations {
-                    self.may_write(o.key())?;
-                }
+                self.may_transact(&txn)?;
                 h.store.transact(txn).await
             }
             Form::There(c) => c.transact(txn).await,
@@ -1051,12 +1226,7 @@ impl Seam {
             Form::There(c) => return c.transact_in(lead, fence, txn).await,
         };
         let table = self.fence_of(h, "write pinned to a lead")?;
-        for c in &txn.conditions {
-            self.may_read_key(c.key())?;
-        }
-        for o in &txn.operations {
-            self.may_write(o.key())?;
-        }
+        self.may_transact(&txn)?;
         let _admitted = table.admit(fence)?;
         h.store.transact_in(lead, txn).await
     }
@@ -1352,16 +1522,20 @@ impl Seam {
             .await
     }
 
-    /// `Server.Certificate` ([`Operations::server_certificate`]); on a member without the CA,
-    /// [`ServerCertificates::server_certificate`] (#144 S2-6b). In the second form it is always
-    /// asked of the server, whose handle answers it by either or refuses it, as `Describe`'s
-    /// `signs` does not say whether a member's form is there.
+    /// `Server.Certificate` ([`Operations::server_certificate`]), for a role of the caller's
+    /// ([`Caller::server_roles`]), another being refused in both forms before anything is asked; on
+    /// a member without the CA, [`ServerCertificates::server_certificate`] (#144 S2-6b). In the
+    /// second form it is always asked of the server, whose handle answers it by either or refuses
+    /// it, as `Describe`'s `signs` does not say whether a member's form is there.
     pub async fn server_certificate(
         &self,
-        role: torngat_pki::ServerRole,
+        role: ServerRole,
         csr_der: Vec<u8>,
     ) -> Result<Certificate, OpError> {
         self.may_operate("ServerCertificate")?;
+        let own = self.caller.server_roles().contains(&role);
+        self.check(own, "ask the certificate of", role.dns_name())
+            .map_err(OpError::Store)?;
         let certificates: Option<&dyn ServerCertificates> = match &self.form {
             Form::Here(h) => match (&h.operations, &h.server_certificates) {
                 (Some(o), _) => {

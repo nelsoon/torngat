@@ -3,7 +3,8 @@
 //! wire: the controller program of such a member answers the role `api` by asking the leader on
 //! its own peer connection (`Cluster.IssueApiCertificate`, `torngat_peer::api_cert::ask`, as a
 //! member's API does in one process, `crates/torngatd/src/standby_api.rs`), and refuses the role
-//! `controller`: a member without the services runs no control and no join endpoint. The waits
+//! `controller`: a member without the services runs no control and no join endpoint; and the role
+//! `platform`, of a listener that does not exist yet (#571). The waits
 //! between attempts and what is said of them stay the serving side's.
 //!
 //! The ask is given as a function ([`AskLeader`]), so that the seam names no peer transport; the
@@ -34,12 +35,12 @@ pub type AskLeader = Arc<
     dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<String, OpError>> + Send>> + Send + Sync,
 >;
 
-/// The refusal of the role `controller` on a member without the CA.
-pub(crate) const NO_MEMBER_CONTROLLER_CERTIFICATE: &str = "a member without the services has no controller certificate: only its API's is asked of the \
-     leader";
+/// The refusal of the roles `controller` and `platform` on a member without the CA.
+pub(crate) const NO_MEMBER_CONTROLLER_CERTIFICATE: &str = "a member without the services has no controller certificate, nor one of the operators' API: only \
+     its API's is asked of the leader";
 
-/// `Server.Certificate` of a member without the CA: the role `api` asked of the leader, the role
-/// `controller` refused ([`OpError::Unimplemented`]).
+/// `Server.Certificate` of a member without the CA: the role `api` asked of the leader, the
+/// others refused ([`OpError::Unimplemented`]).
 pub struct FromLeader {
     ask: AskLeader,
 }

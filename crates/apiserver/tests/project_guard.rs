@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::Name;
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
-use torngat_apiserver::{router, testing};
+use torngat_apiserver::testing;
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -32,7 +32,7 @@ impl Env {
     async fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let store = testing::open_store(dir.path()).await;
-        let app = router(testing::state(&store, dir.path()));
+        let app = testing::both_sides(testing::state(&store, dir.path()));
         let e = Self {
             app,
             store,
@@ -1941,7 +1941,7 @@ async fn an_end_whose_answer_is_lost_is_not_put_back() {
     e.set_state(Some(uid), true).await;
     let second = std::time::Duration::from_secs(1);
     let hasty = e.store.clone().with_timeouts(10 * second, second);
-    let hasty = router(testing::state(&hasty, e._dir.path()));
+    let hasty = testing::both_sides(testing::state(&hasty, e._dir.path()));
     let app = std::mem::replace(&mut e.app, hasty);
     let at = Key::new("keys", ["projects", &uid.to_string()]).unwrap();
     let (reached, release) = e.store.pause_after_next_get(at);

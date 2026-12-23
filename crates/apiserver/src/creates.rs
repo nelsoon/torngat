@@ -416,7 +416,7 @@ pub(crate) mod tests {
             let put = store.put(key, fast.into_bytes(), Precondition::None);
             put.await.unwrap();
             Self {
-                st: crate::testing::state(&store, dir.path()),
+                st: crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path()),
                 store,
                 web: crate::handlers::project_scope("acme", "web").unwrap(),
                 _dir: dir,
@@ -562,7 +562,7 @@ pub(crate) mod tests {
         let within = resolve(&e.st, &e.web).await.unwrap();
         let id = Uuid::now_v7();
         let mut request = RequestId::new("requests", &within, id);
-        let object = || (Key::new("compute", ["x"]).unwrap(), Vec::new());
+        let object = || (Key::new("compute", ["orgs", "x"]).unwrap(), Vec::new());
         let make = async |r: &RequestId, made: &str| {
             let claim = Some(r.claim(&json!({"made": made})).unwrap());
             create_in(&e.st, &within, object(), None, claim, None).await

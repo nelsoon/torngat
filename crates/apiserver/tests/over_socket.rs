@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_apiserver::{AppState, Backup, ClientKey, Runs, router, testing};
+use torngat_apiserver::{AppState, Backup, ClientKey, Runs, testing};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_seam::{BackupFuture, BackupOperations, SealedBackup, Seam};
 use tower::ServiceExt;
@@ -67,7 +67,7 @@ async fn the_administrator_keys_are_replaced_and_read_from_the_copy_over_the_soc
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
     let (st, over) = testing::state_over_socket(&store, dir.path()).await;
-    let app = router(st.clone());
+    let app = testing::both_sides(st.clone());
     let added = format!("torngatk1-sha256:{}", "01".repeat(32));
     let (s, v) = call(
         &app,
@@ -91,7 +91,7 @@ async fn the_administrator_keys_are_replaced_and_read_from_the_copy_over_the_soc
     // catches up with the leader, by a read index of this store (it leads).
     st.current
         .read_from(Arc::new(torngat_seam::testing::LeaderReads(store.clone())));
-    let copy = router(AppState {
+    let copy = testing::both_sides(AppState {
         runs: Runs::NoServices,
         ..st
     });
@@ -120,7 +120,7 @@ async fn the_level_s_hold_is_set_over_the_socket() {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
     let (st, over) = testing::state_over_socket(&store, dir.path()).await;
-    let app = router(st);
+    let app = testing::both_sides(st);
     let (s, v) = call(
         &app,
         "PUT",
@@ -171,14 +171,16 @@ async fn a_backup_is_made_through_the_api_s_one_handle() {
         go: tokio::sync::Semaphore::new(0),
     });
     let over = torngat_seam::testing::over_socket(
-        Seam::serving(store.clone(), None).with_backup_operations(held.clone()),
+        Seam::serving(store.clone(), None)
+            .with_backup_operations(held.clone())
+            .of_caller(torngat_seam::Caller::Platform),
         Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
         Arc::new(|_| None),
         testing::cluster(),
         "the CA's certificate".into(),
     )
     .await;
-    let app = router(AppState {
+    let app = testing::both_sides(AppState {
         seam: over.seam.clone(),
         backup: Backup::through(over.seam.clone()),
         ..testing::state(&store, dir.path())
@@ -220,7 +222,7 @@ async fn a_backup_is_sent_with_its_sha_256() {
         ),
         (None, StatusCode::BAD_REQUEST, None),
     ] {
-        let app = router(AppState {
+        let app = testing::both_sides(AppState {
             backup: Backup::new({
                 let made = made.clone();
                 move || {

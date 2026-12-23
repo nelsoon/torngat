@@ -834,7 +834,7 @@ mod tests {
     async fn node(roles: serde_json::Value) -> (Held, AppState, Key, Vec<u8>, u64) {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let key = Key::new("platform", ["nodes", "n1"]).unwrap();
         let v = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
             "spec": {"roles": roles}, "status": {}});

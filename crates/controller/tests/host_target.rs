@@ -90,7 +90,7 @@ async fn register(c: &mut ControlClient<Channel>, status: &Value) -> Result<(), 
 async fn a_node_reads_its_own_target_and_no_other() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let n1 = node_cfg(&e, "n1", "active").await;
     let n2 = node_cfg(&e, "n2", "active").await;
 
@@ -121,7 +121,7 @@ async fn a_node_reads_its_own_target_and_no_other() {
 async fn the_answer_carries_the_generation_of_the_record() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let n1 = node_cfg(&e, "n1", "active").await;
     let g0 = answer(&n1).await.generation;
     assert_eq!(g0, stored(&e, "n1").await.metadata.generation);
@@ -145,7 +145,7 @@ async fn the_answer_carries_the_generation_of_the_record() {
 async fn the_target_is_refused_to_a_caller_that_is_not_a_node_in_service() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
 
     // A certificate of the cluster's CA for a key no node was enrolled with: as for every
     // control call, refused.
@@ -223,7 +223,7 @@ async fn the_target_is_refused_to_a_caller_that_is_not_a_node_in_service() {
 async fn register_cannot_set_change_or_clear_the_target() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = node_cfg(&e, "n1", "active").await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
     // Whether a report is refused or its extra fields ignored, a node without a target has none
@@ -270,7 +270,7 @@ async fn the_stage_commands_client_reads_the_target() {
     let e = env(Vec::new(), false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let mut client = ControllerTargets(cfg.clone());
     let none = client.fetch().await.unwrap();
     assert_eq!(none.version, None);
@@ -298,7 +298,7 @@ async fn the_stage_commands_client_reads_the_target() {
 async fn a_clear_without_an_etag_on_a_node_with_no_target_is_accepted_and_changes_nothing() {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
-    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
     let cfg = node_cfg(&e, "n1", "active").await;
     let uri = "/v1/platform/nodes/n1";
     let (s, cur) = call(&api, "GET", uri, None).await;

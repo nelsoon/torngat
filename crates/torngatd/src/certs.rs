@@ -52,6 +52,8 @@ pub(crate) fn files(role: ServerRole) -> (&'static str, &'static str) {
     match role {
         ServerRole::Controller => ("controller.pem", "controller.key"),
         ServerRole::Api => ("api.pem", "api.key"),
+        // No program makes it yet (#571). Not `platform.key`: that is the platform key's file.
+        ServerRole::Platform => ("platform-api.pem", "platform-api.key"),
     }
 }
 
@@ -333,6 +335,7 @@ fn label(role: ServerRole) -> &'static str {
     match role {
         ServerRole::Controller => "controller",
         ServerRole::Api => "API",
+        ServerRole::Platform => "operators' API",
     }
 }
 
@@ -1170,7 +1173,7 @@ mod tests {
         let other_role = answering(&ca, move |role, csr| {
             let other = match role {
                 ServerRole::Controller => ServerRole::Api,
-                ServerRole::Api => ServerRole::Controller,
+                ServerRole::Api | ServerRole::Platform => ServerRole::Controller,
             };
             answer(signer.sign_server_csr(other, csr, at(now)).unwrap())
         });
@@ -1223,7 +1226,7 @@ mod tests {
             let name = role.dns_name();
             let other = match role {
                 ServerRole::Controller => ServerRole::Api.dns_name(),
-                ServerRole::Api => ServerRole::Controller.dns_name(),
+                ServerRole::Api | ServerRole::Platform => ServerRole::Controller.dns_name(),
             };
             assert!(for_role_alone(&cert(vec![dns(name)], Some(name)), role).unwrap());
             for (what, der) in [

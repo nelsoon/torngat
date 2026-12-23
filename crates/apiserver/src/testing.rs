@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use tokio_rustls::rustls;
 use torngat_pki::admin::AdminFingerprint;
+use torngat_seam::Caller;
 use torngat_store::testnet::TestNet;
 use torngat_store::{Node, Store, default_config};
 
 use crate::admin_keys::{AdminKeys, admin_keys_key};
+use crate::routes::Side;
 use crate::{AppState, Backup, ClientKey, ConsoleError, Consoles};
 
 /// The administrator key of [`open_store`]: its key file (certificate and key, PEM) and its
@@ -146,7 +148,8 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
         }
     }
     // These creates keep no upload: the directory is not used.
-    let (st, by) = (state(store, Path::new("")), principal());
+    let of = |side| state_of(side, store, Path::new(""));
+    let (st, by) = (of(Side::Platform), principal());
     let (org, project) = (Name::new(org).unwrap(), Name::new(project).unwrap());
     let on_platform = crate::auth::proof::let_in(&st, &Scope::Platform);
     let on_platform = on_platform.await.unwrap();
@@ -155,6 +158,7 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
         matches!(made, Ok(_) | Err(ApiError::AlreadyExists(_))),
         "{made:?}"
     );
+    let st = of(Side::Tenant);
     let in_org = Scope::Organization { org: org.clone() };
     let within = resolve(&st, &in_org).await.unwrap();
     let made = create_project_in(&st, &by, within, (org, project), input()).await;
@@ -250,10 +254,65 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
     }
 }
 
-/// [`crate::router`] with the routes of `side` alone, as the program or the listener of one side
-/// will serve them (#571).
-pub fn router_of(side: crate::routes::Side, state: AppState) -> axum::Router {
-    crate::router_for(Some(side), state, Arc::new(torngat_iam::Roles::default()))
+/// The caller that `side` of the API is to the controller program (#571).
+pub fn caller_of(side: Side) -> Caller {
+    match side {
+        Side::Tenant => Caller::Tenant,
+        Side::Platform => Caller::Platform,
+    }
+}
+
+/// [`state`], its handle that of `side`'s caller: for tests that call a side's handlers directly.
+pub fn state_of(side: Side, store: &Store, dir: &Path) -> AppState {
+    given_to(side, state(store, dir))
+}
+
+/// `state` with its handle as `side`'s caller's; one over the socket stays its server's.
+pub(crate) fn given_to(side: Side, mut state: AppState) -> AppState {
+    state.seam = state.seam.of_caller(caller_of(side));
+    state
+}
+
+/// [`crate::router`] with the routes of `side` alone and a handle of its caller's, as the program
+/// of one side will serve them (#571): a route that needs a key or a call off its caller's lists is
+/// refused.
+pub fn router_of(side: Side, state: AppState) -> axum::Router {
+    crate::gated(
+        Some(side),
+        given_to(side, state),
+        Arc::new(torngat_iam::Roles::default()),
+    )
+}
+
+/// Both sides of the API, each request served by the router of its path's side ([`router_of`]): what
+/// the tests of the API run on, so that each proves its routes to stay on their caller's lists.
+///
+/// But for an instance's console and console output, which read their node's record, off the
+/// customers' list: they keep the serving program's handle until that check is made by the
+/// node-facing side (#571). `a_customers_route_that_reads_outside_its_list_is_refused` shows
+/// them refused on their own caller's.
+pub fn both_sides(state: AppState) -> axum::Router {
+    use tower::ServiceExt;
+    let consoles = crate::gated(
+        Some(Side::Tenant),
+        state.clone(),
+        Arc::new(torngat_iam::Roles::default()),
+    );
+    let tenant = router_of(Side::Tenant, state.clone());
+    let platform = router_of(Side::Platform, state);
+    let by_side = move |req: axum::extract::Request, _: axum::middleware::Next| {
+        let path = req.uri().path();
+        let side = if path.starts_with("/v1/platform/") {
+            &platform
+        } else if path.ends_with("/console") || path.ends_with("/consoleOutput") {
+            &consoles
+        } else {
+            &tenant
+        };
+        let answer = side.clone().oneshot(req);
+        async move { answer.await.unwrap() }
+    };
+    axum::Router::new().layer(axum::middleware::from_fn(by_side))
 }
 
 /// Every place of `places` that the holder of the administrator key `key` can take now, by requests
@@ -290,14 +349,15 @@ pub async fn state_over_socket(
     state_over_socket_of(store, dir, torngat_seam::Seam::serving(store.clone(), None)).await
 }
 
-/// [`state_over_socket`], the server's handle `here` (one on `store`).
+/// [`state_over_socket`], the server's handle `here` (one on `store`), as the operators' caller's:
+/// the tests that use it are of the operators' routes.
 pub async fn state_over_socket_of(
     store: &Store,
     dir: &Path,
     here: torngat_seam::Seam,
 ) -> (AppState, torngat_seam::testing::OverSocket) {
     let over = torngat_seam::testing::over_socket(
-        here,
+        here.of_caller(Caller::Platform),
         Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
         Arc::new(|_| None),
         cluster(),
@@ -554,7 +614,7 @@ impl Three {
                 let tls = a.accept(tcp).await;
                 Some((tls, (l, a)))
             });
-            tokio::spawn(crate::serve_tls(incoming, state, listener));
+            tokio::spawn(serve_tls_app(incoming, both_sides(state), listener));
         }
         let three = Self {
             net,
@@ -710,7 +770,7 @@ impl Three {
             let tls = a.accept(tcp).await;
             Some((tls, (l, a)))
         });
-        tokio::spawn(crate::serve_tls(incoming, state, listener));
+        tokio::spawn(serve_tls_app(incoming, both_sides(state), listener));
         at
     }
 

@@ -490,7 +490,8 @@ wire_enum!(
     ServerRole,
     "a server role",
     Controller,
-    Api
+    Api,
+    Platform
 );
 wire_enum!(
     MemberState,
@@ -528,7 +529,15 @@ wire_enum!(
     RemovalRecord,
     NodeRecord
 );
-wire_enum!(crate::Caller, Caller, "a caller", Serving, Scheduling);
+wire_enum!(
+    crate::Caller,
+    Caller,
+    "a caller",
+    Serving,
+    Scheduling,
+    Tenant,
+    Platform
+);
 wire_enum!(crate::Mode, Mode, "a mode", Services, NoServices);
 wire_enum!(
     crate::relay::RelayFailure,

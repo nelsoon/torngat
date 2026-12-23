@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_apiserver::{router, testing};
+use torngat_apiserver::testing;
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
 
@@ -25,7 +25,7 @@ struct Env {
 async fn env() -> Env {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
-    let app = router(testing::state(&store, dir.path()));
+    let app = testing::both_sides(testing::state(&store, dir.path()));
     Env {
         app,
         store,
@@ -284,7 +284,7 @@ async fn a_page_shows_each_node_as_its_own_read_does() {
     same_as_alone(&e.app, &all).await;
     let dir = TempDir::new().unwrap();
     let (st, over) = testing::state_over_socket(&e.store, dir.path()).await;
-    same_as_alone(&router(st), &all).await;
+    same_as_alone(&testing::both_sides(st), &all).await;
     drop(over);
     e.store.shutdown().await.unwrap();
 }

@@ -763,7 +763,7 @@ mod tests {
     async fn a_delete_with_an_etag_is_tried_again_when_only_its_boot_volume_changed() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
         let scope = project_scope("acme", "web").unwrap();
         let vm = Name::new("vm").unwrap();
         let ikey = instance_key(&scope, &vm).unwrap();
@@ -880,7 +880,7 @@ mod tests {
     async fn an_update_does_not_land_in_an_instance_made_again_under_its_name() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
         let scope = project_scope("acme", "web").unwrap();
         let vm = Name::new("vm").unwrap();
         let key = instance_key(&scope, &vm).unwrap();
