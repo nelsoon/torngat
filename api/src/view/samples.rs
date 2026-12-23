@@ -254,6 +254,7 @@ pub const SERVICE_ACCOUNT_SHOWN: &[&str] = &[
     "status.keys[].expire_time",
     "status.keys[].fingerprint",
     "status.keys[].name",
+    "status.unreadable",
 ];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
@@ -934,13 +935,16 @@ pub fn service_account() -> ServiceAccount {
                 project: name("web"),
             },
             owner_uid: Some(Uuid::from_u128(8)),
-            uid: Uuid::from_u128(12),
+            uid: Some(Uuid::from_u128(12)),
             etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
-            create_time: time(1),
-            created_by: "platform".to_owned(),
+            create_time: Some(time(1)),
+            created_by: Some("platform".to_owned()),
         },
-        spec: ServiceAccountSpec { disabled: true },
-        status: ServiceAccountStatus { keys: vec![key] },
+        spec: Some(ServiceAccountSpec { disabled: true }),
+        status: ServiceAccountStatus {
+            keys: vec![key],
+            unreadable: true,
+        },
     }
 }
 

@@ -24,7 +24,7 @@ use torngat_api::iam::{
 };
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
-use torngat_iam::{AccountKeyCount, AccountRecord, Format};
+use torngat_iam::{AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, Format};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
@@ -67,10 +67,13 @@ impl AccountName {
         self.owner().full_name(&self.name)
     }
 
-    /// The account in `v`. One that cannot be read is `503`, in the log, never "none".
-    fn read(&self, v: &Versioned) -> Result<AccountRecord, ApiError> {
-        let read = AccountRecord::decode(&self.owner(), self.name.as_str(), &v.value);
-        read.ok_or_else(|| unreadable(&self.path(), "it is not a record this version writes"))
+    fn decode(&self, v: &Versioned) -> Option<AccountRecord> {
+        AccountRecord::decode(&self.owner(), self.name.as_str(), &v.value)
+    }
+
+    /// Its record cannot be read: said in the log, and `503` to a change of it, never "none".
+    fn unread(&self) -> ApiError {
+        unreadable(&self.path(), "it is not a record this version writes")
     }
 }
 
@@ -95,6 +98,12 @@ fn fingerprint_key(org: &Name, fingerprint: &AdminFingerprint) -> Result<Key, Ap
     let hex = fingerprint.hex();
     let (first, last) = hex.split_at(32);
     store_key("iam", &["orgs", org.as_str(), "accountkeys", first, last])
+}
+
+/// The records of all the keys in the organization.
+fn all_keys(org: &Name) -> Result<Prefix, ApiError> {
+    Prefix::new("iam", ["orgs", org.as_str(), "accountkeys"])
+        .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 fn count_key(org: &Name) -> Result<Key, ApiError> {
@@ -123,27 +132,30 @@ enum Change {
     Update(UpdateServiceAccountRequest),
     Delete(Option<Etag>),
     AddKey(CreateServiceAccountKeyRequest),
-    RemoveKey(Name),
+    /// With the etag of the account that it was seen in.
+    RemoveKey(Name, Option<Etag>),
 }
 
 /// A change as decided on what was read.
 struct Decided {
-    /// The account after it, or as it was before its delete.
-    account: AccountRecord,
+    /// The account after it; `None`: it is deleted.
+    account: Option<AccountRecord>,
+    /// The account's; nil for one that cannot be read.
+    uid: Uuid,
     /// What the log says of it.
     said: String,
     conditions: Vec<Condition>,
     writes: Vec<Operation>,
 }
 
-/// Makes `change` in a task of its own, and answers the account after it with the revision of its
-/// record.
+/// Makes `change` in a task of its own, and answers the account after it, `None` once deleted, with
+/// the revision of its record.
 async fn write(
     st: &AppState,
     by: Authorized,
     a: AccountName,
     change: Change,
-) -> Result<(AccountRecord, u64), ApiError> {
+) -> Result<(Option<AccountRecord>, u64), ApiError> {
     let st = st.clone();
     in_own_task(async move { write_in(&st, &by, &a, change).await }).await
 }
@@ -154,12 +166,13 @@ async fn write_in(
     authorized: &Authorized,
     a: &AccountName,
     change: Change,
-) -> Result<(AccountRecord, u64), ApiError> {
+) -> Result<(Option<AccountRecord>, u64), ApiError> {
     let within = authorized.within()?;
     let (of, by) = (&within.of, &within.by);
     let key = account_key(&a.org, &a.name)?;
-    // An account made again under the name is not the one that was asked for.
-    let mut first: Option<Uuid> = None;
+    // An account made again under the name is not the one that was asked for. One that cannot be
+    // read is known by its revision.
+    let mut first: Option<Result<Uuid, u64>> = None;
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -174,37 +187,43 @@ async fn write_in(
             (change, Some(v)) => {
                 let sent = match change {
                     Change::Update(asked) => asked.etag.as_ref(),
-                    Change::Delete(sent) => sent.as_ref(),
-                    _ => None,
+                    Change::Delete(sent) | Change::RemoveKey(_, sent) => sent.as_ref(),
+                    Change::Create(_) | Change::AddKey(_) => None,
                 };
                 check_etag(st.cluster, sent, v)?;
-                let old = a.read(v)?;
-                if *first.get_or_insert(old.uid) != old.uid {
+                let old = a.decode(v);
+                let is = old.as_ref().map(|old| old.uid).ok_or(v.revision);
+                if *first.get_or_insert(is) != is {
                     return Err(ApiError::Aborted(format!("{} changed: retry", a.path())));
                 }
-                match change {
-                    Change::Update(asked) if asked.spec.disabled == old.disabled => {
-                        return Ok((old, v.revision));
+                match (change, old) {
+                    (Change::Delete(_), None) => delete_unread(st, a).await?,
+                    (_, None) => return Err(a.unread()),
+                    (Change::Update(asked), Some(old))
+                        if asked.spec.disabled.is_none_or(|to| to == old.disabled) =>
+                    {
+                        return Ok((Some(old), v.revision));
                     }
-                    change => decide(st, a, by, old, change).await?,
+                    (change, Some(old)) => decide(st, a, by, old, change).await?,
                 }
             }
         };
         let Decided {
             account,
+            uid,
             said,
             mut conditions,
             mut writes,
         } = decided;
         conditions.push(as_read(key.clone(), found.as_ref()));
-        writes.push(match change {
-            Change::Delete(_) => Operation::Delete { key: key.clone() },
-            _ => put(key.clone(), &account)?,
+        writes.push(match &account {
+            None => Operation::Delete { key: key.clone() },
+            Some(account) => put(key.clone(), account)?,
         });
         writes.push(state_as(of, organization, state.state)?);
         let done = write_at(by, of, Some(at), conditions, writes).await?;
         let kind = "service account";
-        log_change(by.principal(), kind, &a.path(), account.uid, &said, &done);
+        log_change(by.principal(), kind, &a.path(), uid, &said, &done);
         match done {
             Ok(revision) => return Ok((account, revision)),
             Err(StoreError::ConditionFailed { .. }) => {}
@@ -234,10 +253,11 @@ async fn create(
             a.org
         )));
     }
+    let uid = Uuid::now_v7();
     Ok(Decided {
-        account: AccountRecord {
+        account: Some(AccountRecord {
             v: Format,
-            uid: Uuid::now_v7(),
+            uid,
             owner: a.owner(),
             owner_uid: organization,
             name: a.name.clone(),
@@ -245,10 +265,30 @@ async fn create(
             keys: Vec::new(),
             create_time: now(),
             created_by: by.principal().author(),
-        },
+        }),
+        uid,
         said: "created".into(),
         conditions: Vec::new(),
         writes: Vec::new(),
+    })
+}
+
+/// The delete of `a`, whose record cannot be read, with the keys that say they are its: it would
+/// keep its place, and theirs, for ever.
+async fn delete_unread(st: &AppState, a: &AccountName) -> Result<Decided, ApiError> {
+    let (rows, _) = st.seam.read_prefixes(&[all_keys(&a.org)?]).await?;
+    let its = rows.into_iter();
+    let its = its.filter(|(_, v)| AccountKeyRecord::says_of(&v.value, &a.name));
+    let mut writes: Vec<_> = its.map(|(key, _)| Operation::Delete { key }).collect();
+    let keys = writes.len();
+    let (as_read, count) = fewer_keys(st, a, keys).await?;
+    writes.extend(count);
+    Ok(Decided {
+        account: None,
+        uid: Uuid::nil(),
+        said: format!("deleted, one that cannot be read, with {keys} keys"),
+        conditions: vec![as_read],
+        writes,
     })
 }
 
@@ -260,26 +300,31 @@ async fn decide(
     mut account: AccountRecord,
     change: &Change,
 ) -> Result<Decided, ApiError> {
-    let key_of = |k: &ServiceAccountKey| {
+    let key_of = |k: &AccountKey| {
         let fingerprint = AdminFingerprint::parse(&k.fingerprint).map_err(ApiError::Internal)?;
         fingerprint_key(&a.org, &fingerprint)
     };
     let gone = |k| Ok::<_, ApiError>(Operation::Delete { key: key_of(k)? });
+    let uid = account.uid;
     let (said, conditions, writes) = match change {
         Change::Create(_) => return Err(ApiError::AlreadyExists(a.path())),
         Change::Update(UpdateServiceAccountRequest { etag, spec }) => {
+            account.disabled = spec.disabled.unwrap_or(account.disabled);
             // An older copy, sent late, would make its keys work again.
-            if !spec.disabled && etag.is_none() {
+            if !account.disabled && etag.is_none() {
                 return Err(ApiError::FailedPrecondition(format!(
                     "{}: enabling it needs the etag that it was read with",
                     a.path()
                 )));
             }
-            account.disabled = spec.disabled;
             let each = account.keys.iter();
             let each = each.map(|k| put(key_of(k)?, &account.key_record(k)));
             let writes = each.collect::<Result<_, _>>()?;
-            let said = if spec.disabled { "disabled" } else { "enabled" };
+            let said = if account.disabled {
+                "disabled"
+            } else {
+                "enabled"
+            };
             (said.to_owned(), Vec::new(), writes)
         }
         Change::Delete(_) => {
@@ -288,7 +333,7 @@ async fn decide(
             writes.extend(count);
             ("deleted".to_owned(), vec![as_read], writes)
         }
-        Change::RemoveKey(named) => {
+        Change::RemoveKey(named, _) => {
             let at = account.keys.iter().position(|k| k.name == *named);
             let at =
                 at.ok_or_else(|| ApiError::NotFound(format!("key {named} of {}", a.path())))?;
@@ -306,14 +351,15 @@ async fn decide(
         }
     };
     Ok(Decided {
-        account,
+        account: (!matches!(change, Change::Delete(_))).then_some(account),
+        uid,
         said,
         conditions,
         writes,
     })
 }
 
-fn key_said(change: &str, key: &ServiceAccountKey) -> String {
+fn key_said(change: &str, key: &AccountKey) -> String {
     format!("changed, key {} {change}: {}", key.name, key.fingerprint)
 }
 
@@ -325,7 +371,7 @@ async fn new_key(
     by: &Authorized,
     account: &AccountRecord,
     asked: &CreateServiceAccountKeyRequest,
-) -> Result<(ServiceAccountKey, Vec<Condition>, Operation), ApiError> {
+) -> Result<(AccountKey, Vec<Condition>, Operation), ApiError> {
     let fingerprint = AdminFingerprint::parse(&asked.fingerprint).map_err(invalid)?;
     let now = now();
     let expire_time = asked.expires(now)?.to_offset(UtcOffset::UTC);
@@ -343,7 +389,8 @@ async fn new_key(
     }
     if account.keys.len() >= MAX_ACCOUNT_KEYS {
         return Err(ApiError::FailedPrecondition(format!(
-            "{} has {MAX_ACCOUNT_KEYS} keys, the most it can have: remove one first",
+            "{} has {MAX_ACCOUNT_KEYS} keys, the most it can have: remove one first, ended or \
+             not",
             a.path()
         )));
     }
@@ -363,7 +410,7 @@ async fn new_key(
     if keys >= MAX_ACCOUNT_KEYS_PER_ORGANIZATION {
         return Err(ApiError::FailedPrecondition(format!(
             "the service accounts in orgs/{} have {MAX_ACCOUNT_KEYS_PER_ORGANIZATION} keys, the \
-             most they can have: remove one first",
+             most they can have: remove one first, ended or not",
             a.org
         )));
     }
@@ -375,7 +422,7 @@ async fn new_key(
         v: Format,
         keys: keys + 1,
     };
-    let key = ServiceAccountKey {
+    let key = AccountKey {
         name: asked.name.clone(),
         fingerprint: text,
         create_time: now,
@@ -412,6 +459,31 @@ async fn fewer_keys(
 
 // ---------- the routes ----------
 
+/// The account `a` in `v` as a tenant is shown it. Of one that cannot be read, that alone is said.
+fn stored(st: &AppState, a: &AccountName, v: &Versioned) -> ServiceAccount {
+    if let Some(account) = a.decode(v) {
+        return shown(st, account, v.revision);
+    }
+    // For the log.
+    a.unread();
+    ServiceAccount {
+        metadata: ServiceAccountMeta {
+            name: a.name.clone(),
+            owner: a.owner(),
+            owner_uid: None,
+            uid: None,
+            etag: etag(st.cluster, v.revision),
+            create_time: None,
+            created_by: None,
+        },
+        spec: None,
+        status: ServiceAccountStatus {
+            keys: Vec::new(),
+            unreadable: true,
+        },
+    }
+}
+
 /// `account` as a tenant is shown it, its record stored at `revision`.
 fn shown(st: &AppState, account: AccountRecord, revision: u64) -> ServiceAccount {
     let AccountRecord {
@@ -430,23 +502,39 @@ fn shown(st: &AppState, account: AccountRecord, revision: u64) -> ServiceAccount
             name,
             owner,
             owner_uid: Some(owner_uid),
-            uid,
+            uid: Some(uid),
             etag: etag(st.cluster, revision),
-            create_time,
-            created_by: shown_author(created_by),
+            create_time: Some(create_time),
+            created_by: Some(shown_author(created_by)),
         },
-        spec: ServiceAccountSpec { disabled },
+        spec: Some(ServiceAccountSpec { disabled }),
         status: ServiceAccountStatus {
             keys: keys.into_iter().map(shown_key).collect(),
+            unreadable: false,
         },
     }
 }
 
-fn shown_key(key: ServiceAccountKey) -> ServiceAccountKey {
+fn shown_key(key: AccountKey) -> ServiceAccountKey {
+    let AccountKey {
+        name,
+        fingerprint,
+        create_time,
+        expire_time,
+        created_by,
+    } = key;
     ServiceAccountKey {
-        created_by: shown_author(key.created_by),
-        ..key
+        name,
+        fingerprint,
+        create_time,
+        expire_time,
+        created_by: shown_author(created_by),
     }
+}
+
+/// The account after a change that keeps it.
+fn kept(account: Option<AccountRecord>) -> Result<AccountRecord, ApiError> {
+    account.ok_or_else(|| ApiError::Internal("an account gone by a change that keeps it".into()))
 }
 
 pub async fn list_service_accounts(
@@ -462,7 +550,7 @@ pub async fn list_service_accounts(
     let (rows, next_page_token) = page(&st, q, &accounts(&org)?, key).await?;
     let read = |(key, v): (Key, Versioned)| {
         let a = AccountName::parse(org.as_str(), last_segment(&key))?;
-        Ok(shown(&st, a.read(&v)?, v.revision))
+        Ok(stored(&st, &a, &v))
     };
     let items = rows
         .into_iter()
@@ -483,7 +571,7 @@ pub async fn get_service_account(
     authorized.there()?;
     let found = st.seam.get(&account_key(&a.org, &a.name)?).await?;
     let v = found.ok_or_else(|| ApiError::NotFound(a.path()))?;
-    Ok(Show(shown(&st, a.read(&v)?, v.revision)))
+    Ok(Show(stored(&st, &a, &v)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -501,7 +589,7 @@ pub async fn create_service_account(
     let a = AccountName::parse(&org, &query(q)?.service_account_id)?;
     let change = Change::Create(body(b)?);
     let (account, revision) = write(&st, by, a, change).await?;
-    Ok(Show(shown(&st, account, revision)))
+    Ok(Show(shown(&st, kept(account)?, revision)))
 }
 
 pub async fn update_service_account(
@@ -513,7 +601,7 @@ pub async fn update_service_account(
     let a = AccountName::parse(&org, &account)?;
     let change = Change::Update(body(b)?);
     let (account, revision) = write(&st, by, a, change).await?;
-    Ok(Show(shown(&st, account, revision)))
+    Ok(Show(shown(&st, kept(account)?, revision)))
 }
 
 /// Deletes an account and its keys. The roles given to it stay until they are removed, and give
@@ -538,18 +626,21 @@ pub async fn create_service_account_key(
 ) -> Result<Show<ServiceAccountKey>, ApiError> {
     let a = AccountName::parse(&org, &account)?;
     let change = Change::AddKey(body(b)?);
-    let (mut account, _) = write(&st, by, a, change).await?;
-    let added = account.keys.pop().map(shown_key).map(Show);
+    let (account, _) = write(&st, by, a, change).await?;
+    let added = kept(account)?.keys.pop().map(shown_key).map(Show);
     added.ok_or_else(|| ApiError::Internal("a key added to an account that has none".into()))
 }
 
+/// Removes a key. With the account's etag, only from the account as it was seen: a request that
+/// comes late then takes away no key added since under the same name.
 pub async fn delete_service_account_key(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path((org, account, key)): Path<(String, String, String)>,
+    q: Params<DeleteQuery>,
 ) -> Result<Show<Empty>, ApiError> {
     let a = AccountName::parse(&org, &account)?;
-    let change = Change::RemoveKey(name("key", &key)?);
+    let change = Change::RemoveKey(name("key", &key)?, query(q)?.etag.map(Etag));
     write(&st, by, a, change).await?;
     Ok(Show(Empty {}))
 }

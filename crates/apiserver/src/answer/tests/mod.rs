@@ -409,16 +409,17 @@ impl Stored {
         } = samples::service_account();
         let account = AccountRecord {
             v: Format,
-            uid: metadata.uid,
+            uid: metadata.uid.unwrap(),
             owner: AccountOwner::Organization {
                 org: Name::new("acme").unwrap(),
             },
             owner_uid: self.organization.metadata.uid,
             name: metadata.name,
-            disabled: spec.disabled,
-            keys: status.keys,
-            create_time: metadata.create_time,
-            created_by: metadata.created_by,
+            disabled: spec.unwrap().disabled,
+            // Stored as it is shown.
+            keys: serde_json::from_slice(&json_of(&status.keys)).unwrap(),
+            create_time: metadata.create_time.unwrap(),
+            created_by: metadata.created_by.unwrap(),
         };
         let key = &account.keys[0];
         let (_, hex) = key.fingerprint.split_once(':').unwrap();
@@ -867,6 +868,8 @@ fn row(route: &Route) -> Option<Row> {
             (Verb::Get, _) => {
                 let mut all = set(samples::SERVICE_ACCOUNT_SHOWN);
                 all.remove("metadata.owner.project");
+                // Of one that cannot be read alone (`an_account_that_cannot_be_read_can_be_deleted`).
+                all.remove("status.unreadable");
                 Row {
                     all: Some(all),
                     ..row(ask(live(), "", ""))

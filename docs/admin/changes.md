@@ -500,8 +500,9 @@ of its reads, lists, creates and changes:
   and no role can be given to an account.
 - A key is recorded by its fingerprint. Never send a key or a certificate. It ends after 90 days unless the request
   says otherwise, and after 366 at most.
-- An organization can have 256 accounts and 2,048 keys, an account 2 keys: enough to put a new one in the old one's
-  place.
+- An organization can have 256 accounts and 2,048 keys, an account 2 keys, ended ones among them: enough to put a
+  new one in the old one's place, then remove the old one.
+- One that cannot be read is in the list with `unreadable`. None of its keys works; delete it and make it again.
 
 ## The log names the administrator key that changed a node
 

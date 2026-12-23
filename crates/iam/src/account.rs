@@ -10,11 +10,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::iam::{AccountOwner, MAX_ACCOUNT_KEYS, ServiceAccountKey};
+use torngat_api::iam::{AccountOwner, MAX_ACCOUNT_KEYS};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
 use crate::Format;
+
+/// A key in its account's record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountKey {
+    /// No other key of the account has it.
+    pub name: Name,
+    /// As [`AdminFingerprint`] is written; no other key of the account has it.
+    pub fingerprint: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expire_time: OffsetDateTime,
+    pub created_by: String,
+}
 
 /// A service account as stored, at-rest format version 1: JSON with these fields and no other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +45,7 @@ pub struct AccountRecord {
     /// None of its keys works while it is set.
     pub disabled: bool,
     /// At most [`MAX_ACCOUNT_KEYS`].
-    pub keys: Vec<ServiceAccountKey>,
+    pub keys: Vec<AccountKey>,
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
     pub created_by: String,
@@ -42,13 +57,17 @@ impl AccountRecord {
     pub fn decode(owner: &AccountOwner, name: &str, value: &[u8]) -> Option<Self> {
         let read: Self = exact(value)?;
         let its_own = read.owner == *owner && read.name.as_str() == name && !read.uid.is_nil();
-        let good = |k: &ServiceAccountKey| AdminFingerprint::parse(&k.fingerprint).is_ok();
-        let can_be = read.keys.len() <= MAX_ACCOUNT_KEYS && read.keys.iter().all(good);
+        let good = |(at, k): (usize, &AccountKey)| {
+            let same =
+                |other: &AccountKey| other.name == k.name || other.fingerprint == k.fingerprint;
+            AdminFingerprint::parse(&k.fingerprint).is_ok() && !read.keys[..at].iter().any(same)
+        };
+        let can_be = read.keys.len() <= MAX_ACCOUNT_KEYS && read.keys.iter().enumerate().all(good);
         (its_own && can_be).then_some(read)
     }
 
     /// What is stored under the fingerprint of `key`, one of this account's.
-    pub fn key_record(&self, key: &ServiceAccountKey) -> AccountKeyRecord {
+    pub fn key_record(&self, key: &AccountKey) -> AccountKeyRecord {
         AccountKeyRecord {
             v: Format,
             owner: KeyOwner::Organization {},
@@ -96,6 +115,13 @@ impl AccountKeyRecord {
     pub fn decode(value: &[u8]) -> Option<Self> {
         exact(value)
     }
+
+    /// Whether `value` says that it is a key of the organization's own account `name`, in whatever
+    /// version: the keys of an account whose record cannot be read are found by it, to be deleted.
+    pub fn says_of(value: &[u8], name: &Name) -> bool {
+        let read: Value = serde_json::from_slice(value).unwrap_or_default();
+        read["account"] == name.as_str() && read["owner"]["kind"] == "organization"
+    }
 }
 
 /// How many keys the accounts in an organization have, at-rest format version 1:
@@ -134,6 +160,9 @@ mod tests {
     const KEY: &str = r#"{"v":1,"owner":{"kind":"organization"},"organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","account":"app","account_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","key":"ci","expire_time":"2027-03-23T10:00:00Z","disabled":false}"#;
     const COUNT: &str = r#"{"v":1,"keys":3}"#;
 
+    /// Times are stored to the nanosecond.
+    const FRACTIONS: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","owner":{"kind":"organization","org":"acme"},"owner_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","name":"app","disabled":true,"keys":[{"name":"ci","fingerprint":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","create_time":"2026-12-23T10:00:00.5Z","expire_time":"2027-03-23T10:00:00.123456789Z","created_by":"laptop"}],"create_time":"2026-12-23T09:00:00.000000001Z","created_by":"laptop"}"#;
+
     fn acme() -> AccountOwner {
         let org = Name::new("acme").unwrap();
         AccountOwner::Organization { org }
@@ -162,6 +191,9 @@ mod tests {
             ..read
         };
         assert!(off.key_record(&off.keys[0]).disabled);
+        let read = account(FRACTIONS.as_bytes()).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), FRACTIONS);
+        assert_eq!(read.keys[0].expire_time.nanosecond(), 123_456_789);
     }
 
     /// Another version, a field too many or too few, another form and another one's record are
@@ -211,6 +243,14 @@ mod tests {
         more["ceiling"] = json!("viewer");
         let mut bad = key.clone();
         bad["fingerprint"] = json!(HEX);
+        let (mut same_name, mut same_print) = (key.clone(), key.clone());
+        same_name["fingerprint"] = json!(format!("torngatk1-sha256:{}", "01".repeat(32)));
+        same_print["name"] = json!("next");
+        let mut second = same_name.clone();
+        second["name"] = json!("next");
+        let mut two = good.clone();
+        two["keys"] = json!([key, second]);
+        assert!(account(two.to_string().as_bytes()).is_some());
         for (field, value) in [
             ("uid", json!(Uuid::nil())),
             ("name", json!("web")),
@@ -219,6 +259,8 @@ mod tests {
             ("keys", json!([key, key, key])),
             ("keys", json!([more])),
             ("keys", json!([bad])),
+            ("keys", json!([key, same_name])),
+            ("keys", json!([key, same_print])),
         ] {
             let mut other = good.clone();
             other[field] = value.clone();

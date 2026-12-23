@@ -8560,8 +8560,8 @@ async fn no_log_field_holds_an_account_s_bare_name() {
     let logs = LogCapture::start();
     let all = "/v1/orgs/acme/serviceAccounts";
     let (new, one) = (
-        format!("{all}?service_account_id=app"),
-        format!("{all}/app"),
+        format!("{all}?service_account_id=billing-bot"),
+        format!("{all}/billing-bot"),
     );
     let print = format!("torngatk1-sha256:{}", "0f".repeat(32));
     let key = json!({"name": "ci", "fingerprint": print});
@@ -8601,8 +8601,13 @@ async fn no_log_field_holds_an_account_s_bare_name() {
         &format!("changed, key ci removed: {print}"),
         "deleted",
     ];
-    let object = format!("object=orgs/acme/serviceAccounts/app uid={uid} by_name=test");
+    let object = format!("object=orgs/acme/serviceAccounts/billing-bot uid={uid} by_name=test");
     assert_eq!(lines, said.map(|s| format!("service account {s} {object}")));
+    // Nowhere else in the log either.
+    for line in log.lines() {
+        let rest = line.replace("orgs/acme/serviceAccounts/billing-bot", "");
+        assert!(!rest.contains("billing-bot"), "{line}");
+    }
     e.store.shutdown().await.unwrap();
 }
 

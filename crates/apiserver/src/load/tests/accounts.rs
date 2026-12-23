@@ -35,6 +35,12 @@ fn key(name: &str, n: u8) -> Value {
     json!({"name": name, "fingerprint": fingerprint(n)})
 }
 
+/// `uri` with the etag of `account`, as it was answered.
+fn with_etag(uri: &str, account: &Value) -> String {
+    let etag = account["metadata"]["etag"].as_str().unwrap();
+    format!("{uri}?etag={}", etag.replace('"', "%22"))
+}
+
 fn is_disabled(disabled: bool) -> Value {
     json!({"spec": {"disabled": disabled}})
 }
@@ -358,8 +364,7 @@ async fn a_deleted_account_leaves_no_key() {
     e.new_key("app", "next", 2).await;
     e.new_key("web", "ci", 3).await;
     let uri = format!("{ALL}/app");
-    let old = first["metadata"]["etag"].as_str().unwrap();
-    let late = format!("{uri}?etag={}", old.replace('"', "%22"));
+    let late = with_etag(&uri, &first);
     e.refused(
         ("DELETE", &late, json!({})),
         StatusCode::CONFLICT,
@@ -509,8 +514,7 @@ async fn the_accounts_are_the_organization_s_administrators() {
     e.store.shutdown().await.unwrap();
 }
 
-/// An account that cannot be read is never taken for none. A count that cannot be read lets no key
-/// in, and keeps none from being taken away.
+/// A count that cannot be read lets no key in, and keeps none from being taken away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_damaged_count_keeps_no_key() {
     const UNREAD: (StatusCode, &str) = (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE");
@@ -526,19 +530,201 @@ async fn a_damaged_count_keeps_no_key() {
     assert!(e.under("accountkeys").await.is_empty());
     let left = e.store.get(&at(COUNT)).await.unwrap().unwrap().value;
     assert_eq!(left, damaged.to_string().into_bytes());
+    e.store.shutdown().await.unwrap();
+}
 
-    e.put("iam/orgs/acme/serviceaccounts/bad", json!({"v": 2}))
-        .await;
-    for uri in [ALL.to_owned(), format!("{ALL}/bad")] {
-        e.refused(("GET", &uri, json!({})), UNREAD.0, UNREAD.1)
-            .await;
+/// An account whose record is damaged, or a later version's, is listed and read as one that cannot
+/// be read, beside the others, and takes no change but its delete, which takes its keys with it:
+/// those that name it in the index, and not a project's account's of its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_cannot_be_read_can_be_deleted() {
+    const UNREAD: (StatusCode, &str) = (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE");
+    let e = Env::new().await;
+    for (n, name) in [(1, "app"), (2, "later"), (3, "web")] {
+        e.new_account(name).await;
+        e.new_key(name, "ci", n).await;
     }
-    let new = format!("{ALL}?service_account_id=bad");
-    e.refused(
-        ("POST", &new, json!({})),
-        StatusCode::CONFLICT,
-        "ALREADY_EXISTS",
-    )
+    e.new_key("app", "next", 4).await;
+    let index = async |n: u8, change: fn(&mut Value)| {
+        let half = AdminFingerprint([n; 32]).hex().split_off(32);
+        let key = format!("iam/orgs/acme/accountkeys/{half}/{half}");
+        let old = e.store.get(&at(&key)).await.unwrap().unwrap().value;
+        let mut record = serde_json::from_slice(&old).unwrap();
+        change(&mut record);
+        (key, record)
+    };
+    // A later version of a key's record too, and a key of the account `app` of a project.
+    let (later_key, record) = index(2, |r| (r["v"], r["ceiling"]) = (json!(2), json!("x"))).await;
+    e.put(&later_key, record).await;
+    let (_, of_project) = index(1, |r| {
+        r["owner"] = json!({"kind": "project", "project": "web", "project_uid": Uuid::nil()});
+    })
     .await;
+    let nines = "09".repeat(16);
+    let project_key = format!("iam/orgs/acme/accountkeys/{nines}/{nines}");
+    e.put(&project_key, of_project).await;
+    let record = |name: &str| at(&format!("iam/orgs/acme/serviceaccounts/{name}"));
+    let later = e.store.get(&record("later")).await.unwrap().unwrap().value;
+    let mut later: Value = serde_json::from_slice(&later).unwrap();
+    (later["v"], later["ceiling"]) = (json!(2), json!("x"));
+    e.put(record("later").as_str(), later).await;
+    e.put_raw(record("app").as_str(), b"{".to_vec()).await;
+
+    let all = e.done("GET", ALL, json!({})).await;
+    let web = e.done("GET", &format!("{ALL}/web"), json!({})).await;
+    assert_eq!(all["items"][2], web);
+    assert_eq!(web["status"]["keys"][0]["name"], "ci");
+    for (item, name) in [(0, "app"), (1, "later")] {
+        let shown = &all["items"][item];
+        let etag = shown["metadata"]["etag"].clone();
+        let owner = json!({"kind": "organization", "org": "acme"});
+        let want = json!({
+            "metadata": {"name": name, "owner": owner, "etag": etag},
+            "status": {"keys": [], "unreadable": true},
+        });
+        assert_eq!(*shown, want);
+        let uri = format!("{ALL}/{name}");
+        assert_eq!(e.done("GET", &uri, json!({})).await, want);
+        for (method, uri, body) in [
+            ("PATCH", uri.clone(), is_disabled(true)),
+            ("POST", format!("{uri}/keys"), key("new", 5)),
+            ("DELETE", format!("{uri}/keys/ci"), json!({})),
+        ] {
+            e.refused((method, &uri, body), UNREAD.0, UNREAD.1).await;
+        }
+        let new = format!("{ALL}?service_account_id={name}");
+        let new = ("POST", &*new, json!({}));
+        e.refused(new, StatusCode::CONFLICT, "ALREADY_EXISTS").await;
+        let stale = with_etag(&uri, &web);
+        let stale = ("DELETE", &*stale, json!({}));
+        e.refused(stale, StatusCode::CONFLICT, "ABORTED").await;
+        e.done("DELETE", &with_etag(&uri, shown), json!({})).await;
+    }
+    assert_eq!(e.count().await, Some(1));
+    e.delete(&project_key).await;
+    e.keys_follow_their_accounts().await;
+    e.new_account("app").await;
+    e.new_key("app", "ci", 1).await;
+    e.keys_follow_their_accounts().await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// What a change leaves out stays as it is: with the etag and nothing else, none enables an account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_leaves_disabled_out_enables_no_account() {
+    let e = Env::new().await;
+    e.new_account("app").await;
+    let uri = format!("{ALL}/app");
+    let off = e.done("PATCH", &uri, is_disabled(true)).await;
+    let before = e.moved().await;
+    let etag = &off["metadata"]["etag"];
+    for body in [json!({"etag": etag, "spec": {}}), json!({"spec": {}})] {
+        assert_eq!(e.done("PATCH", &uri, body).await, off);
+    }
+    assert_eq!(e.moved().await, before);
+    assert!(e.accounts().await["app"].disabled);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A key added while its account is disabled is disabled too, and one added while its account is
+/// deleted is not: each was decided from the account before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_create_in_flight_sees_the_account_disabled_or_deleted() {
+    let e = Env::new().await;
+    e.new_account("app").await;
+    let uri = format!("{ALL}/app");
+    for (n, method, body, want) in [
+        (1, "PATCH", is_disabled(true), StatusCode::OK),
+        (2, "DELETE", json!({}), StatusCode::NOT_FOUND),
+    ] {
+        let (reached, go) = e.store.pause_after_next_get(at(COUNT));
+        let of_app = format!("{uri}/keys");
+        let create = e.by_key("POST", &of_app, key(&format!("k{n}"), n));
+        let change = async {
+            made(reached).await;
+            e.done(method, &uri, body).await;
+            drop(go);
+        };
+        let (create, ()) = tokio::join!(create, change);
+        assert_eq!(create.0, want, "{}", create.1);
+        e.keys_follow_their_accounts().await;
+        let index = e.under("accountkeys").await;
+        let marked = |v: &Vec<u8>| AccountKeyRecord::decode(v).unwrap().disabled;
+        assert_eq!(index.len(), if n == 1 { 1 } else { 0 });
+        assert!(index.values().all(marked));
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A key's delete sent with the account's etag, late, takes away no key added since under the same
+/// name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_key_delete_removes_no_new_key_of_the_name() {
+    let e = Env::new().await;
+    e.new_account("app").await;
+    e.new_key("app", "ci", 1).await;
+    let uri = format!("{ALL}/app");
+    let seen = e.done("GET", &uri, json!({})).await;
+    let delete = with_etag(&format!("{uri}/keys/ci"), &seen);
+    e.done("DELETE", &delete, json!({})).await;
+    e.new_key("app", "ci", 2).await;
+    let late = ("DELETE", &*delete, json!({}));
+    e.refused(late, StatusCode::CONFLICT, "ABORTED").await;
+    assert_eq!(
+        e.accounts().await["app"].keys[0].fingerprint,
+        fingerprint(2)
+    );
+    e.keys_follow_their_accounts().await;
+    e.done("DELETE", &format!("{uri}/keys/ci"), json!({})).await;
+    assert_eq!(e.count().await, Some(0));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A recorded key is no credential yet: who presents it is refused as with one that nobody knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_account_key_opens_nothing_yet() {
+    let e = Env::new().await;
+    e.new_account("app").await;
+    e.new_key("app", "ci", 1).await;
+    for uri in [ALL, NETWORKS, PROVIDERS, "/v1/orgs/acme/whoami"] {
+        let mut answers = Vec::new();
+        for n in [1, 2] {
+            let app = crate::router_with(e.st.clone(), Arc::new(Roles::default()));
+            let key = testing::proved(Some(AdminFingerprint([n; 32])));
+            let r = Request::builder().uri(uri).extension(key);
+            let r = r.body(Body::empty()).unwrap();
+            let (head, body) = app.oneshot(r).await.unwrap().into_parts();
+            assert_eq!(head.status, StatusCode::UNAUTHORIZED, "{uri} {n}");
+            answers.push(to_bytes(body, usize::MAX).await.unwrap());
+        }
+        assert_eq!(answers[0], answers[1], "{uri}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The answer to a key's create has the end that was asked for, and 90 days when none was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_key_s_answer_has_its_end() {
+    let time = |v: &Value, field: &str| {
+        let at = v[field].as_str().unwrap();
+        time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap()
+    };
+    let e = Env::new().await;
+    e.new_account("app").await;
+    let added = e.new_key("app", "ci", 1).await;
+    let lasts = time(&added, "expire_time") - time(&added, "create_time");
+    assert_eq!(lasts, time::Duration::days(90));
+    let end = time::OffsetDateTime::now_utc() + time::Duration::days(10);
+    let end = end.to_offset(time::UtcOffset::from_hms(-5, 0, 0).unwrap());
+    let mut asked = key("next", 2);
+    asked["expire_time"] = json!(
+        end.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    );
+    let uri = format!("{ALL}/app/keys");
+    let added = e.done("POST", &uri, asked).await;
+    assert_eq!(time(&added, "expire_time"), end);
+    let read = e.done("GET", &format!("{ALL}/app"), json!({})).await;
+    assert_eq!(read["status"]["keys"][1], added);
     e.store.shutdown().await.unwrap();
 }

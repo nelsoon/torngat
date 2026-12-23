@@ -754,11 +754,17 @@ pub struct ServiceAccountMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_uid: Option<Uuid>,
     /// An account made again under its name has another uid.
-    pub uid: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<Uuid>,
     pub etag: Etag,
-    #[serde(with = "time::serde::rfc3339")]
-    pub create_time: OffsetDateTime,
-    pub created_by: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub create_time: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 /// What a client says of a service account.
@@ -791,6 +797,10 @@ pub struct ServiceAccountStatus {
     /// At most [`MAX_ACCOUNT_KEYS`].
     #[serde(default)]
     pub keys: Vec<ServiceAccountKey>,
+    /// What is stored cannot be read: none of its keys works, and only its name, its owner and its
+    /// etag are known. It can be deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 /// An identity for a program, granted roles as a person is. Not an [`crate::Object`]: it can belong
@@ -798,7 +808,9 @@ pub struct ServiceAccountStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceAccount {
     pub metadata: ServiceAccountMeta,
-    pub spec: ServiceAccountSpec,
+    /// Absent when what is stored cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<ServiceAccountSpec>,
     #[serde(default)]
     pub status: ServiceAccountStatus,
 }
@@ -811,6 +823,18 @@ pub struct CreateServiceAccountRequest {
     pub spec: ServiceAccountSpec,
 }
 
+/// What a `PATCH` changes of a service account: what is left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateServiceAccountSpec {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub disabled: Option<bool>,
+}
+
 /// Body of a `PATCH` of a service account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -819,7 +843,7 @@ pub struct UpdateServiceAccountRequest {
     /// account, and not to disable one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<Etag>,
-    pub spec: ServiceAccountSpec,
+    pub spec: UpdateServiceAccountSpec,
 }
 
 /// Body of a `POST` that adds a key to a service account. The key is made where it is used: no
@@ -1464,7 +1488,14 @@ mod tests {
         let change = json!({"etag": "7-abc", "spec": {"disabled": true}});
         let read: UpdateServiceAccountRequest = serde_json::from_value(change.clone()).unwrap();
         assert_eq!(serde_json::to_value(read).unwrap(), change);
-        for bad in [json!({}), json!({"spec": {}, "labels": {}})] {
+        let left_out = json!({"spec": {}});
+        let read: UpdateServiceAccountRequest = serde_json::from_value(left_out).unwrap();
+        assert_eq!(read.spec.disabled, None);
+        for bad in [
+            json!({}),
+            json!({"spec": {}, "labels": {}}),
+            json!({"spec": {"disabled": null}}),
+        ] {
             assert!(serde_json::from_value::<UpdateServiceAccountRequest>(bad).is_err());
         }
     }
