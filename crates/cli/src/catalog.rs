@@ -29,11 +29,11 @@ pub(crate) struct One {
 
 pub(crate) async fn catalog(c: &Client, cli: &Cli, cmd: &CatalogCmd) -> Result<(), String> {
     let (kind, one, columns) = match cmd {
-        CatalogCmd::Images(one) => ("images", one, &output::CATALOG_IMAGES),
-        CatalogCmd::VolumeTypes(one) => ("volumeTypes", one, &output::CATALOG_VOLUME_TYPES),
-        CatalogCmd::Networks(one) => ("networks", one, &output::CATALOG_NETWORKS),
+        CatalogCmd::Images(one) => ("catalog/images", one, &output::CATALOG_IMAGES),
+        CatalogCmd::VolumeTypes(one) => ("catalog/volumeTypes", one, &output::CATALOG_VOLUME_TYPES),
+        CatalogCmd::Networks(one) => ("catalog/networks", one, &output::CATALOG_NETWORKS),
     };
-    let path = format!("/v1/orgs/{}/catalog/{kind}", one.org);
+    let path = format!("/v1/orgs/{}/{kind}", one.org);
     let Some(name) = &one.name else {
         return show_list(c, cli, &path, columns).await;
     };
