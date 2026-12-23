@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::creates::{NotMade, RequestId, create_in};
 use crate::crud::{CAS_RETRIES, Input, Kind, Update, new_object, retry_wait};
+use crate::node_records::NodeRecords;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::{Resolved, resolve, uid_now};
 use crate::{ApiError, AppState};
@@ -898,7 +899,8 @@ pub async fn update_node(
         by: by.name().clone(),
     });
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
-    with_server_status(&st, &mut node, &members, &mut None).await?;
+    let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
+    with_server_status(&st, &mut node, &members, &records, &mut None).await?;
     Ok(Json(node))
 }
 
@@ -1165,18 +1167,21 @@ pub async fn get_node(
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
     let mut node: Node = decode(&st, v)?;
     let members = crate::members::read(&st).await?;
-    with_server_status(&st, &mut node, &members, &mut None).await?;
+    let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
+    with_server_status(&st, &mut node, &members, &records, &mut None).await?;
     Ok(Json(node))
 }
 
 /// Shows what the server keeps of a node apart from its record: its certificate, from its
 /// identity (the newest certificate issued to it), its member record of the store and the removals
 /// of its member roles that are not over (from `members` and the node's own report), and the last
-/// check of its boot, whatever the stored status says.
+/// check of its boot, whatever the stored status says. `records` were read for this node, after
+/// its record.
 async fn with_server_status(
     st: &AppState,
     node: &mut Node,
     members: &torngat_members::Members,
+    records: &NodeRecords,
     holders: &mut Option<HoldersByNode>,
 ) -> Result<(), ApiError> {
     (node.status.member, node.status.member_error) =
@@ -1189,7 +1194,7 @@ async fn with_server_status(
     );
     // And that of `compute` (#240 RR-6), from its removal record.
     let now = time::OffsetDateTime::now_utc();
-    let compute = crate::removals::compute_entry(st, node, now, holders).await?;
+    let compute = crate::removals::compute_entry(st, node, now, records, holders).await?;
     node.status.role_removals.extend(compute);
     // What this controller's scheduler says of itself while it leads (#157 PR B2): on its own
     // node only, from memory, never stored; before the roles, whose health shows a pause.
@@ -1199,13 +1204,11 @@ async fn with_server_status(
         .filter(|_| st.seam.node() == Some(&node.metadata.name));
     // Each role with its placement and its health (#167 PR 6), from all of the above.
     node.status.roles = torngat_api::node::roles_view(node);
-    node.status.boot = st
-        .seam
+    node.status.boot = records
         .get(&boot_record_key(&node.metadata.name)?)
-        .await?
-        .and_then(|v| torngat_pki::BootRecord::decode(&v.value).ok())
+        .and_then(|v| torngat_pki::BootRecord::decode(v).ok())
         .map(|r| r.check());
-    with_certificate(st, node).await
+    with_certificate(records, node)
 }
 
 /// The instances assigned to each node, once read ([`crate::removals::holders`]).
@@ -1220,12 +1223,12 @@ pub(crate) fn boot_record_key(n: &Name) -> Result<Key, ApiError> {
 
 /// Shows the node's certificate from its identity (the newest certificate issued to it): server
 /// state, whatever the stored status says.
-async fn with_certificate(st: &AppState, node: &mut Node) -> Result<(), ApiError> {
-    let ident = st.seam.get(&identity_key(&node.metadata.name)?).await?;
+fn with_certificate(records: &NodeRecords, node: &mut Node) -> Result<(), ApiError> {
+    let ident = records.get(&identity_key(&node.metadata.name)?);
     let held = node.status.held_certificate_expire_time;
     let now = time::OffsetDateTime::now_utc();
     node.status.certificate = ident
-        .and_then(|v| serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value).ok())
+        .and_then(|v| serde_json::from_slice::<torngat_pki::NodeIdentity>(v).ok())
         .map(|i| i.certificate_status(now, held));
     Ok(())
 }
@@ -1503,10 +1506,13 @@ pub async fn list_nodes(
         Prefix::new("platform", ["nodes"]).map_err(|e| ApiError::Internal(e.to_string()))?;
     let Json(mut page) = list::<NodeSpec, NodeStatus>(&st, q, &prefix, node_key).await?;
     let members = crate::members::read(&st).await?;
+    // The page's records are read together (#160), after the nodes' own.
+    let names: Vec<&Name> = page.items.iter().map(|n| &n.metadata.name).collect();
+    let records = NodeRecords::read(&st, &names).await?;
     // The instances by node are read once for the page, by the first node with a removal.
     let mut holders = None;
     for node in &mut page.items {
-        with_server_status(&st, node, &members, &mut holders).await?;
+        with_server_status(&st, node, &members, &records, &mut holders).await?;
     }
     Ok(Json(page))
 }

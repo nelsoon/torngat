@@ -42,6 +42,7 @@ mod images;
 mod join_tokens;
 mod members;
 mod networks;
+mod node_records;
 pub mod places;
 mod registrations;
 mod removals;
