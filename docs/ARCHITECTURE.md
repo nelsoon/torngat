@@ -47,7 +47,9 @@ list beside it; the `spec` is shown whole. The API's routes do not answer the vi
 answer the stored objects.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
-read, changed and deleted; no folder yet). In the keyspace `tenancy`:
+read, changed and deleted; no folder yet). Four names are reserved, refused by the function that writes an
+organization; no code treats an organization by its name (#553; the platform's own is not built yet). In the keyspace
+`tenancy`:
 
 | Key | Holds |
 |---|---|
