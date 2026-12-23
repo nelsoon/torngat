@@ -94,13 +94,13 @@ pub(crate) async fn show_removals(
     Ok(())
 }
 
-/// The typed confirmation of an act that cannot be taken back (`force-remove`, `forget`): the
-/// node's name, given with `--confirm` (`given`), or typed at a prompt written to `out` and read
-/// from `input` when that is a terminal (`tty`). Refused otherwise. `--confirm` takes only a name
-/// (key text pasted there by mistake is refused by the parser, unprinted), and a wrong one is not
-/// repeated.
+/// The typed confirmation of an act that cannot be taken back (`force-remove`, `forget`, `org
+/// delete`): the name of the `what` (a node, an organization), given with `--confirm`
+/// (`given`), or typed at a prompt written to `out` and read from `input` when that is a terminal
+/// (`tty`). Refused otherwise. `--confirm` takes only a name (key text pasted there by mistake is
+/// refused by the parser, unprinted), and a wrong one is not repeated.
 fn confirm_name(
-    node: &Name,
+    (what, name): (&str, &Name),
     given: Option<&Name>,
     tty: bool,
     input: &mut dyn std::io::BufRead,
@@ -108,29 +108,38 @@ fn confirm_name(
 ) -> Result<(), String> {
     let refused = |why: &str| Err(format!("not confirmed ({why}): nothing was done"));
     if let Some(g) = given {
-        return if g == node {
+        return if g == name {
             Ok(())
         } else {
-            refused(&format!("--confirm does not name node {node}"))
+            refused(&format!("--confirm does not name {what} {name}"))
         };
     }
     if !tty {
         return refused(&format!(
-            "standard input is not a terminal: give --confirm {node} to confirm without one"
+            "standard input is not a terminal: give --confirm {name} to confirm without one"
         ));
     }
-    write!(out, "Type the node's name ({node}) to go on: ")
+    write!(out, "Type the {what}'s name ({name}) to go on: ")
         .and_then(|()| out.flush())
         .map_err(|e| format!("cannot ask for the confirmation: {e}"))?;
     let mut line = String::new();
     input
         .read_line(&mut line)
         .map_err(|e| format!("cannot read the confirmation: {e}"))?;
-    if line.trim_end_matches(['\n', '\r']) == node.as_str() {
+    if line.trim_end_matches(['\n', '\r']) == name.as_str() {
         Ok(())
     } else {
-        refused("the name typed is not the node's")
+        refused(&format!("the name typed is not the {what}'s"))
     }
+}
+
+/// [`confirm_name`] on standard input, its prompt on standard error.
+pub(crate) fn confirm(named: (&str, &Name), given: Option<&Name>) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    let tty = stdin.is_terminal();
+    let (input, out) = (&mut stdin.lock(), &mut std::io::stderr());
+    confirm_name(named, given, tty, input, out)
 }
 
 /// `torngat node force-remove <node> <role>` (`role` given) and `torngat member forget <node>`:
@@ -150,7 +159,7 @@ pub(crate) async fn end_waits(
     cli: &Cli,
     node: &Name,
     role: Option<torngat_api::node::Role>,
-    (confirm, drop_report_time): (Option<&Name>, bool),
+    (confirmed, drop_report_time): (Option<&Name>, bool),
 ) -> Result<(), String> {
     let what = role.map_or("a member role", |r| r.name());
     let mine: Vec<Value> = removals(c, false)
@@ -217,15 +226,7 @@ pub(crate) async fn end_waits(
         eprintln!("{}", output::removal_line(r).unwrap_or_default());
         eprintln!("{}", output::end_wait_text(r));
     }
-    use std::io::IsTerminal;
-    let stdin = std::io::stdin();
-    confirm_name(
-        node,
-        confirm,
-        stdin.is_terminal(),
-        &mut stdin.lock(),
-        &mut std::io::stderr(),
-    )?;
+    confirm(("node", node), confirmed)?;
     let json = cli.output == Some(Format::Json);
     let mut answers = Vec::new();
     let mut skipped = Vec::new();
@@ -324,7 +325,7 @@ pub(crate) async fn force_compute(
     c: &Client,
     cli: &Cli,
     node: &Name,
-    confirm: Option<&Name>,
+    confirmed: Option<&Name>,
     wait: Option<u64>,
 ) -> Result<(), String> {
     let r = compute_removal(c, node).await?;
@@ -359,15 +360,7 @@ pub(crate) async fn force_compute(
         let line = format!("  {}: stopped, then {then}", output::field(h, "/instance"));
         eprintln!("{}", output::sanitize(line.as_bytes()));
     }
-    use std::io::IsTerminal;
-    let stdin = std::io::stdin();
-    confirm_name(
-        node,
-        confirm,
-        stdin.is_terminal(),
-        &mut stdin.lock(),
-        &mut std::io::stderr(),
-    )?;
+    confirm(("node", node), confirmed)?;
     let mut body = json!({"role": "compute", "number": number});
     if let Some(w) = wait {
         body["wait_seconds"] = json!(w);
@@ -463,7 +456,7 @@ mod tests {
         let confirm = |given: Option<&Name>, tty: bool, typed: &str| {
             let mut input = std::io::Cursor::new(typed.as_bytes().to_vec());
             let mut out = Vec::new();
-            let r = confirm_name(&node, given, tty, &mut input, &mut out);
+            let r = confirm_name(("node", &node), given, tty, &mut input, &mut out);
             (r, String::from_utf8(out).unwrap(), input.position())
         };
         let (r, prompt, _) = confirm(None, true, "n1\n");
@@ -494,5 +487,28 @@ mod tests {
         let (r, prompt, read) = confirm(None, false, "n1\n");
         assert!(r.unwrap_err().contains("--confirm n1"));
         assert_eq!((prompt.as_str(), read), ("", 0));
+    }
+
+    /// The same question for an organization names it so.
+    #[test]
+    fn the_confirmation_of_an_organization_names_it() {
+        let acme = n("acme");
+        let confirm = |given, tty, typed: &str| {
+            let (mut input, mut out) = (typed.as_bytes(), Vec::new());
+            let named = ("organization", &acme);
+            let r = confirm_name(named, given, tty, &mut input, &mut out);
+            (r, String::from_utf8(out).unwrap())
+        };
+        let asked = "Type the organization's name (acme) to go on: ";
+        assert_eq!(confirm(None, true, "acme\n"), (Ok(()), asked.to_owned()));
+        for typed in ["yes\n", "y\n", "acme2\n", "\n", ""] {
+            let e = confirm(None, true, typed).0.unwrap_err();
+            assert!(e.contains("not the organization's"), "{typed:?}: {e}");
+        }
+        let (r, prompt) = confirm(None, false, "acme\n");
+        assert!(r.unwrap_err().contains("give --confirm acme to confirm"));
+        assert_eq!(prompt, "");
+        let e = confirm(Some(&n("acme2")), true, "acme\n").0.unwrap_err();
+        assert!(e.contains("does not name organization acme"), "{e}");
     }
 }

@@ -437,7 +437,8 @@ mod tests {
                 "TORNGAT_API",
                 "TORNGAT_CA_FILE",
                 "TORNGAT_KEY_FILE",
-                "TORNGAT_PROJECT"
+                "TORNGAT_PROJECT",
+                "TORNGAT_SESSION"
             ]
         );
         let args = argv(&["node".into(), "list".into()]);

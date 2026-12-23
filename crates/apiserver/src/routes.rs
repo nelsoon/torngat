@@ -2,7 +2,8 @@
 //! group needs and where it is served) and what it asks of its caller ([`Access`]: a permission and
 //! the scope it is asked on, or nothing more than to be authenticated). A route is added only
 //! through [`Routes::add`], which takes both, so that no route exists without them
-//! (`every_route_has_a_group`, `every_route_names_its_permission`).
+//! (`every_route_has_a_group`, `every_route_names_its_permission`). What it answers, a type a
+//! tenant may read or a stored object, is read from its handler's type ([`Answer`]).
 //!
 //! Where a request is served is decided per group ([`Group::served`]), after its caller is
 //! authenticated ([`crate::auth::gate`]). In this version every group but the server's
@@ -24,6 +25,8 @@ use torngat_iam::{Permission, Scope};
 use torngat_members::leader::{Known, Leading};
 
 use crate::AppState;
+pub use crate::answer::Answer;
+use crate::answer::Answers;
 
 /// What a route does, and so where it may be served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,17 +255,25 @@ impl Needs {
     }
 }
 
-/// One route: a method on a path (axum's form, `{name}` for a segment), its group, and what it
-/// asks of its caller.
+/// One route: a method on a path (axum's form, `{name}` for a segment), its group, what it asks of
+/// its caller, and what it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     pub verb: Verb,
     pub path: &'static str,
     pub group: Group,
     pub access: Access,
+    /// Of its handler: only a route under a permission on the platform may answer a stored object
+    /// (`a_tenant_route_never_answers_a_stored_object`).
+    pub answer: Answer,
 }
 
 impl Route {
+    /// Whether it asks for a permission on the platform, which no role of a tenant holds.
+    pub fn needs_the_platform(&self) -> bool {
+        matches!(self.access, Access::Needs(n) if n.scope == ScopeFrom::Platform)
+    }
+
     /// Who may call it: a project's routes take a tenant's token too (from R3), every other (an
     /// organization's and a folder's too, for now) the administrator's key only.
     pub fn credential(&self) -> Credential {
@@ -295,7 +306,7 @@ impl Route {
     }
 }
 
-/// Every route of the API, with its group and what it asks of its caller.
+/// Every route of the API, with its group, what it asks of its caller and what it answers.
 #[derive(Debug, Clone, Default)]
 pub struct Table(Vec<Route>);
 
@@ -483,7 +494,7 @@ impl Routes {
         handler: H,
     ) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Handler<T, AppState> + Answers<T>,
         T: 'static,
     {
         self.router = self.router.route(path, on(verb.filter(), handler));
@@ -492,6 +503,7 @@ impl Routes {
             path,
             group,
             access,
+            answer: H::ANSWER,
         });
         self
     }
@@ -502,7 +514,7 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::{
         admin_keys, backup, console, identity_providers, images, join_tokens, members, networks,
-        registrations, removals, settings, storage, tenancy,
+        placement, registrations, removals, settings, storage, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -539,6 +551,7 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     const NETWORKS: &str = "/v1/orgs/{org}/projects/{project}/networks";
     const NETWORK: &str = "/v1/orgs/{org}/projects/{project}/networks/{network}";
     const ORGANIZATIONS: &str = "/v1/platform/organizations";
+    const PLATFORM_ORGANIZATION: &str = "/v1/platform/organizations/{org}";
     const ORGANIZATION: &str = "/v1/orgs/{org}";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
@@ -1173,10 +1186,17 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        "/v1/platform/organizations/{org}",
+        PLATFORM_ORGANIZATION,
         Reads,
         platform(PlatformOrganizationsGet),
-        tenancy::get_organization,
+        tenancy::get_platform_organization,
+    )
+    .add(
+        Delete,
+        PLATFORM_ORGANIZATION,
+        Writes,
+        platform(PlatformOrganizationsDelete),
+        tenancy::delete_organization,
     )
     .add(
         Get,
@@ -1264,6 +1284,34 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         Writes,
         project(TenancyProjectsUpdate),
         tenancy::update_project,
+    )
+    .add(
+        Delete,
+        PROJECT,
+        Writes,
+        project(TenancyProjectsDelete),
+        tenancy::delete_project,
+    )
+    .add(
+        Get,
+        "/v1/platform/placement/instances",
+        Reads,
+        platform(PlatformPlacementList),
+        placement::list_instances,
+    )
+    .add(
+        Get,
+        "/v1/platform/placement/volumes",
+        Reads,
+        platform(PlatformPlacementList),
+        placement::list_volumes,
+    )
+    .add(
+        Get,
+        "/v1/platform/placement/images",
+        Reads,
+        platform(PlatformPlacementList),
+        placement::list_images,
     );
     (r.router, Table(r.table))
 }
@@ -1414,6 +1462,7 @@ mod tests {
                 path,
                 group: Group::Writes,
                 access,
+                answer: Answer::Shown,
             })
         };
         let organization = Access::needs(ScopeFrom::Organization, MOVE);
@@ -1450,6 +1499,7 @@ mod tests {
                 path: "/v1/x",
                 group: Group::Reads,
                 access: Access::needs(scope, Permission::ComputeInstancesGet),
+                answer: Answer::Shown,
             };
             assert_eq!(route.credential(), want, "{scope:?}");
         }
@@ -1526,6 +1576,25 @@ mod tests {
         }
         let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
+    }
+
+    /// #145: what a tenant reads is a type `api/` lets a tenant read, or a guest's console. A stored
+    /// object, or a type that says nothing of what it holds, is answered only under a permission on
+    /// the platform, whatever its path, and by the version, which has no stored object behind it.
+    #[test]
+    fn a_tenant_route_never_answers_a_stored_object() {
+        let table = table();
+        let of = |answer| {
+            let routes = table.routes().iter().filter(move |r| r.answer == answer);
+            let tenants = routes.filter(|r| !r.needs_the_platform());
+            tenants.map(|r| (r.verb, r.path)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(Answer::Whole), [(Verb::Get, "/v1/version")]);
+        const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
+        let streams = ["console", "consoleOutput"].map(|s| format!("{INSTANCE}/{s}"));
+        let found = of(Answer::Stream);
+        assert!(found.iter().map(|(_, p)| *p).eq(&streams), "{found:?}");
+        assert!(of(Answer::Shown).len() > 25);
     }
 
     /// A custom method's suffix is in the path's last parameter, which can be the one its scope is
@@ -1639,6 +1708,7 @@ DELETE /v1/orgs/{org}/projects/{project}/networks/{network} network.networks.del
 GET /v1/platform/organizations platform.organizations.list
 POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
+DELETE /v1/platform/organizations/{org} platform.organizations.delete
 GET /v1/orgs/{org} tenancy.organizations.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
 GET /v1/orgs/{org}/identityProviders iam.providers.list
@@ -1653,6 +1723,7 @@ GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
+DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 GET /v1/version any-caller
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
@@ -1720,6 +1791,9 @@ DELETE /v1/platform/images/{image} platform.images.delete
 GET /v1/platform/images/{image}/upload platform.images.upload
 PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.upload
 POST /v1/platform/images/{image}/upload:finish platform.images.upload
+GET /v1/platform/placement/instances platform.placement.list
+GET /v1/platform/placement/volumes platform.placement.list
+GET /v1/platform/placement/images platform.placement.list
 ";
         let mut found = Vec::new();
         for r in table().routes() {
@@ -1846,6 +1920,7 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
 GET /v1/platform/organizations: platform.viewer, platform.admin
 POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
+DELETE /v1/platform/organizations/{org}: platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
 GET /v1/orgs/{org}/identityProviders: admin, auditor
@@ -1860,6 +1935,7 @@ GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/projects/{project}: admin
+DELETE /v1/orgs/{org}/projects/{project}: admin
 GET /v1/orgs/{org}/projects/{project}/instances: viewer, editor, admin
 POST /v1/orgs/{org}/projects/{project}/instances: editor, admin
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}: viewer, editor, admin
@@ -1952,6 +2028,9 @@ DELETE /v1/platform/images/{image}: platform.admin
 GET /v1/platform/images/{image}/upload: platform.admin
 PUT /v1/platform/images/{image}/upload/parts/{part}: platform.admin
 POST /v1/platform/images/{image}/upload:finish: platform.admin
+GET /v1/platform/placement/instances: platform.admin
+GET /v1/platform/placement/volumes: platform.admin
+GET /v1/platform/placement/images: platform.admin
 ";
         let mut found = Vec::new();
         for r in table().routes() {
@@ -1976,7 +2055,8 @@ POST /v1/platform/images/{image}/upload:finish: platform.admin
     }
 
     /// `platform.viewer` holds what lists or gets on the platform outside the security settings,
-    /// keys and tokens and the backup: all of it, and nothing else.
+    /// keys and tokens and the backup: all of it, and nothing else, but for where the projects'
+    /// objects are (owner's decision Q652 a).
     #[test]
     fn the_platform_viewer_rule_holds_both_ways() {
         let catalogue = Catalogue::predefined();
@@ -1989,7 +2069,8 @@ POST /v1/platform/images/{image}/upload:finish: platform.admin
             };
             let name = needs.permission.name();
             let reads = name.ends_with(".get") || name.ends_with(".list");
-            let guarded = matches!(r.group, Group::Security | Group::Backup);
+            let guarded = matches!(r.group, Group::Security | Group::Backup)
+                || needs.permission == Permission::PlatformPlacementList;
             if needs.scope == ScopeFrom::Platform && reads && !guarded {
                 by_rule.insert(needs.permission);
             }

@@ -69,11 +69,13 @@ impl Permission {
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsGet
             | Self::TenancyProjectsUpdate
+            | Self::TenancyProjectsDelete
             | Self::IamProvidersList
             | Self::IamProvidersGet
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
+            | Self::PlatformOrganizationsDelete
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
             | Self::PlatformNodesUpdate
@@ -123,7 +125,8 @@ impl Permission {
             | Self::PlatformImagesList
             | Self::PlatformImagesGet
             | Self::PlatformImagesUpdate
-            | Self::PlatformImagesDelete => Class::Open,
+            | Self::PlatformImagesDelete
+            | Self::PlatformPlacementList => Class::Open,
         }
     }
 }
@@ -168,6 +171,7 @@ tenancy.projects.list: Open
 tenancy.projects.create: Open
 tenancy.projects.get: Open
 tenancy.projects.update: Open
+tenancy.projects.delete: Open
 iam.providers.list: Open
 iam.providers.create: PredefinedOnly
 iam.providers.get: Open
@@ -176,6 +180,7 @@ iam.providers.delete: PredefinedOnly
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open
+platform.organizations.delete: Open
 platform.nodes.list: Open
 platform.nodes.get: Open
 platform.nodes.update: Open
@@ -240,6 +245,7 @@ platform.images.get: Open
 platform.images.update: Open
 platform.images.delete: Open
 platform.images.upload: PredefinedOnly
+platform.placement.list: Open
 ";
         let found: String = Permission::ALL
             .iter()

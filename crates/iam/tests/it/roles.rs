@@ -65,6 +65,7 @@ tenancy.projects.list: viewer, editor, admin, auditor
 tenancy.projects.create: editor, admin
 tenancy.projects.get: viewer, editor, admin, auditor
 tenancy.projects.update: admin
+tenancy.projects.delete: admin
 iam.providers.list: admin, auditor
 iam.providers.create: admin
 iam.providers.get: admin, auditor
@@ -73,6 +74,7 @@ iam.providers.delete: admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
+platform.organizations.delete: platform.admin
 platform.nodes.list: platform.viewer, platform.admin
 platform.nodes.get: platform.viewer, platform.admin
 platform.nodes.update: platform.admin
@@ -137,6 +139,7 @@ platform.images.get: platform.viewer, platform.admin
 platform.images.update: platform.admin
 platform.images.delete: platform.admin
 platform.images.upload: platform.admin
+platform.placement.list: platform.admin
 ";
     let catalogue = Catalogue::predefined();
     let mut found = String::new();

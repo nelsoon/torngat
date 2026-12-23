@@ -23,6 +23,7 @@ pub mod name;
 pub mod network;
 pub mod node;
 pub mod operation;
+pub mod placement;
 pub mod read;
 pub mod registration;
 #[cfg(test)]

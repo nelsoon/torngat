@@ -553,6 +553,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
     (
+        "crates/apiserver/src/placement.rs",
+        "list",
+        "the prefix of the `Kind` it is given (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one organization or project",
+    ),
+    (
         "crates/apiserver/src/crud.rs",
         "any_keyed",
         "the prefix of its caller: a `Kind`'s (`any`), the nodes' (`delete_node`)",
@@ -621,6 +626,16 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/tenancy.rs",
         "repeated",
         "the request record's key, from `create_organization`",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "record_at",
+        "the record's key of the organization or project deleted, of its `Kind` (`record_of`)",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "what_is_in",
+        "the keyspaces of a project (`PROJECT_KEYSPACES`) and `tenancy`, under the path deleted",
     ),
     (
         "crates/controller/src/node_index.rs",

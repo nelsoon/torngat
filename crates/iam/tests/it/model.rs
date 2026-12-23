@@ -310,11 +310,12 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
     let access = permission.starts_with("iam.");
     match role {
         "viewer" => !platform && !access && reads,
-        // What an organization or a project says of itself is its administrator's to change.
+        // An organization or a project itself is its administrator's to change and to delete.
         "editor" => {
-            !platform
-                && !access
-                && !(permission.starts_with("tenancy.") && permission.ends_with(".update"))
+            let itself = [".update", ".delete"]
+                .iter()
+                .any(|v| permission.ends_with(v));
+            !platform && !access && !(permission.starts_with("tenancy.") && itself)
         }
         "admin" => !platform,
         "auditor" => (access || permission.starts_with("tenancy.")) && reads,
@@ -325,6 +326,8 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
                 "joinTokens.",
                 "nodeRegistrations.",
                 "adminKeys.",
+                // Not secret, but every project's (owner's decision Q652 a).
+                "placement.list",
             ];
             platform && reads && !any(&secret)
         }

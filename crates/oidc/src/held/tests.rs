@@ -602,7 +602,22 @@ async fn a_failed_fetch_is_logged_by_its_step_and_with_nothing_of_the_answer() {
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || writer.clone())
         .finish();
+    // With one subscriber in the process, `tracing` asks only the thread that first reaches a log line
+    // whether the line is wanted, and keeps the answer for all. With two it asks both.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _logged = tracing::subscriber::set_default(subscriber);
+    // Another test's failed fetch, on a thread without a subscriber, reaches the log line first.
+    let elsewhere = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        runtime.unwrap().block_on(async {
+            let bench = Bench::new().await;
+            bench.double.answer(DISCOVERY, Some(Answer::ok("{}")));
+            assert!(bench.after(&provider(1, 1)).await.is_none());
+        });
+    };
+    std::thread::spawn(elsewhere).join().unwrap();
     let mut bench = Bench::new().await;
     let provider = provider(1, 1);
     let raw = |text: &str| Some(Answer::Raw(text.as_bytes().to_vec()));

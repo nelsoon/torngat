@@ -67,6 +67,7 @@ catalogue! {
     TenancyProjectsCreate = "tenancy.projects.create",
     TenancyProjectsGet = "tenancy.projects.get",
     TenancyProjectsUpdate = "tenancy.projects.update",
+    TenancyProjectsDelete = "tenancy.projects.delete",
     IamProvidersList = "iam.providers.list",
     IamProvidersCreate = "iam.providers.create",
     IamProvidersGet = "iam.providers.get",
@@ -75,6 +76,7 @@ catalogue! {
     PlatformOrganizationsList = "platform.organizations.list",
     PlatformOrganizationsCreate = "platform.organizations.create",
     PlatformOrganizationsGet = "platform.organizations.get",
+    PlatformOrganizationsDelete = "platform.organizations.delete",
     PlatformNodesList = "platform.nodes.list",
     PlatformNodesGet = "platform.nodes.get",
     PlatformNodesUpdate = "platform.nodes.update",
@@ -139,6 +141,7 @@ catalogue! {
     PlatformImagesUpdate = "platform.images.update",
     PlatformImagesDelete = "platform.images.delete",
     PlatformImagesUpload = "platform.images.upload",
+    PlatformPlacementList = "platform.placement.list",
 }
 
 impl Permission {
@@ -193,6 +196,7 @@ mod tests {
             "tenancy.projects.create",
             "tenancy.projects.get",
             "tenancy.projects.update",
+            "tenancy.projects.delete",
             "iam.providers.list",
             "iam.providers.create",
             "iam.providers.get",
@@ -201,6 +205,7 @@ mod tests {
             "platform.organizations.list",
             "platform.organizations.create",
             "platform.organizations.get",
+            "platform.organizations.delete",
             "platform.nodes.list",
             "platform.nodes.get",
             "platform.nodes.update",
@@ -265,6 +270,7 @@ mod tests {
             "platform.images.update",
             "platform.images.delete",
             "platform.images.upload",
+            "platform.placement.list",
         ];
         let names: Vec<_> = Permission::ALL.iter().map(|p| p.name()).collect();
         assert_eq!(names, known);

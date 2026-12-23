@@ -27,11 +27,11 @@ const IDP_KEY: &str = "iam/orgs/acme/providers/idp";
 
 /// Decides by the roles, and takes the caller, whoever it is, for a user.
 #[derive(Debug, Clone)]
-struct As(User);
+pub(crate) struct As(User);
 
 impl As {
     /// `id` of the provider of the organization `org`.
-    fn of(org: Uuid, id: &str) -> Self {
+    pub(crate) fn of(org: Uuid, id: &str) -> Self {
         Self(User {
             owner: Owner::Organization(org),
             provider_uid: IDP,
@@ -218,6 +218,34 @@ fn network() -> Value {
 const NETWORKS: &str = "/v1/orgs/acme/projects/web/networks";
 const NEW_NETWORK: &str = "/v1/orgs/acme/projects/web/networks?network_id=n1";
 
+/// #145: where things are is read with a role on the platform. The administrator of an organization,
+/// and of the project the things are in, is refused it for that project too, and so is the
+/// platform's viewer (owner's decision Q652 a): only the platform's administrator reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn placement_is_the_operator_s() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ann").await;
+    e.grant(&web(), "admin", "ann").await;
+    e.grant(&Scope::Platform, "platform.viewer", "vera").await;
+    e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    for kind in ["instances", "volumes", "images"] {
+        for query in ["", "?org=acme&project=web"] {
+            let uri = format!("/v1/platform/placement/{kind}{query}");
+            for who in [e.user("ann"), As::operator("vera")] {
+                let (status, _, v) = e.call(who, "GET", &uri, json!(null)).await;
+                assert_eq!(status, 403, "{uri}: {v}");
+                let v: Value = serde_json::from_str(&v).unwrap();
+                let lacks = &v["error"]["details"][0];
+                assert_eq!(lacks["permission"], "platform.placement.list", "{v}");
+                assert_eq!(lacks["roles"], json!(["platform.admin"]));
+            }
+            let status = e.status(As::operator("olga"), "GET", &uri).await;
+            assert_eq!(status, 200, "{uri}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// The roles in the store decide: a viewer reads and does not write, an editor writes, a role on
 /// the organization reaches its project, one on the project does not reach the organization, and a
 /// user without one is refused everywhere. A role binding removed counts for nothing at once.
@@ -264,6 +292,60 @@ async fn the_stored_roles_decide() {
     let got = e.status(olga.clone(), "GET", "/v1/platform/nodes").await;
     assert_eq!(got, S::OK);
     assert_eq!(e.status(olga, "GET", NETWORKS).await, S::FORBIDDEN);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Who deletes a project: an administrator of it; an organization: the platform's. The caller is
+/// decided on once, so a delete that ends its caller's own role still clears what is left. Sent
+/// again it needs the right again: a role on the project went with it, one on its organization did
+/// not. An organization's roles end with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_that_ends_its_caller_s_role_still_clears() {
+    use StatusCode as S;
+    const ORG: &str = "/v1/platform/organizations/acme";
+    const OLD: &str = "ops/operations/orgs/acme/projects/web";
+    let e = Env::new().await;
+    e.grant(&org(), "editor", "eddy").await;
+    e.grant(&org(), "admin", "ada").await;
+    e.grant(&web(), "admin", "pat").await;
+    e.grant(&Scope::Platform, "platform.viewer", "vic").await;
+    e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    let left = async |under: &str| {
+        let (keyspace, path) = under.split_once('/').unwrap();
+        let prefix = Prefix::new(keyspace, path.split('/')).unwrap();
+        e.store.list(&prefix, None, 100).await.unwrap().len()
+    };
+    // More than one page.
+    let leave = async || {
+        for i in 0..20 {
+            e.put(&format!("{OLD}/{i}"), json!({})).await;
+        }
+    };
+    let web = uid(&e.store, &web()).await;
+    let web = format!("/v1/orgs/acme/projects/web?uid={web}");
+    let (pat, ada, olga) = (e.user("pat"), e.user("ada"), As::operator("olga"));
+
+    leave().await;
+    for who in [e.user("eddy"), olga.clone()] {
+        assert_eq!(e.status(who, "DELETE", &web).await, S::FORBIDDEN);
+    }
+    assert_eq!(left(OLD).await, 20);
+    assert_eq!(e.status(pat.clone(), "DELETE", &web).await, S::OK);
+    assert_eq!(left(OLD).await, 0);
+    leave().await;
+    assert_eq!(e.status(pat, "DELETE", &web).await, S::FORBIDDEN);
+    assert_eq!(left(OLD).await, 20);
+    let again = e.status(ada.clone(), "DELETE", &web).await;
+    assert_eq!((again, left(OLD).await), (S::NOT_FOUND, 0));
+
+    for who in [ada.clone(), As::operator("vic")] {
+        assert_eq!(e.status(who, "DELETE", ORG).await, S::FORBIDDEN);
+    }
+    assert_eq!(e.status(ada.clone(), "GET", PROVIDERS).await, S::OK);
+    assert_eq!(e.status(olga.clone(), "DELETE", ORG).await, S::OK);
+    assert_eq!(left("iam/orgs").await, 0);
+    assert_eq!(e.status(ada, "GET", PROVIDERS).await, S::FORBIDDEN);
+    assert_eq!(e.status(olga, "DELETE", ORG).await, S::NOT_FOUND);
     e.store.shutdown().await.unwrap();
 }
 
