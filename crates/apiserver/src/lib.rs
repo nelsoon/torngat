@@ -24,7 +24,7 @@
 //! in, and serves callers from a loopback address only. A request's body is not read before it is
 //! authenticated. What a caller can make the server hold once it is authenticated is bounded by
 //! [`places`]: requests served at once, in total and for one principal, with some kept for the
-//! loopback listener; and what is read to decide whether it may make a request by [`load`].
+//! loopback listener.
 
 #![forbid(unsafe_code)]
 
@@ -40,7 +40,6 @@ mod handlers;
 mod identity_providers;
 mod images;
 mod join_tokens;
-pub mod load;
 mod members;
 mod networks;
 mod node_records;
@@ -70,10 +69,10 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
-use torngat_iam::{Evaluator, Roles};
+use torngat_iam::{AllowEvery, Evaluator};
 use tower::ServiceExt;
 
-pub use auth::{Authorized, ClientKey};
+pub use auth::ClientKey;
 pub use backup::Backup;
 pub use console::{
     ConsoleError, ConsoleNode, Consoles, LEADS_EVERY, NO_LONGER_LEADS, Session as ConsoleSession,
@@ -127,8 +126,6 @@ pub struct AppState {
     pub runs: Runs,
     /// The requests served at once, both listeners together ([`places`]).
     pub places: places::Places,
-    /// The reads for decisions at once, both listeners together ([`load`]).
-    pub loads: load::Loads,
 }
 
 /// What kind of member serves the API.
@@ -150,7 +147,7 @@ async fn not_found() -> ApiError {
 /// Builds the HTTP router: every route of [`routes`], each request through the gate first and then
 /// served here or sent to the leader ([`auth::gate`]).
 pub fn router(state: AppState) -> Router {
-    router_with(state, Arc::new(Roles::default()))
+    router_with(state, Arc::new(AllowEvery))
 }
 
 /// [`router`], its permissions decided by `evaluator`.

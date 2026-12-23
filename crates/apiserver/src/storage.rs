@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::compute::Instance;
@@ -18,7 +18,6 @@ use torngat_api::{Etag, Name, Object, Scope};
 use torngat_store::{Condition, Key, Precondition, Prefix, StoreError};
 use uuid::Uuid;
 
-use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
 use crate::handlers::{
@@ -26,7 +25,7 @@ use crate::handlers::{
     query, resource_path,
 };
 use crate::revision::check_etag;
-use crate::tenancy::Resolved;
+use crate::tenancy::{Resolved, resolve};
 use crate::{ApiError, AppState};
 
 type Body<T> = Result<Json<T>, JsonRejection>;
@@ -223,7 +222,9 @@ pub async fn create_type(
     let n = name("volume type", &query(q)?.volume_type_id)?;
     let input = body(b)?;
     check_type(&st, &input.spec, &Default::default()).await?;
-    TYPES.create(&st, None, n, Uuid::now_v7(), input).await
+    TYPES
+        .create(&st, Scope::Platform, n, Uuid::now_v7(), input)
+        .await
 }
 
 pub async fn get_type(
@@ -451,20 +452,19 @@ async fn find_by_uid(
 
 pub async fn create_volume(
     State(st): State<AppState>,
-    Extension(authorized): Extension<Authorized>,
+    Path((org, project)): Path<(String, String)>,
     q: Params<CreateVolumeQuery>,
     b: Body<Input<VolumeSpec>>,
 ) -> Result<Json<Volume>, ApiError> {
+    let scope = project_scope(&org, &project)?;
     let q = query(q)?;
     let n = name("volume", &q.volume_id)?;
     let input = body(b)?;
     input.spec.validate()?;
-    let within = authorized.within()?;
     let Some(rid) = q.request_id else {
-        return VOLUMES
-            .create(&st, Some(within), n, Uuid::now_v7(), input)
-            .await;
+        return VOLUMES.create(&st, scope, n, Uuid::now_v7(), input).await;
     };
+    let within = resolve(&st, &scope).await?;
     let request = RequestId::new("volumerequests", &within, rid);
     // In a task of its own (#157, owner's decision Q352 a): a client that goes away must not stop
     // an attempt between its create and its undo.
@@ -620,10 +620,10 @@ pub async fn get_volume(
 
 pub async fn list_volumes(
     State(st): State<AppState>,
-    Extension(authorized): Extension<Authorized>,
+    Path((org, project)): Path<(String, String)>,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<Volume>>, ApiError> {
-    VOLUMES.list(&st, authorized.there()?, q).await
+    VOLUMES.list(&st, &project_scope(&org, &project)?, q).await
 }
 
 pub async fn update_volume(

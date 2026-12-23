@@ -10,7 +10,6 @@ use torngat_api::image::{ImageSpec, ImageStatus};
 use super::*;
 use crate::creates::tests::Env;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
-use crate::tenancy::resolve;
 
 /// Every create that names a volume type, and what a delete that finds it says uses the type.
 const KINDS: [(&str, &str); 5] = [
@@ -137,7 +136,7 @@ impl Env {
         let source = json!({"checksum": {"sha256": "0".repeat(64)}});
         let spec = json!({"source": source, "volume_type": "fast"});
         let input: Input<ImageSpec> = serde_json::from_value(json!({"spec": spec})).unwrap();
-        let object = (None, Name::new("new").unwrap(), Uuid::now_v7());
+        let object = (Scope::Platform, Name::new("new").unwrap(), Uuid::now_v7());
         let made =
             crate::images::IMAGES.create_then::<_, ImageStatus>(&self.st, object, input, between);
         said(made.await)

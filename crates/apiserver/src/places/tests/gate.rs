@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::Response;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
-use torngat_iam::{Evaluator, Facts, Outcome, Permission, Scope, Undecided, Who};
+use torngat_iam::{Decision, EvaluationError, Evaluator, Permission, Scope};
 use torngat_store::{Key, Store};
 use tower::ServiceExt as _;
 
@@ -262,8 +262,7 @@ async fn a_redirected_request_takes_no_place() {
         let mut st = testing::state(&me, dir.path());
         st.leader = leader;
         let reads = testing::reads_in_process(three.net.clone(), me.clone(), stores.clone());
-        assert!(st.current.read_from(reads.clone()));
-        st.seam = st.seam.with_read_index(reads);
+        assert!(st.current.read_from(reads));
         let places = st.places.clone();
         let app = crate::router(st);
         assert_eq!(status(&app, create("vm-1")).await, want);
@@ -360,16 +359,13 @@ enum Faulty {
 impl Evaluator for Faulty {
     fn decide(
         &self,
-        _: &Facts,
-        _: &Who,
+        _: &Principal,
         _: Permission,
         _: Scope<'_>,
-    ) -> Result<Outcome, Undecided> {
+    ) -> Result<Decision, EvaluationError> {
         match self {
             Self::Panics => panic!("made to panic by the test"),
-            Self::Denies => Ok(Outcome::Deny {
-                held_by: Vec::new(),
-            }),
+            Self::Denies => Ok(Decision::Deny),
         }
     }
 }
@@ -429,12 +425,7 @@ async fn a_place_is_taken_before_the_permission_is_looked_at() {
         is_held_back(&app(f), get(NODES), "API_BUSY").await;
     }
     drop(held);
-    assert_eq!(e.places().lock().denied.in_all, 0);
     assert_eq!(status(&app(Faulty::Denies), get(NODES)).await, 403);
-    // Counted for the minute's line of the log, under its key.
-    let denied = std::mem::take(&mut e.places().lock().denied);
-    let ours = (Name::new("test").unwrap(), testing::admin_key().1, 1);
-    assert_eq!((denied.in_all, denied.most()), (1, vec![ours]));
     e.store.shutdown().await.unwrap();
 }
 

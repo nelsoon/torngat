@@ -21,7 +21,7 @@ use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
 use crate::revision::{check_etag, etag};
-use crate::tenancy::Resolved;
+use crate::tenancy::{Resolved, resolve};
 use crate::{ApiError, AppState};
 
 pub(crate) const CAS_RETRIES: usize = 10;
@@ -263,12 +263,12 @@ impl Kind {
         list(st, query(q)?, &self.prefix(scope)?, |n| self.key(scope, n)).await
     }
 
-    /// Makes an object of the project `within` ([`Kind::create_in`]), or of the platform (`None`), on
-    /// the volume type it names if it names one.
+    /// Makes an object of the platform, or of a project ([`Kind::create_in`]) that exists and is
+    /// not being deleted, on the volume type it names if it names one.
     pub(crate) async fn create<S, So>(
         &self,
         st: &AppState,
-        within: Option<Resolved>,
+        scope: Scope,
         n: Name,
         uid: Uuid,
         input: Input<S>,
@@ -277,7 +277,7 @@ impl Kind {
         S: Serialize + NamesType,
         So: Serialize + Default,
     {
-        self.create_then(st, (within, n, uid), input, async || {})
+        self.create_then(st, (scope, n, uid), input, async || {})
             .await
     }
 
@@ -286,7 +286,7 @@ impl Kind {
     pub(crate) async fn create_then<S, So>(
         &self,
         st: &AppState,
-        (within, n, uid): (Option<Resolved>, Name, Uuid),
+        (scope, n, uid): (Scope, Name, Uuid),
         input: Input<S>,
         between: impl AsyncFn(),
     ) -> Result<Json<Object<S, So>>, ApiError>
@@ -294,15 +294,14 @@ impl Kind {
         S: Serialize + NamesType,
         So: Serialize + Default,
     {
-        if let Some(within) = within {
-            let full_name = self.full_name(&within.of, &n);
+        let full_name = self.full_name(&scope, &n);
+        if scope != Scope::Platform {
+            let within = resolve(st, &scope).await?;
             let made = self.create_in(st, &within, (n, uid), input, None).await?;
             return made
                 .map(|(obj, _)| Json(obj))
                 .map_err(|_| ApiError::AlreadyExists(full_name));
         }
-        let scope = Scope::Platform;
-        let full_name = self.full_name(&scope, &n);
         let key = self.key(&scope, &n)?;
         let mut obj = new_object((scope, n, uid), input, So::default())?;
         let object = (key, serde_json::to_vec(&obj)?);

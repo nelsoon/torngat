@@ -109,15 +109,14 @@ impl KeyCache {
         })
     }
 
-    /// The name `fingerprint` is kept under and the revision of the list that says so: `None`, no
-    /// key of the list, from the list read at most [`CACHE_MAX_AGE`] ago if it is not there, else
-    /// from a linearizable read. `503` when the store cannot answer, `500` when the keys are
-    /// missing or unreadable.
+    /// The name `fingerprint` is kept under: `None`, no key of the list, from the list read at most
+    /// [`CACHE_MAX_AGE`] ago if it is not there, else from a linearizable read. `503` when the
+    /// store cannot answer, `500` when the keys are missing or unreadable.
     pub(crate) async fn name_of(
         &self,
         kv: &impl Kv,
         fingerprint: &AdminFingerprint,
-    ) -> Result<Option<(Name, u64)>, ApiError> {
+    ) -> Result<Option<Name>, ApiError> {
         let cached = self
             .current
             .get(kv, |v| v.and_then(AdminKeys::decode))
@@ -128,8 +127,7 @@ impl KeyCache {
         if !keys.holds(fingerprint) {
             return Ok(None);
         }
-        let (keys, revision) = read(kv).await?;
-        Ok(name_in(&keys, fingerprint).map(|name| (name, revision)))
+        Ok(name_in(&read(kv).await?.0, fingerprint))
     }
 
     /// The name `fingerprint` is kept under in the keys as this replica has applied them (the name

@@ -13,19 +13,18 @@ use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, Scope};
-use torngat_iam::{Permission, Principal};
+use torngat_iam::Principal;
 use torngat_seam::OpError;
 use torngat_store::{
     Condition, Key, Operation as Write, Precondition, Prefix, StoreError, Transaction, Versioned,
 };
 use uuid::Uuid;
 
-use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
 use crate::crud::{CAS_RETRIES, Input, Kind, Update, new_object, retry_wait};
 use crate::node_records::NodeRecords;
 use crate::revision::{check_etag, etag};
-use crate::tenancy::{Resolved, uid_now};
+use crate::tenancy::{Resolved, resolve, uid_now};
 use crate::{ApiError, AppState};
 
 pub(crate) const DEFAULT_PAGE: usize = 100;
@@ -177,16 +176,17 @@ pub(crate) fn resource_path(scope: &Scope, kind: &str, n: &Name) -> String {
 
 pub async fn create_instance(
     State(st): State<AppState>,
-    Extension(authorized): Extension<Authorized>,
+    Path((org, project)): Path<(String, String)>,
     q: Result<Query<CreateQuery>, QueryRejection>,
     b: Result<Json<InstanceInput>, JsonRejection>,
 ) -> Result<Json<Operation>, ApiError> {
+    let scope = project_scope(&org, &project)?;
     let q = query(q)?;
     let input = body(b)?;
     let n = name("instance", &q.instance_id)?;
     input.spec.validate()?;
     input.spec.boot_volume(&n)?;
-    let within = authorized.within()?;
+    let within = resolve(&st, &scope).await?;
     // In a task of its own (#157, owner's decision Q352 a): the create runs to its end when its
     // client goes away.
     in_own_task(create(st, within, n, input, q.request_id))
@@ -344,13 +344,13 @@ pub struct ListResponse<T> {
 
 pub async fn list_instances(
     State(st): State<AppState>,
-    Extension(authorized): Extension<Authorized>,
+    Path((org, project)): Path<(String, String)>,
     q: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<ListResponse<Instance>>, ApiError> {
-    let scope = authorized.there()?;
+    let scope = project_scope(&org, &project)?;
     let q = query(q)?;
-    let Json(mut page) = list(&st, q, &instances_prefix(scope)?, |n| {
-        instance_key(scope, n)
+    let Json(mut page) = list(&st, q, &instances_prefix(&scope)?, |n| {
+        instance_key(&scope, n)
     })
     .await?;
     page.items = page.items.into_iter().map(shown).collect();
@@ -730,7 +730,6 @@ pub async fn update_node(
     State(st): State<AppState>,
     Path(node): Path<String>,
     Extension(by): Extension<Principal>,
-    Extension(authorized): Extension<Authorized>,
     b: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
@@ -781,13 +780,6 @@ pub async fn update_node(
             return Err(ApiError::InvalidArgument(
                 "only the roles, the host version and the placement of a node can change".into(),
             ));
-        }
-        // A node made a controller holds the cluster's keys: a permission of its own, which no
-        // role has.
-        let makes = |r| new.roles.contains(&r) && !old.spec.roles.contains(&r);
-        if makes(Role::Controller) || makes(Role::StandbyController) {
-            let may = Permission::PlatformNodesMakeController;
-            authorized.also(&st, may, &Scope::Platform).await?;
         }
         // Leaving the target out never clears it: a request that sets only the roles must not
         // drop a setting it did not mean to touch.

@@ -565,7 +565,7 @@ fn the_api_is_served_only_over_tls() {
     assert_eq!(
         mounts,
         [
-            "apiserver/src/lib.rs: router_with(state, Arc::new(Roles::default()))",
+            "apiserver/src/lib.rs: router_with(state, Arc::new(AllowEvery))",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, (stop, grace)).await",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, never).await",
         ]

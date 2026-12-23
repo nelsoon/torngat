@@ -260,7 +260,7 @@ fn the_refusals_named_are_bounded() {
     for i in 1..=100 {
         assert!(p.take(Listener::Network, &key(i)).is_err());
     }
-    assert_eq!(p.lock().minute.refused.of_each.len(), SMALL.total as usize);
+    assert_eq!(p.lock().minute.refused.len(), SMALL.total as usize);
     assert_eq!(minute(&p), (SMALL.total, 100, 0));
 }
 
@@ -279,28 +279,22 @@ impl std::io::Write for Logs {
     }
 }
 
-/// What this thread logs until the guard is dropped: the lines with `text`.
-fn logged(text: &'static str) -> (tracing::subscriber::DefaultGuard, impl Fn() -> Vec<String>) {
+/// The log has one line at the end of a minute in which something was refused, with the counts and
+/// the key's label and fingerprint, and none for a quiet one.
+#[tokio::test(start_paused = true)]
+async fn a_minute_with_refusals_is_logged_once() {
     let logs = Logs::default();
     let writer = logs.clone();
     let all = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone());
-    let set = tracing::subscriber::set_default(all.finish());
+    let _set = tracing::subscriber::set_default(all.finish());
     tracing::callsite::rebuild_interest_cache();
-    let lines = move || {
-        let all = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        let of = all.lines().filter(|l| l.contains(text));
-        of.map(str::to_owned).collect()
+    let lines = || {
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let of = text.lines().filter(|l| l.contains("API requests at once"));
+        of.map(str::to_owned).collect::<Vec<_>>()
     };
-    (set, lines)
-}
-
-/// The log has one line at the end of a minute in which something was refused, with the counts and
-/// the key's label and fingerprint, and none for a quiet one.
-#[tokio::test(start_paused = true)]
-async fn a_minute_with_refusals_is_logged_once() {
-    let (_set, lines) = logged("API requests at once");
     let p = Places::with(SMALL);
     let places = p.clone();
     let log = tokio::spawn(async move { places.log_every_minute().await });
@@ -324,30 +318,6 @@ async fn a_minute_with_refusals_is_logged_once() {
     tokio::time::sleep(10 * LOG_EVERY).await;
     assert_eq!(lines(), said, "a quiet minute has no line");
     assert!(!log.is_finished());
-    log.abort();
-}
-
-/// So has one in which a request lacked a permission, a line of its own: how many, and the three
-/// callers refused most.
-#[tokio::test(start_paused = true)]
-async fn a_minute_with_denials_is_logged_once() {
-    let (_set, lines) = logged("API requests without the permission");
-    let p = Places::with(SMALL);
-    let places = p.clone();
-    let log = tokio::spawn(async move { places.log_every_minute().await });
-    for (i, times) in [(1, 1), (2, 40), (3, 3), (4, 2)] {
-        for _ in 0..times {
-            p.denied(&key(i));
-        }
-    }
-    tokio::time::sleep(10 * LOG_EVERY).await;
-    let said = lines();
-    assert_eq!(said.len(), 1, "{said:?}");
-    let each = [(2, 40), (3, 3), (4, 2)]
-        .map(|(i, n)| format!("k{i} ({}): {n}", AdminFingerprint([i; 32])));
-    for has in ["denied=46".into(), each.join(", ")] {
-        assert!(said[0].contains(&has), "{has}: {said:?}");
-    }
     log.abort();
 }
 #[cfg(feature = "test-util")]

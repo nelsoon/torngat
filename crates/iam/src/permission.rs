@@ -24,14 +24,6 @@ macro_rules! catalogue {
                     $(Self::$variant => $name,)*
                 }
             }
-
-            /// The permission of this name, if there is one.
-            pub fn from_name(name: &str) -> Option<Self> {
-                match name {
-                    $($name => Some(Self::$variant),)*
-                    _ => None,
-                }
-            }
         }
     };
 }
@@ -79,7 +71,6 @@ catalogue! {
     PlatformNodesGet = "platform.nodes.get",
     PlatformNodesUpdate = "platform.nodes.update",
     PlatformNodesDelete = "platform.nodes.delete",
-    PlatformNodesMakeController = "platform.nodes.makeController",
     PlatformNodesCreateRenewalToken = "platform.nodes.createRenewalToken",
     PlatformNodesForceRemoveRole = "platform.nodes.forceRemoveRole",
     PlatformNodesWithdrawForce = "platform.nodes.withdrawForce",
@@ -205,7 +196,6 @@ mod tests {
             "platform.nodes.get",
             "platform.nodes.update",
             "platform.nodes.delete",
-            "platform.nodes.makeController",
             "platform.nodes.createRenewalToken",
             "platform.nodes.forceRemoveRole",
             "platform.nodes.withdrawForce",

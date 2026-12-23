@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use serde::Deserialize;
 use torngat_api::network::{
     HostNetwork, HostNetworkSpec, HostNetworkStatus, Network, NetworkError, NetworkSpec,
@@ -13,7 +13,6 @@ use torngat_seam::allocations::{self, Allocations};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
 use uuid::Uuid;
 
-use crate::auth::Authorized;
 use crate::crud::{Input, Kind, Params, Update, any, invalid};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query,
@@ -217,7 +216,7 @@ pub async fn create_provider_network(
         ));
     }
     PROVIDER_NETWORKS
-        .create(&st, None, n, Uuid::now_v7(), input)
+        .create(&st, Scope::Platform, n, Uuid::now_v7(), input)
         .await
 }
 
@@ -388,10 +387,11 @@ pub struct CreateNetworkQuery {
 
 pub async fn create_network(
     State(st): State<AppState>,
-    Extension(authorized): Extension<Authorized>,
+    Path((org, project)): Path<(String, String)>,
     q: Params<CreateNetworkQuery>,
     b: Body<Input<NetworkSpec>>,
 ) -> Result<Json<Network>, ApiError> {
+    let scope = project_scope(&org, &project)?;
     let n = name("network", &query(q)?.network_id)?;
     let input = body(b)?;
     input.spec.validate()?;
@@ -419,8 +419,7 @@ pub async fn create_network(
             }
         }
     }
-    let within = Some(authorized.within()?);
-    NETWORKS.create(&st, within, n, Uuid::now_v7(), input).await
+    NETWORKS.create(&st, scope, n, Uuid::now_v7(), input).await
 }
 
 pub async fn get_network(
@@ -438,10 +437,10 @@ pub async fn get_network(
 
 pub async fn list_networks(
     State(st): State<AppState>,
-    Extension(authorized): Extension<Authorized>,
+    Path((org, project)): Path<(String, String)>,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<Network>>, ApiError> {
-    NETWORKS.list(&st, authorized.there()?, q).await
+    NETWORKS.list(&st, &project_scope(&org, &project)?, q).await
 }
 
 pub async fn update_network(
