@@ -221,6 +221,12 @@ impl Signed<'_> {
         }
     }
 
+    /// Whether the token is of the sign-in that was asked for with `nonce` (OpenID Connect Core,
+    /// 3.1.3.7), for the client that asked. The API is given no nonce to compare.
+    pub fn has_nonce(&self, nonce: &str) -> bool {
+        self.claims.text("nonce") == Some(nonce)
+    }
+
     fn subject(&self) -> Option<&str> {
         self.claims
             .text(self.provider.subject_claim.name())

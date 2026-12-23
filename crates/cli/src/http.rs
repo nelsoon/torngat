@@ -70,7 +70,7 @@ impl From<ApiError> for String {
     }
 }
 
-fn local(text: String) -> ApiError {
+pub(crate) fn local(text: String) -> ApiError {
     ApiError { status: 0, text }
 }
 
@@ -411,6 +411,12 @@ impl Client {
     /// certificate.
     pub fn signed_in(apis: &[String], session: Place, ca_file: &FileArg) -> Result<Self, String> {
         Self::with(apis, None, Some(session), ca_file)
+    }
+
+    /// For the API at `apis`, with neither a key nor a session: to be given a token
+    /// ([`Client::rounds`]).
+    pub fn anonymous(apis: &[String], ca_file: &FileArg) -> Result<Self, String> {
+        Self::with(apis, None, None, ca_file)
     }
 
     pub fn session(&self) -> Option<&Place> {

@@ -621,6 +621,22 @@ fn a_person_is_the_records_subject_claim_and_nothing_else() {
 }
 
 #[test]
+fn a_nonce_is_that_of_the_sign_in_or_not_there() {
+    let d = Double::new();
+    for (claim, ours) in [
+        (json!("n-1"), true),
+        (json!("n-2"), false),
+        (json!(null), false),
+        (json!(["n-1"]), false),
+    ] {
+        let token = d.signer.with(json!({ "nonce": claim }));
+        let token = Unverified::parse(token.as_bytes()).unwrap();
+        let signed = token.verify(&d.record, &d.keys).unwrap();
+        assert_eq!(signed.has_nonce("n-1"), ours, "{claim}");
+    }
+}
+
+#[test]
 fn a_renewed_token_names_the_same_person() {
     let d = Double::new();
     let same = |a: Value, b: Value| {

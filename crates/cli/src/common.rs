@@ -325,19 +325,27 @@ pub(crate) fn key_file(cli: &Cli) -> Result<FileArg, String> {
     }
 }
 
+/// Makes the directory of `file` (0700) if it is missing.
+pub(crate) fn make_folder_of(file: &FileArg) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let folder = file.path().parent().filter(|d| !d.as_os_str().is_empty());
+    let Some(folder) = folder else {
+        return Ok(());
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+        .map_err(|e| format!("cannot make the folder of {file}: {e}"))
+}
+
 /// Writes `data` to the new file `path` (refused if it exists), only its owner may read it, its
 /// directory made first (0700) if missing.
 pub(crate) fn write_new_private(file: &FileArg, data: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let path = file.path();
     let fail = |e: std::io::Error| format!("cannot write {file}: {e}");
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| format!("cannot make the folder of {file}: {e}"))?;
-    }
+    make_folder_of(file)?;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

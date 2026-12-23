@@ -22,14 +22,15 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
 use zeroize::Zeroizing;
 
 use crate::Cli;
-use crate::common::{config_file, parse, print, print_json, write_new_private};
-use crate::http::{Client, TIMEOUT};
+use crate::common::{config_file, make_folder_of, parse, print, print_json, write_new_private};
+use crate::http::{ApiError, Client, TIMEOUT, local};
 use crate::issuer::{self, NotRenewed};
 use crate::output::FileArg;
 
@@ -48,6 +49,10 @@ const LOCK_WAIT: Duration = Duration::from_secs(60);
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {
+    pub fn new(text: String) -> Self {
+        Self(Zeroizing::new(text))
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -61,7 +66,7 @@ impl std::fmt::Debug for Secret {
 
 impl<'de> Deserialize<'de> for Secret {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        String::deserialize(d).map(|s| Self(Zeroizing::new(s)))
+        String::deserialize(d).map(Self::new)
     }
 }
 
@@ -96,6 +101,21 @@ pub struct Refresh {
     pub token: Secret,
     pub token_endpoint: String,
     pub scopes: Vec<String>,
+    /// The client's secret, for a provider that wants one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<Secret>,
+    /// The one certificate (PEM) trusted for the provider, in place of the system's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_ca: Option<String>,
+}
+
+/// A sign-in to keep.
+pub struct SignedIn {
+    pub organization: Name,
+    pub issuer: String,
+    pub client_id: String,
+    pub token: Secret,
+    pub refresh: Option<Refresh>,
 }
 
 impl Session {
@@ -137,6 +157,23 @@ fn is_below(organization: &Name, path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Who the API takes the bearer of `token` for, and until when.
+async fn ask_api(
+    c: &Client,
+    organization: &Name,
+    token: &Secret,
+) -> Result<(Value, OffsetDateTime), ApiError> {
+    let path = whoami_path(organization);
+    let get = http::Method::GET;
+    let answer = c.rounds(&get, &path, None, TIMEOUT, Some(token)).await?;
+    let who = parse(&answer.bytes().await?).map_err(local)?;
+    let until = who["until"]
+        .as_str()
+        .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+        .ok_or_else(|| local("the API did not say until when it takes the token".into()))?;
+    Ok((who, until))
+}
+
 fn whoami_path(organization: &Name) -> String {
     format!("/v1/orgs/{organization}/whoami")
 }
@@ -157,7 +194,7 @@ pub struct Place {
 }
 
 impl Place {
-    fn new(dir: PathBuf, name: Name) -> Self {
+    pub fn new(dir: PathBuf, name: Name) -> Self {
         Self {
             dir,
             name,
@@ -329,19 +366,13 @@ impl Place {
         s: &mut Session,
         why: &mut String,
     ) -> Result<(), String> {
-        let path = whoami_path(&s.organization);
-        let get = http::Method::GET;
-        let answer = match c.rounds(&get, &path, None, TIMEOUT, Some(&s.token)).await {
+        let (_, until) = match ask_api(c, &s.organization, &s.token).await {
             Err(e) if e.status == 401 => {
                 *why = format!("the API refuses the session's token ({e})");
                 return Ok(());
             }
-            answer => parse(&answer?.bytes().await?)?,
+            answer => answer?,
         };
-        let until = answer["until"]
-            .as_str()
-            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
-            .ok_or("the API did not say until when it takes the session's token")?;
         s.until = Some(until);
         if !s.lasts(Duration::ZERO, None) {
             if !self.clock_is_wrong() {
@@ -401,6 +432,49 @@ impl Place {
                 Ok(())
             }
         }
+    }
+
+    /// Refuses a sign-in to `organization` at the API of `c` where a session of another one, or of
+    /// another cluster, is kept. A file that cannot be used is no reason: the sign-in replaces it.
+    pub fn is_free_for(&self, c: &Client, organization: &Name) -> Result<(), String> {
+        let other = match self.read() {
+            Ok(s) if s.cluster != c.cluster().to_string() => "of another cluster".into(),
+            Ok(s) if s.organization != *organization => {
+                format!("of the organization {}", s.organization)
+            }
+            _ => return Ok(()),
+        };
+        Err(format!(
+            "there is a session {} {other}: give this one another name with --session",
+            self.name
+        ))
+    }
+
+    /// Keeps `new`, in place of the session there was, if the API takes its token: for whom (its
+    /// `subject`) and until when. Else nothing is kept, and the API's reason is the error.
+    pub async fn keep(&self, c: &Client, new: SignedIn) -> Result<(String, String), String> {
+        let (who, until) = ask_api(c, &new.organization, &new.token)
+            .await
+            .map_err(|e| format!("this sign-in is not kept, the API does not take it: {e}"))?;
+        make_folder_of(&self.file("json"))?;
+        let folder = FileArg::default(self.dir.clone());
+        let about = std::fs::metadata(folder.path()).map_err(|e| format!("{folder}: {e}"))?;
+        private(&folder, &about, "0700")?;
+        let lock = self.lock().await?;
+        self.is_free_for(c, &new.organization)?;
+        let s = Session {
+            version: VERSION,
+            cluster: c.cluster().to_string(),
+            organization: new.organization,
+            issuer: new.issuer,
+            client_id: new.client_id,
+            token: new.token,
+            until: Some(until),
+            refresh: new.refresh,
+        };
+        self.write(&lock, &s)?;
+        let until = until.format(&Rfc3339).map_err(|e| e.to_string())?;
+        Ok((who["subject"].as_str().unwrap_or("?").into(), until))
     }
 
     /// Removes the session, whatever its file holds.

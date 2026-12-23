@@ -103,7 +103,8 @@ pub(crate) struct Settings {
 impl Settings {
     /// The fields of the spec that were given.
     fn fields(&self) -> Result<Vec<(&'static str, Value)>, String> {
-        let ca = self.provider_ca.as_deref().map(read_ca).transpose()?;
+        let ca = self.provider_ca.as_deref();
+        let ca = ca.map(|f| read_ca(f, "--provider-ca")).transpose()?;
         let list = |l: &Vec<String>| (!l.is_empty()).then(|| json!(l));
         let fields = [
             ("audiences", list(&self.client_ids)),
@@ -119,21 +120,20 @@ impl Settings {
     }
 }
 
-/// The certificate in `file`. One with a private key is not sent, and not shown.
-fn read_ca(file: &Path) -> Result<String, String> {
+/// The certificate in `file`, given to `option`. One with a private key is not sent, and not shown.
+pub(crate) fn read_ca(file: &Path, option: &str) -> Result<String, String> {
     let text = std::fs::read(file)
         .map(zeroize::Zeroizing::new)
-        .map_err(|e| format!("cannot read the file given to --provider-ca: {e}"))?;
+        .map_err(|e| format!("cannot read the file given to {option}: {e}"))?;
     if holds_private_key(&text) {
-        return Err(
-            "the file given to --provider-ca holds a private key: it is not shown, and \
-                    nothing was sent. Give the certificate alone"
-                .into(),
-        );
+        return Err(format!(
+            "the file given to {option} holds a private key: it is not shown, and nothing was \
+             sent. Give the certificate alone"
+        ));
     }
     let text = std::str::from_utf8(&text);
     text.map(str::to_owned)
-        .map_err(|_| "the file given to --provider-ca is not text (PEM)".into())
+        .map_err(|_| format!("the file given to {option} is not text (PEM)"))
 }
 
 #[derive(Subcommand, Debug)]

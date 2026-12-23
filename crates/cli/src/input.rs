@@ -616,6 +616,8 @@ mod tests {
         "cert",
         "ssh-key-file",
         "provider-ca",
+        "issuer-ca-file",
+        "client-secret-file",
     ];
 
     /// Every option that takes a value: the subcommands that lead to it, and its long name.

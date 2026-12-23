@@ -18,6 +18,9 @@ use torngat_oidc::testing::Double;
 
 use super::*;
 
+#[path = "login.rs"]
+mod login;
+
 const PROJECTS: &str = "/v1/orgs/acme/projects";
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
 /// What the API answers to anything but `whoami`.
@@ -34,11 +37,14 @@ struct State {
     api: Vec<(String, String, bool)>,
     /// The API holds its answers, but `whoami`'s.
     holds: bool,
-    /// What the provider answers, after a wait and once it does not hold; and to the next ones.
+    /// What the provider answers, after a wait and once it does not hold (renewals); and to the
+    /// next ones.
     renewal: (u16, Value),
     next: Option<Value>,
     wait: Duration,
     hold: bool,
+    /// The documents the provider serves.
+    documents: HashMap<String, Value>,
     /// The forms the provider got.
     forms: Vec<String>,
 }
@@ -73,20 +79,27 @@ impl Signed {
         let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
         let leaf = leaf.signed_by(&key, &issuer).unwrap().pem();
         let (seen, key) = (state.clone(), key.serialize_pem());
-        let app = axum::Router::new().route(
+        let served = state.clone();
+        let documents = move |req: Request| async move {
+            let s = served.lock().unwrap();
+            let document = s.documents.get(req.uri().path()).cloned();
+            document.map(axum::Json).ok_or(StatusCode::NOT_FOUND)
+        };
+        let app = axum::Router::new().fallback(documents).route(
             "/token",
             axum::routing::post(move |form: String| async move {
-                let (status, answer, wait) = {
+                let (status, answer, wait, hold) = {
                     let mut s = seen.lock().unwrap();
+                    let hold = form.starts_with("grant_type=refresh_token");
                     s.forms.push(form);
-                    let answer = (s.renewal.0, s.renewal.1.clone(), s.wait);
+                    let answer = (s.renewal.0, s.renewal.1.clone(), s.wait, hold);
                     if let Some(next) = s.next.take() {
                         s.renewal.1 = next;
                     }
                     answer
                 };
                 tokio::time::sleep(wait).await;
-                while seen.lock().unwrap().hold {
+                while hold && seen.lock().unwrap().hold {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 (StatusCode::from_u16(status).unwrap(), axum::Json(answer))
