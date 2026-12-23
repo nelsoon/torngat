@@ -23,7 +23,9 @@
 //!
 //! Left out as larger than this world, so not shown here:
 //! - More than two nodes that are not active, or two providers that are not enabled, at a time; two
-//!   nodes and two providers together.
+//!   nodes and two providers together; two grants with two nodes that are not active.
+//! - Grants on a folder in a folder: of folders in folders only the shape of the chain is asked.
+//! - Who may give a role where a node is not active or a provider not enabled.
 //! - With two grants: other roles, grantees and callers than [`TWO`] has, and what is asked on `db` or on
 //!   the platform.
 //! - Other permissions than two of each side ([`READS`], [`WRITES`]), and one asked on the other side.
