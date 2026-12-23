@@ -897,8 +897,8 @@ instance's link cleared (one transaction).
 
   A create or a delete writes the last one on the condition that it is as read, in one transaction with the
   record: they come one after the other, at most one a minute. A create takes no request id, as a project's
-  does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is, so
-  that a write decided on the state as read before a provider was changed or disabled is not made after it.
+  does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is,
+  which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a

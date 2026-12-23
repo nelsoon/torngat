@@ -241,14 +241,18 @@ fn needs_no_etag(
 
 // ---------- the routes ----------
 
-/// The record of the provider `p`. One that cannot be read, is another one's or has a spec that no
-/// provider can have is `503`, in the log, never "none".
+/// The record of the provider `p`. One that cannot be read, is another one's, has no uid or no next
+/// generation of its keys, or has a spec that no provider can have is `503`, in the log, never
+/// "none". So a stricter `validate()` in a later version makes records already stored unreadable:
+/// it must come with what is done with those.
 fn record(st: &AppState, p: &ProviderName, v: Versioned) -> Result<IdentityProvider, ApiError> {
-    let its_own = |o: &IdentityProvider| {
-        o.metadata.scope == p.scope() && o.metadata.name == p.name && o.spec.validate().is_ok()
+    let whole = |o: &IdentityProvider| {
+        let m = &o.metadata;
+        let its_own = m.scope == p.scope() && m.name == p.name && !m.uid.is_nil();
+        its_own && o.status.keys_generation < u64::MAX && o.spec.validate().is_ok()
     };
-    let read = decode(st, v).ok().filter(its_own);
-    let why = "it does not decode, is another provider's, or its spec is not valid";
+    let read = decode(st, v).ok().filter(whole);
+    let why = "it does not decode, is another provider's, or no provider can have its values";
     read.ok_or_else(|| unreadable(&p.path(), why))
 }
 
