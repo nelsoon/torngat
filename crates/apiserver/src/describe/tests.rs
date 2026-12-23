@@ -224,6 +224,41 @@ const SHARED_TYPES: [&str; 18] = [
     "VolumePhase",
 ];
 
+/// Two types that would have one name are refused, whichever of the two lists each is in.
+#[test]
+fn two_types_are_never_given_one_name() {
+    #[derive(JsonSchema)]
+    #[schemars(rename = "PlacedThingPhase")]
+    struct Long {
+        #[allow(dead_code)]
+        a: String,
+    }
+    #[derive(JsonSchema)]
+    #[schemars(rename = "PlacedThing")]
+    struct Short {
+        #[allow(dead_code)]
+        b: String,
+    }
+    let finish = |sent: &[Write], answered: &[Write]| -> Result<Vec<String>, String> {
+        let mut writer = Writer::new();
+        sent.iter().for_each(|write| drop(write(&mut writer.sent)));
+        answered
+            .iter()
+            .for_each(|write| drop(write(&mut writer.answered)));
+        let mut document = json!({"components": {}});
+        writer.finish(&mut document)?;
+        let named = document["components"]["schemas"].as_object().cloned();
+        Ok(named.unwrap().keys().cloned().collect::<Vec<_>>())
+    };
+    let long: Write = |g| g.subschema_for::<Long>();
+    let short: Write = |g| g.subschema_for::<Short>();
+    let refused = Err("two types would be named PlacedThing".to_owned());
+    assert_eq!(finish(&[], &[long, short]), refused);
+    assert_eq!(finish(&[long, short], &[]), refused);
+    assert_eq!(finish(&[long], &[short]), refused);
+    assert_eq!(finish(&[long], &[long]), Ok(vec!["PlacedThing".into()]));
+}
+
 /// Every keyword of a schema is one that `validate.rs` checks, that the web's types are made of,
 /// and that a reader of the file is told of. No example and no default: no value of ours.
 #[test]
@@ -404,9 +439,10 @@ fn a_body_is_described_as_strict_as_its_reader() {
     }
 }
 
-/// The one body that is free JSON at first says so, and is described as it is then read.
+/// The one body that the server takes as free JSON at first is described as it is then read, and
+/// has a text of its own.
 #[test]
-fn a_node_update_says_that_it_is_free_json() {
+fn a_node_update_is_described_as_it_is_read() {
     let operator = of(Side::Platform);
     const CALL: &str = "PATCH /v1/platform/nodes/{node}";
     let told: Vec<_> = both()
@@ -593,6 +629,8 @@ async fn every_described_read_takes_the_parameters_of_a_read() {
 
     let dir = tempfile::tempdir().unwrap();
     let store = crate::testing::open_store(dir.path()).await;
+    // Without them a list is `404` before its query is looked at.
+    crate::testing::write_project(&store, "x", "x").await;
     let cluster = crate::testing::cluster();
     let token = crate::revision::RevisionToken {
         cluster,
@@ -615,7 +653,7 @@ async fn every_described_read_takes_the_parameters_of_a_read() {
             let body = to_bytes(answer.into_body(), 1 << 20).await.unwrap();
             (status, String::from_utf8_lossy(&body).into_owned())
         };
-        for (call, _) in operations(&of(side)) {
+        for (call, operation) in operations(&of(side)) {
             let Some(path) = call.strip_prefix("GET ") else {
                 continue;
             };
@@ -629,6 +667,8 @@ async fn every_described_read_takes_the_parameters_of_a_read() {
             let (plain, _) = get(path.clone()).await;
             let (with, body) = get(path + &both).await;
             assert_eq!(with, plain, "{call}: {body}");
+            let list = operation["x-torngat-paged"] == true;
+            assert!(!list || with == StatusCode::OK, "{call}: {body}");
             assert!(!body.contains("invalid query"), "{call}: {body}");
             asked += 1;
         }

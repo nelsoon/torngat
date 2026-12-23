@@ -199,7 +199,7 @@ impl Writer {
     fn finish(mut self, document: &mut Value) -> Result<(), String> {
         let mut all = self.answered.take_definitions(true);
         all.values_mut().for_each(open);
-        let mut sent = self.sent.take_definitions(true);
+        let sent = self.sent.take_definitions(true);
         let own = differ(&sent, &all);
         let name = |name: &str| {
             let suffix = if own.contains(name) { "Input" } else { "" };
@@ -212,15 +212,17 @@ impl Writer {
                 *to = format!("{SCHEMAS}{}", short(of));
             }
         };
-        let mut all: Map<_, _> = all.into_iter().map(|(n, v)| (short(&n), v)).collect();
+        let mut all = renamed(all, short)?;
+        let mut sent = renamed(sent, name)?;
         all.values_mut().for_each(|v| references(v, &place));
         sent.values_mut().for_each(|v| references(v, &place));
         references(document, &place);
-        for (of, schema) in sent {
-            let named = name(&of);
-            if all.insert(named.clone(), schema).is_some() && own.contains(&of) {
-                return Err(format!("two types would be named {named}"));
+        for (name, schema) in sent {
+            // The same in both is one type.
+            if all.get(&name).is_some_and(|answered| *answered != schema) {
+                return Err(one_name(&name));
             }
+            all.insert(name, schema);
         }
         document["components"]["schemas"] = all.into();
         Ok(())
@@ -233,6 +235,25 @@ fn short(name: &str) -> String {
         Some(of) => format!("Placed{}", of.replacen("Phase", "", 1)),
         None => name.to_owned(),
     }
+}
+
+/// `schemas` with the names that `to` gives them.
+fn renamed(
+    schemas: Map<String, Value>,
+    to: impl Fn(&str) -> String,
+) -> Result<Map<String, Value>, String> {
+    let mut all = Map::new();
+    for (name, schema) in schemas {
+        let name = to(&name);
+        if all.insert(name.clone(), schema).is_some() {
+            return Err(one_name(&name));
+        }
+    }
+    Ok(all)
+}
+
+fn one_name(name: &str) -> String {
+    format!("two types would be named {name}")
 }
 
 /// Calls `f` on the target of each `$ref` in `v`.
