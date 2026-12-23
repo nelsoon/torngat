@@ -274,7 +274,7 @@ impl Authorized {
 
     /// Decides the request again, from the check of its caller on. Any answer but "it may" is the
     /// request's, and leaves the proof as it was: it fails again.
-    async fn decide_again(&self) -> Result<(), ApiError> {
+    pub(crate) async fn decide_again(&self) -> Result<(), ApiError> {
         let Proof { again, asked, .. } = &self.proof;
         let (asked_too, gives) = {
             let mut now = self.proof.now();

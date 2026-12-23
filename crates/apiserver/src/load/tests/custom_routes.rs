@@ -15,6 +15,7 @@ const OPS: &str = "/v1/orgs/acme/roles/ops";
 const NEW_OPS: &str = "/v1/orgs/acme/roles?role_id=ops";
 const NEW_MAKER: &str = "/v1/orgs/acme/roles?role_id=maker";
 const OPS_KEY: &str = "iam/orgs/acme/roles/ops";
+const ACME_STATE: &str = "tenancy/state/organizations/acme";
 const MAKER_KEY: &str = "iam/orgs/acme/roles/maker";
 const MANAGES: [&str; 3] = ["iam.roles.create", "iam.roles.update", "iam.roles.delete"];
 
@@ -215,6 +216,36 @@ async fn a_grant_made_while_its_role_is_deleted_gives_nothing() {
             let (_, left) = e.says(Roles::default(), ("GET", &one, json!({}))).await;
             assert_eq!(left["status"]["applies"], json!(false), "{left}");
         }
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// The refusal of a delete names who has the role also when it was given once the request was
+/// decided: whether the caller may list them is then decided again, not left unsaid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_made_before_the_search_is_named() {
+    for by_key in [true, false] {
+        let e = Env::new().await;
+        e.makes(NEW_OPS, READS).await;
+        e.grant(&org(), "admin", "ada").await;
+        // The handler's first read, after its decision.
+        let (reached, go) = e.store.pause_next_get(at(ACME_STATE));
+        let given = async {
+            reached.await.unwrap();
+            let id = e.give_own(ACME, "ops", "ann").await;
+            drop(go);
+            id
+        };
+        let call = async {
+            let delete = ("DELETE", OPS, json!({}));
+            match by_key {
+                true => e.says(Roles::default(), delete).await,
+                false => e.says(e.user("ada"), delete).await,
+            }
+        };
+        let (got, id) = tokio::join!(call, given);
+        refused(got, 400, &format!("roleBindings/{id}"));
+        assert_eq!(e.stored_roles().await, ["ops"]);
         e.store.shutdown().await.unwrap();
     }
 }
@@ -644,8 +675,7 @@ fn sources() -> Vec<(String, String)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_write_of_a_role_puts_the_state_key_again() {
     let e = Env::new().await;
-    const STATE: &str = "tenancy/state/organizations/acme";
-    let mut before = e.raw(STATE).await;
+    let mut before = e.raw(ACME_STATE).await;
     for asked in [
         ("POST", NEW_OPS, of(READS)),
         ("PATCH", OPS, json!({"title": "x"})),
@@ -653,7 +683,7 @@ async fn every_write_of_a_role_puts_the_state_key_again() {
     ] {
         let (status, v) = e.says(Roles::default(), asked).await;
         assert_eq!(status, 200, "{v}");
-        let now = e.raw(STATE).await;
+        let now = e.raw(ACME_STATE).await;
         assert_eq!(now.value, before.value);
         assert!(now.revision > before.revision);
         before = now;
