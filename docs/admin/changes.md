@@ -33,8 +33,10 @@ node; without them no update can be made.
 ## Instances with claims are refused
 
 `claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
-accepted before and did nothing. An instance that was stored with claims keeps running, and once stopped does not
-start until they are removed: send its spec with an empty `claims`, or without the field.
+accepted before and did nothing. An instance that was stored with claims keeps running, but no change of its spec is
+taken while they are in it: `torngat instance stop` and `start` fail too, as they send the stored spec back. Remove the
+claims first, with a `PATCH` of the API that sends the spec with an empty `claims`, or without the field. It can be
+deleted as it is.
 
 ## Projects and organizations can be deleted
 
