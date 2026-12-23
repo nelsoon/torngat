@@ -830,6 +830,63 @@ async fn a_change_during_a_stop_does_not_refuse_it() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A stop that meets another change at each of its tries is refused, and says that it can be sent
+/// again: it is never answered as made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_loses_every_race_says_so() {
+    let e = Env::with_corp().await;
+    let changes = async {
+        let (mut read, mut go) = e.store.pause_after_next_get(iam(RECORD));
+        let mut n = 0;
+        loop {
+            read.await.unwrap();
+            let body = json!({"labels": {"n": n.to_string()}});
+            e.ok("PATCH", CORP, Some(body)).await;
+            let next = e.store.pause_after_next_get(iam(RECORD));
+            drop(std::mem::replace(&mut go, next.1));
+            read = next.0;
+            n += 1;
+        }
+    };
+    let (code, _, told) = tokio::select! {
+        biased;
+        () = changes => unreachable!("they do not end"),
+        stop = e.disable(CORP) => stop,
+    };
+    assert_eq!((code, &told["error"]["status"]), (409, &json!("ABORTED")));
+    let now = e.ok("GET", CORP, None).await;
+    assert_eq!(now["spec"]["disabled"], json!(false));
+    e.store.shutdown().await.unwrap();
+}
+
+/// The body of a stop is bounded as every other (`MAX_BODY`): no more of a larger one is taken than
+/// shows that it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_reads_no_more_than_a_body_may_have() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const PART: usize = 16 * 1024;
+    let e = Env::with_corp().await;
+    let taken = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = taken.clone();
+    let parts = std::iter::repeat_n(vec![b' '; PART], 128).map(move |part| {
+        count.fetch_add(PART, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(part)
+    });
+    let stop = Request::post(format!("{CORP}:disable"))
+        .header("content-type", "application/json")
+        .extension(testing::admin())
+        .body(Body::from_stream(futures_util::stream::iter(parts)))
+        .unwrap();
+    let resp = e.app.clone().oneshot(stop).await.unwrap();
+    assert_eq!(resp.status(), 400);
+    let taken = taken.load(Ordering::SeqCst);
+    let max = torngat_apiserver::MAX_BODY;
+    assert!((max..=max + 2 * PART).contains(&taken), "{taken} bytes");
+    let now = e.ok("GET", CORP, None).await;
+    assert_eq!(now["spec"]["disabled"], json!(false));
+    e.store.shutdown().await.unwrap();
+}
+
 /// A stop with an empty body is one: with a content type, with none, with another. An enable is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_needs_no_body() {

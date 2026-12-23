@@ -552,7 +552,10 @@ pub(crate) async fn post_identity_provider(
 /// The body of a stop. An empty one, whatever its content type, is `{}`: a stop needs to say nothing.
 async fn stop_body(st: &AppState, req: Request) -> Result<DisableIdentityProvider, ApiError> {
     let (head, sent) = req.into_parts();
-    let sent = Bytes::from_request(Request::new(sent), st).await;
+    // With the request's extensions: the bound on a body's size is one of them.
+    let mut whole = Request::new(sent);
+    *whole.extensions_mut() = head.extensions.clone();
+    let sent = Bytes::from_request(whole, st).await;
     let sent = body(sent.map(Json).map_err(Into::into))?;
     if sent.is_empty() {
         return Ok(DisableIdentityProvider::default());
