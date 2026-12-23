@@ -289,6 +289,8 @@ pub struct Route {
     pub path: &'static str,
     pub group: Group,
     pub access: Access,
+    /// The handler, by its full path in the code; only the tests ask.
+    pub handler: &'static str,
 }
 
 impl Route {
@@ -534,6 +536,7 @@ impl Routes {
             path,
             group,
             access,
+            handler: std::any::type_name::<H>(),
         });
         self
     }
@@ -1470,6 +1473,7 @@ mod tests {
                 path,
                 group: Group::Writes,
                 access,
+                handler: "",
             })
         };
         let organization = Access::needs(ScopeFrom::Organization, MOVE);
@@ -1506,6 +1510,7 @@ mod tests {
                 path: "/v1/x",
                 group: Group::Reads,
                 access: Access::needs(scope, Permission::ComputeInstancesGet),
+                handler: "",
             };
             assert_eq!(route.credential(), want, "{scope:?}");
         }
@@ -1611,6 +1616,27 @@ mod tests {
                 }
             };
             assert_eq!(r.sides(), want, "{r:?}");
+        }
+    }
+
+    /// The handlers of the operators' routes are in [`crate::platform`], and no other route has one
+    /// from there.
+    #[test]
+    fn an_operators_handler_is_in_platform() {
+        // One organization is read the same way by both sides.
+        const SHARED: [(&str, &str); 1] = [(
+            "/v1/platform/organizations/{org}",
+            "torngat_apiserver::tenancy::get_organization",
+        )];
+        for r in table().routes() {
+            assert!(r.handler.starts_with("torngat_apiserver::"), "{r:?}");
+            let there = r.handler.starts_with("torngat_apiserver::platform::");
+            let want = r.sides() == [Side::Platform] && !SHARED.contains(&(r.path, r.handler));
+            assert_eq!(there, want, "{r:?}");
+        }
+        for shared in SHARED {
+            let known = |r: &Route| (r.path, r.handler) == shared;
+            assert!(table().routes().iter().any(known), "{shared:?}");
         }
     }
 

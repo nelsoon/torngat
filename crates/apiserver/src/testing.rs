@@ -207,7 +207,7 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
 /// [`crate::router`] with the routes of `side` alone, as the program or the listener of one side
 /// will serve them (#571).
 pub fn router_of(side: crate::routes::Side, state: AppState) -> axum::Router {
-    crate::gated(Some(side), state, Arc::new(torngat_iam::Roles::default()))
+    crate::router_for(Some(side), state, Arc::new(torngat_iam::Roles::default()))
 }
 
 /// Every place of `places` that the holder of the administrator key `key` can take now, by requests

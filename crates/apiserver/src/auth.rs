@@ -954,6 +954,7 @@ mod tests {
             path: "/v1/x",
             group,
             access: Access::AnyCaller,
+            handler: "",
         };
         let groups = [
             Group::Writes,

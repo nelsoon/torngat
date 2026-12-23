@@ -551,7 +551,9 @@ fn the_api_is_served_only_over_tls() {
             let file = path.strip_prefix(crates).unwrap().display().to_string();
             for line in without_test_modules(&text).into_iter().map(str::trim) {
                 let has = |what: &str| line.contains(what) && !line.starts_with("//");
-                let mounted = has("router(") || has("router_with(");
+                let mounted = ["router(", "router_with(", "router_for("]
+                    .into_iter()
+                    .any(has);
                 if mounted && !line.contains("fn router") {
                     mounts.push(format!("{file}: {line}"));
                 }
@@ -565,9 +567,12 @@ fn the_api_is_served_only_over_tls() {
     assert_eq!(
         mounts,
         [
+            "apiserver/src/lib.rs: router_for(None, state, evaluator)",
             "apiserver/src/lib.rs: router_with(state, Arc::new(Roles::default()))",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, (stop, grace)).await",
             "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, never).await",
+            // For tests alone: the module is built only with the `test-util` feature.
+            "apiserver/src/testing.rs: crate::router_for(Some(side), state, Arc::new(torngat_iam::Roles::default()))",
         ]
     );
     let want = ["agent/src/metadata.rs", "apiserver/src/lib.rs"];
