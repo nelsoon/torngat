@@ -10,7 +10,8 @@ use torngat_api::join::{CreateJoinTokenRequest, JoinTokenInfo};
 use torngat_pki::{JoinToken, JoinTokenRecord};
 use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction};
 
-use crate::handlers::{ListQuery, ListResponse, body, identity_key, node_key, query};
+use super::nodes::identity_key;
+use crate::handlers::{ListQuery, ListResponse, body, node_key, query};
 use crate::{ApiError, AppState};
 
 fn key(id: &str) -> Result<Key, ApiError> {

@@ -14,6 +14,7 @@ use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_K
 use torngat_store::{Key, Precondition, StoreError};
 
 use crate::handlers::body;
+use crate::images::{image_settings, images_key};
 use crate::revision::{etag, etag_position};
 use crate::{ApiError, AppState};
 
@@ -331,17 +332,6 @@ pub async fn put_node_writes(
         "the node write budget setting changed"
     );
     Ok(Json(answer))
-}
-
-fn images_key() -> Result<Key, ApiError> {
-    Key::new("platform", ["settings", "images"]).map_err(|e| ApiError::Internal(e.to_string()))
-}
-
-pub(crate) async fn image_settings(st: &AppState) -> Result<ImageSettings, ApiError> {
-    Ok(match st.seam.get(&images_key()?).await? {
-        Some(v) => serde_json::from_slice(&v.value)?,
-        None => ImageSettings::default(),
-    })
 }
 
 pub async fn get_images(State(st): State<AppState>) -> Result<Json<ImageSettings>, ApiError> {

@@ -201,7 +201,7 @@ impl From<OpError> for ApiError {
             OpError::Conflict(m) => ApiError::Aborted(m),
             OpError::Invalid(m) => ApiError::InvalidArgument(m),
             OpError::Unavailable(_) => ApiError::Unavailable,
-            OpError::Member(e) => crate::members::member_err(e),
+            OpError::Member(e) => crate::platform::members::member_err(e),
             OpError::Store(e) => e.into(),
             OpError::Internal(m) | OpError::Unimplemented(m) | OpError::Lost(m) => {
                 ApiError::Internal(m)

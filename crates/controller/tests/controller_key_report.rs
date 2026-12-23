@@ -258,11 +258,14 @@ const MEMBERSHIP_READERS: [(&str, &str); 9] = [
     // The decoding of the report: it passes the field on, validated with the rest.
     ("crates/controller/src/service.rs", "split"),
     // What the API shows (`status.role_removals`, the member list's `node_reports`): display.
-    ("crates/apiserver/src/handlers.rs", "with_server_status"),
-    ("crates/apiserver/src/members.rs", "list"),
+    (
+        "crates/apiserver/src/platform/nodes.rs",
+        "with_server_status",
+    ),
+    ("crates/apiserver/src/platform/members.rs", "list"),
     // The list of removals, running or ended (`GET /v1/platform/roleRemovals`, owner's decision
     // Q83 a): display only. Force and forget do not read the report.
-    ("crates/apiserver/src/removals.rs", "list"),
+    ("crates/apiserver/src/platform/removals.rs", "list"),
     // The renewal's pre-check refuses a node that sends no report, or one with an unknown part
     // (owner's decision Q78 a): only whether there is a report it can read. One function for the
     // API's `renew` and the operation `Members.Renew` since #144 S2-3c.

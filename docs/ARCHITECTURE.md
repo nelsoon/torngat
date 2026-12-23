@@ -76,7 +76,8 @@ condition of their owner's record, not of the project.
 
 **What names a volume type** (an instance's boot disk, a volume, an image, also one of the platform). The create reads the
 type and is made on the condition that its record is still at that revision; when only the record changed, it reads the type
-again (`creates::make`). The delete of a type (`delete_type_then`, `crates/apiserver/src/storage.rs`) marks it with
+again (`creates::make`). The delete of a type (`delete_type_then`,
+`crates/apiserver/src/platform/volume_types.rs`) marks it with
 `metadata.delete_time`, reads the instances, the images and then the volumes, and deletes it, or takes the mark off when
 one names it. A create made before the mark is so found, and one after it is refused. A delete that finds a mark, left by
 one cut short or set by one that still runs, goes on from it: each ends on the marked revision, so one of them decides.
@@ -228,7 +229,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   value that cannot be read gives no role and is logged. A registration in advance
   (`platform/noderegistrations/<name>`, `torngat_api::registration::NodeRegistration`, versioned,
   strict reader; made and deleted by an administrator through `/v1/platform/nodeRegistrations`,
-  `crates/apiserver/src/registrations.rs`, in one transaction conditioned on the name having no
+  `crates/apiserver/src/platform/registrations.rs`, in one transaction conditioned on the name having no
   identity, no record and no registration; #74, Q250 a) gives the node of that name its roles
   (the same allow-list) and labels instead of the setup, also with no role. The join reads it with
   the setup, deletes it in its one write and conditions that write on it as read (absent, or at
@@ -275,7 +276,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   read (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
   `status.role_removals`, never stores it and never takes it from input. A page of nodes reads what the server keeps
   apart from their records (the removals of `compute`, the boot checks, the identities) together (#160,
-  `crates/apiserver/src/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
+  `crates/apiserver/src/platform/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
   to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
   it); each record is linearizable, the kinds and the nodes are not one view. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
@@ -1018,7 +1019,7 @@ instance's link cleared (one transaction).
   what its machine may still hold) and lists the removed records whose removal is not over in
   the member list; neither is stored. `GET /v1/platform/roleRemovals` lists them for every node, a node record gone
   included, or with `?state=ended` the ones that ended (how, when, by whom). An administrator ends a wait by hand
-  (RR-4, `crates/apiserver/src/removals.rs`): `:forget` on a member, `:forceRemoveRole` on a node, one removed record
+  (RR-4, `crates/apiserver/src/platform/removals.rs`): `:forget` on a member, `:forceRemoveRole` on a node, one removed record
   per call, which writes its mark (`forgotten`, `forced`, with the proved client key's fingerprint,
   `torngat_members::cleared::end_wait`) and nothing else: nothing reaches the node. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (required: a controller without one could get no other member), and
@@ -1050,7 +1051,7 @@ instance's link cleared (one transaction).
   has or is given with `--controller`, and removes the keys and admin token files). A member's address can be corrected while its record is
   `adding`; a correction that reaches the record too late refuses, and undoes, the whole update. An administrator makes
   a node a non-voting member with the role `standby-controller` (`PATCH
-  /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,
+  /v1/platform/nodes/{node}`, `crates/apiserver/src/platform/members.rs`): the API makes its record (`adding`,
   a new id, the peer address given or, by default, the address its control connection comes from,
   which the controller records in the node's status at `Register`), and marks it `removing` when the
   role is taken away. The role `controller` on another node than the first makes a controller record the same way

@@ -30,7 +30,6 @@
 
 pub mod admin_keys;
 pub mod auth;
-mod backup;
 pub mod body_time;
 mod console;
 mod creates;
@@ -39,18 +38,12 @@ mod error;
 mod handlers;
 mod identity_providers;
 mod images;
-mod join_tokens;
 pub mod load;
-mod members;
 mod networks;
-mod node_records;
 pub mod places;
-mod registrations;
-mod removals;
-mod renewal_tokens;
+mod platform;
 pub mod revision;
 pub mod routes;
-mod settings;
 mod storage;
 mod tenancy;
 #[cfg(feature = "test-util")]
@@ -74,11 +67,11 @@ use torngat_iam::{Evaluator, Roles};
 use tower::ServiceExt;
 
 pub use auth::{Authorized, ClientKey};
-pub use backup::Backup;
 pub use console::{
     ConsoleError, ConsoleNode, Consoles, LEADS_EVERY, NO_LONGER_LEADS, Session as ConsoleSession,
 };
 pub use error::ApiError;
+pub use platform::backup::Backup;
 
 /// Largest accepted request body.
 pub const MAX_BODY: usize = 256 * 1024;

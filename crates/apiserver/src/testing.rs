@@ -92,7 +92,8 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
 
     use crate::ApiError;
     use crate::crud::Input;
-    use crate::tenancy::{create_organization_as, create_project_in, resolve};
+    use crate::platform::organizations::create_organization_as;
+    use crate::tenancy::{create_project_in, resolve};
 
     fn input<S: Default>() -> Input<S> {
         Input {

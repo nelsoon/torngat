@@ -496,10 +496,11 @@ impl Routes {
 /// Every route of the API, without the layers ([`crate::router`] adds them), and its table.
 pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
-    use crate::{
-        admin_keys, backup, console, identity_providers, images, join_tokens, members, networks,
-        registrations, removals, settings, storage, tenancy,
+    use crate::platform::{
+        self, admin_keys, backup, host_networks, join_tokens, members, nodes, organizations, pools,
+        provider_networks, registrations, removals, settings, volume_types,
     };
+    use crate::{console, identity_providers, images, networks, storage, tenancy};
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
@@ -606,22 +607,28 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         "/v1/platform/nodes",
         Nodes,
         platform(PlatformNodesList),
-        list_nodes,
+        nodes::list_nodes,
     )
-    .add(Get, NODE, Nodes, platform(PlatformNodesGet), get_node)
+    .add(
+        Get,
+        NODE,
+        Nodes,
+        platform(PlatformNodesGet),
+        nodes::get_node,
+    )
     .add(
         Patch,
         NODE,
         Nodes,
         platform(PlatformNodesUpdate),
-        update_node,
+        nodes::update_node,
     )
     .add(
         Delete,
         NODE,
         Nodes,
         platform(PlatformNodesDelete),
-        delete_node,
+        nodes::delete_node,
     )
     // `{node}:renewalToken`, `{node}:forceRemoveRole`
     .add(Post, NODE, Security, node_methods, removals::post_node)
@@ -836,70 +843,70 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         POOLS,
         Reads,
         platform(PlatformStoragePoolsList),
-        storage::list_pools,
+        pools::list_pools,
     )
     .add(
         Post,
         POOLS,
         Writes,
         platform(PlatformStoragePoolsCreate),
-        storage::create_pool,
+        pools::create_pool,
     )
     .add(
         Get,
         POOL,
         Reads,
         platform(PlatformStoragePoolsGet),
-        storage::get_pool,
+        pools::get_pool,
     )
     .add(
         Patch,
         POOL,
         Writes,
         platform(PlatformStoragePoolsUpdate),
-        storage::update_pool,
+        pools::update_pool,
     )
     .add(
         Delete,
         POOL,
         Writes,
         platform(PlatformStoragePoolsDelete),
-        storage::delete_pool,
+        pools::delete_pool,
     )
     .add(
         Get,
         TYPES,
         Reads,
         platform(PlatformVolumeTypesList),
-        storage::list_types,
+        volume_types::list_types,
     )
     .add(
         Post,
         TYPES,
         Writes,
         platform(PlatformVolumeTypesCreate),
-        storage::create_type,
+        volume_types::create_type,
     )
     .add(
         Get,
         TYPE,
         Reads,
         platform(PlatformVolumeTypesGet),
-        storage::get_type,
+        volume_types::get_type,
     )
     .add(
         Patch,
         TYPE,
         Writes,
         platform(PlatformVolumeTypesUpdate),
-        storage::update_type,
+        volume_types::update_type,
     )
     .add(
         Delete,
         TYPE,
         Writes,
         platform(PlatformVolumeTypesDelete),
-        storage::delete_type,
+        volume_types::delete_type,
     )
     .add(
         Get,
@@ -941,56 +948,56 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         PLATFORM_IMAGES,
         Reads,
         platform(PlatformImagesList),
-        images::list_platform_images,
+        platform::images::list_platform_images,
     )
     .add(
         Post,
         PLATFORM_IMAGES,
         Writes,
         platform(PlatformImagesCreate),
-        images::create_platform_image,
+        platform::images::create_platform_image,
     )
     .add(
         Get,
         PLATFORM_IMAGE,
         Reads,
         platform(PlatformImagesGet),
-        images::get_platform_image,
+        platform::images::get_platform_image,
     )
     .add(
         Patch,
         PLATFORM_IMAGE,
         Writes,
         platform(PlatformImagesUpdate),
-        images::update_platform_image,
+        platform::images::update_platform_image,
     )
     .add(
         Delete,
         PLATFORM_IMAGE,
         Writes,
         platform(PlatformImagesDelete),
-        images::delete_platform_image,
+        platform::images::delete_platform_image,
     )
     .add(
         Put,
         "/v1/platform/images/{image}/upload/parts/{part}",
         Upload,
         platform(PlatformImagesUpload),
-        images::put_platform_part,
+        platform::images::put_platform_part,
     )
     .add(
         Get,
         "/v1/platform/images/{image}/upload",
         Upload,
         platform(PlatformImagesUpload),
-        images::get_platform_upload,
+        platform::images::get_platform_upload,
     )
     .add(
         Post,
         "/v1/platform/images/{image}/upload:finish",
         Upload,
         platform(PlatformImagesUpload),
-        images::finish_platform_upload,
+        platform::images::finish_platform_upload,
     )
     .add(
         Put,
@@ -1053,70 +1060,70 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         HOST_NETWORKS,
         Reads,
         platform(PlatformHostNetworksList),
-        networks::list_host_networks,
+        host_networks::list_host_networks,
     )
     .add(
         Post,
         HOST_NETWORKS,
         Writes,
         platform(PlatformHostNetworksCreate),
-        networks::create_host_network,
+        host_networks::create_host_network,
     )
     .add(
         Get,
         HOST_NETWORK,
         Reads,
         platform(PlatformHostNetworksGet),
-        networks::get_host_network,
+        host_networks::get_host_network,
     )
     .add(
         Patch,
         HOST_NETWORK,
         Writes,
         platform(PlatformHostNetworksUpdate),
-        networks::update_host_network,
+        host_networks::update_host_network,
     )
     .add(
         Delete,
         HOST_NETWORK,
         Writes,
         platform(PlatformHostNetworksDelete),
-        networks::delete_host_network,
+        host_networks::delete_host_network,
     )
     .add(
         Get,
         PROVIDER_NETWORKS,
         Reads,
         platform(PlatformProviderNetworksList),
-        networks::list_provider_networks,
+        provider_networks::list_provider_networks,
     )
     .add(
         Post,
         PROVIDER_NETWORKS,
         Writes,
         platform(PlatformProviderNetworksCreate),
-        networks::create_provider_network,
+        provider_networks::create_provider_network,
     )
     .add(
         Get,
         PROVIDER_NETWORK,
         Reads,
         platform(PlatformProviderNetworksGet),
-        networks::get_provider_network,
+        provider_networks::get_provider_network,
     )
     .add(
         Patch,
         PROVIDER_NETWORK,
         Writes,
         platform(PlatformProviderNetworksUpdate),
-        networks::update_provider_network,
+        provider_networks::update_provider_network,
     )
     .add(
         Delete,
         PROVIDER_NETWORK,
         Writes,
         platform(PlatformProviderNetworksDelete),
-        networks::delete_provider_network,
+        provider_networks::delete_provider_network,
     )
     .add(
         Get,
@@ -1158,14 +1165,14 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         ORGANIZATIONS,
         Reads,
         platform(PlatformOrganizationsList),
-        tenancy::list_organizations,
+        organizations::list_organizations,
     )
     .add(
         Post,
         ORGANIZATIONS,
         Writes,
         platform(PlatformOrganizationsCreate),
-        tenancy::create_organization,
+        organizations::create_organization,
     )
     .add(
         Get,
