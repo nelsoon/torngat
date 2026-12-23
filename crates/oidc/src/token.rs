@@ -227,6 +227,15 @@ impl Signed<'_> {
         self.claims.text("nonce") == Some(nonce)
     }
 
+    /// What the provider calls the person, to be shown to them beside the subject. Many providers let
+    /// people choose it, so it decides nothing.
+    pub fn shown_name(&self) -> Option<&str> {
+        ["preferred_username", "email", "name"]
+            .into_iter()
+            .filter_map(|claim| self.claims.text(claim))
+            .find(|name| is_name(name))
+    }
+
     fn subject(&self) -> Option<&str> {
         self.claims
             .text(self.provider.subject_claim.name())

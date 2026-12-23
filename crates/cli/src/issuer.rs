@@ -160,6 +160,17 @@ struct Document {
     authorization_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
+    /// The provider names itself in each answer (RFC 9207, 3).
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: bool,
+}
+
+/// What a code was exchanged for.
+pub struct Tokens {
+    pub id: Secret,
+    pub refresh: Option<Secret>,
+    /// What the provider calls the person.
+    pub name: Option<String>,
 }
 
 /// A provider to sign in at.
@@ -198,6 +209,11 @@ impl Issuer {
         &self.document.token_endpoint
     }
 
+    /// Whether an answer that does not name the provider is not one of its own.
+    pub fn names_itself(&self) -> bool {
+        self.document.authorization_response_iss_parameter_supported
+    }
+
     /// Where the person signs in, asked with `fields`.
     pub fn sign_in_address(&self, fields: &[(&str, &str)]) -> String {
         let base = &self.document.authorization_endpoint;
@@ -206,8 +222,7 @@ impl Issuer {
     }
 
     /// Exchanges `code` for the tokens, and checks the ID token: its signature by a key of the
-    /// provider, its issuer, audience and times, and that it is of the sign-in with `nonce`. The ID
-    /// token, and the refresh token if there is one.
+    /// provider, its issuer, audience and times, and that it is of the sign-in with `nonce`.
     pub async fn redeem(
         &self,
         code: &Secret,
@@ -215,7 +230,7 @@ impl Issuer {
         redirect: &str,
         secret: Option<&Secret>,
         nonce: &Secret,
-    ) -> Result<(Secret, Option<Secret>), String> {
+    ) -> Result<Tokens, String> {
         let mut fields = vec![
             ("grant_type", "authorization_code"),
             ("code", code.expose()),
@@ -237,19 +252,30 @@ impl Issuer {
         let keys = get(&self.tls, &self.document.jwks_uri).await?;
         let keys = KeySet::parse(SOURCE, &keys)
             .map_err(|e| format!("the identity provider's keys cannot be used: {e}"))?;
-        self.check(&id_token, &keys, nonce)
+        let name = self
+            .check(&id_token, &keys, nonce)
             .map_err(|e| format!("the identity provider's ID token is refused: {e}"))?;
-        Ok((id_token, given.refresh_token))
+        Ok(Tokens {
+            id: id_token,
+            refresh: given.refresh_token,
+            name,
+        })
     }
 
-    fn check(&self, token: &Secret, keys: &KeySet, nonce: &Secret) -> Result<(), String> {
+    /// What the provider calls the person whom `token` is of, once it is checked.
+    fn check(
+        &self,
+        token: &Secret,
+        keys: &KeySet,
+        nonce: &Secret,
+    ) -> Result<Option<String>, String> {
         let record = record(&self.document.issuer, &self.client_id);
         let token = Unverified::parse(token.expose().as_bytes()).map_err(|e| e.to_string())?;
         let signed = token.verify(&record, keys).map_err(|e| e.to_string())?;
         let now = time::OffsetDateTime::now_utc();
         signed.check(now).map_err(|e| e.to_string())?;
         if signed.has_nonce(nonce.expose()) {
-            Ok(())
+            Ok(signed.shown_name().map(str::to_owned))
         } else {
             Err("it is of another sign-in".into())
         }
@@ -288,9 +314,13 @@ fn form(fields: &[(&str, &str)]) -> Zeroizing<String> {
     form
 }
 
-/// `url` as an `https://` address without credentials.
+/// `url` as an `https://` address without credentials, in printable ASCII. A `#` would cut off what
+/// is added to it, and is not in any address of a provider (RFC 6749, 3.1 and 3.2).
 fn https(url: &str) -> Result<(Uri, Authority), String> {
-    let bad = "the identity provider's address is not an https:// one";
+    let bad = "the identity provider's address is not an https:// one, without a user name or a #";
+    if !url.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
+        return Err(bad.into());
+    }
     let uri: Uri = url.parse().map_err(|_| bad)?;
     let authority = uri.authority().ok_or(bad)?.clone();
     if uri.scheme_str() != Some("https") || authority.as_str().contains('@') {

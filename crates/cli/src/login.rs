@@ -9,8 +9,9 @@
 //! The address to come back to has no path: Microsoft compares the path, and Google documents none.
 //!
 //! Stated limit: other users of this machine can see the address the browser is opened with, so
-//! `state` and `nonce`. They could answer in the person's place and sign them in as somebody else:
-//! `login` says who signed in.
+//! `state` and `nonce`. They could answer in the person's place and sign them in as somebody else.
+//! `login` says who signed in, by the provider's words too, which many providers let people choose;
+//! and it does not replace the session of another person.
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -38,7 +39,7 @@ use zeroize::Zeroizing;
 
 use crate::Cli;
 use crate::common::{ca_file, config_file, parse_name, print};
-use crate::http::Client;
+use crate::http::{Client, TIMEOUT};
 use crate::input::path_arg;
 use crate::issuer::{Issuer, known_error};
 use crate::output::sanitize;
@@ -51,6 +52,8 @@ const WAIT: Duration = Duration::from_secs(300);
 const CONNECTION: Duration = Duration::from_secs(10);
 /// Longest request read by the listener.
 const MAX_REQUEST: usize = 16 << 10;
+/// The most connections open on each address; the next ones wait.
+const MAX_CONNECTIONS: usize = 16;
 /// Longest client secret.
 const MAX_SECRET: usize = 4 << 10;
 
@@ -106,6 +109,7 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     // What can be refused is refused before the person is sent to a browser.
     let api = Client::anonymous(&cli.api, &ca_file(cli))?;
     place.is_free_for(&api, &a.organization)?;
+    is_answered(&api).await?;
     let secret = a.client_secret_file.as_deref().map(read_secret);
     let secret = secret.transpose()?;
     let ca = a.issuer_ca_file.as_deref();
@@ -144,13 +148,14 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         authority: listener.authority.clone(),
         state,
         issuer: a.issuer.clone(),
+        always_named: issuer.names_itself(),
     };
-    let code = listener.answer(expected).await?;
-    let (token, refresh) = issuer
+    let code = listener.answer(expected, WAIT).await?;
+    let tokens = issuer
         .redeem(&code, &verifier, &redirect, secret.as_ref(), &nonce)
         .await?;
 
-    let refresh = refresh.filter(|_| !a.no_refresh);
+    let refresh = tokens.refresh.filter(|_| !a.no_refresh);
     let renewable = refresh.is_some();
     let offline = scopes.iter().any(|s| s == "offline_access");
     let refresh = refresh.map(|token| Refresh {
@@ -164,13 +169,17 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         organization: a.organization.clone(),
         issuer: a.issuer.clone(),
         client_id: a.client_id.clone(),
-        token,
+        token: tokens.id,
         refresh,
     };
     let (subject, until) = place.keep(&api, new).await?;
     let end = if renewable { ", then renewed" } else { "" };
+    let called = tokens
+        .name
+        .map(|n| format!(" (your provider calls this person {n:?})"));
+    let called = called.unwrap_or_default();
     let text = format!(
-        "signed in to {} as {subject}, session {name}, until {until}{end}\n",
+        "signed in to {} as {subject}{called}, session {name}, until {until}{end}\n",
         a.organization
     );
     print(&sanitize(text.as_bytes()));
@@ -188,6 +197,20 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         eprintln!("note: there is a key file, which is used first: give --session {name}");
     }
     Ok(())
+}
+
+/// Whether the API can be reached and is the cluster's, before the person is sent to a browser. A
+/// refusal is an answer: nobody has signed in yet.
+async fn is_answered(api: &Client) -> Result<(), String> {
+    match api
+        .rounds(&Method::GET, "/v1/version", None, TIMEOUT, None)
+        .await
+    {
+        Err(e) if !(400..500).contains(&e.status) => Err(format!(
+            "the API cannot be used, so nobody was asked to sign in: {e}"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The client's secret in `file`, without the line's end. An error never shows it.
@@ -266,9 +289,10 @@ impl Listener {
         Err("no port to wait for the browser on is free on this machine (--redirect-port)".into())
     }
 
-    /// The code of the one answer that is `expected`. Everything else is refused and waited past;
-    /// connections are served side by side, as a browser opens some that it does not use.
-    async fn answer(self, expected: Expected) -> Answer {
+    /// The code of the one answer that is `expected`, within `wait`. Everything else is refused and
+    /// waited past; connections are served side by side, as a browser opens some that it does not
+    /// use.
+    async fn answer(self, expected: Expected, wait: Duration) -> Answer {
         let (tx, mut rx) = mpsc::channel(1);
         let expected = Arc::new(expected);
         let mut listening = JoinSet::new();
@@ -277,6 +301,10 @@ impl Listener {
             listening.spawn(async move {
                 let mut connections = JoinSet::new();
                 loop {
+                    // Each ends within `CONNECTION`.
+                    while connections.len() >= MAX_CONNECTIONS {
+                        connections.join_next().await;
+                    }
                     match socket.accept().await {
                         Ok((tcp, _)) => {
                             connections.spawn(serve(tcp, expected.clone(), tx.clone()));
@@ -287,12 +315,16 @@ impl Listener {
                 }
             });
         }
-        let answer = tokio::time::timeout(WAIT, rx.recv()).await;
+        let answer = tokio::time::timeout(wait, rx.recv()).await;
         // Nothing listens any more once there is an answer.
         listening.shutdown().await;
         match answer {
             Ok(Some(answer)) => answer,
-            _ => Err("nobody signed in within 5 minutes: run it again".into()),
+            _ => Err(format!(
+                "nobody signed in within {} minutes: run it again. If the provider showed an \
+                 error, check the client id and the redirect address registered there",
+                wait.as_secs() / 60
+            )),
         }
     }
 }
@@ -348,6 +380,8 @@ struct Expected {
     authority: String,
     state: Secret,
     issuer: String,
+    /// The issuer says that it names itself in each answer.
+    always_named: bool,
 }
 
 impl Expected {
@@ -372,9 +406,11 @@ impl Expected {
         if !state.is_some_and(|s| torngat_pki::digest_eq(s.expose(), self.state.expose())) {
             return refused;
         }
-        let answer = if issuer.is_some_and(|i| i.expose() != self.issuer) {
-            // RFC 9207: a provider that names itself must be the one asked.
-            Err("the answer is from another identity provider: not taken".into())
+        // RFC 9207, 2.4: a provider that names itself must be the one asked, and one that says that
+        // it always does must do it.
+        let named = issuer.map_or(!self.always_named, |i| i.expose() == self.issuer);
+        let answer = if !named {
+            Err("the answer does not come from the identity provider asked: not taken".into())
         } else if let Some(error) = error {
             let error = known_error(error.expose());
             Err(format!(
@@ -440,6 +476,82 @@ mod tests {
         }
     }
 
+    fn expected(listener: &Listener) -> Expected {
+        Expected {
+            authority: listener.authority.clone(),
+            state: Secret::new("the-state".into()),
+            issuer: "https://idp.test".into(),
+            always_named: false,
+        }
+    }
+
+    /// A connection left open does not make it wait longer, and nothing listens after it.
+    #[tokio::test]
+    async fn a_sign_in_that_nobody_ends_is_given_up() {
+        assert_eq!(WAIT, Duration::from_secs(300));
+        let listener = Listener::bind(RedirectHost::Address, &[]).await.unwrap();
+        let at = listener.sockets[0].local_addr().unwrap();
+        let _idle = TcpStream::connect(at).await.unwrap();
+        let expected = expected(&listener);
+        let answer = listener.answer(expected, Duration::from_millis(50)).await;
+        assert!(answer.unwrap_err().contains("nobody signed in"));
+        assert!(TcpStream::connect(at).await.is_err());
+    }
+
+    /// The one past the limit is served once another ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_listener_holds_a_bounded_number_of_connections() {
+        use std::io::{Read as _, Write as _};
+        let listener = Listener::bind(RedirectHost::Address, &[]).await.unwrap();
+        let at = listener.sockets[0].local_addr().unwrap();
+        let expected = expected(&listener);
+        let connect = || std::net::TcpStream::connect(at).unwrap();
+        let mut idle: Vec<_> = (0..MAX_CONNECTIONS).map(|_| connect()).collect();
+        let answer = tokio::spawn(listener.answer(expected, WAIT));
+        let mut next = connect();
+        write!(next, "GET / HTTP/1.1\r\nHost: {at}\r\n\r\n").unwrap();
+        next.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut page = String::new();
+        assert!(next.read_to_string(&mut page).is_err());
+        assert_eq!(page, "");
+        idle.pop();
+        next.set_read_timeout(Some(CONNECTION)).unwrap();
+        next.read_to_string(&mut page).unwrap();
+        assert!(page.starts_with("HTTP/1.1 400"), "{page}");
+        answer.abort();
+    }
+
+    /// Another program that has the port on one of the two addresses of `localhost` would get the
+    /// answer of a browser that goes there.
+    #[tokio::test]
+    async fn a_port_held_on_one_loopback_address_is_passed_over() {
+        // Below the ports that the system gives out by itself.
+        let first = 20_000 + u16::try_from(std::process::id() % 5_000).unwrap();
+        let mut free = Vec::new();
+        for port in first.. {
+            let Ok(held) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await else {
+                // No IPv6 on this machine: nothing to hold.
+                if port > first + 100 {
+                    return;
+                }
+                continue;
+            };
+            if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.is_ok() {
+                free.push((port, held));
+            }
+            if free.len() == 2 {
+                break;
+            }
+        }
+        let (other, _) = free.pop().unwrap();
+        let (held, _socket) = free.pop().unwrap();
+        let listener = Listener::bind(RedirectHost::Localhost, &[held, other]).await;
+        assert_eq!(listener.unwrap().authority, format!("localhost:{other}"));
+        let listener = Listener::bind(RedirectHost::Localhost, &[held]).await;
+        assert!(listener.is_err_and(|e| e.contains("--redirect-port")));
+    }
+
     /// What the source check of the API's TLS (`the_api_is_served_only_over_tls`) lets this file do
     /// holds here: plain HTTP on this machine's own addresses, for one answer.
     #[tokio::test(flavor = "multi_thread")]
@@ -458,12 +570,8 @@ mod tests {
             assert_eq!(at, ours[..at.len().min(most)]);
 
             let authority = listener.authority.clone();
-            let expected = Expected {
-                authority: authority.clone(),
-                state: Secret::new("the-state".into()),
-                issuer: "https://idp.test".into(),
-            };
-            let answer = tokio::spawn(listener.answer(expected));
+            let expected = expected(&listener);
+            let answer = tokio::spawn(listener.answer(expected, WAIT));
             let visit = |request: &str| {
                 let mut tcp = std::net::TcpStream::connect(at[0]).unwrap();
                 write!(tcp, "{request} HTTP/1.1\r\nHost: {authority}\r\n\r\n").unwrap();

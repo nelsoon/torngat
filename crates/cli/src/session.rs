@@ -26,6 +26,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
+use torngat_oidc::Unverified;
 use zeroize::Zeroizing;
 
 use crate::Cli;
@@ -213,15 +214,25 @@ impl Place {
         format!("there is no session {}: sign in first", self.name)
     }
 
+    /// Whether the folder is there; an error if others can open it.
+    fn has_folder(&self) -> Result<bool, String> {
+        let folder = FileArg::default(self.dir.clone());
+        match std::fs::metadata(folder.path()) {
+            Ok(about) => private(&folder, &about, "0700").map(|()| true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("cannot read {folder}: {e}")),
+        }
+    }
+
     fn read(&self) -> Result<Session, String> {
-        let dir = FileArg::default(self.dir.clone());
         let file = self.file("json");
         let failed = |file: &FileArg, e: std::io::Error| match e.kind() {
             ErrorKind::NotFound => self.missing(),
             _ => format!("cannot read {file}: {e}"),
         };
-        let folder = std::fs::metadata(dir.path()).map_err(|e| failed(&dir, e))?;
-        private(&dir, &folder, "0700")?;
+        if !self.has_folder()? {
+            return Err(self.missing());
+        }
         let open = File::open(file.path()).map_err(|e| failed(&file, e))?;
         private(
             &file,
@@ -332,8 +343,9 @@ impl Place {
         if s.cluster != c.cluster().to_string() {
             return Err(format!(
                 "the session {} is of another cluster: its CA is not the one given. Nothing was \
-                 sent. Give the --api and --ca-file of its cluster, or sign in again to this one",
-                self.name
+                 sent. Give the --api and --ca-file of its cluster. If this is its cluster with a \
+                 new CA certificate, run `torngat --session {} logout` and sign in again",
+                self.name, self.name
             ));
         }
         if !is_below(&s.organization, path) {
@@ -436,17 +448,28 @@ impl Place {
 
     /// Refuses a sign-in to `organization` at the API of `c` where a session of another one, or of
     /// another cluster, is kept. A file that cannot be used is no reason: the sign-in replaces it.
+    /// A folder that others can open is one: nothing is kept there.
     pub fn is_free_for(&self, c: &Client, organization: &Name) -> Result<(), String> {
+        self.has_folder()?;
+        self.is_free(c, organization, None)
+    }
+
+    /// With the ID token of the sign-in to keep, also where the session kept is another person's.
+    fn is_free(&self, c: &Client, organization: &Name, new: Option<&Secret>) -> Result<(), String> {
         let other = match self.read() {
             Ok(s) if s.cluster != c.cluster().to_string() => "of another cluster".into(),
             Ok(s) if s.organization != *organization => {
                 format!("of the organization {}", s.organization)
             }
+            Ok(s) if new.is_some_and(|new| is_of_another(&s.token, new)) => {
+                "of another person than the one who signed in now".into()
+            }
             _ => return Ok(()),
         };
         Err(format!(
-            "there is a session {} {other}: give this one another name with --session",
-            self.name
+            "there is a session {} {other}: give this one another name with --session, or remove \
+             that one first with `torngat --session {} logout`",
+            self.name, self.name
         ))
     }
 
@@ -455,13 +478,14 @@ impl Place {
     pub async fn keep(&self, c: &Client, new: SignedIn) -> Result<(String, String), String> {
         let (who, until) = ask_api(c, &new.organization, &new.token)
             .await
-            .map_err(|e| format!("this sign-in is not kept, the API does not take it: {e}"))?;
+            .map_err(|e| match e.status {
+                0 => format!("this sign-in is not kept: {e}"),
+                _ => format!("this sign-in is not kept, the API does not take it: {e}"),
+            })?;
         make_folder_of(&self.file("json"))?;
-        let folder = FileArg::default(self.dir.clone());
-        let about = std::fs::metadata(folder.path()).map_err(|e| format!("{folder}: {e}"))?;
-        private(&folder, &about, "0700")?;
+        self.has_folder()?;
         let lock = self.lock().await?;
-        self.is_free_for(c, &new.organization)?;
+        self.is_free(c, &new.organization, Some(&new.token))?;
         let s = Session {
             version: VERSION,
             cluster: c.cluster().to_string(),
@@ -477,9 +501,10 @@ impl Place {
         Ok((who["subject"].as_str().unwrap_or("?").into(), until))
     }
 
-    /// Removes the session, whatever its file holds.
+    /// Removes the session, whatever its file holds, and what a command cut short left of it.
     async fn remove(&self) -> Result<(), String> {
-        if !self.file("json").path().exists() {
+        let has = |kind| self.file(kind).path().exists();
+        if !has("json") && !has("new") {
             return Err(self.missing());
         }
         // A renewal that runs now would write the file again.
@@ -487,6 +512,12 @@ impl Place {
         remove(&self.file("new"))?;
         remove(&self.file("json"))
     }
+}
+
+/// Whether both tokens can be read and name two persons.
+fn is_of_another(kept: &Secret, new: &Secret) -> bool {
+    let [kept, new] = [kept, new].map(|token| Unverified::parse(token.expose().as_bytes()));
+    matches!((kept, new), (Ok(kept), Ok(new)) if !new.same_subject(&kept))
 }
 
 /// Removes `file` if it is there.

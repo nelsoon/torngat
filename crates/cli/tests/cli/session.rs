@@ -243,6 +243,10 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         }
     };
     axum::Router::new().fallback(move |req: Request| async move {
+        // Asked before a sign-in, of anybody: not what the tests count.
+        if req.uri().path() == "/v1/version" {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         let answer = answer(&state, &req);
         while req.uri().path() != WHOAMI && state.lock().unwrap().holds {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -381,6 +385,11 @@ async fn the_session_file_is_private_and_of_a_known_format() {
     assert!(!s.path("acme.json").exists());
     let o = s.run(&["--session", "acme", "logout"]).await;
     assert!(o.stderr.contains("there is no session"), "{}", o.stderr);
+    // What a command cut short left is a session's too.
+    write_private(&s.path("acme.new"), b"{}");
+    let o = s.run(&["--session", "acme", "logout"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(!s.path("acme.new").exists());
 }
 
 /// The token itself ends in 12 hours; the API takes it for 30 seconds more.
@@ -599,6 +608,7 @@ async fn a_session_is_of_one_cluster() {
         let o = s.run_at(&api, &args).await;
         assert_eq!(o.code, 1);
         assert!(o.stderr.contains("of another cluster"), "{}", o.stderr);
+        assert!(o.stderr.contains("--session acme logout"), "{}", o.stderr);
     }
     assert_eq!((s.sent().len(), s.state().forms.len()), (0, 0));
 }

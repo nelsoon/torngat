@@ -13,7 +13,7 @@ torngat login --organization acme --issuer https://login.example.com/realms/acme
 ```
 
 The client shows an address and opens it in your browser. Sign in there; the browser then says that you can close the
-page, and the client says who you are signed in as: **check that it is you**. You have 5 minutes.
+page, and the client says who you are signed in as, and what your provider calls that person: **check that it is you**. You have 5 minutes.
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -31,8 +31,13 @@ page, and the client says who you are signed in as: **check that it is you**. Yo
   address in your own browser.
 - A client secret is kept in the session's file if the session can be renewed. Delete the file you gave when you do not
   need it any more.
-- On a machine that other people use, they can see the address that is opened. It lets nobody act as you, but somebody
-  could finish the sign-in with their own account in your place: that is why you check the name.
+- On a machine that other people use, sign in with `--no-browser` and paste the address into a browser that is already
+  open. Otherwise they can see the address in the list of running programs. It lets nobody act as you, but somebody
+  could finish the sign-in with their own account in your place, and you would then work as them: that is why you check
+  the name. The provider may let people choose the name it shows, so also check the first one (`torngat whoami` shows it
+  again).
+- A session of another person is not replaced: give the new one another name with `--session`, or remove the old one
+  first (`torngat --session NAME logout`).
 
 ### For each provider
 
@@ -59,7 +64,8 @@ None of these was tried with a real provider yet. What an administrator register
   the one session there is. If you give both a session and a key file, an option goes before a variable; two options, or
   two variables, are refused.
 - A session is of one cluster, the one whose CA certificate you signed in with. With another cluster's certificate the
-  client stops and sends nothing. If your cluster gets a new CA certificate, sign in again.
+  client stops and sends nothing. If your cluster gets a new CA certificate, remove the session
+  first (`torngat --session NAME logout`), then sign in again.
 - A session is of one organization, and works only for what is in it. For anything else the client stops and sends
   nothing.
 - Give the address of each controller to `--api`, not one name for all of them: only the one that leads takes a
