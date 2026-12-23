@@ -30,6 +30,14 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Instances with claims are refused
+
+`claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
+accepted before and did nothing. An instance that was stored with claims keeps running, but no change of its spec is
+taken while they are in it: `torngat instance stop` and `start` fail too, as they send the stored spec back. Remove the
+claims first, with a `PATCH` of the API that sends the spec with an empty `claims`, or without the field. It can be
+deleted as it is.
+
 ## Projects and organizations can be deleted
 
 - `torngat project delete ORG/PROJECT` and `torngat org delete ORG`, and `DELETE` in the API, delete a project or an
@@ -208,6 +216,15 @@ of its reads, lists, creates and changes:
   **Nobody can sign in with one yet**: the administrator's key is still the only way in.
 - An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
   one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
+- `tokens_not_before`, which signs everybody out, can be set to at most 120 seconds after the controller's time: a later
+  one is refused with `400`, as nobody could sign in until then. A minute ahead covers a provider whose clock is fast.
+  If the controller's clock is more than two minutes behind yours, your "now" is refused too: in an emergency, disable
+  the provider first, which is never refused for this.
+- A provider is stopped with `POST .../identityProviders/{name}:disable` and started again with `:enable`, which must
+  carry the `metadata.etag` you read; `torngat provider disable` and `enable` use them. **A `PATCH` that changes `disabled`
+  is refused** (`400`): change scripts that sent one. So is any change of the `spec` without the etag, also while the
+  provider is disabled. Update all controllers before you use the new `torngat`: it cannot stop a provider on an older
+  controller.
 
 ## The command-line client can keep a person's sign-in
 
