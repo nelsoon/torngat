@@ -128,14 +128,11 @@ pub fn decode_tags(value: &[u8]) -> Result<Tags, TagDamage> {
 
 /// The record of a node's tags; an error when it would not be read again.
 pub fn encode_tags(tags: &Tags) -> Result<Vec<u8>, TagDamage> {
-    check_tags(tags.iter().map(|(key, value)| (*key, *value)))?;
-    let tags = tags.iter().map(|(key, value)| StoredTag {
-        key: *key,
-        value: *value,
-    });
+    let tags = tags.iter().map(|(key, value)| (*key, *value));
+    check_tags(tags.clone())?;
     let stored = StoredTags {
         v: Format,
-        tags: tags.collect(),
+        tags: tags.map(|(key, value)| StoredTag { key, value }).collect(),
     };
     written(&stored, MAX_NODE_TAGS_RECORD_LEN)
 }
