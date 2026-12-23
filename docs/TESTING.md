@@ -335,6 +335,12 @@ one `--api` that does not lead, every call fails with the redirect.
    API, 32 at once, and the project `load/p1` and its organization first if there is none;
    `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and 2 in turn).
 
+A call of the tool to the API that is answered `429` with `Retry-After` (nothing was done) is sent again after that
+time and up to as much again, five times in all at most. The report counts each `429` (`api.<call>.429`) and each time
+a call was sent again (`api.<call>.sent_again`), and times a call served so apart, waits included
+(`api.<call>.held_back`): a run with none of them was not held back. A call refused five times is an
+`api.<call>.err.429`.
+
 Signals to `run` mark what happens: `SIGUSR2` ends a phase (the next one is named by the content
 of `--phase-file`), `SIGUSR1` makes every node end its session and reconnect at once, `SIGHUP`
 kills the controller (below), `SIGINT`/`SIGTERM` end the run. Once a phase has ended, every node's latest set is compared with

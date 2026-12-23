@@ -1019,6 +1019,33 @@ mod tests {
         vec![("m-image".into(), uid), ("m-staging".into(), uid)]
     }
 
+    /// A volume type marked for deletion does not stop the volumes of an image that exists: the
+    /// delete that marked it finds the image, and is refused (#623).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_s_volumes_are_made_and_placed_while_its_type_is_being_deleted() {
+        use crate::node_index::tests::{n, node_uid, put_marked_type};
+        let (_dir, store, ctl, image) = importing().await;
+        put_marked_type(&store, "fast", &["p1"]).await;
+        let uid = Uuid::now_v7();
+        let pool = json!({
+            "metadata": {"name": "p1", "scope": {"kind": "platform"}, "uid": uid, "generation": 1},
+            "spec": {"node": "n1", "driver": "lvm", "source": "vg"},
+            "status": {"node_uid": node_uid("n1"), "claimed": true, "ready": true,
+                       "capacity_bytes": 100 * GIB, "allocation_unit_bytes": 4 << 20},
+        });
+        let key = keys::storage_pool(&n("p1")).unwrap();
+        let put = store.put(key, pool.to_string().into_bytes(), Precondition::None);
+        put.await.unwrap();
+        assert_eq!(images_once(ctl.sched()).await.unwrap(), 2);
+        assert_eq!(owners(&store).await, both(image.metadata.uid));
+        images_once(ctl.sched()).await.unwrap();
+        let made = all::<Volume>(&store, &keys::all_volumes().unwrap()).await;
+        for (v, _) in made.unwrap().unwrap() {
+            assert_eq!(v.status.pool.unwrap().uid, uid, "{}", v.metadata.name);
+        }
+        store.shutdown().await.unwrap();
+    }
+
     /// #145: the image is deleted between the pass's read and its writes: neither of its volumes
     /// is made. The control: still there, it gets both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -87,12 +87,14 @@ pub(crate) fn now() -> OffsetDateTime {
 
 /// Runs `work` in a task of its own and returns its result: hyper drops a request's future when
 /// its client goes away, which does not stop `work` halfway. A panic in it is an internal error
-/// (its text is logged, never sent). An error that no client waits for any more is logged; one
-/// handed over before its client left is not (it is answered as any other).
+/// (its text is logged, never sent). It keeps the request's place ([`crate::places`]) until it
+/// ends. An error that no client waits for any more is logged; one handed over before its client
+/// left is not (it is answered as any other).
 pub(crate) async fn in_own_task<T: Send + 'static>(
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
     let (answer, answered) = tokio::sync::oneshot::channel();
+    let work = crate::places::carry(work);
     tokio::spawn(async move {
         let done = tokio::spawn(work)
             .await
@@ -183,9 +185,6 @@ pub async fn create_instance(
     let n = name("instance", &q.instance_id)?;
     input.spec.validate()?;
     input.spec.boot_volume(&n)?;
-    if let Some(b) = &input.spec.boot_disk {
-        crate::storage::require_type(&st, &b.volume_type).await?;
-    }
     let within = resolve(&st, &scope).await?;
     // In a task of its own (#157, owner's decision Q352 a): the create runs to its end when its
     // client goes away.
@@ -221,6 +220,7 @@ pub(crate) async fn create(
         spec: input.spec,
     };
     let obj: Instance = new_object((scope.clone(), n, Uuid::now_v7()), input, status)?;
+    let volume_type = obj.spec.boot_disk.as_ref().map(|b| &b.volume_type);
     // The instance, its operation and the record of the request id in one write (#157, owner's
     // decision Q297 a+; #555): concurrent and repeated creates with one id (AIP-155) all answer
     // the operation of the one that made the instance.
@@ -233,7 +233,7 @@ pub(crate) async fn create(
         let claim = request.as_ref().map(|(r, asked)| r.claim(asked));
         let claim = claim.transpose()?;
         let (object, operation) = (object.clone(), Some(operation.clone()));
-        match create_in(&st, &within, object, operation, claim).await? {
+        match create_in(&st, &within, object, operation, claim, volume_type).await? {
             Ok(_) => return Ok(op),
             Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
             Err(NotMade::IdUsed) => {}

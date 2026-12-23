@@ -73,6 +73,14 @@ store's limits, room for quotas. An operation holds its project's uid: a create'
 delete's read after the instance, whose revision then proves it. The scheduler makes volumes in a project on the
 condition of their owner's record, not of the project.
 
+**What names a volume type** (an instance's boot disk, a volume, an image, also one of the platform). The create reads the
+type and is made on the condition that its record is still at that revision; when only the record changed, it reads the type
+again (`creates::make`). The delete of a type (`delete_type_then`, `crates/apiserver/src/storage.rs`) marks it with
+`metadata.delete_time`, reads the instances, the images and then the volumes, and deletes it, or takes the mark off when
+one names it. A create made before the mark is so found, and one after it is refused. A delete that finds a mark, left by
+one cut short or set by one that still runs, goes on from it: each ends on the marked revision, so one of them decides.
+Only the API writes a type's record; the controller's passes read it, whether it is marked or not.
+
 ## Components
 
 | Daemon | Role |
@@ -676,6 +684,11 @@ condition of their owner's record, not of the project.
   fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
+- An authenticated request that is served here takes a place, or is answered `429` at once
+  (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
+  listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the
+  permission; it is given back when the request, or the task that finishes its work, ends. The version takes none.
+  Such a request's body has 30 s, an image part's 30 s without a byte (`body_time.rs`), then `408`.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
@@ -701,8 +714,8 @@ condition of their owner's record, not of the project.
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing
   sent, a `503` with `Retry-After`, a `429`, a `503` to a read, 3 redirects, each a `307` before
-  any handler), with one more round after `Retry-After` (at most 2 s) when no address had a
-  leader; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
+  any handler), with one more round after `Retry-After` (at most 2 s) when nothing was done at any
+  address; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
   same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd run`
   warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
   controller from its own copy come later, group by group, from the same table. A console session
