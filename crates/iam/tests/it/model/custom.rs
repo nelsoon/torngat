@@ -17,7 +17,7 @@ struct Made {
     name: &'static str,
     uid: u128,
     holds: BTreeSet<Permission>,
-    /// It holds a name that no version knows, too.
+    /// It holds a name that no version knows, too, and one that only predefined roles hold.
     unknown: bool,
     damaged: bool,
 }
@@ -65,6 +65,10 @@ fn catalogue_of(roles: &[Made], owner: &CustomOwner) -> Catalogue {
                 m.holds.iter().map(|p| p.name().to_owned()).collect();
             if m.unknown {
                 permissions.insert("compute.instances.dance".to_owned());
+                if *owner == CustomOwner::Platform {
+                    let closed = Permission::PlatformJoinTokensCreate;
+                    permissions.insert(closed.name().to_owned());
+                }
             }
             let stored = StoredRole {
                 v: Format,

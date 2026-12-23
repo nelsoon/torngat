@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use torngat_api::iam::{
-    MAX_ROLE_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS, MAX_ROLE_RECORD_LEN, MAX_ROLE_TITLE_LEN, Node,
-    NodeKind, NotApplied, Principal, RoleBindingSpec, RoleOwner,
+    MAX_PRINCIPAL_ID_LEN, MAX_ROLE_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS, MAX_ROLE_RECORD_LEN,
+    MAX_ROLE_TITLE_LEN, Node, NodeKind, NotApplied, Principal, RoleBindingSpec, RoleOwner,
 };
 use torngat_iam::{
     Catalogue, CatalogueError, Class, Custom, CustomOwner, Facts, Format, Give, Outcome, Owner,
@@ -167,27 +167,121 @@ fn a_custom_role_takes_only_what_it_may_hold() {
     assert_eq!(twice, Err(CatalogueError::Twice(role("mine"))));
 }
 
-/// X30: a role stored with what no custom role may hold is passed over whole, for whichever owner,
-/// and gives nothing of the rest of its list either.
+/// X30: a role stored with what is the key's alone, or of the other side, is passed over whole, and
+/// gives nothing of the rest of its list either.
 #[test]
 fn no_custom_role_reaches_what_is_closed() {
-    let closed = |p: &&Permission| p.class() != Class::Open;
     let mut seen = 0;
-    for p in Permission::ALL.iter().filter(closed) {
+    for p in Permission::ALL {
         for (owner, beside) in [(acme(), READ), (CustomOwner::Platform, NODES)] {
-            let stored = record("mine", ROLE, &[beside.name(), p.name()]);
-            let value = stored.encode().unwrap().unwrap();
-            let read = decode_roles(&owner, [("mine", value.as_slice())]);
+            let ours = p.is_platform() == (owner == CustomOwner::Platform);
+            if ours && p.class() != Class::KeyOnly {
+                continue;
+            }
+            let value = record("mine", ROLE, &[beside.name(), p.name()]).encode();
+            let read = decode_roles(&owner, [("mine", value.unwrap().unwrap().as_slice())]);
             assert!(read.roles.is_empty(), "{p}");
-            assert!(
-                matches!(read.damaged[0].why, RoleDamage::Refused(_)),
-                "{p}: {:?}",
-                read.damaged
-            );
+            let why = &read.damaged[0].why;
+            assert!(matches!(why, RoleDamage::Refused(_)), "{p}: {why:?}");
+            seen += 1;
         }
-        seen += 1;
     }
     assert!(seen >= 10, "{seen}");
+}
+
+/// A permission that only predefined roles hold is set aside in a stored role, as one that is not
+/// known: a later release can close one that was open, and must not take the rest of every role
+/// that has it. It gives nothing, and the key alone gives the role.
+#[test]
+fn a_permission_closed_since_is_set_aside_alone() {
+    let platform = Node::Platform {};
+    let mut w = world();
+    let ops = ("ops", RoleOwner::Platform, ROLE);
+    grant(&mut w, 100, &platform, ops, principal(OPERATORS, "ann"));
+    w.grant(
+        101,
+        &platform,
+        "platform.admin",
+        principal(OPERATORS, "bob"),
+    );
+    let (ann, bob) = (operator(), user(Owner::Platform, OPERATORS, "bob"));
+    let mut seen = 0;
+    let closed = |p: &&Permission| p.class() == Class::PredefinedOnly;
+    for p in Permission::ALL.iter().filter(closed) {
+        let stored = record("ops", ROLE, &[NODES.name(), p.name()]);
+        let value = stored.encode().unwrap().unwrap();
+        let read = decode_roles(&CustomOwner::Platform, [("ops", value.as_slice())]);
+        assert_eq!(read.damaged, [], "{p}");
+        let catalogue = Catalogue::predefined().with_stored(read).unwrap();
+        let (name, owner) = (role("ops"), Some(RoleOwner::Platform));
+        let ops = catalogue.find(&name, owner).unwrap();
+        assert_eq!(ops.permissions, [NODES].into());
+        let aside = &ops.custom.as_ref().unwrap().unknown;
+        assert_eq!(aside, &[p.name().to_owned()].into());
+
+        assert!(allows(&w, &catalogue, &ann, NODES, &platform));
+        assert!(!allows(&w, &catalogue, &ann, *p, &platform), "{p}");
+        let facts = w.facts(&platform);
+        let named = custom_roles_for(&catalogue, &facts, &ann, *p, Scope::Platform);
+        assert_eq!(named, [], "{p}");
+        let give =
+            |who| may_give_role(&catalogue, &facts, who, &name, owner, Scope::Platform).unwrap();
+        assert_eq!(give(&bob), Give::UnknownPermission, "{p}");
+        assert_eq!(give(&Who::Key), Give::Yes, "{p}");
+        seen += 1;
+    }
+    assert!(seen >= 5, "{seen}");
+}
+
+/// X16: what a request for a role is refused for, a stored one is damaged for. A name that is there
+/// twice is there once.
+#[test]
+fn a_stored_role_keeps_to_the_bounds_of_a_request() {
+    let is_read = |change: &dyn Fn(&mut StoredRole)| {
+        let mut stored = record("ops", ROLE, &[READ.name()]);
+        change(&mut stored);
+        let value = stored.encode().unwrap().unwrap();
+        StoredRole::decode("ops", &value).is_ok()
+    };
+    let named = |n: usize| (0..n).map(|i| format!("a.b.c{i}")).collect();
+    assert!(is_read(&|r| r.title = "a".repeat(MAX_ROLE_TITLE_LEN)));
+    assert!(!is_read(&|r| r.title = "a".repeat(MAX_ROLE_TITLE_LEN + 1)));
+    assert!(!is_read(&|r| r.title = "a\u{202E}b".to_owned()));
+    let longest = MAX_ROLE_DESCRIPTION_LEN;
+    assert!(is_read(&|r| r.description = "a".repeat(longest)));
+    assert!(!is_read(&|r| r.description = "a".repeat(longest + 1)));
+    assert!(!is_read(&|r| r.description = "a\nb".to_owned()));
+    assert!(is_read(&|r| r.permissions = named(MAX_ROLE_PERMISSIONS)));
+    assert!(!is_read(
+        &|r| r.permissions = named(MAX_ROLE_PERMISSIONS + 1)
+    ));
+    assert!(!is_read(
+        &|r| r.permissions = ["a.b.c\u{200B}".to_owned()].into()
+    ));
+
+    let value = record("ops", ROLE, &[READ.name()]).encode().unwrap();
+    let text = String::from_utf8(value.unwrap()).unwrap();
+    let (once, twice) = (format!("[\"{READ}\"]"), format!("[\"{READ}\",\"{READ}\"]"));
+    assert!(text.contains(&once));
+    let read = StoredRole::decode("ops", text.replace(&once, &twice).as_bytes());
+    assert_eq!(read, Ok(record("ops", ROLE, &[READ.name()])));
+}
+
+/// The bound of a record itself is written and read, one byte more is neither.
+#[test]
+fn a_role_record_is_read_up_to_its_bound() {
+    let mut stored = record("ops", ROLE, &[READ.name()]);
+    let short = stored.encode().unwrap().unwrap().len();
+    stored.updated_by += &"a".repeat(8192 - short);
+    let value = stored.encode().unwrap().unwrap();
+    assert_eq!(value.len(), 8192);
+    assert_eq!(StoredRole::decode("ops", &value), Ok(stored.clone()));
+    stored.updated_by.push('a');
+    assert_eq!(stored.encode().unwrap(), None);
+    let over = serde_json::to_vec(&stored).unwrap();
+    assert_eq!(over.len(), 8193);
+    let read = StoredRole::decode("ops", &over);
+    assert_eq!(read, Err(RoleDamage::TooLong));
 }
 
 /// A list of every open permission of a side fits in a role, and the longest role in a record.
@@ -205,6 +299,10 @@ fn a_custom_role_can_hold_every_open_permission() {
         // A quote takes two bytes.
         longest.title = "\"".repeat(MAX_ROLE_TITLE_LEN);
         longest.description = "\"".repeat(MAX_ROLE_DESCRIPTION_LEN);
+        // A user's identifier, the names of their provider and its organization, and some words.
+        let label = "\"".repeat(MAX_PRINCIPAL_ID_LEN) + &"a".repeat(2 * 63 + 32);
+        longest.created_by.clone_from(&label);
+        longest.updated_by = label;
         assert!(longest.encode().unwrap().is_some());
     }
 }
@@ -345,8 +443,10 @@ fn a_role_made_again_inherits_no_grant() {
     // Deleted, and not made again.
     let gone = Catalogue::predefined();
     assert_eq!(why(&w, &gone, &web), Some(NotApplied::UnknownRole));
-    // In the ordinary course of things, so not for the log.
-    assert_eq!(told(&again, &w.facts(&web)), []);
+    // Both in the ordinary course of things, so not for the log.
+    for catalogue in [&again, &gone] {
+        assert_eq!(told(catalogue, &w.facts(&web)), []);
+    }
 }
 
 /// X18: a catalogue made for one organization gives nothing in another, where nobody gives its
