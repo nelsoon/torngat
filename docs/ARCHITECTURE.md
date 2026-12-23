@@ -59,6 +59,14 @@ not the stored objects: nothing a customer wrote is in it but the names. A reque
 at most 10,000 objects and then answers what it found, so a page can be short, or empty, with a
 token: only a page without one is the last.
 
+The operator reads where every project's objects are with
+`GET /v1/platform/placement/{instances,volumes,images}` (`crates/apiserver/src/placement.rs`; permission
+`platform.placement.list`, in `platform.admin` only): one list for each kind, by `org`, `project`,
+`name`, `uid`, `node` and, for volumes, `pool`. It answers a type of its own (`api/src/placement.rs`),
+not the stored objects: nothing a customer wrote is in it but the names. A request with a filter reads
+at most 10,000 objects and then answers what it found, so a page can be short, or empty, with a
+token: only a page without one is the last.
+
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
 read and changed; no delete and no folder yet). In the keyspace `tenancy`:
 
