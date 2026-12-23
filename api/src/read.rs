@@ -33,6 +33,8 @@ pub const MIN_REVISION: &str = "min_revision";
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Consistency {
+    /// From the newest state, never from a copy that may be some seconds old.
+    ///
     /// Served by the leader, current: never from another controller's copy.
     Leader,
 }

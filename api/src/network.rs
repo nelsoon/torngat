@@ -406,9 +406,12 @@ pub type Network = Object<NetworkSpec, NetworkStatus>;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkSpec {
-    /// Its own addresses, on the node only; out through the node's NAT, nothing comes in.
+    /// Addresses of its own. Instances reach the outside through address translation, and nothing
+    /// comes in from there. Two of its instances may be out of each other's reach for now.
+    ///
+    /// Its addresses are on the node only: instances on different nodes do not reach each other.
     Private { cidr: Cidr },
-    /// A provider network that the operator opened to projects.
+    /// A provider network that is open to projects.
     Provider { network: crate::Name },
 }
 

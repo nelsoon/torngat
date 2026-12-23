@@ -111,6 +111,8 @@ impl AsRef<str> for Name {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Scope {
+    /// The platform's own.
+    ///
     /// Infrastructure owned by the platform operator (nodes, regions, releases).
     Platform,
     /// A tenant organization.

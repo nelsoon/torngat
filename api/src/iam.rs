@@ -774,12 +774,10 @@ pub struct PermissionDenied {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more_roles: bool,
     pub permission: String,
-    /// Why, when it is not for want of a role: [`DENIED_BY_RULE`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// The node the permission was asked on, as the request named it.
+    /// The platform, organization, folder or project that the permission was asked on, as the
+    /// request named it.
     pub resource: String,
-    /// The predefined roles that hold the permission on that kind of node.
+    /// The roles that hold the permission there.
     pub roles: Vec<RoleName>,
 }
 

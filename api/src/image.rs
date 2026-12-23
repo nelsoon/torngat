@@ -65,8 +65,11 @@ impl Checksum {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageSource {
+    /// The `https` address that the image is downloaded from: a public one, but for the platform's
+    /// own images if its settings allow others. Without one, the image is uploaded through the API.
+    ///
     /// Downloaded by a node. Only public addresses are reached, unless the operator allows others
-    /// for platform images. Without one, the image is uploaded through the API.
+    /// for platform images.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub checksum: Checksum,
@@ -259,7 +262,7 @@ pub struct ImageStatus {
     /// with another, the import is on no node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<uuid::Uuid>,
-    /// Size of the file to download, from the server.
+    /// Size of the file to download, as the server of its URL told it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

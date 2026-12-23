@@ -11,10 +11,9 @@ pub const OPERATOR: &str = "Torngat operator API";
 pub const ADMIN_KEY: &str = "The key of an administrator, proved by the client's certificate in \
     the TLS handshake.";
 
-/// Of the update of a node, whose schema is not of a type that the server reads at once.
-pub const NODE_UPDATE: &str = "The one body that the server takes as free JSON at first. It then \
-    reads it as described here, and refuses any other field, as in every update. An empty \
-    `host_version` clears it.";
+/// Of the update of a node, whose body the server takes as free JSON before it reads it.
+pub const NODE_UPDATE: &str = "An unknown field in `spec` is refused. An empty `host_version` \
+    clears it.";
 
 pub const DONE: &str = "The answer.";
 pub const DATA: &str = "The data, as it is.";

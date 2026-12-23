@@ -109,8 +109,8 @@ pub struct IdentityProviderSpec {
     /// The top-level claim that lists a person's groups; empty: no groups are read.
     #[serde(default = "default_groups_claim")]
     pub groups_claim: String,
-    /// Whether the provider names groups by a name that another group can have later, not by an id.
-    /// For those who grant access to a group: nothing is decided by it.
+    /// Set when the provider sends names of groups, not ids: a name can be another group's later. A
+    /// note for whoever grants access to a group: the platform decides nothing by it.
     #[serde(default)]
     pub groups_are_names: bool,
     /// One certificate (PEM), the only authority trusted when the provider's keys are fetched, in

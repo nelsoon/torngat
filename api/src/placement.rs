@@ -23,13 +23,13 @@ pub enum PlacedKind {
     Image,
 }
 
-/// An object, by where it is. What its kind does not have, or it does not have yet, is left out.
+/// Where an object is. A field that its kind does not have, or that is not known yet, is absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "Placed{P}"))]
 pub struct Placed<P> {
     pub kind: PlacedKind,
-    /// Absent on what is the platform's, as `project`.
+    /// Absent, as `project` is, when the object belongs to the platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization: Option<Name>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,20 +50,22 @@ pub struct Placed<P> {
     /// Of an instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<Runtime>,
-    /// Of a volume, as the fields below but `size_bytes`.
+    /// Of a volume. The storage pool that it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolRef>,
     /// Of a volume, the size its instance sees; of an image, the size of its disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// Of a volume. The size that its instance may have, once there is space for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted_bytes: Option<u64>,
+    /// Of a volume. Whether it was formatted; once it was, it never is again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formatted: Option<bool>,
-    /// Its node has it open for an instance.
+    /// Of a volume. Its node has it open for an instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<bool>,
-    /// The uid of the instance that uses it.
+    /// Of a volume. The uid of the instance that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_to: Option<Uuid>,
 }
