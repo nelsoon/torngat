@@ -30,6 +30,18 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Projects and organizations can be deleted
+
+- `torngat project delete ORG/PROJECT` and `torngat org delete ORG`, and `DELETE` in the API, delete a project or an
+  organization in which there is nothing any more; otherwise they are refused and say what is left. See
+  [Delete](organizations.md#delete).
+- The name of a deleted project can be used again; the name of a deleted organization never:
+  `torngat org delete` asks you to type it, or takes it with `--confirm`.
+- What the platform kept of the creates made in a project (request ids with what was sent) and its operations go with
+  the project, and an organization's identity providers with it. Backups made before still hold them.
+- The create of a volume sent again after the volume was deleted always answers `404 NOT_FOUND`. Before, it could make the
+  volume again, empty and never usable, if the first create had been cut short.
+
 ## The disks of projects are lost at this update (breaking)
 
 **Before the update, copy off the data of every volume in a project, or delete the volume. After it, no volume made in a
@@ -104,9 +116,6 @@ a project made later under the same name never gets the key of an earlier one. K
   it is made again. If it is still there, the answer is `409 ALREADY_EXISTS`.
 - The `request_id` of an instance's create sent again with another `spec` or other labels is refused with
   `400 INVALID_ARGUMENT`, as a volume's was; before, it answered the first create's operation.
-- As before, one case is left where a create sent again makes a deleted volume again, empty: its first create was cut
-  short between its two writes (the volume, then the time it was made), and the volume was deleted before the create
-  was sent again. That volume may never become usable: delete it, and create it with a new `request_id`.
 - A change of an instance, a volume, an image or a network that meets another object made meanwhile under the same name
   is refused with `409 ABORTED`; before, it could be made on the new one if that had the same `spec` and labels.
 - The operations of creates and deletes say the uid of their project (`project_uid`).
@@ -166,7 +175,8 @@ a project made later under the same name never gets the key of an earlier one. K
 
 ## An organization's identity providers can be recorded
 
-- The API records the OpenID Connect providers of an organization, at `/v1/orgs/{org}/identityProviders`.
+- `torngat provider` records the OpenID Connect providers of an organization ([Identity providers](identity-providers.md)),
+  and so does the API, at `/v1/orgs/{org}/identityProviders`.
   **Nobody can sign in with one yet**: the administrator's key is still the only way in.
 - An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
   one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
@@ -175,6 +185,13 @@ a project made later under the same name never gets the key of an earlier one. K
   To stop a provider in an emergency, set `disabled: true` on its own first, with the rest of the spec as you read it,
   and `tokens_not_before` in a second request. If the controller's clock is more than two minutes behind yours, your
   "now" is refused, and a `disabled: true` in the same request with it.
+
+## The command-line client can keep a person's sign-in
+
+- `torngat --session NAME`, `torngat whoami` and `torngat logout` use a sign-in kept in `~/.config/torngat/sessions`
+  ([Signing in](../user/sign-in.md)). **No command makes one yet**, and the API takes none yet.
+- Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
+  named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 
 ## The log names the administrator key that changed a node
 

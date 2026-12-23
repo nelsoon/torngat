@@ -82,6 +82,11 @@ no option to skip the check.
 - `--key-file PATH` (`TORNGAT_KEY_FILE`): the administrator's key file (its certificate, then its key, PEM), default
   `~/.config/torngat/admin.pem`. The key is never taken on the command line, never printed, and never sent: the
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
+- `--session NAME` (`TORNGAT_SESSION`): act as the person of a [session](../user/sign-in.md), not with the
+  administrator's key. Without it, the key file is used if there is one (given, or at its default place), else the one
+  session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
+  variables, are refused. **No session can be made yet.** `torngat whoami` says who the API takes you for (with a key, give
+  `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
@@ -214,7 +219,7 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   when its host is an IP address or a DNS name in lowercase; any other is called "an address given to --api".
 - If a key file, or a line of one, is pasted by mistake into an option, no error or other message of `torngat` repeats
   any part of it. PEM armour (`-----`, the dashes around `BEGIN PRIVATE KEY`) in any argument, or in
-  `TORNGAT_API`, `TORNGAT_PROJECT`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
+  `TORNGAT_API`, `TORNGAT_PROJECT`, `TORNGAT_SESSION`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
   a message that shows none of it, and nothing is sent (exit code 2). Where a
   path or `--label` goes, text that is clearly a key is refused with `this looks like key text, not a file path`: a
   line break or other control character, a space at either end, or more than 1024 bytes. A single line of a
@@ -477,22 +482,52 @@ torngat org create acme --display-name "Acme Inc." [--description TEXT] [--reque
 torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group"
+torngat org delete acme [--confirm acme]
 
 torngat project create acme/web [--display-name TEXT] [--description TEXT]
 torngat project list --org acme
 torngat project show acme/web
 torngat project update acme/web --description "public site"
+torngat project delete acme/web [--uid UID]
 ```
 
 - A project is written `ORG/PROJECT`. These commands do not use `--project`.
+- A delete is refused while something is in the object. Without `--uid`, a project's delete is of the project that has the
+  name now; give it in a script that may send the delete again.
+- `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
+  again. `--confirm <name>` gives the same name; without a terminal it is needed. With another name nothing is sent.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
 - The customer can read and change the description and labels of its organization and its projects, once there are
   accounts for customers: write nothing there that it should not see.
-- There is no `delete` yet.
 
 See [organizations and projects](organizations.md).
+
+## Identity providers
+
+```sh
+torngat provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme
+torngat provider list --org acme
+torngat provider show acme/corp
+torngat provider update acme/corp --max-token-age 1800
+torngat provider disable acme/corp
+torngat provider enable acme/corp
+torngat provider delete acme/corp
+```
+
+- A provider is written `ORG/PROVIDER`. `update` replaces what is given and keeps the rest.
+- `--provider-ca FILE` is the certificate of the provider; `--ca-file` is always that of the cluster.
+- `disable` works at any time. `enable`, `create`, `delete`, and `update` with `--new-keys`, `--provider-ca` or
+  `--no-provider-ca`, can answer that it is too soon, with the seconds to wait (after about 2 seconds: the
+  client tries once more first, as for any `429` with `Retry-After`).
+- When `disable` fails, its message says whether the provider **is NOT stopped** or is not known to be. See
+  [when something is wrong](identity-providers.md#when-something-is-wrong).
+- `enable` is refused when someone else changed the provider at the same moment: look at it, then run it again.
+- `delete` needs a provider that is disabled, and its name is never free again. `--etag` deletes it only as that etag
+  names it.
+
+For the options and what each provider needs, see [identity providers](identity-providers.md).
 
 ## Volumes
 

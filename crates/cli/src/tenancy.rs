@@ -9,6 +9,7 @@ use crate::common::{
     NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
 use crate::http::Client;
+use crate::members::confirm;
 use crate::output;
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
@@ -52,7 +53,7 @@ impl Texts {
 }
 
 /// A UUID as `uuidgen` writes it. Anything else is refused here: it would go in an address.
-fn parse_request_id(s: &str) -> Result<String, &'static str> {
+fn parse_uuid(s: &str) -> Result<String, &'static str> {
     let shape = s.bytes().enumerate().all(|(i, b)| match i {
         8 | 13 | 18 | 23 => b == b'-',
         _ => b.is_ascii_hexdigit(),
@@ -77,7 +78,7 @@ pub(crate) enum OrgCmd {
         texts: Texts,
         /// A UUID of your own for this create: the same command sent again with it makes nothing
         /// twice and answers the organization the first one made. With other content it is refused
-        #[arg(long, value_parser = parse_request_id)]
+        #[arg(long, value_parser = parse_uuid)]
         request_id: Option<String>,
     },
     /// Change the display name or the description
@@ -86,6 +87,15 @@ pub(crate) enum OrgCmd {
         name: Name,
         #[command(flatten)]
         texts: Texts,
+    },
+    /// Delete an organization in which there is no project any more. Its name is never given to
+    /// another one. Asks you to type the organization's name
+    Delete {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// Confirm without a terminal: the organization's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
     },
 }
 
@@ -130,10 +140,26 @@ pub(crate) enum ProjectCmd {
         #[command(flatten)]
         texts: Texts,
     },
+    /// Delete a project in which there is nothing any more. Its name can be used again
+    Delete {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        /// The project's `metadata.uid`; without it, that of the project of this name now, which
+        /// is printed. A script that may send the delete again gives it: another project can
+        /// have the name by then
+        #[arg(long, value_parser = parse_uuid)]
+        uid: Option<String>,
+    },
 }
 
 async fn show(c: &Client, path: &str) -> Result<(), String> {
     print_json(&parse(&c.request("GET", path, None).await?)?);
+    Ok(())
+}
+
+async fn delete(c: &Client, path: &str) -> Result<(), String> {
+    answer(&c.request("DELETE", path, None).await?);
     Ok(())
 }
 
@@ -154,6 +180,17 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             Ok(())
         }
         OrgCmd::Update { name, texts } => texts.update(c, &format!("/v1/orgs/{name}")).await,
+        OrgCmd::Delete {
+            name,
+            confirm: confirmed,
+        } => {
+            eprintln!(
+                "Deleting organization {name} cannot be undone, and its name can never be used \
+                 again."
+            );
+            confirm(("organization", name), confirmed.as_ref())?;
+            delete(c, &format!("{ORGS_PATH}/{name}")).await
+        }
     }
 }
 
@@ -172,5 +209,29 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
             Ok(())
         }
         ProjectCmd::Update { name, texts } => texts.update(c, &path(name)).await,
+        ProjectCmd::Delete { name, uid } => {
+            let path = path(name);
+            let ProjectName { org, project } = name;
+            let again = format!("torngat project delete {org}/{project} --uid");
+            let uid = match uid {
+                Some(uid) => uid.clone(),
+                None => {
+                    // What it left may still be there: only a delete that names the uid goes on.
+                    let found = c.request("GET", &path, None).await.map_err(|e| match e {
+                        e if e.status == 404 => format!(
+                            "{e}\nIf it was deleted and its clean-up was cut short, send the \
+                             delete again with the uid it printed: {again} UID"
+                        ),
+                        e => e.into(),
+                    })?;
+                    let found = parse(&found)?;
+                    let uid = found["metadata"]["uid"].as_str().unwrap_or_default();
+                    let uid = parse_uuid(uid).map_err(|e| format!("the project's uid is {e}"))?;
+                    eprintln!("deleting it; to send this delete again: {again} {uid}");
+                    uid
+                }
+            };
+            delete(c, &format!("{path}?uid={uid}")).await
+        }
     }
 }

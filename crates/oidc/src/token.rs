@@ -131,6 +131,13 @@ impl<'t> Unverified<'t> {
         })
     }
 
+    /// Whether both tokens name the same person (`sub`), as a renewed one must (OpenID Connect Core,
+    /// 12.2). Of one provider, and it proves nothing.
+    pub fn same_subject(&self, other: &Unverified<'_>) -> bool {
+        let subject = self.claims.text("sub");
+        subject.is_some() && subject == other.claims.text("sub")
+    }
+
     /// Whether the token says that this provider issued it, for one of its audiences, with an
     /// algorithm it accepts. It chooses the provider and proves nothing.
     pub fn vouched_by(&self, provider: &Provider) -> Result<(), Refusal> {
