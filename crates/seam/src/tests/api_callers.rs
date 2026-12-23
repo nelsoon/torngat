@@ -197,7 +197,7 @@ fn the_node_facing_caller_holds_no_administrator_operation() {
             "MembersSetAddress",
             "NodeRemove",
             "NodeRenewalToken",
-            "ProjectEnd",
+            "SchedulerState",
         ])
     );
     assert!(operations(SCHEDULING_CALLS).is_empty());
@@ -265,6 +265,7 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
         "remove_node",
         "renewal_token",
         "replace_admin_keys",
+        "scheduler_state",
         "set_level_hold",
     ]);
     // `every_operation` asks the certificate of `api.torngat`.

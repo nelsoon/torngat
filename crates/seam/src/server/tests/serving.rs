@@ -1,14 +1,17 @@
 //! Protocol 6 over a real socket (#144 S2-6b, spec-144-s2-6 3.5 and section 7's S2-6b row): the
 //! run and the release `Describe` gives, the server that refuses a handle of the second form, the
-//! boot proof's relay and the serving program's state, both the serving socket's only.
+//! boot proof's relay and the serving program's state, both the serving socket's only. Since protocol
+//! 11 (#571 AS-3) the scheduler's state, the scheduling socket's only.
 
 use std::sync::Mutex;
 
 use tokio_stream::wrappers::ReceiverStream;
+use torngat_api::node::{SchedulerRunState, SchedulerStatus};
 use torngat_proto::seam::{OTHER_RUN, run_header};
 
 use super::*;
 use crate::relay::{BootRelay, IN_FLIGHT, NodeQuote, RelayFailure, RelayFuture, StreamFuture};
+use crate::{SchedulerSays, SchedulerStatusHandle};
 
 /// Spec S2-6b (fails first: protocol 5 was this server's): a client of protocol 5, the number
 /// before the run, the release and the services asked the other way, is refused as any other
@@ -799,4 +802,124 @@ async fn a_call_s_end_has_room_for_its_status() {
             assert_eq!(p.await.unwrap(), Err(RelayFailure::NotConnected));
         }
     }
+}
+
+const PLACING: SchedulerStatus = SchedulerStatus {
+    state: SchedulerRunState::Placing,
+    reason: None,
+    since: None,
+};
+
+/// Until `says` shows `want`.
+async fn eventually_shown(says: &SchedulerSays, want: Option<SchedulerStatus>) {
+    let shown = async {
+        while says.shown() != want {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let within = tokio::time::timeout(Duration::from_secs(20), shown).await;
+    assert!(within.is_ok(), "never shown: {want:?}");
+}
+
+/// The scheduler's state (protocol 11) is the scheduling socket's only: the serving socket and one
+/// of each side of the API refuse it by name, and what was said there is not taken. A scheduling
+/// server given no place to keep it answers that it takes none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduler_s_state_is_the_scheduling_socket_s_only() {
+    const STATE: &str = "/torngat.seam.v1.Scheduling/State";
+    for api in [None, Some(Caller::Tenant), Some(Caller::Platform)] {
+        let says = SchedulerSays::default();
+        let s = serve(With {
+            api,
+            says: Some(says.clone()),
+            ..Default::default()
+        })
+        .await;
+        let status = call_by_path(&channel(&s.path), STATE).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{api:?}");
+        let handle = SchedulerStatusHandle::default();
+        handle.set(Some(PLACING));
+        let reported = s.client().await.report_scheduler(handle).await;
+        assert!(reported.is_err(), "{api:?}: {reported:?}");
+        assert_eq!(says.shown(), None, "{api:?}");
+        s.stop().await;
+    }
+    let s = serve(With {
+        scheduling: Some(Arc::new(Questions::default())),
+        ..Default::default()
+    })
+    .await;
+    let status = call_by_path(&channel(&s.path), STATE).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    s.stop().await;
+}
+
+/// The scheduler's state call is not bound by the time a call has to answer, and its states are
+/// taken one every 50 ms at most, however many wait: of eleven sent at once the last is taken half
+/// a second later, and those before it, which fail their checks, do not end the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduler_s_state_outlives_the_bound_of_a_call_and_is_taken_slowly() {
+    let says = SchedulerSays::default();
+    let s = serve(With {
+        scheduling: Some(Arc::new(Questions::default())),
+        says: Some(says.clone()),
+        call_within: Some(Duration::from_millis(300)),
+        ..Default::default()
+    })
+    .await;
+    let failing = std::iter::repeat_n(v1::SchedulerState { state: None }, 10);
+    let last = crate::wire::Wire::to_wire(Some(PLACING));
+    // The stream stays open after the last.
+    let sent = tokio_stream::StreamExt::chain(
+        tokio_stream::iter(failing.chain([last])),
+        tokio_stream::pending::<v1::SchedulerState>(),
+    );
+    let mut rpc = v1::scheduling_client::SchedulingClient::with_interceptor(
+        channel(&s.path),
+        Number(Some(number())),
+    );
+    let began = std::time::Instant::now();
+    let mut answers = rpc.state(sent).await.unwrap().into_inner();
+    eventually_shown(&says, Some(PLACING)).await;
+    assert!(began.elapsed() >= Duration::from_millis(500));
+    let ended = tokio::time::timeout(Duration::from_millis(1500), answers.message()).await;
+    assert!(ended.is_err(), "not open any more: {ended:?}");
+    assert_eq!(says.shown(), Some(PLACING));
+    // The server's end is the end of what was said.
+    s.stop().await;
+    eventually_shown(&says, None).await;
+}
+
+/// A scheduling program that hangs with its connection open is noticed by the server's HTTP/2
+/// keepalive: what it said is shown no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduling_program_that_hangs_says_nothing_any_more() {
+    let says = SchedulerSays::default();
+    let s = serve(With {
+        scheduling: Some(Arc::new(Questions::default())),
+        says: Some(says.clone()),
+        ..Default::default()
+    })
+    .await;
+    let (proxy, hang, _dir) = hanging_proxy(&s);
+    let c = Client::connect(Config {
+        path: proxy,
+        server_uid: me().0,
+        caller: Caller::Scheduling,
+    })
+    .await
+    .unwrap();
+    let handle = SchedulerStatusHandle::default();
+    handle.set(Some(PLACING));
+    let _call = tokio::spawn(async move { c.report_scheduler(handle).await });
+    eventually_shown(&says, Some(PLACING)).await;
+    hang.send_replace(true);
+    let gone = async {
+        while says.shown() == Some(PLACING) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(20), gone).await;
+    assert!(gone.is_ok(), "still shown");
+    s.stop().await;
 }

@@ -45,8 +45,8 @@ pub const VIEWS: usize = 2;
 /// calls in flight.
 pub const RELAYS: usize = 1;
 
-/// State calls (`Serving.State`, protocol 6) open on one connection: one, and one at a time on the
-/// socket (a newer one replaces the older). Not among the calls in flight.
+/// State calls (`Serving.State`, protocol 6; the scheduling caller's `Scheduling.State`, protocol
+/// 11) open on one connection: one, and one at a time on the socket (a newer one replaces the older). Not among the calls in flight.
 pub const STATES: usize = 1;
 
 /// Full readings in flight on one socket, all its connections together: `ReadPrefixes`,

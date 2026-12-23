@@ -1799,7 +1799,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 15 since #571 (12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
+(`crates/proto/proto/seam.proto`, protocol 11 since #571, whose 10 gives this member's peer address in `Describe`, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -1995,9 +1995,15 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   program's own; the controller program makes the relay and gives it to its server,
   `Server::with_relay`, and to its boot proof); and `Serving.State`, a stream on which the
   serving program says whether it serves, `false` once it ends in any way (`Server::serving`).
-  Neither call is bound by the 30 s of a call (the server answers the head at once and a task
-  holds the call), and the server sends HTTP/2 keepalives, so a serving program that hangs ends
-  both. A member without the CA answers `Server.Certificate`'s
+  Since protocol 11 (#571) the scheduling socket has one of the kind too, and the serving socket
+  not: on `Scheduling.State` the scheduling program says its scheduler's state, the controller
+  program keeps the last in memory (`SchedulerSays`, one given to the handles of its sockets with
+  `Seam::with_scheduler_says`), and `Seam::scheduler_state` answers it to the operators' API and the
+  serving program, or that no scheduling program has run for 5 s, since when. No program says or
+  asks it yet: `status.scheduler` still comes from the liveness stream.
+  None of these calls is bound by the 30 s of a call (the server answers the head at once and a task
+  holds the call), and the server sends HTTP/2 keepalives, so a program that hangs ends its
+  calls. A member without the CA answers `Server.Certificate`'s
   role `platform` by asking its leader (`torngat_seam::FromLeader`) and refuses the others; across the
   socket the client always asks the server. `Server::new` refuses a handle of the second form.
   Zero counts and times mean what they mean to the store in
