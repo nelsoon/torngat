@@ -8,13 +8,12 @@ pub enum Class {
     /// In no role: the administrator's key alone has it ([`crate::KEY_ONLY`]).
     KeyOnly,
     /// In predefined roles, and in no custom one: who holds it can become somebody else, let
-    /// somebody else in with more than they hold themselves, change how what comes in is checked, or
-    /// lift the limits that hold for everybody in the organization, themselves included. Who writes
-    /// an identity provider signs in as any of its users. Who adds a platform image, or changes
-    /// where images may come from, gets into the instances that customers start from platform
-    /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
-    /// Who defines, attaches or removes a tag can lift a rule that reads it. That
-    /// nobody gives more than they hold does not catch any of these.
+    /// somebody else in with more than they hold themselves, or change how what comes in is
+    /// checked. Who writes an identity provider signs in as any of its users. Who adds a key to a
+    /// service account is that account, and who changes an account makes a disabled one's keys good
+    /// again. Who adds a platform image, or changes where images may come from, gets into the
+    /// instances that customers start from platform images. That nobody gives more than they hold
+    /// does not catch any of these.
     PredefinedOnly,
     /// In any role.
     Open,
@@ -35,15 +34,8 @@ impl Permission {
             | Self::IamProvidersCreate
             | Self::IamProvidersUpdate
             | Self::IamProvidersDelete
-            | Self::IamDenyRulesCreate
-            | Self::IamDenyRulesDelete
-            | Self::IamTagKeysCreate
-            | Self::IamTagKeysDelete
-            | Self::IamTagBindingsCreate
-            | Self::IamTagBindingsDelete
-            | Self::PlatformIdentityProvidersCreate
-            | Self::PlatformIdentityProvidersUpdate
-            | Self::PlatformIdentityProvidersDelete
+            | Self::IamServiceAccountsUpdate
+            | Self::IamServiceAccountKeysCreate
             | Self::PlatformJoinTokensCreate
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
@@ -91,13 +83,11 @@ impl Permission {
             | Self::IamRoleBindingsCreate
             | Self::IamRoleBindingsGet
             | Self::IamRoleBindingsDelete
-            | Self::IamPolicyGet
-            | Self::IamRolesCreate
-            | Self::IamRolesUpdate
-            | Self::IamRolesDelete
-            | Self::IamDenyRulesList
-            | Self::IamDenyRulesGet
-            | Self::IamTagKeysList
+            | Self::IamServiceAccountsList
+            | Self::IamServiceAccountsCreate
+            | Self::IamServiceAccountsGet
+            | Self::IamServiceAccountsDelete
+            | Self::IamServiceAccountKeysDelete
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -217,19 +207,13 @@ iam.roleBindings.list: Open
 iam.roleBindings.create: Open
 iam.roleBindings.get: Open
 iam.roleBindings.delete: Open
-iam.policy.get: Open
-iam.roles.create: Open
-iam.roles.update: Open
-iam.roles.delete: Open
-iam.denyRules.list: Open
-iam.denyRules.create: PredefinedOnly
-iam.denyRules.get: Open
-iam.denyRules.delete: PredefinedOnly
-iam.tagKeys.list: Open
-iam.tagKeys.create: PredefinedOnly
-iam.tagKeys.delete: PredefinedOnly
-iam.tagBindings.create: PredefinedOnly
-iam.tagBindings.delete: PredefinedOnly
+iam.serviceAccounts.list: Open
+iam.serviceAccounts.create: Open
+iam.serviceAccounts.get: Open
+iam.serviceAccounts.update: PredefinedOnly
+iam.serviceAccounts.delete: Open
+iam.serviceAccountKeys.create: PredefinedOnly
+iam.serviceAccountKeys.delete: Open
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open

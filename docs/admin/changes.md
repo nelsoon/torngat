@@ -493,6 +493,16 @@ of its reads, lists, creates and changes:
 - One that cannot be read is in the list with the reason `unreadable`. It gives nothing; delete it, and give the role
   again.
 
+## Service accounts can be recorded
+
+- The API records service accounts, identities for programs, of an organization: at `/v1/orgs/{org}/serviceAccounts`, and
+  their keys at `/v1/orgs/{org}/serviceAccounts/{account}/keys`. **Nothing can use one yet**: a recorded key opens nothing,
+  and no role can be given to an account.
+- A key is recorded by its fingerprint. Never send a key or a certificate. It ends after 90 days unless the request
+  says otherwise, and after 366 at most.
+- An organization can have 256 accounts and 2,048 keys, an account 2 keys: enough to put a new one in the old one's
+  place.
+
 ## The log names the administrator key that changed a node
 
 - These log lines of the API say which administrator key made the change, `by_name=`, the key's name in

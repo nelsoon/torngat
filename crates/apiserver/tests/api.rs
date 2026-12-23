@@ -8552,62 +8552,57 @@ async fn a_role_given_and_taken_away_is_logged() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Each role that an organization makes for itself, changes or deletes is logged once, with who did it
-/// and the permissions added and removed, and never with its title or its description, which are
-/// texts of a tenant. Of names that this version does not know only how many went is said. What is
-/// refused is not logged.
+/// S-R23: each change of a service account and of its keys is logged once, with who made it and the
+/// account by its full name and its uid. What is refused is not.
 #[tokio::test]
-async fn a_change_of_a_custom_role_is_logged_without_its_texts() {
+async fn no_log_field_holds_an_account_s_bare_name() {
     let e = env().await;
     let logs = LogCapture::start();
-    let one = "/v1/orgs/acme/roles/ops";
-    let new = "/v1/orgs/acme/roles?role_id=ops";
-    let (list, get) = ("network.networks.list", "network.networks.get");
-    let made = json!({"title": "Secret A", "description": "Secret B", "permissions": [list]});
-    let changed = json!({"title": "Secret C", "permissions": [get]});
+    let all = "/v1/orgs/acme/serviceAccounts";
+    let (new, one) = (
+        format!("{all}?service_account_id=app"),
+        format!("{all}/app"),
+    );
+    let print = format!("torngatk1-sha256:{}", "0f".repeat(32));
+    let key = json!({"name": "ci", "fingerprint": print});
     let mut uid = String::new();
     for (method, uri, body, want) in [
-        ("POST", new, Some(made.clone()), 200),
-        ("POST", new, Some(made), 409),
-        ("PATCH", one, Some(changed.clone()), 200),
-        // Not a request: two names that this version does not know are stored.
-        ("aside", one, None, 200),
-        ("PATCH", one, Some(changed), 200),
-        ("PATCH", one, Some(json!({"description": "Secret D"})), 200),
-        ("DELETE", one, None, 200),
-        ("DELETE", one, None, 404),
+        ("POST", new.clone(), json!({}), StatusCode::OK),
+        ("POST", new, json!({}), StatusCode::CONFLICT),
+        ("POST", format!("{one}/keys"), key.clone(), StatusCode::OK),
+        ("POST", format!("{one}/keys"), key, StatusCode::CONFLICT),
+        (
+            "PATCH",
+            one.clone(),
+            json!({"spec": {"disabled": true}}),
+            StatusCode::OK,
+        ),
+        (
+            "DELETE",
+            format!("{one}/keys/ci"),
+            json!({}),
+            StatusCode::OK,
+        ),
+        ("DELETE", one, json!({}), StatusCode::OK),
     ] {
-        if method == "aside" {
-            let key = torngat_store::Key::new("iam", ["orgs", "acme", "roles", "ops"]).unwrap();
-            let role = e.store.get(&key).await.unwrap().unwrap();
-            let mut role: Value = serde_json::from_slice(&role.value).unwrap();
-            role["permissions"] = json!([get, "secret.y.get", "secret.z.get"]);
-            let role = serde_json::to_vec(&role).unwrap();
-            let any = torngat_store::Precondition::None;
-            e.store.put(key, role, any).await.unwrap();
-            continue;
-        }
-        let (s, v) = call(&e.app, method, uri, body, true).await;
+        let (s, v) = call(&e.app, method, &uri, Some(body), true).await;
         assert_eq!(s, want, "{method} {uri}: {v}");
-        if let Some(made) = v["uid"].as_str() {
-            uid = made.to_owned();
+        if uid.is_empty() {
+            uid = v["metadata"]["uid"].as_str().unwrap().to_owned();
         }
     }
     let log = logs.text();
-    let at = |l: &str| l.find("custom role").map(|at| l[at..].to_owned());
+    let at = |l: &str| l.find("service account ").map(|at| l[at..].to_owned());
     let lines: Vec<String> = log.lines().filter_map(at).collect();
-    let object = format!("object=orgs/acme/roles/ops uid={uid} by_name=test");
-    assert_eq!(
-        lines,
-        [
-            format!("custom role made: {list} {object}"),
-            format!("custom role changed: added [{get}], removed [{list}] {object}"),
-            format!("custom role changed: added [], removed [] and 2 not known {object}"),
-            format!("custom role changed {object}"),
-            format!("custom role deleted {object}"),
-        ]
-    );
-    assert!(!log.to_lowercase().contains("secret"), "{log}");
+    let said = [
+        "created",
+        &format!("changed, key ci added: {print}"),
+        "disabled",
+        &format!("changed, key ci removed: {print}"),
+        "deleted",
+    ];
+    let object = format!("object=orgs/acme/serviceAccounts/app uid={uid} by_name=test");
+    assert_eq!(lines, said.map(|s| format!("service account {s} {object}")));
     e.store.shutdown().await.unwrap();
 }
 

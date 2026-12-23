@@ -39,7 +39,7 @@ use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
     project_scope, query,
 };
-use crate::merge::Update;
+use crate::load::NodeRead;
 use crate::revision::etag;
 use crate::{ApiError, AppState};
 
@@ -158,6 +158,23 @@ pub(crate) async fn state_now(
         return Ok(None);
     };
     Ok(Some((decode_state(of, &v)?, v.revision)))
+}
+
+/// What is there now of the node that a request was decided on, and the revision of its state key:
+/// [`changed`] when another object has its name, `NOT_FOUND` when none has. Read before what a
+/// change of the node is decided from: one that is made on this revision is made on all of that.
+pub(crate) async fn state_of(
+    st: &AppState,
+    decided: &NodeRead,
+) -> Result<(StateKey, u64), ApiError> {
+    let of = &decided.of;
+    let there = |s: &StateKey| !matches!(s.state, Life::Gone(_));
+    let now = state_now(st, of).await?.filter(|(s, _)| there(s));
+    match (decided.state.filter(there), now) {
+        (Some(was), Some((now, _))) if was.uid != now.uid => Err(changed(of)),
+        (Some(_), Some(now)) => Ok(now),
+        _ => Err(ApiError::NotFound(path(of))),
+    }
 }
 
 impl Resolved {

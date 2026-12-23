@@ -1246,10 +1246,8 @@ const FREEZE: &str = "/v1/platform/freezes/{id}";
 
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
-/// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles, deny
-/// rules, tag keys, tags, freezes, the settings (`PUT`) and the exchange of a token for a session, whose
-/// body is a client's name; those with a `validate()` are in
-/// [`every_validate_runs_on_the_other_requests`].
+/// and a status: node registrations, administrator keys, join tokens, role bindings, service
+/// accounts (`load/tests/accounts.rs`) and the settings (`PUT`); those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
 #[test]
 fn the_kinds_checked_are_every_kind_a_client_writes() {
     let kinds = kinds();
@@ -1277,13 +1275,9 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
             path,
             "/v1/orgs/{org}/roleBindings"
                 | "/v1/orgs/{org}/projects/{project}/roleBindings"
-                | "/v1/orgs/{org}/roles"
-                | "/v1/orgs/{org}/roles/{role}"
-                | "/v1/orgs/{org}/denyRules"
-                | "/v1/orgs/{org}/tagKeys"
-                | "/v1/orgs/{org}/tagKeys/{key}/values"
-                | "/v1/orgs/{org}/tagBindings"
-                | "/v1/orgs/{org}/projects/{project}/tagBindings"
+                | "/v1/orgs/{org}/serviceAccounts"
+                | "/v1/orgs/{org}/serviceAccounts/{account}"
+                | "/v1/orgs/{org}/serviceAccounts/{account}/keys"
         ) {
             continue;
         }

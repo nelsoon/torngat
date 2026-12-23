@@ -860,39 +860,17 @@ Only the API writes a type's record; the controller's passes read it, whether it
   last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
-  `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
-  and, for who may list those of the organization, the organization's, each with the node it is on.
-  Otherwise `inherited_hidden` is `true`. Its etag is of the node's state key, so it changes with the node's
-  own role bindings and not with those above.
-
-  The **limits of an organization** (`crates/apiserver/src/constraints.rs`, #561) are one record,
-  `iam/orgs/<org>/constraints` (`api/src/constraints.rs`, version 1), read and replaced whole at
-  `/v1/orgs/{org}/constraints`; no record is no limit. Each kind made in a project says what it asks that a
-  limit may be on (`Asks`), all of it at its create and what rises at a change. `creates::make` and
-  `put_held` check that on every attempt and write on the condition that the record is as read, or still
-  absent: when only that fails they read and check again. The gate does not read the record, and a change of
-  it leaves the organization's state key as it is. What the controllers write is not asked.
-
-  **Custom limits** (#561, being built): formulas in CEL that an organization's administrator writes, each true for
-  an object of one kind to be made or changed. `api/src/custom_limit.rs` has the limit, its bounds and the plain scan
-  of a formula before any parser, and `api/src/custom_limit/views.rs` the fields that a formula reads, a numbered view
-  for each kind (`limit/instance/1`). The program that will run the formulas knows the fields and their types from
-  `formulas/views/*.json`, which a test of `api/` makes from the types and compares. No route takes a custom limit yet.
-  `crates/formula-client` is how the API will ask that program: over a local socket, version 1 of a protocol of ours
-  (four bytes of length, a JSON body of at most 192 KiB), at most four requests at once and 250 ms for each. One that
-  was sent is followed to its end also when its caller is gone. Whatever is not an answer in the protocol fails every
-  formula of the request, and only a clear `true` passes.
-
-  `formulas/` is that program, `torngat-formulas`: Go, with Google's `cel-go` and all its modules in `formulas/vendor/`,
-  built static and without cgo. It does the same five steps for a check and before a first run: the parser with its
-  own bounds, a walk that refuses what is not in our part of the language (`internal/formula/language.go`), the check
-  of types against the view, a look at the types it gave, and the making of the program to run, which it keeps by view
-  and text (4,096 of them). A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. Nothing
-  starts it yet: its unit and its place in the image come next. `formulas/README.md` has the rules for its tests and
-  for another version of the library.
-
-  `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
-  the catalogue, the same for every caller; nothing is read.
+  An organization's **service accounts** (`crates/apiserver/src/service_accounts.rs`, #558) are made, listed, read,
+  disabled and deleted at `/v1/orgs/{org}/serviceAccounts`, and their keys added and removed under
+  `.../{account}/keys`. **A recorded key opens nothing yet**: the gate does not look for one, and no role can be
+  given to an account. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
+  with its version (`crates/iam/src/account.rs`): the account (`orgs/<org>/serviceaccounts/<name>`), each key under
+  its fingerprint (`orgs/<org>/accountkeys/<fingerprint>`, its 64 hex digits in two halves:
+  whose it is, by the uid of the account and of the
+  organization, its end, and whether the account is disabled), and how many there are (`orgs/<org>/accountkeycount`).
+  Every write is one transaction on the organization's state key, active, and puts it again; a key's record is
+  written only with its account's. So the limits are exact: 256 accounts and 2,048 keys an organization, 2 keys an
+  account. The delete of an organization removes all of it.
 
   A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
   operators, for itself (no route makes one of the platform's yet). It is told from a predefined role by its owner, a

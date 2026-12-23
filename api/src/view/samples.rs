@@ -31,8 +31,9 @@ use crate::freeze::{
     Lifted,
 };
 use crate::iam::{
-    AccountOwner, AccountRef, Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal,
-    Role, RoleBinding, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
+    AccountOwner, Identity, Node, NotApplied, Origin, Principal, RoleBinding, RoleBindingMeta,
+    RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner, ServiceAccount, ServiceAccountKey,
+    ServiceAccountMeta, ServiceAccountSpec, ServiceAccountStatus,
 };
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
@@ -236,119 +237,23 @@ pub const ROLE_BINDING_SHOWN: &[&str] = &[
     "status.reason",
 ];
 
-/// The fields of the role bindings that count on a node ([`policy`]), all shown.
-pub const POLICY_SHOWN: &[&str] = &[
-    "bindings[].metadata.create_time",
-    "bindings[].metadata.created_by",
-    "bindings[].metadata.node.kind",
-    "bindings[].metadata.node.org",
-    "bindings[].metadata.node.project",
-    "bindings[].metadata.node_uid",
-    "bindings[].metadata.origin",
-    "bindings[].metadata.uid",
-    "bindings[].spec.principal.id",
-    "bindings[].spec.principal.kind",
-    "bindings[].spec.principal.provider",
-    "bindings[].spec.principal.provider_uid",
-    "bindings[].spec.role",
-    "bindings[].spec.role_owner",
-    "bindings[].spec.role_uid",
-    "bindings[].status.applies",
-    "bindings[].status.reason",
-    "etag",
-    "inherited_hidden",
-    "node.kind",
-    "node.org",
-    "node.project",
-];
-
-/// The fields of a deny rule ([`deny_rule`]), all shown.
-pub const DENY_RULE_SHOWN: &[&str] = &[
+/// The fields of a [`ServiceAccount`] of a project.
+pub const SERVICE_ACCOUNT_SHOWN: &[&str] = &[
     "metadata.create_time",
     "metadata.created_by",
     "metadata.etag",
     "metadata.name",
-    "metadata.node.kind",
-    "metadata.node.org",
-    "metadata.node.project",
-    "metadata.node_uid",
+    "metadata.owner.kind",
+    "metadata.owner.org",
+    "metadata.owner.project",
+    "metadata.owner_uid",
     "metadata.uid",
-    "spec.except[].account",
-    "spec.except[].account_uid",
-    "spec.except[].id",
-    "spec.except[].kind",
-    "spec.except[].owner.kind",
-    "spec.except[].owner.org",
-    "spec.except[].owner.project",
-    "spec.except[].provider",
-    "spec.except[].provider_uid",
-    "spec.permissions[]",
-    "spec.principals[].account",
-    "spec.principals[].account_uid",
-    "spec.principals[].id",
-    "spec.principals[].kind",
-    "spec.principals[].owner.kind",
-    "spec.principals[].owner.org",
-    "spec.principals[].owner.project",
-    "spec.principals[].provider",
-    "spec.principals[].provider_uid",
-    "spec.sets[]",
-    "status.state",
-];
-
-/// The fields of the limits of an organization ([`constraints`]), all shown.
-pub const CONSTRAINTS_SHOWN: &[&str] = &[
-    "etag",
-    "spec.compute.max_instance.memory_mib",
-    "spec.compute.max_instance.vcpus",
-    "spec.compute.project_images",
-    "spec.network.external_networks",
-    "spec.storage.max_volume_gib",
-    "unreadable",
-    "update_time",
-];
-
-/// The fields of a tag key ([`tag_key`]), all shown.
-pub const TAG_KEY_SHOWN: &[&str] = &[
-    "create_time",
-    "description",
-    "etag",
-    "name",
-    "uid",
-    "unreadable",
-    "values[].description",
-    "values[].name",
-    "values[].uid",
-];
-
-/// The fields of a tag on a project ([`tag_binding`]), all shown.
-pub const TAG_BINDING_SHOWN: &[&str] = &[
-    "key",
-    "key_uid",
-    "node.kind",
-    "node.org",
-    "node.project",
-    "value",
-    "value_uid",
-];
-
-/// The fields of a role ([`role`]), all shown.
-pub const ROLE_SHOWN: &[&str] = &[
-    "create_time",
-    "created_by",
-    "description",
-    "etag",
-    "granted_on[]",
-    "inactive_permissions[]",
-    "name",
-    "owner",
-    "permissions[]",
-    "same_name_as_predefined",
-    "title",
-    "uid",
-    "unreadable",
-    "update_time",
-    "updated_by",
+    "spec.disabled",
+    "status.keys[].create_time",
+    "status.keys[].created_by",
+    "status.keys[].expire_time",
+    "status.keys[].fingerprint",
+    "status.keys[].name",
 ];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
@@ -1012,129 +917,30 @@ pub fn identity_providers() -> Vec<IdentityProvider> {
     all
 }
 
-/// What counts on the node of [`role_binding`]: that one.
-pub fn policy() -> Policy {
-    let binding = role_binding();
-    Policy {
-        node: binding.metadata.node.clone(),
-        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
-        bindings: vec![binding],
-        inherited_hidden: true,
-    }
-}
-
-/// A deny rule on a project, about a group and an account that it also lets through.
-pub fn deny_rule() -> DenyRule {
-    let (org, project) = (name("acme"), name("web"));
-    let group = DenyPrincipal::Group(Identity {
-        provider: name("corp"),
-        provider_uid: Some(Uuid::from_u128(9)),
-        id: "ops".to_owned(),
-    });
-    let account = DenyPrincipal::ServiceAccount(AccountRef {
-        owner: AccountOwner::Project {
-            org: org.clone(),
-            project: project.clone(),
-        },
-        account: name("deploy"),
-        account_uid: Some(Uuid::from_u128(14)),
-    });
-    DenyRule {
-        metadata: DenyRuleMeta {
-            name: "freeze".to_owned(),
-            uid: Some(Uuid::from_u128(15)),
-            etag: serde_json::from_str(r#""opaque""#).ok(),
-            node: Some(Node::Project { org, project }),
-            node_uid: Some(Uuid::from_u128(8)),
-            create_time: Some(time(1)),
-            created_by: Some("test".to_owned()),
-        },
-        spec: Some(NewDenyRuleSpec {
-            principals: vec![group.clone(), account.clone()],
-            except: vec![group, account],
-            permissions: vec!["storage.volumes.delete".to_owned()],
-            sets: vec![PermissionSet::Changes],
-        }),
-        status: DenyRuleStatus {
-            state: Some(DenyRuleState::Active),
-        },
-    }
-}
-
-/// The limits of an organization with every field; no answer has both the limits and that they
-/// cannot be read.
-pub fn constraints() -> Constraints {
-    Constraints {
-        spec: Some(ConstraintsSpec {
-            compute: ComputeConstraints {
-                project_images: ProjectImages::UploadsOnly,
-                max_instance: MaxInstance {
-                    vcpus: Some(8),
-                    memory_mib: Some(16384),
-                },
+/// A disabled service account with a key.
+pub fn service_account() -> ServiceAccount {
+    let key = ServiceAccountKey {
+        name: name("ci"),
+        fingerprint: format!("torngatk1-sha256:{}", "0f".repeat(32)),
+        create_time: time(1),
+        expire_time: time(2),
+        created_by: "platform".to_owned(),
+    };
+    ServiceAccount {
+        metadata: ServiceAccountMeta {
+            name: name("app"),
+            owner: AccountOwner::Project {
+                org: name("acme"),
+                project: name("web"),
             },
-            storage: StorageConstraints {
-                max_volume_gib: Some(100),
-            },
-            network: NetworkConstraints {
-                external_networks: true,
-            },
-        }),
-        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
-        update_time: Some(time(1)),
-        unreadable: true,
-    }
-}
-
-/// A tag key with every field, also the one that says it cannot be read.
-pub fn tag_key() -> TagKey {
-    TagKey {
-        name: name("env"),
-        uid: Some(Uuid::from_u128(14)),
-        etag: serde_json::from_str(r#""opaque""#).ok(),
-        description: "where it runs".to_owned(),
-        values: vec![TagValue {
-            name: name("prod"),
-            uid: Uuid::from_u128(15),
-            description: "customers use it".to_owned(),
-        }],
-        create_time: Some(time(1)),
-        unreadable: true,
-    }
-}
-
-/// The value of [`tag_key`], attached to a project.
-pub fn tag_binding() -> TagBinding {
-    TagBinding {
-        node: Node::Project {
-            org: name("acme"),
-            project: name("web"),
+            owner_uid: Some(Uuid::from_u128(8)),
+            uid: Uuid::from_u128(12),
+            etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+            create_time: time(1),
+            created_by: "platform".to_owned(),
         },
-        key: Some(name("env")),
-        key_uid: Uuid::from_u128(14),
-        value: Some(name("prod")),
-        value_uid: Uuid::from_u128(15),
-    }
-}
-
-/// A role with every field, those of a custom one too.
-pub fn role() -> Role {
-    Role {
-        name: RoleName::new("viewer").unwrap_or_else(|e| unreachable!("{e}")),
-        owner: Some(RoleOwner::Organization),
-        uid: Some(Uuid::from_u128(13)),
-        etag: serde_json::from_str(r#""opaque""#).ok(),
-        title: "Viewer".to_owned(),
-        description: "reads".to_owned(),
-        granted_on: vec![NodeKind::Project],
-        permissions: vec!["compute.instances.get".to_owned()],
-        inactive_permissions: vec!["later.things.get".to_owned()],
-        create_time: Some(time(1)),
-        created_by: Some("test".to_owned()),
-        update_time: Some(time(2)),
-        updated_by: Some("test".to_owned()),
-        unreadable: true,
-        same_name_as_predefined: true,
+        spec: ServiceAccountSpec { disabled: true },
+        status: ServiceAccountStatus { keys: vec![key] },
     }
 }
 

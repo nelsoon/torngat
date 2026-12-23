@@ -21,7 +21,7 @@ use torngat_api::iam::{
     RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
 };
 use torngat_api::identity::IdentityProvider;
-use torngat_api::tenancy::{State as Life, StateKey};
+use torngat_api::tenancy::StateKey;
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
@@ -42,7 +42,7 @@ use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
 use crate::merge::Tagged;
 use crate::revision::etag;
 use crate::tenancy::delete::state_as;
-use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
+use crate::tenancy::{Body, changed, log_change, path, resolved, state_of, unreadable, write_at};
 use crate::{ApiError, AppState};
 
 impl From<RoleBindingError> for ApiError {
@@ -93,15 +93,14 @@ struct Given {
 }
 
 impl Given {
-    /// What is there now of the node that the request was decided on ([`still_there`]). The state
-    /// key is read first: a change made on its revision is made on all that is read after it.
+    /// What is there now of the node that the request was decided on ([`state_of`]).
     ///
     /// `whole`: with no bound on how much there is, so that a node with more than one read takes can
     /// be repaired. The few such reads at once are shared with the controller program, so it is for
     /// a removal alone.
     async fn read(st: &AppState, decided: &NodeRead, whole: bool) -> Result<Self, ApiError> {
         let of = decided.of.clone();
-        let (state, at) = still_there(st, decided).await?;
+        let (state, at) = state_of(st, decided).await?;
         let root = match &of {
             Scope::Platform => return Err(ApiError::Internal("not of the platform".into())),
             Scope::Organization { org } | Scope::Project { org, .. } => {
@@ -385,6 +384,16 @@ pub(crate) fn shown_author(by: String) -> String {
         by
     } else {
         "platform".to_owned()
+    }
+}
+
+/// Who made something ([`Principal::author`]), as a tenant is told it: the name of an administrator
+/// key, alone without a `:`, is the operators' own.
+pub(crate) fn shown_author(by: String) -> String {
+    if by.contains(':') {
+        by
+    } else {
+        "platform".into()
     }
 }
 

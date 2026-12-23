@@ -109,10 +109,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
-use crate::constraints::Constraints;
-use crate::deny::DenyRule;
-use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
-use crate::iam::{Policy, Role, RoleBinding};
+use crate::iam::{RoleBinding, ServiceAccount, ServiceAccountKey};
 use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
@@ -162,11 +159,8 @@ shown!(
     IdentityProviderView,
     FreezeView,
     RoleBinding,
-    Policy,
-    Role,
-    DenyRule,
-    TagKey,
-    TagBinding,
+    ServiceAccount,
+    ServiceAccountKey,
     Operation,
     WhoAmI,
     CreateSessionResponse,

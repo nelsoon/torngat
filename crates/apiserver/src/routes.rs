@@ -835,6 +835,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
         images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy, tokens,
     };
+    use crate::{
+        console, identity_providers, images, networks, role_bindings, service_accounts, storage,
+        tenancy,
+    };
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
@@ -889,21 +893,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATION_BINDING: &str = "/v1/orgs/{org}/roleBindings/{binding}";
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
-    const CONSTRAINTS: &str = "/v1/orgs/{org}/constraints";
-    const CUSTOM_ROLES: &str = "/v1/orgs/{org}/roles";
-    const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
-    const DENY_RULES: &str = "/v1/orgs/{org}/denyRules";
-    const DENY_RULE: &str = "/v1/orgs/{org}/denyRules/{rule}";
-    const TAG_KEYS: &str = "/v1/orgs/{org}/tagKeys";
-    const TAG_KEY: &str = "/v1/orgs/{org}/tagKeys/{key}";
-    const TAG_VALUES: &str = "/v1/orgs/{org}/tagKeys/{key}/values";
-    const TAG_VALUE: &str = "/v1/orgs/{org}/tagKeys/{key}/values/{value}";
-    const ORGANIZATION_TAGS: &str = "/v1/orgs/{org}/tagBindings";
-    const ORGANIZATION_TAG: &str = "/v1/orgs/{org}/tagBindings/{key}";
-    const PROJECT_TAGS: &str = "/v1/orgs/{org}/projects/{project}/tagBindings";
-    const PROJECT_TAG: &str = "/v1/orgs/{org}/projects/{project}/tagBindings/{key}";
-    const ORGANIZATION_POLICY: &str = "/v1/orgs/{org}/policy";
-    const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
+    const ACCOUNTS: &str = "/v1/orgs/{org}/serviceAccounts";
+    const ACCOUNT: &str = "/v1/orgs/{org}/serviceAccounts/{account}";
+    const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
+    const ACCOUNT_KEY: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
@@ -2010,6 +2003,55 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        ACCOUNTS,
+        Reads,
+        organization(IamServiceAccountsList),
+        service_accounts::list_service_accounts,
+    )
+    .add(
+        Post,
+        ACCOUNTS,
+        Writes,
+        organization(IamServiceAccountsCreate),
+        service_accounts::create_service_account,
+    )
+    .add(
+        Get,
+        ACCOUNT,
+        Reads,
+        organization(IamServiceAccountsGet),
+        service_accounts::get_service_account,
+    )
+    .add(
+        Patch,
+        ACCOUNT,
+        Writes,
+        organization(IamServiceAccountsUpdate),
+        service_accounts::update_service_account,
+    )
+    .add(
+        Delete,
+        ACCOUNT,
+        Writes,
+        organization(IamServiceAccountsDelete),
+        service_accounts::delete_service_account,
+    )
+    .add(
+        Post,
+        ACCOUNT_KEYS,
+        Writes,
+        organization(IamServiceAccountKeysCreate),
+        service_accounts::create_service_account_key,
+    )
+    .add(
+        Delete,
+        ACCOUNT_KEY,
+        Writes,
+        organization(IamServiceAccountKeysDelete),
+        service_accounts::delete_service_account_key,
+    )
+    .add(
+        Get,
         PROJECTS,
         Reads,
         organization(TenancyProjectsList),
@@ -2355,20 +2397,10 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
-                || r.path == "/v1/orgs/{org}/roles"
-                || r.path == "/v1/orgs/{org}/roles/{role}"
-                || r.path == "/v1/orgs/{org}/denyRules"
-                || r.path == "/v1/orgs/{org}/denyRules/{rule}"
-                || r.path.starts_with("/v1/orgs/{org}/tagKeys")
-                || r.path.starts_with("/v1/orgs/{org}/catalog/")
-                || r.path.starts_with("/v1/orgs/{org}/tagBindings")
-                // Who attaches a tag to a project, or takes one off, is asked on the organization:
-                // a rule on the project could otherwise be lifted by its own administrator.
-                || r.path.contains("/tagBindings") && r.verb != Verb::Get
+                || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
             {
-                // The organization itself, the collection of its projects, the freezes in it, its
-                // identity providers, its limits, its own roles, its deny rules and tag keys, the role
-                // bindings on it, the catalog as it is read in it.
+                // The organization itself, the collection of its projects, its identity providers,
+                // the role bindings on it, its service accounts.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -2546,20 +2578,10 @@ mod tests {
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/roleBindings
 /v1/orgs/{org}/roleBindings/{binding}
-/v1/orgs/{org}/roles
-/v1/orgs/{org}/roles/{role}
-/v1/orgs/{org}/denyRules
-/v1/orgs/{org}/denyRules/{rule}
-/v1/orgs/{org}/tagKeys
-/v1/orgs/{org}/tagKeys/{key}
-/v1/orgs/{org}/tagKeys/{key}/values
-/v1/orgs/{org}/tagKeys/{key}/values/{value}
-/v1/orgs/{org}/tagBindings
-/v1/orgs/{org}/tagBindings/{key}
-/v1/orgs/{org}/projects/{project}/tagBindings
-/v1/orgs/{org}/projects/{project}/tagBindings/{key}
-/v1/roles
-/v1/roles/{role}
+/v1/orgs/{org}/serviceAccounts
+/v1/orgs/{org}/serviceAccounts/{account}
+/v1/orgs/{org}/serviceAccounts/{account}/keys
+/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}
 /v1/version
 ";
         const PLATFORM: &str = "\
@@ -3182,6 +3204,13 @@ GET /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.get
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.delete
+GET /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.list
+POST /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.create
+GET /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.get
+PATCH /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.update
+DELETE /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.delete
+POST /v1/orgs/{org}/serviceAccounts/{account}/keys iam.serviceAccountKeys.create
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key} iam.serviceAccountKeys.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
@@ -3466,6 +3495,13 @@ GET /v1/orgs/{org}/projects/{project}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/projects/{project}/roleBindings: admin
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin, auditor
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin
+GET /v1/orgs/{org}/serviceAccounts: admin, auditor
+POST /v1/orgs/{org}/serviceAccounts: admin
+GET /v1/orgs/{org}/serviceAccounts/{account}: admin, auditor
+PATCH /v1/orgs/{org}/serviceAccounts/{account}: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/keys: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor

@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod account;
 mod class;
 mod condition;
 mod custom;
@@ -33,6 +34,7 @@ use torngat_api::iam::{AccountOwner, Node, NotApplied, RoleName, RoleOwner};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
+pub use account::{AccountKeyCount, AccountKeyRecord, AccountRecord, KeyOwner};
 pub use class::Class;
 pub use condition::{
     Condition, ConditionBound, Formula, FormulaEnv, MAX_CONDITION_BYTES_PER_NODE,

@@ -50,6 +50,10 @@ pub const MAX_ROLE_DESCRIPTION_LEN: usize = 256;
 pub const MAX_ROLE_RECORD_LEN: usize = 8 * 1024;
 /// Most keys of a service account: two, so that one can take the other's place.
 pub const MAX_ACCOUNT_KEYS: usize = 2;
+/// Most service accounts of an organization's own.
+pub const MAX_ACCOUNTS_PER_ORGANIZATION: usize = 256;
+/// Most keys that the service accounts in an organization have in all.
+pub const MAX_ACCOUNT_KEYS_PER_ORGANIZATION: usize = 2048;
 /// How long a service account's key works when its request names no end.
 pub const DEFAULT_ACCOUNT_KEY_LIFETIME: Duration = Duration::days(90);
 /// The longest a service account's key can work.
@@ -799,6 +803,25 @@ pub struct ServiceAccount {
     pub status: ServiceAccountStatus,
 }
 
+/// Body of a `POST` that makes a service account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateServiceAccountRequest {
+    #[serde(default)]
+    pub spec: ServiceAccountSpec,
+}
+
+/// Body of a `PATCH` of a service account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateServiceAccountRequest {
+    /// The `metadata.etag` it was read with: refused when it has changed since. Needed to enable an
+    /// account, and not to disable one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
+    pub spec: ServiceAccountSpec,
+}
+
 /// Body of a `POST` that adds a key to a service account. The key is made where it is used: no
 /// certificate and no private key is ever sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1436,6 +1459,14 @@ mod tests {
         assert_eq!(serde_json::to_value(&read).unwrap(), known);
         let more = json!({"disabled": false, "roles": []});
         assert!(serde_json::from_value::<ServiceAccountSpec>(more).is_err());
+        let empty: CreateServiceAccountRequest = serde_json::from_value(json!({})).unwrap();
+        assert!(!empty.spec.disabled);
+        let change = json!({"etag": "7-abc", "spec": {"disabled": true}});
+        let read: UpdateServiceAccountRequest = serde_json::from_value(change.clone()).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), change);
+        for bad in [json!({}), json!({"spec": {}, "labels": {}})] {
+            assert!(serde_json::from_value::<UpdateServiceAccountRequest>(bad).is_err());
+        }
     }
 
     /// Q672 a: every key ends, after 90 days when nothing is said, and at most 366.
