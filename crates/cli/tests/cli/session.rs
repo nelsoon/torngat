@@ -185,7 +185,7 @@ impl Signed {
     }
 
     async fn run_at(&self, api: &str, args: &[&str]) -> Out {
-        shows_no_secret(output(self.command(api, args)).await)
+        checked_output(output(self.command(api, args)).await)
     }
 
     fn command(&self, api: &str, args: &[&str]) -> Command {
@@ -204,7 +204,7 @@ impl Signed {
 }
 
 /// `o`, whose output holds no token: a JWT's header begins `eyJ`.
-fn shows_no_secret(o: Out) -> Out {
+fn checked_output(o: Out) -> Out {
     for text in [&o.stdout, &o.stderr] {
         assert!(!text.contains("eyJ") && !text.contains("secret"), "{text}");
     }
@@ -614,7 +614,7 @@ async fn an_option_goes_before_a_variable() {
     let run = async |options: &[&str], variable: Option<(&str, &str)>| {
         let mut cmd = s.command(&s.api, &[who.as_slice(), options].concat());
         cmd.envs(variable);
-        shows_no_secret(output(cmd).await)
+        checked_output(output(cmd).await)
     };
     let session = Some(("TORNGAT_SESSION", "acme"));
     let o = run(&["--key-file", key], session).await;
@@ -637,7 +637,7 @@ async fn an_option_goes_before_a_variable() {
     let mut cmd = s.command(&s.api, &who);
     cmd.env("TORNGAT_SESSION", "acme")
         .env("TORNGAT_KEY_FILE", key);
-    let o = shows_no_secret(output(cmd).await);
+    let o = checked_output(output(cmd).await);
     assert!(
         o.stderr.contains("TORNGAT_SESSION and TORNGAT_KEY_FILE"),
         "{}",

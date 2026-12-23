@@ -72,7 +72,7 @@ impl Login {
         let mut out = self.child.stdout.take().unwrap();
         out.read_to_string(&mut stdout).unwrap();
         let code = self.child.wait().unwrap().code().unwrap();
-        shows_no_secret(Out {
+        checked_output(Out {
             code,
             stdout,
             stderr,
@@ -389,7 +389,7 @@ async fn a_client_secret_and_an_authority_of_the_provider_are_used_and_kept() {
     );
     // The system does not trust it any more.
     std::fs::write(folder.join("idp-ca.pem"), s.e.ca.cert_pem()).unwrap();
-    let o = shows_no_secret(output(s.login_command(&["--no-browser"])).await);
+    let o = checked_output(output(s.login_command(&["--no-browser"])).await);
     assert!(o.stderr.contains("no trusted connection"), "{}", o.stderr);
 
     let l = s.login(&[
@@ -426,7 +426,7 @@ async fn a_client_secret_and_an_authority_of_the_provider_are_used_and_kept() {
 async fn login_stops_at_a_document_or_a_session_that_is_not_ours() {
     let s = Signed::unsigned().await;
     let refused = async |why: &str| {
-        let o = shows_no_secret(output(s.login_command(&["--no-browser"])).await);
+        let o = checked_output(output(s.login_command(&["--no-browser"])).await);
         assert_eq!(o.code, 1);
         assert!(o.stderr.contains(why), "{}", o.stderr);
         assert!(!o.stderr.contains("Sign in to"), "{}", o.stderr);
