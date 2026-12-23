@@ -572,7 +572,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - `role delete` is refused while somebody has the role: revoke its grants first.
 - `role list --org ORG --permission PERMISSION` shows only the roles
   that hold that permission.
-- `list --inherited` with `-o json` prints the API's whole answer, not only the list.
+- `list --inherited` with `-o json` prints the API's whole answer, not only the list; with `--role`, only the grants of
+  that role are in it.
 - An answer `PERMISSION_DENIED` also names the roles that would do, those of the organization's own apart.
 
 See [who may do what](../user/access.md) for the roles and the rules.
