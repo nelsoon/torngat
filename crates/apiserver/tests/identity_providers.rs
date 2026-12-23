@@ -635,6 +635,50 @@ async fn an_older_copy_never_undoes_the_emergency_stop() {
     e.store.shutdown().await.unwrap();
 }
 
+/// N11: everybody is signed out up to now, never for a time ahead, which would lock the organization
+/// out. A record that has such a time already is read as before, stopped and changed otherwise, and
+/// corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokens_not_before_ahead_of_now_is_refused() {
+    let e = Env::with_corp().await;
+    let refused = |answer: (u16, String, Value)| {
+        let (code, text) = refusal(&answer);
+        assert_eq!(code, 400, "{text}");
+        assert!(
+            text.starts_with("INVALID_ARGUMENT: tokens_not_before"),
+            "{text}"
+        );
+        assert!(text.contains("120 seconds"), "{text}");
+    };
+    const YEARS: i64 = 100_000_000;
+    let before = e.stored().await;
+    for ahead in [180, YEARS] {
+        let mut new = spec("https://b.example");
+        new["tokens_not_before"] = json!(ago(-ahead));
+        refused(e.try_create("acme", "b", new).await);
+        refused(e.set("tokens_not_before", json!(ago(-ahead))).await);
+    }
+    assert_eq!(e.stored().await, before);
+    // As far ahead as a provider's clock may be.
+    assert_eq!(e.set("tokens_not_before", json!(ago(-60))).await.0, 200);
+    let mut new = spec("https://b.example");
+    new["tokens_not_before"] = json!(ago(-60));
+    e.create("acme", "b", new).await;
+
+    let stored = json!(ago(-YEARS));
+    let ahead = |v: &mut Value| v["spec"]["tokens_not_before"] = stored.clone();
+    e.edit(RECORD, ahead).await;
+    let read = e.ok("GET", CORP, None).await;
+    assert_eq!(read["spec"]["tokens_not_before"], stored);
+    assert_eq!(e.set("max_token_age_seconds", json!(300)).await.0, 200);
+    assert_eq!(e.set("disabled", json!(true)).await.0, 200);
+    refused(e.set("tokens_not_before", json!(ago(1 - YEARS))).await);
+    assert_eq!(e.set("tokens_not_before", json!(ago(0))).await.0, 200);
+    e.edit(RECORD, ahead).await;
+    assert_eq!(e.set("tokens_not_before", json!(null)).await.0, 200);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Each create, change, disable, enable and delete of a provider moves the organization's state key,
 /// what it says unchanged: a write on the condition that it is as read before one of them is refused
 /// after it.

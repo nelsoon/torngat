@@ -117,7 +117,8 @@ pub struct IdentityProviderSpec {
     /// How long after its issue a token is accepted, however long the provider made it last.
     #[serde(default = "default_token_age")]
     pub max_token_age_seconds: u32,
-    /// Tokens issued before it, by the provider's clock, are refused: everybody signs in again.
+    /// Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The
+    /// server refuses to set it more than 120 seconds ahead of its own clock.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub tokens_not_before: Option<OffsetDateTime>,
     /// Every token of the provider is refused, and nothing is fetched. Each change of it throws
