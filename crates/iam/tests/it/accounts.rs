@@ -111,7 +111,7 @@ fn most(on: &Node) -> &'static str {
 
 /// S-R7, S-R22: with every account granted the most on every node, each acts where its owner
 /// reaches and nowhere else: the platform's on the platform, an organization's in it, a project's
-/// in that project.
+/// in that project. And nowhere the one permission that no account has (Q714 a).
 #[test]
 fn an_account_never_acts_beyond_its_owner() {
     let acme = [
@@ -140,7 +140,8 @@ fn an_account_never_acts_beyond_its_owner() {
         for on in everywhere() {
             let held = catalogue.role(&role(most(&on))).unwrap();
             for p in Permission::ALL {
-                let want = reached.contains(&on) && held.permissions.contains(p);
+                let withheld = *p == Permission::IamServiceAccountKeysCreate;
+                let want = reached.contains(&on) && held.permissions.contains(p) && !withheld;
                 assert_eq!(w.allows(&who(a), *p, &on), want, "{a:?}: {p} on {on}");
             }
         }
@@ -378,6 +379,33 @@ fn a_project_admin_gives_an_account_no_more_than_they_hold() {
     }
     assert_eq!(give(&who(&app), "viewer", &dev), Give::Yes);
     assert!(refused(give(&who(&app), "editor", &dev)));
+}
+
+/// Q714 a: an account that is `admin` adds no key to an account, and no role would let it. So it gives
+/// `admin` to nobody, and any role without that permission as before. A person is not held to it.
+#[test]
+fn an_account_adds_no_key_and_gives_no_role_that_does() {
+    let catalogue = Catalogue::predefined();
+    let acme = org("acme");
+    let app = who(&account(&acme, 50));
+    let mut w = world();
+    w.grant(100, &acme, "admin", to(&account(&acme, 50)));
+    w.grant(101, &acme, "admin", principal(CORP, "ann"));
+    let add_key = Permission::IamServiceAccountKeysCreate;
+    for on in [&acme, &project("acme", "dev")] {
+        let ask = |who| w.ask(who, add_key, on).unwrap();
+        assert_eq!(ask(&app), Outcome::Deny { held_by: vec![] }, "{on}");
+        assert!(matches!(ask(&ann()), Outcome::Allow { .. }), "{on}");
+        assert!(w.allows(&app, Permission::IamServiceAccountsCreate, on));
+        let give = |who: &Who, r: &str| {
+            may_give(&catalogue, &w.facts(on), who, &role(r), scope(on)).unwrap()
+        };
+        assert_eq!(give(&app, "admin"), Give::NotHeld(Some(add_key)), "{on}");
+        assert_eq!(give(&ann(), "admin"), Give::Yes, "{on}");
+        for r in ["viewer", "editor", "auditor"] {
+            assert_eq!(give(&app, r), Give::Yes, "{r} on {on}");
+        }
+    }
 }
 
 /// A refusal is the same for each account of a name, for a person and whatever is granted, and

@@ -1,12 +1,9 @@
 //! Decides, from the roles there are and the facts the gate read, whether a caller has a
 //! permission on a node.
 //!
-//! The order never changes: what refuses everyone, the organization's deny rules, the credential's
-//! own ceiling, the built-in rule of the administrator's key, role bindings; whatever none of them
-//! allows is refused. The first and the third are empty in this version. Last, the operator's freeze
-//! refuses what they allowed, to every caller ([`Outcome::Frozen`]): it is asked after them because
-//! only someone whom it alone refuses is told of it. Anyone else gets the refusal they would get
-//! without it.
+//! The order never changes: deny rules, the credential's own ceiling, the built-in rule of the
+//! administrator's key, role bindings; whatever none of them allows is refused. There is no deny
+//! rule in this version, and one ceiling: what no service account has ([`WITHHELD_FROM_ACCOUNTS`]).
 //!
 //! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
 //! never an allow and never left out: what was left out could be what refuses. One kind alone is
@@ -153,8 +150,8 @@ pub enum Outcome {
     Deny {
         /// The roles with no owner that hold the permission on that kind of node: from the
         /// catalogue alone, so it can be told to the caller. The custom ones are told apart, not to
-        /// everyone ([`custom_roles_for`]).
-        /// Empty when a rule refuses: no role would do.
+        /// everyone ([`custom_roles_for`]). None for what is withheld from the caller
+        /// ([`WITHHELD_FROM_ACCOUNTS`]): no role would do.
         held_by: Vec<RoleName>,
         /// The deny rules that refuse what a role binding gives, by name. Only then: whoever is
         /// refused anyway is not told of them.
@@ -682,11 +679,16 @@ struct Steps {
     ceiling: &'static [Refuses],
 }
 
-/// Neither has a rule in this version.
 const STEPS: Steps = Steps {
     deny: &[],
-    ceiling: &[],
+    // Facts that do not hold together are an error for this too (I12).
+    ceiling: &[|q| Ok(q.is_withheld() && q.root().map(|_| true)?)],
 };
+
+/// What no service account has, whatever its role (owner's decision Q714 a). Whoever adds a key is
+/// that account: with a stolen key, one could make itself the next, and the theft would outlast the
+/// key's end. So an account does not hold all of a role with one of these, and gives it to nobody.
+pub const WITHHELD_FROM_ACCOUNTS: &[Permission] = &[Permission::IamServiceAccountKeysCreate];
 
 impl Steps {
     fn decide(&self, q: &Question<'_>) -> Result<Outcome, Undecided> {
@@ -719,8 +721,14 @@ impl Steps {
 }
 
 impl Question<'_> {
+    /// Whether the caller is a service account and this is what none has.
+    fn is_withheld(&self) -> bool {
+        matches!(self.who, Who::Account(_)) && WITHHELD_FROM_ACCOUNTS.contains(&self.permission)
+    }
+
     fn deny(&self) -> Outcome {
-        let held_by = kind(self.scope).map(|k| self.catalogue.holding(self.permission, k));
+        let kind = kind(self.scope).filter(|_| !self.is_withheld());
+        let held_by = kind.map(|k| self.catalogue.holding(self.permission, k));
         Outcome::Deny {
             held_by: held_by.unwrap_or_default(),
             rules: Vec::new(),
@@ -968,7 +976,7 @@ mod tests {
     }
 
     /// I15: a deny rule refuses what anything after it allows, the administrator's key included;
-    /// one that cannot be decided allows nothing. This version has none.
+    /// one that cannot be decided allows nothing. This version has none, and one ceiling.
     #[test]
     fn a_deny_wins_over_a_grant() {
         assert_eq!(allowed(&[], &[], WRITE), Ok(true));
@@ -977,7 +985,14 @@ mod tests {
         assert_eq!(allowed(&[WRITES], &[], WRITE), Ok(false));
         assert_eq!(allowed(&[WRITES], &[], READ), Ok(true));
         assert_eq!(allowed(&[FAILS], &[], WRITE), Err(Undecided::BrokenChain));
-        assert!(STEPS.deny.is_empty() && STEPS.ceiling.is_empty());
+        assert!(STEPS.deny.is_empty() && STEPS.ceiling.len() == 1);
+    }
+
+    /// Q714 a: what no service account has. Each more is the owner's decision.
+    #[test]
+    fn the_permissions_withheld_from_accounts_known_answer() {
+        let names: Vec<_> = WITHHELD_FROM_ACCOUNTS.iter().map(|p| p.name()).collect();
+        assert_eq!(names, ["iam.serviceAccountKeys.create"]);
     }
 
     /// S-R7, S-R22: an account is at home where the chain has its owner, by uid, and nowhere else. A

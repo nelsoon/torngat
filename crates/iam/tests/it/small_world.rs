@@ -28,19 +28,13 @@
 //! - Who may give a role where a node is not active or a provider not enabled.
 //! - With two grants: other roles, grantees and callers than [`TWO`] has, and what is asked on `db` or on
 //!   the platform.
-//! - Other permissions than two of each side ([`READS`], [`WRITES`]), and one asked on the other side.
+//! - Other permissions than two of each side ([`READS`], [`WRITES`]) and the one that no account has
+//!   ([`WITHHELD`]), and one asked on the other side.
 //!   Which permission is in which role is pinned whole in `roles.rs`, and which a custom role may hold is
 //!   gone through whole in `custom.rs`: here one has a single open one.
 //! - A question about an operation; a grant that states another node than the one it is stored on; a
 //!   provider read twice. `decisions.rs` has tests of the last two.
-//! - With deny rules: other grants than those of [`everybody`] and of the group; more than two rules, of
-//!   which `model/deny.rs` draws up to three; more than one exception; one named permission that is not a
-//!   read. No rule is on a folder. What a stored rule can be, and how it is damaged, is in `deny.rs`.
-//! - With conditions: more than two; one where a node is not active or a provider not enabled; two with
-//!   a grant of an earlier object. What a formula says is not asked: it has an answer, or none.
-//! - With tags: more than one key; other rules than those of the test with two of them, and other grants
-//!   than those of [`everybody`]; a node that is not active, a provider that is not enabled.
-//! - The credential's ceiling, of which there is none yet.
+//! - The deny rules, of which there are none yet.
 
 use time::OffsetDateTime;
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, PermissionSet};
@@ -195,6 +189,9 @@ const WRITES: [Permission; 2] = [
     Permission::PlatformNodesUpdate,
 ];
 
+/// What no service account has (Q714 a): among the predefined roles, `admin` alone holds it.
+const WITHHELD: Permission = Permission::IamServiceAccountKeysCreate;
+
 /// One question, printed whole when the answers differ.
 #[derive(Debug, Clone)]
 struct Case {
@@ -326,8 +323,11 @@ impl Case {
         }
     }
 
-    /// Whether the caller is somebody where it is asked. The key needs no place.
-    fn belongs(&self) -> bool {
+    /// Whether the caller is allowed.
+    fn expected(&self) -> bool {
+        if self.is_withheld() {
+            return false;
+        }
         // I12: nobody but the key has anything below what is not there.
         let (_, above) = self.path().split_last().unwrap();
         let is_in_something = above.iter().all(|p| self.is_there(*p));
@@ -345,120 +345,12 @@ impl Case {
         belongs && is_in_something
     }
 
-    /// Whether the caller would be allowed if there was no deny rule.
-    fn granted(&self) -> bool {
-        self.caller == Caller::Key || self.has(When::Always) || self.has(When::True)
+    /// Q714 a: an account never adds a key to an account, whatever its role.
+    fn is_withheld(&self) -> bool {
+        matches!(self.caller, Caller::App(..)) && self.permission == WITHHELD
     }
 
-    /// Whether nothing is decided for want of an answer: with one, the caller could be allowed.
-    fn is_open(&self) -> bool {
-        match self.granted() {
-            false => self.has(When::Open),
-            true => self.refusing().is_empty() && self.is_denied(When::Open),
-        }
-    }
-
-    /// Whether a rule with this condition refuses the caller the permission, that aside.
-    fn is_denied(&self, when: When) -> bool {
-        self.rules.iter().any(|r| r.when == when && self.denies(r))
-    }
-
-    /// The rules that refuse the caller, by their places in the list: those without a condition, or
-    /// when there is none, those whose condition is true.
-    fn refusing(&self) -> Vec<usize> {
-        let when = match self.is_denied(When::Always) {
-            true => When::Always,
-            false => When::True,
-        };
-        let refuses = |n: &usize| self.rules[*n].when == when && self.denies(&self.rules[*n]);
-        (0..self.rules.len()).filter(refuses).collect()
-    }
-
-    /// Whether the caller has the permission by a grant with this condition, that aside.
-    fn has(&self, when: When) -> bool {
-        let is = |g: &Grant| g.when == when && self.counts(g);
-        self.belongs() && self.grants.iter().any(is)
-    }
-
-    /// The formulas to ask: of each grant with a condition that counts, unless one without does; and
-    /// when any counts, of each rule with one that would refuse, unless one without does.
-    fn asked(&self) -> Vec<String> {
-        if !WHENS.iter().any(|w| self.has(*w)) {
-            return Vec::new();
-        }
-        let grants = (100..).zip(&self.grants).filter(|(_, g)| self.counts(g));
-        let grants = grants.filter(|_| !self.has(When::Always));
-        let rules = (0..).zip(&self.rules).filter(|(_, r)| self.denies(r));
-        let rules = rules.filter(|_| !self.is_denied(When::Always));
-        let grants = grants.map(|(id, _): (u128, _)| format!("grant {id}"));
-        let rules = rules.map(|(n, _): (usize, _)| format!("rule {n}"));
-        grants.chain(rules).collect()
-    }
-
-    /// Whether nothing is decided for the caller, as a rule cannot be read: it could be about anyone
-    /// of the organization. One on an organization `acme` before this one is no better: there never was
-    /// one.
-    fn stops(&self) -> bool {
-        let is_damaged = |r: &Rule| r.denies == Denies::Unreadable || r.on == Acme && r.before;
-        self.belongs() && self.rules.iter().any(is_damaged)
-    }
-
-    /// Whether the caller is allowed.
-    fn expected(&self) -> bool {
-        self.granted() && !self.stops() && self.refusing().is_empty() && !self.is_open()
-    }
-
-    /// Whether this rule refuses the caller the permission (I15), its condition aside.
-    fn denies(&self, r: &Rule) -> bool {
-        let name = self.permission.name();
-        let denies = match r.denies {
-            Denies::Read => self.permission == READS[0],
-            // What deletes a rule is never denied.
-            Denies::Changes => {
-                !name.ends_with(".get")
-                    && !name.ends_with(".list")
-                    && name != "iam.denyRules.delete"
-            }
-            Denies::Unreadable => false,
-        };
-        // In doubt it is about the caller, and lets nobody through.
-        denies
-            && self.path().contains(&r.on)
-            && self.is_there(r.on)
-            && !r.before
-            && self.is_named(r.about, true)
-            && !r.except.is_some_and(|e| self.is_named(e, false))
-    }
-
-    /// Whether a rule's `whom` is the caller. `in_doubt`: whether who does not state their groups is
-    /// in one of their provider, and an account is the one of its uid and another owner.
-    fn is_named(&self, whom: Whom, in_doubt: bool) -> bool {
-        let is_account = matches!(self.caller, Caller::App(..));
-        match (whom, self.caller) {
-            // The key is the platform's: no customer's rule is about it.
-            (_, Caller::Key) => false,
-            (Whom::All, _) => true,
-            (Whom::Users, _) => !is_account,
-            (Whom::Accounts, _) => is_account,
-            (Whom::One(To::User(p, id)), Caller::Ann(home, _) | Caller::AnnSilent(home)) => {
-                id == "ann" && p == home.first_provider()
-            }
-            (Whom::One(To::Group(p, id)), Caller::Ann(home, in_staff)) => {
-                in_staff && id == "staff" && p == home.first_provider()
-            }
-            (Whom::One(To::Group(p, _)), Caller::AnnSilent(home)) => {
-                in_doubt && p == home.first_provider()
-            }
-            // Every `app` has the same uid here, which no two accounts have elsewhere: a rule whose
-            // owner is not the caller's is a doubt.
-            (Whom::One(To::Account(of, id)), Caller::App(owner, _)) => {
-                id == APP && (in_doubt || of == owner)
-            }
-            (Whom::One(_), _) => false,
-        }
-    }
-
-    /// Whether this grant gives the caller the permission, its condition aside.
+    /// Whether this grant gives the caller the permission.
     fn counts(&self, g: &Grant) -> bool {
         let holds = match g.gives {
             Gives::Predefined(role) => means(role, self.permission.name(), g.on == Platform),
@@ -775,7 +667,11 @@ struct Size {
     gives: &'static [Gives],
     to: &'static [To],
     callers: &'static [Caller],
+    /// What is asked in an organization, and on the platform.
+    asks: [&'static [Permission]; 2],
 }
+
+const READ_AND_WRITE: [&[Permission]; 2] = [&[READS[0], WRITES[0]], &[READS[1], WRITES[1]]];
 
 /// With one grant: every role, every form of one, everybody.
 const ONE: Size = Size {
@@ -831,6 +727,7 @@ const ONE: Size = Size {
         Caller::App(Db, false),
         Caller::App(Umbrella, false),
     ],
+    asks: READ_AND_WRITE,
 };
 
 /// With two grants: what can give, and each way of giving nothing that is not a matter of the node.
@@ -850,6 +747,7 @@ const TWO: Size = Size {
         To::Account(Acme, APP),
     ],
     callers: &[Caller::Ann(Acme, true), Caller::App(Acme, false)],
+    asks: READ_AND_WRITE,
 };
 
 impl Size {
@@ -895,13 +793,14 @@ impl Size {
     ) {
         let asked = case.asked;
         let on_platform = usize::from(asked == Platform);
-        let permissions = [READS[on_platform], WRITES[on_platform]];
+        let permissions = self.asks[on_platform];
         let catalogue = catalogue(asked, &[WRITES[on_platform]]);
         let node = asked.node();
-        let known = permissions.map(|p| {
+        let known = permissions.iter().map(|p| {
             let holds = |r: &&str| means(r, p.name(), asked == Platform);
             PREDEFINED.into_iter().filter(holds).collect::<Vec<_>>()
         });
+        let known: Vec<_> = known.collect();
         let callers: Vec<_> = self.callers.iter().map(|c| (*c, c.who())).collect();
         for (grants, rules) in sets {
             (case.grants, case.rules) = (grants, rules);
@@ -1010,9 +909,8 @@ fn near(asked: Place) -> Vec<States> {
 
 impl Case {
     /// Whether the answer is what it should be. An allow is by the key's rule for the key and by a grant
-    /// that counts for another. A refusal names the roles that would do, the same whatever is stored (I6);
-    /// or, to who a grant allows, the rules that refuse. Only a rule that cannot be read is an error, and then a condition
-    /// without an answer that could make the difference.
+    /// that counts for another. A refusal names the roles that would do, the same whatever is stored
+    /// (I6): none, where no role would.
     fn agrees(&self, got: &Result<Outcome, Undecided>, expected: bool, known: &[&str]) -> bool {
         match got {
             Ok(Outcome::Allow { by }) => {
@@ -1033,16 +931,8 @@ impl Case {
             }
             Ok(Outcome::Deny { held_by, rules }) => {
                 let told = held_by.iter().map(|r| r.as_str());
-                let refusing = self.refusing().into_iter();
-                let refusing: Vec<_> = refusing.map(|n| name(&format!("r{n}"))).collect();
-                !expected
-                    && !self.stops()
-                    && !self.is_open()
-                    && if self.granted() {
-                        held_by.is_empty() && *rules == refusing
-                    } else {
-                        rules.is_empty() && told.eq(known.iter().copied())
-                    }
+                let known = if self.is_withheld() { &[] } else { known };
+                !expected && told.eq(known.iter().copied())
             }
             // Nothing is frozen here.
             Ok(Outcome::Frozen) => false,
@@ -1061,6 +951,21 @@ fn every_question_with_one_grant() {
         ONE.ask_one(asked, &near(asked), &mut compared);
     }
     compared.end(3_169_114, 246_444);
+}
+
+/// Q714 a: what no account has, asked with one grant of every role to everybody. Allowed are the key,
+/// and who is `ann` with `admin`.
+#[test]
+fn no_account_has_what_is_withheld() {
+    let of = Size {
+        asks: [&[WITHHELD], &[WITHHELD]],
+        ..ONE
+    };
+    let mut compared = Compared::default();
+    for asked in PLACES {
+        of.ask_one(asked, &near(asked), &mut compared);
+    }
+    compared.end(1_584_557, 122_150);
 }
 
 #[test]
@@ -1458,7 +1363,7 @@ fn a_role_is_given_by_who_holds_all_of_it() {
         let one = one.map(|g| Case::new(asked, vec![g]));
         ask_giving(asked, ONE.callers, one, &mut compared);
     }
-    compared.end(134_862, 6_535);
+    compared.end(134_862, 6_531);
 }
 
 /// The same of what is held by two grants together, as `editor` and `auditor`: each has what the other
@@ -1482,7 +1387,7 @@ fn a_role_is_given_by_who_holds_all_of_it_by_two_grants() {
         let cases = twos(&grants).map(|g| Case::new(asked, g));
         ask_giving(asked, of.callers, cases, &mut compared);
     }
-    compared.end(75_000, 11_100);
+    compared.end(75_000, 10_610);
 }
 
 /// I10 with I15: what a rule refuses someone, they do not give to another.

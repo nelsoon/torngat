@@ -88,7 +88,7 @@ impl ReadIndexed for ThenWrites {
 
 impl Env {
     /// Has `write` made as [`ThenWrites`] says.
-    fn once_read(&mut self, write: Operation) {
+    pub(super) fn once_read(&mut self, write: Operation) {
         let source = Arc::new(ThenWrites(self.store.clone(), Mutex::new(Some(write))));
         self.st.seam = self.st.seam.clone().with_read_index(source);
     }

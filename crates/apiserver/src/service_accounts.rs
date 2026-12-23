@@ -84,7 +84,7 @@ impl AccountName {
 // (`crates/torngatd/tests/store_sides.rs`) reads them here, and takes one it cannot read for the
 // whole keyspace.
 
-fn accounts(org: &Name) -> Result<Prefix, ApiError> {
+pub(crate) fn accounts(org: &Name) -> Result<Prefix, ApiError> {
     Prefix::new("iam", ["orgs", org.as_str(), "serviceaccounts"])
         .map_err(|e| ApiError::Internal(e.to_string()))
 }

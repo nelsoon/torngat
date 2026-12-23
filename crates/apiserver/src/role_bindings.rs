@@ -3,9 +3,10 @@
 //! In the keyspace `iam`, `<the node's path>/bindings/<id>` ([`BindingRecord`]). One is never
 //! changed: it is made or removed, and that write puts the state key of its node again, as it is, on
 //! the condition that it is the one that was read with the node's bindings and its organization's
-//! identity providers and custom roles. So what a change was decided from (how many there are,
-//! whether one gives the same, whether an administrator is left) still holds when it is made; and
-//! whatever was let in on a binding that is gone is decided again ([`crate::auth::proof`]).
+//! identity providers, custom roles and service accounts. So what a change was decided from (how
+//! many there are, whether one gives the same, whether an administrator is left) still holds when it
+//! is made; and whatever was let in on a binding that is gone is decided again
+//! ([`crate::auth::proof`]).
 //!
 //! Nobody gives a role of which they lack a permission there ([`Authorized::giving`]). A binding
 //! that cannot be read gives nothing; it is listed, and removed by its id, as any other.
@@ -16,17 +17,17 @@ use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use tokio::sync::OwnedSemaphorePermit;
 use torngat_api::iam::{
-    CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE,
-    NotApplied, Origin, Policy, Principal as Grantee, RoleBinding, RoleBindingError,
-    RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
+    AccountOwner, AccountRef, CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN,
+    MAX_ROLE_BINDINGS_PER_NODE, NotApplied, Origin, Principal as Grantee, RoleBinding,
+    RoleBindingError, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
 };
 use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    BindingRecord, Catalogue, Format, NodeFacts, Permission, Principal, Provider, StoredBinding,
-    is_last_administrator, standing,
+    AccountRecord, BindingRecord, Catalogue, Format, NodeFacts, Permission, Principal, Provider,
+    StoredBinding, is_last_administrator, standing,
 };
 use torngat_store::{Condition, Key, Operation, Prefix, ReadSet, StoreError, Versioned};
 use uuid::Uuid;
@@ -37,10 +38,9 @@ use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query, store_key,
 };
-use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
-use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
-use crate::merge::Tagged;
-use crate::revision::etag;
+use crate::identity_providers::whole_record;
+use crate::load::{LOAD_WITHIN, NodeRead, custom_roles, decoded, given_on, node};
+use crate::service_accounts;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
 use crate::{ApiError, AppState};
@@ -76,6 +76,14 @@ struct ProviderRead {
     record: Option<IdentityProvider>,
 }
 
+/// A service account of the node's organization, as it was read.
+struct AccountRead {
+    name: String,
+    at: Condition,
+    /// `None`: its record cannot be read.
+    uid: Option<Uuid>,
+}
+
 /// The role bindings on a node, and what else a change of them is decided from.
 struct Given {
     of: Scope,
@@ -84,6 +92,10 @@ struct Given {
     at: u64,
     on: NodeFacts,
     providers: Vec<ProviderRead>,
+    /// The node's organization, as it owns accounts.
+    owner: AccountOwner,
+    /// Its own: no project's and none of the platform's is recorded yet (#558).
+    accounts: Vec<AccountRead>,
     /// The predefined roles and the organization's own.
     catalogue: Catalogue,
     /// For each of its own, by its name, that its record is as it was read.
@@ -101,19 +113,25 @@ impl Given {
     /// a removal alone.
     async fn read(st: &AppState, decided: &NodeRead, whole: bool) -> Result<Self, ApiError> {
         let of = decided.of.clone();
-        let (state, at) = still_there(st, decided).await?;
-        let root = match &of {
+        let (state, at) = state_of(st, decided).await?;
+        let org = match &of {
             Scope::Platform => return Err(ApiError::Internal("not of the platform".into())),
-            Scope::Organization { org } | Scope::Project { org, .. } => {
-                Scope::Organization { org: org.clone() }
-            }
+            Scope::Organization { org } | Scope::Project { org, .. } => org.clone(),
         };
+        let of_accounts = service_accounts::accounts(&org)?;
+        let owner = AccountOwner::Organization { org: org.clone() };
+        let root = Scope::Organization { org };
         let of_node = given_on(&of, "bindings")?;
         let of_roles = given_on(&root, "roles")?;
         let of_providers = given_on(&root, "providers")?;
-        let prefixes = vec![of_node.clone(), of_providers, of_roles.clone()];
-        let (mut rows, turn): (Vec<_>, _) = if whole {
-            (st.seam.read_prefixes(&prefixes).await?.0, None)
+        let prefixes = vec![
+            of_node.clone(),
+            of_providers,
+            of_roles.clone(),
+            of_accounts.clone(),
+        ];
+        let mut rows: Vec<_> = if whole {
+            st.seam.read_prefixes(&prefixes).await?.0
         } else {
             let set = ReadSet::new(Vec::new(), prefixes)?;
             let (turn, by) = st.loads.given(&of).await?;
@@ -129,6 +147,9 @@ impl Given {
         let roles: Vec<_> = rows
             .extract_if(.., |(key, _)| key.has_prefix(&of_roles))
             .collect();
+        let accounts: Vec<_> = rows
+            .extract_if(.., |(key, _)| key.has_prefix(&of_accounts))
+            .collect();
         let catalogue = Catalogue::predefined().with_stored(custom_roles(&root, &roles));
         let catalogue = catalogue.map_err(|e| unreadable(&path(&root), e))?;
         let as_read = |key, revision| Condition::Revision { key, revision };
@@ -136,6 +157,14 @@ impl Given {
             name: last_segment(&key).to_owned(),
             record: whole_record(&root, last_segment(&key), &v.value),
             at: as_read(key, v.revision),
+        };
+        let account = |(key, v): (Key, Versioned)| {
+            let name = last_segment(&key).to_owned();
+            AccountRead {
+                uid: AccountRecord::decode(&owner, &name, &v.value).map(|a| a.uid),
+                name,
+                at: as_read(key, v.revision),
+            }
         };
         let role = |(key, v): (Key, Versioned)| {
             let name = last_segment(&key).to_owned();
@@ -155,6 +184,8 @@ impl Given {
                 tags: None,
             },
             providers: rows.into_iter().map(provider).collect(),
+            accounts: accounts.into_iter().map(account).collect(),
+            owner,
             catalogue,
             roles: roles.into_iter().map(role).collect(),
             _turn: turn,
@@ -177,10 +208,24 @@ impl Given {
         .collect()
     }
 
+    /// The account `a`, where it is one of the organization's own that is recorded.
+    fn account(&self, a: &AccountRef) -> Option<&AccountRead> {
+        let is_it = |read: &&AccountRead| a.owner == self.owner && read.name == a.account.as_str();
+        self.accounts.iter().find(is_it)
+    }
+
     /// Whether `stored` gives its role now, and why not. Not said while it could be of a provider
-    /// whose record cannot be read.
+    /// or an account whose record cannot be read. An account that is disabled keeps its roles.
     fn status(&self, stored: &StoredBinding) -> RoleBindingStatus {
-        let reason = standing(&self.catalogue, &self.on, &self.providers(), stored);
+        let mut reason = standing(&self.catalogue, &self.on, &self.providers(), stored);
+        let to = stored.binding.as_ref().map(|b| &b.principal);
+        if let (None, Some(Grantee::ServiceAccount(a))) = (reason, to) {
+            match self.account(a) {
+                Some(AccountRead { uid: None, .. }) => return RoleBindingStatus::default(),
+                Some(read) if read.uid == a.account_uid => {}
+                _ => reason = Some(NotApplied::AccountGone),
+            }
+        }
         let unread = || self.providers.iter().any(|p| p.record.is_none());
         if reason == Some(NotApplied::ProviderGone) && unread() {
             return RoleBindingStatus::default();
@@ -266,20 +311,27 @@ impl Given {
         Ok((Some(custom.uid), Some(read)))
     }
 
-    fn all(&self) -> impl Iterator<Item = RoleBinding> {
-        self.on.bindings.iter().map(|b| self.shown(b))
-    }
-
-    /// Whom a request gives a role to, as it is stored: with the uid of the provider there is now
-    /// of that name, and the condition that its record is still the same. One that is disabled is
-    /// refused: nothing new comes to depend on it, so that it can be deleted.
+    /// Whom a request gives a role to, as it is stored: with the uid of the provider or the account
+    /// there is now of that name, and the condition that its record is still the same. A provider
+    /// that is disabled is refused: nothing new comes to depend on it, so that it can be deleted. An
+    /// account that is disabled can be given its roles before it is used.
     fn grantee(&self, asked: &Grantee) -> Result<(Grantee, Condition), ApiError> {
         let who = match asked {
             Grantee::User(who) | Grantee::Group(who) => who,
-            // No route makes one yet (#558).
             Grantee::ServiceAccount(a) => {
                 let name = a.owner.full_name(&a.account);
-                return Err(invalid(format!("there is no service account {name}")));
+                let Some(found) = self.account(a) else {
+                    return Err(invalid(format!("there is no service account {name}")));
+                };
+                let Some(uid) = found.uid else {
+                    let why = format!("service account {name} has a record that cannot be read");
+                    return Err(ApiError::FailedPrecondition(why));
+                };
+                let who = AccountRef {
+                    account_uid: Some(uid),
+                    ..a.clone()
+                };
+                return Ok((Grantee::ServiceAccount(who), found.at.clone()));
             }
         };
         let name = &who.provider;
@@ -758,7 +810,7 @@ async fn create_in(
         let given = Given::read(st, on, false).await?;
         resolved(&on.of, Some(given.state))?;
         let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;
-        let (principal, provider) = given.grantee(&spec.principal)?;
+        let (principal, there) = given.grantee(&spec.principal)?;
         let record = BindingRecord {
             v: Format,
             uid,
@@ -796,7 +848,7 @@ async fn create_in(
             ))
         })?;
         let absent = Condition::Absent { key: key.clone() };
-        let conditions = [absent, provider].into_iter().chain(role).collect();
+        let conditions = [absent, there].into_iter().chain(role).collect();
         let put = Operation::Put {
             key: key.clone(),
             value,

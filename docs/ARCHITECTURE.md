@@ -815,7 +815,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
-  binding (`api/src/iam.rs`; people say *grant*) gives one role to one user or group on one node,
+  binding (`api/src/iam.rs`; people say *grant*) gives one role to one user, group or service account on one node,
   and reaches everything below that node. As stored (`iam/<the node's path>/bindings/<id>`, `BindingRecord` in
   `crates/iam/src/grant.rs`) it has a format of its own, version 1, at most 1,536 bytes beside its condition, which has
   its own 8 KiB, so that the most there can be for one decision fit in one read; the types of the request and the answer are apart from it. `decide` is given the catalogue, the facts the gate read
@@ -824,8 +824,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   roles would have, for the caller; or that it cannot decide, which is never an allow. A stored
   binding that is damaged, or names a role not known, gives nothing and is passed over (`damaged`
   names it for the log), as a binding only ever gives. The order is
-  fixed: what refuses everyone, the organization's deny rules, the credential's own ceiling (the
-  first and the third empty for now), the administrator's key, grants, else refused. `may_give` says whether someone holds all of a role they want to
+  fixed: deny rules (none yet), the credential's own ceiling, the administrator's
+  key, grants, else refused. The ceiling has one rule: `WITHHELD_FROM_ACCOUNTS`, what no service account
+  has whatever its role, `iam.serviceAccountKeys.create` alone. So an account that is `admin` adds no key, and gives
+  `admin` to nobody, as it does not hold all of it. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
 
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
@@ -852,12 +854,14 @@ Only the API writes a type's record; the controller's passes read it, whether it
   The **role bindings of an organization and of a project** (`crates/apiserver/src/role_bindings.rs`) are
   created, listed, read and deleted at `/v1/orgs/{org}/roleBindings` and
   `/v1/orgs/{org}/projects/{project}/roleBindings`; the platform's have no route yet. None is changed. A create
-  names the identity provider, and the server sets its uid. It asks two things of its caller, in one
-  decision: `iam.roleBindings.create`, and that they hold every permission of the role there
-  (`Authorized::giving`). Each write is made on the revision of the node's state key, read before the
-  node's role bindings and the organization's providers, and puts that key again; a create also on the provider's
-  revision. So the bound of 256, the refusal of a second one that gives the same, and that of removing the
-  last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
+  names the identity provider, or the service account with its owner, and the server sets its uid. It
+  asks two things of its caller, in one decision: `iam.roleBindings.create`, and that they hold every
+  permission of the role there (`Authorized::giving`). Each write is made on the revision of the node's state key, read before the
+  node's role bindings and the organization's providers and accounts, and puts that key again; a create also
+  on the revision of the provider or the account. An account is the organization's own (a project's cannot be
+  recorded yet), and can be disabled; the role binding of one that was deleted stays, with the reason
+  `account_gone`, until it is removed. So the bound of 256, the refusal of a second one that gives the
+  same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
   `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
@@ -896,8 +900,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   An organization's **service accounts** (`crates/apiserver/src/service_accounts.rs`, #558) are made, listed, read,
   disabled and deleted at `/v1/orgs/{org}/serviceAccounts`, and their keys added and removed under
-  `.../{account}/keys`. **A recorded key opens nothing yet**: the gate does not look for one, and no role can be
-  given to an account. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
+  `.../{account}/keys`. **A recorded key opens nothing yet**: the gate does not look for one. An account can be given
+  roles before that. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
   with its version (`crates/iam/src/account.rs`): the account (`orgs/<org>/serviceaccounts/<name>`), each key under
   its fingerprint (`orgs/<org>/accountkeys/<fingerprint>`, its 64 hex digits in two halves:
   whose it is, by the uid of the account and of the organization (`organization_uid`), its end, and whether the

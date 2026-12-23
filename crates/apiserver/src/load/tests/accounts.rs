@@ -10,9 +10,9 @@ use torngat_iam::{AccountKeyCount, AccountKeyRecord, AccountRecord, Format};
 use torngat_pki::admin::AdminFingerprint;
 
 use tokio::sync::oneshot;
+use torngat_store::Operation;
 
-use super::freeze::LEVELS;
-use super::grants::parsed;
+use super::grants::{ACME, WEB, parsed};
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
@@ -767,6 +767,192 @@ async fn a_late_key_delete_removes_no_new_key_of_the_name() {
     e.keys_follow_their_accounts().await;
     e.done("DELETE", &format!("{uri}/keys/ci"), json!({})).await;
     assert_eq!(e.count().await, Some(0));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A request that gives `role` to the account `name` of `owner`.
+fn give_to(role: &str, owner: Value, name: &str) -> Value {
+    let to = json!({"kind": "service_account", "owner": owner, "account": name});
+    json!({"spec": {"role": role, "principal": to}})
+}
+
+fn acme_s(role: &str, name: &str) -> Value {
+    give_to(role, json!({"kind": "organization", "org": "acme"}), name)
+}
+
+/// S-R7: a role is given to an account of the organization, on it and on its project, a disabled one
+/// too, by who holds the role; the server sets the account's uid. The same is given once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_is_given_to_an_account_with_its_uid() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ada").await;
+    e.grant(&org(), "editor", "eddy").await;
+    for (name, off) in [("app", false), ("later", true)] {
+        let uri = format!("{ALL}?service_account_id={name}");
+        let account = e.done("POST", &uri, is_disabled(off)).await;
+        for uri in [ACME, WEB] {
+            for role in ["viewer", "admin"] {
+                let give = acme_s(role, name);
+                let (status, _, v) = e.call(e.user("eddy"), "POST", uri, give.clone()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+                let (status, _, v) = e.call(e.user("ada"), "POST", uri, give.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{v}");
+                let made = parsed(&v);
+                let to = &made["spec"]["principal"];
+                assert_eq!(to["account_uid"], account["metadata"]["uid"], "{made}");
+                assert_eq!(made["status"], json!({"applies": true}));
+                let id = made["metadata"]["uid"].as_str().unwrap();
+                let one = e.done("GET", &format!("{uri}/{id}"), json!({})).await;
+                assert_eq!(one, made);
+                let again = ("POST", uri, give);
+                let said = e
+                    .refused(again, StatusCode::CONFLICT, "ALREADY_EXISTS")
+                    .await;
+                assert!(
+                    said.contains(&format!("orgs/acme/serviceAccounts/{name}")),
+                    "{said}"
+                );
+            }
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// S-R22: no role is given to another organization's account, to the platform's, to one of another
+/// project, to one that is not there or whose record cannot be read, nor with a uid that the client
+/// says. Nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_role_is_given_to_an_account_that_is_not_there() {
+    let e = Env::new().await;
+    let app = e.new_account("app").await;
+    e.put("iam/orgs/acme/serviceaccounts/bad", json!({"v": 2}))
+        .await;
+    let project = |p: &str| json!({"kind": "project", "org": "acme", "project": p});
+    let mut with_uid = acme_s("viewer", "app");
+    with_uid["spec"]["principal"]["account_uid"] = app["metadata"]["uid"].clone();
+    let umbrella = json!({"kind": "organization", "org": "umbrella"});
+    for uri in [ACME, WEB] {
+        for (give, status, why) in [
+            (
+                give_to("viewer", umbrella.clone(), "app"),
+                "INVALID_ARGUMENT",
+                "organization",
+            ),
+            (
+                give_to("viewer", json!({"kind": "platform"}), "app"),
+                "INVALID_ARGUMENT",
+                "organization",
+            ),
+            (
+                give_to("viewer", project("dev"), "app"),
+                "INVALID_ARGUMENT",
+                "project",
+            ),
+            // Its own project's `app` is not the organization's.
+            (
+                give_to("viewer", project("web"), "app"),
+                "INVALID_ARGUMENT",
+                "project",
+            ),
+            (
+                acme_s("viewer", "none"),
+                "INVALID_ARGUMENT",
+                "no service account orgs/acme/serviceAccounts/none",
+            ),
+            (
+                acme_s("viewer", "bad"),
+                "FAILED_PRECONDITION",
+                "cannot be read",
+            ),
+            (with_uid.clone(), "INVALID_ARGUMENT", "set by the server"),
+        ] {
+            let said = e
+                .refused(("POST", uri, give), StatusCode::BAD_REQUEST, status)
+                .await;
+            assert!(said.contains(why), "{uri}: {said}");
+        }
+    }
+    assert!(e.ids(&org()).await.is_empty() && e.ids(&web()).await.is_empty());
+    e.store.shutdown().await.unwrap();
+}
+
+/// S-R7: an account deleted, or made again under its name, while it is given a role: no role
+/// binding ever has the uid of the one that is gone. On a project too, whose state key neither moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_is_not_given_to_an_account_deleted_meanwhile() {
+    let stored = "iam/orgs/acme/serviceaccounts/app";
+    for (on, uri) in [(org(), ACME), (web(), WEB)] {
+        for again in [true, false] {
+            let mut e = Env::new().await;
+            e.new_account("app").await;
+            let mut other = e.accounts().await.remove("app").unwrap();
+            other.uid = Uuid::from_u128(77);
+            e.once_read(if again {
+                Operation::Put {
+                    key: at(stored),
+                    value: serde_json::to_vec(&other).unwrap(),
+                }
+            } else {
+                Operation::Delete { key: at(stored) }
+            });
+            let give = acme_s("viewer", "app");
+            if again {
+                let made = e.done("POST", uri, give).await;
+                assert_eq!(made["spec"]["principal"]["account_uid"], json!(other.uid));
+            } else {
+                let bad = StatusCode::BAD_REQUEST;
+                let said = e
+                    .refused(("POST", uri, give), bad, "INVALID_ARGUMENT")
+                    .await;
+                assert!(said.contains("no service account"), "{said}");
+                assert!(e.ids(&on).await.is_empty());
+            }
+            e.store.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// S-R7: the role binding of an account that was deleted says so, also once another has its name,
+/// which can be given the role. While the account's record cannot be read, neither is said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_account_s_role_binding_says_that_it_is_gone() {
+    let e = Env::new().await;
+    let account = format!("{ALL}/app");
+    e.new_account("app").await;
+    let made = e.done("POST", WEB, acme_s("viewer", "app")).await;
+    let one = format!("{WEB}/{}", made["metadata"]["uid"].as_str().unwrap());
+    let status = async || e.done("GET", &one, json!({})).await["status"].clone();
+    e.done("PATCH", &account, is_disabled(true)).await;
+    assert_eq!(status().await, json!({"applies": true}), "disabled");
+    let gone = json!({"applies": false, "reason": "account_gone"});
+    e.done("DELETE", &account, json!({})).await;
+    assert_eq!(status().await, gone);
+    e.new_account("app").await;
+    assert_eq!(status().await, gone, "made again");
+    let second = e.done("POST", WEB, acme_s("viewer", "app")).await;
+    assert_eq!(second["status"], json!({"applies": true}));
+    e.put("iam/orgs/acme/serviceaccounts/app", json!({"v": 2}))
+        .await;
+    assert_eq!(status().await, json!({}), "unreadable");
+    e.done("DELETE", &one, json!({})).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// With as many accounts as an organization can have, its role bindings are still read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_bindings_are_read_beside_the_most_accounts() {
+    let e = Env::new().await;
+    e.new_account("app").await;
+    let mut account = e.accounts().await.remove("app").unwrap();
+    for n in 1..MAX_ACCOUNTS_PER_ORGANIZATION {
+        account.name = Name::new(format!("a{n}")).unwrap();
+        let key = format!("iam/orgs/acme/serviceaccounts/{}", account.name);
+        e.put_raw(&key, serde_json::to_vec(&account).unwrap()).await;
+    }
+    assert_eq!(e.accounts().await.len(), MAX_ACCOUNTS_PER_ORGANIZATION);
+    e.done("POST", WEB, acme_s("viewer", "a255")).await;
+    let all = e.done("GET", WEB, json!({})).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 1);
     e.store.shutdown().await.unwrap();
 }
 
