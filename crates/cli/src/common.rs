@@ -137,7 +137,7 @@ impl Kind {
 
 /// A `PATCH` body from an object that was read: its etag, and its spec after `change`. The spec
 /// stays a plain value, so that fields this client does not know are sent back unchanged.
-fn update_body(obj: &Value, change: impl FnOnce(&mut Value)) -> Result<Value, String> {
+pub(crate) fn update_body(obj: &Value, change: impl FnOnce(&mut Value)) -> Result<Value, String> {
     let etag = obj
         .pointer("/metadata/etag")
         .and_then(Value::as_str)
