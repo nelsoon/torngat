@@ -1,0 +1,259 @@
+use serde_json::json;
+use torngat_api::compute::InstanceSpec;
+use torngat_api::identity::IdentityProviderSpec;
+use torngat_api::image::ImageSpec;
+use torngat_api::network::{HostNetworkSpec, NetworkSpec, ProviderNetworkSpec};
+use torngat_api::node::NodeSpec;
+use torngat_api::storage::{StoragePoolSpec, VolumeSpec, VolumeTypeSpec};
+use torngat_api::tenancy::{OrganizationSpec, ProjectSpec};
+
+use super::*;
+
+/// The spec `stored` after `patch`, as JSON; `None`: refused, always with the fixed message.
+fn patched<S: Serialize + DeserializeOwned>(stored: &Value, patch: &Value) -> Option<Value> {
+    let stored: S = serde_json::from_value(stored.clone()).unwrap();
+    let update: Update<S> = serde_json::from_value(json!({ "spec": patch })).unwrap();
+    match update.spec_on(&stored) {
+        Ok(spec) => Some(serde_json::to_value(spec.unwrap()).unwrap()),
+        Err(e) => {
+            let fixed = ApiError::InvalidArgument(UNREADABLE_BODY.into());
+            assert_eq!(e.to_string(), fixed.to_string());
+            None
+        }
+    }
+}
+
+type Patched = fn(&Value, &Value) -> Option<Value>;
+
+/// Every kind that a client changes, with a spec that has an object or a list where it can.
+fn kinds() -> Vec<(&'static str, Patched, Value)> {
+    let disk = json!({"volume_type": "fast", "size_gib": 10, "image": {"name": "debian"}});
+    let pool = json!({"scope": "external", "cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
+        "first": "203.0.113.10", "last": "203.0.113.20"});
+    vec![
+        (
+            "instance",
+            patched::<InstanceSpec>,
+            json!({"vcpus": 2, "memory_mib": 64, "boot_disk": disk, "user_data": "x",
+                "disks": [{"volume": "a"}], "interfaces": [{"network": "lan"}]}),
+        ),
+        (
+            "volume",
+            patched::<VolumeSpec>,
+            json!({"volume_type": "fast", "size_gib": 1}),
+        ),
+        (
+            "volume type",
+            patched::<VolumeTypeSpec>,
+            json!({"pools": ["a"]}),
+        ),
+        (
+            "storage pool",
+            patched::<StoragePoolSpec>,
+            json!({"node": "n1", "driver": "lvm", "source": "data"}),
+        ),
+        (
+            "image",
+            patched::<ImageSpec>,
+            json!({"volume_type": "fast",
+                "source": {"url": "https://h/x", "checksum": {"sha256": "ab"}}}),
+        ),
+        (
+            "network",
+            patched::<NetworkSpec>,
+            json!({"private": {"cidr": "10.0.0.0/24"}}),
+        ),
+        (
+            "host network",
+            patched::<HostNetworkSpec>,
+            json!({"node": "n1", "uplink": "eno1", "vlan": 5, "roles": ["provider"],
+                "physnet": "p"}),
+        ),
+        (
+            "provider network",
+            patched::<ProviderNetworkSpec>,
+            json!({"physnet": "p", "pool": pool}),
+        ),
+        (
+            "node",
+            patched::<NodeSpec>,
+            json!({"roles": ["compute"], "role_placement": {"compute": "ineligible"}}),
+        ),
+        (
+            "identity provider",
+            patched::<IdentityProviderSpec>,
+            json!({"issuer": "https://idp.example", "audiences": ["torngat"]}),
+        ),
+        (
+            "organization",
+            patched::<OrganizationSpec>,
+            json!({"display_name": "Acme"}),
+        ),
+        (
+            "project",
+            patched::<ProjectSpec>,
+            json!({"display_name": "Web"}),
+        ),
+    ]
+}
+
+/// For every object in `value`, a patch that adds `field` to that one.
+fn with_field_in_each(value: &Value, field: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    match value {
+        Value::Object(fields) => {
+            out.push(json!({ "unheard_of": field }));
+            for (key, inner) in fields {
+                let inner = with_field_in_each(inner, field);
+                out.extend(inner.into_iter().map(|patch| json!({ key: patch })));
+            }
+        }
+        // A list is sent whole.
+        Value::Array(items) => {
+            for i in (0..items.len()).filter(|i| items[*i].is_object()) {
+                let mut items = items.clone();
+                items[i]["unheard_of"] = field.clone();
+                out.push(items.into());
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A field that the type does not have is refused at every depth, whatever its value, `null` too;
+/// the same spec without it changes nothing.
+#[test]
+fn a_patch_with_an_unknown_nested_field_is_refused() {
+    let mut most = 0;
+    for (kind, patched, stored) in kinds() {
+        let whole = patched(&stored, &json!({})).unwrap();
+        assert_eq!(patched(&stored, &whole).as_ref(), Some(&whole), "{kind}");
+        for field in [json!(1), json!(null), json!({"a": [null]})] {
+            let patches = with_field_in_each(&whole, &field);
+            most = most.max(patches.len());
+            for patch in patches {
+                assert_eq!(patched(&stored, &patch), None, "{kind}: {patch}");
+            }
+        }
+    }
+    assert!(most >= 5, "{most}: the instance has five objects");
+}
+
+/// `null` clears each field that can be without a value, and only those.
+#[test]
+fn a_null_clears_an_optional_field_or_is_refused() {
+    let optional = [
+        ("instance", "boot_disk"),
+        ("instance", "user_data"),
+        ("host network", "vlan"),
+        ("host network", "physnet"),
+    ];
+    let mut seen = 0;
+    for (kind, patched, stored) in kinds() {
+        let whole = patched(&stored, &json!({})).unwrap();
+        for (field, value) in whole.as_object().unwrap() {
+            let after = patched(&stored, &json!({ field: null }));
+            if optional.contains(&(kind, field.as_str())) {
+                let after = after.unwrap();
+                assert!(
+                    after.get(field).is_none_or(Value::is_null),
+                    "{kind}: {after}"
+                );
+                seen += 1;
+            } else if value.is_null() {
+                // Without a value already.
+                assert_eq!(after.as_ref(), Some(&whole), "{kind}: {field}");
+            } else {
+                assert_eq!(after, None, "{kind}: {field}");
+            }
+        }
+    }
+    assert_eq!(seen, optional.len());
+}
+
+/// Objects are merged field by field, lists replaced whole, and nothing else changes.
+#[test]
+fn a_patch_changes_what_it_names() {
+    let (_, patched, stored) = kinds().swap_remove(0);
+    let mut want = patched(&stored, &json!({})).unwrap();
+    let patch = json!({"power_state": "stopped", "boot_disk": {"size_gib": 20},
+        "disks": [{"volume": "b"}, {"volume": "c"}]});
+    let after = patched(&stored, &patch).unwrap();
+    want["power_state"] = json!("stopped");
+    want["boot_disk"]["size_gib"] = json!(20);
+    assert_eq!(after["disks"].as_array().unwrap().len(), 2);
+    assert_eq!(after["disks"][1]["volume"], "c");
+    want["disks"] = after["disks"].clone();
+    assert_eq!(after, want);
+}
+
+/// A list where a structure is wanted, a choice that is two, a value of the wrong type.
+#[test]
+fn a_patch_of_another_form_is_refused() {
+    let network = json!({"private": {"cidr": "10.0.0.0/24"}});
+    for patch in [
+        json!({"provider": {"network": "public"}}),
+        json!({"private": null}),
+        json!({"private": ["10.0.0.0/24"]}),
+        json!(null),
+    ] {
+        assert_eq!(patched::<NetworkSpec>(&network, &patch), None, "{patch}");
+    }
+    let volume = json!({"volume_type": "fast", "size_gib": 1});
+    for patch in [
+        json!(["fast", 1]),
+        json!({"size_gib": "2"}),
+        json!({"size_gib": -1}),
+        json!("x"),
+        json!(null),
+    ] {
+        assert_eq!(patched::<VolumeSpec>(&volume, &patch), None, "{patch}");
+    }
+}
+
+/// Labels by key: one sent is set, `null` takes it away, there or not; `null` for all of them.
+#[test]
+fn labels_are_merged_by_key() {
+    let before = json!({"a": "1", "b.c/d": "2"});
+    for (sent, asked, want) in [
+        (json!({}), false, before.clone()),
+        (json!({"labels": {}}), true, before.clone()),
+        (
+            json!({"labels": {"a": "3", "e": "4"}}),
+            true,
+            json!({"a": "3", "b.c/d": "2", "e": "4"}),
+        ),
+        (
+            json!({"labels": {"b.c/d": null, "e": null}}),
+            true,
+            json!({"a": "1"}),
+        ),
+        (json!({"labels": null}), true, json!({})),
+    ] {
+        let update: Update<VolumeSpec> = serde_json::from_value(sent.clone()).unwrap();
+        let mut labels = serde_json::from_value(before.clone()).unwrap();
+        assert_eq!(update.relabel(&mut labels), asked, "{sent}");
+        assert_eq!(json!(labels), want, "{sent}");
+    }
+    for bad in [json!({"labels": {"a": 1}}), json!({"labels": ["a"]})] {
+        assert!(serde_json::from_value::<Update<VolumeSpec>>(bad).is_err());
+    }
+}
+
+/// What the platform sets is refused, `null` too, and said so; another field at the top is not the
+/// body of a change.
+#[test]
+fn a_patch_of_server_set_fields_is_refused() {
+    let read = |field: &str, v: Value| {
+        serde_json::from_value::<Update<VolumeSpec>>(json!({"labels": {}, field: v}))
+    };
+    for field in ["metadata", "status", "uid"] {
+        for v in [json!(null), json!({"labels": {}}), json!("x")] {
+            let said = read(field, v).unwrap().check().unwrap_err().to_string();
+            assert!(said.contains("set by the platform"), "{said}");
+        }
+    }
+    assert!(read("etag", json!(null)).unwrap().check().is_ok());
+    assert!(read("label", json!({})).is_err());
+}

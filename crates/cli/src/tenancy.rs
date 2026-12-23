@@ -26,8 +26,9 @@ pub(crate) struct Texts {
 }
 
 impl Texts {
-    /// Sets in `spec` the texts that were given.
-    fn set(&self, spec: &mut Value) {
+    /// A spec of the texts that were given.
+    fn spec(&self) -> Value {
+        let mut spec = json!({});
         for (field, text) in [
             ("display_name", &self.display_name),
             ("description", &self.description),
@@ -36,19 +37,18 @@ impl Texts {
                 spec[field] = json!(text);
             }
         }
+        spec
     }
 
     fn create_body(&self) -> Vec<u8> {
-        let mut spec = json!({});
-        self.set(&mut spec);
-        json!({"spec": spec}).to_string().into_bytes()
+        json!({"spec": self.spec()}).to_string().into_bytes()
     }
 
     async fn update(&self, c: &Client, path: &str) -> Result<(), String> {
         if self.display_name.is_none() && self.description.is_none() {
             return Err("give --display-name or --description, or both".into());
         }
-        patch_spec(c, path, |spec| self.set(spec)).await
+        patch_spec(c, path, self.spec()).await.map(drop)
     }
 }
 

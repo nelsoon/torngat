@@ -186,13 +186,10 @@ torngat node set-roles n2 controller,compute   # replaces the roles it had
 torngat node set-roles n2 none                 # no role
 ```
 
-`set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": ["compute"], "host_version":
-"2026.2.0"}}` (the same update as for other objects: send back the whole spec and its etag). A node with no
-[target host version](#target-host-version) takes a body with the roles only. A node that has one **refuses** a body
-that leaves `host_version` out (it does not clear it): send the version back with the roles, which is what `set-roles`
-does. An unknown role name is refused, and the `profile` of the node's spec cannot be changed with this call; the
-only other fields it takes are the [target host version](#target-host-version) and the node's
-[placement](#stop-placing-work-on-a-node-or-on-compute). The same call takes the node's [labels](#labels).
+`set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"spec": {"roles": ["compute"]}}`: the list is all the roles the
+node is to have, and what the body does not name stays (the [target host version](#target-host-version), the
+[placement](#stop-placing-work-on-a-node-or-on-compute), the [labels](#labels), which the same call can change). An
+unknown role name is refused, and the `profile` of the node's spec cannot be changed.
 
 Removing a role means the node stops doing that role's work. Taking `compute` away is never refused for the
 instances on the node: it opens a [removal of compute](#take-compute-away-from-a-node), which stops none of them.
@@ -291,7 +288,8 @@ torngat node set-labels n2 rack=r12 zone=a   # replaces its labels
 torngat node set-labels n2 none              # removes them all
 ```
 
-`set-labels` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "labels": {"rack": "r12"}}`. A node being
+In the API, `PATCH /v1/platform/nodes/{node}` with `{"labels": {"rack": "r12", "zone": null}}` sets one label and removes
+another; those it does not name stay. `set-labels` reads the node and removes each label you do not give. A node being
 removed takes no change. What a node reports never changes its labels.
 
 ### Stop placing work on a node or on compute
@@ -336,16 +334,13 @@ registration in advance carries no placement.
 a node closed across role changes, close the node, not the role: role changes never change the node's placement.
 
 **Through the API.** The placement is part of the node's spec:
-`{"etag": ..., "spec": {"roles": ["compute"], "placement": "ineligible", "role_placement": {"compute": "ineligible"}}}`.
-`eligible` is the field left out, and both ways work: `"placement": "eligible"` is the same as no `placement`, and
-`{"compute": "eligible"}` or an empty `{}` in `role_placement` the same as no entry. The node is returned and stored
-without them.
+`{"etag": ..., "spec": {"placement": "ineligible", "role_placement": {"compute": "ineligible"}}}`. To open it again send
+`"placement": "eligible"`, and `"role_placement": {"compute": "eligible"}` (`null` is refused). An `eligible` one is
+returned and stored without the field.
 
-- A change of either needs the node's **etag**. A body without one that leaves the fields out would reopen the node,
-  so it is refused while the node or its `compute` is `ineligible` (`this body leaves out or changes the node's
-  placement (or its compute's), which would reopen or close it: send the spec back as read, or send the etag`).
-  Read the node and send its spec back whole, which is what `set-roles`, `set-labels` and `set-host-version` do:
-  they keep the placement. A status report of the node between your read and your write
+- A change of either needs the node's **etag**: without one it is refused (`this body changes the node's placement (or
+  its compute's), which would reopen or close it: leave it out, or send the etag`). A body that leaves the fields out
+  changes neither. A status report of the node between your read and your write
   changes the etag (`409`): read again. The `eligible` and `ineligible` commands do that by themselves.
 - A body that takes `compute` away may carry its stored placement (it is dropped) or leave it out; one that carries
   another value for it is refused. Taking `compute` away needs no etag, as before.
@@ -1394,10 +1389,9 @@ torngat node set-host-version n2 none       # no target
 torngat node list                           # TARGET, beside OS (the version the node reports running)
 ```
 
-`set-host-version` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": [...], "host_version":
-"2026.2.0"}}`, the same call as `set-roles`: send back the whole spec and its etag. Leaving `host_version` out while the node has a target is refused
-(`INVALID_ARGUMENT`); to clear the target send `"host_version": ""` (`set-host-version <node> none` does), with the
-etag. `"host_version": null` is refused as an unknown field. Changing the target (setting, replacing or clearing it) needs the etag you read with the node: a request without
+`set-host-version` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"host_version": "2026.2.0"}}`, the
+same call as `set-roles`. A body that leaves `host_version` out keeps the target; to clear it send
+`"host_version": null` (`set-host-version <node> none` does; `""` clears it too), with the etag. Changing the target (setting, replacing or clearing it) needs the etag you read with the node: a request without
 one is refused (`FAILED_PRECONDITION`), and one with an old etag fails with a conflict (409), so that a setting someone
 else made in between is not overwritten; read the node again and retry. A version that is not `year.release.revision` (a four-digit year, the release from 1, the revision from 0, no
 leading zeros) is refused, and so is any change to a node that is being removed. Only an administrator sets it: a node

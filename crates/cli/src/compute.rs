@@ -194,7 +194,9 @@ pub(crate) async fn power(
     state: &'static str,
 ) -> Result<(), String> {
     let path = INSTANCE.item_path(cli.project.as_deref(), name)?;
-    patch_spec(c, &path, |spec| spec["power_state"] = json!(state)).await
+    patch_spec(c, &path, json!({"power_state": state}))
+        .await
+        .map(drop)
 }
 
 #[cfg(test)]

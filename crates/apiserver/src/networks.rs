@@ -11,10 +11,11 @@ use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
-use crate::crud::{Input, Kind, Params, Update, any, invalid};
+use crate::crud::{Input, Kind, Params, any, invalid};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query,
 };
+use crate::merge::Update;
 use crate::{ApiError, AppState};
 
 type Body<T> = Result<Json<T>, JsonRejection>;

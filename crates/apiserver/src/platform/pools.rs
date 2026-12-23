@@ -8,8 +8,9 @@ use torngat_api::storage::{StoragePool, StoragePoolSpec, StoragePoolStatus, Volu
 use uuid::Uuid;
 
 use crate::auth::Authorized;
-use crate::crud::{Input, Kind, Params, Update, any};
+use crate::crud::{Input, Kind, Params, any};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, decode, name, query};
+use crate::merge::Update;
 use crate::storage::{TYPES, VOLUMES};
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};

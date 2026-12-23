@@ -1,0 +1,242 @@
+//! The body of a `PATCH`: a JSON merge patch (RFC 7396) of an object's `labels` and `spec`, with the
+//! `etag` it is conditioned on.
+//!
+//! What is sent changes, the rest stays. An object is merged field by field, a list replaced whole.
+//! `null` clears a field that can be without a value, and is refused on any other. A field that the
+//! stored type does not have is refused at every depth, by the decoding itself ([`Known`]): there is
+//! no list of fields to keep in step.
+//!
+//! [`crate::crud::update_object`] applies it, for every kind, to the object as read for that write.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+use serde::de::value::{MapAccessDeserializer, MapDeserializer, SeqDeserializer};
+use serde::de::{DeserializeOwned, Error as _, IgnoredAny, IntoDeserializer, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use torngat_api::Etag;
+
+use crate::ApiError;
+use crate::handlers::UNREADABLE_BODY;
+
+/// A change of an object whose spec is `S`. `etag`, if given, must match (AIP-154).
+#[derive(Debug, Deserialize)]
+#[serde(from = "Sent", bound = "")]
+pub struct Update<S> {
+    sent: Sent,
+    tidy: fn(&mut S),
+}
+
+/// The body as sent. `Some(None)`: `null`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sent {
+    etag: Option<Etag>,
+    #[serde(default, deserialize_with = "present")]
+    labels: Option<Option<BTreeMap<String, Option<String>>>>,
+    #[serde(default, deserialize_with = "present")]
+    spec: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    metadata: Option<IgnoredAny>,
+    #[serde(default, deserialize_with = "present")]
+    status: Option<IgnoredAny>,
+    #[serde(default, deserialize_with = "present")]
+    uid: Option<IgnoredAny>,
+}
+
+/// A field that is there, `null` too.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl<S> From<Sent> for Update<S> {
+    fn from(sent: Sent) -> Self {
+        Self { sent, tidy: |_| {} }
+    }
+}
+
+impl<S> Update<S> {
+    /// With `tidy` run on every merged spec: what a client may write and is not stored so.
+    pub(crate) fn tidied(self, tidy: fn(&mut S)) -> Self {
+        Self { tidy, ..self }
+    }
+
+    pub(crate) fn etag(&self) -> Option<&Etag> {
+        self.sent.etag.as_ref()
+    }
+
+    /// Refuses what only the server sets. Not ignored: whoever changes `metadata.labels` and sends
+    /// the object back would change nothing, and not know.
+    pub(crate) fn check(&self) -> Result<(), ApiError> {
+        let sent = &self.sent;
+        if sent.metadata.is_some() || sent.status.is_some() || sent.uid.is_some() {
+            return Err(ApiError::InvalidArgument(
+                "metadata and status are set by the platform: a change has labels, spec and etag \
+                 at the top level"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Changes `labels` as asked, by key; whether it was asked.
+    pub(crate) fn relabel(&self, labels: &mut BTreeMap<String, String>) -> bool {
+        match &self.sent.labels {
+            None => return false,
+            Some(None) => labels.clear(),
+            Some(Some(sent)) => {
+                for (key, value) in sent {
+                    match value {
+                        Some(value) => labels.insert(key.clone(), value.clone()),
+                        None => labels.remove(key),
+                    };
+                }
+            }
+        }
+        true
+    }
+}
+
+impl<S: Serialize + DeserializeOwned> Update<S> {
+    /// `stored` with the change asked for; `None` when none is.
+    pub(crate) fn spec_on(&self, stored: &S) -> Result<Option<S>, ApiError> {
+        let Some(patch) = &self.sent.spec else {
+            return Ok(None);
+        };
+        let mut merged =
+            serde_json::to_value(stored).map_err(|e| ApiError::Internal(e.to_string()))?;
+        merge(&mut merged, patch);
+        // The parser's text can repeat what was sent.
+        let unreadable = || ApiError::InvalidArgument(UNREADABLE_BODY.into());
+        let mut spec = known(merged).ok_or_else(unreadable)?;
+        (self.tidy)(&mut spec);
+        Ok(Some(spec))
+    }
+}
+
+/// Merges `patch` into `target` (RFC 7396), but leaves a `null` as the field's value: whether the
+/// field can be without one is its type's to say.
+fn merge(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target), Value::Object(patch)) => {
+            for (key, value) in patch {
+                merge(target.entry(key.as_str()).or_insert(Value::Null), value);
+            }
+        }
+        (target, patch) => target.clone_from(patch),
+    }
+}
+
+/// `value` as a `T`; `None` when it is none, or has a field at any depth that `T` does not have.
+fn known<T: DeserializeOwned>(value: Value) -> Option<T> {
+    let unknown = Cell::new(false);
+    let read = T::deserialize(Known {
+        value,
+        unknown: &unknown,
+    });
+    read.ok().filter(|_| !unknown.get())
+}
+
+/// Reads a JSON value and notes when the type ignores a part of it, which it does with a field it
+/// does not have. Unlike serde alone it takes no list for a structure.
+struct Known<'a> {
+    value: Value,
+    unknown: &'a Cell<bool>,
+}
+
+impl<'a> Known<'a> {
+    /// The same for a part of the value.
+    fn part(unknown: &'a Cell<bool>) -> impl Fn(Value) -> Known<'a> {
+        move |value| Known { value, unknown }
+    }
+}
+
+impl<'de> IntoDeserializer<'de, serde_json::Error> for Known<'_> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> Deserializer<'de> for Known<'_> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let part = Self::part(self.unknown);
+        match self.value {
+            Value::Object(fields) => {
+                let fields = fields.into_iter().map(|(key, value)| (key, part(value)));
+                visitor.visit_map(MapDeserializer::new(fields))
+            }
+            Value::Array(items) => {
+                visitor.visit_seq(SeqDeserializer::new(items.into_iter().map(part)))
+            }
+            plain => plain.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.unknown.set(true);
+        visitor.visit_unit()
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.value {
+            Value::Null => visitor.visit_none(),
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if !self.value.is_object() {
+            return Err(Self::Error::custom("not an object"));
+        }
+        self.deserialize_any(visitor)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_map(visitor)
+    }
+
+    /// A choice: its name, or an object with that one field.
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let part = Self::part(self.unknown);
+        match self.value {
+            Value::Object(fields) if fields.len() == 1 => {
+                let fields = fields.into_iter().map(|(key, value)| (key, part(value)));
+                let choice = MapDeserializer::new(fields);
+                visitor.visit_enum(MapAccessDeserializer::new(choice))
+            }
+            plain => plain.deserialize_enum(name, variants, visitor),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit
+        unit_struct seq tuple tuple_struct identifier
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;

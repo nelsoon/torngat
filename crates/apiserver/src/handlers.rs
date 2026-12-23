@@ -21,7 +21,8 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, new_object, retry_wait};
+use crate::crud::{CAS_RETRIES, Input, Kind, new_object, retry_wait};
+use crate::merge::Update;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
@@ -57,6 +58,13 @@ pub(crate) fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiErro
 pub(crate) fn store_key(keyspace: &str, segs: &[&str]) -> Result<Key, ApiError> {
     Key::new(keyspace, segs.iter().copied()).map_err(|e| ApiError::Internal(e.to_string()))
 }
+
+/// The instances of every project.
+pub(crate) const INSTANCES: Kind = Kind {
+    keyspace: "compute",
+    segment: "instances",
+    path: "instances",
+};
 
 fn instance_key(scope: &Scope, n: &Name) -> Result<Key, ApiError> {
     let mut segs = scope.segments();
@@ -398,25 +406,17 @@ pub(crate) async fn page(
     Ok((rows, next_page_token))
 }
 
-/// Client-writable fields for update. `etag`, if given, must match (AIP-154).
-#[derive(Debug, Deserialize)]
-pub struct InstanceUpdate {
-    etag: Option<Etag>,
-    labels: Option<BTreeMap<String, String>>,
-    spec: Option<InstanceSpec>,
-}
-
 pub async fn update_instance(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path((org, project, instance)): Path<(String, String, String)>,
-    b: Result<Json<InstanceUpdate>, JsonRejection>,
+    b: Result<Json<Update<InstanceSpec>>, JsonRejection>,
 ) -> Result<Show<InstanceView>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
     update_then(&st, &by, &scope, &n, body(b)?, async || {})
         .await
-        .map(|i| Show(i.into()))
+        .map(Into::into)
 }
 
 /// [`update_instance`] of the instance `n` in `scope`, with `between` run in each attempt after its
@@ -426,70 +426,20 @@ async fn update_then(
     by: &Authorized,
     scope: &Scope,
     n: &Name,
-    upd: InstanceUpdate,
-    mut between: impl AsyncFnMut(),
-) -> Result<Instance, ApiError> {
-    let (key, by) = (instance_key(scope, n)?, by.changing()?);
-    // Without an etag the update is read-modify-write: a status the controller writes in between
-    // is read again and the update made on it, as `crud::Kind::update` does. A change of spec or
-    // labels in between (another client's), or another instance made under the name, is refused.
-    // With an etag, one attempt.
-    let mut first: Option<(Uuid, InstanceSpec, BTreeMap<String, String>)> = None;
-    let mut attempts = if upd.etag.is_some() { 1 } else { CAS_RETRIES };
-    loop {
-        attempts -= 1;
-        let cur = st
-            .seam
-            .get(&key)
-            .await?
-            .ok_or_else(|| ApiError::NotFound(resource_path(scope, "instances", n)))?;
-        let rev = cur.revision;
-        check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
-        let mut obj: Instance = decode(st, cur)?;
-        let meta = &obj.metadata;
-        let seen = first.get_or_insert_with(|| (meta.uid, obj.spec.clone(), meta.labels.clone()));
-        if (&seen.0, &seen.1, &seen.2) != (&meta.uid, &obj.spec, &meta.labels) {
-            return Err(ApiError::Aborted("the object changed; retry".into()));
-        }
-        // As for every kind deleted in steps: nothing changes it once its delete started.
-        if obj.metadata.delete_time.is_some() {
-            return Err(ApiError::FailedPrecondition("being deleted".into()));
-        }
-        if let Some(labels) = &upd.labels {
-            obj.metadata.labels.clone_from(labels);
-        }
-        if let Some(spec) = &upd.spec {
-            obj.spec.validate_update(&obj.status, spec)?;
-            if *spec != obj.spec {
-                obj.spec = spec.clone();
-                obj.metadata.generation += 1;
-            }
-        }
-        obj.metadata
-            .validate()
-            .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
-        obj.metadata.update_time = Some(now());
-        obj.metadata.etag = None;
+    upd: Update<InstanceSpec>,
+    between: impl AsyncFn(),
+) -> Result<Json<Instance>, ApiError> {
+    let by = by.changing()?;
+    let check =
+        async |old: Instance, new: InstanceSpec| Ok(old.spec.validate_update(&old.status, &new)?);
+    let write = async |key: Key, value: Vec<u8>, rev: u64| {
         between().await;
-        // Compare-and-swap on the revision we read: concurrent writers cannot be lost.
-        let put = by
-            .put(
-                key.clone(),
-                serde_json::to_vec(&obj)?,
-                Precondition::Revision(rev),
-            )
-            .await;
-        match put {
-            Ok(new_rev) => {
-                obj.metadata.etag = Some(etag(st.cluster, new_rev));
-                return Ok(obj);
-            }
-            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {
-                retry_wait(CAS_RETRIES - attempts).await;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
+        Ok(by.put(key, value, Precondition::Revision(rev)).await)
+    };
+    let read = |v| decode(st, v);
+    INSTANCES
+        .update_writing(st, (scope, n), upd, read, check, write)
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -853,11 +803,10 @@ mod tests {
             put(instance(old)).await;
             let labels = json!({"labels": {"env": "dev"}});
             let upd = serde_json::from_value(labels).unwrap();
-            let mut tries = 0;
+            let tries = std::sync::atomic::AtomicUsize::new(0);
             let by = let_in(&st, &scope).await.unwrap();
             let r = update_then(&st, &by, &scope, &vm, upd, async || {
-                tries += 1;
-                if tries == 1 {
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     put(instance(now)).await;
                 }
             })
@@ -865,9 +814,9 @@ mod tests {
             let stored = store.get(&key).await.unwrap().unwrap().value;
             if made_again {
                 assert!(matches!(r, Err(ApiError::Aborted(_))), "{r:?}");
-                assert_eq!((tries, stored), (1, instance(now)));
+                assert_eq!((tries.into_inner(), stored), (1, instance(now)));
             } else {
-                assert_eq!((tries, r.unwrap().metadata.uid), (2, old));
+                assert_eq!((tries.into_inner(), r.unwrap().metadata.uid), (2, old));
                 assert_ne!(stored, instance(now));
             }
         }

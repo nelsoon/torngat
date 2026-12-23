@@ -376,7 +376,9 @@ async fn a_change_that_throws_the_keys_away_is_a_new_generation() {
         assert_eq!(s, 200, "{field}: {v}");
     }
     let body = json!({"labels": {"a": "b"}, "status": {"keys_generation": 99}});
-    e.ok("PATCH", CORP, Some(body)).await;
+    assert_eq!(e.call("PATCH", CORP, Some(body)).await.0, 400);
+    e.ok("PATCH", CORP, Some(json!({"labels": {"a": "b"}})))
+        .await;
     assert_eq!(e.generation().await, want);
     // Several at once.
     let mut read = e.ok("GET", CORP, None).await;
@@ -1004,6 +1006,81 @@ async fn each_write_of_a_provider_moves_the_organization_s_state_key() {
         assert!(failed, "{step}: {refused:?}");
         let now = e.store.get(&state).await.unwrap().unwrap();
         assert_eq!(now.value, read.value, "{step}");
+        e.a_minute_later().await;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The one field of the emergency stop needs no etag and keeps the rest, a sign-out later than now
+/// too. What takes a stop or a sign-out back needs the etag, also as the one field sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_of_one_field_keeps_the_stop_and_the_sign_out() {
+    let e = Env::with_corp().await;
+    let blind = async |spec: Value| e.call("PATCH", CORP, Some(json!({ "spec": spec }))).await;
+    let later = json!("2099-01-01T00:00:00Z");
+    e.edit(RECORD, |v| v["spec"]["tokens_not_before"] = later.clone())
+        .await;
+    let before = e.ok("GET", CORP, None).await["spec"].take();
+    let (code, _, stopped) = blind(json!({"disabled": true})).await;
+    assert_eq!(code, 200, "{stopped}");
+    let mut want = before;
+    want["disabled"] = json!(true);
+    assert_eq!(stopped["spec"], want);
+    e.a_minute_later().await;
+    let stored = e.stored().await;
+    let takes_back = [
+        json!({"disabled": false}),
+        json!({"tokens_not_before": null}),
+    ];
+    for spec in &takes_back {
+        let (code, text) = refusal(&blind(spec.clone()).await);
+        assert_eq!(code, 400, "{text}");
+        assert!(text.starts_with("FAILED_PRECONDITION"), "{text}");
+        assert!(text.contains("metadata.etag"), "{text}");
+    }
+    assert_eq!(e.stored().await, stored);
+    for spec in takes_back {
+        let etag = e.ok("GET", CORP, None).await["metadata"]["etag"].take();
+        let body = json!({"etag": etag, "spec": spec});
+        let changed = e.ok("PATCH", CORP, Some(body)).await;
+        for (field, value) in spec.as_object().unwrap() {
+            want[field] = value.clone();
+        }
+        assert_eq!(changed["spec"], want);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change without an etag that lost its write to another is judged again on what is stored then:
+/// a sign-out moved further meanwhile is not taken back, and a stop keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_is_judged_on_the_provider_as_it_is_written() {
+    let e = Env::with_corp().await;
+    let time = |h: u32| json!(format!("2026-12-22T{h:02}:00:00Z"));
+    for (disabled, sent, code) in [
+        (true, json!({"tokens_not_before": time(10)}), 400),
+        (true, json!({"max_token_age_seconds": 600}), 200),
+        (false, json!({"disabled": true}), 200),
+    ] {
+        e.edit(RECORD, |v| {
+            v["spec"]["disabled"] = json!(disabled);
+            v["spec"]["tokens_not_before"] = time(9);
+        })
+        .await;
+        let (read, go) = e.store.pause_after_next_get(iam(RECORD));
+        let patch = e.call("PATCH", CORP, Some(json!({ "spec": sent })));
+        let (answer, ()) = tokio::join!(patch, async {
+            let bound = std::time::Duration::from_secs(20);
+            let read = tokio::time::timeout(bound, read).await;
+            read.expect("nothing was read").unwrap();
+            e.edit(RECORD, |v| v["spec"]["tokens_not_before"] = time(12))
+                .await;
+            go.send(()).unwrap();
+        });
+        assert_eq!(answer.0, code, "{sent}: {}", answer.2);
+        let now = e.ok("GET", CORP, None).await["spec"].take();
+        assert_eq!(now["tokens_not_before"], time(12), "{sent}");
+        assert_eq!(now["disabled"], json!(true), "{sent}");
         e.a_minute_later().await;
     }
     e.store.shutdown().await.unwrap();

@@ -26,9 +26,9 @@ tests.
 |---|---|
 | Create | `POST /v1/orgs/{org}/projects?project_id={name}` |
 | List, read | `GET /v1/orgs/{org}/projects`, `GET /v1/orgs/{org}/projects/{name}` |
-| Change | `PATCH /v1/orgs/{org}/projects/{name}` with `etag` and `spec` |
+| Change | `PATCH /v1/orgs/{org}/projects/{name}` with what changes |
 | Delete | `DELETE /v1/orgs/{org}/projects/{name}?uid={uid}` |
-| Read, change your organization | `GET /v1/orgs/{org}`, `PATCH /v1/orgs/{org}` with `etag` and `spec` |
+| Read, change your organization | `GET /v1/orgs/{org}`, `PATCH /v1/orgs/{org}` with what changes |
 
 To create one:
 
@@ -50,8 +50,8 @@ torngat project delete acme/web
   does not exist, it answers `404 NOT_FOUND`.
 - Make the project before what is in it: creating an instance, a volume, an image or a network in a project that does not
   exist answers `404 NOT_FOUND`, naming the project. So does listing them there.
-- A `PATCH` replaces the whole `spec`: read the project, change its `spec`, and send it back with the `metadata.etag` you
-  read. A text you leave out becomes empty. `409 ABORTED` means that it changed since: read it again.
+- A `PATCH` holds only what changes: a text you leave out stays, and `""` empties one. See
+  [Changing an object](README.md#changing-an-object).
 - `status.phase` is `active`, or `deleting` while the project is being deleted. `status.ancestors`, in the answer when you read one project, lists the folders above it: always
   empty for now.
 - A list has 100 projects a page, or `page_size` (at most 1000). While the answer has a `next_page_token`, ask again with

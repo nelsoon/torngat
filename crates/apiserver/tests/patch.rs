@@ -293,25 +293,27 @@ async fn two_patches_of_different_fields_both_hold() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A patch without an etag is checked again on the object as it is at its write: a volume grown
-/// meanwhile is not made smaller by a size that was larger when it was sent.
+/// A patch without an etag is checked again on the object as it is at its write: a volume that got
+/// more space meanwhile is not made smaller by a size that was larger when it was sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_is_checked_on_what_it_is_written_on() {
     let e = env().await;
-    let key = Key::new(
-        "storage",
-        ["orgs", "acme", "projects", "web", "volumes", "data"],
-    )
-    .unwrap();
-    let (read, go) = e.store.pause_after_next_get(key);
-    let (first, second) = tokio::join!(e.patch(DATA, json!({"spec": {"size_gib": 20}})), async {
+    let key = ["orgs", "acme", "projects", "web", "volumes", "data"];
+    let key = Key::new("storage", key).unwrap();
+    let (read, go) = e.store.pause_after_next_get(key.clone());
+    let sent = e.patch(DATA, json!({"spec": {"size_gib": 20}}));
+    let (answer, ()) = tokio::join!(sent, async {
         reached(read).await;
-        let second = e.patch(DATA, json!({"spec": {"size_gib": 30}})).await;
+        let stored = e.store.get(&key).await.unwrap().unwrap().value;
+        let mut volume: Value = serde_json::from_slice(&stored).unwrap();
+        volume["spec"]["size_gib"] = json!(30);
+        volume["status"] = json!({"phase": "placed", "granted_bytes": 30_u64 << 30});
+        let volume = serde_json::to_vec(&volume).unwrap();
+        let put = e.store.put(key.clone(), volume, Precondition::None);
+        put.await.unwrap();
         go.send(()).unwrap();
-        second
     });
-    ok(second);
-    assert_eq!(first.0, StatusCode::BAD_REQUEST, "{}", first.1);
+    refused(answer, "INVALID_ARGUMENT", "cannot get smaller");
     assert_eq!(e.get(DATA).await["spec"]["size_gib"], 30);
     e.store.shutdown().await.unwrap();
 }

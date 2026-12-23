@@ -198,9 +198,8 @@ async fn no_other_node_and_no_other_controller_shows_it() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A node update whose body carries `status.scheduler` is answered as one without it (the strict
-/// reader of an update reads no status): the field is not read, not stored, and the answer shows
-/// the leader's own.
+/// A node update whose body carries `status.scheduler` is refused (an update takes no status), and
+/// the field is not stored; the answer to one without it shows the leader's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_api_drops_a_scheduler_status_a_client_sends() {
     let e = env(Some("m1")).await;
@@ -210,6 +209,9 @@ async fn the_api_drops_a_scheduler_status_a_client_sends() {
     let fake = json!({"scheduler": {"state": "paused", "reason": "store_unanswered",
                                     "since": "2000-01-01T00:00:00Z"}});
     let body = json!({"etag": cur["metadata"]["etag"], "spec": cur["spec"], "status": fake});
+    let (s, v) = call(&e.app, "PATCH", "/v1/platform/nodes/m1", Some(body)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let body = json!({"etag": cur["metadata"]["etag"], "spec": cur["spec"]});
     let (s, v) = call(&e.app, "PATCH", "/v1/platform/nodes/m1", Some(body)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(v["status"].get("scheduler").is_none(), "{v}");

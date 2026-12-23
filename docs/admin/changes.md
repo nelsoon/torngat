@@ -30,19 +30,27 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
-## An organization of your own
+## A change sends only what changes (breaking)
 
-Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few
-seconds after the update. It cannot be deleted. A program that reads the list of organizations sees one more: leave it out of
-what you bill. See [Your own workloads](organizations.md#your-own-workloads).
+A `PATCH` of any object is now a JSON merge patch: what it names changes, the rest stays. Before, it replaced the whole
+`spec` and all the labels. See [Changing an object](../user/README.md#changing-an-object).
 
-## Instances with claims are refused
+A program that reads an object and sends its whole `spec` back works as before, with these differences:
 
-`claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
-accepted before and did nothing. An instance that was stored with claims keeps running, but no change of its spec is
-taken while they are in it: `torngat instance stop` and `start` fail too, as they send the stored spec back. Remove the
-claims first, with a `PATCH` of the API that sends the spec with an empty `claims`, or without the field. It can be
-deleted as it is.
+- **A field left out is no longer cleared, nor put back to its default.** To clear one, send `null`; to turn one off
+  (`delete_protection`, a pool's `unschedulable`, a provider's `disabled`), send `false`; for a node's placement, send
+  `eligible`; a volume type's limits are [removed one by one](storage.md#disk-limits).
+- **A label left out is no longer removed**: send it as `null`, or `"labels": null` for all of them. `"labels": {}`
+  changes nothing.
+- **A body with `metadata`, `status` or `uid` is refused** (`400`); before, they were ignored, so a label changed in
+  `metadata` was lost without a word. Send `spec`, `labels` and `etag` only.
+- An unknown field is refused at every depth of the `spec`, not only at its top. For an instance it was never refused.
+- Without an `etag`, a change made by someone else at the same moment no longer refuses yours with `409`: both are made.
+- For a node, a body with the roles only keeps the target host version and the placement; before, it was refused where
+  the node had one. `"host_version": null` clears the target. An empty `role_placement` changes nothing.
+
+`torngat` sends only what changes; use the one of this version with it. An earlier `torngat` does not remove labels with
+`node set-labels`, nor reopen a node with `node eligible`: its command answers as if it had.
 
 ## Projects and organizations can be deleted
 

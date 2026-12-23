@@ -158,10 +158,13 @@ async fn the_roles_view_is_server_set() {
         list["items"][0]["status"]["roles"], v["status"]["roles"],
         "{list}"
     );
-    // A body with a status of its own: it is not read.
+    // A body with a status of its own is refused, and the same without it changes nothing of it.
     let (_, cur) = call(&e.app, "GET", N1, None).await;
     let fake = json!({"roles": [{"role": "gateway"}], "compute_since": "2000-01-01T00:00:00Z"});
     let body = json!({"etag": cur["metadata"]["etag"], "spec": cur["spec"], "status": fake});
+    let (s, v) = call(&e.app, "PATCH", N1, Some(body)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let body = json!({"etag": cur["metadata"]["etag"], "spec": cur["spec"]});
     let (s, v) = call(&e.app, "PATCH", N1, Some(body)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let (_, v) = call(&e.app, "GET", N1, None).await;

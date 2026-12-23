@@ -34,11 +34,12 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::proof::{answered, one_failed};
-use crate::crud::{Input, Kind, Params, Update, invalid, new_object};
+use crate::crud::{Input, Kind, Params, invalid, new_object};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
     project_scope, query,
 };
+use crate::merge::Update;
 use crate::revision::etag;
 use crate::{ApiError, AppState};
 

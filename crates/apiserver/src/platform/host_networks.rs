@@ -8,8 +8,9 @@ use torngat_api::network::{HostNetwork, HostNetworkSpec, HostNetworkStatus};
 use uuid::Uuid;
 
 use crate::auth::Authorized;
-use crate::crud::{Input, Kind, Params, Update, any, invalid};
+use crate::crud::{Input, Kind, Params, any, invalid};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, name, query};
+use crate::merge::Update;
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
