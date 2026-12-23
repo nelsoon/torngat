@@ -12,6 +12,10 @@ publish = false
 thiserror.workspace = true
 torngat-api = { path = "../../api" }
 torngat-pki = { path = "../pki" }
+uuid.workspace = true
+
+[dev-dependencies]
+time.workspace = true
 
 [lints]
 workspace = true
