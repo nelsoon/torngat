@@ -149,6 +149,8 @@ async fn delete(
         let marked = if state.state == Life::Active {
             let left = what_is_in(st, of).await?;
             if !left.is_empty() {
+                // Unless it is in another object, which got the name since.
+                to_delete(st, of, Some(uid)).await?;
                 return Err(not_empty(of, &left));
             }
             let mark = state_as(of, uid, Life::Deleting(now()))?;

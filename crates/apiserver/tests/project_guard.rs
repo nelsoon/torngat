@@ -986,6 +986,29 @@ async fn an_old_delete_does_not_mark_the_new_project() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A delete that read the state of the old project, and then what is in the new one of the name, does
+/// not ask to delete that: it says that the name is another project's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_delete_does_not_list_what_is_in_the_new_project() {
+    let e = Env::with_project().await;
+    let uri = delete_of(e.web_uid().await);
+    let (reached, release) = e.store.pause_after_next_get(web_state());
+    let made_again = async {
+        reached.await.unwrap();
+        e.ok("DELETE", &uri).await;
+        e.ok("POST", NEW_WEB).await;
+        e.create_instance().await;
+        let before = e.store.export().await.unwrap();
+        release.send(()).unwrap();
+        before
+    };
+    let (old, before) = tokio::join!(e.answer("DELETE", &uri), made_again);
+    let want = "orgs/acme/projects/web has another uid: it is not the one to delete";
+    assert_eq!(old, (409, want.to_owned()));
+    assert_eq!(e.store.export().await.unwrap(), before);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A change of the project between the delete's look at its etag and its mark stops the delete: the
 /// project changed is not the one the caller read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1116,12 +1139,21 @@ async fn creates_racing_a_delete_leave_nothing_in_a_deleted_project() {
                 (uri.clone(), e.call("POST", &uri, Some(body)).await)
             });
         let uri = delete_of(uid);
+        // The creates of the first round start once the mark is written, so that delete succeeds.
+        let marked = (round == 0).then(|| e.store.pause_after_next_put(web_state()));
+        let made = async {
+            if let Some((reached, release)) = marked {
+                reached.await.unwrap();
+                release.send(()).unwrap();
+            }
+            futures_util::future::join_all(made).await
+        };
         // Later from round to round: before the creates, among them, after them.
         let delete = async {
             tokio::time::sleep(std::time::Duration::from_millis(round)).await;
             e.answer("DELETE", &uri).await
         };
-        let (made, (s, why)) = tokio::join!(futures_util::future::join_all(made), delete);
+        let (made, (s, why)) = tokio::join!(made, delete);
         for (uri, (code, v)) in &made {
             assert!([200, 400, 404].contains(code), "{uri}: {v}");
             assert!(*code != 200 || s != 200, "{uri} made in a deleted project");
@@ -1139,7 +1171,6 @@ async fn creates_racing_a_delete_leave_nothing_in_a_deleted_project() {
             }
         }
     }
-    // The first is sent before any create.
     assert!(deleted > 0);
     e.store.shutdown().await.unwrap();
 }
