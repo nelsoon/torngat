@@ -127,7 +127,8 @@ const KNOWN: &[&str] = &[
     "platform/members.rs follow_roles: member_set_address",
     "platform/members.rs write_spec: put",
     "platform/members.rs write_spec: to role_write",
-    // The end of a project's delete, begun by a proved write (its mark), on that mark's revision.
+    // The end of a project, in the controller program, on the revision of its mark (`deleting`), which
+    // was made with proof: to stop it would leave the project half deleted.
     "tenancy/delete.rs end: end_project",
     // What an object that is gone left, on the condition that it is gone.
     "tenancy/delete.rs clear: to write_at",
