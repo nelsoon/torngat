@@ -55,8 +55,8 @@ fn deleting() -> String {
     format!("FailedPrecondition({DELETING:?})")
 }
 
-/// How long a create may take to its second read of its project: a write and two reads, and more
-/// than the store's bounds of them (10 s and 5 s), so that its own answer is seen first.
+/// How long a create may take to its second read of the keys: a write and two reads, and more than
+/// the store's bounds of them (10 s and 5 s), so that its own answer is seen first.
 const REACHED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 const GONE: &str = "NotFound(\"platform/volumeTypes/fast\")";
@@ -120,8 +120,12 @@ impl Env {
         self.put(VM_BOOT, &volume).await;
     }
 
+    /// A request on the platform, with a list of the administrator keys of its own: one that shared
+    /// the create's would wait for the read that [`Env::make_with`] holds, which waits for it.
     async fn on_platform(&self) -> Authorized {
-        let_in(&self.st, &Scope::Platform).await.unwrap()
+        let mut st = self.st.clone();
+        st.admin_keys = crate::admin_keys::KeyCache::new().unwrap();
+        let_in(&st, &Scope::Platform).await.unwrap()
     }
 
     async fn delete(&self, at: impl AsyncFnMut(Step)) -> String {
@@ -177,18 +181,24 @@ impl Env {
         }
         // Its project's state is not as it read it: its first write fails for that alone, and it is
         // decided again, from the list of the keys on, and does not read the type before the next.
-        // There the change is made.
+        // There the change is made. The list kept from the check before is dropped, as when it is too
+        // old: the read that waits is then always the one that every other check would wait for.
         let within = resolve(&self.st, &self.web).await.unwrap();
         change_state(&self.st, &self.web, within.uid, Meanwhile::PutBack).await;
+        self.st.admin_keys.forget().await;
         let keys = crate::admin_keys::admin_keys_key().unwrap();
         let (reached, release) = self.store.pause_next_get(keys);
-        let changed = async {
-            reached.await.unwrap();
-            change().await;
-            release.send(()).unwrap();
-        };
-        let (made, ()) = tokio::join!(self.create(kind, within), changed);
-        said(made)
+        let mut create = std::pin::pin!(self.create(kind, within));
+        // A create that ends before (the store did not answer in time) never gets there (#139).
+        tokio::select! {
+            made = &mut create => panic!("{kind}: ended before its second read: {}", said(made)),
+            r = tokio::time::timeout(REACHED_WITHIN, reached) => {
+                r.expect("the second read of the keys").unwrap();
+            }
+        }
+        change().await;
+        release.send(()).unwrap();
+        said(create.await)
     }
 }
 
