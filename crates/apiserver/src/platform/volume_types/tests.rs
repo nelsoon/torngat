@@ -1,6 +1,6 @@
 //! A volume type's delete against the creates that name it (#623).
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -53,6 +53,10 @@ fn used(by: &str) -> String {
 fn deleting() -> String {
     format!("FailedPrecondition({DELETING:?})")
 }
+
+/// How long a create may take to its second read of its project: a write and two reads, and more
+/// than the store's bounds of them (10 s and 5 s), so that its own answer is seen first.
+const REACHED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 const GONE: &str = "NotFound(\"platform/volumeTypes/fast\")";
 
@@ -172,13 +176,17 @@ impl Env {
         let state = ["state", "orgs", "acme", "projects", "web"];
         let state = Key::new("tenancy", state).unwrap();
         let (reached, release) = self.store.pause_next_get(state);
-        let changed = async {
-            reached.await.unwrap();
-            change().await;
-            release.send(()).unwrap();
-        };
-        let (made, ()) = tokio::join!(self.create(kind, within), changed);
-        said(made)
+        let mut create = std::pin::pin!(self.create(kind, within));
+        // A create that ends before (the store did not answer in time) never gets there (#139).
+        tokio::select! {
+            made = &mut create => panic!("{kind}: ended before its second read: {}", said(made)),
+            r = tokio::time::timeout(REACHED_WITHIN, reached) => {
+                r.expect("the second read of the project").unwrap();
+            }
+        }
+        change().await;
+        release.send(()).unwrap();
+        said(create.await)
     }
 }
 

@@ -396,6 +396,13 @@ fn row(route: &Route) -> Option<Row> {
                     .refuses(409, ask(live(), &stale, "")),
             );
         }
+        if route.verb == Verb::Post && single {
+            let etag = json!({"etag": "a"});
+            let stop = ask(live(), "", "");
+            return Some(
+                Row::new(&[samples::META_SHOWN, shown], stop).refuses(400, ask(live(), "", etag)),
+            );
+        }
         let new = ("identity_provider_id", spec);
         return alike(route.verb, single, shown, &whole.providers, new);
     }
@@ -615,7 +622,10 @@ async fn no_tenant_route_shows_an_operator_field() {
     for route in table.routes().iter().filter(|r| !platform(r)) {
         let what = format!("{:?} {}", route.verb, route.path);
         let row = row(route).unwrap_or_else(|| panic!("{what}: the walk has no request for it"));
-        let at = uri(route.path, &names);
+        // Asked with the custom method it is there for.
+        let stop = route.verb == Verb::Post && route.path == PROVIDER;
+        let method = if stop { ":disable" } else { "" };
+        let at = uri(route.path, &names) + method;
         for (status, ask) in &row.refused {
             is_refused(&what, *status, e.send(route, &at, ask, false).await);
         }
@@ -642,7 +652,7 @@ async fn no_tenant_route_shows_an_operator_field() {
         let mut elsewhere = names.clone();
         let nil = Uuid::nil().to_string();
         elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
-        let nowhere = uri(route.path, &elsewhere);
+        let nowhere = uri(route.path, &elsewhere) + method;
         is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
 
         // What it answers, page by page.
