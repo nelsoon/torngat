@@ -244,3 +244,144 @@ fn decode_with<'a>(
     }
     read
 }
+
+/// What tables of splits and of retired names do, with some of a test: the real ones are empty.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use torngat_api::iam::{NodeKind, RoleBinding};
+    use torngat_api::tenancy::{State, StateKey};
+
+    use super::*;
+    use crate::{
+        Catalogue, Class, Facts, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, User,
+        Who, decide, may_give_role,
+    };
+
+    const SPLIT: Permission = Permission::ComputeInstancesUpdate;
+    const PART: Permission = Permission::ComputeInstancesOpenConsole;
+    const TEST_IMPLIES: Implies = &[(SPLIT, &[PART])];
+
+    const ACME: Scope<'_> = Scope::Organization { org: "acme" };
+
+    fn owner() -> CustomOwner {
+        CustomOwner::Organization(Name::new("acme").unwrap())
+    }
+
+    fn value(permissions: &str) -> String {
+        format!(
+            r#"{{"v":1,"uid":"{}","name":"ops","title":"","description":"","permissions":{permissions},"create_time":"2026-12-22T10:00:00Z","created_by":"laptop","update_time":"2026-12-22T10:00:00Z","updated_by":"laptop"}}"#,
+            Uuid::from_u128(7)
+        )
+    }
+
+    /// Ann of `acme`, who holds the custom role `ops` on it, and what is read for her.
+    fn ann() -> (Who, Facts) {
+        let (acme, corp) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let id = Uuid::from_u128(3);
+        let grant = format!(
+            r#"{{"metadata":{{"uid":"{id}","node":{{"kind":"organization","org":"acme"}},"node_uid":"{acme}","create_time":"2026-12-22T10:00:00Z","created_by":"laptop","origin":"direct"}},"spec":{{"role":"ops","role_owner":"organization","role_uid":"{}","principal":{{"kind":"user","provider":"corp","provider_uid":"{corp}","id":"ann"}}}}}}"#,
+            Uuid::from_u128(7)
+        );
+        let grant: RoleBinding = serde_json::from_str(&grant).unwrap();
+        let facts = Facts {
+            chain: vec![NodeFacts {
+                node: grant.metadata.node.clone(),
+                parent: None,
+                state: Some(StateKey {
+                    uid: acme,
+                    state: State::Active,
+                }),
+                bindings: vec![StoredBinding {
+                    id: id.to_string(),
+                    binding: Some(grant),
+                }],
+            }],
+            providers: vec![Provider {
+                uid: corp,
+                disabled: false,
+            }],
+        };
+        let who = Who::User(User {
+            owner: Owner::Organization(acme),
+            provider_uid: corp,
+            id: "ann".into(),
+            groups: Vec::new(),
+        });
+        (who, facts)
+    }
+
+    /// X27: a role stored with a permission that was split since gives the parts, wherever its list
+    /// is read: a decision, who may give it, and the roles that a refusal names.
+    #[test]
+    fn a_permission_that_was_split_still_gives_its_parts() {
+        let value = value(&format!("[\"{SPLIT}\"]"));
+        let stored = || decode_roles(&owner(), [("ops", value.as_bytes())]).roles;
+        let (who, facts) = ann();
+        for (implies, holds) in [(TEST_IMPLIES, true), (IMPLIES, false)] {
+            let catalogue = Catalogue::default().with_implied(stored(), implies);
+            let catalogue = catalogue.unwrap();
+            let allowed = decide(&catalogue, &facts, &who, PART, ACME).unwrap();
+            assert_eq!(matches!(allowed, Outcome::Allow { .. }), holds);
+            let named = catalogue.holding_custom(PART, ACME);
+            assert_eq!(named.len(), usize::from(holds));
+        }
+
+        // Who holds the split one alone, by a role that was read without the table, lacks the part.
+        let narrow = Catalogue::default().with(stored()).unwrap();
+        let mut other = stored().remove(0);
+        other.name = RoleName::new("other").unwrap();
+        let catalogue = narrow.with_implied([other.clone()], TEST_IMPLIES).unwrap();
+        let owner = Some(RoleOwner::Organization);
+        let give = may_give_role(&catalogue, &facts, &who, &other.name, owner, ACME);
+        assert_eq!(give, Ok(Give::NotHeld(Some(PART))));
+    }
+
+    /// X28, and what the two tables must keep to: a retired name is never a permission again, and
+    /// what a split gives is on the same side and no more closed than what was split.
+    #[test]
+    fn a_retired_permission_name_is_never_used_again() {
+        for name in RETIRED {
+            assert_eq!(Permission::from_name(name), None, "{name}");
+        }
+        for p in Permission::ALL {
+            assert_eq!(Permission::from_name(p.name()), Some(*p));
+        }
+        for (split, parts) in IMPLIES.iter().chain(TEST_IMPLIES) {
+            for part in *parts {
+                assert_eq!(part.is_platform(), split.is_platform(), "{split}: {part}");
+                assert!(
+                    split.class() != Class::Open || part.class() == Class::Open,
+                    "{split}: {part}"
+                );
+            }
+        }
+    }
+
+    /// X39: a retired name gives nothing anywhere, so it does not stop who holds the rest from
+    /// giving the role. A role of retired names alone holds nothing, and is the key's to give.
+    #[test]
+    fn a_role_with_a_retired_permission_is_still_given() {
+        let retired = "compute.instances.dance";
+        let (who, facts) = ann();
+        let give = |permissions: &str, retired: &[&str], who: &Who| {
+            let value = value(permissions);
+            let read = decode_with(&owner(), [("ops", value.as_bytes())], retired);
+            let catalogue = Catalogue::default().with_stored(read).unwrap();
+            let (name, owner) = (RoleName::new("ops").unwrap(), RoleOwner::Organization);
+            assert!(
+                catalogue
+                    .find(&name, Some(owner))
+                    .unwrap()
+                    .is_for(NodeKind::Folder)
+            );
+            may_give_role(&catalogue, &facts, who, &name, Some(owner), ACME).unwrap()
+        };
+        let both = format!("[\"{SPLIT}\",\"{retired}\"]");
+        assert_eq!(give(&both, &[retired], &who), Give::Yes);
+        assert_eq!(give(&both, &[], &who), Give::UnknownPermission);
+        let alone = format!("[\"{retired}\"]");
+        assert_eq!(give(&alone, &[retired], &who), Give::NotHeld(None));
+        assert_eq!(give(&alone, &[retired], &Who::Key), Give::Yes);
+    }
+}

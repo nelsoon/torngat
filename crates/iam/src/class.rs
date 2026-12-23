@@ -119,3 +119,149 @@ impl Permission {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::KEY_ONLY;
+
+    /// X29: every permission and its class, written out. Lines are only ever added: one that moves
+    /// to a more open class is an access that custom roles can give from then on.
+    #[test]
+    fn the_permission_classes_known_answer() {
+        const KNOWN: &str = "\
+compute.instances.list: Open
+compute.instances.create: Open
+compute.instances.get: Open
+compute.instances.update: Open
+compute.instances.delete: Open
+compute.instances.openConsole: Open
+compute.instances.readConsoleOutput: Open
+compute.images.list: Open
+compute.images.create: Open
+compute.images.get: Open
+compute.images.update: Open
+compute.images.delete: Open
+compute.images.upload: Open
+storage.volumes.list: Open
+storage.volumes.create: Open
+storage.volumes.get: Open
+storage.volumes.update: Open
+storage.volumes.delete: Open
+network.networks.list: Open
+network.networks.create: Open
+network.networks.get: Open
+network.networks.update: Open
+network.networks.delete: Open
+ops.operations.get: Open
+tenancy.organizations.get: Open
+tenancy.organizations.update: Open
+tenancy.projects.list: Open
+tenancy.projects.create: Open
+tenancy.projects.get: Open
+tenancy.projects.update: Open
+platform.organizations.list: Open
+platform.organizations.create: Open
+platform.organizations.get: Open
+platform.nodes.list: Open
+platform.nodes.get: Open
+platform.nodes.update: Open
+platform.nodes.delete: Open
+platform.nodes.createRenewalToken: Open
+platform.nodes.forceRemoveRole: Open
+platform.nodes.withdrawForce: Open
+platform.members.list: Open
+platform.members.renew: Open
+platform.members.forget: KeyOnly
+platform.roleRemovals.list: Open
+platform.joinTokens.list: Open
+platform.joinTokens.create: PredefinedOnly
+platform.joinTokens.get: Open
+platform.joinTokens.delete: Open
+platform.nodeRegistrations.list: Open
+platform.nodeRegistrations.create: PredefinedOnly
+platform.nodeRegistrations.get: Open
+platform.nodeRegistrations.delete: Open
+platform.adminKeys.list: KeyOnly
+platform.adminKeys.create: KeyOnly
+platform.adminKeys.delete: KeyOnly
+platform.backup.download: KeyOnly
+platform.tpmSettings.get: Open
+platform.tpmSettings.update: PredefinedOnly
+platform.levelSettings.get: Open
+platform.levelSettings.update: Open
+platform.bootSettings.get: Open
+platform.bootSettings.update: PredefinedOnly
+platform.nodeStreamsSettings.get: Open
+platform.nodeStreamsSettings.update: Open
+platform.newNodesSettings.get: Open
+platform.newNodesSettings.update: PredefinedOnly
+platform.nodeWritesSettings.get: Open
+platform.nodeWritesSettings.update: Open
+platform.imageSettings.get: Open
+platform.imageSettings.update: Open
+platform.storagePools.list: Open
+platform.storagePools.create: Open
+platform.storagePools.get: Open
+platform.storagePools.update: Open
+platform.storagePools.delete: Open
+platform.volumeTypes.list: Open
+platform.volumeTypes.create: Open
+platform.volumeTypes.get: Open
+platform.volumeTypes.update: Open
+platform.volumeTypes.delete: Open
+platform.hostNetworks.list: Open
+platform.hostNetworks.create: Open
+platform.hostNetworks.get: Open
+platform.hostNetworks.update: Open
+platform.hostNetworks.delete: Open
+platform.providerNetworks.list: Open
+platform.providerNetworks.create: Open
+platform.providerNetworks.get: Open
+platform.providerNetworks.update: Open
+platform.providerNetworks.delete: Open
+platform.images.list: Open
+platform.images.create: Open
+platform.images.get: Open
+platform.images.update: Open
+platform.images.delete: Open
+platform.images.upload: Open
+";
+        let found: String = Permission::ALL
+            .iter()
+            .map(|p| format!("{p}: {:?}\n", p.class()))
+            .collect();
+        assert_eq!(found, KNOWN);
+    }
+
+    /// X29.
+    #[test]
+    fn the_key_only_list_is_the_class() {
+        for p in Permission::ALL {
+            assert_eq!(p.class() == Class::KeyOnly, KEY_ONLY.contains(p), "{p}");
+        }
+    }
+
+    /// X29: each arm of `class` names permissions and nothing else.
+    #[test]
+    fn the_class_of_a_permission_has_no_catch_all() {
+        let source = include_str!("class.rs");
+        let body = source.split_once("match self {").map(|(_, rest)| rest);
+        let body = body.and_then(|b| b.split_once('}')).map(|(body, _)| body);
+        let mut named = 0;
+        for arm in body.unwrap_or_default().split_terminator(',') {
+            let Some((names, class)) = arm.split_once("=>") else {
+                assert!(arm.trim().is_empty(), "{arm}");
+                continue;
+            };
+            assert!(class.trim().starts_with("Class::"), "{arm}");
+            for name in names.split('|').map(str::trim) {
+                let name = name.strip_prefix("Self::").unwrap_or_default();
+                assert!(name.starts_with(|c: char| c.is_ascii_uppercase()), "{arm}");
+                assert!(name.chars().all(|c| c.is_ascii_alphanumeric()), "{arm}");
+                named += 1;
+            }
+        }
+        assert_eq!(named, Permission::ALL.len());
+    }
+}

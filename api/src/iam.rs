@@ -736,4 +736,187 @@ mod tests {
             })
         );
     }
+
+    fn custom(role: &str, owner: &str) -> CreateRoleBindingRequest {
+        let mut r = serde_json::to_value(request(role, "u")).unwrap();
+        r["spec"]["role_owner"] = json!(owner);
+        serde_json::from_value(r).unwrap()
+    }
+
+    /// X44: an organization's role is granted in it, the platform's on the platform, and neither has
+    /// the name of a predefined role of the platform.
+    #[test]
+    fn a_role_s_owner_is_named_only_where_it_is() {
+        for kind in KINDS {
+            let organization = custom("billing", "organization").validate(kind);
+            let platform = custom("billing", "platform").validate(kind);
+            if kind == NodeKind::Platform {
+                assert_eq!(organization, Err(RoleBindingError::TenantRole));
+                assert_eq!(platform, Ok(()));
+            } else {
+                assert_eq!(organization, Ok(()), "{kind:?}");
+                assert_eq!(platform, Err(RoleBindingError::PlatformRole), "{kind:?}");
+            }
+            for owner in ["organization", "platform"] {
+                assert_eq!(
+                    custom("platform.viewer", owner).validate(kind),
+                    Err(RoleBindingError::CustomRoleName),
+                    "{owner} on {kind:?}"
+                );
+            }
+        }
+    }
+
+    /// X45: an owner of a later release is read as one that is not known, never as none, and is
+    /// refused in a request. What is no word at all is not read.
+    #[test]
+    fn a_request_with_an_owner_that_is_not_known_is_refused() {
+        for owner in ["project", "other", "", "Organization"] {
+            let request = custom("viewer", owner);
+            assert_eq!(request.spec.role_owner, Some(RoleOwner::Other), "{owner:?}");
+            for kind in KINDS {
+                let refused = Err(RoleBindingError::RoleOwner);
+                assert_eq!(request.validate(kind), refused, "{owner:?}");
+            }
+        }
+        for field in ["role_owner", "role_uid"] {
+            for no_word in [json!(null), json!(1), json!({"kind": "organization"})] {
+                let mut r = serde_json::to_value(request("viewer", "u")).unwrap();
+                r["spec"][field] = no_word.clone();
+                let read = serde_json::from_value::<CreateRoleBindingRequest>(r);
+                assert!(read.is_err(), "{field}: {no_word}");
+            }
+        }
+    }
+
+    /// X31: the role's uid is what a role made again does not have, so a client never gives it.
+    #[test]
+    fn the_role_s_uid_is_never_taken_from_a_client() {
+        for mut r in [request("viewer", "u"), custom("billing", "organization")] {
+            assert_eq!(r.validate(NodeKind::Project), Ok(()));
+            r.spec.role_uid = Some(Uuid::from_u128(7));
+            assert_eq!(
+                r.validate(NodeKind::Project),
+                Err(RoleBindingError::ServerSet)
+            );
+        }
+    }
+
+    /// X36: the role in a grant, as sent, stored and answered. Only ever added to.
+    #[test]
+    fn the_grant_s_role_fields_known_answer() {
+        const PRINCIPAL: &str = r#""principal":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"u"}"#;
+        for (role, owner, uid) in [
+            (r#""role":"viewer""#, None, None),
+            (
+                r#""role":"billing","role_owner":"organization","role_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e""#,
+                Some(RoleOwner::Organization),
+                Some("0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e"),
+            ),
+            (
+                r#""role":"node-reader","role_owner":"platform","role_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f""#,
+                Some(RoleOwner::Platform),
+                Some("0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f"),
+            ),
+        ] {
+            let known = format!("{{{role},{PRINCIPAL}}}");
+            let read: RoleBindingSpec = serde_json::from_str(&known).unwrap();
+            assert_eq!(read.role_owner, owner);
+            assert_eq!(read.role_uid, uid.map(|u| u.parse().unwrap()));
+            assert_eq!(serde_json::to_string(&read).unwrap(), known);
+        }
+        for (reason, known) in [
+            (NotApplied::RoleReplaced, "role_replaced"),
+            (NotApplied::RoleUnreadable, "role_unreadable"),
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), json!(known));
+        }
+    }
+
+    /// X16: the bounds of a role's texts and of its list, at a create and at a change alike.
+    #[test]
+    fn what_a_custom_role_s_request_refuses() {
+        let some = || vec!["compute.instances.get".to_owned()];
+        let check = |title: &str, description: &str, permissions: Vec<String>| {
+            let create = CreateRoleRequest {
+                title: title.to_owned(),
+                description: description.to_owned(),
+                permissions: permissions.clone(),
+            }
+            .validate();
+            let update = UpdateRoleRequest {
+                title: Some(title.to_owned()),
+                description: Some(description.to_owned()),
+                permissions: Some(permissions),
+                etag: None,
+            }
+            .validate();
+            assert_eq!(create, update);
+            create
+        };
+        let named = |n: usize| (0..n).map(|i| format!("a.b.c{i}")).collect::<Vec<_>>();
+        assert_eq!(check("", "", some()), Ok(()));
+        assert_eq!(check(&"é".repeat(32), &"é".repeat(128), named(128)), Ok(()));
+        for bad in [&"a".repeat(65), &"é".repeat(33), "a\nb", "a\u{202E}b"] {
+            assert_eq!(check(bad, "", some()), Err(RoleError::Title), "{bad:?}");
+        }
+        for bad in [&"a".repeat(257), &"é".repeat(129), "a\0b", "a\u{200B}b"] {
+            let got = check("", bad, some());
+            assert_eq!(got, Err(RoleError::Description), "{bad:?}");
+        }
+        for bad in [0, 129] {
+            assert_eq!(check("", "", named(bad)), Err(RoleError::PermissionCount));
+        }
+        let twice = [named(3), named(1)].concat();
+        assert_eq!(check("", "", twice), Err(RoleError::PermissionTwice));
+        let hidden = vec!["compute.instances.get\u{200B}".to_owned()];
+        assert_eq!(check("", "", hidden), Err(RoleError::PermissionName));
+        assert_eq!(UpdateRoleRequest::default().validate(), Ok(()));
+    }
+
+    /// A predefined role is answered as before there were others; a custom one with its owner.
+    #[test]
+    fn a_role_s_answer_known_answer() {
+        let predefined = json!({
+            "name": "viewer",
+            "title": "Viewer",
+            "description": "Reads.",
+            "granted_on": ["organization", "folder", "project"],
+            "permissions": ["compute.instances.get"],
+        });
+        let mut custom = predefined.clone();
+        for (field, value) in [
+            ("name", json!("billing")),
+            ("owner", json!("organization")),
+            ("uid", json!("0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e")),
+            ("etag", json!("7-abc")),
+            ("unknown_permissions", json!(["compute.instances.dance"])),
+            ("create_time", json!("2026-12-22T10:00:00Z")),
+            ("created_by", json!("laptop")),
+            ("update_time", json!("2026-12-22T11:00:00Z")),
+            ("updated_by", json!("laptop")),
+            ("unreadable", json!(true)),
+            ("same_name_as_predefined", json!(true)),
+        ] {
+            custom[field] = value;
+        }
+        for known in [predefined, custom] {
+            let read: Role = serde_json::from_value(known.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&read).unwrap(), known);
+        }
+    }
+
+    /// A refusal lists custom roles apart, and only when there are some to tell.
+    #[test]
+    fn a_refusal_lists_custom_roles_apart() {
+        let known = json!({
+            "permission": "compute.instances.create",
+            "resource": "orgs/acme/projects/web",
+            "roles": ["editor", "admin"],
+            "custom_roles": ["editor"],
+            "decided_by": [],
+        });
+        let read: PermissionDenied = serde_json::from_value(known.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), known);
+    }
 }
