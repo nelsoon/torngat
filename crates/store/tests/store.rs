@@ -2406,11 +2406,13 @@ fn wait_applied_is_called_only_where_allowed() {
 /// called from `crates/controller/src/images.rs`, an image's volumes, each made on the condition
 /// that its owner's record is as read), and the API's organizations and projects
 /// (`crates/apiserver/src/tenancy.rs`, #555: a record made with its state key, on the condition
-/// that neither is there, and a write in one on the condition that its state key is as read). A
-/// change that adds a caller adds its file here by name.
+/// that neither is there, and a write in one on the condition that its state key is as read), and
+/// `Volume.Key` (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a
+/// volume's, on the condition that the project's state key is as read). A change that adds a
+/// caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 23] = [
+    const ALLOWED: [&str; 24] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2434,6 +2436,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/seam/src/remove_instance.rs",
         "crates/controller/src/disks.rs",
         "crates/apiserver/src/tenancy.rs",
+        "crates/controller/src/volume_keys.rs",
     ];
     let found = files_using("transact");
     assert!(
@@ -2480,8 +2483,9 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/networks.rs`, #144 S2-4n, likewise), the removal of an instance's
 /// record (`crates/seam/src/remove_instance.rs`, #602, likewise), the volumes of instances and
 /// images (`crates/controller/src/disks.rs`, #145, likewise, for
-/// `crates/controller/src/images.rs` too) and the API's organizations and projects
-/// (`crates/apiserver/src/tenancy.rs`, #555, likewise). (A struct literal or a decoded
+/// `crates/controller/src/images.rs` too), the API's organizations and projects
+/// (`crates/apiserver/src/tenancy.rs`, #555, likewise) and `Volume.Key`
+/// (`crates/controller/src/volume_keys.rs`, #555, likewise). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
@@ -2509,6 +2513,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/remove_instance.rs"
             || f == "crates/controller/src/disks.rs"
             || f == "crates/apiserver/src/tenancy.rs"
+            || f == "crates/controller/src/volume_keys.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);

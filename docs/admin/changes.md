@@ -1,5 +1,9 @@
 # Updates and changes
 
+**Before you update to this version, copy off or delete every disk in a project: after the update none of them can be
+opened again, and their data is lost.** See
+[The disks of projects are lost at this update](#the-disks-of-projects-are-lost-at-this-update-breaking).
+
 Does a sealed node still boot by itself afterwards?
 
 | Change | Boots by itself |
@@ -26,12 +30,37 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The disks of projects are lost at this update (breaking)
+
+**Before the update, copy off the data of every volume in a project, or delete the volume. After it, no volume made in a
+project by an earlier version can be opened again, and nothing brings its data back**: not making the organization and
+the project, not a restore of an earlier backup on this version. This is every boot disk, every other disk and every
+image that belongs to a project. The platform's own images are not touched.
+
+1. Copy what you need from inside the instances to a place outside the cluster, and check the copy.
+2. Stop the instances of every project, then delete them, their volumes and the projects' images. What you leave
+   can still be deleted after the update, but not read.
+3. Update all controllers. Make no volume, image or instance before the last one is updated: a disk that a controller
+   of the earlier version gives its key to meanwhile is lost too.
+4. Make the organizations and projects (next section), then the images, volumes and instances again, and copy the data
+   back.
+
+What you see on a disk that was left: an instance that still runs goes on until its node must open the disk again (a
+stop, a restart of the node), so copy its data while it runs. Then it does not start, and the volume's message says
+`key refused: the key that wraps this disk's key is not there: the disk was made before project keys went by uid, or its
+project's key record is gone. This version cannot open it.` While nobody made the project, it says `key refused: the
+volume's project is not found`. Delete the instance and the volume.
+
+Why: the key that protects a project's disks now belongs to the project itself (its `uid`) and no longer to its name, so
+a project made later under the same name never gets the key of an earlier one. Keys made under a name are not converted.
+
 ## Nothing is created in a project that does not exist (breaking)
 
 - Creating an instance, a volume, an image or a network in a project that nobody made is refused with `404 NOT_FOUND`,
   naming the project. **Make the organization and the project of every `ORG/PROJECT` you use**, with the same names, right
-  after the update: see [After an update](organizations.md#after-an-update). What is already in them keeps working before
-  that too: it can be read, changed, stopped and deleted.
+  after the update: see [After an update](organizations.md#after-an-update). What is already in them can be read, changed,
+  stopped and deleted before that too, but [its disks cannot be opened
+  again](#the-disks-of-projects-are-lost-at-this-update-breaking).
 - Under an `ORG` named `default`, `platform`, `system` or `torngat` nothing can be created any more: these names are
   reserved, so the organization cannot be made.
 - Scripts that create something in a new project make the organization and the project first (`torngat org create`,
@@ -88,7 +117,8 @@ node; without them no update can be made.
   ([Organizations and projects](organizations.md)). A program can send the create of an organization again safely, with a
   request id.
 - **Make the organization and the project of every `ORG/PROJECT` you already use**, with the same names: what is in them
-  stays as it is, and nothing more is created in them before.
+  stays as it is (but for [its disks](#the-disks-of-projects-are-lost-at-this-update-breaking)), and nothing more is
+  created in them before.
 - **An `ORG` named `default`, `platform`, `system` or `torngat` cannot be made**: these names are reserved. If you use one,
   move to another name: see [After an update](organizations.md#after-an-update).
 - Nothing can be deleted yet, and there are no folders yet.
