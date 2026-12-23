@@ -854,23 +854,42 @@ async fn a_freeze_of_an_earlier_project_holds_nothing() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze that comes while a delete holds its mark stops it: the project is active again, with
-/// its uid, and frozen. So does one found by a delete that goes on with one cut after its mark.
+/// A freeze that comes while a delete holds its mark stops it: the project, or the organization, is
+/// active again, with its uid, and frozen. So does one found by a delete that goes on with one cut
+/// after its mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_freeze_after_the_mark_puts_the_project_back() {
-    for cut in [false, true] {
-        let e = Env::with_project().await;
-        let uid = e.web_uid().await;
-        let uri = delete_of(uid);
-        let freeze = e
-            .store
-            .put(freeze_of(&uri), b"no record".to_vec(), Precondition::None);
+    for (of_org, cut) in [(false, false), (false, true), (true, false), (true, true)] {
+        let e = Env::new().await;
+        e.ok("POST", NEW_ORG).await;
+        let at = if of_org {
+            ORG
+        } else {
+            e.ok("POST", NEW_WEB).await;
+            WEB
+        };
+        let (_, made) = e.call("GET", at, None).await;
+        let uid: Uuid = made["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+        let (uri, state) = if of_org {
+            let segs = ["state", "organizations", "acme"];
+            (ORG.to_owned(), Key::new("tenancy", segs).unwrap())
+        } else {
+            (delete_of(uid), web_state())
+        };
+        let any = Precondition::None;
+        let freeze = e.store.put(freeze_of(&uri), b"no record".to_vec(), any);
         let (s, why) = if cut {
-            e.set_state(Some(uid), true).await;
+            let deleting = State::Deleting(time::OffsetDateTime::now_utc());
+            let mark = StateKey {
+                uid,
+                state: deleting,
+            };
+            let mark = e.store.put(state, mark.encode().unwrap(), any);
+            mark.await.unwrap();
             freeze.await.unwrap();
             e.answer("DELETE", &uri).await
         } else {
-            let (reached, release) = e.store.pause_after_next_put(web_state());
+            let (reached, release) = e.store.pause_after_next_put(state);
             let meanwhile = async {
                 reached.await.unwrap();
                 freeze.await.unwrap();
@@ -883,11 +902,36 @@ async fn a_freeze_after_the_mark_puts_the_project_back() {
             why.ends_with("is frozen by the platform's operator"),
             "{why}"
         );
-        let (_, web) = e.call("GET", WEB, None).await;
-        assert_eq!(web["status"]["phase"], "active", "cut: {cut}");
-        assert_eq!(e.web_uid().await, uid);
+        let (_, now) = e.call("GET", at, None).await;
+        assert_eq!(now["status"]["phase"], "active", "{at}, cut: {cut}");
+        assert_eq!(now["metadata"]["uid"], json!(uid));
         e.store.shutdown().await.unwrap();
     }
+}
+
+/// A freeze that refused a delete's last write and is lifted before the delete asks why: the delete
+/// goes on, and leaves no project `deleting`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_lifted_during_a_delete_does_not_leave_it_half_done() {
+    let e = Env::with_project().await;
+    let uid = e.web_uid().await;
+    let uri = delete_of(uid);
+    let freeze = freeze_of(&uri);
+    e.set_state(Some(uid), true).await;
+    let any = Precondition::None;
+    let put = e.store.put(freeze.clone(), b"no record".to_vec(), any);
+    put.await.unwrap();
+    // A delete that goes on after its mark asks only once its last write was refused.
+    let (reached, release) = e.store.pause_next_get(freeze.clone());
+    let lift = async {
+        reached.await.unwrap();
+        e.remove(freeze.as_str()).await;
+        release.send(()).unwrap();
+    };
+    let ((s, why), ()) = tokio::join!(e.answer("DELETE", &uri), lift);
+    assert_eq!(s, 200, "{why}");
+    assert_eq!(e.answer("GET", WEB).await.0, 404);
+    e.store.shutdown().await.unwrap();
 }
 
 /// A project's delete names the uid: without it, or with another one, nothing is written. Nor with
