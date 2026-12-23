@@ -274,7 +274,7 @@ mod tests {
     use crate::decide::first_lacking_implied;
     use crate::{
         BindingRecord, Catalogue, Class, Facts, Give, NodeFacts, Outcome, Owner, Provider,
-        StoredBinding, Tags, User, Who, decide, may_give_role,
+        StoredBinding, User, Who, decide, may_give_role,
     };
 
     const SPLIT: Permission = Permission::ComputeInstancesUpdate;
@@ -315,7 +315,7 @@ mod tests {
                     id: id.to_string(),
                     binding: Some(grant),
                 }],
-                tags: Tags::new(),
+                tags: None,
             }],
             providers: vec![Provider {
                 uid: corp,

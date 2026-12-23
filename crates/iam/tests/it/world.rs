@@ -7,7 +7,7 @@ use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     BindingRecord, Catalogue, Facts, Format, NodeFacts, Outcome, Permission, Person,
-    Principal as Caller, Provider, Scope, StoredBinding, Subject, Tags, Undecided, Who, decide,
+    Principal as Caller, Provider, Scope, StoredBinding, Subject, Undecided, Who, decide,
 };
 use uuid::Uuid;
 
@@ -200,7 +200,7 @@ impl World {
             parent: object.and_then(|n| n.1.clone()),
             state: object.and_then(|n| n.2),
             bindings: self.bindings.iter().filter(here).map(stored).collect(),
-            tags: Tags::new(),
+            tags: None,
         }
     }
 

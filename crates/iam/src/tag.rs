@@ -12,15 +12,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::tag::{MAX_TAGS_PER_NODE, TagError, validate_tag_key};
+use torngat_api::tag::{MAX_TAGS_PER_NODE, TagError, validate_tag_description, validate_tag_key};
 use uuid::Uuid;
 
-use crate::{Facts, Format};
+use crate::{Facts, Format, Undecided};
 
 /// Longest record of a tag key as stored, in bytes: every key that a request can ask for fits.
 pub const MAX_TAG_KEY_RECORD_LEN: usize = 16 * 1024;
-/// Longest record of a node's tags as stored, in bytes: as many as a node can have fit.
-pub const MAX_NODE_TAGS_RECORD_LEN: usize = 2 * 1024;
+/// Longest record of a node's tags as stored, in bytes: as many as a node can have fit, by whoever has
+/// the longest name.
+pub const MAX_NODE_TAGS_RECORD_LEN: usize = 4 * 1024;
 
 /// The tags of a node: for the uid of each key, the uid of its value.
 pub type Tags = BTreeMap<Uuid, Uuid>;
@@ -28,10 +29,14 @@ pub type Tags = BTreeMap<Uuid, Uuid>;
 impl Facts {
     /// The tags of the node asked about: its own, and for a key it has none of, that of the nearest
     /// node above it. Only for a chain that is known to be the whole one of the node, as
-    /// [`crate::decide`] checks it.
-    pub fn tags(&self) -> Tags {
-        let from_the_top = self.chain.iter().flat_map(|on| &on.tags);
-        from_the_top.map(|(key, value)| (*key, *value)).collect()
+    /// [`crate::decide`] checks it. An error when those of a node were not read.
+    pub fn tags(&self) -> Result<Tags, Undecided> {
+        let mut tags = Tags::new();
+        for on in &self.chain {
+            let own = on.tags.as_ref();
+            tags.extend(own.ok_or_else(|| Undecided::TagsNotRead(on.node.clone()))?);
+        }
+        Ok(tags)
     }
 }
 
@@ -40,7 +45,7 @@ impl Facts {
 pub enum TagDamage {
     #[error("it is longer than its bound")]
     TooLong,
-    #[error("it is of another version, or not in the form that is written")]
+    #[error("it is of another version, or not the JSON value that is written")]
     Unreadable,
     #[error("a uid is missing, or is there twice")]
     Uid,
@@ -77,9 +82,16 @@ pub struct StoredTagValue {
 }
 
 impl StoredTagKey {
-    /// The tag key stored under `name`.
+    /// The tag key stored under `name`. A description that no request could have is left blank, and
+    /// takes nothing from the key: a release can come to refuse a character that was accepted.
     pub fn decode(name: &str, value: &[u8]) -> Result<Self, TagDamage> {
-        let key: Self = exactly(value, MAX_TAG_KEY_RECORD_LEN)?;
+        let mut key: Self = exactly(value, MAX_TAG_KEY_RECORD_LEN)?;
+        let of_values = key.values.iter_mut().map(|v| &mut v.description);
+        for text in of_values.chain([&mut key.description]) {
+            if validate_tag_description(text).is_err() {
+                text.clear();
+            }
+        }
         if key.name.as_str() != name {
             return Err(TagDamage::AnotherName);
         }
@@ -108,7 +120,13 @@ impl StoredTagKey {
 #[serde(deny_unknown_fields)]
 struct StoredTags {
     v: Format,
+    /// The uid of the object that had the node's name.
+    node_uid: Uuid,
     tags: Vec<StoredTag>,
+    /// Who changed the record last, and when: any tag of it.
+    #[serde(with = "time::serde::rfc3339")]
+    update_time: OffsetDateTime,
+    updated_by: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,32 +136,47 @@ struct StoredTag {
     value: Uuid,
 }
 
-/// The tags of a node from their record.
-pub fn decode_tags(value: &[u8]) -> Result<Tags, TagDamage> {
-    let StoredTags { v: _, tags } = exactly(value, MAX_NODE_TAGS_RECORD_LEN)?;
-    let tags = tags.iter().map(|t| (t.key, t.value));
-    check_tags(tags.clone())?;
-    Ok(tags.collect())
+/// The tags of the node `node_uid` from the record under its name. One of an earlier object of the
+/// name says nothing of this one: it has no tag.
+pub fn decode_tags(node_uid: Uuid, value: &[u8]) -> Result<Tags, TagDamage> {
+    let stored: StoredTags = exactly(value, MAX_NODE_TAGS_RECORD_LEN)?;
+    let tags = stored.tags.iter().map(|t| (t.key, t.value));
+    check_tags(stored.node_uid, tags.clone())?;
+    let is_its_own = stored.node_uid == node_uid;
+    Ok(tags.filter(|_| is_its_own).collect())
 }
 
-/// The record of a node's tags; an error when it would not be read again.
-pub fn encode_tags(tags: &Tags) -> Result<Vec<u8>, TagDamage> {
+/// The record of the tags of the node `node_uid`, as `by` leaves them at `at`; an error when it would
+/// not be read again.
+pub fn encode_tags(
+    node_uid: Uuid,
+    tags: &Tags,
+    by: &str,
+    at: OffsetDateTime,
+) -> Result<Vec<u8>, TagDamage> {
     let tags = tags.iter().map(|(key, value)| (*key, *value));
-    check_tags(tags.clone())?;
+    check_tags(node_uid, tags.clone())?;
     let stored = StoredTags {
         v: Format,
+        node_uid,
         tags: tags.map(|(key, value)| StoredTag { key, value }).collect(),
+        update_time: at,
+        updated_by: by.to_owned(),
     };
     written(&stored, MAX_NODE_TAGS_RECORD_LEN)
 }
 
 /// A key that is there twice would have two values, and the order of the record would say which
 /// counts.
-fn check_tags(tags: impl ExactSizeIterator<Item = (Uuid, Uuid)>) -> Result<(), TagDamage> {
+fn check_tags(
+    node_uid: Uuid,
+    tags: impl ExactSizeIterator<Item = (Uuid, Uuid)>,
+) -> Result<(), TagDamage> {
     if tags.len() > MAX_TAGS_PER_NODE {
         return Err(TagDamage::TooMany);
     }
-    one_of_each(tags.flat_map(|(key, value)| [key, value]))
+    let uids = tags.flat_map(|(key, value)| [key, value]);
+    one_of_each([node_uid].into_iter().chain(uids))
 }
 
 /// No uid is nil, and none is there twice.

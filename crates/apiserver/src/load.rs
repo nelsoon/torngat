@@ -27,8 +27,7 @@ use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    CustomOwner, Facts, NodeFacts, Owner, Provider, StoredBinding, StoredRoles, Tags, Who,
-    decode_roles,
+    CustomOwner, Facts, NodeFacts, Owner, Provider, StoredBinding, StoredRoles, Who, decode_roles,
 };
 use torngat_seam::Seam;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
@@ -411,8 +410,8 @@ impl Plan {
                 parent: None,
                 state: n.state,
                 bindings: decoded(rows.next().unwrap_or_default()),
-                // No route attaches one yet (#559).
-                tags: Tags::new(),
+                // Not read: no route attaches one yet (#559).
+                tags: None,
             });
         }
         for (key, v) in rows.next().unwrap_or_default() {

@@ -380,7 +380,7 @@ mod tests {
             parent: None,
             state: None,
             bindings: Vec::new(),
-            tags: Tags::new(),
+            tags: None,
         };
         let no_grant = Facts {
             chain: vec![platform],

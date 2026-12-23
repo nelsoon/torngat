@@ -1609,8 +1609,7 @@ mod tests {
     use torngat_api::iam::RoleName;
     use torngat_api::tenancy::{State, StateKey};
     use torngat_iam::{
-        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, Tags, User, Who,
-        decide,
+        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, User, Who, decide,
     };
 
     use super::*;
@@ -2357,7 +2356,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                         state: State::Active,
                     }),
                     bindings: Vec::new(),
-                    tags: Tags::new(),
+                    tags: None,
                 })
                 .collect();
             if let Some(on) = chain.last_mut() {

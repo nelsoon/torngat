@@ -6,11 +6,14 @@ mod custom;
 use torngat_api::iam::Node;
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
-use torngat_iam::{By, Catalogue, Facts, Outcome, Permission, PersonOwner, Provider, Who, decide};
+use torngat_iam::{
+    By, Catalogue, Facts, Outcome, Owner, Permission, Provider, User, Who, decide,
+    is_last_administrator, may_give, standing,
+};
 
 use crate::roles::net_ops;
 use crate::world::{
-    DAMAGES, World, folder, name, of_org, org, person_of, principal, project, scope, stored, uid,
+    DAMAGES, World, folder, name, org, principal, project, role, scope, stored, uid,
 };
 
 /// splitmix64: a failure is found again by its seed.
@@ -497,27 +500,46 @@ fn a_damaged_grant_never_widens_a_decision() {
     assert!(lost > 500, "{lost} would have been allowed");
 }
 
-/// Tags and the time are there for what is to come: whatever they are, the answer is the one without
-/// them (#559).
+/// Tags and the time are there for what is to come (#559): whatever they are, each answer is the one
+/// without them: a decision, who may give a role, why a grant gives nothing, and which grant is the last
+/// administrator's.
 #[test]
 fn tags_and_the_time_change_no_decision() {
     let catalogue = catalogue();
     let (mut allowed, mut tagged) = (0, 0);
     each_case(|r, plan, mut facts, who, p, spot| {
         let node = plan.node(spot);
-        let before = decide(&catalogue, &facts, who, p, scope(&node));
+        let role = role(ROLES[r.below(ROLES.len())]);
+        let ask = |facts: &Facts| {
+            let given = facts.chain.iter().flat_map(|on| {
+                let each = on.bindings.iter();
+                each.map(|b| {
+                    let why = standing(&catalogue, on, &facts.providers, b);
+                    let last = is_last_administrator(&catalogue, on, &facts.providers, &b.id);
+                    (why, last)
+                })
+            });
+            (
+                decide(&catalogue, facts, who, p, scope(&node)),
+                may_give(&catalogue, facts, who, &role, scope(&node)),
+                given.collect::<Vec<_>>(),
+            )
+        };
+        let before = ask(&facts);
         for on in &mut facts.chain {
-            for key in 0..r.below(3) {
-                let value = uid(410 + r.below(3) as u128);
-                on.tags.insert(uid(400 + key as u128), value);
-                tagged += 1;
-            }
+            let count = r.below(3);
+            tagged += count;
+            let keys = (0..count).map(|key| uid(400 + key as u128));
+            on.tags = Some(
+                keys.map(|key| (key, uid(410 + r.below(3) as u128)))
+                    .collect(),
+            );
         }
         let at = i64::try_from(r.below(4_000_000_000)).unwrap();
         facts.now = Some(time::OffsetDateTime::from_unix_timestamp(at).unwrap());
-        let after = decide(&catalogue, &facts, who, p, scope(&node));
+        let after = ask(&facts);
         assert_eq!(before, after, "{plan:?}");
-        allowed += usize::from(matches!(after, Ok(Outcome::Allow { .. })));
+        allowed += usize::from(matches!(after.0, Ok(Outcome::Allow { .. })));
     });
     assert!(allowed > 500 && tagged > 5_000, "{allowed}, {tagged}");
 }

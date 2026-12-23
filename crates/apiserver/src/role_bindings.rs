@@ -26,7 +26,7 @@ use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
     BindingRecord, Catalogue, Format, NodeFacts, Permission, Principal, Provider, StoredBinding,
-    Tags, is_last_administrator, standing,
+    is_last_administrator, standing,
 };
 use torngat_store::{Condition, Key, Operation, Prefix, ReadSet, StoreError, Versioned};
 use uuid::Uuid;
@@ -148,7 +148,7 @@ impl Given {
                 parent: None,
                 state: Some(state),
                 bindings,
-                tags: Tags::new(),
+                tags: None,
             },
             providers: rows.into_iter().map(provider).collect(),
             catalogue,

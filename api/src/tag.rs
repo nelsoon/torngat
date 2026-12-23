@@ -52,7 +52,7 @@ pub struct NewTagValue {
 
 impl NewTagValue {
     pub fn validate(&self) -> Result<(), TagError> {
-        validate_description(&self.description)
+        validate_tag_description(&self.description)
     }
 }
 
@@ -98,7 +98,8 @@ impl CreateTagBindingRequest {
     }
 }
 
-fn validate_description(description: &str) -> Result<(), TagError> {
+/// Checks the description of a tag key or of a value.
+pub fn validate_tag_description(description: &str) -> Result<(), TagError> {
     validate_texts("", description).map_err(|_| TagError::Description)
 }
 
@@ -107,13 +108,13 @@ pub fn validate_tag_key<'a>(
     description: &str,
     values: impl ExactSizeIterator<Item = (&'a Name, &'a str)>,
 ) -> Result<(), TagError> {
-    validate_description(description)?;
+    validate_tag_description(description)?;
     if values.len() > MAX_TAG_VALUES_PER_KEY {
         return Err(TagError::ValueCount);
     }
     let mut seen = BTreeSet::new();
     for (name, description) in values {
-        validate_description(description)?;
+        validate_tag_description(description)?;
         if !seen.insert(name) {
             return Err(TagError::ValueTwice);
         }

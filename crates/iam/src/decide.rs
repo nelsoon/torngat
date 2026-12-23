@@ -103,9 +103,9 @@ pub struct NodeFacts {
     pub state: Option<StateKey>,
     /// Every role binding stored under the node's name, one that does not decode too.
     pub bindings: Vec<StoredBinding>,
-    /// The tags attached to the node itself ([`Facts::tags`] has the inherited ones too). Nothing
-    /// decides on them yet (#559).
-    pub tags: Tags,
+    /// The tags attached to the node itself ([`Facts::tags`] has the inherited ones too). `None`: they
+    /// were not read, which is not that there are none. Nothing decides on them yet (#559).
+    pub tags: Option<Tags>,
 }
 
 /// An identity provider.
@@ -152,6 +152,8 @@ pub enum Undecided {
     BrokenChain,
     #[error("more than {MAX_ROLE_BINDINGS_PER_NODE} role bindings were read on {0}")]
     TooManyBindings(Node),
+    #[error("the tags of {0} were not read")]
+    TagsNotRead(Node),
 }
 
 /// Whether `who` has `permission` on `scope`. `facts` are not looked at for an administrator's key.
@@ -651,7 +653,7 @@ mod tests {
                     id: id.to_string(),
                     binding: Some(grant),
                 }],
-                tags: Tags::new(),
+                tags: None,
             }],
             providers: vec![Provider {
                 uid: provider_uid,
@@ -700,7 +702,7 @@ mod tests {
                 state: State::Active,
             }),
             bindings: Vec::new(),
-            tags: Tags::new(),
+            tags: None,
         };
         let project = |p| Node::Project {
             org: name("acme"),
