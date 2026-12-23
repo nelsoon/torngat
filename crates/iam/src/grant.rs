@@ -2,6 +2,7 @@
 //! nothing and is passed over alone ([`crate::standing`]); the id in its key still revokes it.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use time::OffsetDateTime;
 use torngat_api::iam::{
     MAX_ROLE_BINDING_RECORD_LEN, Node, Origin, Principal, RoleName, RoleOwner, present,
@@ -51,6 +52,21 @@ pub struct BindingRecord {
 }
 
 impl BindingRecord {
+    /// The record in `value`; `None` when it is not one that [`Self::encode`] writes, but for the
+    /// order of its fields and the word of an unknown owner.
+    fn decode(value: &[u8]) -> Option<Self> {
+        if value.len() > MAX_ROLE_BINDING_RECORD_LEN {
+            return None;
+        }
+        let record: Self = serde_json::from_slice(value).ok()?;
+        // serde takes other forms too, such as an array of the fields in their order.
+        let mut stored: Value = serde_json::from_slice(value).ok()?;
+        if record.role_owner == Some(RoleOwner::Other) {
+            *stored.get_mut("role_owner")? = serde_json::to_value(RoleOwner::Other).ok()?;
+        }
+        (serde_json::to_value(&record).ok()? == stored).then_some(record)
+    }
+
     /// As stored; `None` when it is not to be: it would be longer than a binding is read, or would
     /// lose the word of an owner this version does not know ([`RoleOwner::Other`]).
     pub fn encode(&self) -> Result<Option<Vec<u8>>, serde_json::Error> {
@@ -73,13 +89,9 @@ impl StoredBinding {
     /// What is stored under the id `id`. That the record states the same id is for
     /// [`crate::standing`] to say, with all else that makes a binding give nothing.
     pub fn decode(id: &str, value: &[u8]) -> Self {
-        // serde would read an array too, as the fields in their order.
-        let is_read = value.len() <= MAX_ROLE_BINDING_RECORD_LEN && value.starts_with(b"{");
         Self {
             id: id.to_owned(),
-            binding: is_read
-                .then(|| serde_json::from_slice(value).ok())
-                .flatten(),
+            binding: BindingRecord::decode(value),
         }
     }
 }

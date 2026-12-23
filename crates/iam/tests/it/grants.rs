@@ -62,8 +62,17 @@ fn a_role_binding_refuses_what_it_does_not_know() {
             let until = json!("2027-01-01T00:00:00Z");
             assert_eq!(changed(&known, at, "until", until), None, "{at:?}");
         }
-        for field in ["node_uid", "role_owner", "role_uid"] {
-            let null = changed(&known, "", field, json!(null));
+        let principal_uid = match known["principal"]["kind"].as_str() {
+            Some("service_account") => "account_uid",
+            _ => "provider_uid",
+        };
+        for (at, field) in [
+            ("", "node_uid"),
+            ("", "role_owner"),
+            ("", "role_uid"),
+            ("/principal", principal_uid),
+        ] {
+            let null = changed(&known, at, field, json!(null));
             assert_eq!(null, None, "{field}");
         }
         for (at, field, unknown) in [
@@ -103,6 +112,18 @@ fn a_role_binding_refuses_what_it_does_not_know() {
     .map(|f| known[f].clone());
     assert!(serde_json::from_value::<BindingRecord>(json!(in_order)).is_ok());
     assert_eq!(read(json!(in_order).to_string().as_bytes()), None);
+    // So inside it, and a word written as serde's other form of an enum.
+    for (field, other) in [
+        ("node", json!(["project", "acme", "web"])),
+        (
+            "principal",
+            json!(["user", "corp", known["principal"]["provider_uid"], "ann"]),
+        ),
+        ("origin", json!({"direct": null})),
+    ] {
+        assert_ne!(known[field], other);
+        assert_eq!(changed(&known, "", field, other), None, "{field}");
+    }
 }
 
 /// A record under another id than its own is damaged, whatever it says: else it would go on giving

@@ -256,7 +256,11 @@ pub struct Identity {
     pub provider: Name,
     /// Server-set, and refused in a request: the uid of the provider's record. A provider deleted
     /// and made again under its name is another one, and gets none of the first one's roles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub provider_uid: Option<Uuid>,
     /// The user's or the group's identifier, exactly as the provider gives it: compared byte for
     /// byte. Never an e-mail address or a display name for a user.
