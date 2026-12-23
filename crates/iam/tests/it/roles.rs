@@ -74,6 +74,7 @@ iam.roleBindings.list: admin, auditor
 iam.roleBindings.create: admin
 iam.roleBindings.get: admin, auditor
 iam.roleBindings.delete: admin
+iam.policy.get: admin, auditor
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin

@@ -14,15 +14,15 @@ use axum::extract::{Extension, Path, State};
 use tokio::sync::OwnedSemaphorePermit;
 use torngat_api::iam::{
     CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE,
-    NotApplied, Origin, Principal as Grantee, RoleBinding, RoleBindingError, RoleBindingMeta,
-    RoleBindingSpec, RoleBindingStatus,
+    NotApplied, Origin, Policy, Principal as Grantee, RoleBinding, RoleBindingError,
+    RoleBindingMeta, RoleBindingSpec, RoleBindingStatus,
 };
 use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    BindingRecord, Catalogue, Format, NodeFacts, Principal, Provider, StoredBinding,
+    BindingRecord, Catalogue, Format, NodeFacts, Permission, Principal, Provider, StoredBinding,
     is_last_administrator, standing,
 };
 use torngat_store::{Condition, Key, Operation, Prefix, ReadSet, StoreError, Versioned};
@@ -36,7 +36,8 @@ use crate::handlers::{
     store_key,
 };
 use crate::identity_providers::whole_record;
-use crate::load::{NodeRead, decoded, given_on, node};
+use crate::load::{LOAD_WITHIN, NodeRead, decoded, given_on, node};
+use crate::revision::etag;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
 use crate::{ApiError, AppState};
@@ -232,6 +233,10 @@ impl Given {
             spec,
             status,
         }
+    }
+
+    fn all(&self) -> impl Iterator<Item = RoleBinding> {
+        self.on.bindings.iter().map(|b| self.shown(b))
     }
 
     /// Whom a request gives a role to, as it is stored: with the uid of the provider there is now
@@ -511,6 +516,35 @@ pub async fn get_role_binding(
     let id = binding_id(params)?;
     let given = Given::read(&st, authorized.node()?, false).await?;
     Ok(Show(given.shown(given.find(&id)?)))
+}
+
+/// `GET .../policy`: all that counts on a node, its own role bindings and those above it, whole. Of
+/// a node above, only for a caller who may list them there; anyone else is told that there is such a
+/// node, which its path says already, and not whether it has any. Each node's are of one moment, and
+/// not of the same one.
+pub async fn get_policy(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+) -> Result<Show<Policy>, ApiError> {
+    let own = Given::read(&st, authorized.node()?, false).await?;
+    let mut policy = Policy {
+        node: own.on.node.clone(),
+        etag: etag(st.cluster, own.at),
+        bindings: own.all().collect(),
+        inherited_hidden: false,
+    };
+    for above in authorized.above() {
+        let list = Permission::IamRoleBindingsList;
+        match authorized.also(list, &above.of).await {
+            Ok(()) => {
+                let given = Given::read(&st, above, false).await?;
+                policy.bindings.extend(given.all());
+            }
+            Err(ApiError::PermissionDenied { .. }) => policy.inherited_hidden = true,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Show(policy))
 }
 
 pub async fn create_role_binding(

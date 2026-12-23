@@ -963,3 +963,72 @@ async fn a_page_token_that_is_no_id_is_refused() {
     }
     e.store.shutdown().await.unwrap();
 }
+
+/// The policy of a project has its own role bindings and those of its organization, each with the
+/// node it is on; for a caller who may not list those, only that they are hidden, whether there are
+/// any or not. That of an organization has nothing above it. The etag changes with the node's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_has_what_counts_on_a_node() {
+    let e = Env::new().await;
+    let pat = e.given(&web(), "auditor", "pat").await;
+    let policy = async |who: Option<&str>, of: &str| {
+        let uri = format!("{of}/policy");
+        let (status, _, body) = match who {
+            None => e.call(Roles::default(), "GET", &uri, json!({})).await,
+            Some(who) => e.call(e.user(who), "GET", &uri, json!({})).await,
+        };
+        assert_eq!(status, StatusCode::OK, "{who:?} on {of}: {body}");
+        let v = parsed(&body);
+        let of = |b: &Value| {
+            let m = &b["metadata"];
+            (m["node"].clone(), m["uid"].as_str().unwrap().to_owned())
+        };
+        let ids: Vec<_> = v["bindings"].as_array().unwrap().iter().map(of).collect();
+        (ids, v)
+    };
+    let (acme, project) = ("/v1/orgs/acme", "/v1/orgs/acme/projects/web");
+    let hidden = json!(true);
+    // The organization has none: it is not said.
+    let own = (json!(node(&web())), pat);
+    let (ids, before) = policy(Some("pat"), project).await;
+    assert_eq!(
+        (&ids, &before["inherited_hidden"]),
+        (&vec![own.clone()], &hidden)
+    );
+    assert_eq!(before["node"], own.0);
+    let (_, by_key) = policy(None, project).await;
+    assert_eq!(by_key["inherited_hidden"], json!(false));
+    assert_eq!(by_key["etag"], before["etag"]);
+
+    let ada = e.given(&org(), "admin", "ada").await;
+    e.put_given(&org(), "zz", json!({"v": 9})).await;
+    let above = [ada, "zz".to_owned()].map(|id| (json!(node(&org())), id));
+    let (ids, v) = policy(Some("pat"), project).await;
+    assert_eq!(
+        (&ids, &v["inherited_hidden"]),
+        (&vec![own.clone()], &hidden)
+    );
+    let all = [&[own.clone()][..], &above].concat();
+    for who in [None, Some("ada")] {
+        let (ids, v) = policy(who, project).await;
+        assert_eq!((&ids, &v["inherited_hidden"]), (&all, &json!(false)));
+        assert_eq!(v["bindings"][2]["status"]["reason"], "unreadable");
+        let (ids, v) = policy(who, acme).await;
+        assert_eq!(
+            (&ids[..], &v["inherited_hidden"]),
+            (&above[..], &json!(false))
+        );
+    }
+    let (status, v) = e.gives(Roles::default(), &web(), "viewer", "x").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (ids, v) = policy(Some("pat"), project).await;
+    assert_eq!(ids.len(), 2);
+    assert_ne!(v["etag"], before["etag"]);
+    // One who holds neither the permission on the organization, nor any role there.
+    for (who, of) in [("pat", acme), ("x", project), ("nobody", project)] {
+        let uri = format!("{of}/policy");
+        let status = e.status(e.user(who), "GET", &uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{who} on {of}");
+    }
+    e.store.shutdown().await.unwrap();
+}

@@ -299,6 +299,15 @@ fn role_binding_shown_fields() {
     assert!(seen.iter().eq(samples::ROLE_BINDING_SHOWN), "{seen:?}");
 }
 
+#[test]
+fn policy_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let policy = samples::policy();
+    is_shown(&policy);
+    let seen = paths(&to_json(&policy));
+    assert!(seen.iter().eq(samples::POLICY_SHOWN), "{seen:?}");
+}
+
 /// The answers of an upload and of a delete are made for their readers, with no stored object
 /// behind them.
 #[test]

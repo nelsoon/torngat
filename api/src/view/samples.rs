@@ -19,8 +19,8 @@ use crate::compute::{
     PowerState, Runtime,
 };
 use crate::iam::{
-    Identity, Node, NotApplied, Origin, Principal, RoleBinding, RoleBindingMeta, RoleBindingSpec,
-    RoleBindingStatus, RoleName, RoleOwner,
+    Identity, Node, NotApplied, Origin, Policy, Principal, RoleBinding, RoleBindingMeta,
+    RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
 };
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
@@ -221,6 +221,32 @@ pub const ROLE_BINDING_SHOWN: &[&str] = &[
     "spec.role_uid",
     "status.applies",
     "status.reason",
+];
+
+/// The fields of the role bindings that count on a node ([`policy`]), all shown.
+pub const POLICY_SHOWN: &[&str] = &[
+    "bindings[].metadata.create_time",
+    "bindings[].metadata.created_by",
+    "bindings[].metadata.node.kind",
+    "bindings[].metadata.node.org",
+    "bindings[].metadata.node.project",
+    "bindings[].metadata.node_uid",
+    "bindings[].metadata.origin",
+    "bindings[].metadata.uid",
+    "bindings[].spec.principal.id",
+    "bindings[].spec.principal.kind",
+    "bindings[].spec.principal.provider",
+    "bindings[].spec.principal.provider_uid",
+    "bindings[].spec.role",
+    "bindings[].spec.role_owner",
+    "bindings[].spec.role_uid",
+    "bindings[].status.applies",
+    "bindings[].status.reason",
+    "etag",
+    "inherited_hidden",
+    "node.kind",
+    "node.org",
+    "node.project",
 ];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
@@ -803,6 +829,17 @@ pub fn identity_providers() -> Vec<IdentityProvider> {
         o.spec.subject_claim = c;
     });
     all
+}
+
+/// What counts on the node of [`role_binding`]: that one.
+pub fn policy() -> Policy {
+    let binding = role_binding();
+    Policy {
+        node: binding.metadata.node.clone(),
+        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+        bindings: vec![binding],
+        inherited_hidden: true,
+    }
 }
 
 /// A role binding that gives nothing, as its identity provider is disabled.

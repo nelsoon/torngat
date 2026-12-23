@@ -791,6 +791,11 @@ impl Authorized {
         &self.caller.principal
     }
 
+    /// The nodes above [`Authorized::node`], from the top, as they were decided on.
+    pub(crate) fn above(&self) -> &[NodeRead] {
+        self.nodes.split_last().map_or(&[], |(_, above)| above)
+    }
+
     /// The organization or project in the request's path as it was decided on.
     pub(crate) fn node(&self) -> Result<&NodeRead, ApiError> {
         let node = self.nodes.last();

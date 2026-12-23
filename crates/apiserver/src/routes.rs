@@ -612,6 +612,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATION_BINDING: &str = "/v1/orgs/{org}/roleBindings/{binding}";
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
+    const ORGANIZATION_POLICY: &str = "/v1/orgs/{org}/policy";
+    const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
@@ -1323,6 +1325,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        ORGANIZATION_POLICY,
+        Reads,
+        organization(IamPolicyGet),
+        role_bindings::get_policy,
+    )
+    .add(
+        Get,
+        PROJECT_POLICY,
+        Reads,
+        project(IamPolicyGet),
+        role_bindings::get_policy,
+    )
+    .add(
+        Get,
         ORGANIZATION_BINDINGS,
         Reads,
         organization(IamRoleBindingsList),
@@ -1701,6 +1717,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/projects"
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
+                || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
                 || r.path.starts_with("/v1/orgs/{org}/catalog/")
@@ -1842,10 +1859,12 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput
 /v1/orgs/{org}/projects/{project}/networks
 /v1/orgs/{org}/projects/{project}/networks/{network}
+/v1/orgs/{org}/projects/{project}/policy
 /v1/orgs/{org}/projects/{project}/roleBindings
 /v1/orgs/{org}/projects/{project}/roleBindings/{binding}
 /v1/orgs/{org}/projects/{project}/volumes
 /v1/orgs/{org}/projects/{project}/volumes/{volume}
+/v1/orgs/{org}/policy
 /v1/orgs/{org}/roleBindings
 /v1/orgs/{org}/roleBindings/{binding}
 /v1/version
@@ -2038,6 +2057,8 @@ POST /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.providers.update
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.providers.update
 DELETE /v1/orgs/{org}/identityProviders/{provider} iam.providers.delete
+GET /v1/orgs/{org}/policy iam.policy.get
+GET /v1/orgs/{org}/projects/{project}/policy iam.policy.get
 GET /v1/orgs/{org}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/roleBindings/{binding} iam.roleBindings.get
@@ -2263,6 +2284,8 @@ POST /v1/orgs/{org}/identityProviders/{provider}: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:disable: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
+GET /v1/orgs/{org}/policy: admin, auditor
+GET /v1/orgs/{org}/projects/{project}/policy: admin, auditor
 GET /v1/orgs/{org}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/roleBindings: admin
 GET /v1/orgs/{org}/roleBindings/{binding}: admin, auditor
