@@ -1,6 +1,8 @@
 //! The evaluator against a small model written another way: it knows no chain, no facts and no
 //! catalogue, only a plan of who was given what where, and what the roles mean in words.
 
+mod custom;
+
 use torngat_api::iam::Node;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{By, Catalogue, Facts, Outcome, Owner, Permission, Provider, User, Who, decide};
@@ -324,6 +326,8 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
                 "joinTokens.",
                 "nodeRegistrations.",
                 "adminKeys.",
+                // Not secret, but every project's (owner's decision Q652 a).
+                "placement.list",
             ];
             platform && reads && !any(&secret)
         }

@@ -144,7 +144,7 @@ organization: it answers the one the first request made, as it is now.
 | Operation | Request |
 |---|---|
 | Create, list | `POST /v1/platform/organizations?organization_id={name}`, `GET /v1/platform/organizations` |
-| Read | `GET /v1/platform/organizations/{name}`, or `GET /v1/orgs/{name}` (the same answer) |
+| Read | `GET /v1/platform/organizations/{name}`, or `GET /v1/orgs/{name}` (what the customer reads: without `metadata.cell`) |
 | Change | `PATCH /v1/orgs/{name}` |
 | Create, list projects | `POST /v1/orgs/{org}/projects?project_id={name}`, `GET /v1/orgs/{org}/projects` |
 | Read, change a project | `GET`, `PATCH /v1/orgs/{org}/projects/{name}` |

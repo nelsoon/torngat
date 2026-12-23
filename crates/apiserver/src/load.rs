@@ -119,7 +119,7 @@ impl Loads {
         let by = Instant::now() + self.within;
         let sets = match who {
             Who::Key => &self.key_sets,
-            Who::User(_) => &self.sets,
+            Who::User(_) | Who::Account(_) => &self.sets,
         };
         let waited = tokio::time::timeout_at(by, sets.clone().acquire_owned()).await;
         let Ok(Ok(permit)) = waited else {
@@ -204,7 +204,8 @@ struct Plan {
 impl Plan {
     fn new(who: &Who, on: &Scope, checked: Option<&Stamp>) -> Result<Self, ApiError> {
         let user_of = match who {
-            Who::Key => None,
+            // Without a grant in the facts, an account has nothing: the gate refuses it before this.
+            Who::Key | Who::Account(_) => None,
             Who::User(user) => Some(user.owner),
         };
         let user = user_of.is_some();
@@ -370,4 +371,4 @@ fn bindings(rows: Rows) -> Vec<StoredBinding> {
 }
 
 #[cfg(all(test, feature = "test-util"))]
-mod tests;
+pub(crate) mod tests;

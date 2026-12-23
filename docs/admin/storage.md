@@ -106,7 +106,7 @@ POST /v1/platform/volumeTypes?volume_type_id=fast
 - A volume gets its node when an instance first uses it (an image's, when the image gets its node). An instance's boot disk is a volume `<instance>-boot`
   whose `status.owner` names the instance; it is deleted once the instance is gone (not while it is `deleting`) unless the
   instance keeps it.
-- `status.open`: the node has it open for an instance. A volume is released from its instance only once closed, so
+- `open` (shown by [`torngat placement volumes -o json`](cli.md#where-instances-volumes-and-images-are)): the node has it open for an instance. A volume is released from its instance only once closed, so
   that two instances never have it at once. If its node is lost, it stays with its instance. An instance being deleted
   (`deleting`) keeps its volumes until its node has stopped it and closed them.
 
@@ -197,7 +197,7 @@ POST /v1/platform/images?image_id=debian-13
 ```
 
 - An image is imported on one node: the controller picks the live node with the most room in a pool of the image's volume
-  type, and shows it in `status.node`. That node downloads it into the volume `<image>-staging`, the size of the download,
+  type (shown by [`torngat placement images`](cli.md#where-instances-volumes-and-images-are)). That node downloads it into the volume `<image>-staging`, the size of the download,
   and copies it into the volume `<image>-image`, the size of its disk. Both are volumes of the image's scope (platform
   images have platform volumes) with `status.owner.image`, and take space like any volume. The staging volume is deleted
   once the image is ready, or failed.
@@ -212,7 +212,8 @@ POST /v1/platform/images?image_id=debian-13
   and the image must be uploaded again. The parts already sent stay on the controller that took them while the image is
   pending.
 - A volume type that an image uses cannot be deleted.
-- A boot disk made from an image goes on the image's node (`status.fill` names the image and its volume), and that node
+- A boot disk made from an image goes on the image's node (`status.fill` names the image;
+  [`torngat placement`](cli.md#where-instances-volumes-and-images-are) shows the nodes), and that node
   copies the image into it at its first use, with `qemu-img` in the same sandbox, before the instance starts
   (`status.filled`). Copies across nodes come later: an instance from an image runs on the image's node.
 - Deleting an image deletes its volumes first; the image goes once they are gone.
@@ -337,3 +338,29 @@ A project's key belongs to that project, known by its `uid`: a project made late
   for a backup the recovery code. How long you keep backups is your rule to set.
 - **If the platform key is lost, every volume is lost.** `torngatd` then refuses to start rather than make another.
   [Back it up](backup.md).
+
+### Many volumes disappeared
+
+The controller log (`journalctl -u torngat-controller`) of the controller that leads says `the records of many volumes are
+gone: their keys were destroyed`, with `volumes=` and their number, when 10 or more volumes disappeared from the cluster
+at once without being deleted. The line comes once, after the keys are destroyed: it stops nothing. The number is the
+least there were: a controller that stopped or lost its connection at that moment may have missed some. Look at once:
+
+1. **Do not stop, restart or delete an instance that still runs, nor restart its node; do not shut it
+   down from inside either.** It keeps its disks open and
+   works as before, but a disk that is closed once cannot be opened again. Copy its data out from inside the instance
+   first. An instance that lost its boot disk's record gets a new boot disk, without your data, and starts from that one
+   once it was stopped.
+2. **Keep several earlier backups**, not only the last, and copy them to another place. Stop whatever removes or replaces
+   old backups. The volumes disappeared up to a minute before the line, longer if no controller led for a while. A
+   backup made in between has the keys but not the volumes: after its restore the keys are destroyed again.
+3. Do not delete the pools of these volumes, and do not install their nodes again or clear their disks. The disks are
+   still there, whole. Only their keys are gone, and the backup has them.
+4. Find out what happened before you restore: somebody may still have access. The log has one line `volume key destroyed`
+   for each volume, with its `uid` after `keys/volumes/`. If you cannot explain it, treat the controllers as broken into.
+5. [Restore](backup.md#restore) a backup made before the volumes disappeared: check its time, and leave a margin of some
+   minutes before the line, more if you do not know when they disappeared. It brings back the volumes that it holds,
+   and takes the whole cluster back to the time of the backup.
+
+A volume that was deleted in the ordinary way does not come back like this: its node has overwritten the disk's encryption
+header, and no backup of the cluster holds that. Only a copy of the data made from inside the instance helps then.

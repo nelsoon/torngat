@@ -1105,6 +1105,18 @@ async fn a_delete_says_that_its_clean_up_is_not_finished() {
         assert_eq!(e.of_web().await, Vec::<String>::new());
         e.store.shutdown().await.unwrap();
     };
+    let first = async {
+        let e = Env::with_project().await;
+        let uri = delete_of(e.web_uid().await);
+        e.leave_operations(20).await;
+        let (s, v) = held(&e, &uri).await;
+        let why = v["cleanup"].as_str().unwrap_or_default();
+        assert!(why.contains("send the same delete again"), "{v}");
+        assert_eq!((s, &v), (200, &json!({"cleanup": why})));
+        assert_eq!(e.answer("DELETE", &uri).await.0, 404);
+        assert_eq!(e.of_web().await, Vec::<String>::new());
+        e.store.shutdown().await.unwrap();
+    };
     let project = async {
         let e = Env::with_project().await;
         let uri = delete_of(e.web_uid().await);
@@ -1116,7 +1128,7 @@ async fn a_delete_says_that_its_clean_up_is_not_finished() {
         assert_eq!(e.of_web().await, Vec::<String>::new());
         e.store.shutdown().await.unwrap();
     };
-    tokio::join!(organization, project);
+    tokio::join!(organization, first, project);
 }
 
 /// Creates sent at the same time as deletes: what a create made is in a project that is there, and

@@ -554,6 +554,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
     (
+        "crates/apiserver/src/platform/placement.rs",
+        "list",
+        "the prefix of the `Kind` it is given (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one organization or project",
+    ),
+    (
         "crates/apiserver/src/crud.rs",
         "any_keyed",
         "the prefix of its caller: a `Kind`'s (`any`), the nodes' (`delete_node`)",
@@ -589,22 +594,22 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the prefix of its caller, `list`'s too: a `Kind`'s, the instances', the nodes'",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "remove_node",
         "the node's and its identity's keys, from `delete_node`",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "role_write",
         "the node record's key, from its callers (a node's update, a member's spec)",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "undecommission",
         "the node's key, from `delete_node` and `remove_node`",
     ),
     (
-        "crates/apiserver/src/node_records.rs",
+        "crates/apiserver/src/platform/node_records.rs",
         "read_together",
         "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'",
     ),
@@ -619,7 +624,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "a volume type's or a pool's key (`TYPES`, `POOLS`), from its callers",
     ),
     (
-        "crates/apiserver/src/tenancy.rs",
+        "crates/apiserver/src/platform/organizations.rs",
         "repeated",
         "the request record's key, from `create_organization`",
     ),
@@ -2050,13 +2055,13 @@ const UNBUILT: &[(&str, &str, &str, &str)] = &[];
 const CONDITION_ONLY: &[(&str, &str, &str)] = &[
     // A token bound to a name, made only while the name has no identity (#181, Q185 a).
     (
-        "crates/apiserver/src/join_tokens.rs",
+        "crates/apiserver/src/platform/join_tokens.rs",
         "create_bound",
         "platform/nodeidentities",
     ),
     // A registration, made only while the name has no identity.
     (
-        "crates/apiserver/src/registrations.rs",
+        "crates/apiserver/src/platform/registrations.rs",
         "create_node_registration",
         "platform/nodeidentities",
     ),
@@ -3352,14 +3357,20 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
     (
         "api/src/iam.rs",
         "platform",
-        1,
-        "the node a role is on, in its text",
+        2,
+        "the node a role is on, in its text; the kind of a custom role's owner",
     ),
     ("api/src/name.rs", "platform", 1, "the platform's path"),
     ("api/src/tenancy.rs", "platform", 1, "the list itself"),
     ("api/src/tenancy.rs", "system", 1, "the list itself"),
     ("api/src/tenancy.rs", "torngat", 1, "the list itself"),
     ("api/src/tenancy.rs", "default", 1, "the list itself"),
+    (
+        "api/src/view/samples.rs",
+        "torngat",
+        1,
+        "an audience, for tests",
+    ),
     (
         "crates/agent/src/router.rs",
         "default",
@@ -3374,6 +3385,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         "a part of `iam`",
     ),
     ("crates/cli/src/main.rs", "torngat", 1, "the command"),
+    (
+        "crates/cli/src/output.rs",
+        "platform",
+        1,
+        "what is in no project, in a table",
+    ),
     (
         "crates/controller/src/keys.rs",
         "platform",

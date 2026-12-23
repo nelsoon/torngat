@@ -8,8 +8,8 @@ use torngat_api::node::Role;
 use torngat_members::removal::{removal_key, removals_prefix};
 use torngat_store::{Key, KeyError, Prefix, Versioned};
 
-use crate::handlers::{boot_record_key, identity_key};
-use crate::members::member_err;
+use super::members::member_err;
+use super::nodes::{boot_record_key, identity_key};
 use crate::{ApiError, AppState};
 
 /// The records of some nodes, by key: a node without one of a kind has no entry. It can hold a few

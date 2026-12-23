@@ -14,7 +14,8 @@ use torngat_api::registration::{
 };
 use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction};
 
-use crate::handlers::{ListQuery, ListResponse, body, identity_key, name, node_key, query};
+use super::nodes::identity_key;
+use crate::handlers::{ListQuery, ListResponse, body, name, node_key, query};
 use crate::{ApiError, AppState};
 
 /// Same layout as the controller's `keys::node_registration`, which the join reads.

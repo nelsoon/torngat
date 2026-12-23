@@ -82,6 +82,11 @@ no option to skip the check.
 - `--key-file PATH` (`TORNGAT_KEY_FILE`): the administrator's key file (its certificate, then its key, PEM), default
   `~/.config/torngat/admin.pem`. The key is never taken on the command line, never printed, and never sent: the
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
+- `--session NAME` (`TORNGAT_SESSION`): act as the person of a [session](../user/sign-in.md), not with the
+  administrator's key. Without it, the key file is used if there is one (given, or at its default place), else the one
+  session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
+  variables, are refused. **No session can be made yet.** `torngat whoami` says who the API takes you for (with a key, give
+  `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
@@ -214,7 +219,7 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   when its host is an IP address or a DNS name in lowercase; any other is called "an address given to --api".
 - If a key file, or a line of one, is pasted by mistake into an option, no error or other message of `torngat` repeats
   any part of it. PEM armour (`-----`, the dashes around `BEGIN PRIVATE KEY`) in any argument, or in
-  `TORNGAT_API`, `TORNGAT_PROJECT`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
+  `TORNGAT_API`, `TORNGAT_PROJECT`, `TORNGAT_SESSION`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
   a message that shows none of it, and nothing is sent (exit code 2). Where a
   path or `--label` goes, text that is clearly a key is refused with `this looks like key text, not a file path`: a
   line break or other control character, a space at either end, or more than 1024 bytes. A single line of a
@@ -563,6 +568,33 @@ torngat instance delete vm-1
   changed it in between, they try again, up to 3 more times.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
   drive your terminal.
+
+## Where instances, volumes and images are
+
+```sh
+torngat placement instances
+torngat placement instances --node n1
+torngat placement volumes --pool n1-data
+torngat --project acme/web placement volumes
+torngat placement images -o json
+```
+
+`instance list`, `volume list` and `image list` show what a project's users may read, which says nothing of a node or a
+storage pool. `placement` shows it, for every project and the platform, or for the project of `--project` (or
+`TORNGAT_PROJECT`) alone.
+
+- `--node` shows only what is on that node, and `--pool` only the volumes of that storage pool. A volume is on the node of
+  its pool. A name that does not exist gives an empty list. What was on an earlier node of the same name, since removed,
+  is not on this one: it is in the list without `--node` only. If the node is removed while the list is being read, the
+  list ends early.
+- `-o json` prints for each object its `kind`, `organization`, `project`, `name`, `uid`, `generation`, `cell` and
+  `phase`; for an instance or an image `node` and `node_uid`; for an instance `runtime`; for a volume `pool`,
+  `granted_bytes`, `formatted`, `open` (its node has it open) and `attached_to`; for a volume or an image `size_bytes`.
+  What a customer wrote is not there but for the names: no user data, SSH keys, labels, descriptions or image URLs.
+- Only the platform's administrator reads it (`platform.admin`), not its viewer.
+- The API: `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, with `org`, `project` (with its `org`),
+  `name`, `uid`, `node`, `pool` (volumes only), `page_size` and `page_token` in the query. A page can hold fewer than
+  `page_size`, or none, and still not be the last: read on until an answer has no `next_page_token`.
 
 ## Images
 
