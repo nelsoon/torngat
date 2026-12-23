@@ -26,8 +26,8 @@ pub const MAX_SESSION_LIFE: Duration = Duration::seconds(*TOKEN_AGE_SECONDS.end(
 /// How far a provider's clock can be ahead: as much as when its token was checked.
 const TOKEN_LEEWAY: Duration = Duration::seconds(60);
 
-/// A session that was made or read here, so one that holds together. Nothing
-/// changes one: its end is set when it is made.
+/// A session that was made or read here, so one that holds together. Nothing changes one: its
+/// end is set when it is made.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredSession(Record);
 
