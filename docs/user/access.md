@@ -61,6 +61,8 @@ torngat role create acme/night-shift --title "Night shift" \
   --permission compute.instances.list,compute.instances.get,compute.instances.update
 torngat access grant night-shift user:corp/00u1ab2cd --role-owner organization --project acme/web
 torngat role update acme/night-shift --add compute.instances.openConsole
+torngat access list --role night-shift --role-owner organization --project acme/web
+torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
 torngat role delete acme/night-shift
 ```
 
@@ -74,7 +76,9 @@ torngat role delete acme/night-shift
 - Everyone in the organization can read a role with its title and description: put nothing secret there.
 - A role that somebody has cannot be deleted: take it back from them first. The answer names the first ten grants, if you
   may list them. `torngat access list --org acme --role night-shift --role-owner organization` lists those on the
-  organization, and with `--project acme/web` those on a project. A grant that cannot be read is only in the whole list.
+  organization, and with `--project acme/web` those on a project. With `--project acme/web --inherited` it lists everyone
+  who has the role in the project, also from the organization. A grant that cannot be read is only in the whole list; one
+  that gives nothing is shown, with `no` under COUNTS.
 - `torngat role list --org acme --permission compute.instances.update` lists the roles that hold a permission.
 - **When `list` says that a role cannot be read**, it gives nothing to anyone. Take back its grants, delete it, make it again
   and give it again.

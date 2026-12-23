@@ -968,7 +968,7 @@ fn what_would_do(message: &str, detail: &Value) -> String {
             ""
         };
         would_do += &format!(
-            ". Of your organization's own roles: {}{more}",
+            ". Of your organization's own roles, one of these would do: {}{more}",
             own.join(", ")
         );
     }
@@ -1263,12 +1263,14 @@ mod tests {
         let mut own: Value = serde_json::from_slice(lacks).unwrap();
         own["error"]["details"][0]["custom_roles"] = serde_json::json!(["editor", "ops"]);
         let said = error_text(403, own.to_string().as_bytes());
-        let of_own = "would do: editor, admin. Of your organization's own roles: editor, ops";
+        let of_own = "would do: editor, admin. \
+                      Of your organization's own roles, one of these would do: editor, ops";
         assert!(said.ends_with(of_own), "{said}");
         own["error"]["details"][0]["more_roles"] = true.into();
         own["error"]["details"][0]["roles"] = serde_json::json!([]);
         let said = error_text(403, own.to_string().as_bytes());
-        let of_own = "on orgs/acme. Of your organization's own roles: editor, ops, and more";
+        let of_own = "on orgs/acme. Of your organization's own roles, one of these would do: \
+                      editor, ops, and more";
         assert!(said.ends_with(of_own), "{said}");
     }
 }

@@ -542,8 +542,10 @@ torngat role show editor
 torngat role list --org acme
 torngat role create acme/ops --permission compute.instances.get,compute.instances.list --title "Operations"
 torngat role update acme/ops --add compute.instances.update
-torngat role delete acme/ops
 torngat access grant ops user:corp/00u1ab2cd --role-owner organization --project acme/web
+torngat access list --role ops --role-owner organization --project acme/web --inherited
+torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
+torngat role delete acme/ops
 torngat access grant admin user:corp/00u1ab2cd --org acme
 torngat access list --org acme
 torngat access list --project acme/web --inherited
@@ -562,8 +564,13 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
   `--permission` can be repeated, or take several with commas. In an `update` it is the whole list; `--add` and `--remove`
   change the one there is, and read it again if somebody else changed it meanwhile.
 - `grant` gives the predefined role of a name. For one of the organization's own, add `--role-owner organization`.
-- `access list --role ROLE` shows only who has that role: the predefined one of the name, or with
-  `--role-owner organization` the organization's own. `role list --org ORG --permission PERMISSION` shows only the roles
+- `access list --role ROLE` shows only the grants of that role: the predefined one of the name, or with
+  `--role-owner organization` the organization's own; a note says so when there is none. With `--project` alone they are
+  those given on the project. Add `--inherited` for everyone who has the role in the project, also from the organization.
+  A grant that cannot be read is in no such list, only in the whole one. One that gives nothing is shown, with `no` under
+  COUNTS.
+- `role delete` is refused while somebody has the role: revoke its grants first.
+- `role list --org ORG --permission PERMISSION` shows only the roles
   that hold that permission.
 - `list --inherited` with `-o json` prints the API's whole answer, not only the list.
 - An answer `PERMISSION_DENIED` also names the roles that would do, those of the organization's own apart.

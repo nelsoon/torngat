@@ -104,6 +104,11 @@ pub fn sanitize(bytes: &[u8]) -> String {
     out
 }
 
+/// [`sanitize`]d text in one line.
+pub fn one_line(text: &str) -> String {
+    sanitize(text.as_bytes()).replace(['\n', '\t'], " ")
+}
+
 /// Pretty JSON, with hidden characters written as JSON escapes (serde leaves bidi overrides and
 /// the like as they are, and a terminal would act on them).
 pub fn pretty_json(v: &Value) -> String {
@@ -124,10 +129,9 @@ pub fn pretty_json(v: &Value) -> String {
 
 /// Aligned columns, two spaces apart; the last column is not padded.
 pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let clean = |s: &str| sanitize(s.as_bytes()).replace(['\n', '\t'], " ");
     let rows: Vec<Vec<String>> = rows
         .iter()
-        .map(|r| r.iter().map(|c| clean(c)).collect())
+        .map(|r| r.iter().map(|c| one_line(c)).collect())
         .collect();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for r in &rows {

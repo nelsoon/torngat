@@ -203,8 +203,6 @@ const OWN: &str = "organization:";
 
 // ---------- the routes ----------
 
-/// The predefined roles that someone can be given in an organization, then its own by name: what a
-/// member chooses from.
 #[derive(Debug, Deserialize)]
 pub struct RolesQuery {
     page_size: Option<usize>,
@@ -213,6 +211,8 @@ pub struct RolesQuery {
     permission: Option<String>,
 }
 
+/// The predefined roles that someone can be given in an organization, then its own by name: what a
+/// member chooses from.
 pub async fn list_custom_roles(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
@@ -254,6 +254,8 @@ pub async fn list_custom_roles(
         next_page_token = last.map(|(key, _)| format!("{OWN}{}", last_segment(key)));
     }
     if let Some(asked) = &q.permission {
+        // By what the role says that it holds. Once a permission is split (`torngat_iam`'s `IMPLIES`),
+        // a role that holds a part by implication is missed here.
         items.retain(|r| r.permissions.contains(asked));
     }
     Ok(Show(ListResponse {

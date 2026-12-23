@@ -984,6 +984,40 @@ async fn an_organization_s_own_roles() {
         e.ok(&args).await.stdout.contains("user:corp/ann")
     };
     assert!(of(&["--role-owner=organization"]).await && !of(&[]).await);
+    // Given on the organization it is had in the project too, which only --inherited shows.
+    let zed = ["access", "grant", "ops", "user:corp/zed", "--org=acme"];
+    let own = "--role-owner=organization";
+    let zed = e.ok(&[&zed[..], &[own]].concat()).await.json();
+    e.ok(&["access", "grant", "viewer", "user:corp/eve", "--org=acme"])
+        .await;
+    let who = async |rest: &[&str]| {
+        let args = [&["access", "list", "--project=acme/web"], rest].concat();
+        let o = e.ok(&args).await;
+        let who = ["ann", "zed", "eve"].map(|id| o.stdout.contains(&format!("user:corp/{id}")));
+        (who, o.stderr)
+    };
+    let none = String::new();
+    let ops = "--role=ops";
+    assert_eq!(who(&[ops, own]).await, ([true, false, false], none.clone()));
+    let all = [ops, own, "--inherited"];
+    assert_eq!(who(&all).await, ([true, true, false], none.clone()));
+    let json = [&all[..], &["-o=json"]].concat();
+    let json = [&["access", "list", "--project=acme/web"], &json[..]].concat();
+    let policy = e.ok(&json).await.json();
+    assert_eq!(policy["bindings"].as_array().unwrap().len(), 2, "{policy}");
+    let viewers = who(&["--role=viewer", "--inherited"]).await;
+    assert_eq!(viewers, ([false, false, true], none));
+    // Without the owner nobody has it, and why is said.
+    for rest in [&[ops][..], &[ops, "--inherited"]] {
+        let (found, said) = who(rest).await;
+        assert_eq!(found, [false; 3], "{rest:?}");
+        assert!(
+            said.contains("only the predefined role"),
+            "{rest:?}: {said}"
+        );
+    }
+    let zed = zed["metadata"]["uid"].as_str().unwrap();
+    e.ok(&["access", "revoke", zed, "--org=acme"]).await;
     let with = async |permission: &str| {
         let args = ["role", "list", "--org=acme", "--permission", permission];
         e.ok(&args).await.stdout.contains("ops ")
@@ -1045,11 +1079,12 @@ async fn a_role_changed_meanwhile_is_read_again() {
                 } else {
                     ("b", "2")
                 };
-                let role = json!({"owner": "organization", "etag": etag, "permissions": [held]});
+                let role = json!({"owner": "organization", "etag": etag, "permissions": [held],
+                                  "inactive_permissions": ["old\u{1b}[2J\nx"]});
                 return axum::Json(role).into_response();
             }
             seen.push(serde_json::from_slice::<Value>(&body).unwrap());
-            let status = if seen.len() == 1 { 409 } else { 200 };
+            let status = [409, 200, 403][seen.len() - 1];
             let status = axum::http::StatusCode::from_u16(status).unwrap();
             (status, axum::Json(json!({}))).into_response()
         }
@@ -1059,8 +1094,21 @@ async fn a_role_changed_meanwhile_is_read_again() {
     let args = ["role", "update", "acme/ops", "--add=x.c"];
     let o = e.exec(&args, "key", &api).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
+    // What is set aside is told once, when it is gone, in one line and as no terminal acts on it.
+    assert_eq!(
+        o.stderr.matches("were taken out").count(),
+        1,
+        "{}",
+        o.stderr
+    );
+    assert_eq!(o.stderr.lines().count(), 1, "{}", o.stderr);
+    assert!(!o.stderr.contains('\u{1b}'), "{}", o.stderr);
+    let o = e.exec(&args, "key", &api).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(!o.stderr.contains("taken out"), "{}", o.stderr);
     let want = [
         json!({"etag": "1", "permissions": ["a", "x.c"]}),
+        json!({"etag": "2", "permissions": ["b", "x.c"]}),
         json!({"etag": "2", "permissions": ["b", "x.c"]}),
     ];
     assert_eq!(*sent.lock().unwrap(), want);

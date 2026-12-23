@@ -108,8 +108,8 @@ pub(crate) struct Change {
 }
 
 impl Change {
-    /// The list to send for the role `found`.
-    fn of(&self, found: &Value) -> Result<Vec<String>, String> {
+    /// The list to send for the role `found`, and what it leaves out as this version sets it aside.
+    fn of(&self, found: &Value) -> Result<(Vec<String>, Vec<String>), String> {
         let listed = |field: &str| {
             let names = found[field].as_array().into_iter().flatten();
             let names = names.filter_map(Value::as_str).map(str::to_owned);
@@ -130,13 +130,7 @@ impl Change {
                 holds.push(name.clone());
             }
         }
-        if !aside.is_empty() {
-            eprintln!(
-                "note: these permissions gave nothing in this version and are taken out: {}",
-                aside.join(", ")
-            );
-        }
-        Ok(holds)
+        Ok((holds, aside))
     }
 }
 
@@ -161,8 +155,9 @@ pub(crate) enum AccessCmd {
         /// For a project: those given on its organization too, which count in it
         #[arg(long)]
         inherited: bool,
-        /// Only those that give this role: the predefined one of the name, without --role-owner
-        #[arg(long, value_parser = parse_role, conflicts_with = "inherited")]
+        /// Only those that give this role: the predefined one of the name, without --role-owner. For
+        /// a project, those given on it alone; with --inherited, all who have the role in it
+        #[arg(long, value_parser = parse_role)]
         role: Option<RoleName>,
         /// With --role, for one that the organization made itself: `organization`
         #[arg(long, value_parser = ["organization"], requires = "role")]
@@ -291,6 +286,16 @@ async fn warn_of_few(c: &Client, on: &On, roles: &str) {
     eprintln!("warning: this organization has {has} the platform's operator can restore access");
 }
 
+/// Says why nobody was found, when the role asked for can be one of the organization's own.
+fn note_of_owner(nobody: bool) {
+    if nobody {
+        eprintln!(
+            "note: only the predefined role of that name was looked for; for one that the \
+             organization made itself, add --role-owner organization"
+        );
+    }
+}
+
 /// Asks before a role is given to a group that its provider names by a name.
 async fn ask_of_group(
     c: &Client,
@@ -335,9 +340,19 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
                 if let Some(owner) = role_owner {
                     path += &format!("&role_owner={owner}");
                 }
-                return show_list(c, cli, &path, &output::ROLE_BINDINGS).await;
+                let bindings = list_all(c, &path).await?;
+                note_of_owner(role.is_some() && role_owner.is_none() && bindings.is_empty());
+                show_items(cli, bindings, &output::ROLE_BINDINGS);
+                return Ok(());
             }
             let mut policy = parse(&c.request("GET", &format!("{path}/policy"), None).await?)?;
+            if let (Some(role), Some(bindings)) = (role, policy["bindings"].as_array_mut()) {
+                bindings.retain(|b| {
+                    let owner = b["spec"]["role_owner"].as_str();
+                    b["spec"]["role"] == role.as_str() && owner == role_owner.as_deref()
+                });
+                note_of_owner(role_owner.is_none() && bindings.is_empty());
+            }
             if cli.output == Some(crate::Format::Json) {
                 print_json(&policy);
                 return Ok(());
@@ -460,6 +475,7 @@ async fn update_role(
                 .into(),
         );
     }
+    let mut aside = Vec::new();
     let mut left = if of_it { RMW_TRIES } else { 1 };
     loop {
         left -= 1;
@@ -468,13 +484,19 @@ async fn update_role(
             if found["owner"].is_null() {
                 return Err("this is a predefined role, which nobody changes".into());
             }
-            sent = change.of(&found)?;
+            (sent, aside) = change.of(&found)?;
             body["permissions"] = json!(sent);
             body["etag"] = found["etag"].clone();
         }
         match c.request("PATCH", path, Some(bytes(&body))).await {
             Ok(changed) => {
                 answer(&changed);
+                if !aside.is_empty() {
+                    eprintln!(
+                        "note: these permissions gave nothing in this version and were taken out: {}",
+                        output::one_line(&aside.join(", "))
+                    );
+                }
                 return Ok(());
             }
             Err(e) if e.status == 409 && left > 0 => {}
@@ -522,8 +544,13 @@ mod tests {
             remove: remove.iter().map(|s| (*s).into()).collect(),
         };
         let found = json!({"permissions": ["a", "b"], "inactive_permissions": ["old"]});
-        assert_eq!(change(&["c", "a"], &["b"]).of(&found).unwrap(), ["a", "c"]);
-        assert_eq!(change(&[], &["old"]).of(&found).unwrap(), ["a", "b"]);
+        let of = |add: &[&str], remove: &[&str]| change(add, remove).of(&found).unwrap();
+        let old = vec!["old".to_owned()];
+        assert_eq!(
+            of(&["c", "a"], &["b"]),
+            (vec!["a".into(), "c".into()], old.clone())
+        );
+        assert_eq!(of(&[], &["old"]), (vec!["a".into(), "b".into()], old));
         let why = change(&[], &["B"]).of(&found).unwrap_err();
         assert!(why.contains("does not hold B"), "{why}");
         let damaged = json!({"unreadable": true, "permissions": []});
