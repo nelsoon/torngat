@@ -93,9 +93,9 @@ pub(crate) enum OrgCmd {
     Delete {
         #[arg(value_parser = parse_name)]
         name: Name,
-        /// Do not ask: needed without a terminal
-        #[arg(long)]
-        yes: bool,
+        /// Confirm without a terminal: the organization's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
     },
 }
 
@@ -180,12 +180,15 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             Ok(())
         }
         OrgCmd::Update { name, texts } => texts.update(c, &format!("/v1/orgs/{name}")).await,
-        OrgCmd::Delete { name, yes } => {
+        OrgCmd::Delete {
+            name,
+            confirm: confirmed,
+        } => {
             eprintln!(
                 "Deleting organization {name} cannot be undone, and its name can never be used \
                  again."
             );
-            confirm(("organization", name), yes.then_some(name), "--yes")?;
+            confirm(("organization", name), confirmed.as_ref())?;
             delete(c, &format!("{ORGS_PATH}/{name}")).await
         }
     }

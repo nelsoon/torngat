@@ -477,7 +477,7 @@ torngat org create acme --display-name "Acme Inc." [--description TEXT] [--reque
 torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group"
-torngat org delete acme [--yes]
+torngat org delete acme [--confirm acme]
 
 torngat project create acme/web [--display-name TEXT] [--description TEXT]
 torngat project list --org acme
@@ -490,7 +490,7 @@ torngat project delete acme/web [--uid UID]
 - A delete is refused while something is in the object. Without `--uid`, a project's delete is of the project that has the
   name now; give it in a script that may send the delete again.
 - `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
-  again. `--yes` skips the question; without a terminal it is needed, or nothing is sent.
+  again. `--confirm <name>` gives the same name; without a terminal it is needed. With another name nothing is sent.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.

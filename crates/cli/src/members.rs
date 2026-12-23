@@ -95,14 +95,13 @@ pub(crate) async fn show_removals(
 }
 
 /// The typed confirmation of an act that cannot be taken back (`force-remove`, `forget`, `org
-/// delete`): the name of the `what` (a node, an organization), given with `flag` (`given`), or
-/// typed at a prompt written to `out` and read from `input` when that is a terminal (`tty`).
-/// Refused otherwise. `--confirm` takes only a name (key text pasted there by mistake is refused
-/// by the parser, unprinted), and a wrong one is not repeated.
+/// delete`): the name of the `what` (a node, an organization), given with `--confirm`
+/// (`given`), or typed at a prompt written to `out` and read from `input` when that is a terminal
+/// (`tty`). Refused otherwise. `--confirm` takes only a name (key text pasted there by mistake is
+/// refused by the parser, unprinted), and a wrong one is not repeated.
 fn confirm_name(
     (what, name): (&str, &Name),
     given: Option<&Name>,
-    flag: &str,
     tty: bool,
     input: &mut dyn std::io::BufRead,
     out: &mut dyn Write,
@@ -117,7 +116,7 @@ fn confirm_name(
     }
     if !tty {
         return refused(&format!(
-            "standard input is not a terminal: give {flag} to confirm without one"
+            "standard input is not a terminal: give --confirm {name} to confirm without one"
         ));
     }
     write!(out, "Type the {what}'s name ({name}) to go on: ")
@@ -135,20 +134,12 @@ fn confirm_name(
 }
 
 /// [`confirm_name`] on standard input, its prompt on standard error.
-pub(crate) fn confirm(
-    named: (&str, &Name),
-    given: Option<&Name>,
-    flag: &str,
-) -> Result<(), String> {
+pub(crate) fn confirm(named: (&str, &Name), given: Option<&Name>) -> Result<(), String> {
     use std::io::IsTerminal;
     let stdin = std::io::stdin();
     let tty = stdin.is_terminal();
     let (input, out) = (&mut stdin.lock(), &mut std::io::stderr());
-    confirm_name(named, given, flag, tty, input, out)
-}
-
-fn confirm_node(node: &Name, given: Option<&Name>) -> Result<(), String> {
-    confirm(("node", node), given, &format!("--confirm {node}"))
+    confirm_name(named, given, tty, input, out)
 }
 
 /// `torngat node force-remove <node> <role>` (`role` given) and `torngat member forget <node>`:
@@ -168,7 +159,7 @@ pub(crate) async fn end_waits(
     cli: &Cli,
     node: &Name,
     role: Option<torngat_api::node::Role>,
-    (confirm, drop_report_time): (Option<&Name>, bool),
+    (confirmed, drop_report_time): (Option<&Name>, bool),
 ) -> Result<(), String> {
     let what = role.map_or("a member role", |r| r.name());
     let mine: Vec<Value> = removals(c, false)
@@ -235,7 +226,7 @@ pub(crate) async fn end_waits(
         eprintln!("{}", output::removal_line(r).unwrap_or_default());
         eprintln!("{}", output::end_wait_text(r));
     }
-    confirm_node(node, confirm)?;
+    confirm(("node", node), confirmed)?;
     let json = cli.output == Some(Format::Json);
     let mut answers = Vec::new();
     let mut skipped = Vec::new();
@@ -334,7 +325,7 @@ pub(crate) async fn force_compute(
     c: &Client,
     cli: &Cli,
     node: &Name,
-    confirm: Option<&Name>,
+    confirmed: Option<&Name>,
     wait: Option<u64>,
 ) -> Result<(), String> {
     let r = compute_removal(c, node).await?;
@@ -369,7 +360,7 @@ pub(crate) async fn force_compute(
         let line = format!("  {}: stopped, then {then}", output::field(h, "/instance"));
         eprintln!("{}", output::sanitize(line.as_bytes()));
     }
-    confirm_node(node, confirm)?;
+    confirm(("node", node), confirmed)?;
     let mut body = json!({"role": "compute", "number": number});
     if let Some(w) = wait {
         body["wait_seconds"] = json!(w);
@@ -465,14 +456,7 @@ mod tests {
         let confirm = |given: Option<&Name>, tty: bool, typed: &str| {
             let mut input = std::io::Cursor::new(typed.as_bytes().to_vec());
             let mut out = Vec::new();
-            let r = confirm_name(
-                ("node", &node),
-                given,
-                "--confirm n1",
-                tty,
-                &mut input,
-                &mut out,
-            );
+            let r = confirm_name(("node", &node), given, tty, &mut input, &mut out);
             (r, String::from_utf8(out).unwrap(), input.position())
         };
         let (r, prompt, _) = confirm(None, true, "n1\n");
@@ -505,24 +489,26 @@ mod tests {
         assert_eq!((prompt.as_str(), read), ("", 0));
     }
 
-    /// The same question for an organization names it so, and names its own flag.
+    /// The same question for an organization names it so.
     #[test]
-    fn the_confirmation_of_an_organization_names_it_and_its_flag() {
+    fn the_confirmation_of_an_organization_names_it() {
         let acme = n("acme");
-        let confirm = |tty, typed: &str| {
+        let confirm = |given, tty, typed: &str| {
             let (mut input, mut out) = (typed.as_bytes(), Vec::new());
             let named = ("organization", &acme);
-            let r = confirm_name(named, None, "--yes", tty, &mut input, &mut out);
+            let r = confirm_name(named, given, tty, &mut input, &mut out);
             (r, String::from_utf8(out).unwrap())
         };
         let asked = "Type the organization's name (acme) to go on: ";
-        assert_eq!(confirm(true, "acme\n"), (Ok(()), asked.to_owned()));
+        assert_eq!(confirm(None, true, "acme\n"), (Ok(()), asked.to_owned()));
         for typed in ["yes\n", "y\n", "acme2\n", "\n", ""] {
-            let e = confirm(true, typed).0.unwrap_err();
+            let e = confirm(None, true, typed).0.unwrap_err();
             assert!(e.contains("not the organization's"), "{typed:?}: {e}");
         }
-        let (r, prompt) = confirm(false, "acme\n");
-        assert!(r.unwrap_err().contains("give --yes to confirm"));
+        let (r, prompt) = confirm(None, false, "acme\n");
+        assert!(r.unwrap_err().contains("give --confirm acme to confirm"));
         assert_eq!(prompt, "");
+        let e = confirm(Some(&n("acme2")), true, "acme\n").0.unwrap_err();
+        assert!(e.contains("does not name organization acme"), "{e}");
     }
 }

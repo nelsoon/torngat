@@ -494,7 +494,7 @@ async fn organizations_and_projects_against_the_api() {
     }
 
     // Deleted from the inside out; a project by its uid, read when it is not given.
-    let o = e.run(&["org", "delete", "acme", "--yes"]).await;
+    let o = e.run(&["org", "delete", "acme", "--confirm", "acme"]).await;
     let why = "FAILED_PRECONDITION: orgs/acme is not empty, delete what is in it first: projects";
     assert!(o.stderr.contains(why), "{}", o.stderr);
     let uid = changed["metadata"]["uid"].as_str().unwrap();
@@ -513,27 +513,36 @@ async fn organizations_and_projects_against_the_api() {
     assert!(o.stderr.contains(&format!("{again} UID")), "{}", o.stderr);
     let o = e.run(&by_uid(uid)).await;
     assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
-    e.ok(&["org", "delete", "acme", "--yes"]).await;
+    e.ok(&["org", "delete", "acme", "--confirm", "acme"]).await;
     let o = e.run(&["org", "create", "acme"]).await;
     assert!(o.stderr.contains("cannot be used again"), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 
-/// Without a terminal and without `--yes`, the delete of an organization is refused before anything
-/// is sent, also with the name on standard input; it says that the name is lost, and names `--yes`.
+/// Without a terminal and without `--confirm`, or with another name in it, the delete of an
+/// organization is refused before anything is sent, also with the name on standard input; it says
+/// that the name is lost, and how to confirm.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_organization_is_not_deleted_unasked() {
     let e = Env::new().await;
     let got = counter();
     let api = counting(e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes(), got.clone()).await;
     let delete = ["org", "delete", "acme"].map(String::from);
-    let o = exec_with(&e, &api, &delete, None, b"acme\n").await;
-    assert_eq!((o.code, count(&got)), (1, 0), "{}", o.stderr);
-    for said in ["never be used again", "nothing was done", "give --yes"] {
-        assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+    let confirmed = |name: &str| [&delete[..], &["--confirm".into(), name.into()]].concat();
+    for (args, why) in [
+        (delete.to_vec(), "give --confirm acme"),
+        (
+            confirmed("acme2"),
+            "--confirm does not name organization acme",
+        ),
+    ] {
+        let o = exec_with(&e, &api, &args, None, b"acme\n").await;
+        assert_eq!((o.code, count(&got)), (1, 0), "{}", o.stderr);
+        for said in ["never be used again", "nothing was done", why] {
+            assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+        }
     }
-    let yes = [&delete[..], &["--yes".into()]].concat();
-    let o = exec_with(&e, &api, &yes, None, b"").await;
+    let o = exec_with(&e, &api, &confirmed("acme"), None, b"").await;
     assert_eq!((o.code, count(&got)), (0, 1), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
