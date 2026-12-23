@@ -512,7 +512,8 @@ async fn a_provider_s_ca_is_a_certificate() {
 }
 
 /// A record that cannot be read is never "none": reading or changing it is `503`, a list too, and no
-/// other provider is recorded until it is deleted. Its delete needs the etag, which the refusal of
+/// other provider is recorded until it is deleted (one with no uid, or with keys that can have no next
+/// generation, is such a record). Its delete needs the etag, which the refusal of
 /// one without gives, and leaves the name taken. So does a record that is another one's, or whose
 /// spec could not be recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -532,6 +533,8 @@ async fn a_damaged_provider_record_is_never_none() {
         with("/metadata/scope/org", json!("other")),
         with("/spec/issuer", json!("https://idp.example:8443")),
         with("/spec/audiences", json!([])),
+        with("/metadata/uid", json!(uuid::Uuid::nil())),
+        with("/status/keys_generation", json!(u64::MAX)),
     ] {
         e.put(RECORD, bad.to_string()).await;
         for (method, uri) in [("GET", ACME), ("GET", CORP), ("PATCH", CORP)] {
@@ -624,14 +627,14 @@ async fn an_older_copy_never_undoes_the_emergency_stop() {
 }
 
 /// Each create, change, disable, enable and delete of a provider moves the organization's state key,
-/// what it says unchanged: a write decided on the state as read before one of them is not made
+/// what it says unchanged: a write on the condition that it is as read before one of them is refused
 /// after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_write_decided_before_a_provider_changed_is_not_made() {
+async fn each_write_of_a_provider_moves_the_organization_s_state_key() {
     let e = Env::new().await;
     let state = Key::new("tenancy", ["state", "organizations", "acme"]).unwrap();
     let new = format!("{ACME}?identity_provider_id=corp");
-    for step in ["create", "change", "disable", "enable", "delete"] {
+    for step in ["create", "change", "disable", "enable", "disable", "delete"] {
         let read = e.store.get(&state).await.unwrap().unwrap();
         let done = match step {
             "create" => {
@@ -640,19 +643,14 @@ async fn a_write_decided_before_a_provider_changed_is_not_made() {
             }
             "change" => e.set("max_token_age_seconds", json!(600)).await,
             "disable" => e.set("disabled", json!(true)).await,
-            "enable" => {
-                let done = e.set("disabled", json!(false)).await;
-                e.a_minute_later().await;
-                e.set("disabled", json!(true)).await;
-                done
-            }
+            "enable" => e.set("disabled", json!(false)).await,
             _ => e.call("DELETE", CORP, None).await,
         };
         assert_eq!(done.0, 200, "{step}: {}", done.2);
         // Any write on this condition: the state key's own, as it was.
         let as_read = Precondition::Revision(read.revision);
-        let decided = e.store.put(state.clone(), read.value.clone(), as_read);
-        let refused = decided.await;
+        let refused = e.store.put(state.clone(), read.value.clone(), as_read);
+        let refused = refused.await;
         let failed = matches!(refused, Err(StoreError::PreconditionFailed { .. }));
         assert!(failed, "{step}: {refused:?}");
         let now = e.store.get(&state).await.unwrap().unwrap();

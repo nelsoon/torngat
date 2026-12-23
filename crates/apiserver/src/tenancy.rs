@@ -125,9 +125,10 @@ pub(crate) struct Resolved {
 }
 
 impl Resolved {
-    /// The write made in it puts the state key again, as it is: so a write decided on the state as
-    /// read before this one is not made after it. For a write that changes who may do what in the
-    /// object (#556).
+    /// The write made in it puts the state key again, as it is: it moves its revision. For a write
+    /// that changes who may do what in the object, so that another one that was allowed before it
+    /// can see that and be decided again: nothing decides again yet, [`transact_within`] only
+    /// resolves again (#556).
     pub(crate) fn put_again(self) -> Self {
         Self {
             again: true,
@@ -175,7 +176,8 @@ fn changed(of: &Scope) -> ApiError {
 /// Writes `operations` on `conditions` and on the condition that `within` is still as it was
 /// resolved. When that one fails, `within` is resolved again: the same object, active again (its
 /// delete was refused meanwhile), is tried again, at most [`CAS_RETRIES`] times; another object of
-/// that name is `ABORTED`, none `NOT_FOUND`, one being deleted `FAILED_PRECONDITION`. Otherwise
+/// that name is `ABORTED`, none `NOT_FOUND`, one being deleted `FAILED_PRECONDITION`. Whether the
+/// caller may still write is not decided again (#556). Otherwise
 /// the store's own answer: a failed condition has its position in `conditions`.
 pub(crate) async fn transact_within(
     st: &AppState,
