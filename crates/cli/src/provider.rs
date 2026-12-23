@@ -11,11 +11,12 @@ use torngat_api::Name;
 
 use crate::Cli;
 use crate::common::{
-    RMW_TRIES, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
-    update_body,
+    answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
-use crate::http::Client;
+use crate::http::{ApiError, Client};
 use crate::input::{holds_private_key, path_arg};
+use crate::login::RedirectHost;
+use crate::login_file::LoginFile;
 use crate::output;
 
 /// `ORG/PROVIDER`.
@@ -41,6 +42,13 @@ pub(crate) struct One {
 impl One {
     fn path(&self) -> String {
         format!("{}/{}", collection(&self.name.org), self.name.provider)
+    }
+
+    /// Asks for the custom method `name` of the provider.
+    async fn action(&self, c: &Client, name: &str, body: &Value) -> Result<Vec<u8>, ApiError> {
+        let path = format!("{}:{name}", self.path());
+        c.request("POST", &path, Some(body.to_string().into_bytes()))
+            .await
     }
 }
 
@@ -103,7 +111,8 @@ pub(crate) struct Settings {
 impl Settings {
     /// The fields of the spec that were given.
     fn fields(&self) -> Result<Vec<(&'static str, Value)>, String> {
-        let ca = self.provider_ca.as_deref().map(read_ca).transpose()?;
+        let ca = self.provider_ca.as_deref();
+        let ca = ca.map(|f| read_ca(f, "--provider-ca")).transpose()?;
         let list = |l: &Vec<String>| (!l.is_empty()).then(|| json!(l));
         let fields = [
             ("audiences", list(&self.client_ids)),
@@ -119,21 +128,20 @@ impl Settings {
     }
 }
 
-/// The certificate in `file`. One with a private key is not sent, and not shown.
-fn read_ca(file: &Path) -> Result<String, String> {
+/// The certificate in `file`, given to `option`. One with a private key is not sent, and not shown.
+pub(crate) fn read_ca(file: &Path, option: &str) -> Result<String, String> {
     let text = std::fs::read(file)
         .map(zeroize::Zeroizing::new)
-        .map_err(|e| format!("cannot read the file given to --provider-ca: {e}"))?;
+        .map_err(|e| format!("cannot read the file given to {option}: {e}"))?;
     if holds_private_key(&text) {
-        return Err(
-            "the file given to --provider-ca holds a private key: it is not shown, and \
-                    nothing was sent. Give the certificate alone"
-                .into(),
-        );
+        return Err(format!(
+            "the file given to {option} holds a private key: it is not shown, and nothing was \
+             sent. Give the certificate alone"
+        ));
     }
     let text = std::str::from_utf8(&text);
     text.map(str::to_owned)
-        .map_err(|_| "the file given to --provider-ca is not text (PEM)".into())
+        .map_err(|_| format!("the file given to {option} is not text (PEM)"))
 }
 
 #[derive(Subcommand, Debug)]
@@ -180,9 +188,32 @@ pub(crate) enum ProviderCmd {
         #[arg(long)]
         new_keys: bool,
     },
+    /// Write, on standard output, the file that people sign in with (`torngat login --file`): the
+    /// API's addresses (those given to --api: give the ones that people reach), the cluster CA's
+    /// fingerprint, the organization and the provider. It holds no secret
+    LoginFile {
+        #[command(flatten)]
+        one: One,
+        /// The client id to sign in with, when the provider has several
+        #[arg(long)]
+        client_id: Option<String>,
+        /// The name of a person's machine in the redirect address registered at the provider
+        #[arg(long, value_enum, default_value = "127.0.0.1")]
+        redirect_host: RedirectHost,
+        /// The port of the redirect address, for a provider that wants it registered; again for more
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1024..))]
+        redirect_port: Vec<u16>,
+    },
     /// Refuse every token of a provider from now on, whatever its age: the emergency stop, for a
     /// provider whose signing key is stolen
-    Disable(One),
+    Disable {
+        #[command(flatten)]
+        one: One,
+        /// Disable it even if that locks you out. Nobody signs in through a provider yet, so
+        /// nothing asks for it yet
+        #[arg(long)]
+        acknowledge_lock_out: bool,
+    },
     /// Accept the tokens of a disabled provider again, with keys fetched again: a minute after the
     /// last change of its keys at the earliest
     Enable(One),
@@ -271,7 +302,26 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             }
             Ok(())
         }
-        ProviderCmd::Disable(one) => disable(c, one).await,
+        ProviderCmd::Disable {
+            one,
+            acknowledge_lock_out,
+        } => disable(c, one, *acknowledge_lock_out).await,
+        ProviderCmd::LoginFile {
+            one,
+            client_id,
+            redirect_host,
+            redirect_port,
+        } => {
+            let read = parse(&c.request("GET", &one.path(), None).await?)?;
+            let redirect = (*redirect_host, redirect_port.clone());
+            login_file(
+                c,
+                &one.name.org,
+                client_id.as_deref(),
+                redirect,
+                &read["spec"],
+            )
+        }
         ProviderCmd::Enable(one) => enable(c, one).await,
         ProviderCmd::Delete { one, etag } => {
             let named = etag.as_ref().map(|e| format!("?etag=%22{e}%22"));
@@ -280,6 +330,54 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             Ok(())
         }
     }
+}
+
+/// Prints the login file of the provider of `org` whose `spec` was read.
+fn login_file(
+    c: &Client,
+    org: &Name,
+    client_id: Option<&str>,
+    redirect: (RedirectHost, Vec<u16>),
+    spec: &Value,
+) -> Result<(), String> {
+    let texts = |field: &str| -> Vec<String> {
+        let list = spec[field].as_array().into_iter().flatten();
+        list.filter_map(|t| t.as_str().map(str::to_owned)).collect()
+    };
+    let clients = texts("audiences");
+    let client = match (client_id, &clients[..]) {
+        (None, [one]) => one.clone(),
+        (None, _) => return Err("the provider has several client ids: give --client-id".into()),
+        (Some(id), all) if all.iter().any(|a| a == id) => id.to_owned(),
+        (Some(_), _) => return Err("--client-id is none of the provider's client ids".into()),
+    };
+    let issuer = spec["issuer"].as_str().unwrap_or_default().to_owned();
+    let provider = (issuer, client, texts("scopes"));
+    let file = LoginFile::new(
+        (c.addresses(), c.ca().cluster()),
+        org.clone(),
+        provider,
+        redirect,
+    )?;
+    let here = |url: &String| url.starts_with("https://127.") || url.contains("//localhost:");
+    if file.apis.iter().any(here) {
+        eprintln!(
+            "note: the file has an API address of this machine alone: give --api with those that \
+             people reach"
+        );
+    }
+    if !spec["ca"].is_null() {
+        eprintln!(
+            "note: this provider has an authority of its own: people also need its certificate, \
+             for --issuer-ca-file"
+        );
+    }
+    eprintln!(
+        "note: tell people the cluster CA's fingerprint another way, not with the file: {}",
+        file.ca_fingerprint
+    );
+    print_json(&json!(file));
+    Ok(())
 }
 
 /// Whether the time `new` is before `old`; no if either is not there or is no time.
@@ -293,9 +391,8 @@ fn is_earlier(new: Option<&str>, old: Option<&str>) -> bool {
 async fn enable(c: &Client, one: &One) -> Result<(), String> {
     let path = one.path();
     let read = parse(&c.request("GET", &path, None).await?)?;
-    let body = update_body(&read, |spec| spec["disabled"] = json!(false))?;
-    let body = body.to_string().into_bytes();
-    let done = c.request("PATCH", &path, Some(body)).await;
+    let body = json!({"etag": read["metadata"]["etag"]});
+    let done = one.action(c, "enable", &body).await;
     let done = done.map_err(|e| {
         if e.status != 409 {
             return e.text;
@@ -310,36 +407,22 @@ async fn enable(c: &Client, one: &One) -> Result<(), String> {
     Ok(())
 }
 
-/// The emergency stop. Sent without the etag read, so that few changes made meanwhile are in its
-/// way. Those that are (`400`: a sign-out set since it read, which it would take back; `409`: a
-/// write at the same moment) have it read and sent again, at most [`RMW_TRIES`] times in all. A
+/// The emergency stop. Nothing is read first: the API changes `disabled` alone, whatever the
+/// provider is by then, and itself tries again when another change is made at the same moment. A
 /// failure says whether the provider is stopped.
-async fn disable(c: &Client, one: &One) -> Result<(), String> {
-    let path = one.path();
-    let ProviderName { org, provider } = &one.name;
-    let not_stopped = |why: String| format!("{why}. {org}/{provider} is NOT stopped");
-    let mut why = String::new();
-    for _ in 0..RMW_TRIES {
-        let read = c.request("GET", &path, None).await;
-        let read = parse(&read.map_err(|e| not_stopped(e.text))?).map_err(not_stopped)?;
-        let mut body = json!({"spec": read["spec"]});
-        body["spec"]["disabled"] = json!(true);
-        let body = body.to_string().into_bytes();
-        match c.request("PATCH", &path, Some(body)).await {
-            Ok(done) => {
-                answer(&done);
-                return Ok(());
-            }
-            Err(e) if matches!(e.status, 400 | 409) => why = e.text,
-            Err(e) if (401..500).contains(&e.status) => return Err(not_stopped(e.text)),
+async fn disable(c: &Client, one: &One, acknowledge_lock_out: bool) -> Result<(), String> {
+    let body = json!({"acknowledge_lock_out": acknowledge_lock_out});
+    let done = one.action(c, "disable", &body).await;
+    let done = done.map_err(|e| {
+        let ProviderName { org, provider } = &one.name;
+        let stopped = if e.status < 500 && !e.is_unknown() {
+            "NOT stopped"
+        } else {
             // It may have been made.
-            Err(e) => {
-                return Err(format!(
-                    "{}. {org}/{provider} is not known to be stopped: look at it, or run this again",
-                    e.text
-                ));
-            }
-        }
-    }
-    Err(not_stopped(why))
+            "not known to be stopped: look at it, or run this again"
+        };
+        format!("{}. {org}/{provider} is {stopped}", e.text)
+    })?;
+    answer(&done);
+    Ok(())
 }
