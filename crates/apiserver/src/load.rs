@@ -48,9 +48,12 @@ pub const KEY_SETS: usize = 32;
 const GIVEN: usize = 16;
 /// How long a decision waits for its read, the wait for its turn included.
 pub const LOAD_WITHIN: Duration = Duration::from_secs(3);
-/// How often one damaged role binding or role is logged, at most, and how many in that time.
+/// How often one damaged role binding or custom role is logged, at most, and how many of each kind
+/// in that time.
 const DAMAGED_EVERY: Duration = Duration::from_secs(60);
 const DAMAGED_LOGGED: usize = 32;
+/// What the name of a role begins with there, and no node does.
+const OF_A_ROLE: &str = "role ";
 
 /// The bound on the reads for decisions, shared by its clones.
 #[derive(Debug, Clone)]
@@ -91,14 +94,36 @@ pub(crate) struct NodeRead {
 #[derive(Debug, Default)]
 pub(crate) struct Loaded {
     pub(crate) facts: Facts,
-    /// The custom roles of the first node of the facts, for a user who belongs to it.
-    pub(crate) roles: StoredRoles,
+    /// The records of the custom roles of the first node of the facts, for a user who belongs to it:
+    /// see [`Loaded::roles`].
+    roles: Rows,
     /// The nodes of the facts, in their order.
     pub(crate) nodes: Vec<NodeRead>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
     pub(crate) checked: Option<Stamp>,
     /// Given back with the facts: the memory they take is bounded too.
     _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Loaded {
+    /// The custom roles of these names. What allows a request reads those that a role binding names,
+    /// and only a refusal all of them: a record is long.
+    pub(crate) fn roles(&self, named: impl Fn(&str) -> bool) -> StoredRoles {
+        let Some(root) = self.nodes.first() else {
+            return StoredRoles::default();
+        };
+        let rows = self.roles.iter();
+        custom_roles(&root.of, rows.filter(|(key, _)| named(last_segment(key))))
+    }
+
+    /// Whether a role binding that was read names a custom role of this name.
+    pub(crate) fn binds(&self, role: &str) -> bool {
+        let mut bindings = self.facts.chain.iter().flat_map(|on| &on.bindings);
+        bindings.any(|b| {
+            let binding = b.binding.as_ref();
+            binding.is_some_and(|b| b.role_owner.is_some() && b.role.as_str() == role)
+        })
+    }
 }
 
 impl Loads {
@@ -151,8 +176,8 @@ impl Loads {
         let found = plan
             .found(read)
             .map_err(|key| unreadable(on, format!("{} cannot be read", key.as_str())))?;
-        // Nothing makes so many.
-        if found.roles.roles.len() + found.roles.damaged.len() > MAX_CUSTOM_ROLES_PER_OWNER {
+        // Nothing makes so many. Counted before any is decoded.
+        if found.roles.len() > MAX_CUSTOM_ROLES_PER_OWNER {
             let why = format!("more than {MAX_CUSTOM_ROLES_PER_OWNER} custom roles");
             return Err(unreadable(on, why));
         }
@@ -194,11 +219,11 @@ impl Loads {
     }
 
     /// The same for the custom roles that cannot be used, and for those with permissions that are
-    /// set aside.
+    /// set aside, within a bound of their own.
     pub(crate) fn log_damaged_roles(&self, stored: &StoredRoles) {
         for role in &stored.damaged {
             let of = &role.owner;
-            if self.first_seen(format!("{of:?} {}", role.name)) {
+            if self.first_seen(format!("{OF_A_ROLE}{of:?} {}", role.name)) {
                 tracing::warn!(?of, name = ?role.name, why = %role.why,
                     "a stored custom role gives nothing: delete it and make it again");
             }
@@ -208,19 +233,23 @@ impl Loads {
                 continue;
             };
             let of = &custom.owner;
-            if self.first_seen(format!("{of:?} {}", role.name)) {
+            if self.first_seen(format!("{OF_A_ROLE}{of:?} {}", role.name)) {
                 tracing::warn!(?of, name = %role.name, permissions = ?custom.inactive,
                     "a stored custom role has permissions that give nothing here");
             }
         }
     }
 
+    /// Whether this is to be logged now. Roles and role bindings are counted apart: neither hides
+    /// the other.
     fn first_seen(&self, what: String) -> bool {
         let mut logged = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.0.elapsed() >= DAMAGED_EVERY {
             *logged = (Instant::now(), BTreeSet::new());
         }
-        logged.1.len() < DAMAGED_LOGGED && logged.1.insert(what)
+        let is_role = |l: &str| l.starts_with(OF_A_ROLE);
+        let same = logged.1.iter().filter(|l| is_role(l) == is_role(&what));
+        same.count() < DAMAGED_LOGGED && logged.1.insert(what)
     }
 }
 
@@ -369,9 +398,7 @@ impl Plan {
             let (uid, disabled) = (metadata.uid, spec.disabled);
             found.facts.providers.push(Provider { uid, disabled });
         }
-        if let Some(root) = found.nodes.first() {
-            found.roles = custom_roles(&root.of, &rows.next().unwrap_or_default());
-        }
+        found.roles = rows.next().unwrap_or_default();
         Ok(found)
     }
 }
@@ -425,15 +452,18 @@ pub(crate) fn node(of: &Scope) -> Node {
 }
 
 /// The custom roles in `rows`, which are those of `root`: an organization, or the platform.
-pub(crate) fn custom_roles(root: &Scope, rows: &[(Key, Versioned)]) -> StoredRoles {
+pub(crate) fn custom_roles<'a>(
+    root: &Scope,
+    rows: impl IntoIterator<Item = &'a (Key, Versioned)>,
+) -> StoredRoles {
     let owner = match root {
         Scope::Platform => CustomOwner::Platform,
         Scope::Organization { org } | Scope::Project { org, .. } => {
             CustomOwner::Organization(org.clone())
         }
     };
-    let rows = rows.iter().map(|(k, v)| (last_segment(k), &v.value[..]));
-    decode_roles(&owner, rows)
+    let rows = rows.into_iter();
+    decode_roles(&owner, rows.map(|(k, v)| (last_segment(k), &v.value[..])))
 }
 
 /// The role bindings in `rows`, each with the id in its key; one that does not decode too.

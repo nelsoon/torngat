@@ -124,6 +124,11 @@ async fn one_role_is_granted_where_it_is_needed() {
         assert_eq!(e.status(e.user(who), "GET", other).await, 403, "{who}");
         assert_eq!(e.status(e.user(who), "POST", NEW_NETWORK).await, 403);
     }
+    let again = e.asks(Roles::default(), WEB, give_own("billing", "ann"));
+    let (status, v) = again.await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    let what = "the role billing of the organization of user";
+    assert!(v.to_string().contains(what), "{v}");
     // Another organization has no such role.
     testing::write_project(&e.store, "globex", "web").await;
     let theirs = "/v1/orgs/globex/projects/web/roleBindings";
@@ -160,12 +165,33 @@ async fn a_stored_role_that_cannot_be_read_stops_no_other() {
     let why = json!({"applies": false, "reason": "role_unreadable"});
     assert_eq!(of_ann, [&why], "{all}");
 
-    let who = Who::User(e.user("ann").0);
-    let read = e.st.loads.read(&e.st.seam, &who, &web(), None, false).await;
-    let read = read.unwrap();
-    let of = &read.roles.damaged[0].owner;
-    let logged = |name: &str| !e.st.loads.first_seen(format!("{of:?} {name}"));
+    // One that no role binding names is read, and told, for a refusal alone.
+    let logged = |name: &str| {
+        let logged = e.st.loads.damaged.lock().unwrap();
+        let role = |l: &String| l.starts_with(OF_A_ROLE) && l.ends_with(&format!(" {name}"));
+        logged.1.iter().any(role)
+    };
     assert!(logged("ops") && logged("later") && !logged("net"));
+    e.put("iam/orgs/acme/roles/spare", json!({"v": 9})).await;
+    assert_eq!(e.status(e.user("bob"), "GET", NETWORKS).await, 200);
+    assert!(!logged("spare"));
+    assert_eq!(e.status(e.user("bob"), "POST", NEW_NETWORK).await, 403);
+    assert!(logged("spare"));
+
+    // To give the one that cannot be read is refused for that, not as a role that is not there.
+    e.grant(&web(), "admin", "pat").await;
+    let by_pat = e.asks(e.user("pat"), WEB, give_own("ops", "x")).await;
+    let by_key = e.asks(Roles::default(), WEB, give_own("ops", "x")).await;
+    for (status, v) in [by_pat, by_key] {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
+        let why = "ops of the organization has a record that cannot be read";
+        assert!(v.to_string().contains(why), "{v}");
+    }
+    let mut of_platform = give_own("ops", "x");
+    of_platform["role_owner"] = json!("platform");
+    let (_, v) = e.asks(Roles::default(), WEB, of_platform).await;
+    assert!(!v.to_string().contains("cannot be read"), "{v}");
     e.store.shutdown().await.unwrap();
 }
 
@@ -425,12 +451,27 @@ async fn the_id_of_a_role_binding_is_for_who_may_list_them() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Roles that fill their part of the log leave the role bindings theirs, and the other way around.
+#[test]
+fn damaged_roles_and_role_bindings_do_not_hide_each_other() {
+    let logged = |loads: &Loads, of: &str| {
+        let seen = |n: &i32| loads.first_seen(format!("{of}{n}"));
+        (0..100).filter(seen).count()
+    };
+    for (first, then) in [(OF_A_ROLE, "orgs/a "), ("orgs/a ", OF_A_ROLE)] {
+        let loads = Loads::default();
+        assert_eq!(logged(&loads, first), DAMAGED_LOGGED);
+        assert_eq!(logged(&loads, then), DAMAGED_LOGGED);
+    }
+}
+
 /// X50: the name of a role binding's role is put in a text by one function, with its owner: in the
-/// files that know such names, no other text is made of one.
+/// files that know such names, every line that could put one in a text is known. The command line
+/// names no role binding yet; its files are to be added with its commands (#559).
 #[test]
 fn a_grant_s_role_is_printed_with_its_owner() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let (mut dirs, mut files) = (vec![src.clone(), src.join("../../cli/src")], Vec::new());
+    let (mut dirs, mut files) = (vec![src], Vec::new());
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -449,7 +490,16 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         if of_tests || !["RoleName", "RoleBinding"].iter().any(|t| code.contains(t)) {
             continue;
         }
-        let words = ["{role", "%role", "?role", ".role)", ".role}", ".role:?}"];
+        let words = [
+            "{role",
+            "%role",
+            "?role",
+            ".role)",
+            ".role}",
+            ".role:?}",
+            ".role,",
+            ".role.to_string()",
+        ];
         let of_role = |l: &&str| words.iter().any(|w| l.contains(w));
         let file = path.file_name().unwrap().to_string_lossy();
         let lines = code.lines().map(str::trim).filter(of_role);
@@ -459,6 +509,12 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         // From a text that `role_as` made.
         r#"error.rs: "the role {role} is given only by who holds all of it: {permission} is not granted on {resource}""#,
         r#"auth.rs: "there is no {custom}role {role} to give on {on}{hint}""#,
+        // Given to `role_as`.
+        "role_bindings.rs: role_as(&new.role, new.role_owner),",
+        "role_bindings.rs: let (what, who) = (role_as(&b.role, b.role_owner), shown_as(&b.principal));",
+        // No text.
+        "role_bindings.rs: role: b.role,",
+        "role_bindings.rs: let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;",
         // `role_as` itself.
         r#"role_bindings.rs: Some(RoleOwner::Organization) => format!("{role} of the organization"),"#,
         r#"role_bindings.rs: Some(RoleOwner::Platform) => format!("{role} of the platform"),"#,

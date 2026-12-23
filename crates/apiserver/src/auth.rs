@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use torngat_api::Scope;
 use torngat_api::iam::{RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
-use torngat_iam::{By, Evaluator, Facts, Give, Outcome, Permission, Principal, Who};
+use torngat_iam::{By, Evaluator, Facts, Give, Outcome, Permission, Principal, StoredRoles, Who};
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
@@ -756,7 +756,7 @@ async fn decide(
         return Err(denied(WouldDo::default()));
     }
     let checked = caller.checked.as_ref();
-    let mut read = match on {
+    let read = match on {
         On::Node(on) => {
             let loads = &state.loads;
             loads.read(&state.seam, &who, on, checked, later).await?
@@ -775,15 +775,24 @@ async fn decide(
         tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
         ApiError::PermissionUnchecked
     };
-    state.loads.log_damaged_roles(&read.roles);
-    let with_custom = evaluator.with_stored(std::mem::take(&mut read.roles));
-    let with_custom = with_custom.map_err(|e| unchecked(&e))?;
-    let evaluator = with_custom.as_ref().unwrap_or(evaluator);
-    state.loads.log_damaged(&evaluator.damaged(&read.facts));
-    let would_do = |lacks, predefined| WouldDo {
-        predefined,
-        custom: evaluator.custom_roles(&read.facts, &who, lacks, scope),
+    let with = |stored: StoredRoles| {
+        state.loads.log_damaged_roles(&stored);
+        let with = evaluator.with_stored(stored).map_err(|e| unchecked(&e))?;
+        Ok::<_, ApiError>(with.unwrap_or_else(|| evaluator.clone()))
     };
+    let would_do = |lacks, predefined| {
+        let all = with(read.roles(|_| true))?;
+        let custom = all.custom_roles(&read.facts, &who, lacks, scope);
+        Ok::<_, ApiError>(WouldDo { predefined, custom })
+    };
+    let given = gives.map(|(role, _)| role.as_str());
+    let stored = read.roles(|name| given == Some(name) || read.binds(name));
+    let unread = stored
+        .damaged
+        .iter()
+        .any(|d| given == Some(d.name.as_str()));
+    let evaluator = with(stored)?;
+    state.loads.log_damaged(&evaluator.damaged(&read.facts));
     match evaluator.decide(&read.facts, &who, permission, scope) {
         Ok(Outcome::Allow { by }) => {
             // The administrator's key gives any role there is, and no custom role is read for it
@@ -796,7 +805,11 @@ async fn decide(
                 match may(*owner)? {
                     Give::Yes => {}
                     Give::NoSuchRole => {
-                        let own = may(Some(RoleOwner::Organization))? != Give::NoSuchRole;
+                        let own = match may(Some(RoleOwner::Organization))? {
+                            _ if unread => Own::Unreadable,
+                            Give::NoSuchRole => Own::None,
+                            _ => Own::There,
+                        };
                         return Err(no_such_role(role, *owner, own, scope));
                     }
                     Give::NotHeld(Some(lacks)) => {
@@ -809,7 +822,7 @@ async fn decide(
                             role: role_as(role, *owner),
                             permission: lacks,
                             resource: scope.to_string(),
-                            roles: would_do(lacks, roles),
+                            roles: would_do(lacks, roles)?,
                         });
                     }
                     Give::InactivePermission => {
@@ -833,7 +846,7 @@ async fn decide(
                 nodes: read.nodes,
             }))
         }
-        Ok(Outcome::Deny { held_by }) => Err(denied(would_do(permission, held_by))),
+        Ok(Outcome::Deny { held_by }) => Err(denied(would_do(permission, held_by)?)),
         Err(e) => Err(unchecked(&e)),
     }
 }
@@ -849,15 +862,30 @@ fn allowed_by(by: &By, facts: &Facts) -> String {
     format!("the role {}, by {id} on {node}", role_as(role, owner))
 }
 
-/// `own`: the organization has a custom role of this name. That is said, and never taken for what
-/// was meant.
+/// What the organization has under the name of a role that is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Own {
+    None,
+    There,
+    /// A custom role whose record cannot be read: its name is taken all the same.
+    Unreadable,
+}
+
+/// The refusal to give a role that is not found. Of a name alone, that the organization has a custom
+/// role of it is said, and never taken for what was meant.
 pub(crate) fn no_such_role(
     role: &RoleName,
     owner: Option<RoleOwner>,
-    own: bool,
+    own: Own,
     on: impl std::fmt::Display,
 ) -> ApiError {
-    let hint = if own && owner.is_none() {
+    if own == Own::Unreadable && owner == Some(RoleOwner::Organization) {
+        return ApiError::FailedPrecondition(format!(
+            "the custom role {} has a record that cannot be read: delete it and make it again",
+            role_as(role, owner)
+        ));
+    }
+    let hint = if own != Own::None && owner.is_none() {
         ": the organization has a custom role of that name, which is given with its role_owner, \
          organization"
     } else {

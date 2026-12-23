@@ -31,7 +31,7 @@ use torngat_store::{Condition, Key, Operation, Prefix, ReadSet, StoreError, Vers
 use uuid::Uuid;
 
 use crate::answer::Show;
-use crate::auth::{Authorized, no_such_role};
+use crate::auth::{Authorized, Own, no_such_role};
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query,
@@ -256,7 +256,12 @@ impl Given {
     ) -> Result<(Option<Uuid>, Option<Condition>), ApiError> {
         let Some(found) = self.catalogue.find(role, owner) else {
             let own = self.catalogue.find(role, Some(RoleOwner::Organization));
-            return Err(no_such_role(role, owner, own.is_some(), path(&self.of)));
+            let own = match own {
+                Some(_) => Own::There,
+                None if self.roles.contains_key(role.as_str()) => Own::Unreadable,
+                None => Own::None,
+            };
+            return Err(no_such_role(role, owner, own, path(&self.of)));
         };
         let Some(custom) = &found.custom else {
             return Ok((None, None));
