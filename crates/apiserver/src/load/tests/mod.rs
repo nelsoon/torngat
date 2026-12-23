@@ -75,7 +75,7 @@ impl Evaluator for As {
 fn provider(of: &Scope, uid: Uuid) -> Value {
     json!({
         "metadata": {"name": "idp", "scope": of, "uid": uid},
-        "spec": {"issuer": "https://idp.example", "audiences": ["torngat"]},
+        "spec": {"issuer": "https://idp.example", "audiences": ["torngat"], "disabled": false},
     })
 }
 
@@ -438,6 +438,14 @@ async fn a_state_that_cannot_be_read_refuses() {
         *p.pointer_mut(at).unwrap() = to;
         Some(p)
     };
+    // The emergency stop: a record that does not say whether it is on is none, though a request may
+    // leave it out.
+    let mut silent = provider(&org(), IDP);
+    let spec = silent["spec"].as_object_mut().unwrap();
+    assert_eq!(spec.remove("disabled"), Some(json!(false)));
+    // Its fields in their order, as serde alone would read them.
+    let p = provider(&org(), IDP);
+    let in_order = json!([p["metadata"], p["spec"], {"keys_generation": 1}]);
     let nil = changed("/metadata/uid", json!(Uuid::nil()));
     let other_s = changed("/metadata/name", json!("other"));
     let platform_s = Some(provider(&Scope::Platform, IDP));
@@ -450,7 +458,14 @@ async fn a_state_that_cannot_be_read_refuses() {
         (web_record.as_str(), Some(in_folder), web, false),
         (web_record.as_str(), Some(of_another), web, false),
         (web_record.as_str(), None, web, false),
-        (IDP_KEY, Some(json!({"spec": {}})), web, false),
+        (
+            IDP_KEY,
+            Some(json!({"metadata": {"uid": IDP}, "spec": {}})),
+            web,
+            false,
+        ),
+        (IDP_KEY, Some(silent), web, false),
+        (IDP_KEY, Some(in_order), web, false),
         (IDP_KEY, nil, acme, false),
         (IDP_KEY, other_s, acme, false),
         (IDP_KEY, platform_s, acme, false),

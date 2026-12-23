@@ -256,6 +256,10 @@ fn record(st: &AppState, p: &ProviderName, v: Versioned) -> Result<IdentityProvi
 /// `value` as the record of the provider `name` of `of`, an organization or the platform; `None`:
 /// it is none that can be used ([`record`]). The gate reads them with it too ([`crate::load`]).
 pub(crate) fn whole_record(of: &Scope, name: &str, value: &[u8]) -> Option<IdentityProvider> {
+    // Serde alone reads a list too, as the fields in their order, and takes `disabled` for false when
+    // it is not there: right for a request, not for a record, where it is the emergency stop.
+    let stored: serde_json::Value = serde_json::from_slice(value).ok()?;
+    stored.pointer("/spec/disabled")?;
     let read: IdentityProvider = serde_json::from_slice(value).ok()?;
     let m = &read.metadata;
     let its_own = m.scope == *of && m.name.as_str() == name && !m.uid.is_nil();

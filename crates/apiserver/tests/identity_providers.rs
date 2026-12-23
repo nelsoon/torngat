@@ -526,6 +526,10 @@ async fn a_damaged_provider_record_is_never_none() {
         *record.pointer_mut(pointer).unwrap() = value;
         record
     };
+    // It does not say whether the provider is disabled.
+    let mut silent = good.clone();
+    let stop = silent["spec"].as_object_mut().unwrap().remove("disabled");
+    assert_eq!(stop, Some(json!(false)));
     let create = async || e.try_create("acme", "b", spec("https://b.example")).await;
     for bad in [
         json!({"spec": "Secret"}),
@@ -535,6 +539,8 @@ async fn a_damaged_provider_record_is_never_none() {
         with("/spec/audiences", json!([])),
         with("/metadata/uid", json!(uuid::Uuid::nil())),
         with("/status/keys_generation", json!(u64::MAX)),
+        silent,
+        json!([good["metadata"], good["spec"], good["status"]]),
     ] {
         e.put(RECORD, bad.to_string()).await;
         for (method, uri) in [("GET", ACME), ("GET", CORP), ("PATCH", CORP)] {
@@ -542,6 +548,9 @@ async fn a_damaged_provider_record_is_never_none() {
             let (code, _, v) = e.call(method, uri, body).await;
             assert_eq!(code, 503, "{bad} {method} {uri}: {v}");
         }
+        let (code, text) = refusal(&e.call("DELETE", CORP, None).await);
+        assert_eq!(code, 400, "{bad}: {text}");
+        assert!(text.contains("cannot be read: to delete it"), "{text}");
         let (code, text) = refusal(&create().await);
         assert_eq!(code, 400, "{bad}: {text}");
         let why = "FAILED_PRECONDITION: the record of orgs/acme/identityProviders/corp cannot be \
