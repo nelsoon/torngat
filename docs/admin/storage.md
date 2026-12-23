@@ -337,3 +337,21 @@ A project's key belongs to that project, known by its `uid`: a project made late
   for a backup the recovery code. How long you keep backups is your rule to set.
 - **If the platform key is lost, every volume is lost.** `torngatd` then refuses to start rather than make another.
   [Back it up](backup.md).
+
+### Many volumes disappeared
+
+The controller log (`journalctl -u torngat-controller`) of the controller that leads says `the records of many volumes are
+gone: their keys were destroyed`, with `volumes=` and their number, when 10 or more volumes disappeared from the cluster
+at once without being deleted. The line comes once, after the keys are destroyed: it stops nothing. Look at once:
+
+1. **Keep the last backup made before the time of the line**, and copy it to another place. Stop whatever removes or
+   replaces old backups. A backup made after the line does not have these volumes.
+2. Do not delete the pools of these volumes, and do not install their nodes again or clear their disks. The disks are
+   still there, whole. Only their keys are gone, and the backup has them.
+3. Find out what happened before you restore: somebody may still have access. The log has one line `volume key destroyed`
+   for each volume, with its `uid` after `keys/volumes/`. If you cannot explain it, treat the controllers as broken into.
+4. [Restore](backup.md#restore) the backup. It brings back the volumes that it holds, and takes the whole cluster back to
+   the time of the backup.
+
+A volume that was deleted in the ordinary way does not come back like this: its node has overwritten the disk's encryption
+header, and no backup of the cluster holds that. Only a copy of the data made from inside the instance helps then.
