@@ -1032,3 +1032,34 @@ async fn a_policy_has_what_counts_on_a_node() {
     }
     e.store.shutdown().await.unwrap();
 }
+
+/// The policy of a project that is not there is `404`, that of one being deleted is still read, and
+/// one with more role bindings than one read takes is `503`: never a part of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_is_whole_or_refused() {
+    let e = Env::new().await;
+    let policy = async |of: &str| {
+        let uri = format!("/v1/orgs/{of}/policy");
+        let (status, _, body) = e.call(Roles::default(), "GET", &uri, json!({})).await;
+        (status, parsed(&body))
+    };
+    for of in ["acme/projects/none", "none", "none/projects/web"] {
+        let (status, v) = policy(of).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{of}: {v}");
+    }
+    let id = e.given(&web(), "viewer", "vera").await;
+    let web_uid = uid(&e.store, &web()).await;
+    change_state(&e.st, &web(), web_uid, Meanwhile::DeleteBegan).await;
+    let (status, v) = policy("acme/projects/web").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["bindings"][0]["metadata"]["uid"], json!(id));
+    let acme = org();
+    let puts = (0..=MAX_ROLE_BINDINGS_PER_NODE)
+        .map(|i| e.put_given(&acme, format!("{i:03}"), json!({"v": 9})));
+    futures_util::future::join_all(puts).await;
+    for of in ["acme", "acme/projects/web"] {
+        let (status, v) = policy(of).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{of}: {v}");
+    }
+    e.store.shutdown().await.unwrap();
+}

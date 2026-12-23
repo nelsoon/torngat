@@ -533,6 +533,8 @@ pub async fn get_policy(
         bindings: own.all().collect(),
         inherited_hidden: false,
     };
+    // Gives back its turn: no request waits for one while it has another.
+    drop(own);
     for above in authorized.above() {
         let list = Permission::IamRoleBindingsList;
         match authorized.also(list, &above.of).await {

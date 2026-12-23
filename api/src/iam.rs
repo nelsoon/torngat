@@ -537,7 +537,8 @@ pub struct RoleBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     pub node: Node,
-    /// Changes with every change of the node's own bindings.
+    /// Changes with every change of the node's own bindings, and not with what `status` says of them:
+    /// one stops applying under the same etag when its provider is disabled.
     pub etag: Etag,
     /// The node's own and those of the nodes above it, each with the node it is on.
     pub bindings: Vec<RoleBinding>,
