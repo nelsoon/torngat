@@ -3,9 +3,10 @@
 //! refused from a list at most a second old, taken only after a read of the store.
 //!
 //! Every request passes [`gate`], in three steps: limits and placement, authentication, which gives
-//! the caller as a [`Principal`], and authorization, by the permission its route names. Then it is
-//! served here or, on a controller that does not lead, the administrator is sent to the leader
-//! ([`crate::routes`]). On a listener that limits refusals (the network
+//! the caller as a [`Principal`], and authorization, by the permission its route names; between the
+//! last two, one served here takes its place among those served at once ([`crate::places`]).
+//! Then it is served here or, on a controller that does not lead, the administrator is sent to the
+//! leader ([`crate::routes`]). On a listener that limits refusals (the network
 //! one: [`crate::Listener::Network`]), a caller whose address had [`MAX_REFUSALS`] requests refused
 //! within [`REFUSAL_WINDOW`] is answered `429` without its credentials being looked at, until the
 //! window has passed, and an address has at most [`MAX_CHECKS_IN_FLIGHT`] requests whose key is
@@ -28,7 +29,7 @@ use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::routes::{self, Access, Place};
-use crate::{ApiError, AppState, Gate};
+use crate::{ApiError, AppState, Gate, Listener, body_time, places};
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -313,11 +314,16 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    refusal. A caller refused here gets `401` and learns nothing more: no address, no
 ///    controller named. The caller let through is a [`Principal`], which the handlers read; the
 ///    raw [`ClientKey`] is taken off the request.
-/// 3. What the route asks of its caller ([`crate::routes::Access`]) is decided by the gate's
+/// 3. A request that is served here, but the version, takes a place among those served at once
+///    ([`crate::places`]), or is answered `429` and its body dropped as below: before anything is
+///    read for it, its permission included. A caller refused above takes none, nor does a request
+///    that is sent on. The place is held until the handler ends, or the task that ends its work
+///    ([`crate::places::carry`]).
+/// 4. What the route asks of its caller ([`crate::routes::Access`]) is decided by the gate's
 ///    [`torngat_iam::Evaluator`], from the principal, the permission and the scope in the path,
 ///    also on a controller that then sends the request on. In this version it allows every
 ///    principal ([`torngat_iam::AllowEvery`]).
-/// 4. Then it is served here or, for the administrator on a controller that does not lead, sent
+/// 5. Then it is served here or, for the administrator on a controller that does not lead, sent
 ///    `307` to the same path and query on the leader's API, before the body is read (the client
 ///    proves its key there again; nothing is done here, nothing is written for the leader), or
 ///    answered `503` with `Retry-After` when no leader is known; in both cases the body is read
@@ -335,6 +341,20 @@ pub async fn gate(
     // No header is read: a bearer token is not a credential.
     let presented = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
     let principal = authenticate(state, presented, admitted.check, admitted.in_check).await?;
+    let held = if place == Place::Here && routes::takes_a_place(admitted.route) {
+        // One that names no listener has no part in what is kept for the loopback one.
+        let from = req.extensions().get::<Listener>().copied();
+        let from = from.unwrap_or(Listener::Network);
+        match state.places.take(from, &principal) {
+            Ok(held) => Some(Arc::new(held)),
+            Err(e) => {
+                drain(req.into_body());
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let unreadable = authorize(&gate, admitted.route, &principal, &mut req).await?;
     if let Err(e) = read_params(req.uri(), state.cluster) {
         drain(req.into_body());
@@ -346,7 +366,23 @@ pub async fn gate(
                 return Ok(answer);
             }
             req.extensions_mut().insert(principal);
-            Ok(next.run(req).await)
+            if held.is_none() {
+                return Ok(next.run(req).await);
+            }
+            // The body is read in the request's place: a client that stops sending it, or has
+            // vanished, must not keep the place.
+            let part = admitted
+                .route
+                .is_some_and(|r| r.group == routes::Group::Upload);
+            let in_all = (!part).then_some(body_time::BODY_TIME);
+            let (head, body) = req.into_parts();
+            let (body, late) = body_time::within(body, in_all);
+            let req = Request::from_parts(head, body);
+            let answer = places::holding(held, next.run(req)).await;
+            if late.is_late() {
+                return Err(ApiError::BodyTooSlow);
+            }
+            Ok(answer)
         }
         Place::Redirect(leader) => {
             let answer = redirect(leader, req.uri());
@@ -569,12 +605,12 @@ pub const DRAIN_IDLE: Duration = Duration::from_secs(2);
 /// How long [`drain`] reads a body, at most.
 pub const DRAIN_TIME: Duration = Duration::from_secs(30);
 
-/// Reads and drops the body of a request answered without it (sent to the leader, or told that
-/// there is none), after the answer: the answer was given before the body was read, and a client
-/// that is still sending it would otherwise have its connection reset under it (the unread bytes
-/// make the close a reset), and lose the answer with it. Bounded: [`DRAIN_MAX`] bytes, a pause of
+/// Reads and drops the body of a request answered without it (sent to the leader, told that there
+/// is none, or held back for want of a place), after the answer: the answer was given before the
+/// body was read, and a client that is still sending it would otherwise have its connection reset
+/// under it (the unread bytes make the close a reset), and lose the answer with it. Bounded: [`DRAIN_MAX`] bytes, a pause of
 /// [`DRAIN_IDLE`], [`DRAIN_TIME`] in all; past any bound the connection is closed as before.
-/// Only for the administrator: a caller refused gets its connection closed at once.
+/// Only for a caller whose key matched: a caller refused gets its connection closed at once.
 fn drain(body: axum::body::Body) {
     use futures_util::StreamExt;
     tokio::spawn(async move {

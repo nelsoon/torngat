@@ -77,8 +77,9 @@ pub async fn get_backup(State(st): State<AppState>) -> Result<impl IntoResponse,
         .try_acquire_owned()
         .map_err(|_| ApiError::Aborted(torngat_seam::BACKUP_BUSY.into()))?;
     let making = (st.backup.make)();
-    // A client that goes away does not stop it: it counts until it is done.
-    let made = tokio::spawn(async move {
+    // A client that goes away does not stop it: it counts until it is done, as the one backup and
+    // in the request's place.
+    let made = tokio::spawn(crate::places::carry(async move {
         let _one = one;
         let Some(backup) = making.await? else {
             return Ok(None);
@@ -87,7 +88,7 @@ pub async fn get_backup(State(st): State<AppState>) -> Result<impl IntoResponse,
         tokio::task::spawn_blocking(move || Some((repr_digest(&backup), backup)))
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))
-    })
+    }))
     .await
     .map_err(|e| ApiError::Internal(e.to_string()))??;
     let (digest, backup) = made.ok_or_else(|| {

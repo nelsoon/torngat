@@ -14,7 +14,9 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
   catalogue, evaluator (no I/O) · `keys` key hierarchy (platform, project,
   volume keys) · `local` node agent ↔ controller program socket protocol (same node) · `pki` cluster CA,
   certificates, join tokens · `proto` controller↔agent
-  protocol · `store` replicated KV on openraft · `torngatd` node daemon (init, join, run).
+  protocol · `store` replicated KV on openraft · `torngatd` node daemon (init, join, run) ·
+  `oidc` checks of sign-in tokens and a provider's keys, their fetch · `fetch` which outside
+  addresses may be reached, one request to a checked one.
 - `web/` web interface, TypeScript, only a client of the public API (`scripts/web-check.sh`; web/README.md).
 - `image/` host OS image (mkosi) · `third_party/` vendored crates · `scripts/` CI helpers.
 
@@ -34,7 +36,8 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
 - **Never weaken a test, assertion or CI rule to make a change pass.** If a test looks wrong,
   stop and say why.
 - Bug fixes: add a test that fails before the fix and passes after; say so in the PR.
-- Security-sensitive areas (`crates/keys`, `crates/pki`, `crates/attest`, recovery codes,
+- Security-sensitive areas (`crates/keys`, `crates/pki`, `crates/attest`, `crates/oidc`,
+  `crates/iam`, `crates/fetch`, recovery codes,
   backup/restore, join tokens, `api/` contracts): no new crypto primitives or parameters without
   a cited reason; never log key material, codes or tokens; check `docs/SECURITY-NOTES.md`.
 - Harness files (`CLAUDE.md`, `.claude/`, `.github/`) change agent behaviour: treat edits to
@@ -62,7 +65,8 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
 | `researcher` | sonnet | web research on established systems for a design; web tools only, no repository access |
 
 - `senior` instead of `implementer` when the code is hard to get right, not merely long:
-  security-sensitive areas (`crates/keys`, `crates/pki`, `crates/attest`, recovery, the QEMU
+  security-sensitive areas (`crates/keys`, `crates/pki`, `crates/attest`, `crates/oidc`,
+  `crates/iam`, `crates/fetch`, recovery, the QEMU
   sandbox, `api/` and `proto/` contracts); concurrency, state machines and crash recovery
   (`crates/store`, the agent's reconcile loops); a change across several crates; a bug whose
   cause is not known yet. Also when an `implementer` result failed review once: the redo goes
@@ -144,7 +148,8 @@ summary (it is our change record, SOC 2 CC8.1). The template is in
    High sensitive area.
    A diff that touches any path below is High, whatever the table gives: the risk gate fails it
    without `risk-high-approved` (`.github/workflows/test-integrity.yml`; a script checks the lists match).
-   Gate paths: `crates/keys/`, `crates/pki/`, `crates/attest/`, `crates/proto/`, `api/`, `proto/`,
+   Gate paths: `crates/keys/`, `crates/pki/`, `crates/attest/`, `crates/proto/`,
+   `crates/oidc/`, `crates/iam/`, `crates/fetch/`, `api/`, `proto/`,
    `.github/`, `.claude/`, `.config/`, `CLAUDE.md`, `docs/SECURITY-NOTES.md`.
 
 2. Badge, alert and dots must agree:
