@@ -284,3 +284,176 @@ fn a_new_field_must_be_named() {
         }
     }
 }
+
+/// Where the object is looked up that a field of a stored object names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Named {
+    /// In the project of the object that has the field, and nowhere else.
+    InItsProject,
+    /// Among what the operator offers to every project.
+    OnThePlatform,
+    /// In one of the two, as the field `platform` beside it says.
+    InItsProjectOrOnThePlatform,
+    /// Nowhere: the platform wrote it of what it had found itself, and no request can.
+    ByTheServer,
+}
+
+/// Every field of what a project holds that names another object. None is ever looked up in another
+/// project: that would be a way in for whoever may write the one and not read the other. A project's
+/// role reaches the project, and what an instance names goes with it unasked.
+fn named(kind: &str) -> Vec<(&'static str, Named)> {
+    use Named::*;
+    match kind {
+        "Instance" => vec![
+            ("spec.boot_disk.image.name", InItsProjectOrOnThePlatform),
+            ("spec.boot_disk.volume_type", OnThePlatform),
+            // Of a kind that is not served yet: nothing looks one up.
+            ("spec.claims[]", InItsProject),
+            ("spec.disks[].volume", InItsProject),
+            ("spec.interfaces[].network", InItsProject),
+            ("status.interfaces[].network", ByTheServer),
+            ("status.interfaces[].network_uid", ByTheServer),
+            ("status.node", ByTheServer),
+            ("status.node_uid", ByTheServer),
+            ("status.pending_operation", ByTheServer),
+        ],
+        "Volume" => vec![
+            ("spec.volume_type", OnThePlatform),
+            ("status.attached_to", ByTheServer),
+            ("status.fill.image", ByTheServer),
+            ("status.fill.volume", ByTheServer),
+            ("status.owner.image", ByTheServer),
+            ("status.owner.instance", ByTheServer),
+            ("status.pool.name", ByTheServer),
+            ("status.pool.uid", ByTheServer),
+        ],
+        "Image" => vec![
+            ("spec.volume_type", OnThePlatform),
+            ("status.node", ByTheServer),
+            ("status.node_uid", ByTheServer),
+        ],
+        "Network" => vec![
+            ("spec.provider.network", OnThePlatform),
+            ("status.allocations.*", ByTheServer),
+        ],
+        _ => unreachable!("{kind}"),
+    }
+}
+
+/// The fields that name no object.
+fn names_nothing(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "Instance" => &[
+            // Which of the two places the image is in.
+            "spec.boot_disk.image.platform",
+            "spec.boot_disk.keep",
+            "spec.boot_disk.size_gib",
+            "spec.capabilities[]",
+            "spec.memory_mib",
+            "spec.power_state",
+            "spec.ssh_keys[]",
+            // The guest's: nothing here reads it.
+            "spec.user_data",
+            "spec.vcpus",
+            "status.interfaces[].ip",
+            "status.interfaces[].mac",
+            "status.message",
+            "status.observed_generation",
+            "status.phase",
+            "status.runtime",
+        ],
+        "Volume" => &[
+            "spec.delete_protection",
+            "spec.size_gib",
+            "status.fill.size_bytes",
+            "status.filled",
+            "status.format_started",
+            "status.formatted",
+            "status.granted_bytes",
+            "status.message",
+            "status.open",
+            "status.owner.delete_with_it",
+            "status.phase",
+            "status.size_bytes",
+        ],
+        "Image" => &[
+            "spec.description",
+            "spec.source.checksum.sha256",
+            "spec.source.checksum.sha512",
+            // An address outside, which may be anyone's: `torngat_fetch` says which are reached.
+            "spec.source.url",
+            "status.download_bytes",
+            "status.format",
+            "status.message",
+            "status.phase",
+            "status.progress_time",
+            "status.size_bytes",
+            "status.uploaded",
+        ],
+        "Network" => &["spec.private.cidr", "status.message"],
+        _ => unreachable!("{kind}"),
+    }
+}
+
+/// Every kind of object there is: what a project holds, and the rest. A new one is in neither list, so
+/// this fails until somebody says which it is.
+#[test]
+fn every_field_that_names_an_object_says_where_it_is_looked_up() {
+    let of_projects = [
+        ("Image", stored_paths(&samples::images())),
+        ("Instance", stored_paths(&samples::instances())),
+        ("Network", stored_paths(&samples::networks())),
+        ("Volume", stored_paths(&samples::volumes())),
+    ];
+    let others = [
+        "Folder",
+        "HostNetwork",
+        "IdentityProvider",
+        "Node",
+        "Organization",
+        "Project",
+        "ProviderNetwork",
+        "StoragePool",
+        "VolumeType",
+        // Types alone: neither is stored, and no route takes one.
+        "NetworkInterface",
+        "ResourceClaim",
+    ];
+    let mut kinds: BTreeSet<String> = others.map(str::to_owned).into();
+    for (kind, stored) in of_projects {
+        kinds.insert(kind.to_owned());
+        let named = named(kind);
+        for (field, at) in &named {
+            let is_written_by_the_server = field.starts_with("status.");
+            assert_eq!(
+                *at == Named::ByTheServer,
+                is_written_by_the_server,
+                "{kind} {field}"
+            );
+        }
+        let nothing = names_nothing(kind).iter().copied();
+        let said: Vec<_> = named.into_iter().map(|n| n.0).chain(nothing).collect();
+        let once: BTreeSet<String> = said.iter().map(|f| (*f).to_owned()).collect();
+        assert_eq!(once.len(), said.len(), "{kind}: a field is there twice");
+        assert_eq!(stored, once, "{kind}: stored, against what is said here");
+    }
+
+    let mut found = BTreeSet::new();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in std::fs::read_dir(src).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_dir() {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        let types = text.lines().filter_map(|l| l.strip_prefix("pub type "));
+        found.extend(types.filter_map(|t| Some(t.split_once(" = Object<")?.0.to_owned())));
+    }
+    assert_eq!(found, kinds);
+}
+
+/// The [`paths`] of the spec and the status of these.
+fn stored_paths(objects: &[impl Serialize]) -> BTreeSet<String> {
+    let all = objects.iter().flat_map(|o| paths(&to_json(o)));
+    all.filter(|p| !p.starts_with("metadata.")).collect()
+}
