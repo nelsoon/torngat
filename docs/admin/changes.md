@@ -36,6 +36,14 @@ Every cluster has the organization `system`, for the operators' own machines. A 
 seconds after the update. It cannot be deleted. A program that reads the list of organizations sees one more: leave it out of
 what you bill. See [Your own workloads](organizations.md#your-own-workloads).
 
+## Instances with claims are refused
+
+`claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
+accepted before and did nothing. An instance that was stored with claims keeps running, but no change of its spec is
+taken while they are in it: `torngat instance stop` and `start` fail too, as they send the stored spec back. Remove the
+claims first, with a `PATCH` of the API that sends the spec with an empty `claims`, or without the field. It can be
+deleted as it is.
+
 ## Projects and organizations can be deleted
 
 - `torngat project delete ORG/PROJECT` and `torngat org delete ORG`, and `DELETE` in the API, delete a project or an
@@ -215,11 +223,23 @@ of its reads, lists, creates and changes:
   **Nobody can sign in with one yet**: the administrator's key is still the only way in.
 - An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
   one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
+- `tokens_not_before`, which signs everybody out, can be set to at most 120 seconds after the controller's time: a later
+  one is refused with `400`, as nobody could sign in until then. A minute ahead covers a provider whose clock is fast.
+  If the controller's clock is more than two minutes behind yours, your "now" is refused too: in an emergency, disable
+  the provider first, which is never refused for this.
+- A provider is stopped with `POST .../identityProviders/{name}:disable` and started again with `:enable`, which must
+  carry the `metadata.etag` you read; `torngat provider disable` and `enable` use them. **A `PATCH` that changes `disabled`
+  is refused** (`400`): change scripts that sent one. So is any change of the `spec` without the etag, also while the
+  provider is disabled. Update all controllers before you use the new `torngat`: it cannot stop a provider on an older
+  controller.
 
 ## The command-line client can keep a person's sign-in
 
 - `torngat --session NAME`, `torngat whoami` and `torngat logout` use a sign-in kept in `~/.config/torngat/sessions`
-  ([Signing in](../user/sign-in.md)). **No command makes one yet**, and the API takes none yet.
+  ([Signing in](../user/sign-in.md)). `torngat login` signs a person in, in a browser, at their
+  organization's identity provider. **The API takes no sign-in yet**, so that `torngat login` ends with its refusal.
+- `torngat provider login-file` writes a file that people sign in with (`torngat login --file`), in place of typing the
+  addresses ([For the command-line client](identity-providers.md#for-the-command-line-client)).
 - Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
   named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 
