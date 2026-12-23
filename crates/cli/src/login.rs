@@ -209,7 +209,7 @@ fn random() -> Result<Secret, String> {
         .secure_random
         .fill(&mut *bytes)
         .map_err(|_| "this machine gives no random numbers")?;
-    Ok(Secret::new(URL_SAFE_NO_PAD.encode(&*bytes)))
+    Ok(Secret::new(URL_SAFE_NO_PAD.encode(bytes.as_slice())))
 }
 
 /// Opens `url` (an `https://` one) in the person's browser, with no shell in between.
