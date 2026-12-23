@@ -921,8 +921,9 @@ instance's link cleared (one transaction).
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
 - A person's session at the CLI (`crates/cli/src/session.rs`; nothing makes one yet): a file with the ID
-  token, until when the API takes it (`whoami` says so) and the refresh token. `Client::fetch` reads the
-  file for each request, renews the token a minute before that time, or once after a `401`, under a lock
+  token, until when the API takes it (`whoami` says so), the refresh token and the fingerprint of the
+  cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
+  file for each request, renews the token a minute before that time, or once in a command after a `401`, under a lock
   on `<name>.lock`, and sends it with no client certificate. `issuer.rs` is the client for the provider's
   token endpoint: the system's certificate authorities, and private addresses too, unlike `crates/fetch`.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a

@@ -162,7 +162,8 @@ a project made later under the same name never gets the key of an earlier one. K
 
 - `torngat --session NAME`, `torngat whoami` and `torngat logout` use a sign-in kept in `~/.config/torngat/sessions`
   ([Signing in](../user/sign-in.md)). **No command makes one yet**, and the API takes none yet.
-- Nothing changes for the administrator's key: where there is a key file, it is used unless a session is named.
+- Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
+  named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 
 ## The log names the administrator key that changed a node
 

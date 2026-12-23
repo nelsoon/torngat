@@ -13,7 +13,10 @@ one.
 | Remove a session from this machine | `torngat logout` |
 
 - Without `--session`, the client uses a key file if there is one (`--key-file`, or `~/.config/torngat/admin.pem`), else
-  the one session there is.
+  the one session there is. If you give both a session and a key file, an option goes before a variable; two options, or
+  two variables, are refused.
+- A session is of one cluster, the one whose CA certificate you signed in with. With another cluster's certificate the
+  client stops and sends nothing. If your cluster gets a new CA certificate, sign in again.
 - A session is of one organization, and works only for what is in it. For anything else the client stops and sends
   nothing.
 - Give the address of each controller to `--api`, not one name for all of them: only the one that leads takes a
@@ -24,6 +27,10 @@ one.
 The platform decides until when it takes your sign-in, often sooner than your identity provider would. The client renews
 the session by itself a minute before, if your provider gave it what it needs for that. When it cannot, the command
 says why and asks you to sign in again.
+
+- The client compares that time with this machine's clock: keep the clock right. One that is ahead makes the client renew
+  the session at every command, and it tells you so.
+- If the machine stops at the very moment the session is renewed, the session can be lost: sign in again.
 
 ## The session's file
 

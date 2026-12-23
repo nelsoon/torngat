@@ -84,7 +84,8 @@ no option to skip the check.
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
 - `--session NAME` (`TORNGAT_SESSION`): act as the person of a [session](../user/sign-in.md), not with the
   administrator's key. Without it, the key file is used if there is one (given, or at its default place), else the one
-  session there is. **No session can be made yet.** `torngat whoami` says who the API takes you for (with a key, give
+  session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
+  variables, are refused. **No session can be made yet.** `torngat whoami` says who the API takes you for (with a key, give
   `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.

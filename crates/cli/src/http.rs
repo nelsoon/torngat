@@ -82,6 +82,8 @@ pub struct Client {
     /// session, and the CA's file.
     tls: Arc<rustls::ClientConfig>,
     ca_file: FileArg,
+    /// The fingerprint of that CA.
+    cluster: torngat_pki::CaHash,
     /// The session whose token is sent.
     session: Option<Place>,
 }
@@ -361,8 +363,12 @@ impl KeyFile {
 /// else in it: the operator checks the fingerprint of one certificate, so a second one added to
 /// the file would be trusted unchecked) and takes only a server certificate for the API's name
 /// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
-/// With `key`, it presents the administrator's certificate and proves its key.
-pub fn tls_config(ca_file: &FileArg, key: Option<KeyFile>) -> Result<rustls::ClientConfig, String> {
+/// With `key`, it presents the administrator's certificate and proves its key. Also the CA's
+/// fingerprint, which names the cluster.
+pub fn tls_config(
+    ca_file: &FileArg,
+    key: Option<KeyFile>,
+) -> Result<(rustls::ClientConfig, torngat_pki::CaHash), String> {
     let pem = std::fs::read(ca_file.path()).map_err(|e| read_error(ca_file, &e))?;
     let bad = || format!("{ca_file}: expected the cluster CA certificate (PEM)");
     let certs = torngat_pki::pem_certs(&pem).map_err(|_| bad())?;
@@ -372,6 +378,7 @@ pub fn tls_config(ca_file: &FileArg, key: Option<KeyFile>) -> Result<rustls::Cli
             certs.len()
         )
     })?;
+    let cluster = torngat_pki::CaHash::of(&ca);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(ca)).map_err(|_| bad())?;
     let builder = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
@@ -385,7 +392,7 @@ pub fn tls_config(ca_file: &FileArg, key: Option<KeyFile>) -> Result<rustls::Cli
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
+    Ok((config, cluster))
 }
 
 impl Client {
@@ -410,6 +417,11 @@ impl Client {
         self.session.as_ref()
     }
 
+    /// The cluster the API is verified to be of, by its CA.
+    pub fn cluster(&self) -> &torngat_pki::CaHash {
+        &self.cluster
+    }
+
     fn with(
         apis: &[String],
         key: Option<KeyFile>,
@@ -423,10 +435,11 @@ impl Client {
         if apis.is_empty() {
             return Err("no API address: give one with --api or TORNGAT_API".into());
         }
-        let tls = Arc::new(tls_config(ca_file, key)?);
+        let (tls, cluster) = tls_config(ca_file, key)?;
         Ok(Self {
             apis,
-            tls,
+            tls: Arc::new(tls),
+            cluster,
             ca_file: ca_file.clone(),
             session,
         })
@@ -444,8 +457,8 @@ impl Client {
     }
 
     /// Sends a request ([`Client::rounds`]). With a session, its token goes with it: renewed first
-    /// when it is about to end, and once when the API refuses it, as a `401` is said before any
-    /// handler, so nothing was done.
+    /// when it is about to end, and when the API refuses it, as a `401` means that nothing was done
+    /// (one such renewal in a command).
     pub async fn fetch(
         &self,
         method: &str,
@@ -563,7 +576,13 @@ impl Client {
             }
             if answer.status != 307 {
                 let (status, after) = (answer.status, answer.retry_after());
-                let text = error_text(status, &answer.bytes().await.map_err(Failed::Sent)?);
+                let text = match answer.bytes().await {
+                    Ok(body) => error_text(status, &body),
+                    // A controller that does not lead may close before its refusal is read whole:
+                    // the status says enough for a read to go on.
+                    Err(e) if is_read(method) => format!("{status}: {e}"),
+                    Err(e) => return Err(Failed::Sent(e)),
+                };
                 return Err(match (status, after) {
                     (503 | 429, Some(after)) => Failed::ComeBack(ApiError { status, text }, after),
                     (503, None) if !is_read(method) => Failed::Sent(ApiError {

@@ -2399,7 +2399,16 @@ async fn nowhere() -> String {
 /// A server of the API's certificate that reads each request's head and closes the connection
 /// without an answer, counting the requests. Its URL.
 async fn unanswering(e: &Env, got: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> String {
-    use tokio::io::AsyncReadExt;
+    closing(e, got, "").await
+}
+
+/// [`unanswering`], after sending `begun`, the beginning of an answer.
+async fn closing(
+    e: &Env,
+    got: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    begun: &'static str,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let config = testing::server_config(&e.api_tls.0, &e.api_tls.1);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}", l.local_addr().unwrap());
@@ -2422,6 +2431,8 @@ async fn unanswering(e: &Env, got: std::sync::Arc<std::sync::atomic::AtomicUsize
                     }
                 }
                 got.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tls.write_all(begun.as_bytes()).await;
+                let _ = tls.flush().await;
             });
         }
     });

@@ -595,6 +595,12 @@ impl std::io::Write for Log {
 /// The log says which step failed; neither it nor the error's text has anything of an answer.
 #[tokio::test]
 async fn a_failed_fetch_is_logged_by_its_step_and_with_nothing_of_the_answer() {
+    // Every thread takes every line, to nowhere: a callsite that another test's thread reaches first
+    // is cached as of no interest without a subscriber there, and this test's line is lost (#139).
+    let nowhere = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(std::io::sink);
+    tracing::subscriber::set_global_default(nowhere.finish()).unwrap();
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()

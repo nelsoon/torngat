@@ -9,12 +9,16 @@
 //! at once renew it once: whoever changes or removes the file holds `<name>.lock` and reads the
 //! file again first. A provider may take each refresh token only once, so a new one is stored
 //! before anything else is asked.
+//!
+//! A session is of one cluster, named by its CA's fingerprint: with another cluster's address and CA,
+//! nothing is sent, neither to its API nor to the provider.
 
 use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -72,11 +76,13 @@ impl Serialize for Secret {
 #[serde(deny_unknown_fields)]
 pub struct Session {
     version: u32,
+    /// The fingerprint of the cluster's CA.
+    cluster: String,
     organization: Name,
     pub issuer: String,
     pub client_id: String,
     /// The provider's ID token: what the API takes.
-    token: Secret,
+    pub token: Secret,
     /// Until when the API takes it, as it said; `null` until it was asked.
     #[serde(with = "time::serde::rfc3339::option")]
     until: Option<OffsetDateTime>,
@@ -118,6 +124,19 @@ impl Session {
     }
 }
 
+/// Whether `path` is one of `organization`'s. One with a `.` or `..` in it, plain or encoded, is
+/// not: a server that resolves them would take it for another organization's.
+fn is_below(organization: &Name, path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let plain = path.to_ascii_lowercase().replace("%2e", ".");
+    let plain = plain.replace("%2f", "/").replace("%5c", "/");
+    if plain.split(['/', '\\']).any(|s| s == "." || s == "..") {
+        return false;
+    }
+    path.strip_prefix(&format!("/v1/orgs/{organization}"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 fn whoami_path(organization: &Name) -> String {
     format!("/v1/orgs/{organization}/whoami")
 }
@@ -130,6 +149,11 @@ pub struct Place {
     name: Name,
     /// A renewal gave nothing: this command asks for no other.
     gave_up: AtomicBool,
+    /// This command renewed a token that the API refused: it does that once.
+    renewed_refused: AtomicBool,
+    /// A token that the API just took, of which this machine's clock says that it has ended: the
+    /// clock is wrong, and the token is sent until the API refuses it.
+    taken: Mutex<Option<Secret>>,
 }
 
 impl Place {
@@ -138,6 +162,8 @@ impl Place {
             dir,
             name,
             gave_up: AtomicBool::new(false),
+            renewed_refused: AtomicBool::new(false),
+            taken: Mutex::new(None),
         }
     }
 
@@ -230,35 +256,59 @@ impl Place {
         path: &str,
         refused: Option<&Secret>,
     ) -> Result<Secret, String> {
+        let usable = |s: &Session, ahead| s.lasts(ahead, refused) || self.is_taken(s, refused);
+        let s = self.read_for(c, path)?;
+        if usable(&s, EARLY) {
+            return Ok(s.token);
+        }
+        let lock = self.lock().await?;
+        // Another command may have renewed it meanwhile, or put another session there.
+        let mut s = self.read_for(c, path)?;
+        let mut why = format!("the session {} has ended", self.name);
+        if s.until
+            .is_some_and(|until| until <= OffsetDateTime::now_utc())
+        {
+            why.push_str(" by this machine's clock");
+        }
+        if s.until.is_none() && refused != Some(&s.token) {
+            self.ask_until(c, &lock, &mut s, &mut why).await?;
+        }
+        if !usable(&s, EARLY)
+            && !self.gave_up.load(Ordering::Relaxed)
+            && (refused != Some(&s.token) || !self.renewed_refused.swap(true, Ordering::Relaxed))
+        {
+            self.renew(c, &lock, &mut s, &mut why).await?;
+            self.gave_up.store(!usable(&s, EARLY), Ordering::Relaxed);
+        }
+        if usable(&s, Duration::ZERO) {
+            return Ok(s.token);
+        }
+        Err(format!("{why}: sign in again"))
+    }
+
+    /// The session, if it may be used for `path` at the API of `c`.
+    fn read_for(&self, c: &Client, path: &str) -> Result<Session, String> {
         let s = self.read()?;
-        let own = format!("/v1/orgs/{}", s.organization);
-        let below = path.split('?').next().and_then(|p| p.strip_prefix(&own));
-        if !below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
+        if s.cluster != c.cluster().to_string() {
+            return Err(format!(
+                "the session {} is of another cluster: its CA is not the one given. Nothing was \
+                 sent. Give the --api and --ca-file of its cluster, or sign in again to this one",
+                self.name
+            ));
+        }
+        if !is_below(&s.organization, path) {
             return Err(format!(
                 "the session {} is of the organization {} and reaches nothing else: this needs \
                  the administrator's key (--key-file, without --session)",
                 self.name, s.organization
             ));
         }
-        if s.lasts(EARLY, refused) {
-            return Ok(s.token);
-        }
-        let lock = self.lock().await?;
-        // Another command may have renewed it meanwhile.
-        let mut s = self.read()?;
-        let mut why = format!("the session {} has ended", self.name);
-        if s.until.is_none() && refused != Some(&s.token) {
-            self.ask_until(c, &lock, &mut s, &mut why).await?;
-        }
-        if !s.lasts(EARLY, refused) && !self.gave_up.load(Ordering::Relaxed) {
-            self.renew(c, &lock, &mut s, &mut why).await?;
-            self.gave_up
-                .store(!s.lasts(EARLY, refused), Ordering::Relaxed);
-        }
-        if s.lasts(Duration::ZERO, refused) {
-            return Ok(s.token);
-        }
-        Err(format!("{why}: sign in again"))
+        Ok(s)
+    }
+
+    fn is_taken(&self, s: &Session, refused: Option<&Secret>) -> bool {
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        refused != Some(&s.token) && taken.as_ref() == Some(&s.token)
     }
 
     /// Asks the API until when it takes the token of `s`, and stores it. A token that it refuses
@@ -284,11 +334,21 @@ impl Place {
             .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
             .ok_or("the API did not say until when it takes the session's token")?;
         s.until = Some(until);
+        if !s.lasts(Duration::ZERO, None) {
+            eprintln!(
+                "note: this machine's clock seems to be ahead: the API takes the session now, and \
+                 the clock says that it has ended. Set the clock"
+            );
+            let token = Secret(s.token.0.clone());
+            *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = Some(token);
+        }
         self.write(lock, s)
     }
 
     /// Asks the provider for a new token and stores it. Without one, `s` keeps the token it has,
-    /// and says `why`.
+    /// and says `why`. The session is written once before: where it cannot be, the provider is not
+    /// asked, as it may then take the old refresh token no more. A machine that stops between the
+    /// provider's answer and the second write still loses the session.
     async fn renew(
         &self,
         c: &Client,
@@ -299,6 +359,10 @@ impl Place {
         let Some(refresh) = &s.refresh else {
             return Ok(());
         };
+        if let Err(text) = self.write(lock, s) {
+            *why = text;
+            return Ok(());
+        }
         match issuer::renew(s, refresh).await {
             Ok(new) => {
                 if let (Some(next), Some(refresh)) = (new.refresh_token, &mut s.refresh) {
@@ -385,12 +449,24 @@ fn only(dir: PathBuf) -> Result<Option<Place>, String> {
     Ok(names.pop().map(|name| Place::new(dir, name)))
 }
 
-/// The session to act with: the one named, else none if there is a key file, else the only one.
+/// The session to act with: the one named, else none if there is a key file, else the only one. Of
+/// a session and a key file both given, the option goes before the variable.
 pub(crate) fn chosen(cli: &Cli) -> Result<Option<Place>, String> {
-    if cli.session.is_none() && (cli.key_file.is_some() || config_file("admin.pem")?.exists()) {
-        return Ok(None);
-    }
-    named_or_only(cli)
+    let key = match (&cli.session, &cli.key_file) {
+        (Some(_), Some(_)) => match (cli.session_option, cli.key_option) {
+            (true, true) => return Err("give --session or --key-file, not both".into()),
+            (false, false) => {
+                let why = "TORNGAT_SESSION and TORNGAT_KEY_FILE are both set: unset one, or give \
+                           --session or --key-file";
+                return Err(why.into());
+            }
+            (_, key) => key,
+        },
+        (Some(_), None) => false,
+        (None, Some(_)) => true,
+        (None, None) => config_file("admin.pem")?.exists(),
+    };
+    if key { Ok(None) } else { named_or_only(cli) }
 }
 
 fn named_or_only(cli: &Cli) -> Result<Option<Place>, String> {
@@ -428,5 +504,29 @@ mod tests {
         let secret: Secret = serde_json::from_str(r#""hidden""#).unwrap();
         assert_eq!(secret.expose(), "hidden");
         assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
+    }
+
+    #[test]
+    fn a_path_with_dots_is_not_of_the_organization() {
+        let acme = Name::new("acme").unwrap();
+        for path in [
+            "/v1/orgs/acme",
+            "/v1/orgs/acme?a=/../b",
+            "/v1/orgs/acme/projects/a..b/x.y",
+        ] {
+            assert!(is_below(&acme, path), "{path}");
+        }
+        for path in [
+            "/v1/orgs/acme2",
+            "/v1/orgs/acme/../other/projects",
+            "/v1/orgs/acme/./projects",
+            "/v1/orgs/acme/%2e%2E/other",
+            "/v1/orgs/acme/.%2e",
+            "/v1/orgs/acme/x%2F..%2fother",
+            "/v1/orgs/acme/..%5cother",
+            "/v1/orgs/acme/..\\other",
+        ] {
+            assert!(!is_below(&acme, path), "{path}");
+        }
     }
 }

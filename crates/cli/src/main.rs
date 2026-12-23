@@ -94,9 +94,15 @@ struct Cli {
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
     /// The session to act with, by its name: a person's sign-in, in place of the administrator's
-    /// key. Default: the key file if there is one, else the one session there is
+    /// key. An option goes before a variable, of --key-file and this; both as options, or both as
+    /// variables, are refused. Default: the key file if there is one, else the one session there is
     #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
     session: Option<torngat_api::Name>,
+    /// Whether --key-file and --session were given as options, not by their variables.
+    #[arg(skip)]
+    key_option: bool,
+    #[arg(skip)]
+    session_option: bool,
     /// Project for volumes, instances, images and networks of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
     project: Option<String>,
@@ -246,6 +252,17 @@ async fn version(cli: &Cli) {
         rows.push(vec!["server".into(), s.version.clone(), s.name.clone()]);
     }
     print(&output::table(&["", "VERSION", "NAME"], &rows));
+}
+
+/// `args` as a command, and which of its ways to act were options.
+fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
+    let mut command = <Cli as clap::CommandFactory>::command();
+    let matches = command.try_get_matches_from_mut(args)?;
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches);
+    let mut cli = cli.map_err(|e| e.format(&mut command))?;
+    let option = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    (cli.key_option, cli.session_option) = (option("key_file"), option("session"));
+    Ok(cli)
 }
 
 /// The API's client: with the session chosen, else with the administrator's key.
@@ -600,7 +617,7 @@ async fn main() -> ExitCode {
         eprintln!("error: {ARMOUR_REFUSED}");
         return ExitCode::from(2);
     }
-    let cli = Cli::try_parse().unwrap_or_else(|e| without_input(e).exit());
+    let cli = parse_args(std::env::args_os()).unwrap_or_else(|e| without_input(e).exit());
     // `torngat api`'s body is read first: one that holds a private key is refused before
     // anything else, as a usage error.
     let data = match &cli.command {

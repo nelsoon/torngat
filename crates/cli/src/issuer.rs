@@ -79,8 +79,9 @@ pub async fn renew(s: &Session, refresh: &Refresh) -> Result<Renewed, NotRenewed
     Ok(new)
 }
 
-/// Whether `token` says that it is a sign-in token of the session's provider, for its client. It
-/// came from the provider itself, over TLS; the API checks the signature.
+/// Whether `token` says that it is a sign-in token of the session's provider, for its client and of
+/// the same person as the one it replaces (OpenID Connect Core, 12.2). It came from the provider
+/// itself, over TLS; the API checks the signature.
 fn is_ours(s: &Session, token: &Secret) -> bool {
     let provider = Provider {
         key_source: KeySource::new(uuid::Uuid::nil(), 0),
@@ -93,7 +94,11 @@ fn is_ours(s: &Session, token: &Secret) -> bool {
         tokens_not_before: None,
         disabled: false,
     };
-    Unverified::parse(token.expose().as_bytes()).is_ok_and(|t| t.vouched_by(&provider).is_ok())
+    let Ok(old) = Unverified::parse(s.token.expose().as_bytes()) else {
+        return false;
+    };
+    Unverified::parse(token.expose().as_bytes())
+        .is_ok_and(|new| new.vouched_by(&provider).is_ok() && new.same_subject(&old))
 }
 
 /// `fields` as a form, erased when dropped.

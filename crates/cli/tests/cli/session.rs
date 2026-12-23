@@ -20,17 +20,22 @@ use super::*;
 
 const PROJECTS: &str = "/v1/orgs/acme/projects";
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
+/// What the API answers to anything but `whoami`.
+const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
 const REFRESH: &str = "refresh-secret+1/=";
 
 #[derive(Default)]
 struct State {
     /// The tokens the API takes, and until when.
     takes: HashMap<String, OffsetDateTime>,
+    /// After how many requests it takes none of them any more; 0: never.
+    ends_after: usize,
     /// What the API got: the method and path, the token, and whether a certificate was proved.
     api: Vec<(String, String, bool)>,
-    /// What the provider answers, after a wait.
+    /// What the provider answers, after a wait and once it does not hold.
     renewal: (u16, Value),
     wait: Duration,
+    hold: bool,
     /// The forms the provider got.
     forms: Vec<String>,
 }
@@ -74,6 +79,9 @@ impl Signed {
                     (s.renewal.0, s.renewal.1.clone(), s.wait)
                 };
                 tokio::time::sleep(wait).await;
+                while seen.lock().unwrap().hold {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 (StatusCode::from_u16(status).unwrap(), axum::Json(answer))
             }),
         );
@@ -99,8 +107,12 @@ impl Signed {
 
     /// A token of `issuer` that ends in 12 hours, whatever the API says.
     fn token(&self, id: &str, issuer: &str) -> String {
+        self.token_of("ada", id, issuer)
+    }
+
+    fn token_of(&self, subject: &str, id: &str, issuer: &str) -> String {
         self.idp.token(
-            &json!({"iss": issuer, "aud": "torngat-cli", "sub": "ada", "jti": id,
+            &json!({"iss": issuer, "aud": "torngat-cli", "sub": subject, "jti": id,
             "iat": ahead(0).unix_timestamp(), "exp": ahead(43_200).unix_timestamp()}),
         )
     }
@@ -123,7 +135,9 @@ impl Signed {
     }
 
     fn session(&self, token: &str, until: Option<OffsetDateTime>) -> Value {
-        json!({"version": 1, "organization": "acme", "issuer": "https://idp.test",
+        let ca = torngat_pki::pem_certs(self.e.ca.cert_pem().as_bytes()).unwrap();
+        let cluster = torngat_pki::CaHash::of(&ca[0]).to_string();
+        json!({"version": 1, "cluster": cluster, "organization": "acme", "issuer": "https://idp.test",
             "client_id": "torngat-cli", "token": token,
             "until": until.map(|u| u.format(&Rfc3339).unwrap()),
             "refresh": {"token": REFRESH, "token_endpoint": self.endpoint,
@@ -151,12 +165,16 @@ impl Signed {
     }
 
     async fn run_at(&self, api: &str, args: &[&str]) -> Out {
+        shows_no_secret(output(self.command(api, args)).await)
+    }
+
+    fn command(&self, api: &str, args: &[&str]) -> Command {
         let ca = self.e.dir.path().join(CA);
         let mut cmd = command(self.e.dir.path(), args, "", api, Some(&ca));
         cmd.env_remove("TORNGAT_KEY_FILE")
             .env_remove("SSL_CERT_DIR")
             .env("SSL_CERT_FILE", self.e.dir.path().join("idp-ca.pem"));
-        shows_no_secret(output(cmd).await)
+        cmd
     }
 
     /// The tokens the API got since the last call.
@@ -178,7 +196,7 @@ async fn serve_double(e: &Env, app: axum::Router) -> String {
     serve_app(app, Listener::Loopback, chain, key).await
 }
 
-/// The API: `401` for a token it does not take, until when it takes one at `whoami`, else `{}`.
+/// The API: `401` for a token it does not take, until when it takes one at `whoami`, else [`OBJECT`].
 fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
     axum::Router::new().fallback(move |req: Request| async move {
         let mut s = state.lock().unwrap();
@@ -189,6 +207,9 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         let proved = key.is_some_and(|k| k.0.is_some());
         let asked = format!("{} {}", req.method(), req.uri());
         s.api.push((asked, token.clone(), proved));
+        if s.ends_after != 0 && s.api.len() > s.ends_after {
+            s.takes.clear();
+        }
         match s.takes.get(&token) {
             None => (
                 StatusCode::UNAUTHORIZED,
@@ -198,7 +219,7 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             Some(until) if req.uri().path() == WHOAMI => axum::Json(json!({"kind": "user",
                 "subject": "ada", "until": until.format(&Rfc3339).unwrap()}))
             .into_response(),
-            Some(_) => ([(CONTENT_TYPE, "application/json")], "{}").into_response(),
+            Some(_) => ([(CONTENT_TYPE, "application/json")], OBJECT).into_response(),
         }
     })
 }
@@ -368,15 +389,30 @@ async fn two_commands_at_once_renew_a_session_once() {
 async fn a_renewal_does_not_bring_back_a_removed_session() {
     let s = Signed::new(-5).await;
     s.renews();
-    s.state().wait = Duration::from_millis(500);
+    s.state().hold = true;
     let logout = async {
+        let pause = || tokio::time::sleep(Duration::from_millis(5));
         while s.state().forms.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            pause().await;
         }
-        s.run(&["logout"]).await
+        // The provider answers once the other command waits for the lock, or did not wait and ended.
+        let mut other = s.command(&s.api, &["logout"]).spawn().unwrap();
+        let waits = |pid: u32| {
+            let files = std::fs::read_dir(format!("/proc/{pid}/fd"));
+            files.into_iter().flatten().flatten().any(|file| {
+                std::fs::read_link(file.path()).is_ok_and(|to| to.ends_with("acme.lock"))
+            })
+        };
+        while !waits(other.id()) && other.try_wait().unwrap().is_none() {
+            pause().await;
+        }
+        s.state().hold = false;
+        tokio::task::spawn_blocking(move || other.wait().unwrap())
+            .await
+            .unwrap()
     };
-    let (_, o) = tokio::join!(s.run(&["api", "GET", PROJECTS]), logout);
-    assert_eq!(o.code, 0, "{}", o.stderr);
+    let (_, ended) = tokio::join!(s.run(&["api", "GET", PROJECTS]), logout);
+    assert!(ended.success());
     assert!(!s.path("acme.json").exists() && !s.path("acme.new").exists());
 }
 
@@ -403,9 +439,14 @@ async fn a_new_refresh_token_is_kept_before_the_api_is_asked() {
 async fn a_refresh_without_a_new_token_ends_in_sign_in_again_not_a_loop() {
     let s = Signed::new(30).await;
     let old = s.kept();
-    // No sign-in token, or one of another issuer, which is not sent to the API.
+    // No sign-in token, or one of another issuer or person, which is not sent to the API.
     let foreign = s.token("3", "https://other.test");
-    for answer in [json!({}), json!({"id_token": foreign})] {
+    let bob = s.token_of("bob", "4", "https://idp.test");
+    for answer in [
+        json!({}),
+        json!({"id_token": foreign}),
+        json!({"id_token": bob}),
+    ] {
         s.renews_with(200, answer);
         let o = s.run(&["api", "GET", PROJECTS]).await;
         assert_eq!(o.code, 0, "{}", o.stderr);
@@ -419,13 +460,13 @@ async fn a_refresh_without_a_new_token_ends_in_sign_in_again_not_a_loop() {
     let o = s.run(&["api", "GET", PROJECTS]).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
-    assert_eq!((s.sent().len(), s.state().forms.len()), (0, 3));
+    assert_eq!((s.sent().len(), s.state().forms.len()), (0, 4));
 
     // A failure of the provider's may pass; its refusal is final, and it is not asked again.
     for (status, error, asked) in [
-        (503, "invalid_grant_secret", 4),
-        (400, "invalid_grant", 5),
-        (400, "invalid_grant", 5),
+        (503, "invalid_grant_secret", 5),
+        (400, "invalid_grant", 6),
+        (400, "invalid_grant", 6),
     ] {
         s.renews_with(status, json!({"error": error}));
         let o = s.run(&["api", "GET", PROJECTS]).await;
@@ -436,8 +477,131 @@ async fn a_refresh_without_a_new_token_ends_in_sign_in_again_not_a_loop() {
     assert_eq!(s.kept()["refresh"], Value::Null);
 }
 
+/// `refresh: null`: used until it ends, then only the person can go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_without_a_refresh_token_ends_with_its_token() {
+    let s = Signed::new(30).await;
+    let mut session = s.kept();
+    session["refresh"] = Value::Null;
+    s.keep(&session);
+    let o = s.run(&["api", "GET", PROJECTS]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    session["until"] = json!(ahead(-1).format(&Rfc3339).unwrap());
+    s.keep(&session);
+    let o = s.run(&["api", "GET", PROJECTS]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("by this machine's clock"), "{}", o.stderr);
+    assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
+    assert_eq!((s.sent().len(), s.state().forms.len()), (1, 0));
+}
+
+/// The API takes tokens until times that this machine's clock has passed, as it does when that
+/// clock is ahead: the command says so and works, each of its requests with one renewal in all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_the_api_just_took_is_sent_whatever_the_clock_says() {
+    let s = Signed::new(-7200).await;
+    let new = s.renews();
+    s.state().takes.insert(new.clone(), ahead(-3600));
+    let o = s
+        .run(&["project", "update", "acme/web", "--display-name", "Web"])
+        .await;
+    assert!(o.stderr.contains("clock seems to be ahead"), "{}", o.stderr);
+    let sent = s.sent();
+    assert_eq!((o.code, sent.len()), (0, 3), "{}", o.stderr);
+    assert!(sent.iter().all(|(_, token, _)| *token == new));
+    assert_eq!(s.state().forms.len(), 1);
+}
+
+/// Another cluster's operator gets neither the token nor, by refusing it, a fresh one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_of_one_cluster() {
+    let s = Signed::new(-5).await;
+    s.renews();
+    let other = Env::new().await;
+    let api = serve_double(&other, api_double(s.state.clone())).await;
+    let ca = other.dir.path().join(CA);
+    let ca = ca.to_str().unwrap();
+    for args in [["whoami"].as_slice(), &["api", "GET", PROJECTS]] {
+        let args = [&["--ca-file", ca], args].concat();
+        let o = s.run_at(&api, &args).await;
+        assert_eq!(o.code, 1);
+        assert!(o.stderr.contains("of another cluster"), "{}", o.stderr);
+    }
+    assert_eq!((s.sent().len(), s.state().forms.len()), (0, 0));
+}
+
+/// Of a key file and a session, the option goes before the variable.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_option_goes_before_a_variable() {
+    let s = Signed::new(3600).await;
+    let key = s.path("../key.pem");
+    write_private(&key, testing::admin_key().0.as_bytes());
+    let key = key.to_str().unwrap();
+    let who = ["whoami", "--organization", "acme"];
+    let run = async |options: &[&str], variable: Option<(&str, &str)>| {
+        let mut cmd = s.command(&s.api, &[who.as_slice(), options].concat());
+        cmd.envs(variable);
+        shows_no_secret(output(cmd).await)
+    };
+    let session = Some(("TORNGAT_SESSION", "acme"));
+    let o = run(&["--key-file", key], session).await;
+    assert_eq!(o.code, 1, "the double takes no key: {}", o.stdout);
+    assert!(
+        s.sent()
+            .iter()
+            .all(|(_, token, key)| token.is_empty() && *key)
+    );
+    let o = run(&["--session", "acme"], Some(("TORNGAT_KEY_FILE", key))).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        s.sent()
+            .iter()
+            .all(|(_, token, key)| !token.is_empty() && !key)
+    );
+
+    let o = run(&["--session", "acme", "--key-file", key], None).await;
+    assert!(o.stderr.contains("not both"), "{}", o.stderr);
+    let mut cmd = s.command(&s.api, &who);
+    cmd.env("TORNGAT_SESSION", "acme")
+        .env("TORNGAT_KEY_FILE", key);
+    let o = shows_no_secret(output(cmd).await);
+    assert!(
+        o.stderr.contains("TORNGAT_SESSION and TORNGAT_KEY_FILE"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!((o.code, s.sent().len()), (1, 0));
+}
+
+/// The new refresh token could not be kept: the provider is not asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_provider_is_not_asked_when_the_session_cannot_be_written() {
+    let s = Signed::new(-5).await;
+    s.renews();
+    // Not the folder's mode, which does not stop root: a folder is where the new file goes.
+    std::fs::create_dir(s.path("acme.new")).unwrap();
+    let o = s.run(&["whoami"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("acme.new"), "{}", o.stderr);
+    assert_eq!((s.sent().len(), s.state().forms.len()), (0, 0));
+}
+
+/// A `503` whose text is cut short, as of a controller that closes after its refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_goes_on_after_a_refusal_that_is_cut() {
+    let s = Signed::new(3600).await;
+    let begun = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 100\r\n\r\n{";
+    let cut = closing(&s.e, counter(), begun).await;
+    let o = s
+        .run_at(&format!("{cut},{}", s.api), &["api", "GET", PROJECTS])
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = s.run_at(&cut, &["api", "GET", PROJECTS]).await;
+    assert!(o.stderr.contains("503"), "{}", o.stderr);
+}
+
 /// The API refuses the token before the time it gave (the provider's sign-outs, a clock): one
-/// renewal and one more try, for a change too, as the refusal came before any handler.
+/// renewal and one more try, for a change too, as a `401` means that nothing was done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_token_is_renewed_once() {
     let s = Signed::new(3600).await;
@@ -457,6 +621,24 @@ async fn a_refused_token_is_renewed_once() {
     assert!(o.stderr.contains("too old"), "{}", o.stderr);
     assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
     assert_eq!((s.sent().len(), s.state().forms.len()), (2, 2));
+}
+
+/// An API that refuses every token does not get a fresh one for each request of a command.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_renews_a_refused_token_once_in_all() {
+    let s = Signed::new(3600).await;
+    s.state().takes.clear();
+    let new = s.renews();
+    // The old token refused, then the new one taken for `whoami` and the read, not for the change.
+    s.state().ends_after = 3;
+    let o = s
+        .run(&["project", "update", "acme/web", "--display-name", "Web"])
+        .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
+    let sent = s.sent();
+    assert_eq!((sent.len(), s.state().forms.len()), (4, 1));
+    assert!(sent[1..].iter().all(|(_, token, _)| *token == new));
 }
 
 /// The provider's certificate must be one the system trusts, and its address `https`.
