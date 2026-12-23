@@ -8,12 +8,13 @@ use crate::Permission;
 
 /// The permissions the administrator's key alone has: no catalogue takes a role that holds one.
 /// Each is worth the whole platform.
-pub const KEY_ONLY: [Permission; 5] = [
+pub const KEY_ONLY: [Permission; 6] = [
     Permission::PlatformAdminKeysList,
     Permission::PlatformAdminKeysCreate,
     Permission::PlatformAdminKeysDelete,
     Permission::PlatformBackupDownload,
     Permission::PlatformMembersForget,
+    Permission::PlatformNodesMakeController,
 ];
 
 /// A role.
@@ -98,8 +99,7 @@ impl Catalogue {
 /// says what the role holds now: it grows with the permissions.
 fn predefined_roles() -> [Role; 6] {
     use Permission as P;
-    // What there is and its settings, for each tenant role. All an auditor has until grants and
-    // identity providers have routes.
+    // What there is and its settings, for each tenant role.
     let structure = [
         P::TenancyOrganizationsGet,
         P::TenancyProjectsList,
@@ -135,7 +135,16 @@ fn predefined_roles() -> [Role; 6] {
         P::NetworkNetworksDelete,
         P::TenancyProjectsCreate,
     ];
-    let admin_adds = [P::TenancyOrganizationsUpdate, P::TenancyProjectsUpdate];
+    // Who can sign in, for an auditor too: all it has beside `structure` until grants have routes.
+    let auditor_adds = [P::IamProvidersList, P::IamProvidersGet];
+    let admin_adds = [
+        P::TenancyOrganizationsUpdate,
+        P::TenancyProjectsUpdate,
+        P::TenancyProjectsDelete,
+        P::IamProvidersCreate,
+        P::IamProvidersUpdate,
+        P::IamProvidersDelete,
+    ];
     let platform_viewer = [
         P::PlatformOrganizationsList,
         P::PlatformOrganizationsGet,
@@ -156,6 +165,9 @@ fn predefined_roles() -> [Role; 6] {
     ];
     let platform_admin_adds = [
         P::PlatformOrganizationsCreate,
+        P::PlatformOrganizationsDelete,
+        // Not the viewer's (owner's decision Q652 a): it names every project's objects.
+        P::PlatformPlacementList,
         P::PlatformNodesUpdate,
         P::PlatformNodesDelete,
         P::PlatformNodesCreateRenewalToken,
@@ -223,14 +235,20 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "admin",
             "Administrator",
-            "Editor, and changes the settings of the organization and its projects.",
-            &[&structure, &viewer_adds, &editor_adds, &admin_adds],
+            "Editor, and deletes projects, and changes the settings of the organization and its projects, and its identity providers.",
+            &[
+                &structure,
+                &viewer_adds,
+                &editor_adds,
+                &auditor_adds,
+                &admin_adds,
+            ],
         ),
         role(
             "auditor",
             "Auditor",
-            "Reads the organization, its projects and their settings. No resource, no console.",
-            &[&structure],
+            "Reads the organization, its projects, their settings and its identity providers. No resource, no console.",
+            &[&structure, &auditor_adds],
         ),
         role(
             "platform.viewer",

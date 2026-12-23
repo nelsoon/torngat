@@ -16,8 +16,9 @@
 //! - **Places:** at most 8 fetches at once, 1 per organization. An organization that held its place
 //!   for over 15 seconds, longer than any fetch, gets none for 7 times as long, 15 minutes at most.
 //!
-//! Stated limits: a change of the record's `ca` alone fetches nothing; an administrator who raises
-//! the generation again and again causes a fetch each time, one at a time. A provider dropped to
+//! Stated limits: a change of the record's `ca` alone fetches nothing (the API raises the generation
+//! with it); each raise of the generation causes a fetch (the API lets a provider be fetched anew so
+//! once a minute). A provider dropped to
 //! make room for another loses its wait after a failure, and what a fetch running for it brings.
 //! Ages are counted with [`Instant`], which may not count the time a machine is suspended.
 

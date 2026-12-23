@@ -330,6 +330,36 @@ async fn cli_against_the_api() {
         )
         .await
         .unwrap();
+    // Which node it is on is the operator's to read: every project's, or --project's.
+    let o = e.ok(&run(&["instance", "list"])).await;
+    let (head, _) = o.stdout.split_once('\n').unwrap();
+    assert_eq!(
+        head.split_whitespace().collect::<Vec<_>>(),
+        ["NAME", "PHASE", "VCPUS", "MEMORY", "MIB"]
+    );
+    for args in [
+        &["placement", "instances", "--node", "n1"][..],
+        &run(&["placement", "instances", "--node", "n1"]),
+    ] {
+        let o = e.ok(args).await;
+        let rows: Vec<Vec<_>> = o
+            .stdout
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!(rows[0], ["PROJECT", "NAME", "PHASE", "NODE"]);
+        assert_eq!(rows[1..], [["acme/web", "onnode", "pending", "n1"]]);
+    }
+    let o = e
+        .ok(&["placement", "instances", "--node", "n2", "-o", "json"])
+        .await;
+    assert_eq!(o.stdout.trim(), "[]");
+    let o = e.ok(&["placement", "volumes"]).await;
+    assert!(
+        o.stdout.starts_with("PROJECT") && o.stdout.contains("POOL"),
+        "{}",
+        o.stdout
+    );
     e.ok(&["node", "set-roles", "n1", "compute"]).await;
     // Taken away also while an instance is on the node (owner's decision Q28 a, #240 RR-6): its
     // removal opens and names the instance; its force waits `--wait`, asked with the typed
@@ -464,7 +494,11 @@ async fn organizations_and_projects_against_the_api() {
     assert_eq!(changed["spec"], spec);
     let o = e.run(&["org", "update", "acme"]).await;
     assert!(o.stderr.contains("--display-name"), "{}", o.stderr);
-    assert_eq!(e.ok(&["org", "show", "acme"]).await.json(), changed);
+    // The operator's `show` has the cell, which an answer to the organization's own does not.
+    let mut shown = e.ok(&["org", "show", "acme"]).await.json();
+    let cell = shown["metadata"].as_object_mut().unwrap().remove("cell");
+    assert_eq!(cell, Some(json!("c0")));
+    assert_eq!(shown, changed);
     let want = format!(
         "NAME  UID{}PHASE   DISPLAY NAME\nacme  {uid}  active  Acme Inc.\n",
         " ".repeat(35)
@@ -492,6 +526,58 @@ async fn organizations_and_projects_against_the_api() {
         let o = e.run(&["project", "show", bad]).await;
         assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
     }
+
+    // Deleted from the inside out; a project by its uid, read when it is not given.
+    let o = e.run(&["org", "delete", "acme", "--confirm", "acme"]).await;
+    let why = "FAILED_PRECONDITION: orgs/acme is not empty, delete what is in it first: projects";
+    assert!(o.stderr.contains(why), "{}", o.stderr);
+    let uid = changed["metadata"]["uid"].as_str().unwrap();
+    let by_uid = |uid| ["project", "delete", "acme/web", "--uid", uid];
+    for (uid, code) in [(id, 1), ("x&etag=y", 2)] {
+        let o = e.run(&by_uid(uid)).await;
+        assert_eq!(o.code, code, "{uid}: {}", o.stderr);
+    }
+    let by_name = ["project", "delete", "acme/web"];
+    let o = e.ok(&by_name).await;
+    let again = "torngat project delete acme/web --uid";
+    assert!(o.stderr.contains(&format!("{again} {uid}")), "{}", o.stderr);
+    // Sent again by its name, it cannot say whose clean-up to go on with: it says how to.
+    let o = e.run(&by_name).await;
+    assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
+    assert!(o.stderr.contains(&format!("{again} UID")), "{}", o.stderr);
+    let o = e.run(&by_uid(uid)).await;
+    assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
+    e.ok(&["org", "delete", "acme", "--confirm", "acme"]).await;
+    let o = e.run(&["org", "create", "acme"]).await;
+    assert!(o.stderr.contains("cannot be used again"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Without a terminal and without `--confirm`, or with another name in it, the delete of an
+/// organization is refused before anything is sent, also with the name on standard input; it says
+/// that the name is lost, and how to confirm.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_is_not_deleted_unasked() {
+    let e = Env::new().await;
+    let got = counter();
+    let api = counting(e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes(), got.clone()).await;
+    let delete = ["org", "delete", "acme"].map(String::from);
+    let confirmed = |name: &str| [&delete[..], &["--confirm".into(), name.into()]].concat();
+    for (args, why) in [
+        (delete.to_vec(), "give --confirm acme"),
+        (
+            confirmed("acme2"),
+            "--confirm does not name organization acme",
+        ),
+    ] {
+        let o = exec_with(&e, &api, &args, None, b"acme\n").await;
+        assert_eq!((o.code, count(&got)), (1, 0), "{}", o.stderr);
+        for said in ["never be used again", "nothing was done", why] {
+            assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+        }
+    }
+    let o = exec_with(&e, &api, &confirmed("acme"), None, b"").await;
+    assert_eq!((o.code, count(&got)), (0, 1), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 
@@ -3017,6 +3103,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["org", "create", "acme", "--display-name=@"],
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
+        vec!["project", "delete", "acme/web", "--uid=@"],
         vec!["admin-key", "add", "x", "@"],
         vec!["admin-key", "remove", "x", "--fingerprint=@"],
         vec!["admin-key", "new", "--label=@"],

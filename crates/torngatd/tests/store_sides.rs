@@ -553,6 +553,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
     (
+        "crates/apiserver/src/platform/placement.rs",
+        "list",
+        "the prefix of the `Kind` it is given (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one organization or project",
+    ),
+    (
         "crates/apiserver/src/crud.rs",
         "any_keyed",
         "the prefix of its caller: a `Kind`'s (`any`), the nodes' (`delete_node`)",
@@ -588,22 +593,22 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the prefix of its caller, `list`'s too: a `Kind`'s, the instances', the nodes'",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "remove_node",
         "the node's and its identity's keys, from `delete_node`",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "role_write",
         "the node record's key, from its callers (a node's update, a member's spec)",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "undecommission",
         "the node's key, from `delete_node` and `remove_node`",
     ),
     (
-        "crates/apiserver/src/node_records.rs",
+        "crates/apiserver/src/platform/node_records.rs",
         "read_together",
         "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'",
     ),
@@ -618,9 +623,19 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "a volume type's or a pool's key (`TYPES`, `POOLS`), from its callers",
     ),
     (
-        "crates/apiserver/src/tenancy.rs",
+        "crates/apiserver/src/platform/organizations.rs",
         "repeated",
         "the request record's key, from `create_organization`",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "record_at",
+        "the record's key of the organization or project deleted, of its `Kind` (`record_of`)",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "what_is_in",
+        "the keyspaces of a project (`PROJECT_KEYSPACES`) and `tenancy`, under the path deleted",
     ),
     (
         "crates/controller/src/node_index.rs",
@@ -671,6 +686,10 @@ const SERVING_READS: &[&str] = &[
     "compute",
     // The freezes in force (#552): what each node is told of them.
     "holds/orgs",
+    "iam/gone/orgs",
+    "iam/orgs",
+    // The API's gate, for its decisions (#556).
+    "iam/platform",
     "images",
     "network",
     "ops",
@@ -707,6 +726,8 @@ const SERVING_READS: &[&str] = &[
 /// `keys/` and no identity (`Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove`).
 const SERVING_WRITES: &[&str] = &[
     "compute",
+    "iam/gone/orgs",
+    "iam/orgs",
     "images",
     "network",
     "ops",
@@ -759,7 +780,7 @@ const SCHEDULING_WRITES: &[&str] = &[
 ];
 
 const KEYSPACES: &[&str] = &[
-    "compute", "holds", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
+    "compute", "holds", "iam", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
 ];
 
 /// What a store call does: whether it writes (takes a `Precondition` or a `Transaction`: a
@@ -1154,7 +1175,17 @@ fn functions(t: &[Tok]) -> Vec<Func> {
 
 /// The family of a key: its keyspace, and in `platform`, `keys` and `holds` its first segment (and its
 /// second in `platform/settings` and `platform/raft`); a prefix of fewer segments ends in `/`.
+/// `iam` is split by whose it is (an organization's or the platform's, and what is left of one
+/// deleted, under `gone`): a key of it whose first segments are not read, or are others, is the
+/// whole keyspace, which is on no list.
 fn family(ks: &str, segs: &[&str]) -> String {
+    if ks == "iam" {
+        return match segs {
+            [s @ ("orgs" | "platform"), ..] => format!("{ks}/{s}"),
+            ["gone", s @ ("orgs" | "platform"), ..] => format!("{ks}/gone/{s}"),
+            _ => ks.into(),
+        };
+    }
     if !["platform", "keys", "holds"].contains(&ks) {
         return ks.into();
     }
@@ -2026,13 +2057,13 @@ const UNBUILT: &[(&str, &str, &str, &str)] = &[];
 const CONDITION_ONLY: &[(&str, &str, &str)] = &[
     // A token bound to a name, made only while the name has no identity (#181, Q185 a).
     (
-        "crates/apiserver/src/join_tokens.rs",
+        "crates/apiserver/src/platform/join_tokens.rs",
         "create_bound",
         "platform/nodeidentities",
     ),
     // A registration, made only while the name has no identity.
     (
-        "crates/apiserver/src/registrations.rs",
+        "crates/apiserver/src/platform/registrations.rs",
         "create_node_registration",
         "platform/nodeidentities",
     ),
@@ -3144,6 +3175,62 @@ fn the_scan_follows_calls() {
     );
     assert_eq!(at(a, "no_key"), (String::new(), false, false));
     assert!(!sites.contains_key(&(a.to_string(), "maker_only".to_string())));
+}
+
+/// `iam` is told apart by whose key it is, and one that cannot be read is all of it: a serving
+/// function that writes the platform's part is off the list of writes, though the gate reads it, and
+/// one with a key the scan does not read is off every list.
+#[test]
+fn an_iam_key_is_its_part_or_the_whole_keyspace() {
+    let one = |src: &str| {
+        let found: Vec<_> = literal_families(&lex(src)).into_iter().collect();
+        assert_eq!(found.len(), 1, "{src}: {found:?}");
+        found.concat()
+    };
+    for (src, want) in [
+        (
+            r#"Key::new("iam", ["orgs", o, "providers", n])"#,
+            "iam/orgs",
+        ),
+        (r#"store_key("iam", &["gone", "orgs", o])"#, "iam/gone/orgs"),
+        (r#"Key::new("iam", ["platform", "state"])"#, "iam/platform"),
+        (r#"("iam", ["gone", "platform", x])"#, "iam/gone/platform"),
+        (r#"Key::new("iam", [variable])"#, "iam"),
+        (r#"Key::new("iam", [variable, "orgs"])"#, "iam"),
+        (r#"Key::new("iam", segments)"#, "iam"),
+        (r#"Key::new("iam", ["gone", variable])"#, "iam"),
+        (r#"Key::new("iam", ["other", "orgs"])"#, "iam"),
+        (r#"Prefix::new("iam", [])"#, "iam"),
+        // The scope that comes before it is not read.
+        (r#"Kind { keyspace: "iam", segment: "providers" }"#, "iam"),
+    ] {
+        assert_eq!(one(src), want, "{src}");
+    }
+    let methods = store_methods(
+        "impl Store { pub async fn put(&self, key: Key, v: V, p: Precondition) -> R {} }",
+    );
+    let path = "crates/a/src/lib.rs";
+    let src = r#"fn state(s: &Store) { s.put(Key::new("iam", ["platform", "state"])); }
+                 fn any(s: &Store) { s.put(Key::new("iam", [variable])); }
+                 fn ours(s: &Store) { s.put(Key::new("iam", ["orgs", o])); }"#;
+    let files = [file(path, "torngat_a", "crate", src)];
+    let sites = analyze(&files, &methods, &BTreeMap::new());
+    // Read, written.
+    for (function, listed) in [
+        ("state", [true, false]),
+        ("any", [false, false]),
+        ("ours", [true, true]),
+    ] {
+        let site = &sites[&(path.to_string(), function.to_string())];
+        assert!(site.writes, "{function}");
+        for fam in &site.families {
+            let pinned = [SERVING_READS, SERVING_WRITES].map(|l| l.contains(&fam.as_str()));
+            assert_eq!(pinned, listed, "{function}: {fam}");
+            let seam = [&torngat_seam::SERVING_READS, &torngat_seam::SERVING_WRITES];
+            assert_eq!(seam.map(|l| l.holds_prefix(fam)), listed, "{fam}");
+        }
+        assert_eq!(site.families.len(), 1, "{function}");
+    }
 }
 
 /// The roots of the scan: a crate's library, its main binary and each other binary, with their

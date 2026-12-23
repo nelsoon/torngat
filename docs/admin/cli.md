@@ -477,20 +477,25 @@ torngat org create acme --display-name "Acme Inc." [--description TEXT] [--reque
 torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group"
+torngat org delete acme [--confirm acme]
 
 torngat project create acme/web [--display-name TEXT] [--description TEXT]
 torngat project list --org acme
 torngat project show acme/web
 torngat project update acme/web --description "public site"
+torngat project delete acme/web [--uid UID]
 ```
 
 - A project is written `ORG/PROJECT`. These commands do not use `--project`.
+- A delete is refused while something is in the object. Without `--uid`, a project's delete is of the project that has the
+  name now; give it in a script that may send the delete again.
+- `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
+  again. `--confirm <name>` gives the same name; without a terminal it is needed. With another name nothing is sent.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
 - The customer can read and change the description and labels of its organization and its projects, once there are
   accounts for customers: write nothing there that it should not see.
-- There is no `delete` yet.
 
 See [organizations and projects](organizations.md).
 
@@ -533,6 +538,33 @@ torngat instance delete vm-1
   changed it in between, they try again, up to 3 more times.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
   drive your terminal.
+
+## Where instances, volumes and images are
+
+```sh
+torngat placement instances
+torngat placement instances --node n1
+torngat placement volumes --pool n1-data
+torngat --project acme/web placement volumes
+torngat placement images -o json
+```
+
+`instance list`, `volume list` and `image list` show what a project's users may read, which says nothing of a node or a
+storage pool. `placement` shows it, for every project and the platform, or for the project of `--project` (or
+`TORNGAT_PROJECT`) alone.
+
+- `--node` shows only what is on that node, and `--pool` only the volumes of that storage pool. A volume is on the node of
+  its pool. A name that does not exist gives an empty list. What was on an earlier node of the same name, since removed,
+  is not on this one: it is in the list without `--node` only. If the node is removed while the list is being read, the
+  list ends early.
+- `-o json` prints for each object its `kind`, `organization`, `project`, `name`, `uid`, `generation`, `cell` and
+  `phase`; for an instance or an image `node` and `node_uid`; for an instance `runtime`; for a volume `pool`,
+  `granted_bytes`, `formatted`, `open` (its node has it open) and `attached_to`; for a volume or an image `size_bytes`.
+  What a customer wrote is not there but for the names: no user data, SSH keys, labels, descriptions or image URLs.
+- Only the platform's administrator reads it (`platform.admin`), not its viewer.
+- The API: `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, with `org`, `project` (with its `org`),
+  `name`, `uid`, `node`, `pool` (volumes only), `page_size` and `page_token` in the query. A page can hold fewer than
+  `page_size`, or none, and still not be the last: read on until an answer has no `next_page_token`.
 
 ## Images
 

@@ -40,7 +40,7 @@ pub fn node_identities() -> Result<Prefix, KeyError> {
 
 /// A node registered in advance ([`torngat_api::registration::NodeRegistration`], #74, #167), by
 /// the node's future name: read and used up by the join of that name. The API server writes it
-/// (same layout in `crates/apiserver/src/registrations.rs`).
+/// (same layout in `crates/apiserver/src/platform/registrations.rs`).
 pub fn node_registration(name: &Name) -> Result<Key, KeyError> {
     Key::new("platform", ["noderegistrations", name.as_str()])
 }

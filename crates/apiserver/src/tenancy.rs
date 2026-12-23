@@ -10,9 +10,9 @@
 //! object while it is not being deleted, or not at all. No revision is stored: revisions start
 //! again after a restore.
 //!
-//! Nothing here deletes yet (R3-2d), and there are no folders (R3-2e): a `parent` is refused.
+//! The deletes are in [`delete`]. There are no folders yet (R3-2e): a `parent` is refused.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -21,26 +21,29 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use torngat_api::tenancy::{
     Organization, OrganizationSpec, OrganizationStatus, Project, ProjectSpec, ProjectStatus,
-    State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, validate_organization_name,
+    State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, Unreadable,
 };
+use torngat_api::view::{OrganizationView, ProjectView};
 use torngat_api::{Name, Object, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
 use uuid::Uuid;
 
-use crate::crud::{
-    CAS_RETRIES, Input, Kind, Params, Update, invalid, new_object, retry_wait, strict,
-};
+use crate::answer::Show;
+use crate::auth::Authorized;
+use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, invalid, new_object, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
-    project_scope, query, store_key,
+    project_scope, query,
 };
 use crate::revision::etag;
 use crate::{ApiError, AppState};
 
-type Body<T> = Result<Json<T>, JsonRejection>;
+pub(crate) mod delete;
 
-const ORGANIZATIONS: Kind = Kind {
+pub(crate) type Body<T> = Result<Json<T>, JsonRejection>;
+
+pub(crate) const ORGANIZATIONS: Kind = Kind {
     keyspace: "tenancy",
     segment: "organizations",
     path: "organizations",
@@ -60,7 +63,7 @@ impl From<TenancyError> for ApiError {
 // ---------- the state key ----------
 
 /// The path of an organization or a project, for messages and the log.
-fn path(of: &Scope) -> String {
+pub(crate) fn path(of: &Scope) -> String {
     of.segments().join("/")
 }
 
@@ -83,24 +86,35 @@ fn state_segments<'a>(kind: &Kind, scope: &'a Scope) -> Vec<&'a str> {
     segs
 }
 
-fn state_key(of: &Scope) -> Result<Key, ApiError> {
+/// The key of the record of an organization or a project.
+pub(crate) fn record_key(of: &Scope) -> Result<Key, ApiError> {
+    let (kind, scope, n) = record_of(of)?;
+    kind.key(&scope, n)
+}
+
+pub(crate) fn state_key(of: &Scope) -> Result<Key, ApiError> {
     record_of(of)?;
     torngat_seam::tenancy_state_key(of).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// A value of this keyspace that cannot be read, or that does not agree with the one beside it:
 /// `503`, the reason in the log. Never taken for absent, which would make the name free.
-fn unreadable(of: &str, why: impl std::fmt::Display) -> ApiError {
+pub(crate) fn unreadable(of: &str, why: impl std::fmt::Display) -> ApiError {
     tracing::error!(object = of, error = %why, "a stored tenancy record cannot be used");
     ApiError::Unavailable
 }
 
-fn decode_state(of: &Scope, v: &Versioned) -> Result<StateKey, ApiError> {
+/// The state key of the organization or project `of`.
+pub(crate) fn read_state(of: &Scope, v: &Versioned) -> Result<StateKey, Unreadable> {
     let kind = match of {
         Scope::Project { .. } => TenancyKind::Project,
         _ => TenancyKind::Organization,
     };
-    StateKey::decode(kind, &v.value).map_err(|e| unreadable(&path(of), e))
+    StateKey::decode(kind, &v.value)
+}
+
+fn decode_state(of: &Scope, v: &Versioned) -> Result<StateKey, ApiError> {
+    read_state(of, v).map_err(|e| unreadable(&path(of), e))
 }
 
 /// The record of `of`. Why it does not decode is not said, as that may quote its texts.
@@ -120,19 +134,44 @@ pub(crate) struct Resolved {
     pub(crate) uid: Uuid,
     /// The state key's, for this request only.
     revision: u64,
+    /// [`Resolved::put_again`].
+    again: bool,
 }
 
-/// The organization or project `of`, to write in it or on it: refused when there is none
-/// (`NOT_FOUND`) and while it is being deleted (`FAILED_PRECONDITION`).
-pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiError> {
+/// The state key of `of`, if there is one, and its revision. One that cannot be read is an error,
+/// never "none".
+async fn state_now(st: &AppState, of: &Scope) -> Result<Option<(StateKey, u64)>, ApiError> {
+    let Some(v) = st.seam.get(&state_key(of)?).await? else {
+        return Ok(None);
+    };
+    Ok(Some((decode_state(of, &v)?, v.revision)))
+}
+
+impl Resolved {
+    /// The write made in it puts the state key again, as it is: it moves its revision. For a write
+    /// that changes who may do what in the object, so that another one that was allowed before it
+    /// can see that and be decided again: nothing decides again yet, [`transact_within`] only
+    /// resolves again (#556).
+    pub(crate) fn put_again(self) -> Self {
+        Self {
+            again: true,
+            ..self
+        }
+    }
+}
+
+/// The organization or project `of`, to write in it or on it, from its state key as read and its
+/// revision: refused when there is none (`NOT_FOUND`) and while it is being deleted
+/// (`FAILED_PRECONDITION`).
+pub(crate) fn resolved(of: &Scope, read: Option<(StateKey, u64)>) -> Result<Resolved, ApiError> {
     let missing = || ApiError::NotFound(path(of));
-    let v = st.seam.get(&state_key(of)?).await?.ok_or_else(missing)?;
-    let state = decode_state(of, &v)?;
+    let (state, revision) = read.ok_or_else(missing)?;
     match state.state {
         Life::Active => Ok(Resolved {
             of: of.clone(),
             uid: state.uid,
-            revision: v.revision,
+            revision,
+            again: false,
         }),
         Life::Deleting(_) => Err(ApiError::FailedPrecondition(format!(
             "{} is being deleted",
@@ -142,15 +181,18 @@ pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiEr
     }
 }
 
+/// [`resolved`], from a read now: for a write tried again, whose request's own read
+/// ([`crate::auth::Authorized::within`]) no longer holds.
+pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiError> {
+    resolved(of, state_now(st, of).await?)
+}
+
 /// The uid of the organization or project that has the name `of` now, also while it is being
 /// deleted; `None`: there is none. For a write that makes nothing in it, which [`resolve`]'s
 /// refusals are not for. A state key that cannot be read is an error, never "none".
 pub(crate) async fn uid_now(st: &AppState, of: &Scope) -> Result<Option<Uuid>, ApiError> {
-    let Some(v) = st.seam.get(&state_key(of)?).await? else {
-        return Ok(None);
-    };
-    let state = decode_state(of, &v)?;
-    Ok((!matches!(state.state, Life::Gone(_))).then_some(state.uid))
+    let now = state_now(st, of).await?;
+    Ok(now.and_then(|(s, _)| (!matches!(s.state, Life::Gone(_))).then_some(s.uid)))
 }
 
 fn changed(of: &Scope) -> ApiError {
@@ -160,7 +202,8 @@ fn changed(of: &Scope) -> ApiError {
 /// Writes `operations` on `conditions` and on the condition that `within` is still as it was
 /// resolved. When that one fails, `within` is resolved again: the same object, active again (its
 /// delete was refused meanwhile), is tried again, at most [`CAS_RETRIES`] times; another object of
-/// that name is `ABORTED`, none `NOT_FOUND`, one being deleted `FAILED_PRECONDITION`. Otherwise
+/// that name is `ABORTED`, none `NOT_FOUND`, one being deleted `FAILED_PRECONDITION`. Whether the
+/// caller may still write is not decided again (#556). Otherwise
 /// the store's own answer: a failed condition has its position in `conditions`.
 pub(crate) async fn transact_within(
     st: &AppState,
@@ -176,14 +219,23 @@ pub(crate) async fn transact_within(
             if now.uid != within.uid {
                 return Err(changed(&within.of));
             }
-            within = now;
+            within = Resolved {
+                again: within.again,
+                ..now
+            };
         }
-        let mut all = conditions.clone();
+        let key = state_key(&within.of)?;
+        let (mut all, mut writes) = (conditions.clone(), operations.clone());
         all.push(Condition::Revision {
-            key: state_key(&within.of)?,
+            key: key.clone(),
             revision: within.revision,
         });
-        let txn = Transaction::new(all, operations.clone());
+        if within.again {
+            let (uid, state) = (within.uid, Life::Active);
+            let value = StateKey { uid, state }.encode()?;
+            writes.push(Operation::Put { key, value });
+        }
+        let txn = Transaction::new(all, writes);
         match st.seam.transact(txn).await {
             Err(StoreError::ConditionFailed { failed })
                 if failed.iter().any(|f| f.position == guard) => {}
@@ -193,10 +245,54 @@ pub(crate) async fn transact_within(
     Err(changed(&within.of))
 }
 
+/// Writes `operations` on the condition that the state key of `of` is at the revision `at`
+/// (`None`: that there is none), and on `more`. The store's own answer. For a delete, which writes
+/// the state key, or writes when there is none any more; every other write goes through
+/// [`transact_within`].
+async fn write_at(
+    st: &AppState,
+    of: &Scope,
+    at: Option<u64>,
+    more: Option<Condition>,
+    operations: Vec<Operation>,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    let key = state_key(of)?;
+    let state = match at {
+        Some(revision) => Condition::Revision { key, revision },
+        None => Condition::Absent { key },
+    };
+    let conditions = [state].into_iter().chain(more).collect();
+    let txn = Transaction::new(conditions, operations);
+    Ok(st.seam.transact(txn).await)
+}
+
+/// Writes `value` over what `key` held at `revision`, as [`transact_within`] does; the answer is a
+/// plain compare-and-swap's, `PreconditionFailed` when the key changed.
+pub(crate) async fn put_within(
+    st: &AppState,
+    within: Resolved,
+    key: Key,
+    value: Vec<u8>,
+    revision: u64,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    let read = Condition::Revision {
+        key: key.clone(),
+        revision,
+    };
+    let put = Operation::Put { key, value };
+    let done = transact_within(st, within, vec![read], vec![put]).await?;
+    Ok(done.map_err(|e| match e {
+        StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
+            current: failed.first().and_then(|f| f.current),
+        },
+        e => e,
+    }))
+}
+
 // ---------- what both kinds share ----------
 
 /// What the statuses of an organization and a project share.
-trait Phased {
+pub(crate) trait Phased {
     fn set_phase(&mut self, phase: TenancyPhase);
 }
 
@@ -261,7 +357,7 @@ where
     }
 }
 
-async fn find<S, So>(st: &AppState, of: &Scope) -> Result<Object<S, So>, ApiError>
+pub(crate) async fn find<S, So>(st: &AppState, of: &Scope) -> Result<Object<S, So>, ApiError>
 where
     S: DeserializeOwned,
     So: DeserializeOwned + Default + Phased,
@@ -273,7 +369,7 @@ where
 /// One page of the `kind`s in `scope`, `of` naming each. The state keys are read after the
 /// records, so an object whose state key is absent or another's was deleted, or made again, in
 /// between: it is read again, and left out if there is none.
-async fn list_shown<S, So>(
+pub(crate) async fn list_shown<S, So>(
     st: &AppState,
     kind: &Kind,
     scope: &Scope,
@@ -332,7 +428,7 @@ where
 }
 
 /// The write of the new object `of`: its record and its state key, where neither is.
-fn write_of_new<S: Serialize, So: Serialize>(
+pub(crate) fn write_of_new<S: Serialize, So: Serialize>(
     of: &Scope,
     obj: &Object<S, So>,
 ) -> Result<(Vec<Condition>, Vec<Operation>), ApiError> {
@@ -353,17 +449,29 @@ fn write_of_new<S: Serialize, So: Serialize>(
 
 /// Logs a write of `of`, whose object has `uid`, once the store answered: made, or not known to be
 /// (it may still be made). One that the store refused changed nothing and logs nothing. `change`:
-/// "created" or "changed".
-fn log_write(
+/// "created", "changed", "deleted", or a step of a delete.
+pub(crate) fn log_write(
     by: &Principal,
     of: &Scope,
     uid: Uuid,
     change: &'static str,
     done: &Result<u64, StoreError>,
 ) {
-    let (object, by_name) = (path(of), by.name());
+    log_change(by, "tenancy object", &path(of), uid, change, done);
+}
+
+/// [`log_write`] of any `kind` of object, `object` its path.
+pub(crate) fn log_change(
+    by: &Principal,
+    kind: &str,
+    object: &str,
+    uid: Uuid,
+    change: &str,
+    done: &Result<u64, StoreError>,
+) {
+    let by_name = by.name();
     match done {
-        Ok(_) => tracing::info!(%object, %uid, %by_name, "tenancy object {change}"),
+        Ok(_) => tracing::info!(%object, %uid, %by_name, "{kind} {change}"),
         Err(
             StoreError::ConditionFailed { .. }
             | StoreError::PreconditionFailed { .. }
@@ -374,12 +482,12 @@ fn log_write(
         ) => {}
         // Any other, `NotLeader` too: a leader that lost its place may have proposed the write.
         Err(_) => tracing::warn!(%object, %uid, %by_name,
-            "tenancy object not known to be {change}"),
+            "{kind} not known to be {change}"),
     }
 }
 
 /// The answer to the create that wrote `obj` at `revision`.
-fn created<S, So: Phased>(
+pub(crate) fn created<S, So: Phased>(
     st: &AppState,
     mut obj: Object<S, So>,
     revision: u64,
@@ -390,18 +498,18 @@ fn created<S, So: Phased>(
 }
 
 /// Why `of` was not created: its state key is there, or its record without one.
-async fn taken<S, So>(st: &AppState, of: &Scope) -> Result<ApiError, ApiError>
+pub(crate) async fn taken<S, So>(st: &AppState, of: &Scope) -> Result<ApiError, ApiError>
 where
     S: DeserializeOwned,
     So: DeserializeOwned + Default + Phased,
 {
     let what = path(of);
-    let Some(v) = st.seam.get(&state_key(of)?).await? else {
+    let Some((state, _)) = state_now(st, of).await? else {
         // Its delete ended since, unless a record is left alone.
         load::<S, So>(st, of).await?;
         return Ok(ApiError::Aborted(format!("{what} changed: try again")));
     };
-    Ok(match (decode_state(of, &v)?.state, of) {
+    Ok(match (state.state, of) {
         (Life::Deleting(_), Scope::Project { .. }) => {
             ApiError::NameTaken(format!("{what} is being deleted: finish its delete first"))
         }
@@ -428,19 +536,9 @@ where
     let of = &within.of;
     let (kind, scope, n) = record_of(of)?;
     let write = async |key: Key, value: Vec<u8>, revision: u64| {
-        let read = Condition::Revision {
-            key: key.clone(),
-            revision,
-        };
-        let put = Operation::Put { key, value };
-        let done = transact_within(st, within.clone(), vec![read], vec![put]).await?;
+        let done = put_within(st, within.clone(), key, value, revision).await?;
         log_write(by, of, within.uid, "changed", &done);
-        Ok(done.map_err(|e| match e {
-            StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
-                current: failed.first().and_then(|f| f.current),
-            },
-            e => e,
-        }))
+        Ok(done)
     };
     let read = |v| {
         let old: Object<S, So> = decode_record(st, of, v)?;
@@ -471,174 +569,34 @@ where
 
 // ---------- organizations ----------
 
-fn organization(org: &str) -> Result<Scope, ApiError> {
+pub(crate) fn organization(org: &str) -> Result<Scope, ApiError> {
     Ok(Scope::Organization {
         org: name("organization", org)?,
     })
 }
 
-#[derive(Debug, Deserialize)]
-pub struct CreateOrganizationQuery {
-    organization_id: String,
-    request_id: Option<Uuid>,
-}
-
-/// What the request id of an organization's create was used for: what was asked, and the uid it
-/// got. Written with the organization, and never after: the organization may change since.
-///
-/// At-rest format, version 1, JSON with no other field: `{"v":1,"org":"<name>","uid":"<uuid>",
-/// "spec":{"display_name":"..","description":".."},"labels":{..}}`. A value of another version or
-/// shape is refused.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateRequest {
-    v: u32,
-    org: Name,
-    uid: Uuid,
-    #[serde(deserialize_with = "strict")]
-    spec: OrganizationSpec,
-    labels: BTreeMap<String, String>,
-}
-
-impl CreateRequest {
-    const VERSION: u32 = 1;
-
-    /// Whether both ask for the same.
-    fn asks_as(&self, other: &Self) -> bool {
-        (&self.org, &self.spec, &self.labels) == (&other.org, &other.spec, &other.labels)
-    }
-
-    fn decode(value: &[u8]) -> Result<Self, &'static str> {
-        // serde would read an array too, as the fields in their order.
-        value
-            .starts_with(b"{")
-            .then(|| serde_json::from_slice::<Self>(value).ok())
-            .flatten()
-            .filter(|r| r.v == Self::VERSION && !r.uid.is_nil())
-            .ok_or("a request record of another version, or that does not decode")
-    }
-}
-
-/// The answer to `asked`, a create of the organization `of` whose request id is recorded at `key`:
-/// the organization the first one made, as it is now. `None`: the id was not used.
-async fn repeated(
-    st: &AppState,
-    key: &Key,
-    of: &Scope,
-    asked: &CreateRequest,
-) -> Result<Option<Json<Organization>>, ApiError> {
-    let Some(v) = st.seam.get(key).await? else {
-        return Ok(None);
-    };
-    let made = CreateRequest::decode(&v.value).map_err(|e| unreadable(key.as_str(), e))?;
-    if !made.asks_as(asked) {
-        return Err(invalid(
-            "request_id was already used for a different request",
-        ));
-    }
-    let found: Organization = find(st, of).await?;
-    if found.metadata.uid != made.uid {
-        return Err(ApiError::NotFound(path(of)));
-    }
-    Ok(Some(Json(found)))
-}
-
-pub async fn create_organization(
-    State(st): State<AppState>,
-    Extension(by): Extension<Principal>,
-    q: Params<CreateOrganizationQuery>,
-    b: Body<Input<OrganizationSpec>>,
-) -> Result<Json<Organization>, ApiError> {
-    let q = query(q)?;
-    let n = name("organization", &q.organization_id)?;
-    validate_organization_name(&n)?;
-    let input = body(b)?;
-    input.spec.validate()?;
-    in_own_task(async move { create_organization_as(&st, &by, n, input, q.request_id).await }).await
-}
-
-/// The rest of [`create_organization`], in a task of its own: a write is logged also when its
-/// client goes away meanwhile. As the three other writes here.
-pub(crate) async fn create_organization_as(
-    st: &AppState,
-    by: &Principal,
-    n: Name,
-    input: Input<OrganizationSpec>,
-    request_id: Option<Uuid>,
-) -> Result<Json<Organization>, ApiError> {
-    let of = Scope::Organization { org: n.clone() };
-    let uid = Uuid::now_v7();
-    let status = OrganizationStatus::default();
-    let obj: Organization = new_object((Scope::Platform, n.clone(), uid), input, status)?;
-
-    let (mut conditions, mut writes) = write_of_new(&of, &obj)?;
-    // The record of the request id in the same write: there is no organization without it, nor it
-    // without its organization. Organizations are the platform's, and so are these ids.
-    let request = request_id
-        .map(|id| {
-            let id = id.hyphenated().to_string();
-            let asked = CreateRequest {
-                v: CreateRequest::VERSION,
-                org: n,
-                uid,
-                spec: obj.spec.clone(),
-                labels: obj.metadata.labels.clone(),
-            };
-            store_key("tenancy", &["requests", "organizations", &id]).map(|key| (key, asked))
-        })
-        .transpose()?;
-    if let Some((key, asked)) = &request {
-        conditions.push(Condition::Absent { key: key.clone() });
-        writes.push(Operation::Put {
-            key: key.clone(),
-            value: serde_json::to_vec(asked)?,
-        });
-    }
-    let done = st.seam.transact(Transaction::new(conditions, writes)).await;
-    log_write(by, &of, uid, "created", &done);
-    match done {
-        Ok(revision) => Ok(created(st, obj, revision)),
-        Err(StoreError::ConditionFailed { .. }) => {
-            if let Some((key, asked)) = &request
-                && let Some(made) = repeated(st, key, &of, asked).await?
-            {
-                return Ok(made);
-            }
-            Err(taken::<OrganizationSpec, OrganizationStatus>(st, &of).await?)
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
 pub async fn get_organization(
     State(st): State<AppState>,
     Path(org): Path<String>,
-) -> Result<Json<Organization>, ApiError> {
-    find(&st, &organization(&org)?).await.map(Json)
-}
-
-pub async fn list_organizations(
-    State(st): State<AppState>,
-    q: Params<ListQuery>,
-) -> Result<Json<ListResponse<Organization>>, ApiError> {
-    let of = |n: &Name| Scope::Organization { org: n.clone() };
-    list_shown(&st, &ORGANIZATIONS, &Scope::Platform, query(q)?, of).await
+) -> Result<Show<OrganizationView>, ApiError> {
+    let found: Organization = find(&st, &organization(&org)?).await?;
+    Ok(Show(found.into()))
 }
 
 pub async fn update_organization(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
-    Path(org): Path<String>,
+    Extension(authorized): Extension<Authorized>,
     b: Body<Update<OrganizationSpec>>,
-) -> Result<Json<Organization>, ApiError> {
-    let within = organization(&org)?;
+) -> Result<Show<OrganizationView>, ApiError> {
     let upd = body(b)?;
     let check = async |_: Organization, new: OrganizationSpec| Ok(new.validate()?);
     in_own_task(async move {
-        let within = resolve(&st, &within).await?;
+        let within = authorized.within()?;
         update(&st, &by, within, upd, check).await
     })
     .await
+    .map(Into::into)
 }
 
 // ---------- projects ----------
@@ -651,10 +609,11 @@ pub struct CreateProjectQuery {
 pub async fn create_project(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<CreateProjectQuery>,
     b: Body<Input<ProjectSpec>>,
-) -> Result<Json<Project>, ApiError> {
+) -> Result<Show<ProjectView>, ApiError> {
     let org = name("organization", &org)?;
     let n = name("project", &query(q)?.project_id)?;
     let input = body(b)?;
@@ -665,10 +624,11 @@ pub async fn create_project(
         ));
     }
     in_own_task(async move {
-        let within = resolve(&st, &Scope::Organization { org: org.clone() }).await?;
+        let within = authorized.within()?;
         create_project_in(&st, &by, within, (org, n), input).await
     })
     .await
+    .map(Into::into)
 }
 
 /// The rest of [`create_project`], in its organization as resolved.
@@ -682,6 +642,7 @@ pub(crate) async fn create_project_in(
     let object = (within.of.clone(), project.clone(), Uuid::now_v7());
     let of = Scope::Project { org, project };
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
+    delete::clear_before_create(st, &of).await?;
     let (conditions, writes) = write_of_new(&of, &obj)?;
     let done = transact_within(st, within, conditions, writes).await?;
     log_write(by, &of, obj.metadata.uid, "created", &done);
@@ -697,20 +658,20 @@ pub(crate) async fn create_project_in(
 pub async fn get_project(
     State(st): State<AppState>,
     Path((org, p)): Path<(String, String)>,
-) -> Result<Json<Project>, ApiError> {
+) -> Result<Show<ProjectView>, ApiError> {
     let mut found: Project = find(&st, &project_scope(&org, &p)?).await?;
     // Directly under the organization: no folder above it. Not said of a record that names one.
     if found.spec.parent.is_none() {
         found.status.ancestors = Some(Vec::new());
     }
-    Ok(Json(found))
+    Ok(Show(found.into()))
 }
 
 pub async fn list_projects(
     State(st): State<AppState>,
     Path(org): Path<String>,
     q: Params<ListQuery>,
-) -> Result<Json<ListResponse<Project>>, ApiError> {
+) -> Result<Show<ListResponse<ProjectView>>, ApiError> {
     let org = name("organization", &org)?;
     let scope = Scope::Organization { org: org.clone() };
     let q = query(q)?;
@@ -720,16 +681,16 @@ pub async fn list_projects(
         org: org.clone(),
         project: n.clone(),
     };
-    list_shown(&st, &PROJECTS, &scope, q, of).await
+    let page: Json<ListResponse<Project>> = list_shown(&st, &PROJECTS, &scope, q, of).await?;
+    Ok(page.into())
 }
 
 pub async fn update_project(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
-    Path((org, p)): Path<(String, String)>,
+    Extension(authorized): Extension<Authorized>,
     b: Body<Update<ProjectSpec>>,
-) -> Result<Json<Project>, ApiError> {
-    let of = project_scope(&org, &p)?;
+) -> Result<Show<ProjectView>, ApiError> {
     let upd = body(b)?;
     let check = async |old: Project, new: ProjectSpec| {
         new.validate()?;
@@ -742,75 +703,11 @@ pub async fn update_project(
         Ok(())
     };
     in_own_task(async move {
-        let within = resolve(&st, &of).await?;
+        let within = authorized.within()?;
         update(&st, &by, within, upd, check).await
     })
     .await
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-    use super::*;
-
-    const UID: &str = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
-
-    /// Version 1 of the request record, byte for byte. Added, never edited: a record stored by
-    /// this release reads the same in every later one, or is refused.
-    #[test]
-    fn the_organization_request_record_known_answer() {
-        let bytes = concat!(
-            r#"{"v":1,"org":"acme","uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","#,
-            r#""spec":{"display_name":"Acme Inc.","description":"since 1949"},"#,
-            r#""labels":{"tier":"gold"}}"#
-        );
-        let record = CreateRequest {
-            v: 1,
-            org: Name::new("acme").unwrap(),
-            uid: UID.parse().unwrap(),
-            spec: OrganizationSpec {
-                display_name: "Acme Inc.".into(),
-                description: "since 1949".into(),
-            },
-            labels: BTreeMap::from([("tier".into(), "gold".into())]),
-        };
-        assert_eq!(serde_json::to_string(&record).unwrap(), bytes);
-        assert_eq!(CreateRequest::decode(bytes.as_bytes()), Ok(record));
-    }
-
-    #[test]
-    fn a_request_record_of_another_version_is_refused() {
-        let good = format!(r#"{{"v":1,"org":"acme","uid":"{UID}","spec":{{}},"labels":{{}}}}"#);
-        assert!(CreateRequest::decode(good.as_bytes()).is_ok());
-        let nil = Uuid::nil().to_string();
-        let mut accepted = Vec::new();
-        for (part, bad) in [
-            (r#""v":1"#, r#""v":2"#),
-            (r#""v":1,"#, ""),
-            (r#""org":"acme","#, ""),
-            ("acme", "../x"),
-            (UID, nil.as_str()),
-            (r#""uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","#, ""),
-            (r#","spec":{}"#, ""),
-            (r#""spec":{}"#, r#""spec":null"#),
-            (r#""spec":{}"#, r#""spec":{"more":1}"#),
-            (r#","labels":{}"#, ""),
-            (r#""labels":{}"#, r#""labels":null"#),
-            (r#""labels":{}"#, r#""labels":{},"more":1"#),
-            (good.as_str(), ""),
-        ] {
-            let bad = good.replace(part, bad);
-            assert_ne!(bad, good, "{part}");
-            if CreateRequest::decode(bad.as_bytes()).is_ok() {
-                accepted.push(bad);
-            }
-        }
-        let list = format!(r#"[1,"acme","{UID}",{{}},{{}}]"#);
-        if CreateRequest::decode(list.as_bytes()).is_ok() {
-            accepted.push(list);
-        }
-        assert_eq!(accepted, Vec::<String>::new());
-    }
+    .map(Into::into)
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -820,6 +717,7 @@ pub(crate) mod race_tests {
     use torngat_store::Precondition;
 
     use super::*;
+    use crate::platform::organizations::{CreateOrganizationQuery, create_organization};
 
     /// What is written to the state key between a request's reading of it and its write.
     #[derive(Debug, Clone, Copy)]

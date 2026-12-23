@@ -79,7 +79,7 @@ async fn leaves(e: &Env) -> BTreeMap<String, Value> {
     }
     let mut out = BTreeMap::new();
     for keyspace in [
-        "platform", "tenancy", "compute", "storage", "images", "network", "ops",
+        "platform", "tenancy", "iam", "compute", "storage", "images", "network", "ops",
     ] {
         let all = Prefix::new(keyspace, []).unwrap();
         for (k, v) in e.store.list(&all, None, 1000).await.unwrap() {

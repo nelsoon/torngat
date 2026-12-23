@@ -682,7 +682,7 @@ async fn create_get_update_delete() {
         "00000000-0000-0000-0000-000000000001"
     );
     assert_eq!(vm["metadata"]["generation"], 1);
-    assert_eq!(vm["metadata"]["cell"], "c0");
+    assert_eq!(placed(&e, "instances").await["cell"], "c0");
     let etag = vm["metadata"]["etag"].as_str().unwrap().to_owned();
 
     // Duplicate create.
@@ -1146,7 +1146,9 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     assert_eq!(vm["status"]["phase"], "deleting");
     assert!(vm["metadata"]["delete_time"].is_string(), "{vm}");
     assert_eq!(vm["metadata"]["generation"], 2);
-    assert_eq!(vm["status"]["node"], "n1");
+    let there = placed(&e, "instances").await;
+    assert_eq!(there["node"], "n1");
+    assert_eq!(there["phase"], "deleting");
     assert_eq!(vm["status"]["pending_operation"], op["id"]);
     assert_eq!(vm["metadata"]["uid"], before["metadata"]["uid"]);
     let (_, list) = call(&e.app, "GET", BASE, None, true).await;
@@ -3705,7 +3707,8 @@ async fn volumes() {
     let (s, v) = post("v1", json!({"volume_type": "fast", "size_gib": 10})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["phase"], "pending");
-    assert_eq!(v["status"].get("pool"), None);
+    assert_eq!(v["metadata"]["name"], "v1");
+    assert_eq!(placed(&e, "volumes").await.get("pool"), None);
     for bad in [
         json!({"volume_type": "nope", "size_gib": 10}),
         json!({"volume_type": "fast", "size_gib": 0}),
@@ -4032,9 +4035,35 @@ async fn a_retry_keeps_a_brought_back_volume_that_a_delete_would_refuse() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A volume request sent again after its volume was deleted answers `404` and makes nothing, also
+/// when the attempt that made the volume stopped before the second write of its record, which says
+/// when the volume was made (owner's decision Q664 a): the record is there because the volume was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_volume_is_not_made_again_by_its_request() {
+    let e = storage_env().await;
+    let rid = "0193a000-0000-7000-8000-000000000008";
+    let uri = format!("{VOLUMES}?volume_id=v1&request_id={rid}");
+    let b = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+    let post = async || call(&e.app, "POST", &uri, Some(b.clone()), true).await;
+    assert_eq!(post().await.0, StatusCode::OK);
+    let rec = ["volumerequests", "orgs", "acme", "projects", "web", rid];
+    edit(&e.store, &rec, "ops", |v| v["created"] = Value::Null).await;
+    let one = format!("{VOLUMES}/v1");
+    let (s, _) = call(&e.app, "DELETE", &one, None, true).await;
+    assert_eq!(s, StatusCode::OK);
+    for _ in 0..2 {
+        let (s, v) = post().await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+        let (s, v) = call(&e.app, "GET", &one, None, true).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// An attempt that finds the volume its request recorded when it comes to undo the one it saw
-/// keeps it and answers it: the client deleted the volume this attempt created, a retry created
-/// the request's volume again and recorded it, and only then this attempt went on (#157).
+/// keeps it and answers it: the client deleted the volume this attempt created, the request's
+/// volume was made again and recorded (by an earlier version: a retry answers `404` now, Q664 a),
+/// and only then this attempt went on (#157).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undo_keeps_the_volume_its_request_recorded() {
     let e = storage_env().await;
@@ -4050,14 +4079,26 @@ async fn an_undo_keeps_the_volume_its_request_recorded() {
         async move { call(&app, "POST", &uri, Some(b), true).await }
     });
     reached.await.unwrap();
-    // The client sees the volume, deletes it, and a retry creates and records the request's volume.
+    // The client sees the volume and deletes it. A retry does not make it again.
     let one = format!("{VOLUMES}/v1");
+    let made = e.store.get(&key).await.unwrap().unwrap();
     assert_eq!(
         call(&e.app, "DELETE", &one, None, true).await.0,
         StatusCode::OK
     );
-    let (s, kept) = call(&e.app, "POST", &uri, Some(b), true).await;
-    assert_eq!(s, StatusCode::OK, "{kept}");
+    let (s, v) = call(&e.app, "POST", &uri, Some(b), true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    // As a retry of an earlier version did: it made the request's volume again and recorded it.
+    let mut kept: Value = serde_json::from_slice(&made.value).unwrap();
+    kept["metadata"]["create_time"] = json!("2026-01-01T00:00:00Z");
+    let absent = torngat_store::Precondition::Absent;
+    let again = e.store.put(key, kept.to_string().into_bytes(), absent);
+    again.await.unwrap();
+    let rec = ["volumerequests", "orgs", "acme", "projects", "web", rid];
+    edit(&e.store, &rec, "ops", |v| {
+        v["created"] = kept["metadata"]["create_time"].clone();
+    })
+    .await;
     release.send(()).unwrap();
 
     let (s, v) = attempt.await.unwrap();
@@ -4670,6 +4711,14 @@ async fn a_part_cut_on_its_way_is_the_client_s_error() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The one object of `kind` that there is, as the operator reads it.
+async fn placed(e: &Env, kind: &str) -> Value {
+    let (s, v) = e_get(e, &format!("/v1/platform/placement/{kind}")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+    v["items"][0].clone()
+}
+
 /// #181: `node_uid` is server-set. A client that sends one, on the create or the update of a pool
 /// or a host network, or on the create of an instance, has it ignored: a pool and a host network
 /// take the id of their node's record when they are made, and keep it through an update; an
@@ -4719,9 +4768,10 @@ async fn the_api_strips_a_node_uid_a_client_sends() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (_, v) = e_get(&e, &format!("{BASE}/vm-1")).await;
-    assert!(v["status"].get("node_uid").is_none(), "{v}");
-    assert!(v["status"].get("node").is_none(), "{v}");
+    let v = placed(&e, "instances").await;
+    assert_eq!(v["name"], "vm-1");
+    assert!(v.get("node_uid").is_none(), "{v}");
+    assert!(v.get("node").is_none(), "{v}");
     e.store.shutdown().await.unwrap();
 }
 
@@ -7596,7 +7646,8 @@ async fn boot_checks_are_shown_to_administrators_only() {
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         assert!(!v.to_string().contains("pcr"), "{v}");
     }
-    // An instance placed on the node: its node's name, nothing of its boot.
+    // An instance placed on the node: to the operator its node's name, nothing of its boot; to a
+    // tenant nothing of the node.
     let (s, _) = call(
         &e.app,
         "POST",
@@ -7617,12 +7668,17 @@ async fn boot_checks_are_shown_to_administrators_only() {
     )
     .await;
     let (_, vm) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;
-    assert_eq!(vm["status"]["node"], "n1", "{vm}");
-    let text = vm.to_string();
-    assert!(
-        !text.contains("pcr") && !text.contains("foreign_signer"),
-        "{vm}"
-    );
+    assert_eq!(vm["metadata"]["name"], "vm-1");
+    assert!(vm["status"].get("node").is_none(), "{vm}");
+    let there = placed(&e, "instances").await;
+    assert_eq!(there["node"], "n1", "{there}");
+    for v in [vm, there] {
+        let text = v.to_string();
+        assert!(
+            !text.contains("pcr") && !text.contains("foreign_signer"),
+            "{v}"
+        );
+    }
     // A stored status is not what is shown: the record is.
     edit(&e.store, &["nodes", "n1"], "platform", |v| {
         v["status"]["boot"] = json!({"time": "2026-12-01T10:00:00Z", "result": "passed"});
@@ -7976,6 +8032,126 @@ async fn a_tenancy_change_is_logged_with_its_uid() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(tenancy_lines(&logs), want);
     assert!(!logs.text().contains("Secret"), "{}", logs.text());
+    e.store.shutdown().await.unwrap();
+}
+
+/// Every step of a delete of an organization or a project that is written is logged with its path,
+/// its uid and the administrator key's name: the mark, the end, or, here for a delete that goes on
+/// from the mark of one cut short, that the object is active again as something is in it. A delete
+/// that wrote nothing, as one refused before its mark, logs no such line.
+#[tokio::test]
+async fn a_tenancy_delete_is_logged_with_its_uid() {
+    let e = env_without_projects().await;
+    let mut uids = Vec::new();
+    for (_, uri, _) in [TENANCY_WRITES[0], TENANCY_WRITES[2]] {
+        let (s, v) = call(&e.app, "POST", uri, Some(json!({"spec": {}})), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        uids.push(v["metadata"]["uid"].as_str().unwrap().to_owned());
+    }
+    let logs = LogCapture::start();
+    let org = "/v1/platform/organizations/acme";
+    let web = format!("/v1/orgs/acme/projects/web?uid={}", uids[1]);
+    let mut want = Vec::new();
+    let marked = "marked for deletion";
+    let back = "active again, as it is not empty";
+    edit(
+        &e.store,
+        &["state", "organizations", "acme"],
+        "tenancy",
+        |v| {
+            v["deleting"] = json!("2026-12-14T10:00:00Z");
+        },
+    )
+    .await;
+    for (uri, code, steps) in [
+        (org, 400, &[back][..]),
+        (org, 400, &[]),
+        ("/v1/orgs/acme/projects/web", 400, &[]),
+        (&web, 200, &[marked, "deleted"]),
+        (&web, 404, &[]),
+        (org, 200, &[marked, "deleted"]),
+        (org, 404, &[]),
+    ] {
+        let (s, v) = call(&e.app, "DELETE", uri, None, true).await;
+        assert_eq!(s.as_u16(), code, "{uri}: {v}");
+        let (path, uid) = match uri == org {
+            true => ("orgs/acme", &uids[0]),
+            false => ("orgs/acme/projects/web", &uids[1]),
+        };
+        let line = |step| format!("tenancy object {step} object={path} uid={uid} by_name=test");
+        want.extend(steps.iter().map(line));
+    }
+    assert_eq!(tenancy_lines(&logs), want);
+}
+
+/// Every write of an identity provider logs its path with its uid and the administrator key's name,
+/// and of a change that it disabled or enabled the provider, if it did; never a text of the request. A refused
+/// one logs no such line. On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_change_of_an_identity_provider_is_logged() {
+    let e = env().await;
+    let logs = LogCapture::start();
+    let corp = "/v1/orgs/acme/identityProviders/corp";
+    let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
+    let spec = |disabled: bool| {
+        json!({"spec": {"issuer": "https://secret.example", "audiences": ["Secret"],
+                        "disabled": disabled}})
+    };
+    let mut uid = String::new();
+    let mut longer = spec(true)["spec"].take();
+    longer["max_token_age_seconds"] = json!(7200);
+    for (method, uri, body, want) in [
+        ("POST", new, Some(spec(false)), StatusCode::OK),
+        ("POST", new, Some(spec(false)), StatusCode::CONFLICT),
+        ("DELETE", corp, None, StatusCode::BAD_REQUEST),
+        (
+            "PATCH",
+            corp,
+            Some(json!({"labels": {"a": "secret"}})),
+            StatusCode::OK,
+        ),
+        ("PATCH", corp, Some(spec(true)), StatusCode::OK),
+        ("PATCH", corp, Some(json!({"spec": longer})), StatusCode::OK),
+        ("PATCH", corp, Some(spec(false)), StatusCode::BAD_REQUEST),
+        ("DELETE", corp, None, StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let (s, v) = call(&e.app, method, uri, body, true).await;
+        assert_eq!(s, want, "{method} {uri}: {v}");
+        if let Some(made) = v["metadata"]["uid"].as_str() {
+            uid = made.to_owned();
+        }
+    }
+    // Its record damaged, and the minute since its create over.
+    let iam = |path: &str| torngat_store::Key::new("iam", path.split('/')).unwrap();
+    let put = async |path: &str, value: &[u8]| {
+        let any = torngat_store::Precondition::None;
+        e.store.put(iam(path), value.to_vec(), any).await.unwrap()
+    };
+    let long_ago = br#"{"v":1,"time":"2026-01-01T00:00:00Z"}"#;
+    put("orgs/acme/providerchange", long_ago).await;
+    put("orgs/acme/providers/corp", b"Secret").await;
+    let (s, v) = call(&e.app, "DELETE", corp, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let said = v["error"]["message"].as_str().unwrap();
+    let etag = said.split_once("etag ").unwrap().1.replace('"', "%22");
+    let named = format!("{corp}?etag={etag}");
+    let (s, v) = call(&e.app, "DELETE", &named, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let log = logs.text();
+    let at = |l: &str| l.find("identity provider").map(|at| l[at..].to_owned());
+    let lines: Vec<String> = log.lines().filter_map(at).collect();
+    let object = format!("object=orgs/acme/identityProviders/corp uid={uid} by_name=test");
+    // The last leaves it disabled, as it was.
+    let want = ["created", "changed", "changed, disabled", "changed"];
+    let mut want = want
+        .map(|w| format!("identity provider {w} {object}"))
+        .to_vec();
+    let object = object.replace(&uid, &uuid::Uuid::nil().to_string());
+    want.push(format!(
+        "identity provider with an unreadable record deleted {object}"
+    ));
+    assert_eq!(lines, want);
+    assert!(!log.to_lowercase().contains("secret"), "{log}");
     e.store.shutdown().await.unwrap();
 }
 
