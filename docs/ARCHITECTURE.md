@@ -40,11 +40,16 @@ compare-and-swap loses to a status the platform wrote, it reads the object again
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
-folders and projects, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
+folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
 and leaves out what is the operator's (the node, the pool, the format state, the cell). A field
 added to the stored metadata or status is hidden until it is added to the view and to the pinned
-list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
-answer the stored objects.
+list beside it; the `spec` is shown whole. Every route that does not ask for a permission on the
+platform answers such a type, or a guest's console (`crates/apiserver/src/answer.rs`; the version has
+nothing to hide): what a route answers is read from its handler's type, so a handler that is not
+declared with one does not compile into the route table, and one that answers a stored object there
+fails a test. A handler makes the view from the stored object at its end (`Show`). A test sends a
+request to every one of these routes, on stored objects with every field set, and holds the answers,
+the pages and the errors against the pinned lists (`answer/tests/mod.rs`): a new route needs its request there.
 
 The operator reads where every project's objects are with
 `GET /v1/platform/placement/{instances,volumes,images}` (`crates/apiserver/src/placement.rs`; permission

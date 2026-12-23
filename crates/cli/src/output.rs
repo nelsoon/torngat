@@ -805,12 +805,11 @@ pub const VOLUMES: Columns = Columns {
 };
 
 pub const INSTANCES: Columns = Columns {
-    headers: &["NAME", "PHASE", "NODE", "VCPUS", "MEMORY MIB"],
+    headers: &["NAME", "PHASE", "VCPUS", "MEMORY MIB"],
     row: |v| {
         vec![
             field(v, "/metadata/name"),
             field(v, "/status/phase"),
-            field(v, "/status/node"),
             field(v, "/spec/vcpus"),
             field(v, "/spec/memory_mib"),
         ]

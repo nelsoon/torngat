@@ -14,7 +14,6 @@
 
 use std::sync::OnceLock;
 
-use axum::Json;
 use axum::extract::{Extension, Path, State};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
@@ -22,11 +21,13 @@ use torngat_api::identity::{
     IdentityProvider, IdentityProviderError, IdentityProviderSpec, IdentityProviderStatus,
     MAX_PROVIDERS_PER_ORGANIZATION,
 };
+use torngat_api::view::{Empty, IdentityProviderView};
 use torngat_api::{Name, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
+use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{At, Input, NewStatus, Params, Update, invalid, new_object, update_object};
 use crate::handlers::{
@@ -304,7 +305,7 @@ pub async fn list_identity_providers(
     Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<ListQuery>,
-) -> Result<Json<ListResponse<IdentityProvider>>, ApiError> {
+) -> Result<Show<ListResponse<IdentityProviderView>>, ApiError> {
     let q = query(q)?;
     let org = name("organization", &org)?;
     authorized.there()?;
@@ -312,9 +313,9 @@ pub async fn list_identity_providers(
     let (rows, next_page_token) = page(&st, q, &providers(&org)?, key).await?;
     let items = rows
         .into_iter()
-        .map(|(key, v)| record(&st, &at_key(&org, &key)?, v))
-        .collect::<Result<_, _>>()?;
-    Ok(Json(ListResponse {
+        .map(|(key, v)| Ok(record(&st, &at_key(&org, &key)?, v)?.into()))
+        .collect::<Result<_, ApiError>>()?;
+    Ok(Show(ListResponse {
         items,
         next_page_token,
     }))
@@ -324,11 +325,11 @@ pub async fn get_identity_provider(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path((org, provider)): Path<(String, String)>,
-) -> Result<Json<IdentityProvider>, ApiError> {
+) -> Result<Show<IdentityProviderView>, ApiError> {
     let p = ProviderName::parse(&org, &provider)?;
     authorized.there()?;
     let at = at(&p)?;
-    record(&st, &p, at.find(&st).await?).map(Json)
+    record(&st, &p, at.find(&st).await?).map(|r| Show(r.into()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,7 +344,7 @@ pub async fn create_identity_provider(
     Path(org): Path<String>,
     q: Params<CreateIdentityProviderQuery>,
     b: Body<Input<IdentityProviderSpec>>,
-) -> Result<Json<IdentityProvider>, ApiError> {
+) -> Result<Show<IdentityProviderView>, ApiError> {
     let p = ProviderName::parse(&org, &query(q)?.identity_provider_id)?;
     let input = body(b)?;
     usable(&input.spec)?;
@@ -358,7 +359,7 @@ async fn create_in(
     within: Resolved,
     p: ProviderName,
     input: Input<IdentityProviderSpec>,
-) -> Result<Json<IdentityProvider>, ApiError> {
+) -> Result<Show<IdentityProviderView>, ApiError> {
     let what = p.path();
     let status = IdentityProviderStatus {
         keys_generation: 1,
@@ -386,7 +387,7 @@ async fn create_in(
     match done {
         Ok(revision) => {
             obj.metadata.etag = Some(etag(st.cluster, revision));
-            Ok(Json(obj))
+            Ok(Show(obj.into()))
         }
         Err(StoreError::ConditionFailed { .. }) => {
             has_room(st, &p, issuer).await?;
@@ -448,7 +449,7 @@ pub async fn update_identity_provider(
     Extension(authorized): Extension<Authorized>,
     Path((org, provider)): Path<(String, String)>,
     b: Body<Update<IdentityProviderSpec>>,
-) -> Result<Json<IdentityProvider>, ApiError> {
+) -> Result<Show<IdentityProviderView>, ApiError> {
     let p = ProviderName::parse(&org, &provider)?;
     let upd = body(b)?;
     let within = authorized.within()?;
@@ -462,7 +463,7 @@ async fn update_in(
     within: Resolved,
     p: ProviderName,
     upd: Update<IdentityProviderSpec>,
-) -> Result<Json<IdentityProvider>, ApiError> {
+) -> Result<Show<IdentityProviderView>, ApiError> {
     let at = at(&p)?;
     let what = at.path.clone();
     let has_etag = upd.has_etag();
@@ -495,7 +496,8 @@ async fn update_in(
         log_change(by, KIND, &what, uid, change, &done);
         Ok(done)
     };
-    update_object(st, at, upd, read, check, write).await
+    let changed = update_object(st, at, upd, read, check, write).await;
+    changed.map(Into::into)
 }
 
 pub async fn delete_identity_provider(
@@ -504,7 +506,7 @@ pub async fn delete_identity_provider(
     Extension(authorized): Extension<Authorized>,
     Path((org, provider)): Path<(String, String)>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Show<Empty>, ApiError> {
     let p = ProviderName::parse(&org, &provider)?;
     let q = query(q)?;
     let within = authorized.within()?;
@@ -567,7 +569,7 @@ async fn delete_in(
     within: Resolved,
     p: ProviderName,
     found: Found,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Show<Empty>, ApiError> {
     let key = provider_key(&p.org, &p.name)?;
     let (turn, take_turn) = found.turn;
     let gone = Gone {
@@ -594,7 +596,7 @@ async fn delete_in(
     };
     log_change(by, KIND, &p.path(), uid, change, &done);
     match done {
-        Ok(_) => Ok(Json(serde_json::json!({}))),
+        Ok(_) => Ok(Show(Empty {})),
         Err(StoreError::ConditionFailed { .. }) => Err(changed_meanwhile(&p.org)),
         Err(e) => Err(e.into()),
     }

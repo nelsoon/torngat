@@ -344,7 +344,13 @@ async fn cli_against_the_api() {
         )
         .await
         .unwrap();
-    // Which node it is on, of every project's, or of --project's.
+    // Which node it is on is the operator's to read: every project's, or --project's.
+    let o = e.ok(&run(&["instance", "list"])).await;
+    let (head, _) = o.stdout.split_once('\n').unwrap();
+    assert_eq!(
+        head.split_whitespace().collect::<Vec<_>>(),
+        ["NAME", "PHASE", "VCPUS", "MEMORY", "MIB"]
+    );
     for args in [
         &["placement", "instances", "--node", "n1"][..],
         &run(&["placement", "instances", "--node", "n1"]),
@@ -502,7 +508,11 @@ async fn organizations_and_projects_against_the_api() {
     assert_eq!(changed["spec"], spec);
     let o = e.run(&["org", "update", "acme"]).await;
     assert!(o.stderr.contains("--display-name"), "{}", o.stderr);
-    assert_eq!(e.ok(&["org", "show", "acme"]).await.json(), changed);
+    // The operator's `show` has the cell, which an answer to the organization's own does not.
+    let mut shown = e.ok(&["org", "show", "acme"]).await.json();
+    let cell = shown["metadata"].as_object_mut().unwrap().remove("cell");
+    assert_eq!(cell, Some(json!("c0")));
+    assert_eq!(shown, changed);
     let want = format!(
         "NAME  UID{}PHASE   DISPLAY NAME\nacme  {uid}  active  Acme Inc.\n",
         " ".repeat(35)

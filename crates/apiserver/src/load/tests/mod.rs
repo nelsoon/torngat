@@ -27,11 +27,11 @@ const IDP_KEY: &str = "iam/orgs/acme/providers/idp";
 
 /// Decides by the roles, and takes the caller, whoever it is, for a user.
 #[derive(Debug, Clone)]
-struct As(User);
+pub(crate) struct As(User);
 
 impl As {
     /// `id` of the provider of the organization `org`.
-    fn of(org: Uuid, id: &str) -> Self {
+    pub(crate) fn of(org: Uuid, id: &str) -> Self {
         Self(User {
             owner: Owner::Organization(org),
             provider_uid: IDP,

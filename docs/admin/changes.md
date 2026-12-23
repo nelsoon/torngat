@@ -66,6 +66,28 @@ volume's project is not found`. Delete the instance and the volume.
 Why: the key that protects a project's disks now belongs to the project itself (its `uid`) and no longer to its name, so
 a project made later under the same name never gets the key of an earlier one. Keys made under a name are not converted.
 
+## Projects no longer show the node (breaking)
+
+What the API answers under `/v1/orgs/` holds only what a project's users may read. These fields are gone from the answers
+of its reads, lists, creates and changes:
+
+| Object | No longer shown |
+|---|---|
+| all | `metadata.cell` |
+| instance | `status.node`, `status.node_uid`, `status.runtime` |
+| volume | `status.pool`, `status.granted_bytes`, `status.formatted`, `status.format_started`, `status.open`, `status.fill.volume`, `status.fill.size_bytes` |
+| image | `status.node`, `status.node_uid` |
+
+- The operator's lists of [the next entry](#where-every-projects-instances-volumes-and-images-are) show them, but for
+  `status.format_started`, `status.fill.volume` and `status.fill.size_bytes`, which are shown nowhere any more.
+- `status.message` and the error of an operation are still shown as the platform wrote them, and can hold the words of a
+  node: a device, a path or the name of a pool.
+- `torngat instance list` has no `NODE` column any more: use `torngat placement instances`.
+- A script that reads one of these fields from a path under `/v1/orgs/` finds nothing there and gets no error: change it
+  before the update. What a script sends does not change.
+- The version of the client before this one shows `-` for the node.
+- `metadata.etag` is still shown, and holds the cluster's id and a number that grows with each write of the platform.
+
 ## Where every project's instances, volumes and images are
 
 - The operator reads it with `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, or

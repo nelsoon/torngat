@@ -579,8 +579,9 @@ torngat --project acme/web placement volumes
 torngat placement images -o json
 ```
 
-`placement` shows on which node each instance, volume and image is, and in which storage pool a volume is: for every
-project and the platform, or for the project of `--project` (or `TORNGAT_PROJECT`) alone.
+`instance list`, `volume list` and `image list` show what a project's users may read, which says nothing of a node or a
+storage pool. `placement` shows it, for every project and the platform, or for the project of `--project` (or
+`TORNGAT_PROJECT`) alone.
 
 - `--node` shows only what is on that node, and `--pool` only the volumes of that storage pool. A volume is on the node of
   its pool. A name that does not exist gives an empty list. What was on an earlier node of the same name, since removed,

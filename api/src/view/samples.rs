@@ -18,6 +18,9 @@ use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
 };
+use crate::identity::{
+    IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
+};
 use crate::image::{Checksum, Image, ImageFormat, ImagePhase, ImageSource, ImageSpec, ImageStatus};
 use crate::meta::Cell;
 use crate::network::{Cidr, InterfaceRef, InterfaceStatus, Network, NetworkSpec, NetworkStatus};
@@ -26,6 +29,7 @@ use crate::tenancy::{
     Folder, FolderSpec, FolderStatus, Organization, OrganizationSpec, OrganizationStatus, Project,
     ProjectSpec, ProjectStatus, TenancyPhase,
 };
+use crate::view::{Deleted, Upload, UploadPart};
 use crate::{Name, ObjectMeta, Scope};
 
 const MARKER_UID: &str = "0193b2a4-dead-7000-8000-00000000dead";
@@ -146,7 +150,7 @@ pub const NETWORK_HIDDEN: &[&str] = &["status.message"];
 /// Q663 a).
 pub const ORGANIZATION_SHOWN: &[&str] = &["spec.description", "spec.display_name", "status.phase"];
 
-// An organization, a folder and a project hide only what `META_HIDDEN` has.
+// An organization, a folder, a project and an identity provider hide only what `META_HIDDEN` has.
 pub const ORGANIZATION_HIDDEN: &[&str] = &[];
 
 pub const FOLDER_SHOWN: &[&str] = &[
@@ -169,6 +173,25 @@ pub const PROJECT_SHOWN: &[&str] = &[
 
 pub const PROJECT_HIDDEN: &[&str] = &[];
 
+pub const IDENTITY_PROVIDER_SHOWN: &[&str] = &[
+    "spec.algorithms[]",
+    "spec.audiences[]",
+    "spec.ca",
+    "spec.disabled",
+    "spec.groups_are_names",
+    "spec.groups_claim",
+    "spec.issuer",
+    "spec.keys_generation",
+    "spec.max_token_age_seconds",
+    "spec.scopes[]",
+    "spec.subject_claim",
+    "spec.tokens_not_before",
+    "status.keys_generation",
+    "status.keys_time",
+];
+
+pub const IDENTITY_PROVIDER_HIDDEN: &[&str] = &[];
+
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
 pub const OPERATION_SHOWN: &[&str] = &[
     "create_time",
@@ -183,6 +206,13 @@ pub const OPERATION_SHOWN: &[&str] = &[
     "request_id",
     "target",
 ];
+
+/// The fields of an [`Upload`], and of an [`UploadPart`] alone.
+pub const UPLOAD_SHOWN: &[&str] = &["parts[].bytes", "parts[].part", "uploaded"];
+pub const UPLOAD_PART_SHOWN: &[&str] = &["bytes", "part"];
+
+/// The fields of a [`Deleted`].
+pub const DELETED_SHOWN: &[&str] = &["cleanup"];
 
 /// The path of every value in `v`: names joined by dots, `[]` for the entries of an array, `*`
 /// for a key that is data (a label's, an address), not a field.
@@ -441,6 +471,21 @@ pub fn images() -> Vec<Image> {
     all
 }
 
+/// An upload of one part.
+pub fn upload() -> Upload {
+    Upload {
+        parts: vec![UploadPart { part: 1, bytes: 5 }],
+        uploaded: true,
+    }
+}
+
+/// The answer of a delete whose clean-up is not finished.
+pub fn deleted() -> Deleted {
+    Deleted {
+        cleanup: Some("send the same delete again".to_owned()),
+    }
+}
+
 /// A private network, `net`.
 pub fn network() -> Network {
     Network {
@@ -538,5 +583,40 @@ pub fn project() -> Project {
 pub fn projects() -> Vec<Project> {
     let mut all = vec![project()];
     vary(&mut all, tenancy_phases(), |o, p| o.status.phase = Some(p));
+    all
+}
+
+/// An identity provider, `corp`, disabled.
+pub fn identity_provider() -> IdentityProvider {
+    let ca = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
+    IdentityProvider {
+        metadata: meta(in_organization(), "corp", 9),
+        spec: IdentityProviderSpec {
+            issuer: "https://idp.example".to_owned(),
+            audiences: vec!["torngat".to_owned()],
+            subject_claim: SubjectClaim::Oid,
+            algorithms: every!(TokenAlgorithm: Es256, Rs256, MlDsa44, MlDsa65, MlDsa87).to_vec(),
+            groups_claim: "groups".to_owned(),
+            groups_are_names: true,
+            ca: Some(ca.to_owned()),
+            max_token_age_seconds: 600,
+            tokens_not_before: Some(time(4)),
+            disabled: true,
+            keys_generation: 2,
+            scopes: vec!["profile".to_owned()],
+        },
+        status: IdentityProviderStatus {
+            keys_generation: 3,
+            keys_time: Some(time(5)),
+        },
+    }
+}
+
+/// [`identity_provider`], and one with each variant.
+pub fn identity_providers() -> Vec<IdentityProvider> {
+    let mut all = vec![identity_provider()];
+    vary(&mut all, every!(SubjectClaim: Sub, Oid), |o, c| {
+        o.spec.subject_claim = c;
+    });
     all
 }
