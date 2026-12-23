@@ -5,8 +5,27 @@ yet: the command ends with its refusal and keeps nothing. This page says how it 
 
 ## Sign in
 
-Your organization's administrator gives you four things: the API's address and the cluster's CA certificate (as for every
-command), the address of your identity provider (its **issuer**) and a **client id**.
+Your organization's administrator gives you a **login file**, and tells you the **fingerprint** of the cluster's CA certificate
+another way: on paper, by phone, on a page you know.
+
+```sh
+torngat login --file acme-login.json
+```
+
+The client shows what the file names and asks you to type `yes` before it contacts anything. **A forged file would hand your
+sign-in to somebody else**, so before you do:
+
+- compare the fingerprint with the one you were told, not with one in the message that the file came with;
+- the issuer must be the address of the identity provider where you always sign in.
+
+The client then keeps the cluster's CA certificate and the API's address: you give neither again. It asks no more when the
+file names what your session was made with. It never replaces a CA certificate that it holds: if the file is of another
+cluster, it stops. If you use both clusters, give `--ca-file` with a file of its own for each. If your cluster has a new CA
+certificate, ask your operator, then use `torngat trust` with `--force`.
+
+In a script, where nobody can be asked, repeat both: `--ca-fingerprint sha256:... --issuer https://...`.
+
+Without a file, you need the API's address and the CA certificate (as for every command), the **issuer** and a **client id**:
 
 ```sh
 torngat login --organization acme --issuer https://login.example.com/realms/acme --client-id torngat-acme
@@ -18,7 +37,8 @@ page, and the client says who you are signed in as, and what your provider calls
 | Option | Meaning | Default |
 |---|---|---|
 | `--session NAME` | the session's name | the organization's name |
-| `--scope NAME` | something more to ask the provider for; again for more. Many providers let the client renew the session only with `offline_access` | none |
+| `--file FILE` | the login file, in place of the organization, the issuer and the client id. One of these, or the API's address, given as well must be the same | |
+| `--scope NAME` | (this and the two redirect options: in place of the login file's) something more to ask the provider for; again for more. Many providers let the client renew the session only with `offline_access` | none |
 | `--no-refresh` | keep nothing to renew the session with: sign in again when it ends | |
 | `--no-browser` | only show the address: open it yourself, on this machine | |
 | `--redirect-host localhost` | the browser comes back to `http://localhost`, not `http://127.0.0.1`: what is registered at the provider decides | `127.0.0.1` |

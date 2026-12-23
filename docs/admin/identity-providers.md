@@ -78,7 +78,22 @@ application. The browser comes back to a port of the person's own machine. In th
 | Okta | a native application, with the exact addresses; refresh tokens are given for `offline_access` only |
 | Kanidm | a public client, and `kanidm system oauth2 enable-localhost-redirects NAME` |
 
-Tell people the issuer and the client id, exactly as recorded, and the options they need. A provider that takes the client's
+Then make the **login file** that people sign in with, and give it to them:
+
+```sh
+torngat --api https://api-1.example.com:8443,https://api-2.example.com:8443 \
+  provider login-file acme/corp --redirect-host localhost > acme-login.json
+```
+
+- Give `--api` with the addresses that people reach: the file names them. It also names the cluster CA's fingerprint, the
+  organization, the issuer, the client id (`--client-id` if the provider has several), the provider's scopes and the redirect
+  address (`--redirect-host`, `--redirect-port`). It holds no secret.
+- **Tell people the fingerprint another way than with the file**: the command shows it. The client asks them to compare, and
+  somebody who can change the file on its way can change a message beside it.
+- Give a client secret, or the certificate of a provider's own authority, apart from the file: people name them with
+  `--client-secret-file` and `--issuer-ca-file`.
+
+Without the file, tell people the issuer and the client id, exactly as recorded, and the options they need. A provider that takes the client's
 secret only in an `Authorization` header (`client_secret_basic`) is not supported.
 
 ## When something is wrong

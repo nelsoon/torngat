@@ -153,6 +153,78 @@ impl Signed {
     }
 }
 
+const FILE: &str = "login.json";
+
+/// Signing in with a login file, on a machine that holds no cluster CA.
+impl Signed {
+    fn login_file(&self) -> Value {
+        let session = self.session("", None);
+        json!({"version": 1, "apis": session["apis"], "ca_fingerprint": session["cluster"],
+            "organization": "acme", "issuer": self.issuer(), "client_id": "torngat-cli",
+            "scopes": ["offline_access"], "redirect_host": "localhost", "redirect_ports": []})
+    }
+
+    fn file_command(&self, file: &Value, more: &[&str]) -> Command {
+        std::fs::write(self.e.dir.path().join(FILE), file.to_string()).unwrap();
+        let args = ["login", "--no-browser", "--file", FILE];
+        self.bare_command(&[&args, more].concat())
+    }
+
+    /// Without the API's address and the CA's file in the environment.
+    fn bare_command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.command("", args);
+        cmd.env_remove("TORNGAT_API").env_remove("TORNGAT_CA_FILE");
+        cmd
+    }
+
+    fn default_ca(&self) -> PathBuf {
+        self.path("../ca.pem")
+    }
+
+    /// What the login file `file` says on a terminal where the person types `answer`, up to the
+    /// address to sign in at or its end.
+    fn answered(&self, file: &Value, answer: &str) -> String {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let terminal = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(name.to_str().unwrap())
+            .unwrap();
+        let mut master = std::fs::File::from(master);
+        let mut typed = master.try_clone().unwrap();
+        let mut cmd = self.file_command(file, &[]);
+        cmd.stdin(terminal.try_clone().unwrap())
+            .stdout(Stdio::null())
+            .stderr(terminal);
+        let mut child = cmd.spawn().unwrap();
+        // The command keeps the terminal's other side: only the child has it now.
+        drop(cmd);
+        let mut said = String::new();
+        let mut read = |until: &str| {
+            let mut some = [0; 1024];
+            while !said.contains(until) {
+                // An error: the child has ended.
+                let Ok(n @ 1..) = master.read(&mut some) else {
+                    break;
+                };
+                said.push_str(&String::from_utf8_lossy(&some[..n]));
+            }
+            assert!(!said.contains("eyJ"), "{said}");
+            said.clone()
+        };
+        read("to go on: ");
+        writeln!(typed, "{answer}").unwrap();
+        let said = read("code_challenge_method");
+        let _ = child.kill();
+        child.wait().unwrap();
+        said
+    }
+}
+
 fn form_field(form: &str, name: &str) -> Option<String> {
     let mut fields = form.split('&').map(|f| f.split_once('=').unwrap());
     fields.find(|(n, _)| *n == name).map(|(_, v)| v.to_owned())
@@ -660,4 +732,115 @@ async fn the_api_is_only_connected_to_before_the_browser() {
     assert_eq!(seen.await.unwrap(), b"");
     l.visit(&l.answer("error=access_denied"));
     assert_eq!(l.end().code, 1);
+}
+
+/// What the file names is shown and asked before anything is contacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_file_is_confirmed_by_the_person() {
+    let s = Signed::unsigned().await;
+    let file = s.login_file();
+    let said = s.answered(&file, "no");
+    for shown in [
+        "apis",
+        "ca_fingerprint",
+        "organization",
+        "issuer",
+        "client_id",
+    ] {
+        let value = &file[shown];
+        let value = value[0].as_str().or(value.as_str()).unwrap();
+        assert!(said.contains(&format!("  {value}\r\n")), "{shown}: {said}");
+    }
+    assert!(said.contains("gave you another way"), "{said}");
+    assert!(said.contains("nothing was contacted"), "{said}");
+    assert!(!s.default_ca().exists() && !said.contains("Sign in to"));
+
+    let said = s.answered(&file, "yes");
+    assert!(said.contains("Sign in to acme"), "{said}");
+    assert!(s.default_ca().exists());
+}
+
+/// Without a terminal: the person repeats the fingerprint and the issuer. After that the session
+/// knows the API's address, and the same file is asked about no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_file_is_repeated_or_known_where_nobody_can_be_asked() {
+    let s = Signed::unsigned().await;
+    let file = s.login_file();
+    let (ca, issuer) = (file["ca_fingerprint"].as_str().unwrap(), s.issuer());
+    let refused = async |file: &Value, more: &[&str], why: &str| {
+        let o = checked_output(output(s.file_command(file, more)).await);
+        assert_eq!(o.code, 1);
+        assert!(o.stderr.contains(why), "{more:?}: {}", o.stderr);
+        assert!(
+            o.stderr.to_lowercase().contains("nothing was contacted"),
+            "{}",
+            o.stderr
+        );
+        assert!(!o.stderr.contains("Sign in to"), "{}", o.stderr);
+    };
+    let unasked = "without a terminal";
+    refused(&file, &[], unasked).await;
+    refused(&file, &["--ca-fingerprint", ca], unasked).await;
+    refused(&file, &["--issuer", &issuer], unasked).await;
+    let both = ["--ca-fingerprint", ca, "--issuer", &issuer];
+    let other = format!("sha256:{}", "0".repeat(64));
+    for (option, value) in [
+        ("--api", "https://127.0.0.1:1"),
+        ("--organization", "other"),
+        ("--client-id", "other"),
+        ("--ca-fingerprint", &other),
+        ("--issuer", "https://other.test"),
+    ] {
+        let mut more = both.to_vec();
+        match more.iter().position(|o| *o == option) {
+            Some(at) => more[at + 1] = value,
+            None => more.extend([option, value]),
+        }
+        refused(&file, &more, "not what the login file says").await;
+    }
+    assert!(!s.default_ca().exists());
+
+    let l = s.begin(s.file_command(&file, &both));
+    assert!(l.authority().starts_with("localhost:"));
+    assert_eq!(l.asked("scope"), "openid offline_access");
+    s.signs_in(&l, &json!({}));
+    l.succeed();
+    let o = l.end();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(s.kept()["apis"], file["apis"]);
+    let o = checked_output(output(s.bare_command(&["whoami"])).await);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+
+    let l = s.begin(s.file_command(&file, &[]));
+    l.visit(&l.answer("error=access_denied"));
+    assert_eq!(l.end().code, 1);
+    for (field, value) in [
+        ("apis", json!([s.api, "https://other.test"])),
+        ("organization", json!("other")),
+        ("issuer", json!("https://other.test")),
+        ("client_id", json!("other")),
+    ] {
+        let mut changed = file.clone();
+        changed[field] = value;
+        refused(&changed, &["--session", "acme"], unasked).await;
+    }
+}
+
+/// Not even by a person who repeats what it says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_file_cannot_replace_the_ca() {
+    let s = Signed::unsigned().await;
+    let other = torngat_pki::Ca::generate().unwrap();
+    std::fs::write(s.default_ca(), other.cert_pem()).unwrap();
+    let file = s.login_file();
+    let ca = file["ca_fingerprint"].as_str().unwrap();
+    let issuer = s.issuer();
+    for more in [&[][..], &["--ca-fingerprint", ca, "--issuer", &issuer]] {
+        let o = checked_output(output(s.file_command(&file, more)).await);
+        assert_eq!(o.code, 1);
+        assert!(o.stderr.contains("never replaces it"), "{}", o.stderr);
+        s.keeps_nothing();
+    }
+    let held = std::fs::read_to_string(s.default_ca()).unwrap();
+    assert_eq!(held, other.cert_pem());
 }

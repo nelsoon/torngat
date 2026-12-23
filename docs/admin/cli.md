@@ -86,7 +86,8 @@ no option to skip the check.
   administrator's key. Without it, the key file is used if there is one (given, or at its default place), else the one
   session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
   variables, are refused. `torngat login` makes one, once the API takes sign-ins:
-  **not in this version**. `torngat whoami` says who the API takes you for (with a key, give
+  **not in this version**. A session keeps the API's addresses it was made with: they are used when neither `--api` nor
+  `TORNGAT_API` is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.

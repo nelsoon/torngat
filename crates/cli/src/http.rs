@@ -89,6 +89,11 @@ pub struct Client {
     session: Option<Place>,
 }
 
+/// `url`, an address of the API, in the one way that it is kept in a file: with its port.
+pub fn address(url: &str) -> Result<String, String> {
+    Api::parse(url).map(|api| api.url())
+}
+
 /// Where an API is: its host and port, and both as the `Host` header writes them.
 #[derive(Clone, PartialEq, Eq)]
 struct Api {
@@ -109,6 +114,10 @@ impl Api {
             port,
             authority,
         }
+    }
+
+    fn url(&self) -> String {
+        format!("https://{}", self.authority)
     }
 
     fn parse(url: &str) -> Result<Self, String> {
@@ -422,6 +431,11 @@ impl Client {
 
     pub fn session(&self) -> Option<&Place> {
         self.session.as_ref()
+    }
+
+    /// The API's addresses.
+    pub fn addresses(&self) -> Vec<String> {
+        self.apis.iter().map(Api::url).collect()
     }
 
     /// The cluster the API is verified to be of, by its CA.

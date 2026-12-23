@@ -16,6 +16,8 @@ use crate::common::{
 };
 use crate::http::Client;
 use crate::input::{holds_private_key, path_arg};
+use crate::login::RedirectHost;
+use crate::login_file::LoginFile;
 use crate::output;
 
 /// `ORG/PROVIDER`.
@@ -180,6 +182,22 @@ pub(crate) enum ProviderCmd {
         #[arg(long)]
         new_keys: bool,
     },
+    /// Write, on standard output, the file that people sign in with (`torngat login --file`): the
+    /// API's addresses (those given to --api: give the ones that people reach), the cluster CA's
+    /// fingerprint, the organization and the provider. It holds no secret
+    LoginFile {
+        #[command(flatten)]
+        one: One,
+        /// The client id to sign in with, when the provider has several
+        #[arg(long)]
+        client_id: Option<String>,
+        /// The name of a person's machine in the redirect address registered at the provider
+        #[arg(long, value_enum, default_value = "127.0.0.1")]
+        redirect_host: RedirectHost,
+        /// The port of the redirect address, for a provider that wants it registered; again for more
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1024..))]
+        redirect_port: Vec<u16>,
+    },
     /// Refuse every token of a provider from now on, whatever its age: the emergency stop, for a
     /// provider whose signing key is stolen
     Disable(One),
@@ -271,6 +289,22 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             }
             Ok(())
         }
+        ProviderCmd::LoginFile {
+            one,
+            client_id,
+            redirect_host,
+            redirect_port,
+        } => {
+            let read = parse(&c.request("GET", &one.path(), None).await?)?;
+            let redirect = (*redirect_host, redirect_port.clone());
+            login_file(
+                c,
+                &one.name.org,
+                client_id.as_deref(),
+                redirect,
+                &read["spec"],
+            )
+        }
         ProviderCmd::Disable(one) => disable(c, one).await,
         ProviderCmd::Enable(one) => enable(c, one).await,
         ProviderCmd::Delete { one, etag } => {
@@ -280,6 +314,54 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             Ok(())
         }
     }
+}
+
+/// Prints the login file of the provider of `org` whose `spec` was read.
+fn login_file(
+    c: &Client,
+    org: &Name,
+    client_id: Option<&str>,
+    redirect: (RedirectHost, Vec<u16>),
+    spec: &Value,
+) -> Result<(), String> {
+    let texts = |field: &str| -> Vec<String> {
+        let list = spec[field].as_array().into_iter().flatten();
+        list.filter_map(|t| t.as_str().map(str::to_owned)).collect()
+    };
+    let clients = texts("audiences");
+    let client = match (client_id, &clients[..]) {
+        (None, [one]) => one.clone(),
+        (None, _) => return Err("the provider has several client ids: give --client-id".into()),
+        (Some(id), all) if all.iter().any(|a| a == id) => id.to_owned(),
+        (Some(_), _) => return Err("--client-id is none of the provider's client ids".into()),
+    };
+    let issuer = spec["issuer"].as_str().unwrap_or_default().to_owned();
+    let provider = (issuer, client, texts("scopes"));
+    let file = LoginFile::new(
+        (c.addresses(), c.cluster()),
+        org.clone(),
+        provider,
+        redirect,
+    )?;
+    let here = |url: &String| url.starts_with("https://127.") || url.contains("//localhost:");
+    if file.apis.iter().any(here) {
+        eprintln!(
+            "note: the file has an API address of this machine alone: give --api with those that \
+             people reach"
+        );
+    }
+    if !spec["ca"].is_null() {
+        eprintln!(
+            "note: this provider has an authority of its own: people also need its certificate, \
+             for --issuer-ca-file"
+        );
+    }
+    eprintln!(
+        "note: tell people the cluster CA's fingerprint another way, not with the file: {}",
+        file.ca_fingerprint
+    );
+    print_json(&json!(file));
+    Ok(())
 }
 
 /// Whether the time `new` is before `old`; no if either is not there or is no time.

@@ -157,7 +157,7 @@ impl Signed {
     fn session(&self, token: &str, until: Option<OffsetDateTime>) -> Value {
         let ca = torngat_pki::pem_certs(self.e.ca.cert_pem().as_bytes()).unwrap();
         let cluster = torngat_pki::CaHash::of(&ca[0]).to_string();
-        json!({"version": 1, "cluster": cluster, "organization": "acme", "issuer": "https://idp.test",
+        json!({"version": 1, "cluster": cluster, "apis": [self.api], "organization": "acme", "issuer": "https://idp.test",
             "client_id": "torngat-cli", "token": token,
             "until": until.map(|u| u.format(&Rfc3339).unwrap()),
             "refresh": {"token": REFRESH, "token_endpoint": self.endpoint,

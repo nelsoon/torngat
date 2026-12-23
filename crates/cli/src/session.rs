@@ -33,6 +33,7 @@ use crate::Cli;
 use crate::common::{config_file, make_folder_of, parse, print, print_json, write_new_private};
 use crate::http::{ApiError, Client, TIMEOUT, local};
 use crate::issuer::{self, NotRenewed};
+use crate::login_file::LoginFile;
 use crate::output::FileArg;
 
 /// The file's format.
@@ -84,6 +85,8 @@ pub struct Session {
     version: u32,
     /// The fingerprint of the cluster's CA.
     cluster: String,
+    /// The API's addresses at the sign-in: used when none is given.
+    apis: Vec<String>,
     organization: Name,
     pub issuer: String,
     pub client_id: String,
@@ -478,6 +481,22 @@ impl Place {
         ))
     }
 
+    /// The API's addresses at the sign-in.
+    pub fn apis(&self) -> Result<Vec<String>, String> {
+        self.read().map(|s| s.apis)
+    }
+
+    /// Whether the session kept was made with all that a person is shown of `file`.
+    pub fn was_made_with(&self, file: &LoginFile) -> bool {
+        self.read().is_ok_and(|s| {
+            s.cluster == file.ca_fingerprint
+                && s.apis == file.apis
+                && s.organization == file.organization
+                && s.issuer == file.issuer
+                && s.client_id == file.client_id
+        })
+    }
+
     /// Keeps `new`, in place of the session there was, if the API takes its token: for whom (its
     /// `subject`) and until when. Else nothing is kept, and the API's reason is the error.
     pub async fn keep(&self, c: &Client, new: SignedIn) -> Result<(String, String), String> {
@@ -494,6 +513,7 @@ impl Place {
         let s = Session {
             version: VERSION,
             cluster: c.cluster().to_string(),
+            apis: c.addresses(),
             organization: new.organization,
             issuer: new.issuer,
             client_id: new.client_id,

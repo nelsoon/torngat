@@ -8,6 +8,7 @@ mod http;
 mod input;
 mod issuer;
 mod login;
+mod login_file;
 mod members;
 mod network;
 mod nodes;
@@ -75,8 +76,9 @@ struct Cli {
     /// or answers 503 with Retry-After (no leader now), 429 (this address held back, or too many
     /// requests at once, of this key or in all) or 503 to a read (a controller that does not lead
     /// sends the request to the one that leads). A 503 to a change, or a change not answered, is the answer: it may have been made.
-    /// The default is the controller's loopback listener, on the controller itself (on a
-    /// controller that does not lead, the client follows it to the leader's port 8443).
+    /// The default is, with a session, the addresses it was made with; else the controller's
+    /// loopback listener, on the controller itself (on a controller that does not lead, the client
+    /// follows it to the leader's port 8443).
     #[arg(
         long,
         global = true,
@@ -105,6 +107,9 @@ struct Cli {
     key_option: bool,
     #[arg(skip)]
     session_option: bool,
+    /// Whether --api was given, as an option or by its variable.
+    #[arg(skip)]
+    api_given: bool,
     /// Project for volumes, instances, images and networks of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
     project: Option<String>,
@@ -259,7 +264,7 @@ async fn version(cli: &Cli) {
     print(&output::table(&["", "VERSION", "NAME"], &rows));
 }
 
-/// `args` as a command, and which of its ways to act were options.
+/// `args` as a command, and how some of its options were given.
 fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
     let mut command = <Cli as clap::CommandFactory>::command();
     let matches = command.try_get_matches_from_mut(args)?;
@@ -267,13 +272,21 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, cla
     let mut cli = cli.map_err(|e| e.format(&mut command))?;
     let option = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
     (cli.key_option, cli.session_option) = (option("key_file"), option("session"));
+    cli.api_given = matches.value_source("api") != Some(clap::parser::ValueSource::DefaultValue);
     Ok(cli)
 }
 
 /// The API's client: with the session chosen, else with the administrator's key.
 fn client(cli: &Cli) -> Result<Client, String> {
     match session::chosen(cli)? {
-        Some(session) => Client::signed_in(&cli.api, session, &ca_file(cli)),
+        Some(session) => {
+            let apis = if cli.api_given {
+                cli.api.clone()
+            } else {
+                session.apis()?
+            };
+            Client::signed_in(&apis, session, &ca_file(cli))
+        }
         None => Client::new(&cli.api, &key_file(cli)?, &ca_file(cli)),
     }
 }
