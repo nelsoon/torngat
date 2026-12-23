@@ -173,12 +173,15 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ServiceAccountCmd) -> Resul
             one,
             confirm: confirmed,
         } => {
+            // Its etag, so that one made again under the name meanwhile stays.
+            let etag = encode(&one.read(c).await?.metadata.etag.0);
             eprintln!(
                 "Deleting the service account {} stops every key it has, and cannot be undone.",
                 one.name
             );
             confirm(("service account", &one.name.account), confirmed.as_ref())?;
-            answer(&c.request("DELETE", &one.path(), None).await?);
+            let path = format!("{}?etag={etag}", one.path());
+            answer(&c.request("DELETE", &path, None).await?);
             Ok(())
         }
         ServiceAccountCmd::Key(KeyCmd::Create(new)) => create_key(c, new).await,
@@ -205,11 +208,12 @@ impl NewKey {
     fn write(&self, file: &FileArg) -> Result<AdminFingerprint, String> {
         let made = torngat_pki::admin::new_admin_key("torngat service account");
         let (text, fingerprint) = made.map_err(|e| e.to_string())?;
-        let there = file.path().exists();
+        // A regular file: the read of another (a pipe) may never end.
+        let there = std::fs::metadata(file.path()).is_ok_and(|m| m.is_file());
         write_new_private(file, text.as_bytes()).map_err(|e| {
-            let earlier = KeyFile::read(file).and_then(|key| key.fingerprint());
+            let earlier = there.then(|| KeyFile::read(file).and_then(|key| key.fingerprint()));
             match earlier {
-                Ok(earlier) if there => format!(
+                Some(Ok(earlier)) => format!(
                     "{e}. It holds a key: if an earlier run of this command made it, finish with: {}",
                     self.finishing(&earlier)
                 ),
@@ -219,27 +223,43 @@ impl NewKey {
         Ok(fingerprint)
     }
 
-    /// The key as the API has it, if it is recorded with `fingerprint`.
-    async fn recorded(&self, c: &Client, fingerprint: &str) -> Option<ServiceAccountKey> {
-        let keys = self.one.read(c).await.ok()?.status.keys;
-        keys.into_iter()
-            .find(|k| k.name == self.key && k.fingerprint == fingerprint)
+    /// The key as the API has it, if it is recorded with `fingerprint`; an error when that cannot be
+    /// told.
+    async fn recorded(
+        &self,
+        c: &Client,
+        fingerprint: &str,
+    ) -> Result<Option<ServiceAccountKey>, String> {
+        let status = self.one.read(c).await?.status;
+        if status.unreadable {
+            return Err("what is stored of the account cannot be read".into());
+        }
+        let mut keys = status.keys.into_iter();
+        Ok(keys.find(|k| k.name == self.key && k.fingerprint == fingerprint))
     }
 
-    /// What to tell when the API did not take the key, for the reason `e`. A file made for a key that
-    /// it surely refused is removed; else the key may be recorded, or be so in a moment.
-    fn refused(&self, e: &ApiError, file: Option<&FileArg>, key: &AdminFingerprint) -> String {
+    /// What to tell when the API did not take the key, for the reason `e`, and the account does not
+    /// show it, or cannot be read (`unread`). A file made for a key that was surely refused is
+    /// removed; else the key may be recorded, or be so in a moment. A `409` may be about this key.
+    fn refused(
+        &self,
+        e: &ApiError,
+        unread: Option<&str>,
+        file: Option<&FileArg>,
+        key: &AdminFingerprint,
+    ) -> String {
         let Some(file) = file else {
             return e.to_string();
         };
-        if (400..500).contains(&e.status) {
+        if (400..500).contains(&e.status) && (e.status != 409 || unread.is_none()) {
             return match std::fs::remove_file(file.path()) {
                 Ok(()) => format!("{e}. The key was not recorded, and {file} is removed"),
                 Err(gone) => format!("{e}. The key was not recorded: remove {file} ({gone})"),
             };
         }
+        let unread = unread.map(|u| format!("; then {u}")).unwrap_or_default();
         format!(
-            "{e}. The key is in {file}, and is not known to be recorded. To finish, run: {}",
+            "{e}{unread}. The key is in {file}, and is not known to be recorded. To finish, run: {}",
             self.finishing(key)
         )
     }
@@ -264,10 +284,14 @@ async fn create_key(c: &Client, new: &NewKey) -> Result<(), String> {
     let added = match c.request("POST", &path, Some(body)).await {
         Ok(added) => serde_json::from_slice(&added).ok(),
         // Its answer may be lost, now or in an earlier run.
-        Err(e) => match new.recorded(c, &asked.fingerprint).await {
-            None => return Err(new.refused(&e, file.as_ref(), &fingerprint)),
-            there => there,
-        },
+        Err(e) => {
+            let (there, unread) = match new.recorded(c, &asked.fingerprint).await {
+                Ok(there) => (there, None),
+                Err(unread) => (None, Some(unread)),
+            };
+            let refused = || new.refused(&e, unread.as_deref(), file.as_ref(), &fingerprint);
+            Some(there.ok_or_else(refused)?)
+        }
     };
     let Some(added): Option<ServiceAccountKey> = added else {
         let look = format!(
@@ -299,6 +323,7 @@ async fn create_key(c: &Client, new: &NewKey) -> Result<(), String> {
 /// in, and looked for again when the answer does not say that it is gone.
 async fn delete_key(c: &Client, one: &One, key: &Name) -> Result<(), String> {
     let mut last: Option<(String, String)> = None;
+    let mut unanswered = false;
     for _ in 0..RMW_TRIES {
         let account = one.read(c).await.map_err(|e| match &last {
             None => e,
@@ -326,10 +351,14 @@ async fn delete_key(c: &Client, one: &One, key: &Name) -> Result<(), String> {
                 answer(&done);
                 return Ok(());
             }
-            Err(e) if matches!(e.status, 0 | 404 | 409 | 500..) => last = Some((seen, e.text)),
+            Err(e) if matches!(e.status, 0 | 404 | 409 | 500..) => {
+                unanswered |= e.status != 409;
+                last = Some((seen, e.text));
+            }
             Err(e) => return Err(e.into()),
         }
     }
     let why = last.map(|(_, why)| why).unwrap_or_default();
-    Err(format!("{why}. The key is not removed"))
+    let known = if unanswered { "known to be " } else { "" };
+    Err(format!("{why}. The key is not {known}removed"))
 }

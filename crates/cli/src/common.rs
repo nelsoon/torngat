@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use std::fmt::Write as _;
 
@@ -351,22 +351,35 @@ pub(crate) fn make_folder_of(file: &FileArg) -> Result<(), String> {
 }
 
 /// Writes `data` to the new file `path` (refused if it exists), only its owner may read it, its
-/// directory made first (0700) if missing.
+/// directory made first (0700) if missing. A power loss after it does not take the file.
 pub(crate) fn write_new_private(file: &FileArg, data: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = file.path();
     let fail = |e: std::io::Error| format!("cannot write {file}: {e}");
+    let here = |d: &Path| d.as_os_str().is_empty();
+    let folder = path.parent().filter(|d| !here(d)).unwrap_or(Path::new("."));
+    // The folders to make are entries of the ones above them.
+    let missing = folder.ancestors().take_while(|d| !d.exists()).count();
     make_folder_of(file)?;
+    let sync_folders = || {
+        folder.ancestors().take(missing + 1).try_for_each(|d| {
+            let d = if here(d) { Path::new(".") } else { d };
+            std::fs::File::open(d)?.sync_all()
+        })
+    };
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
         .map_err(fail)?;
-    f.write_all(data).and_then(|()| f.sync_all()).map_err(|e| {
-        let _ = std::fs::remove_file(path);
-        fail(e)
-    })
+    f.write_all(data)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| sync_folders())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(path);
+            fail(e)
+        })
 }
 
 #[cfg(test)]

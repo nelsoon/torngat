@@ -5,6 +5,7 @@ organization, not to a person, so it stays when somebody leaves. It proves who i
 
 ## What does not work yet
 
+- **A new account has no role, and is refused everything.** You cannot give it one yet.
 - A service account belongs to an organization. **A project cannot have one of its own yet.**
 
 ## Make one, with a key
@@ -64,8 +65,10 @@ torngat service-account enable acme/deploy
 ## When something goes wrong
 
 - **`key create` ends without an answer.** The key is in your file, and it is not known whether the platform recorded it. The error
-  gives the command that finishes the work, with `--fingerprint`. You can run it as often as you like.
-- **`key create` is refused.** Nothing was recorded, and the file that it had just made is removed.
+  gives the command that finishes the work, with `--fingerprint`. You can run it as often as you like. If you gave `--api`,
+  `--ca-file` or `--key-file` to the first command, give them to this one too.
+- **`key create` is refused.** Nothing was recorded, and the file that it had just made is removed. If the error says that the key is
+  not known to be recorded, the file stays: go on as above.
 - **The file is there already.** The command stops. If an earlier run made the file, the error gives the command that finishes it.
 - **An account is `unreadable`.** The platform cannot read what it has stored of it, and none of its keys works. Delete it and make it
   again.

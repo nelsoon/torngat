@@ -91,13 +91,13 @@ fn p256_spki(spki: &[u8]) -> Result<(), PkiError> {
 /// first), and the key's fingerprint. `label` is the certificate's common name, for the
 /// administrator's own use: the cluster reads nothing in the certificate but its public key.
 pub fn new_admin_key(label: &str) -> Result<(Zeroizing<String>, AdminFingerprint), PkiError> {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let key = Zeroizing::new(KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?);
     let mut p = CertificateParams::new(Vec::<String>::new())?;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, label);
     p.distinguished_name = dn;
     p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let cert = p.self_signed(&key)?;
+    let cert = p.self_signed(&*key)?;
     let fingerprint = AdminFingerprint::of_cert(cert.der())?;
     let key_pem = Zeroizing::new(key.serialize_pem());
     let mut text = Zeroizing::new(String::with_capacity(cert.pem().len() + key_pem.len()));
