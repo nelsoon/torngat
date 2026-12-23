@@ -1,8 +1,9 @@
 //! The platform's state key, `iam/platform/state` (#557, R3-8g2): its revision says that who may do
 //! what on the platform changed. Every write of what decides that (the platform's identity
-//! providers, its role bindings later) goes through [`write`], which puts the key again; nothing
-//! else writes it. It is made by the first such write: until then there is none, which the gate
-//! ([`crate::load`]) takes as it is, so a cluster made before this has nothing to do.
+//! providers, its role bindings later) goes through [`write`], which puts the key again, but for a
+//! stop while the state cannot be read; nothing else writes it. It is made by the first such write:
+//! until then there is none, which the gate ([`crate::load`]) takes as it is, so a cluster made
+//! before this has nothing to do.
 
 use serde::{Deserialize, Serialize};
 use torngat_store::{Condition, Key, Operation, StoreError, Transaction};

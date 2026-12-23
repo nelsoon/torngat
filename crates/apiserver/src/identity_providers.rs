@@ -134,7 +134,8 @@ fn keys(org: &Name) -> Result<(Prefix, Prefix, Key), ApiError> {
 }
 
 /// In what a request writes: the organization as its decision saw it, or the platform. Each write of
-/// a provider puts its owner's state key again, which moves its revision.
+/// a provider puts its owner's state key again, which moves its revision, but for a stop while the
+/// platform's state cannot be read.
 #[derive(Debug, Clone)]
 pub(crate) enum Within {
     Organization(Resolved),

@@ -168,8 +168,7 @@ fetched again as long as the provider lists it.
 - **The platform's state cannot be read.** Every change of a platform provider then answers `UNAVAILABLE`, and the log
   (`journalctl -u torngat-controller-serve`) names `iam/platform/state`. **`disable` still works**, and so do `get`,
   `list` and the providers of organizations. If a controller went back to an older version, start the newer one again.
-  Otherwise the only way out today is a [restore](backup.md) of a backup made before; report it. A command that repairs
-  this state alone is planned and does not exist yet.
+  Otherwise the only way out today is a [restore](backup.md) of a backup made before; report it.
 
 **After a [restore](backup.md)**, a provider that was deleted since the backup is there again, and one that was disabled
 since is enabled. Compare `torngat provider list --org` with what you know of each organization, and `torngat provider
