@@ -2653,9 +2653,11 @@ fn the_scheduling_program_names_no_listener_no_upload_and_no_tcp() {
     assert_eq!(seen, ["TcpListener", "bind"].into());
 }
 
-/// #571: nor does the customers' program, until the customers' API moves into it. This reads its own
-/// file alone, not what it calls: the wait for its controller program (`Reach::connect`) and the
-/// seam's client. What a running one listens on is seen on a node (`image/test/hardening.sh`).
+/// #571: nor does the customers' program, until the customers' API moves into it. This reads its
+/// own file alone, not what it calls: the wait for its controller program (`Reach::connect`), the
+/// seam's client, and the functions that bind the local socket of its finished uploads and open
+/// their directory (`bind_uploads`, `serve::uploads`): it keeps an HTTP server and TCP out. What a
+/// running one listens on is seen on a node (`image/test/hardening.sh`).
 #[test]
 fn the_customers_program_names_no_listener_no_upload_and_no_tcp() {
     let files = read_files(&root());

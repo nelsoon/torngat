@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::seam_sockets::{CONSOLES, SEAM_DIR, TENANT_UPLOADS};
 use crate::serve_wipe::tests::{settings, values, words};
 
 macro_rules! unit {
@@ -58,11 +59,11 @@ fn the_customers_program_never_runs_as_root() {
 }
 
 /// #571: its unit runs it as its own user, with no capability, no root step, a directory of its own
-/// and none it may write in but that and its private `/tmp`; the other programs' directories and
-/// sockets, the agent's socket and the node's state are hidden from it, and its own from the other
-/// two client programs. Its sandbox is the serving program's, line by line, but for the socket
-/// directory that one binds in and what each hides. The base image makes its user, and the
-/// operators' program's.
+/// and none it may write in but that, its uploads' socket's and its private `/tmp`; the other
+/// programs' directories and sockets, the agent's socket and the node's state are hidden from it,
+/// and its own from the other two client programs. Its sandbox is the serving program's, line by
+/// line, but for the socket directory that one binds in and what each hides. The base image makes
+/// its user, and the operators' program's.
 #[test]
 fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
     let serving = unit!("torngat-controller-serve");
@@ -84,6 +85,7 @@ fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
         ("ReadOnlyPaths", "/run"),
         ("PrivateIPC", "yes"),
         ("ExecStart", "/usr/bin/torngatd tenant"),
+        ("ReadWritePaths", "-/run/torngat-controller/uploads-tenant"),
         // Restarted after each failure, never given up on, but while its user is missing: only a new
         // host image, so a new start of the node, brings it.
         ("RestartPreventExitStatus", "217"),
@@ -95,12 +97,7 @@ fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
     }
     for (key, _) in settings(UNIT) {
         let other = key.starts_with("Exec") && key != "ExecStart";
-        let widens = [
-            "ReadWritePaths",
-            "BindPaths",
-            "SupplementaryGroups",
-            "EnvironmentFile",
-        ];
+        let widens = ["BindPaths", "SupplementaryGroups", "EnvironmentFile"];
         assert!(!other && !widens.contains(&key), "{key}");
     }
     let its = words(UNIT, "InaccessiblePaths");
@@ -121,10 +118,16 @@ fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
     ];
     let hidden: BTreeSet<&str> = &words(serving, "InaccessiblePaths") - &BTreeSet::from(own);
     assert!(hidden.is_subset(&its), "{hidden:?}");
-    for unit in [serving, unit!("torngat-controller-schedule")] {
+    let scheduling = unit!("torngat-controller-schedule");
+    for unit in [serving, scheduling] {
         for p in own {
             assert!(words(unit, "InaccessiblePaths").contains(p), "{p}");
         }
+    }
+    // The channel's two sockets are between the other two programs.
+    for dir in [CONSOLES, TENANT_UPLOADS] {
+        let p = format!("-{SEAM_DIR}/{dir}");
+        assert!(words(scheduling, "InaccessiblePaths").contains(p.as_str()));
     }
     // From `UMask=` on, the sandbox.
     let sandbox = |unit| -> Vec<(&str, &str)> {

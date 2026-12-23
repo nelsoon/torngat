@@ -625,7 +625,7 @@ only by asking the controller program on the same machine. The third is the **sc
 leads it places instances and does the other periodic work on resources. It has no files, no keys and no network, and
 is started, stopped and restarted with the other two; its log is `journalctl -u torngat-controller-schedule`. The fourth
 is the **customers' program**, `torngat-controller-tenant.service` (`torngatd tenant`), as the user `torngat-tenant`,
-with its files in `/var/lib/torngat-controller-tenant`: it serves nothing yet, and stops and restarts with the controller
+with its files in `/var/lib/torngat-controller-tenant`: it serves no customer yet, and stops and restarts with the controller
 program. Whether it runs changes nothing for customers, nodes or administrators in this version.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of

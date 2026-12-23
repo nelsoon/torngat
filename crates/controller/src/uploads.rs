@@ -1,5 +1,6 @@
-//! The clean-up of image uploads (#443): every controller that runs the controller's services
-//! removes, from its own upload directory, the uploads that no image takes any more, whether it
+//! The clean-up of image uploads (#443): on every controller that runs the controller's services,
+//! the serving program ([`run`]) and since #571 the customers' program ([`run_for_projects`])
+//! each remove, from their own upload directory, the uploads that no image takes any more, whether it
 //! leads or not. Nothing about uploads is written to the store, and no controller asks another to
 //! remove anything.
 //!
@@ -22,6 +23,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use torngat_api::image::{Image, ImagePhase};
+use torngat_members::leader::Current;
+use torngat_seam::Seam;
 use torngat_store::{Leadership as _, Rows};
 use torngat_uploads::{Uploads, Verdict};
 use uuid::Uuid;
@@ -145,20 +148,33 @@ where
     Ok(swept.removed)
 }
 
-/// Every image record, read linearizably for `ctl`: through the store while this replica takes
+/// What a clean-up reads the images by: every image's record, or with `projects` those of projects'
+/// images alone. An upload of an image it does not read is removed.
+struct Read {
+    seam: Seam,
+    current: Current,
+    projects: bool,
+}
+
+/// The image records of `by`, read linearizably: through the store while this replica takes
 /// itself for the leader (refused if it does not lead), otherwise behind a read index of the
 /// leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by [`READ_WITHIN`].
 /// Never from this replica's copy as it is.
-async fn read_images(ctl: &Serving) -> Result<Rows, String> {
-    let images = keys::all_images().map_err(|e| e.to_string())?;
-    let read = if ctl.seam.believes_leader() {
-        ctl.seam
+async fn read_images(by: &Read) -> Result<Rows, String> {
+    let images = if by.projects {
+        keys::project_images()
+    } else {
+        keys::all_images()
+    };
+    let images = images.map_err(|e| e.to_string())?;
+    let read = if by.seam.believes_leader() {
+        by.seam
             .read_prefixes(&[images])
             .await
             .map_err(|e| e.to_string())
     } else {
         let deadline = tokio::time::Instant::now() + READ_WITHIN;
-        ctl.current
+        by.current
             .read_prefixes(vec![images], deadline)
             .await
             .map_err(|e| e.to_string())
@@ -166,18 +182,38 @@ async fn read_images(ctl: &Serving) -> Result<Rows, String> {
     read.map(|(rows, _)| rows)
 }
 
-/// Cleans up `uploads`, those of `ctl`'s controller, every `every`, the first time at once
-/// ([`sweep_once`]), never ending by itself: in `torngatd` its task stops with the process. A pass
-/// that cannot read is logged each time; the first that
-/// reads again after one is logged once.
+/// Cleans up `uploads`, those of `ctl`'s program, by every image, every `every` ([`clean_up`]).
 pub async fn run(ctl: impl Into<Serving>, uploads: Uploads, every: Duration) {
-    let ctl: Serving = ctl.into();
+    let Serving { seam, current, .. } = ctl.into();
+    let by = Read {
+        seam,
+        current,
+        projects: false,
+    };
+    clean_up(by, uploads, every).await;
+}
+
+/// Cleans up `uploads`, which are of projects' images alone (the customers' program's, #571), by
+/// those images, every `every` ([`clean_up`]).
+pub async fn run_for_projects(seam: Seam, current: Current, uploads: Uploads, every: Duration) {
+    let by = Read {
+        seam,
+        current,
+        projects: true,
+    };
+    clean_up(by, uploads, every).await;
+}
+
+/// Cleans up `uploads` every `every`, the first time at once ([`sweep_once`]), never ending by
+/// itself: in `torngatd` its task stops with the process. A pass that cannot read is logged each
+/// time; the first that reads again after one is logged once.
+async fn clean_up(by: Read, uploads: Uploads, every: Duration) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failing = false;
     loop {
         tick.tick().await;
-        match sweep_once(&uploads, || read_images(&ctl)).await {
+        match sweep_once(&uploads, || read_images(&by)).await {
             Ok(n) => {
                 if failing {
                     tracing::info!("uploads are cleaned up again");

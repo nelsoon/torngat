@@ -3,23 +3,32 @@
 //! customers' requests holds no link to a node, no operation of an administrator and no key but its
 //! own server's.
 //!
-//! **It serves nothing yet**: the serving program still has the customers' listeners, consoles and
-//! uploads. What is here is the program around them: its user, its directory, its socket at the
+//! **It serves no customer yet**: the serving program still has the customers' listeners, consoles
+//! and uploads. What is here is the program around them: its user, its directory, its socket at the
 //! controller program ([`Caller::Tenant`], under the customers' lists), its wipe
-//! ([`crate::serve_wipe::wipe_tenant`]) and its limits.
+//! ([`crate::serve_wipe::wipe_tenant`]), its limits; and what it serves the serving program, its
+//! finished uploads ([`torngat_seam::channel::uploads`], none yet), on a socket it binds itself
+//! ([`bind_uploads`]), with their clean-up.
 //!
 //! It lives as long as one run of its controller program, as the scheduling program does: until
 //! that one answered its first `Describe` it opens nothing else, and it waits for good on a member
 //! without the controller's services, and on a node whose base image has not its user's socket. It
-//! ends, with a failure its unit starts again, on a fault of its client.
+//! ends, with a failure its unit starts again, on a fault of its client and when its uploads'
+//! socket is no longer served.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use torngat_seam::Caller;
+use torngat_controller::Stop;
+use torngat_controller::uploads::{UPLOADS_EVERY, run_for_projects};
+use torngat_members::leader::Current;
+use torngat_seam::channel::uploads::Server;
+use torngat_seam::client::Client;
+use torngat_seam::{Caller, Seam};
 
 use crate::Res;
-use crate::seam_sockets::{Reach, TENANT, TENANT_USER, fault};
+use crate::seam_sockets::{Reach, TENANT, TENANT_USER, bind_uploads, fault};
 
 /// Its state directory on a node.
 pub(crate) const DATA: &str = "/var/lib/torngat-controller-tenant";
@@ -31,6 +40,10 @@ pub(crate) const BUSY: &str = "a customers' program is running on this state dir
 /// How often it says that it waits for its controller program: for good on a member that does not
 /// run the controller's services.
 const WAIT_SAID_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// How long its stop may take before it ends anyway: the uploads' server gives its connections a
+/// second. Within its unit's `TimeoutStopSec=`.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 /// `torngatd tenant`'s arguments.
 pub(crate) struct Args {
@@ -59,26 +72,61 @@ pub(crate) async fn tenant(a: Args) -> Res<()> {
     // Made by systemd (`StateDirectory=`, 0700) on a node; by itself in the child form.
     crate::private_dir(&a.data)?;
     let _running = crate::hold(&a.data, BUSY)?;
+    let stopped = crate::stop_signal();
+    tokio::pin!(stopped);
+    let ending = || {
+        tracing::info!("shutting down");
+        Ok(())
+    };
+    let client = tokio::select! {
+        client = connected(&a) => match client {
+            Ok(client) => client,
+            Err(e) => ended(Err(e)),
+        },
+        () = &mut stopped => crate::exit_now(ending()),
+    };
+    let (stop, told) = Stop::new();
+    let run = run(&a, client, told);
+    tokio::pin!(run);
     let why = tokio::select! {
-        why = run(a.seam_dir) => why,
-        () = crate::stop_signal() => {
-            tracing::info!("shutting down");
-            crate::exit_now(Ok(()))
+        why = &mut run => why,
+        () = stopped => {
+            let result = ending();
+            let _ = stop.send(true);
+            let _ = tokio::time::timeout(STOP_LIMIT, run).await;
+            crate::exit_now(result)
         }
     };
+    ended(why)
+}
+
+/// Ends the program with a failure, for its unit to start it again: `why`.
+fn ended(why: Res<String>) -> ! {
     let why = why.unwrap_or_else(|e| e.to_string());
     tracing::error!(error = %why, "the customers' program ends (its unit starts it again)");
     crate::exit_now(Err(why.into()))
 }
 
-/// Waits for its controller program, then runs for as long as that program's run: why it ended.
-async fn run(seam_dir: Option<PathBuf>) -> Res<String> {
-    let reach = Reach::of(seam_dir)?;
-    let client = reach
-        .connect(TENANT, Caller::Tenant, WAIT_SAID_EVERY)
-        .await?;
+/// Its client, once its controller program answered.
+async fn connected(a: &Args) -> Res<Client> {
+    let reach = Reach::of(a.seam_dir.clone())?;
+    reach.connect(TENANT, Caller::Tenant, WAIT_SAID_EVERY).await
+}
+
+/// Runs for as long as its controller program's run, or until `stop`: why it ended.
+async fn run(a: &Args, client: Client, stop: Stop) -> Res<String> {
+    let uploads = crate::serve::uploads(&a.data).await?;
+    let seam = Seam::connected(client.clone());
+    let current = Current::new(client.clone());
+    current.read_from(Arc::new(client.clone()));
+    let socket = bind_uploads(a.seam_dir.as_deref())?;
+    let served = Server::new(uploads.clone()).serve(socket, stop.requested());
     tracing::info!("torngatd customers' program: connected (the serving program serves customers)");
-    Ok(fault(client).await)
+    Ok(tokio::select! {
+        why = fault(client) => why,
+        r = served => format!("the uploads' socket stopped: {r:?}"),
+        () = run_for_projects(seam, current, uploads, UPLOADS_EVERY) => "upload clean-up stopped".into(),
+    })
 }
 
 #[cfg(test)]

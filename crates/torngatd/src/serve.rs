@@ -30,6 +30,9 @@
 //!   start that cannot bind it fails, and once it ends the program ends. What the scheduling
 //!   program says of its scheduler, or that there is none, is shown by the API
 //!   ([`show_scheduler`]).
+//! - **The consoles, for the customers' program** (#571, [`channel::consoles::Server`]): served on a
+//!   socket this program binds beside the liveness stream's ([`bind_consoles`]). Which node an
+//!   instance is on is read here. Nothing asks yet: customers' requests are still served here.
 //! - **In mode no services** ([`without_services`]): the operators' API of a member without the
 //!   controller's services ([`crate::standby_api`]), nothing else: no customers' listener.
 //!
@@ -47,20 +50,20 @@ use torngat_apiserver::load::Loads;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::routes::Side;
 use torngat_apiserver::{AppState, Listener, Runs, ServeError, serve_tls_until};
-use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop};
+use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_channel};
 use torngat_members::leader::{Current, Leader, Leading};
 use torngat_pki::ServerRole;
 use torngat_seam::client::{Client, Ended};
-use torngat_seam::{Caller, Mode, SchedulerStatusHandle, Seam, heard};
+use torngat_seam::{Caller, Mode, SchedulerStatusHandle, Seam, channel, heard};
 use torngat_store::{NodeId, StoreError};
 use uuid::Uuid;
 
-use crate::seam_sockets::{Reach, SERVE, SERVING_USER, bind_heard, fault};
+use crate::seam_sockets::{Reach, SERVE, SERVING_USER, bind_consoles, bind_heard, fault};
 use crate::standby_api::{At, Certs, Failure, Files, LISTEN_RETRY};
 use crate::{Addresses, Res, certs, standby_api};
 
 /// How long its stop may take before it ends anyway: the API's listeners, the control and join
-/// endpoints and the liveness stream's server give what is in progress `STOP_GRACE` (1 s), at the
+/// endpoints and the local sockets' servers give what is in progress `STOP_GRACE` (1 s), at the
 /// same time. Its unit's `TimeoutStopSec=` is past it and, with the controller program's own stop,
 /// within the agent's (`the_stop_fits_in_the_units_stop_timeout`).
 pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(5);
@@ -291,8 +294,9 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     let join =
         torngat_controller::tls::listen(at.join, torngat_controller::join_service::JOIN_BACKLOG)?;
     // The liveness stream, once the control endpoint listens: a node that is up can be heard from
-    // its opening on. The last step that can fail, so that a start that failed leaves no socket.
+    // its opening on. This and the consoles' are the last steps that can fail.
     let heard_socket = bind_heard(a.seam_dir.as_deref())?;
+    let consoles_socket = bind_consoles(a.seam_dir.as_deref())?;
 
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
@@ -347,8 +351,13 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     let said = SchedulerStatusHandle::default();
     let stream = heard::Server::new(Arc::new(table), said.clone());
     let (leader, calls) = (serving.leader.clone(), stream.calls());
-    let stream = stream.serve(heard_socket, stopped.requested());
+    let stream = stream.serve(heard_socket, stopped.clone().requested());
     listeners.spawn(async move { format!("liveness stream stopped: {:?}", stream.await) });
+    if let Some(socket) = consoles_socket {
+        let reached = local_channel::Consoles::new(serving.seam.clone(), serving.links.clone());
+        let served = channel::consoles::Server::new(reached).serve(socket, stopped.requested());
+        listeners.spawn(async move { format!("consoles' socket stopped: {:?}", served.await) });
+    }
     tasks.spawn(async move {
         let leads = || leader.leading() == Leading::Me;
         show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER).await
@@ -408,9 +417,10 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     })
 }
 
-/// This program's uploads, once the temporary files a request left when it ended in the middle of
-/// one are gone (#443, Q378 a): called before any listener serves, so no request is under way.
-async fn uploads(data: &Path) -> Res<torngat_uploads::Uploads> {
+/// The uploads of the program whose directory is `data` (this one, or the customers'), once the
+/// temporary files a request left when it ended in the middle of one are gone (#443, Q378 a):
+/// called before any listener serves, so no request is under way.
+pub(crate) async fn uploads(data: &Path) -> Res<torngat_uploads::Uploads> {
     let dir = data.join(UPLOADS_DIR);
     crate::private_dir(&dir)?;
     let uploads = torngat_uploads::Uploads::new(dir);
@@ -1481,16 +1491,21 @@ mod tests {
         found.map(|(_, v)| v).collect()
     }
 
-    /// The one root step of the serving program's unit (#144 S2-8b).
-    const ROOT_STEP: &str = "+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-scheduling \
-                             /run/torngat-controller/heard";
+    /// The root steps of the serving program's unit: the liveness stream's directory (#144 S2-8b)
+    /// and the consoles' (#571), which an older base image without that user goes without (`-`).
+    const ROOT_STEPS: [&str; 2] = [
+        "+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-scheduling \
+         /run/torngat-controller/heard",
+        "-+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-tenant \
+         /run/torngat-controller/console",
+    ];
 
-    /// S6-N1 (#144 S2-6e): its unit runs it as its own user, with no capability, one root step
-    /// (since #144 S2-8b: the liveness stream's directory), a directory of its own, and no access
-    /// to the controller program's directory nor to the node's state; `/run` is read-only to it
-    /// but for that socket directory, the agent's socket hidden. Nothing enables it. Its sandbox
-    /// is the controller program's, line by line, but for the socket directories each program
-    /// binds in and for what each hides.
+    /// S6-N1 (#144 S2-6e): its unit runs it as its own user, with no capability, two root steps
+    /// (the liveness stream's directory, #144 S2-8b; the consoles', #571), a directory of its own,
+    /// and no access to the controller program's directory nor to the node's state; `/run` is
+    /// read-only to it but for those socket directories, the agent's socket hidden. Nothing enables
+    /// it. Its sandbox is the controller program's, line by line, but for the socket directories
+    /// each program binds in and for what each hides.
     #[test]
     fn the_serving_unit_runs_it_as_its_own_user_without_the_controller_s_state() {
         let unit = include_str!(
@@ -1517,11 +1532,9 @@ mod tests {
             ("ReadOnlyPaths", "/run"),
             // No shared memory or message queue of the host's (#144 S2-8d).
             ("PrivateIPC", "yes"),
-            // Its one command, and its one root step, the liveness stream's directory (#144 S2-8b;
-            // `the_liveness_directory_is_made_by_root`), the one place it may write in `/run`.
+            // Its one command. Its root steps and where it may write in `/run`:
+            // `the_liveness_directory_is_made_by_root`.
             ("ExecStart", "/usr/bin/torngatd serve"),
-            ("ExecStartPre", ROOT_STEP),
-            ("ReadWritePaths", "-/run/torngat-controller/heard"),
             // Restarted after each failure, never given up on.
             ("Restart", "on-failure"),
             ("RestartSec", "2s"),
@@ -1529,6 +1542,7 @@ mod tests {
         ] {
             assert_eq!(values(unit, key), [want], "{key}");
         }
+        assert_eq!(values(unit, "ExecStartPre"), ROOT_STEPS);
         for (key, _) in settings(unit) {
             let other = key.starts_with("Exec") && !["ExecStart", "ExecStartPre"].contains(&key);
             let widens = ["SupplementaryGroups", "EnvironmentFile"];
@@ -1560,16 +1574,17 @@ mod tests {
         assert_eq!(sandbox(unit), sandbox(controller));
     }
 
-    /// S8-N2 (#144 S2-8b, fails first: no such step): the liveness stream's directory is made by
-    /// the one root step of the serving program's unit, with the owner, group and mode the program
-    /// checks before it binds, where it binds on a node ([`bind_heard`]), in a directory of root's
+    /// S8-N2 (#144 S2-8b, fails first: no such step): the liveness stream's directory, and since #571
+    /// the consoles', are made by the root steps of the serving program's unit, with the owner, group
+    /// and mode the program checks before it binds, where it binds on a node ([`bind_heard`],
+    /// [`bind_consoles`]), in a directory of root's
     /// that the controller program's unit makes first (GNU `install -d` follows a link: with the
-    /// parent root's only root can put one there). The sandbox opens that directory only, marked
+    /// parent root's only root can put one there). The sandbox opens those directories only, marked
     /// `-`: systemd sets up the namespace for the root step too, before the directory is there
     /// (status 226 otherwise, measured on systemd 257 for the controller program's).
     #[test]
     fn the_liveness_directory_is_made_by_root() {
-        use crate::seam_sockets::{HEARD, SCHEDULING_USER, SEAM_DIR};
+        use crate::seam_sockets::{CONSOLES, HEARD, SCHEDULING_USER, SEAM_DIR, TENANT_USER};
         let unit = include_str!(
             "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-serve.service"
         );
@@ -1577,13 +1592,22 @@ mod tests {
             "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller.service"
         );
         let mode = format!("{:o}", torngat_seam::server::DIRECTORY_MODE);
-        let dir = format!("{SEAM_DIR}/{HEARD}");
-        let step =
-            format!("+/usr/bin/install -d -m {mode} -o {SERVING_USER} -g {SCHEDULING_USER} {dir}");
-        assert_eq!(values(unit, "ExecStartPre"), [step.as_str()]);
-        assert_eq!(step, ROOT_STEP);
+        let (heard, consoles) = (
+            format!("{SEAM_DIR}/{HEARD}"),
+            format!("{SEAM_DIR}/{CONSOLES}"),
+        );
+        let step = |group, dir: &str| {
+            format!("+/usr/bin/install -d -m {mode} -o {SERVING_USER} -g {group} {dir}")
+        };
+        let steps = [
+            step(SCHEDULING_USER, &heard),
+            format!("-{}", step(TENANT_USER, &consoles)),
+        ];
+        assert_eq!(values(unit, "ExecStartPre"), steps);
+        assert_eq!(steps, ROOT_STEPS);
         assert_eq!(values(unit, "User"), [SERVING_USER]);
-        assert_eq!(values(unit, "ReadWritePaths"), [format!("-{dir}")]);
+        let writes = format!("-{heard} -{consoles}");
+        assert_eq!(values(unit, "ReadWritePaths"), [writes]);
         assert_eq!(values(unit, "ReadOnlyPaths"), ["/run"]);
         // The parent: root's, made by the unit this one starts after.
         let parent = format!("+/usr/bin/install -d -m 0755 -o root -g root {SEAM_DIR}");
@@ -1595,7 +1619,7 @@ mod tests {
                 .any(|u| u == "torngat-controller.service")
         );
         let users = include_str!("../../../image/mkosi.extra/usr/lib/sysusers.d/torngat.conf");
-        for user in [SERVING_USER, SCHEDULING_USER] {
+        for user in [SERVING_USER, SCHEDULING_USER, TENANT_USER] {
             let made = format!("u! {user} ");
             assert!(users.lines().any(|l| l.starts_with(&made)), "{user}");
         }

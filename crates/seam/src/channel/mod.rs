@@ -1,6 +1,7 @@
 //! The local channel between the program that serves customers and the node-facing one (#571 AS-4;
 //! `console.proto`), over two Unix sockets bound as the seam's are ([`crate::server::Socket`]).
-//! Only tests run it: the customers' program that uses it is not built yet.
+//! Both programs serve their socket; nothing asks on them yet but tests: customers' requests are
+//! still served by the node-facing one.
 //!
 //! - **Consoles** ([`consoles`]): the node-facing program serves them, on [`CONSOLE_SOCKET`], to
 //!   the customers' program. The server is told an instance's names and nothing of its node: what

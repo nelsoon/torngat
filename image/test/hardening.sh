@@ -137,8 +137,8 @@ check_programs() {
     done
   done 3<<EOF
 controller torngat-controller $ctl $run/serve $run/schedule $run/tenant
-controller-serve torngat-serving $srv $run/heard
-controller-tenant torngat-tenant $ten
+controller-serve torngat-serving $srv $run/heard $run/console
+controller-tenant torngat-tenant $ten $run/uploads-tenant
 controller-schedule torngat-scheduling
 EOF
   # What a program keeps, by its modes alone (outside the units nothing hides it): its own user lists
@@ -229,6 +229,18 @@ scenario_unit() {
     fail "/run/torngat-controller is not root:root 0755"
   listens=$(guest "ss -Hltn 'sport = :7443'") || fail "cannot read the node's listening ports"
   if [ -n "$listens" ]; then services=1; else services=0; fi
+  # The local channel's two directories (#571), each its server's, for its client's group.
+  local owner
+  while read -r d owner group <&3; do
+    [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "$owner:$group 2750" ] ||
+      fail "/run/torngat-controller/$d is not $owner:$group 2750"
+    got=$(guest "stat -c '%F %U:%G %a' /run/torngat-controller/$d/*.sock 2>/dev/null; true")
+    [ "$got" = "$([ "$services" = 0 ] || echo "socket $owner:$group 660")" ] ||
+      fail "the sockets of /run/torngat-controller/$d: '$got'"
+  done 3<<EOF
+console torngat-serving torngat-tenant
+uploads-tenant torngat-tenant torngat-serving
+EOF
   for d in serve schedule tenant; do
     # Each of the group of the one user its socket admits (#144 S2-8c).
     case $d in

@@ -1766,22 +1766,25 @@ fn neither_client_program_killed_shows_a_node_offline() {
 }
 
 /// #571: the customers' program started with no controller program waits, and writes nothing in its
-/// directory. Beside one it is connected to its own socket, and still writes nothing: it serves
-/// nothing yet (`the_customers_program_names_no_listener_no_upload_and_no_tcp`). It lives for one run of that program: killed, it ends with a failure, for
-/// its unit to start it again; told to stop, it ends with 0.
+/// directory. Beside one it is connected to its own socket and makes its empty uploads directory,
+/// nothing else: it serves no customer yet
+/// (`the_customers_program_names_no_listener_no_upload_and_no_tcp`). It lives for one run of that
+/// program: killed, it ends with a failure, for its unit to start it again; told to stop, it ends
+/// with 0.
 #[test]
 fn the_customers_program_waits_for_its_controller_program_and_serves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let n = Node::new(init(dir.path()));
     let mut tenant = n.customers();
-    let nothing = |tenant: &mut Running, why: &str| {
+    let holds_only = |tenant: &mut Running, what: &[&str], why: &str| {
         assert!(tenant.running(), "{why}: {}", tenant.stderr());
-        let files = std::fs::read_dir(n.tenant_dir()).unwrap().count();
-        assert_eq!(files, 0, "{why}: a file");
+        let files = std::fs::read_dir(n.tenant_dir()).unwrap();
+        let files: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(files, what, "{why}");
     };
     until_said(&mut tenant, "waiting for the controller program");
     std::thread::sleep(Duration::from_secs(2));
-    nothing(&mut tenant, "no socket");
+    holds_only(&mut tenant, &[], "no socket");
     assert!(!plain(&tenant.stderr()).contains("connected"));
 
     let mut agent = n.agent();
@@ -1789,7 +1792,9 @@ fn the_customers_program_waits_for_its_controller_program_and_serves_nothing() {
     let controller = n.controller();
     until_said(&mut tenant, "customers' program: connected");
     std::thread::sleep(Duration::from_secs(2));
-    nothing(&mut tenant, "connected");
+    holds_only(&mut tenant, &["uploads"], "connected");
+    let uploads = n.tenant_dir().join("uploads");
+    assert_eq!(std::fs::read_dir(uploads).unwrap().count(), 0);
     controller.kill();
     let status = tenant.exit_within(Duration::from_secs(30));
     assert!(!status.success(), "a clean exit is not started again");
@@ -1845,6 +1850,86 @@ fn the_customers_program_killed_changes_no_term_and_stops_no_other_program() {
         "an election"
     );
     assert!(!socket.exists(), "left after the stop");
+}
+
+/// #571: the local channel's two sockets on a member that runs the controller's services, each
+/// served by its program and asked here as the other one would: the customers' program gives a
+/// finished upload, and has removed by its start one whose image is gone; the serving program
+/// looks up a console's instance itself. A program killed is asked again once it is back. The stop
+/// leaves neither socket. (Who is admitted on a node: `image/test/hardening.sh`.)
+#[test]
+fn the_customers_and_the_serving_program_serve_each_other_s_socket() {
+    use torngat_seam::channel::{CONSOLE_SOCKET, Config, UPLOADS_SOCKET, consoles, uploads};
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    let kept = torngat_uploads::Uploads::new(n.tenant_dir().join("uploads"));
+    let data = b"an image".to_vec();
+    let finished = |uid| {
+        let checksum = torngat_api::image::Checksum::Sha256(torngat_pki::hex_sha256(&data));
+        rt.block_on(async {
+            kept.put_part(uid, 1, &data[..]).await.unwrap();
+            kept.finish(uid, &checksum, 100).await.unwrap();
+        });
+        uploads::Recorded {
+            image: uid,
+            size: data.len() as u64,
+            checksum,
+        }
+    };
+    let gone = finished(uuid::Uuid::now_v7());
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut program = n.program();
+    n.wait_api(&mut program);
+    let config = |dir: &str, name: &str| Config {
+        path: n.seam().join(dir).join(name),
+        server_uid: rustix::process::geteuid().as_raw(),
+    };
+    let theirs = config("uploads-tenant", UPLOADS_SOCKET);
+    let ours = config("console", CONSOLE_SOCKET);
+    let connected = "customers' program: connected";
+    program.tenant.until_said(connected);
+    let end = Instant::now() + Duration::from_secs(30);
+    while !rt.block_on(kept.listing()).unwrap().is_empty() {
+        assert!(Instant::now() < end, "{} is kept", gone.image);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let reader = uploads::Reader::new(&theirs);
+    let read = |of: uploads::Recorded| {
+        let turn = Arc::new(tokio::sync::Semaphore::new(1));
+        rt.block_on(async {
+            let mut reading = reader.read_in_turn(of, 0, 100, turn).unwrap();
+            let first = reading.next().await.unwrap();
+            assert!(first.is_err() || reading.next().await.is_none());
+            first
+        })
+    };
+    assert_eq!(read(finished(uuid::Uuid::now_v7())).unwrap(), data);
+    let console = consoles::Client::new(&ours);
+    let name = |s: &str| torngat_api::Name::new(s).unwrap();
+    let asked = || {
+        let of = consoles::InstancePath {
+            org: name("acme"),
+            project: name("web"),
+            instance: name("none"),
+            uid: None,
+        };
+        rt.block_on(console.output(&of, 100)).unwrap_err()
+    };
+    assert_eq!(asked(), consoles::Refused::NotFound);
+
+    let pid = program.tenant.pid();
+    program.tenant.kill();
+    another(&program.tenant, pid);
+    program.tenant.until_said(connected);
+    assert_eq!(read(finished(uuid::Uuid::now_v7())).unwrap(), data);
+    assert_eq!(asked(), consoles::Refused::NotFound);
+    assert!(theirs.path.exists() && ours.path.exists());
+    term_after(&n, program);
+    assert!(!theirs.path.exists() && !ours.path.exists(), "left");
 }
 
 /// #571, S6-N5: `member reset` empties the customers' program's directory too, after the serving

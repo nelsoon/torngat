@@ -4744,6 +4744,11 @@ mod tests {
                 // `-`: on a base image from before that user this step fails, and the controller
                 // program starts without that socket.
                 format!("-{}", child(seam_sockets::TENANT, "torngat-tenant")),
+                // The customers' program's own (#571): its unit has no root step.
+                format!(
+                    "-+/usr/bin/install -d -m {mode} -o torngat-tenant -g torngat-serving {dir}/{}",
+                    seam_sockets::TENANT_UPLOADS
+                ),
             ],
             "the root steps"
         );
@@ -5769,7 +5774,7 @@ mod tests {
     #[test]
     fn start_services_cleans_up_the_uploads() {
         let code = serve_code();
-        let made = item(&code, "\nasync fn uploads(");
+        let made = item(&code, "\npub(crate) async fn uploads(");
         let at = |s: &str| made.find(s).expect(s);
         assert!(at("torngat_uploads::Uploads::new(dir);") < at("uploads.remove_temporary().await"));
         let services = item(&code, "\nasync fn services(");

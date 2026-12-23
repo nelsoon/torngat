@@ -38,7 +38,7 @@ stage`](#updating-a-nodes-operating-system), which keeps the node's data.
 
 - The new program is the customers' program, `torngatd tenant`, unit `torngat-controller-tenant.service`, as the user
   `torngat-tenant`, with its data in `/var/lib/torngat-controller-tenant`. The customers' API moves into it in a later
-  version. **It serves nothing yet**: addresses, ports and options stay as they are.
+  version. **It serves no customer yet**: addresses, ports and options stay as they are.
 - It starts, stops and restarts with the controller program: do not enable or start it yourself. Its log is
   `journalctl -u torngat-controller-tenant`.
 - The host image makes its user, and one more, `torngat-platform`, that nothing uses yet (`getent passwd torngat-tenant

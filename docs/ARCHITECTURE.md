@@ -1717,7 +1717,7 @@ Binding the keys to the controller program through the TPM is issue 223.
 
 ### The controller's three programs (step 2)
 
-**Status: the three programs run, and a fourth, the customers' (#571), which serves nothing yet ([below](#the-customers-program));
+**Status: the three programs run, and a fourth, the customers' (#571), which serves no customer yet ([below](#the-customers-program));
 the rest of step 2 is being built.** A member node runs
 `torngatd controller` (the store and the keys), since S2-6e `torngatd serve` (the API's listeners,
 the control and join endpoints, the node index), and since S2-8c `torngatd schedule` (the leader's
@@ -2239,7 +2239,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   each node's time before the source's opening, and ends once that opening is later.
   Since S2-8b the serving program serves it in mode services only, on
   `/run/torngat-controller/heard/heard.sock`: the directory (`torngat-serving`, group
-  `torngat-scheduling`, 2750) is made by the one root step of its unit, the program binds the
+  `torngat-scheduling`, 2750) is made by a root step of its unit, the program binds the
   socket in it once the control endpoint listens (`seam_sockets::bind_heard`; in the test form in
   `heard` of the `--seam-dir`, made by itself) and removes it at its stop. It is one of the
   program's tasks: a start that cannot bind it fails, and the program ends once it is not served.
@@ -2255,19 +2255,22 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   (`CONFIRM_GRACE`) and was answered within 3 s (`CONFIRMED_FOR`), and once the run of such
   confirmations is a later one (`Current::unbroken_since`): that socket's calls fail or wait then,
   the scheduling socket's may not. The client calls again, so its opening is after the gap.
-- **The local channel for consoles and finished uploads** (#571 AS-4) is built and nothing runs it
-  yet: the customers' API is to become a program of its own, and today the serving program still
+- **The local channel for consoles and finished uploads** (#571 AS-4): on a controller the serving
+  and the customers' program each serve one of its sockets, and nothing asks on them yet: until the
+  customers' API moves into the customers' program, the serving program still
   serves consoles and uploads in its own process. Its contract is `console.proto` (its own
   protocol number 1, the release matched), its code `torngat_seam::channel`, over two sockets
   bound with the seam's code:
-  - *Consoles*, served by the node-facing program (`console.sock`) to the customers' program:
+  - *Consoles*, served by the node-facing program (`/run/torngat-controller/console/console.sock`, the
+    directory made by a root step of its unit) to the customers' program:
     `Output` and `Session`. The caller names an instance; the server reads the instance and its
     node's record itself and asks the link of the node that holds the instance's `node_uid`
     (`crates/controller/src/local_channel.rs`), once, when it opens; a caller that knows the
     instance's id says it, and another of the same names is not found. At most 64 sessions and 16
     outputs at once, one more refused; pieces of 4 KiB, each taken within 60 s; a session ends on
     both sides when either ends or stops.
-  - *Finished uploads*, served by an API program (`uploads.sock`) to the node-facing one:
+  - *Finished uploads*, served by an API program (the customers' program:
+    `/run/torngat-controller/uploads-tenant/uploads.sock`) to the node-facing one:
     `Finished(image, offset)`. The server opens the file without following a link and sends whole
     chunks of 1 MiB, 8 files at once; a ninth waits at most 12 minutes, its answer's head sent at
     once. A chunk not taken in 30 s ends the call, so a node that takes none holds no place; one
@@ -2279,7 +2282,10 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     the server's silence is a break; the wait for a place and a slow node's time are not counted).
     It refuses a file of another size than the image's record, stops at that size, and withholds
     the last chunk of a file that has not the record's checksum. A platform image is never asked
-    of the customers' program.
+    of the customers' program. `ReadUpload` reads a project's image that way where the control
+    service is given that program's uploads (`Serving::with_project_uploads`; no running program
+    does yet): it answers at once and waits for a turn inside its stream, since the endpoint cuts a
+    call not answered in 30 s.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
   scheduling program: systemd restarts it, and the node's status and the log show the fault
@@ -2373,13 +2379,19 @@ by passes only, so it is the scheduling program's alone (the spec had it shared)
 `torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user
 `torngat-tenant`, directory `/var/lib/torngat-controller-tenant`. The customers' API moves into it, so that what reads
 customers' requests holds no link to a node, no administrator's operation and no key but its own server's. **It
-serves nothing yet**: the customers' listeners, consoles and uploads are still the serving program's.
+serves no customer yet**: the customers' listeners, consoles and uploads are still the serving program's.
 
 - *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two
   once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the
   backup and `Volume.Key`). A member without the services has none, and the program waits for good.
+- *Its finished uploads* (none yet) it serves to the serving program (the local channel, above), and it removes from
+  its own `uploads/` those that no project's image takes any more, as the serving program does from its own
+  (`uploads::run_for_projects` reads `images/orgs` alone: its list holds no platform image). The socket's directory
+  (`torngat-tenant`, group `torngat-serving`, 2750) is made by a root step of the controller program's unit. Its own
+  unit has no root step: with its user missing that step would fail, again every 2 s, since
+  `RestartPreventExitStatus=217` holds for the program itself only.
 - *Its life* is one run of the controller program, as the scheduling program's: it opens nothing before the first
-  `Describe`, ends with a failure on a fault of its client, and its unit starts it again. Only the controller
+  `Describe`, ends with a failure on a fault of its client, or once its uploads' socket is not served, and its unit starts it again. Only the controller
   program's unit starts it, and nothing waits for it.
 - *A host image without its user* (from before this release) keeps nothing else from running: the root step that makes its
   socket directory may fail (`ExecStartPre=-+`), the controller program then binds no such socket and logs what to do,
