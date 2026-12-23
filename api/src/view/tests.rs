@@ -448,7 +448,8 @@ fn every_field_that_names_an_object_says_where_it_is_looked_up() {
     for (path, text) in sources(&here.join("src")) {
         // This file writes the pattern that is looked for.
         if !path.ends_with("view/tests.rs") {
-            found.extend(kinds_in(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display())));
+            let named = kinds_in(&text).map_err(|e| format!("{}: {e}", path.display()));
+            found.extend(named.unwrap());
         }
     }
     assert_eq!(found, kinds);
