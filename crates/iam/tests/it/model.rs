@@ -305,7 +305,7 @@ impl Plan {
 }
 
 /// What each role means, in words: from the permission's name, not from the catalogue.
-fn means(role: &str, permission: &str, on_platform: bool) -> bool {
+pub fn means(role: &str, permission: &str, on_platform: bool) -> bool {
     let platform = permission.starts_with("platform.");
     let reads = permission.ends_with(".get") || permission.ends_with(".list");
     let any = |words: &[&str]| words.iter().any(|w| permission.contains(w));
