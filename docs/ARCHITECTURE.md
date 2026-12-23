@@ -39,10 +39,11 @@ that does not decode is a bad request. An update without an etag is read-modify-
 compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
 bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
-What a tenant may read of an instance, a volume, an image or a network is a type of its own, a
-view (`api/src/view.rs`): it lists the fields shown, and leaves out what is the operator's (the
-node, the pool, the format state). A field added to the stored metadata or status is hidden until
-it is added to the view and to the pinned list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
+What a tenant may read of an instance, a volume, an image or a network, and of its organization,
+folders and projects, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
+and leaves out what is the operator's (the node, the pool, the format state, the cell). A field
+added to the stored metadata or status is hidden until it is added to the view and to the pinned
+list beside it; the `spec` is shown whole. The API's routes do not answer the views yet: they
 answer the stored objects.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
@@ -272,7 +273,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only in the last health of an offline node's role), a
   pinned lowercase `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each
   read (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
-  `status.role_removals`, never stores it and never takes it from input. `compute` is `removing` while its removal
+  `status.role_removals`, never stores it and never takes it from input. A page of nodes reads what the server keeps
+  apart from their records (the removals of `compute`, the boot checks, the identities) together (#160,
+  `crates/apiserver/src/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
+  to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
+  it); each record is linearizable, the kinds and the nodes are not one view. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
   is `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while
   its kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held`
