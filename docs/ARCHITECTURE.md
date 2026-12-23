@@ -73,6 +73,14 @@ store's limits, room for quotas. An operation holds its project's uid: a create'
 delete's read after the instance, whose revision then proves it. The scheduler makes volumes in a project on the
 condition of their owner's record, not of the project.
 
+**What names a volume type** (an instance's boot disk, a volume, an image, also one of the platform). The create reads the
+type and is made on the condition that its record is still at that revision; when only the record changed, it reads the type
+again (`creates::make`). The delete of a type (`delete_type_then`, `crates/apiserver/src/storage.rs`) marks it with
+`metadata.delete_time`, reads the instances, the images and then the volumes, and deletes it, or takes the mark off when
+one names it. A create made before the mark is so found, and one after it is refused. A delete that finds a mark, left by
+one cut short or set by one that still runs, goes on from it: each ends on the marked revision, so one of them decides.
+Only the API writes a type's record; the controller's passes read it, whether it is marked or not.
+
 ## Components
 
 | Daemon | Role |

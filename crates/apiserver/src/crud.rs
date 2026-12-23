@@ -16,7 +16,7 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
-use crate::creates::{NotMade, create_in};
+use crate::creates::{Claim, NamesType, NotMade, create_in, make};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
@@ -216,7 +216,8 @@ impl Kind {
         list(st, query(q)?, &self.prefix(scope)?, |n| self.key(scope, n)).await
     }
 
-    /// Makes an object of the project `within` ([`Kind::create_in`]), or of the platform (`None`).
+    /// Makes an object of the project `within` ([`Kind::create_in`]), or of the platform (`None`), on
+    /// the volume type it names if it names one.
     pub(crate) async fn create<S, So>(
         &self,
         st: &AppState,
@@ -226,7 +227,24 @@ impl Kind {
         input: Input<S>,
     ) -> Result<Json<Object<S, So>>, ApiError>
     where
-        S: Serialize,
+        S: Serialize + NamesType,
+        So: Serialize + Default,
+    {
+        self.create_then(st, (within, n, uid), input, async || {})
+            .await
+    }
+
+    /// [`Kind::create`], with `between` run before each write of an object of the platform (a
+    /// test's seam for what changes there).
+    pub(crate) async fn create_then<S, So>(
+        &self,
+        st: &AppState,
+        (within, n, uid): (Option<Resolved>, Name, Uuid),
+        input: Input<S>,
+        between: impl AsyncFn(),
+    ) -> Result<Json<Object<S, So>>, ApiError>
+    where
+        S: Serialize + NamesType,
         So: Serialize + Default,
     {
         if let Some(within) = within {
@@ -240,14 +258,14 @@ impl Kind {
         let full_name = self.full_name(&scope, &n);
         let key = self.key(&scope, &n)?;
         let mut obj = new_object((scope, n, uid), input, So::default())?;
-        let rev = st
-            .seam
-            .put(key, serde_json::to_vec(&obj)?, Precondition::Absent)
-            .await
-            .map_err(|e| match e {
-                StoreError::PreconditionFailed { .. } => ApiError::AlreadyExists(full_name),
-                e => e.into(),
-            })?;
+        let object = (key, serde_json::to_vec(&obj)?);
+        let between = &between;
+        let write = |conditions, writes| async move {
+            between().await;
+            Ok(st.seam.transact(Transaction::new(conditions, writes)).await)
+        };
+        let made = make(st, object, None, None, obj.spec.volume_type(), write).await?;
+        let rev = made.map_err(|_| ApiError::AlreadyExists(full_name))?;
         obj.metadata.etag = Some(etag(st.cluster, rev));
         Ok(Json(obj))
     }
@@ -260,16 +278,17 @@ impl Kind {
         within: &Resolved,
         (n, uid): (Name, Uuid),
         input: Input<S>,
-        claim: Option<(Condition, Operation)>,
+        claim: Option<Claim<'_>>,
     ) -> Result<Result<(Object<S, So>, u64), NotMade>, ApiError>
     where
-        S: Serialize,
+        S: Serialize + NamesType,
         So: Serialize + Default,
     {
         let key = self.key(&within.of, &n)?;
         let mut obj = new_object((within.of.clone(), n, uid), input, So::default())?;
         let object = (key, serde_json::to_vec(&obj)?);
-        let made = create_in(st, within, object, None, claim).await?;
+        let volume_type = obj.spec.volume_type();
+        let made = create_in(st, within, object, None, claim, volume_type).await?;
         Ok(made.map(|revision| {
             obj.metadata.etag = Some(etag(st.cluster, revision));
             (obj, revision)
