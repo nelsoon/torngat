@@ -252,7 +252,7 @@ async fn put_back(
     of: &Scope,
     uid: Uuid,
     marked: u64,
-    why: &str,
+    why: &'static str,
 ) -> Result<(), ApiError> {
     let active = vec![state_as(of, uid, Life::Active)?];
     let done = write_at(st, of, Some(marked), None, active).await?;
