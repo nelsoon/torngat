@@ -418,6 +418,24 @@ fn row(route: &Route) -> Option<Row> {
         | (Verb::Get | Verb::Patch, PROJECT) => {
             alike(route.verb, single, samples::PROJECT_SHOWN, &projects, new)?
         }
+        (Verb::Delete, PROJECT) => {
+            let empty = || {
+                with(|s| {
+                    s.instances.clear();
+                    s.volumes.clear();
+                    s.images.clear();
+                    s.networks.clear();
+                })
+            };
+            let uid = format!("uid={}", projects[0].metadata.uid);
+            let other = format!("uid={}", Uuid::from_u128(9));
+            // `{}`, or that the clean-up is not finished (`tests/project_guard.rs` has one).
+            Row::new(&[&[""], samples::DELETED_SHOWN], ask(empty(), &uid, ""))
+                .refuses(400, ask(empty(), "", ""))
+                .refuses(400, ask(live(), &uid, ""))
+                .refuses(409, ask(empty(), &other, ""))
+                .refuses(409, ask(empty(), &format!("{uid}&{stale}"), ""))
+        }
         (Verb::Get, "/v1/operations/{id}") => {
             let mut row = operation(ask(live(), "", ""));
             row.all = Some(row.shown.clone());

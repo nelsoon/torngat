@@ -194,9 +194,10 @@ fn operation_shown_fields() {
     );
 }
 
-/// An upload's answers are made for their readers, with no stored object behind them.
+/// The answers of an upload and of a delete are made for their readers, with no stored object
+/// behind them.
 #[test]
-fn upload_shown_fields() {
+fn upload_and_deleted_shown_fields() {
     fn seen(v: &impl Shown) -> BTreeSet<String> {
         paths(&to_json(v))
     }
@@ -205,6 +206,8 @@ fn upload_shown_fields() {
     assert!(part.iter().eq(samples::UPLOAD_PART_SHOWN), "{part:?}");
     let upload = seen(&upload);
     assert!(upload.iter().eq(samples::UPLOAD_SHOWN), "{upload:?}");
+    let deleted = seen(&samples::deleted());
+    assert!(deleted.iter().eq(samples::DELETED_SHOWN), "{deleted:?}");
 }
 
 /// Each marker is in a stored object: one that is in none would prove nothing of the views.
@@ -242,6 +245,7 @@ fn a_page_and_an_empty_answer_on_the_wire() {
     page.next_page_token = None;
     assert_eq!(answer(&page), json!({"items": [op]}));
     assert_eq!(answer(&Empty {}), json!({}));
+    assert_eq!(answer(&Deleted::default()), json!({}));
 }
 
 /// What makes a new field a decision is that it must be named where a view is made and where the

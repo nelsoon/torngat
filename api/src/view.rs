@@ -150,6 +150,7 @@ shown!(
     Operation,
     Upload,
     UploadPart,
+    Deleted,
     Empty
 );
 
@@ -178,6 +179,15 @@ pub struct Upload {
 pub struct UploadPart {
     pub part: u32,
     pub bytes: u64,
+}
+
+/// The answer of a delete that also removes what the object leaves behind: `{}` once nothing is
+/// left of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deleted {
+    /// The object is deleted, but what it left is not all removed yet: what to do about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<String>,
 }
 
 /// The answer of a call that has nothing to say: `{}`.
