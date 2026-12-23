@@ -3170,18 +3170,38 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
     }
 }
 
-/// Stops the frozen instances `uids` together, at most [`holds::STOPS_AT_ONCE`] at a time: how
-/// each stop ended.
-async fn stop_frozen<R: Runtime>(runtime: &R, uids: Vec<Uuid>) -> Vec<(Uuid, Result<(), String>)> {
+/// Stops instance `uid`; a failure is logged.
+async fn stop<R: Runtime>(runtime: &R, uid: Uuid) -> Result<(), String> {
+    let result = runtime.stop(uid).await;
+    if let Err(e) = &result {
+        tracing::warn!(%uid, error = %e, "instance failed to stop");
+    }
+    result
+}
+
+/// Stops the frozen ones of `instances` together, at most [`holds::STOPS_AT_ONCE`] at a time: how
+/// each stop ended. `standing` is asked again just before each stop.
+async fn stop_frozen<R: Runtime>(
+    runtime: &R,
+    instances: &[&Instance],
+    standing: impl Fn(&Scope) -> holds::Standing,
+) -> Vec<(Uuid, Result<(), String>)> {
     use futures_util::StreamExt as _;
-    let stops: Vec<_> = uids
-        .into_iter()
-        .map(|uid| async move { (uid, runtime.stop(uid).await) })
+    let standing = &standing;
+    let stops: Vec<_> = instances
+        .iter()
+        .map(|i| async move {
+            if standing(&i.metadata.scope) != holds::Standing::Frozen {
+                return None;
+            }
+            Some((i.metadata.uid, stop(runtime, i.metadata.uid).await))
+        })
         .collect();
-    futures_util::stream::iter(stops)
+    let ended: Vec<_> = futures_util::stream::iter(stops)
         .buffer_unordered(holds::STOPS_AT_ONCE)
         .collect()
-        .await
+        .await;
+    ended.into_iter().flatten().collect()
 }
 
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once
@@ -3244,14 +3264,14 @@ pub async fn reconcile<'s, R: Runtime>(
         let frozen = stands == holds::Standing::Frozen;
         if frozen && !stopped.contains_key(&uid) {
             // With it, those after it.
-            let more = assigned[at..].iter().filter(|i| {
-                standing(&i.metadata.scope) == holds::Standing::Frozen
-                    && !stopped.contains_key(&i.metadata.uid)
-            });
-            let uids = more.map(|i| i.metadata.uid).collect();
-            for (uid, result) in stop_frozen(runtime, uids).await {
+            let more = assigned[at..].iter();
+            let more: Vec<_> = more
+                .filter(|i| !stopped.contains_key(&i.metadata.uid))
+                .collect();
+            for (uid, result) in stop_frozen(runtime, &more, &standing).await {
                 if result.is_ok() {
-                    // Its freeze may be lifted before its turn: it is started then.
+                    // Lifted before its turn, it is not reported as running: the next pass
+                    // starts it.
                     running.remove(&uid);
                 }
                 stopped.insert(uid, result);
@@ -3314,12 +3334,11 @@ pub async fn reconcile<'s, R: Runtime>(
             },
             PowerState::Stopped => match match stopped.remove(&uid) {
                 Some(result) => result,
-                None => runtime.stop(uid).await,
+                None => stop(runtime, uid).await,
             } {
                 Ok(()) if frozen && !deleting => ("stopped", holds::FROZEN.to_owned()),
                 Ok(()) => ("stopped", String::new()),
                 Err(e) => {
-                    tracing::warn!(%uid, error = %e, "instance failed to stop");
                     waiting = true;
                     ("failed", e)
                 }
