@@ -156,3 +156,30 @@ fn ml_dsa_key(
     let public = base64url(key.text("pub")?).filter(|public| public.len() == len)?;
     ParsedPublicKey::new(algorithm, &public).ok()
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use torngat_api::identity::TokenAlgorithm;
+
+    use super::*;
+
+    /// A record (`torngat_api::identity`) can name each algorithm that is verified here, and none
+    /// that is not.
+    #[test]
+    fn a_record_s_algorithms_are_the_ones_verified() {
+        for algorithm in Algorithm::ALL {
+            let name = serde_json::Value::from(algorithm.name());
+            let named: TokenAlgorithm = serde_json::from_value(name.clone()).unwrap();
+            let same = match named {
+                TokenAlgorithm::Es256 => Algorithm::Es256,
+                TokenAlgorithm::Rs256 => Algorithm::Rs256,
+                TokenAlgorithm::MlDsa44 => Algorithm::MlDsa44,
+                TokenAlgorithm::MlDsa65 => Algorithm::MlDsa65,
+                TokenAlgorithm::MlDsa87 => Algorithm::MlDsa87,
+            };
+            assert_eq!(same, algorithm);
+            assert_eq!(serde_json::to_value(named).unwrap(), name);
+        }
+    }
+}

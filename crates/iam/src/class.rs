@@ -9,9 +9,9 @@ pub enum Class {
     KeyOnly,
     /// In predefined roles, and in no custom one: who holds it can become somebody else, let
     /// somebody else in with more than they hold themselves, or change how what comes in is
-    /// checked. Who adds a platform image, or changes where images may come from, is one of them:
-    /// customers start instances from platform images, so that person gets into the instances.
-    /// That nobody gives more than they hold does not catch any of these.
+    /// checked. Who writes an identity provider signs in as any of its users. Who adds a platform
+    /// image, or changes where images may come from, gets into the instances that customers start
+    /// from platform images. That nobody gives more than they hold does not catch any of these.
     PredefinedOnly,
     /// In any role.
     Open,
@@ -26,8 +26,12 @@ impl Permission {
             | Self::PlatformAdminKeysList
             | Self::PlatformAdminKeysCreate
             | Self::PlatformAdminKeysDelete
-            | Self::PlatformBackupDownload => Class::KeyOnly,
-            Self::PlatformJoinTokensCreate
+            | Self::PlatformBackupDownload
+            | Self::PlatformNodesMakeController => Class::KeyOnly,
+            Self::IamProvidersCreate
+            | Self::IamProvidersUpdate
+            | Self::IamProvidersDelete
+            | Self::PlatformJoinTokensCreate
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
             | Self::PlatformBootSettingsUpdate
@@ -65,6 +69,8 @@ impl Permission {
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsGet
             | Self::TenancyProjectsUpdate
+            | Self::IamProvidersList
+            | Self::IamProvidersGet
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -162,6 +168,11 @@ tenancy.projects.list: Open
 tenancy.projects.create: Open
 tenancy.projects.get: Open
 tenancy.projects.update: Open
+iam.providers.list: Open
+iam.providers.create: PredefinedOnly
+iam.providers.get: Open
+iam.providers.update: PredefinedOnly
+iam.providers.delete: PredefinedOnly
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open
@@ -169,6 +180,7 @@ platform.nodes.list: Open
 platform.nodes.get: Open
 platform.nodes.update: Open
 platform.nodes.delete: Open
+platform.nodes.makeController: KeyOnly
 platform.nodes.createRenewalToken: Open
 platform.nodes.forceRemoveRole: Open
 platform.nodes.withdrawForce: Open

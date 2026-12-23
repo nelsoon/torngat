@@ -306,14 +306,18 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
     if platform != on_platform {
         return false;
     }
+    // Who can sign in and who may do what.
+    let access = permission.starts_with("iam.");
     match role {
-        "viewer" => !platform && reads,
+        "viewer" => !platform && !access && reads,
         // What an organization or a project says of itself is its administrator's to change.
         "editor" => {
-            !platform && !(permission.starts_with("tenancy.") && permission.ends_with(".update"))
+            !platform
+                && !access
+                && !(permission.starts_with("tenancy.") && permission.ends_with(".update"))
         }
         "admin" => !platform,
-        "auditor" => permission.starts_with("tenancy.") && reads,
+        "auditor" => (access || permission.starts_with("tenancy.")) && reads,
         "net-ops" => permission.starts_with("network."),
         "platform.viewer" => {
             let secret = [
@@ -324,7 +328,15 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
             ];
             platform && reads && !any(&secret)
         }
-        "platform.admin" => platform && !any(&["adminKeys.", "backup.", "members.forget"]),
+        "platform.admin" => {
+            platform
+                && !any(&[
+                    "adminKeys.",
+                    "backup.",
+                    "members.forget",
+                    "nodes.makeController",
+                ])
+        }
         _ => false,
     }
 }

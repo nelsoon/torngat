@@ -15,6 +15,7 @@ pub mod admin;
 pub mod compute;
 pub mod guest;
 pub mod iam;
+pub mod identity;
 pub mod image;
 pub mod join;
 pub mod meta;

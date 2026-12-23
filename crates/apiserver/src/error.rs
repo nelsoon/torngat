@@ -1,11 +1,11 @@
 //! Errors in the AIP-193 shape: `{"error": {"code", "status", "message"}}`, with `details` where a
 //! client may want the reason apart from the text ([`ApiError::PrincipalInFlight`],
-//! [`ApiError::ApiBusy`]).
+//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`]).
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
+use serde_json::{Value, json};
 use torngat_seam::OpError;
 use torngat_store::StoreError;
 
@@ -27,6 +27,11 @@ pub enum ApiError {
     /// kept. Nothing was judged or counted.
     #[error("too many requests from this address are being authenticated at once: retry")]
     TooManyInFlight,
+    /// A change that may be made so many times in a time, before that time is over (an identity
+    /// provider's keys thrown away, #557): `429` with `Retry-After`, the seconds left. Nothing was
+    /// done.
+    #[error("{why}: retry in {wait} s")]
+    TooSoon { why: String, wait: u64 },
     /// The caller has as many requests being served at once as one principal may from the network
     /// ([`crate::places::MAX_PER_PRINCIPAL`]): `429` with `Retry-After`, the connection kept.
     /// Nothing was done.
@@ -73,6 +78,9 @@ pub enum ApiError {
     PermissionDenied {
         permission: torngat_iam::Permission,
         resource: String,
+        /// The roles that would do there, from the catalogue: never what the caller, or anyone,
+        /// holds.
+        roles: Vec<torngat_api::iam::RoleName>,
     },
     /// Whether the caller has the permission could not be decided (logged): nothing was done,
     /// `503` with `Retry-After`. Never an allow.
@@ -91,7 +99,8 @@ impl ApiError {
             ApiError::TooManyRefusals
             | ApiError::TooManyInFlight
             | ApiError::PrincipalInFlight
-            | ApiError::ApiBusy => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
+            | ApiError::ApiBusy
+            | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
             ApiError::PermissionDenied { .. } => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
@@ -109,14 +118,34 @@ impl ApiError {
         }
     }
 
-    /// Which bound on the requests served at once ([`crate::places`]) refused the request: the
-    /// `reason` of an AIP-193 `ErrorInfo`.
-    fn reason(&self) -> Option<&'static str> {
-        match self {
-            ApiError::PrincipalInFlight => Some("PRINCIPAL_IN_FLIGHT"),
-            ApiError::ApiBusy => Some("API_BUSY"),
-            _ => None,
-        }
+    /// The one entry of the AIP-193 `details`: which bound on the requests served at once
+    /// ([`crate::places`]) refused the request, as the `reason` of an `ErrorInfo`; or the permission
+    /// it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]).
+    fn detail(&self) -> Option<Value> {
+        let reason = match self {
+            ApiError::PrincipalInFlight => "PRINCIPAL_IN_FLIGHT",
+            ApiError::ApiBusy => "API_BUSY",
+            ApiError::PermissionDenied {
+                permission,
+                resource,
+                roles,
+            } => {
+                return Some(json!({
+                    "@type": format!("{}/PermissionDenied", torngat_pki::API_NAME),
+                    "permission": permission.name(),
+                    "resource": resource,
+                    "roles": roles,
+                    "decided_by": [],
+                }));
+            }
+            _ => return None,
+        };
+        Some(json!({
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": reason,
+            "domain": torngat_pki::API_NAME,
+            "metadata": {"place": "request"},
+        }))
     }
 
     /// Logs this error of a request whose client went away: its status, and an internal error's
@@ -205,13 +234,8 @@ impl IntoResponse for ApiError {
         }
         let (code, status) = self.parts();
         let mut body = json!({"error": {"code": code.as_u16(), "status": status, "message": self.to_string()}});
-        if let Some(reason) = self.reason() {
-            body["error"]["details"] = json!([{
-                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                "reason": reason,
-                "domain": torngat_pki::API_NAME,
-                "metadata": {"place": "request"},
-            }]);
+        if let Some(detail) = self.detail() {
+            body["error"]["details"] = json!([detail]);
         }
         let mut resp = (code, Json(body)).into_response();
         // A refused caller does not keep its connection: hyper closes it after this answer, so
@@ -240,6 +264,10 @@ impl IntoResponse for ApiError {
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from_static(RETRY_AFTER),
             );
+        }
+        if let ApiError::TooSoon { wait, .. } = self {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, wait.into());
         }
         resp
     }
