@@ -4,8 +4,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeSet;
-
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -545,14 +543,16 @@ fn the_scan_leaves_out_test_modules_only() {
 
 /// A source check: the router is served over TLS streams alone. In the code of every crate it is
 /// mounted only by the API crate's two serving functions, which take nothing but TLS streams, and
-/// HTTP is served in two files: theirs, and the node's metadata service, which is not the API.
+/// HTTP is served by three lines: theirs, and two that are not the API's: the node's metadata
+/// service, and the CLI's `torngat login`, which takes one answer of a browser on this machine's
+/// loopback (RFC 8252, 7.3; its own limits: `the_listener_is_on_loopback_alone_and_closes_after_its_one_answer`).
 #[test]
 fn the_api_is_served_only_over_tls() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap();
     let mut mounts = Vec::new();
-    let mut servers = BTreeSet::new();
+    let mut servers = Vec::new();
     let mut dirs: Vec<_> = std::fs::read_dir(crates)
         .unwrap()
         .map(|c| c.unwrap().path().join("src"))
@@ -580,7 +580,7 @@ fn the_api_is_served_only_over_tls() {
                     mounts.push(format!("{file}: {line}"));
                 }
                 if has("serve_connection") || has("axum::serve") {
-                    servers.insert(file.clone());
+                    servers.push(format!("{file}: {line}"));
                 }
             }
         }
@@ -597,8 +597,15 @@ fn the_api_is_served_only_over_tls() {
             "apiserver/src/testing.rs: crate::router_for(Some(side), state, Arc::new(torngat_iam::Roles::default()))",
         ]
     );
-    let want = ["agent/src/metadata.rs", "apiserver/src/lib.rs"];
-    assert_eq!(servers, want.map(str::to_owned).into());
+    servers.sort();
+    assert_eq!(
+        servers,
+        [
+            "agent/src/metadata.rs: .serve_connection(hyper_util::rt::TokioIo::new(stream), service);",
+            "apiserver/src/lib.rs: .serve_connection(",
+            "cli/src/login.rs: .serve_connection(TokioIo::new(tcp), service);",
+        ]
+    );
     let lib = std::fs::read_to_string(crates.join("apiserver/src/lib.rs")).unwrap();
     for f in ["serve_tls", "serve_tls_until", "serve_app"] {
         let from = lib.find(&format!("async fn {f}<S>(")).expect(f);
