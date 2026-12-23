@@ -219,7 +219,7 @@ impl Dial<'_> {
         uri: &Uri,
         held: impl Send + 'static,
     ) -> Result<(String, Vec<SocketAddr>), DialError> {
-        let host = uri.host().ok_or(DialError::Url)?;
+        let host = Uri::host(uri).ok_or(DialError::Url)?;
         let port = uri.port_u16().unwrap_or(443);
         // An IPv6 literal comes in brackets.
         let bare = host
