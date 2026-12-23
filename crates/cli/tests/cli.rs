@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use torngat_apiserver::{Listener, testing};
 use torngat_store::{Key, Precondition};
 
+#[path = "cli/session.rs"]
+mod session;
+
 /// The file, in the test's directory, of the CA that [`Env`]'s API is verified against.
 const CA: &str = "cluster-ca.pem";
 
@@ -102,6 +105,11 @@ impl Env {
 /// Runs the binary in the directory `dir` (its key file `key_file`, HOME under it), set up
 /// through the environment, against `api`, with the CA file `ca` or none (the default).
 async fn exec_in(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Out {
+    output(command(dir, args, key_file, api, ca)).await
+}
+
+/// The command of [`exec_in`], not run yet.
+fn command(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
     // HOME is the test's: no file of the user's (`~/.config/torngat/ca.pem`) is a default.
     // In the test's directory: a path given as a relative one lands there, never in the tree.
@@ -111,11 +119,17 @@ async fn exec_in(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Optio
         // Relative to the test's directory, or any text (a key pasted there by mistake).
         .env("TORNGAT_KEY_FILE", key_file)
         .env("HOME", dir.join("home"))
+        .env_remove("TORNGAT_SESSION")
         .env_remove("TORNGAT_PROJECT");
     match ca {
         Some(ca) => cmd.env("TORNGAT_CA_FILE", ca),
         None => cmd.env_remove("TORNGAT_CA_FILE"),
     };
+    cmd
+}
+
+/// Runs `cmd` to its end.
+async fn output(mut cmd: Command) -> Out {
     let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
         .await
         .unwrap();
@@ -492,6 +506,58 @@ async fn organizations_and_projects_against_the_api() {
         let o = e.run(&["project", "show", bad]).await;
         assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
     }
+
+    // Deleted from the inside out; a project by its uid, read when it is not given.
+    let o = e.run(&["org", "delete", "acme", "--confirm", "acme"]).await;
+    let why = "FAILED_PRECONDITION: orgs/acme is not empty, delete what is in it first: projects";
+    assert!(o.stderr.contains(why), "{}", o.stderr);
+    let uid = changed["metadata"]["uid"].as_str().unwrap();
+    let by_uid = |uid| ["project", "delete", "acme/web", "--uid", uid];
+    for (uid, code) in [(id, 1), ("x&etag=y", 2)] {
+        let o = e.run(&by_uid(uid)).await;
+        assert_eq!(o.code, code, "{uid}: {}", o.stderr);
+    }
+    let by_name = ["project", "delete", "acme/web"];
+    let o = e.ok(&by_name).await;
+    let again = "torngat project delete acme/web --uid";
+    assert!(o.stderr.contains(&format!("{again} {uid}")), "{}", o.stderr);
+    // Sent again by its name, it cannot say whose clean-up to go on with: it says how to.
+    let o = e.run(&by_name).await;
+    assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
+    assert!(o.stderr.contains(&format!("{again} UID")), "{}", o.stderr);
+    let o = e.run(&by_uid(uid)).await;
+    assert!(o.stderr.contains("NOT_FOUND"), "{}", o.stderr);
+    e.ok(&["org", "delete", "acme", "--confirm", "acme"]).await;
+    let o = e.run(&["org", "create", "acme"]).await;
+    assert!(o.stderr.contains("cannot be used again"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Without a terminal and without `--confirm`, or with another name in it, the delete of an
+/// organization is refused before anything is sent, also with the name on standard input; it says
+/// that the name is lost, and how to confirm.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_is_not_deleted_unasked() {
+    let e = Env::new().await;
+    let got = counter();
+    let api = counting(e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes(), got.clone()).await;
+    let delete = ["org", "delete", "acme"].map(String::from);
+    let confirmed = |name: &str| [&delete[..], &["--confirm".into(), name.into()]].concat();
+    for (args, why) in [
+        (delete.to_vec(), "give --confirm acme"),
+        (
+            confirmed("acme2"),
+            "--confirm does not name organization acme",
+        ),
+    ] {
+        let o = exec_with(&e, &api, &args, None, b"acme\n").await;
+        assert_eq!((o.code, count(&got)), (1, 0), "{}", o.stderr);
+        for said in ["never be used again", "nothing was done", why] {
+            assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+        }
+    }
+    let o = exec_with(&e, &api, &confirmed("acme"), None, b"").await;
+    assert_eq!((o.code, count(&got)), (0, 1), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 
@@ -2385,7 +2451,16 @@ async fn nowhere() -> String {
 /// A server of the API's certificate that reads each request's head and closes the connection
 /// without an answer, counting the requests. Its URL.
 async fn unanswering(e: &Env, got: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> String {
-    use tokio::io::AsyncReadExt;
+    closing(e, got, "").await
+}
+
+/// [`unanswering`], after sending `begun`, the beginning of an answer.
+async fn closing(
+    e: &Env,
+    got: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    begun: &'static str,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let config = testing::server_config(&e.api_tls.0, &e.api_tls.1);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}", l.local_addr().unwrap());
@@ -2408,6 +2483,8 @@ async fn unanswering(e: &Env, got: std::sync::Arc<std::sync::atomic::AtomicUsize
                     }
                 }
                 got.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tls.write_all(begun.as_bytes()).await;
+                let _ = tls.flush().await;
             });
         }
     });
@@ -3356,6 +3433,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["org", "create", "acme", "--display-name=@"],
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
+        vec!["project", "delete", "acme/web", "--uid=@"],
         vec!["provider", "update", "acme/corp", "--client-id=@"],
         vec!["provider", "update", "acme/corp", "--groups-claim=@"],
         vec!["provider", "update", "acme/corp", "--provider-ca=@"],

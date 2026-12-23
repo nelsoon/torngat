@@ -45,6 +45,14 @@ fn the_operation_keys_known_answer() {
     }
 }
 
+/// Held by a test that reads the log of its own thread. With one subscriber in the process, `tracing`
+/// asks only the thread that first reaches a log line whether the line is wanted, and keeps the
+/// answer for all threads: another test's thread, without a subscriber, turns the line off. With
+/// this one beside the test's own it asks both (#139).
+pub(crate) fn second_subscriber() -> tracing::Dispatch {
+    tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+}
+
 /// Whether `text` names `word` as a whole word (not a part of a longer name).
 pub(crate) fn names(text: &str, word: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
@@ -1677,6 +1685,7 @@ async fn a_description_is_no_refusal_and_a_refusal_is_logged() {
     let logged = Logged::default();
     let writer = logged.clone();
     // This test's runtime runs on this thread alone, its server included.
+    let _second = second_subscriber();
     let _on = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_ansi(false)
@@ -1691,6 +1700,10 @@ async fn a_description_is_no_refusal_and_a_refusal_is_logged() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
     let here = Seam::scheduling(store.clone()).with_operations(std::sync::Arc::new(Signs));
+    // Another test's refusal, on a thread without a subscriber, reaches the log line first.
+    let elsewhere = here.clone();
+    let refused = std::thread::spawn(move || elsewhere.renews_certificates().is_err());
+    assert!(refused.join().unwrap());
     let over = crate::testing::over_socket(
         here.clone(),
         std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),

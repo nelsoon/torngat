@@ -20,6 +20,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustix = { version = "1.1", features = ["process"] }
+serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 tempfile = "3.4"
@@ -27,7 +29,10 @@ time.workspace = true
 tokio = { version = "1.35", features = ["rt", "macros", "net", "signal", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 torngat-api = { path = "../../api" }
+torngat-fetch = { path = "../fetch" }
+torngat-oidc = { path = "../oidc" }
 torngat-pki = { path = "../pki" }
+uuid.workspace = true
 zeroize = "1.9"
 
 [dev-dependencies]
@@ -37,6 +42,7 @@ torngat-apiserver = { path = "../apiserver", features = ["test-util"] }
 torngat-controller = { path = "../controller" }
 torngat-keys = { path = "../keys" }
 torngat-members = { path = "../members" }
+torngat-oidc = { path = "../oidc", features = ["test-util"] }
 rcgen = "0.14"
 tokio-stream = "0.1"
 torngat-store = { path = "../store" }

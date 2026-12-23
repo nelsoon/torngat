@@ -69,11 +69,13 @@ impl Permission {
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsGet
             | Self::TenancyProjectsUpdate
+            | Self::TenancyProjectsDelete
             | Self::IamProvidersList
             | Self::IamProvidersGet
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
+            | Self::PlatformOrganizationsDelete
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
             | Self::PlatformNodesUpdate
@@ -168,6 +170,7 @@ tenancy.projects.list: Open
 tenancy.projects.create: Open
 tenancy.projects.get: Open
 tenancy.projects.update: Open
+tenancy.projects.delete: Open
 iam.providers.list: Open
 iam.providers.create: PredefinedOnly
 iam.providers.get: Open
@@ -176,6 +179,7 @@ iam.providers.delete: PredefinedOnly
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open
+platform.organizations.delete: Open
 platform.nodes.list: Open
 platform.nodes.get: Open
 platform.nodes.update: Open

@@ -230,6 +230,7 @@ fn predefined_roles() -> [Role; 6] {
     let admin_adds = [
         P::TenancyOrganizationsUpdate,
         P::TenancyProjectsUpdate,
+        P::TenancyProjectsDelete,
         P::IamProvidersCreate,
         P::IamProvidersUpdate,
         P::IamProvidersDelete,
@@ -254,6 +255,7 @@ fn predefined_roles() -> [Role; 6] {
     ];
     let platform_admin_adds = [
         P::PlatformOrganizationsCreate,
+        P::PlatformOrganizationsDelete,
         P::PlatformNodesUpdate,
         P::PlatformNodesDelete,
         P::PlatformNodesCreateRenewalToken,
@@ -322,7 +324,7 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "admin",
             "Administrator",
-            "Editor, and changes the settings of the organization and its projects, and its identity providers.",
+            "Editor, and deletes projects, and changes the settings of the organization and its projects, and its identity providers.",
             &[
                 &structure,
                 &viewer_adds,

@@ -47,19 +47,32 @@ list beside it; the `spec` is shown whole. The API's routes do not answer the vi
 answer the stored objects.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
-read and changed; no delete and no folder yet). In the keyspace `tenancy`:
+read, changed and deleted; no folder yet). In the keyspace `tenancy`:
 
 | Key | Holds |
 |---|---|
 | `organizations/<org>`, `orgs/<org>/projects/<project>` | the object, its status left empty |
 | `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
-| `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; nothing removes it yet |
+| `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; it goes with the organization |
 
 A create writes them in one transaction, on the condition that none is there; a change writes the object only.
 So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
 conditioned on the revision that the API's gate read for the request (`Authorized::within`, `transact_within`; `tenancy::resolve`
 reads it again only when the write has to be tried again): it lands in that object while it is not being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
+
+**A delete** (`crates/apiserver/src/tenancy/delete.rs`) is refused at once, with nothing written, when something is in the
+object. Else it ends the object first and cleans up after, each step one write on
+the state key's revision: *mark* (`deleting`); read again what is in the object, which can only get less while the mark
+stands; *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
+state key with it (a project) or `gone` for ever (an organization). Only then what it left is removed: an
+organization's own request record, all that `iam` holds of it (its identity providers, which do not keep it from being
+deleted, and role bindings), then the rows of `LEFT` (request records, operations), in pages of one transaction,
+each on the condition that its owner is gone (no project has the name; the organization's state key is `gone` as read). A delete cut short is sent again by its caller and goes on; a create of a
+project clears first what a cut delete left, so a new project starts with nothing. What is in a project is what is
+under its path in `compute`, `images`, `storage` and `network`: a new keyspace must be listed there, or a test fails.
+The project's key record (`keys/projects/<uid>`) stays for now, unused: a project made again under the name has another uid,
+so another key.
 
 **What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the
@@ -928,7 +941,8 @@ instance's link cleared (one transaction).
   the key sets (`ProviderKeys`): in memory, in the background, each program for itself. A token goes through
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
-  how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. Nothing uses the crate yet.
+  how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. The CLI uses its form check on a renewed
+  token; nothing else uses the crate yet.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`; nobody signs in with one yet. In the
   keyspace `iam`:
@@ -945,6 +959,12 @@ instance's link cleared (one transaction).
   which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
+- A person's session at the CLI (`crates/cli/src/session.rs`; nothing makes one yet): a file with the ID
+  token, until when the API takes it (`whoami` says so), the refresh token and the fingerprint of the
+  cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
+  file for each request, renews the token a minute before that time, or once in a command after a `401`, under a lock
+  on `<name>.lock`, and sends it with no client certificate. `issuer.rs` is the client for the provider's
+  token endpoint: the system's certificate authorities, and private addresses too, unlike `crates/fetch`.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
