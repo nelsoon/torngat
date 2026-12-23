@@ -330,6 +330,30 @@ async fn cli_against_the_api() {
         )
         .await
         .unwrap();
+    // Which node it is on, of every project's, or of --project's.
+    for args in [
+        &["placement", "instances", "--node", "n1"][..],
+        &run(&["placement", "instances", "--node", "n1"]),
+    ] {
+        let o = e.ok(args).await;
+        let rows: Vec<Vec<_>> = o
+            .stdout
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!(rows[0], ["PROJECT", "NAME", "PHASE", "NODE"]);
+        assert_eq!(rows[1..], [["acme/web", "onnode", "pending", "n1"]]);
+    }
+    let o = e
+        .ok(&["placement", "instances", "--node", "n2", "-o", "json"])
+        .await;
+    assert_eq!(o.stdout.trim(), "[]");
+    let o = e.ok(&["placement", "volumes"]).await;
+    assert!(
+        o.stdout.starts_with("PROJECT") && o.stdout.contains("POOL"),
+        "{}",
+        o.stdout
+    );
     e.ok(&["node", "set-roles", "n1", "compute"]).await;
     // Taken away also while an instance is on the node (owner's decision Q28 a, #240 RR-6): its
     // removal opens and names the instance; its force waits `--wait`, asked with the typed

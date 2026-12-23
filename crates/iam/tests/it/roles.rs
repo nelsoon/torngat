@@ -136,6 +136,7 @@ platform.images.get: platform.viewer, platform.admin
 platform.images.update: platform.admin
 platform.images.delete: platform.admin
 platform.images.upload: platform.admin
+platform.placement.list: platform.admin
 ";
     let catalogue = Catalogue::predefined();
     let mut found = String::new();

@@ -323,6 +323,8 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
                 "joinTokens.",
                 "nodeRegistrations.",
                 "adminKeys.",
+                // Not secret, but every project's (owner's decision Q652 a).
+                "placement.",
             ];
             platform && reads && !any(&secret)
         }

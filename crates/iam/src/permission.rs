@@ -131,6 +131,7 @@ catalogue! {
     PlatformImagesUpdate = "platform.images.update",
     PlatformImagesDelete = "platform.images.delete",
     PlatformImagesUpload = "platform.images.upload",
+    PlatformPlacementList = "platform.placement.list",
 }
 
 impl Permission {
@@ -257,6 +258,7 @@ mod tests {
             "platform.images.update",
             "platform.images.delete",
             "platform.images.upload",
+            "platform.placement.list",
         ];
         let names: Vec<_> = Permission::ALL.iter().map(|p| p.name()).collect();
         assert_eq!(names, known);
