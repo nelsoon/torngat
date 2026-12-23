@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{HeaderName, header};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -69,7 +69,7 @@ fn repr_digest(bytes: &[u8]) -> String {
 
 /// The backup, with its SHA-256 in `Repr-Digest`, taken from the bytes that are sent. It proves
 /// that a copy is what the cluster sent, not that it opens.
-pub async fn get_backup(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+pub async fn get_backup(State(st): State<AppState>) -> Result<Response, ApiError> {
     let one = st
         .backup
         .one
@@ -101,5 +101,5 @@ pub async fn get_backup(State(st): State<AppState>) -> Result<impl IntoResponse,
         (header::CACHE_CONTROL, "no-store".to_owned()),
         (REPR_DIGEST, digest),
     ];
-    Ok((headers, backup))
+    Ok((headers, backup).into_response())
 }

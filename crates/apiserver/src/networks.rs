@@ -5,9 +5,11 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::network::{Network, NetworkError, NetworkSpec, ProviderNetwork};
+use torngat_api::view::{Empty, NetworkView};
 use torngat_api::{Name, Scope};
 use uuid::Uuid;
 
+use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{Input, Kind, Params, Update, any, invalid};
 use crate::handlers::{
@@ -59,7 +61,7 @@ pub async fn create_network(
     Extension(authorized): Extension<Authorized>,
     q: Params<CreateNetworkQuery>,
     b: Body<Input<NetworkSpec>>,
-) -> Result<Json<Network>, ApiError> {
+) -> Result<Show<NetworkView>, ApiError> {
     let n = name("network", &query(q)?.network_id)?;
     let input = body(b)?;
     input.spec.validate()?;
@@ -88,47 +90,47 @@ pub async fn create_network(
         }
     }
     let within = Some(authorized.within()?);
-    NETWORKS.create(&st, within, n, Uuid::now_v7(), input).await
+    let made = NETWORKS.create(&st, within, n, Uuid::now_v7(), input);
+    let made: Json<Network> = made.await?;
+    Ok(made.into())
 }
 
 pub async fn get_network(
     State(st): State<AppState>,
     Path((org, project, net)): Path<(String, String, String)>,
-) -> Result<Json<Network>, ApiError> {
-    NETWORKS
-        .get(
-            &st,
-            &project_scope(&org, &project)?,
-            &name("network", &net)?,
-        )
-        .await
+) -> Result<Show<NetworkView>, ApiError> {
+    let of = project_scope(&org, &project)?;
+    let found: Json<Network> = NETWORKS.get(&st, &of, &name("network", &net)?).await?;
+    Ok(found.into())
 }
 
 pub async fn list_networks(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
-) -> Result<Json<ListResponse<Network>>, ApiError> {
-    NETWORKS.list(&st, authorized.there()?, q).await
+) -> Result<Show<ListResponse<NetworkView>>, ApiError> {
+    let page: Json<ListResponse<Network>> = NETWORKS.list(&st, authorized.there()?, q).await?;
+    Ok(page.into())
 }
 
 pub async fn update_network(
     State(st): State<AppState>,
     Path((org, project, net)): Path<(String, String, String)>,
     b: Body<Update<NetworkSpec>>,
-) -> Result<Json<Network>, ApiError> {
+) -> Result<Show<NetworkView>, ApiError> {
     let n = name("network", &net)?;
     let check = async |old: Network, new: NetworkSpec| Ok(old.spec.validate_update(&new)?);
     NETWORKS
         .update(&st, &project_scope(&org, &project)?, &n, body(b)?, check)
         .await
+        .map(Into::into)
 }
 
 pub async fn delete_network(
     State(st): State<AppState>,
     Path((org, project, net)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Show<Empty>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("network", &net)?;
     let cur = NETWORKS.find_for_delete(&st, &scope, &n, query(q)?).await?;
@@ -145,5 +147,6 @@ pub async fn delete_network(
             "{n} is used by instances"
         )));
     }
-    NETWORKS.delete(&st, &scope, &n, rev).await
+    NETWORKS.delete(&st, &scope, &n, rev).await?;
+    Ok(Show(Empty {}))
 }

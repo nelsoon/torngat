@@ -1,4 +1,4 @@
-//! Organizations as the operator makes, lists and deletes them (`/v1/platform/organizations`). What an
+//! Organizations as the operator makes, reads, lists and deletes them (`/v1/platform/organizations`). What an
 //! organization is, and its own routes: [`crate::tenancy`].
 
 use std::collections::BTreeMap;
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use torngat_api::tenancy::{
     Organization, OrganizationSpec, OrganizationStatus, validate_organization_name,
 };
+use torngat_api::view::Deleted;
 use torngat_api::{Name, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, StoreError, Transaction};
@@ -156,6 +157,14 @@ pub(crate) async fn create_organization_as(
     }
 }
 
+/// For the operator: the stored object.
+pub async fn get_platform_organization(
+    State(st): State<AppState>,
+    Path(org): Path<String>,
+) -> Result<Json<Organization>, ApiError> {
+    find(&st, &organization(&org)?).await.map(Json)
+}
+
 pub async fn list_organizations(
     State(st): State<AppState>,
     q: Params<ListQuery>,
@@ -170,10 +179,11 @@ pub async fn delete_organization(
     Extension(by): Extension<Principal>,
     Path(org): Path<String>,
     q: Params<DeleteTenancyQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Deleted>, ApiError> {
     let of = organization(&org)?;
     let q = query(q)?;
-    in_own_task(async move { delete(&st, &by, &of, q).await }).await
+    let done = in_own_task(async move { delete(&st, &by, &of, q).await }).await;
+    done.map(Json)
 }
 
 #[cfg(test)]

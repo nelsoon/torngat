@@ -155,7 +155,7 @@ pub(crate) async fn delete_type_then(
         let Err(refused) = refuse_named(st, n, async || at(Step::Volumes).await).await else {
             match TYPES.delete(st, &Scope::Platform, n, revision).await {
                 Err(ApiError::Aborted(_)) => continue,
-                done => return done,
+                done => return done.map(|()| Json(serde_json::json!({}))),
             }
         };
         t.metadata.delete_time = None;

@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use torngat_api::Scope;
 use torngat_api::image::{Image, ImageSpec};
+use torngat_api::view::{Upload, UploadPart};
 
 use crate::crud::{Input, Params, Update};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse};
@@ -46,22 +47,25 @@ pub async fn delete_platform_image(
     Path(image): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    delete(&st, Scope::Platform, &image, q).await
+    delete(&st, Scope::Platform, &image, q).await?;
+    Ok(Json(serde_json::json!({})))
 }
 
 pub async fn put_platform_part(
     State(st): State<AppState>,
     Path((image, part)): Path<(String, u32)>,
     body: axum::body::Body,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    put(&st, Scope::Platform, &image, part, body).await
+) -> Result<Json<UploadPart>, ApiError> {
+    put(&st, Scope::Platform, &image, part, body)
+        .await
+        .map(Json)
 }
 
 pub async fn get_platform_upload(
     State(st): State<AppState>,
     Path(image): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    received(&st, Scope::Platform, &image).await
+) -> Result<Json<Upload>, ApiError> {
+    received(&st, Scope::Platform, &image).await.map(Json)
 }
 
 pub async fn finish_platform_upload(

@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use torngat_api::Name;
 use torngat_api::join::{CreateJoinTokenRequest, JoinTokenInfo};
 use torngat_pki::{JoinToken, JoinTokenRecord};
@@ -138,7 +138,7 @@ async fn create_bound(st: &AppState, n: &Name, tkey: Key, value: Vec<u8>) -> Res
 pub async fn create_join_token(
     State(st): State<AppState>,
     b: Result<Json<CreateJoinTokenRequest>, JsonRejection>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     let token = JoinToken::generate().map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -159,7 +159,8 @@ pub async fn create_join_token(
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(info(rec, Some(text))),
-    ))
+    )
+        .into_response())
 }
 
 pub async fn list_join_tokens(

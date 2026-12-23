@@ -553,6 +553,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
     (
+        "crates/apiserver/src/platform/placement.rs",
+        "list",
+        "the prefix of the `Kind` it is given (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one organization or project",
+    ),
+    (
         "crates/apiserver/src/crud.rs",
         "any_keyed",
         "the prefix of its caller: a `Kind`'s (`any`), the nodes' (`delete_node`)",

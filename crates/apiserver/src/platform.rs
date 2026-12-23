@@ -10,6 +10,7 @@ pub(crate) mod members;
 pub(crate) mod node_records;
 pub(crate) mod nodes;
 pub(crate) mod organizations;
+pub(crate) mod placement;
 pub(crate) mod pools;
 pub(crate) mod provider_networks;
 pub(crate) mod registrations;

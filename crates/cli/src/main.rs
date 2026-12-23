@@ -10,6 +10,7 @@ mod members;
 mod network;
 mod nodes;
 mod output;
+mod placement;
 mod settings;
 mod storage;
 mod tenancy;
@@ -50,6 +51,7 @@ use nodes::{
     set_labels, set_placement,
 };
 use output::FileArg;
+use placement::PlacementCmd;
 use settings::{
     BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
     change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
@@ -145,6 +147,10 @@ enum Command {
     Image(ImageArgs),
     /// Networks (the project's, or host or provider networks with --kind)
     Network(NetworkArgs),
+    /// Which node or storage pool the instances, volumes and images of every project (or of
+    /// --project) are on
+    #[command(subcommand)]
+    Placement(PlacementCmd),
     /// The cluster level, and the hold that keeps it from rising
     #[command(subcommand)]
     Level(LevelCmd),
@@ -495,6 +501,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
                 NetworkCmd::Create(a) => create(c, k, cli, &a.name, a.body(*kind)?).await,
             }
         }
+        Command::Placement(cmd) => placement::placement(c, cli, cmd).await,
         Command::AdminKey(AdminKeyCmd::List) => {
             let keys = admin_keys(c).await?;
             if cli.output == Some(Format::Json) {

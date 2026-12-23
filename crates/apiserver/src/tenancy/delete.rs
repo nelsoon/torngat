@@ -19,12 +19,12 @@
 
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use tokio::time::Instant;
 use torngat_api::operation::Operation as LongRunning;
 use torngat_api::tenancy::{State as Life, StateKey};
+use torngat_api::view::Deleted;
 use torngat_api::{Etag, Name, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreError, Versioned};
@@ -33,6 +33,7 @@ use uuid::Uuid;
 use super::{
     changed, log_write, organization, path, record_of, state_key, state_now, unreadable, write_at,
 };
+use crate::answer::Show;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{DEFAULT_PAGE, in_own_task, last_segment, now, project_scope, query};
 use crate::platform::organizations::CreateRequest;
@@ -70,6 +71,9 @@ fn access_of(org: &Name) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
 /// How long a delete clears, looked at between pages. What is left then goes with the next delete
 /// or create of the name.
 const CLEAR_TIME: Duration = Duration::from_secs(10);
+/// What a delete says when it stopped before all was cleared.
+const UNFINISHED: &str = "deleted, but what it left is not all removed yet: send the same delete \
+    again to go on, until it answers 404";
 /// Most pages that a create clears before it answers "retry".
 const CREATE_PAGES: usize = 64;
 
@@ -86,7 +90,7 @@ pub async fn delete_project(
     Extension(by): Extension<Principal>,
     Path((org, p)): Path<(String, String)>,
     q: Params<DeleteTenancyQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Show<Deleted>, ApiError> {
     let of = project_scope(&org, &p)?;
     let q = query(q)?;
     if q.uid.is_none() {
@@ -95,7 +99,8 @@ pub async fn delete_project(
              name later",
         ));
     }
-    in_own_task(async move { delete(&st, &by, &of, q).await }).await
+    let done = in_own_task(async move { delete(&st, &by, &of, q).await }).await;
+    done.map(Show)
 }
 
 /// The state key of the object to delete, active or already `deleting`, and its revision. One that
@@ -132,7 +137,7 @@ pub(crate) async fn delete(
     by: &Principal,
     of: &Scope,
     asked: DeleteTenancyQuery,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Deleted, ApiError> {
     let etag = asked.etag.map(Etag);
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
@@ -176,12 +181,9 @@ pub(crate) async fn delete(
         return match done {
             Ok(gone_at) => {
                 let gone = matches!(of, Scope::Organization { .. }).then_some((uid, gone_at));
-                Ok(Json(if clear_after_end(st, of, gone).await {
-                    serde_json::json!({})
-                } else {
-                    serde_json::json!({"cleanup": "deleted, but what it left is not all removed \
-                        yet: send the same delete again to go on, until it answers 404"})
-                }))
+                let cleared = clear_after_end(st, of, gone).await;
+                let cleanup = (!cleared).then(|| UNFINISHED.to_owned());
+                Ok(Deleted { cleanup })
             }
             // Another delete ended it, or found something in it and put it back.
             Err(StoreError::ConditionFailed { .. }) => {

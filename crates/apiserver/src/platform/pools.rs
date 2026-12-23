@@ -121,5 +121,8 @@ pub async fn delete_pool(
     }
     // The controller removes it, once its node removed its mark and nothing uses it: a type may
     // have been given it meanwhile.
-    POOLS.delete_later(&st, &Scope::Platform, &n, rev, p).await
+    POOLS
+        .delete_later(&st, &Scope::Platform, &n, rev, p)
+        .await?;
+    Ok(Json(serde_json::json!({})))
 }

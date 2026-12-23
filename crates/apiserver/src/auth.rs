@@ -955,6 +955,7 @@ mod tests {
             group,
             access: Access::AnyCaller,
             handler: "",
+            answer: crate::routes::Answer::Shown,
         };
         let groups = [
             Group::Writes,
