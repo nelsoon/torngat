@@ -189,9 +189,12 @@ async fn a_stored_role_that_cannot_be_read_stops_no_other() {
         assert!(v.to_string().contains(why), "{v}");
     }
     let mut of_platform = give_own("ops", "x");
-    of_platform["role_owner"] = json!("platform");
-    let (_, v) = e.asks(Roles::default(), WEB, of_platform).await;
-    assert!(!v.to_string().contains("cannot be read"), "{v}");
+    of_platform["spec"]["role_owner"] = json!("platform");
+    let (status, v) = e.asks(Roles::default(), WEB, of_platform).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{v}");
+    let why = "a role of the platform is granted on the platform only";
+    assert!(v.to_string().contains(why), "{v}");
     e.store.shutdown().await.unwrap();
 }
 
@@ -466,12 +469,12 @@ fn damaged_roles_and_role_bindings_do_not_hide_each_other() {
 }
 
 /// X50: the name of a role binding's role is put in a text by one function, with its owner: in the
-/// files that know such names, every line that could put one in a text is known. The command line
-/// names no role binding yet; its files are to be added with its commands (#559).
+/// files that know such names, every line that could put one in a text is known. No file of the
+/// command line names one yet: they are scanned for the day that one does.
 #[test]
 fn a_grant_s_role_is_printed_with_its_owner() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let (mut dirs, mut files) = (vec![src], Vec::new());
+    let (mut dirs, mut files) = (vec![src.clone(), src.join("../../cli/src")], Vec::new());
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();

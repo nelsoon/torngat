@@ -225,7 +225,8 @@ impl Loads {
             let of = &role.owner;
             if self.first_seen(format!("{OF_A_ROLE}{of:?} {}", role.name)) {
                 tracing::warn!(?of, name = ?role.name, why = %role.why,
-                    "a stored custom role gives nothing: delete it and make it again");
+                    "a stored custom role gives nothing: remove the role bindings that name it, \
+                     delete it, make it again and give it again");
             }
         }
         for role in &stored.roles {

@@ -881,7 +881,8 @@ pub(crate) fn no_such_role(
 ) -> ApiError {
     if own == Own::Unreadable && owner == Some(RoleOwner::Organization) {
         return ApiError::FailedPrecondition(format!(
-            "the custom role {} has a record that cannot be read: delete it and make it again",
+            "the custom role {} has a record that cannot be read: remove the role bindings that name \
+             it, delete it, make it again and give it again",
             role_as(role, owner)
         ));
     }
