@@ -12,9 +12,10 @@ fn mark_of(how: How, t: i64) -> Mark {
 }
 
 /// The fingerprint of an administrator's key, as the API writes it (#141).
-fn admin(byte: &str) -> torngat_pki::admin::AdminFingerprint {
+fn admin(byte: &str) -> crate::Author {
     torngat_pki::admin::AdminFingerprint::parse(&format!("torngatk1-sha256:{}", byte.repeat(32)))
         .unwrap()
+        .into()
 }
 
 /// A new member record of `node`, moved on to `to` (`removing`, or `removing` then `removed`).
@@ -864,6 +865,100 @@ fn role_removal_with_its_administrator_known_answers() {
     assert_eq!(removal::encode_removal(&unforced), Err(FormatError));
 }
 
+/// Known answers: only ever added to. What a person asked is in a version of its own, with
+/// what they are called and their provider's uid beside it, and shown as both. A label of another
+/// kind, too long or with something hidden in it, a nil uid, a field more, and an author of the
+/// other version's form are refused: a key is never read in this version, nor a name in the
+/// earlier ones.
+#[test]
+fn what_a_person_asked_known_answers() {
+    let uid = "00000000-0000-0000-0000-000000000007";
+    let person = r#"user:platform/corp/"ann \"x\"""#;
+    let removal_of = |version, by: &str| {
+        format!(
+            r#"{{"version":{version},"number":3,"requested":"2027-01-01T00:00:00Z","forced":"2027-01-01T01:00:00Z","by":{by},"force_at":"2027-01-01T02:00:00Z"}}"#
+        )
+    };
+    let mark_text = |version, by: &str| {
+        format!(r#"{{"version":{version},"how":"forced","time":"2027-01-01T00:00:00Z","by":{by}}}"#)
+    };
+    let named = |label: &str, uid: &str| {
+        format!(
+            r#"{{"label":{},"provider_uid":"{uid}"}}"#,
+            serde_json::json!(label)
+        )
+    };
+    let known = r#"{"label":"user:platform/corp/\"ann \\\"x\\\"\"","provider_uid":"00000000-0000-0000-0000-000000000007"}"#;
+    assert_eq!(named(person, uid), known);
+    let by = crate::Author::person(person.to_owned(), uid.parse().unwrap()).unwrap();
+    assert_eq!(by.to_string(), format!("{person} ({uid})"));
+    let r = Removal::open(3, at(1_798_761_600))
+        .with_force(
+            at(1_798_765_200),
+            Some(by.clone()),
+            removal::FORCE_WAIT_DEFAULT,
+        )
+        .unwrap();
+    let text = removal_of(3, known);
+    let written = removal::encode_removal(&r).unwrap();
+    assert_eq!(String::from_utf8(written).unwrap(), text);
+    assert_eq!(removal::decode_removal(text.as_bytes()), Ok(r.clone()));
+    let shown = removal::compute_shown(&r, None, Vec::new(), at(1_798_765_201)).unwrap();
+    assert_eq!(shown.by, Some(by.to_string()));
+    // Withdrawn, it names nobody and is version 2 again.
+    let withdrawn = removal::encode_removal(&r.without_force()).unwrap();
+    assert!(withdrawn.starts_with(br#"{"version":2,"#));
+
+    let m = Mark {
+        by: Some(by),
+        ..mark_of(How::Forced, 1_798_761_600)
+    };
+    let text = mark_text(2, known);
+    let written = cleared::encode_mark(&m).unwrap();
+    assert_eq!(String::from_utf8(written).unwrap(), text);
+    assert_eq!(cleared::decode_mark(text.as_bytes()), Ok(m));
+
+    let key = format!(r#""torngatk1-sha256:{}""#, "ab".repeat(32));
+    let good = named(person, uid);
+    let long = format!("user:{}", "a".repeat(1020));
+    let more = good.replace(r#""provider_uid""#, r#""key":"x","provider_uid""#);
+    let bad = [
+        key.clone(),
+        named("laptop", uid),
+        named("serviceAccount:platform/serviceAccounts/app", uid),
+        named("", uid),
+        named(&long, uid),
+        named("user:a\u{202e}b", uid),
+        named(person, "00000000-0000-0000-0000-000000000000"),
+        named(person, "7"),
+        more,
+        r#"{"label":"user:a"}"#.to_owned(),
+        "null".to_owned(),
+    ];
+    let texts = |removal_version, mark_version, by: &str| {
+        (removal_of(removal_version, by), mark_text(mark_version, by))
+    };
+    let mut wrong: Vec<_> = bad.iter().map(|by| texts(3, 2, by)).collect();
+    // The author of one version in another, and a version there is not.
+    wrong.extend([texts(2, 1, &good), texts(1, 0, &good), texts(4, 3, &good)]);
+    wrong.push(texts(4, 3, &key));
+    for (r, m) in wrong {
+        assert_eq!(
+            removal::decode_removal(r.as_bytes()),
+            Err(FormatError),
+            "{r}"
+        );
+        assert_eq!(cleared::decode_mark(m.as_bytes()), Err(FormatError), "{m}");
+    }
+    let v1 = format!(
+        r#"{{"version":1,"number":3,"requested":"2027-01-01T00:00:00Z","forced":"2027-01-01T01:00:00Z","by":{good}}}"#
+    );
+    assert_eq!(removal::decode_removal(v1.as_bytes()), Err(FormatError));
+    // Only an administrator's act names anyone, in this version too.
+    let reported = mark_text(2, &good).replace("forced", "reported");
+    assert_eq!(cleared::decode_mark(reported.as_bytes()), Err(FormatError));
+}
+
 /// A mark is written only for a member record that ended: refused, writing nothing, for an id
 /// without a record, a current record (whatever its state), and one `removing` but by a restore;
 /// taken for one removed (any `how`), and for one `removing` by a restore.
@@ -1159,8 +1254,8 @@ fn the_removal_record_version_2_known_answers() {
     }
 }
 
-/// Every removal record is written as version 2 (Q247 b): an open one, a force, its start, its
-/// end.
+/// Every removal record that names no person is written as version 2 (Q247 b): an open one, a
+/// force, its start, its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_removal_record_is_written_as_version_2() {
     let dir = TempDir::new().unwrap();

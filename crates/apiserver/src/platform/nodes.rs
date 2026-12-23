@@ -42,10 +42,17 @@ pub async fn update_node(
     b: Result<Json<Update<NodeSpec>>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
-    let by_name = by.name();
-    let upd = body(b)?.tidied(|spec: &mut NodeSpec| {
-        // The target is cleared with the empty string too.
-        spec.host_version.take_if(|v| v.is_empty());
+    // For the log: a key's name, or a person's label with their provider's uid.
+    let by_name = by.author();
+    let mut upd = node_update(body(b)?)?;
+    // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
+    // strict reader): it is read here, once, and the spec checked and stored has no target.
+    let mut clears = false;
+    if let Some(spec) = upd.spec_mut() {
+        if spec.host_version.as_deref() == Some("") {
+            spec.host_version = None;
+            clears = true;
+        }
         // A role's entry `eligible` is no entry.
         spec.role_placement.retain(|_, p| !p.is_eligible());
     });
@@ -137,7 +144,7 @@ pub async fn update_node(
         let joining = old.status.phase == NodePhase::Joining;
         if had != new.roles.contains(&Role::Compute) && !(had && joining) {
             let mut change = compute_change(&st, &old.metadata.name, had).await?;
-            change.by = Some(by_name.to_string());
+            change.by = Some(by_name.clone());
             if let Ok(mut c) = compute.lock() {
                 *c = Some(change);
             }
@@ -214,7 +221,7 @@ pub async fn update_node(
     let undo = before.map(|before| super::members::Undo {
         before,
         generation: node.metadata.generation,
-        by: by_name.to_string(),
+        by: by_name,
     });
     let members = super::members::follow_roles(&st, &n, undo.as_ref()).await?;
     let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;

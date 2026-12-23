@@ -7169,7 +7169,7 @@ async fn force_and_forget_are_for_administrators_and_only_for_a_removal_that_wai
         "{v}"
     );
     let m = stored_mark(&e, gone).await.unwrap();
-    assert_eq!((m.how, m.by), (How::Forced, Some(admin)));
+    assert_eq!((m.how, m.by.clone()), (How::Forced, Some(admin.into())));
     // Again: the wait already ended, and how; the mark unchanged.
     refused(
         force("n1", standby(gone)).await,

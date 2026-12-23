@@ -3615,6 +3615,7 @@ dependencies = [
  "torngat-pki",
  "torngat-store",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

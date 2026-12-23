@@ -1137,6 +1137,15 @@ message MemberEndWaitRequest {
   // The administrator's key fingerprint (SHA-256, 32 bytes): public. Unset: none.
   optional bytes by_sha256 = 5;
   bool drop_report_time = 6;
+  // Who asked it, if not a key. Never with `by_sha256`.
+  optional PersonAuthor by_person = 7;
+}
+
+// A person who signed in (`torngat_members::Person`).
+message PersonAuthor {
+  string label = 1;
+  // Of the person's identity provider: 16 bytes.
+  bytes uid = 2;
 }
 
 // One administrator key: its label and its fingerprint (SHA-256, 32 bytes): public.
@@ -1174,6 +1183,8 @@ message ClearedMark {
   // The administrator's key fingerprint (SHA-256, 32 bytes), on an administrator's end only.
   // Unset: none.
   optional bytes by_sha256 = 3;
+  // Who did it, if not a key, on such an end only. Never with `by_sha256`.
+  optional PersonAuthor by_person = 4;
 }
 
 message MemberIdAnswer {

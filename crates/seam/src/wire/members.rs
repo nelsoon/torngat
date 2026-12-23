@@ -12,12 +12,13 @@ use std::net::SocketAddr;
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState};
-use torngat_members::Record;
 use torngat_members::cleared::{How, Mark};
 use torngat_members::level::{Level, Stored};
+use torngat_members::{Author, Record};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_proto::seam::v1;
 use torngat_store::NodeId;
+use uuid::Uuid;
 
 use super::operations::answer;
 use super::{Wire, WireError, refused, required, unknown};
@@ -33,6 +34,40 @@ impl Wire for AdminFingerprint {
         <[u8; 32]>::try_from(bytes)
             .map(AdminFingerprint)
             .map_err(|_| refused("a key's fingerprint that is not 32 bytes"))
+    }
+}
+
+/// Who asked an end, as its two fields.
+fn by_to_wire(by: Option<Author>) -> (Option<Vec<u8>>, Option<v1::PersonAuthor>) {
+    match by {
+        None => (None, None),
+        Some(Author::Key(key)) => (Some(key.to_wire()), None),
+        Some(Author::Person(person)) => {
+            let person = v1::PersonAuthor {
+                label: person.label().to_owned(),
+                uid: person.provider_uid().as_bytes().to_vec(),
+            };
+            (None, Some(person))
+        }
+    }
+}
+
+/// A key's fingerprint or a person of the stored form, never both.
+fn by_from_wire(
+    key: Option<Vec<u8>>,
+    person: Option<v1::PersonAuthor>,
+) -> Result<Option<Author>, WireError> {
+    let malformed = || refused("an author that is not of the form");
+    match (key, person) {
+        (Some(_), Some(_)) => Err(refused("an end with two authors")),
+        (Some(key), None) => Ok(Some(AdminFingerprint::from_wire(key)?.into())),
+        (None, Some(p)) => {
+            let uid = Uuid::from_slice(&p.uid).map_err(|_| malformed())?;
+            Author::person(p.label, uid)
+                .map(Some)
+                .map_err(|_| malformed())
+        }
+        (None, None) => Ok(None),
     }
 }
 
@@ -72,19 +107,19 @@ impl Wire for Record {
 impl Wire for Mark {
     type Message = v1::ClearedMark;
     fn to_wire(self) -> v1::ClearedMark {
+        let (by_sha256, by_person) = by_to_wire(self.by);
         v1::ClearedMark {
             how: self.how.to_wire(),
             time: Some(self.time.to_wire()),
-            by_sha256: self.by.map(Wire::to_wire),
+            by_sha256,
+            by_person,
         }
     }
     fn from_wire(m: v1::ClearedMark) -> Result<Self, WireError> {
         let how = How::from_wire(m.how)?;
-        let by = m.by_sha256.map(AdminFingerprint::from_wire).transpose()?;
+        let by = by_from_wire(m.by_sha256, m.by_person)?;
         if by.is_some() && !how.by_administrator() {
-            return Err(refused(
-                "an administrator's key on an end that is not one's",
-            ));
+            return Err(refused("an administrator on an end that is not one's"));
         }
         Ok(Mark {
             how,
@@ -189,13 +224,15 @@ impl Wire for (Name, NodeId, EndWait) {
     type Message = v1::MemberEndWaitRequest;
     fn to_wire(self) -> v1::MemberEndWaitRequest {
         let (node, id, e) = self;
+        let (by_sha256, by_person) = by_to_wire(e.by);
         v1::MemberEndWaitRequest {
             node: node.to_wire(),
             id,
             how: e.how.to_wire(),
             kind: e.kind.map(Wire::to_wire),
-            by_sha256: e.by.map(Wire::to_wire),
+            by_sha256,
             drop_report_time: e.drop_report_time,
+            by_person,
         }
     }
     fn from_wire(m: v1::MemberEndWaitRequest) -> Result<Self, WireError> {
@@ -205,7 +242,7 @@ impl Wire for (Name, NodeId, EndWait) {
             EndWait {
                 how: How::from_wire(m.how)?,
                 kind: m.kind.map(MemberKind::from_wire).transpose()?,
-                by: m.by_sha256.map(AdminFingerprint::from_wire).transpose()?,
+                by: by_from_wire(m.by_sha256, m.by_person)?,
                 drop_report_time: m.drop_report_time,
             },
         ))

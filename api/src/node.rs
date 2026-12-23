@@ -280,8 +280,10 @@ pub struct RoleRemoval {
     /// [`HOW_RESTORE`], [`HOW_FORCED`], [`HOW_FORGOTTEN`]), so that one added later reads here too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub how: Option<String>,
-    /// For a removal an administrator forced or forgot: the fingerprint of the administrator's key
-    /// that did it (`torngatk1-sha256:<64 lowercase hex>`), when it is known.
+    /// For a removal an administrator forced or forgot: who did it, when it is known. The
+    /// fingerprint of an administrator key (`torngatk1-sha256:<64 lowercase hex>`), or what a
+    /// person is called and, in brackets, the uid of their identity provider:
+    /// `user:platform/corp/"ann" (<uuid>)`. To be read, not compared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
     /// For a removal that ended: when (on the clock of the controller that ended it).

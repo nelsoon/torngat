@@ -10,9 +10,10 @@ use crate::removal;
 const UID: &str = "00112233445566778899aabbccddeeff";
 
 /// The fingerprint of an administrator's key, as the API writes it (#141).
-fn admin(byte: &str) -> torngat_pki::admin::AdminFingerprint {
+fn admin(byte: &str) -> crate::Author {
     torngat_pki::admin::AdminFingerprint::parse(&format!("torngatk1-sha256:{}", byte.repeat(32)))
         .unwrap()
+        .into()
 }
 
 /// A new member record of `node` of `kind`, moved on to `to` (`removing`, or `removed`).
@@ -82,7 +83,7 @@ async fn force_and_forget_write_their_mark_with_the_administrator() {
     )
     .await
     .unwrap();
-    assert_eq!((m3.how, m3.by), (How::Forgotten, Some(admin("cd"))));
+    assert_eq!((m3.how, m3.by.clone()), (How::Forgotten, Some(admin("cd"))));
     let members = read(&s).await.unwrap();
     assert_eq!(members.cleared(standby).unwrap(), Some(&m));
     assert_eq!(members.cleared(controller).unwrap(), Some(&m3));
@@ -660,7 +661,7 @@ fn an_ended_removal_is_shown_with_how_by_whom_and_what_may_remain() {
     let standby = record(MemberKind::NonVoting, MemberState::Removed);
     let forgotten = Mark {
         how: How::Forgotten,
-        ..forced
+        ..forced.clone()
     };
     let e = removal::ended(4, &standby, &forgotten, Some(None)).unwrap();
     assert_eq!(

@@ -1260,6 +1260,12 @@ mod members {
         }
     }
 
+    /// A person of the platform, as an act's author.
+    fn person() -> torngat_members::Author {
+        let label = r#"user:platform/corp/"ann""#.to_owned();
+        torngat_members::Author::person(label, uuid::Uuid::from_u128(7)).expect("author")
+    }
+
     const HOWS: [How; 5] = [
         How::Reported,
         How::NeverJoined,
@@ -1288,8 +1294,10 @@ mod members {
             let mut mark = Mark::new(how, at(1_750_000_000));
             assert_eq!(round(mark.clone()), mark);
             if how.by_administrator() {
-                mark.by = Some(AdminFingerprint([9; 32]));
-                assert_eq!(round(mark.clone()), mark);
+                for by in [AdminFingerprint([9; 32]).into(), person()] {
+                    mark.by = Some(by);
+                    assert_eq!(round(mark.clone()), mark);
+                }
             }
             let ended = (record(None, None), mark);
             assert_eq!(round(ended.clone()), ended);
@@ -1298,9 +1306,11 @@ mod members {
                 Some(MemberKind::Controller),
                 Some(MemberKind::NonVoting),
             ] {
-                for (by, drop_report_time) in
-                    [(None, false), (Some(AdminFingerprint([4; 32])), true)]
-                {
+                for (by, drop_report_time) in [
+                    (None, false),
+                    (Some(AdminFingerprint([4; 32]).into()), true),
+                    (Some(person()), false),
+                ] {
                     let ending = EndWait {
                         how,
                         kind,
@@ -1396,6 +1406,11 @@ mod members {
             kind: None,
             by_sha256: None,
             drop_report_time: false,
+            by_person: None,
+        };
+        let named = |label: &str, uid| {
+            let label = label.into();
+            Some(v1::PersonAuthor { label, uid })
         };
         assert!(<(Name, u64, EndWait)>::from_wire(end.clone()).is_ok());
         for wrong in [
@@ -1417,6 +1432,23 @@ mod members {
             },
             v1::MemberEndWaitRequest {
                 by_sha256: Some(vec![1; 33]),
+                ..end.clone()
+            },
+            v1::MemberEndWaitRequest {
+                by_sha256: Some(vec![1; 32]),
+                by_person: named("user:a", vec![1; 16]),
+                ..end.clone()
+            },
+            v1::MemberEndWaitRequest {
+                by_person: named("a", vec![1; 16]),
+                ..end.clone()
+            },
+            v1::MemberEndWaitRequest {
+                by_person: named("user:a", vec![1; 15]),
+                ..end.clone()
+            },
+            v1::MemberEndWaitRequest {
+                by_person: named("user:a", vec![0; 16]),
                 ..end.clone()
             },
         ] {
@@ -1481,6 +1513,7 @@ mod members {
             how: 4,
             time: time(0),
             by_sha256: Some(vec![2; 32]),
+            by_person: None,
         };
         assert!(Mark::from_wire(mark.clone()).is_ok());
         for wrong in [

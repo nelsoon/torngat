@@ -2855,16 +2855,16 @@ async fn the_member_operations_cross_the_socket_as_the_handle_gives_them() {
     assert_eq!(r, stored(store, id).await);
     // Members.EndWait, by an administrator, once removed.
     set_state(store, id, MemberState::Removing, MemberState::Removed).await;
-    let by = AdminFingerprint([7; 32]);
+    let by = torngat_members::Author::from(AdminFingerprint([7; 32]));
     let ending = crate::EndWait {
         how: How::Forgotten,
         kind: None,
-        by: Some(by),
+        by: Some(by.clone()),
         drop_report_time: false,
     };
     let (r, mark) = c.member_end_wait(&n("n1"), id, ending).await.unwrap();
     assert_eq!(r, stored(store, id).await);
-    assert_eq!((mark.how, mark.by), (How::Forgotten, Some(by)));
+    assert_eq!((mark.how, mark.by.clone()), (How::Forgotten, Some(by)));
     assert!(mark.time >= before, "{mark:?}");
     let members = torngat_members::read(store).await.unwrap();
     assert_eq!(members.cleared(id).unwrap(), Some(&mark));
@@ -3052,7 +3052,7 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     let ending = || crate::EndWait {
         how: How::Forced,
         kind: Some(MemberKind::NonVoting),
-        by: Some(AdminFingerprint([3; 32])),
+        by: Some(AdminFingerprint([3; 32]).into()),
         drop_report_time: true,
     };
     check(

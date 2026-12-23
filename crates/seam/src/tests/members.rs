@@ -534,11 +534,11 @@ async fn the_wait_is_ended_through_the_operation_with_the_mark_s_by() {
     let (_dir, store, seam) = env().await;
     standby(&store, "n1", "tpm").await;
     let id = record(&store, "n1", MemberKind::NonVoting, MemberState::Removing).await;
-    let by = AdminFingerprint([7; 32]);
+    let by = torngat_members::Author::from(AdminFingerprint([7; 32]));
     let ending = EndWait {
         how: How::Forgotten,
         kind: None,
-        by: Some(by),
+        by: Some(by.clone()),
         drop_report_time: false,
     };
     let r = seam.member_end_wait(&n("n1"), id, ending.clone()).await;
@@ -562,7 +562,7 @@ async fn the_wait_is_ended_through_the_operation_with_the_mark_s_by() {
     .unwrap();
     let (record, mark) = seam.member_end_wait(&n("n1"), id, ending).await.unwrap();
     assert_eq!(record.state, MemberState::Removed);
-    assert_eq!((mark.how, mark.by), (How::Forgotten, Some(by)));
+    assert_eq!((mark.how, mark.by.clone()), (How::Forgotten, Some(by)));
     let members = torngat_members::read(&store).await.unwrap();
     assert_eq!(members.cleared(id).unwrap(), Some(&mark));
     store.shutdown().await.unwrap();
@@ -841,11 +841,11 @@ async fn a_serving_program_names_the_administrator_of_a_forced_end() {
     )
     .await
     .unwrap();
-    let anyone = AdminFingerprint([0x5a; 32]);
+    let anyone = torngat_members::Author::from(AdminFingerprint([0x5a; 32]));
     let ending = EndWait {
         how: How::Forced,
         kind: Some(MemberKind::NonVoting),
-        by: Some(anyone),
+        by: Some(anyone.clone()),
         drop_report_time: false,
     };
     let (_, mark) = seam.member_end_wait(&n("n1"), id, ending).await.unwrap();

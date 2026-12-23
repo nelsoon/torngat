@@ -60,6 +60,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admit;
+mod author;
 pub mod cleared;
 pub mod leader;
 pub mod level;
@@ -67,6 +68,7 @@ pub mod peerkeys;
 pub mod recovery;
 pub mod removal;
 
+pub use author::{Author, Person};
 pub use peerkeys::{pin, pin_key, pins_prefix};
 
 use std::collections::BTreeSet;
@@ -865,17 +867,6 @@ impl Members {
     fn highest(&self) -> Option<NodeId> {
         self.records.last().map(|(id, _, _)| *id)
     }
-}
-
-/// The administrator's key a stored `by` names, in the API's form
-/// (`torngatk1-sha256:<64 lowercase hex>`, [`torngat_pki::admin::AdminFingerprint`], #141):
-/// `None` without one; an error for anything else, an empty text included.
-fn admin_fingerprint(
-    by: Option<String>,
-) -> Result<Option<torngat_pki::admin::AdminFingerprint>, FormatError> {
-    by.map(|b| torngat_pki::admin::AdminFingerprint::parse(&b))
-        .transpose()
-        .map_err(|_| FormatError)
 }
 
 /// What a [`MemberError::BadForm`] is about: one of a fixed set, so that the error crosses the
