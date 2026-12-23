@@ -12,9 +12,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use torngat_api::tenancy::{State, StateKey};
 use torngat_apiserver::{router, testing};
-use torngat_store::{
-    Condition, Key, Operation, Precondition, Prefix, Store, StoreError, Transaction,
-};
+use torngat_store::{Key, Precondition, Prefix, Store, StoreError};
 use tower::ServiceExt;
 
 const ACME: &str = "/v1/orgs/acme/identityProviders";
@@ -651,18 +649,11 @@ async fn a_write_decided_before_a_provider_changed_is_not_made() {
             _ => e.call("DELETE", CORP, None).await,
         };
         assert_eq!(done.0, 200, "{step}: {}", done.2);
-        let decided = Transaction::new(
-            vec![Condition::Revision {
-                key: state.clone(),
-                revision: read.revision,
-            }],
-            vec![Operation::Put {
-                key: Key::new("compute", ["orgs", "acme", "x"]).unwrap(),
-                value: vec![],
-            }],
-        );
-        let refused = e.store.transact(decided).await;
-        let failed = matches!(refused, Err(StoreError::ConditionFailed { .. }));
+        // Any write on this condition: the state key's own, as it was.
+        let as_read = Precondition::Revision(read.revision);
+        let decided = e.store.put(state.clone(), read.value.clone(), as_read);
+        let refused = decided.await;
+        let failed = matches!(refused, Err(StoreError::PreconditionFailed { .. }));
         assert!(failed, "{step}: {refused:?}");
         let now = e.store.get(&state).await.unwrap().unwrap();
         assert_eq!(now.value, read.value, "{step}");
