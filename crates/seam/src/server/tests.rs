@@ -2115,6 +2115,70 @@ async fn the_operations_of_s2_2_cross_the_socket_as_the_handle_gives_them() {
     s.stop().await;
 }
 
+/// `Project.End` across the socket gives what the handle gives (a project not there, one that is
+/// none, one ended), and is one at a time on the server: a second, of another project, asked while
+/// one runs is answered `conflict` and writes nothing, also once the first one's caller went away;
+/// the first runs to its end (#555 R3-3c).
+#[tokio::test(flavor = "multi_thread")]
+async fn one_project_ends_at_a_time_and_to_its_end() {
+    use torngat_api::tenancy::{State, StateKey};
+    let s = serve(With::default()).await;
+    let c = s.client().await;
+    let h = Seam::serving(s.store.clone(), Some(n("n1")));
+    let project = |project: &str| torngat_api::Scope::Project {
+        org: n("o"),
+        project: n(project),
+    };
+    let uid = uuid::Uuid::now_v7();
+    for scope in [project("p"), torngat_api::Scope::Platform] {
+        alike(
+            None,
+            c.end_project(&scope, uid, 1),
+            h.end_project(&scope, uid, 1),
+        )
+        .await;
+    }
+    let state_at = |p: &str| key(&format!("tenancy/state/orgs/o/projects/{p}"));
+    let state = State::Deleting(time::OffsetDateTime::now_utc());
+    let value = StateKey { uid, state }.encode().unwrap();
+    let mark = async |p: &str| {
+        let put = s
+            .store
+            .put(state_at(p), value.clone(), Precondition::Absent);
+        put.await.unwrap()
+    };
+    let (first, second) = (mark("p").await, mark("q").await);
+    let (reached, release) = s.store.pause_next_get(key(&format!("keys/projects/{uid}")));
+    let call = tokio::spawn({
+        let (c, scope) = (c.clone(), project("p"));
+        async move { c.end_project(&scope, uid, first).await }
+    });
+    reached.await.unwrap();
+    let busy = format!("Err(Conflict({:?}))", crate::operations::PROJECT_END_BUSY);
+    let r = c.end_project(&project("q"), uid, second).await;
+    assert_eq!(format!("{r:?}"), busy);
+    cut_all(&s.conns);
+    let lost = call.await.unwrap();
+    assert!(
+        matches!(lost, Err(OpError::Store(StoreError::Unavailable))),
+        "{lost:?}"
+    );
+    let again = async || match c.end_project(&project("q"), uid, second).await {
+        Err(OpError::Conflict(why)) => Ok(why),
+        r => r.map(|()| "ended".to_owned()),
+    };
+    assert_eq!(
+        once_reconnected(again).await,
+        crate::operations::PROJECT_END_BUSY
+    );
+    assert!(s.store.get(&state_at("q")).await.unwrap().is_some());
+    release.send(()).unwrap();
+    eventually(async || s.store.get(&state_at("p")).await.unwrap().is_none()).await;
+    eventually(async || c.end_project(&project("q"), uid, second).await.is_ok()).await;
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+}
+
 /// Spec E2 and Q413 a: a join whose answer is lost (the connection cut while it runs) is an
 /// unknown outcome to its caller, never a refusal; the operation runs to its end all the same,
 /// and the node's next call, `Join.Resume`, is answered.

@@ -113,6 +113,7 @@ pub const SERVING_CALLS: &[&[&str]] = &[
         "MembersEndWait",
         "AdminKeysReplace",
         "LevelHold",
+        "ProjectEnd",
     ],
     &[
         "/torngat.seam.v1.Relay/ProveBoot",
@@ -381,6 +382,8 @@ pub struct Server {
     running: Arc<Semaphore>,
     /// `Backup.Make`'s place: one at a time ([`crate::bounds::BACKUPS`]).
     backups: Arc<Semaphore>,
+    /// `Project.End`'s place: one at a time ([`crate::bounds::PROJECT_ENDS`]).
+    project_ends: Arc<Semaphore>,
     stopping: tokio::sync::watch::Sender<bool>,
     conns: Conns,
     /// How long calls in flight have to end once the server stops: [`CALL_WITHIN`].
@@ -442,6 +445,7 @@ impl Server {
             readings: Arc::new(Semaphore::new(bounds.full_readings)),
             running: Arc::new(Semaphore::new(bounds.running())),
             backups: Arc::new(Semaphore::new(crate::bounds::BACKUPS)),
+            project_ends: Arc::new(Semaphore::new(crate::bounds::PROJECT_ENDS)),
             stopping: tokio::sync::watch::Sender::new(false),
             conns: Conns::default(),
             grace: CALL_WITHIN,

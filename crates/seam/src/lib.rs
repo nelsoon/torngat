@@ -1190,6 +1190,19 @@ impl Seam {
         }
     }
 
+    /// `Project.End` ([`operations::end_project`]). Across the socket one at a time: a second asked
+    /// meanwhile is [`OpError::Conflict`].
+    pub async fn end_project(&self, scope: &Scope, uid: Uuid, marked: u64) -> Result<(), OpError> {
+        self.may_operate("ProjectEnd")?;
+        match &self.form {
+            Form::Here(h) => {
+                let now = OffsetDateTime::now_utc();
+                operations::end_project(&h.store, scope, uid, marked, now).await
+            }
+            Form::There(c) => c.end_project(scope, uid, marked).await,
+        }
+    }
+
     /// `Node.RenewalToken` ([`operations::set_renewal_token`]): whether it replaced one.
     pub async fn renewal_token(
         &self,

@@ -34,7 +34,7 @@ use crate::codec::BoundedDecoder;
 /// other way, on the serving socket only (#144 S2-6b).
 /// 7: the serving caller's `ReadSet`, several keys and prefixes from one view, within bounds of
 /// rows and bytes, and the failure that says which was passed (#556 R3-5b).
-/// 8: an administrator's end of a wait can name a person (#557 R3-8g3).
+/// 8: `Project.End`, which ends a project and destroys its key in one write (#555 R3-3c).
 pub const SEAM_PROTOCOL: u32 = 8;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
@@ -170,6 +170,7 @@ bounds! {
     ReadBehindLeaderRequest => PREFIXES,
     ReadSetRequest => FRAME,
     VolumeRequest => FRAME,
+    ProjectEndRequest => FRAME,
     RenewalTokenRequest => FRAME,
     NodeRequest => FRAME,
     RenewCertificateRequest => FRAME,

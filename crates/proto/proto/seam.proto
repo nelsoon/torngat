@@ -210,6 +210,10 @@ service Operations {
   rpc MembersEndWait(MemberEndWaitRequest) returns (MemberEndWaitAnswer);
   rpc AdminKeysReplace(AdminKeysReplaceRequest) returns (OpAnswer);
   rpc LevelHold(LevelHoldRequest) returns (LevelAnswer);
+  // `Project.End` (protocol 8, #555 R3-3c): ends a project being deleted and destroys its key, in
+  // one write. One at a time on the server: a second asked meanwhile is answered
+  // `failed { conflict }`.
+  rpc ProjectEnd(ProjectEndRequest) returns (OpAnswer);
 }
 
 // `Node.ProveBoot` (protocol 6, #144 S2-6b), the boot proof's relay: the serving caller only, a
@@ -857,6 +861,15 @@ message VolumeRequest {
   string name = 2;
   // 16 bytes.
   bytes uid = 3;
+}
+
+message ProjectEndRequest {
+  // A project's.
+  Scope scope = 1;
+  // The project's, 16 bytes.
+  bytes uid = 2;
+  // The revision of the project's state key since it says `deleting`. Compared, never stored.
+  uint64 marked = 3;
 }
 
 message NodeRequest {

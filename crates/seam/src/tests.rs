@@ -20,6 +20,7 @@ use uuid::Uuid;
 use super::*;
 
 pub(crate) mod members;
+mod project_end;
 mod scheduling;
 
 /// Where an operation is stored, a format at rest: under its project's names, or the platform. Its
