@@ -6,27 +6,27 @@
 //!
 //! ```
 //! # use axum::{Json, extract::rejection::JsonRejection};
-//! # use torngat_api::{settings::TpmSettings, version::VersionInfo};
-//! async fn known(_: Result<Json<TpmSettings>, JsonRejection>) -> Json<VersionInfo> {
-//!     unimplemented!()
+//! # use torngat_api::settings::TpmSettings;
+//! async fn known(_: Result<Json<TpmSettings>, JsonRejection>) -> Json<TpmSettings> {
+//!     Json(TpmSettings { required: true })
 //! }
 //! torngat_apiserver::routes::shape_of(&known);
 //! ```
 //!
 //! ```compile_fail,E0277
 //! # use axum::{Json, extract::rejection::JsonRejection};
-//! # use torngat_api::{settings::TpmSettings, version::VersionInfo};
+//! # use torngat_api::settings::TpmSettings;
 //! async fn free_answer(_: Result<Json<TpmSettings>, JsonRejection>) -> Json<serde_json::Value> {
-//!     unimplemented!()
+//!     Json(serde_json::json!({}))
 //! }
 //! torngat_apiserver::routes::shape_of(&free_answer);
 //! ```
 //!
 //! ```compile_fail,E0277
 //! # use axum::{Json, extract::rejection::JsonRejection};
-//! # use torngat_api::{settings::TpmSettings, version::VersionInfo};
-//! async fn free_body(_: Result<Json<serde_json::Value>, JsonRejection>) -> Json<VersionInfo> {
-//!     unimplemented!()
+//! # use torngat_api::settings::TpmSettings;
+//! async fn free_body(_: Result<Json<serde_json::Value>, JsonRejection>) -> Json<TpmSettings> {
+//!     Json(TpmSettings { required: true })
 //! }
 //! torngat_apiserver::routes::shape_of(&free_body);
 //! ```
