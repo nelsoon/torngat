@@ -1,0 +1,359 @@
+//! Service accounts: what an account's key can do, and what never makes one account another.
+
+use torngat_api::iam::{AccountOwner, AccountRef, Node, NotApplied, Principal, RoleBinding};
+use torngat_iam::{
+    Account, Catalogue, Custom, CustomOwner, Give, Outcome, Owner, Permission, Provider, Role,
+    User, Who, custom_roles_for, damaged, decide, is_last_administrator, may_give, standing,
+};
+use uuid::Uuid;
+
+use crate::world::{World, active, folder, name, org, principal, project, role, scope, uid};
+
+const READ: Permission = Permission::ComputeInstancesGet;
+const WRITE: Permission = Permission::ComputeInstancesCreate;
+const CORP: u128 = 10;
+
+/// `acme` with the project `dev` in the folder `eng`, and `prod` at the top; `umbrella` with a
+/// project `dev` of its own.
+fn world() -> World {
+    let node = |n, parent: Option<&str>, id| (n, parent.map(name), active(id));
+    let corp = Provider {
+        uid: uid(CORP),
+        disabled: false,
+    };
+    World {
+        nodes: vec![
+            node(org("acme"), None, 1),
+            node(folder("acme", "eng"), None, 2),
+            node(project("acme", "dev"), Some("eng"), 3),
+            node(project("acme", "prod"), None, 4),
+            node(org("umbrella"), None, 5),
+            node(project("umbrella", "dev"), None, 6),
+        ],
+        bindings: Vec::new(),
+        providers: vec![(org("acme"), corp)],
+    }
+}
+
+fn everywhere() -> Vec<Node> {
+    let mut nodes: Vec<_> = world().nodes.into_iter().map(|n| n.0).collect();
+    nodes.push(Node::Platform {});
+    nodes
+}
+
+/// The account `app` of this uid that the platform, an organization or a project owns.
+fn account(owner: &Node, id: u128) -> Account {
+    let object = world().nodes.into_iter().find(|n| n.0 == *owner);
+    Account {
+        owner: match owner.clone() {
+            Node::Platform {} => AccountOwner::Platform {},
+            Node::Organization { org } => AccountOwner::Organization { org },
+            Node::Project { org, project } => AccountOwner::Project { org, project },
+            Node::Folder { .. } => unreachable!(),
+        },
+        owner_uid: object.and_then(|n| n.2).map(|s| s.uid),
+        name: name("app"),
+        uid: uid(id),
+    }
+}
+
+/// A grant's account, as the server writes it.
+fn to(account: &Account) -> Principal {
+    Principal::ServiceAccount(AccountRef {
+        owner: account.owner.clone(),
+        account: account.name.clone(),
+        account_uid: Some(account.uid),
+    })
+}
+
+fn who(account: &Account) -> Who {
+    Who::Account(account.clone())
+}
+
+fn ann() -> Who {
+    Who::User(User {
+        owner: Owner::Organization(uid(1)),
+        provider_uid: uid(CORP),
+        id: "ann".to_owned(),
+        groups: Vec::new(),
+    })
+}
+
+/// The role that holds the most on a node.
+fn most(on: &Node) -> &'static str {
+    match on {
+        Node::Platform {} => "platform.admin",
+        _ => "admin",
+    }
+}
+
+/// S-R7, S-R22: with every account granted the most on every node, each acts where its owner
+/// reaches and nowhere else: the platform's on the platform, an organization's in it, a project's
+/// in that project.
+#[test]
+fn an_account_never_acts_beyond_its_owner() {
+    let acme = [
+        org("acme"),
+        folder("acme", "eng"),
+        project("acme", "dev"),
+        project("acme", "prod"),
+    ];
+    let reach: [(Node, &[Node]); 5] = [
+        (Node::Platform {}, &[Node::Platform {}]),
+        (org("acme"), &acme),
+        (project("acme", "dev"), &acme[2..3]),
+        (project("acme", "prod"), &acme[3..]),
+        (project("umbrella", "dev"), &[project("umbrella", "dev")]),
+    ];
+    let catalogue = Catalogue::predefined();
+    let owners = reach.iter().map(|r| &r.0);
+    let accounts: Vec<_> = owners.zip(50..).map(|(o, id)| account(o, id)).collect();
+    let mut w = world();
+    for on in everywhere() {
+        for a in &accounts {
+            w.grant(100 + w.bindings.len() as u128, &on, most(&on), to(a));
+        }
+    }
+    for (a, (_, reached)) in accounts.iter().zip(reach) {
+        for on in everywhere() {
+            let held = catalogue.role(&role(most(&on))).unwrap();
+            for p in Permission::ALL {
+                let want = reached.contains(&on) && held.permissions.contains(p);
+                assert_eq!(w.allows(&who(a), *p, &on), want, "{a:?}: {p} on {on}");
+            }
+        }
+    }
+}
+
+/// S-R22 (Q677 a): a stored grant that names an account where none of its owner is granted roles
+/// gives nothing, also where the account's own project is below, and is told to the log.
+#[test]
+fn a_misplaced_account_grant_gives_nothing() {
+    let catalogue = Catalogue::predefined();
+    let dev = account(&project("acme", "dev"), 50);
+    let acme = account(&org("acme"), 51);
+    let theirs = project("umbrella", "dev");
+    for (a, on, asked) in [
+        (&dev, org("acme"), project("acme", "dev")),
+        (&dev, folder("acme", "eng"), project("acme", "dev")),
+        (&dev, project("acme", "prod"), project("acme", "prod")),
+        (&dev, theirs.clone(), theirs.clone()),
+        (&acme, theirs.clone(), theirs),
+        (&acme, Node::Platform {}, Node::Platform {}),
+    ] {
+        let mut w = world();
+        w.grant(100, &on, most(&on), to(a));
+        for p in Permission::ALL {
+            assert!(!w.allows(&who(a), *p, &asked), "{p} on {asked}");
+        }
+        let facts = w.facts(&asked);
+        let told = damaged(&catalogue, &facts).map(|(on, _, why)| (on, why));
+        let told: Vec<_> = told.collect();
+        assert_eq!(told, [(&on, NotApplied::MisplacedAccount)]);
+    }
+}
+
+/// S-R7: an account made again under its name has another uid, and none of the first one's roles.
+/// One whose owner was made again has none either, whatever a grant says.
+#[test]
+fn a_grant_to_an_account_made_again_does_not_apply() {
+    let dev = project("acme", "dev");
+    for owner in [org("acme"), dev.clone()] {
+        let (first, again) = (account(&owner, 50), account(&owner, 51));
+        let mut w = world();
+        w.grant(100, &owner, "editor", to(&first));
+        assert!(w.allows(&who(&first), WRITE, &dev));
+        assert!(!w.allows(&who(&again), WRITE, &dev));
+
+        let mut left_over = first.clone();
+        for owner_uid in [None, Some(uid(9))] {
+            left_over.owner_uid = owner_uid;
+            assert!(!w.allows(&who(&left_over), WRITE, &dev), "{owner_uid:?}");
+        }
+        let object = w.nodes.iter_mut().find(|n| n.0 == owner).unwrap();
+        object.2 = active(30);
+        w.grant(101, &owner, "editor", to(&first));
+        assert!(!w.allows(&who(&first), WRITE, &dev));
+    }
+}
+
+/// S-R23: accounts of one name have each their own grants; not even the same uid makes one another.
+/// Nor is an account ever a user or a group whose identifier is the account's name or uid.
+#[test]
+fn a_grant_to_one_account_gives_another_of_its_name_nothing() {
+    let dev = project("acme", "dev");
+    let owners = [Node::Platform {}, org("acme"), dev.clone()];
+    for ids in [[50, 51, 52], [50, 50, 50]] {
+        let accounts = owners.iter().zip(ids).map(|(o, id)| account(o, id));
+        let accounts: Vec<_> = accounts.collect();
+        for granted in &accounts[1..] {
+            let mut w = world();
+            w.grant(100, &dev, "editor", to(granted));
+            for a in &accounts {
+                assert_eq!(w.allows(&who(a), WRITE, &dev), a == granted, "{a:?}");
+            }
+            assert!(!w.allows(&ann(), WRITE, &dev));
+        }
+    }
+    let app = account(&dev, CORP);
+    let mut w = world();
+    for (n, id) in [(100, "app".to_owned()), (102, app.uid.to_string())] {
+        w.grant(n, &dev, "admin", principal(CORP, &id));
+        w.grant(
+            n + 1,
+            &dev,
+            "admin",
+            principal(CORP, &format!("group:{id}")),
+        );
+    }
+    assert!(!w.allows(&who(&app), READ, &dev));
+}
+
+/// Q658 a: a grant to a kind of principal that this version does not know, or whose account is not
+/// as the server writes it, gives nobody anything, is told to the log, and stops no other grant.
+#[test]
+fn a_damaged_account_grant_is_passed_over_alone() {
+    let catalogue = Catalogue::predefined();
+    let (acme, dev) = (org("acme"), project("acme", "dev"));
+    let (app, other) = (account(&acme, 50), account(&acme, 51));
+    let mut w = world();
+    w.grant(100, &acme, "admin", to(&app));
+    w.grant(101, &acme, "editor", to(&other));
+    w.grant(102, &acme, "viewer", principal(CORP, "ann"));
+    let good = serde_json::to_value(&w.bindings[0]).unwrap();
+    let nil = Uuid::nil().to_string();
+    for (at, value) in [
+        ("/kind", Some("workload")),
+        ("/kind", None),
+        ("/owner", None),
+        ("/owner/kind", Some("folder")),
+        ("/owner/org", None),
+        ("/account", None),
+        ("/account", Some("App")),
+        ("/account_uid", None),
+        ("/account_uid", Some(nil.as_str())),
+        ("/until", Some("2027-01-01")),
+    ] {
+        let mut stored = good.clone();
+        let (inside, field) = at.rsplit_once('/').unwrap();
+        let to = stored.pointer_mut(&format!("/spec/principal{inside}"));
+        let to = to.unwrap().as_object_mut().unwrap();
+        match value {
+            Some(v) => to.insert(field.to_owned(), v.into()),
+            None => to.remove(field),
+        };
+        let mut facts = w.facts(&dev);
+        facts.chain[0].bindings[0].binding = serde_json::from_value::<RoleBinding>(stored).ok();
+        let allows = |who: &Who, p| {
+            let got = decide(&catalogue, &facts, who, p, scope(&dev)).unwrap();
+            matches!(got, Outcome::Allow { .. })
+        };
+        assert!(!allows(&who(&app), READ), "{at}: {value:?}");
+        assert!(allows(&who(&other), WRITE), "{at}: {value:?}");
+        assert!(allows(&ann(), READ), "{at}: {value:?}");
+        let told = damaged(&catalogue, &facts).map(|(_, id, why)| (id.to_owned(), why));
+        let told: Vec<_> = told.collect();
+        assert_eq!(told, [(uid(100).to_string(), NotApplied::Unreadable)]);
+    }
+}
+
+/// S-R8: the last grant of `admin` to a person or a group is the last administrator, however many
+/// accounts hold `admin`. What makes nobody an administrator now does not count.
+#[test]
+fn an_account_is_not_the_last_administrator() {
+    let catalogue = Catalogue::predefined();
+    let (acme, dev) = (org("acme"), project("acme", "dev"));
+    let last = |w: &World, on: &Node, id: u128| {
+        let facts = w.facts(on);
+        let on = facts.chain.last().unwrap();
+        is_last_administrator(&catalogue, on, &facts.providers, &uid(id).to_string())
+    };
+    let mut w = world();
+    w.grant(100, &acme, "admin", to(&account(&acme, 50)));
+    assert!(!last(&w, &acme, 100), "nobody administers it");
+    w.grant(101, &acme, "admin", principal(CORP, "ann"));
+    w.grant(102, &acme, "editor", principal(CORP, "bob"));
+    // Of a provider that is gone, on an earlier object, and of a custom role of the name.
+    w.grant(103, &acme, "admin", principal(11, "bob"));
+    w.grant(104, &acme, "admin", principal(CORP, "bob"));
+    w.bindings[4].metadata.node_uid = Some(uid(9));
+    w.grant(105, &acme, "admin", principal(CORP, "bob"));
+    w.bindings[5].spec.role_owner = Some(torngat_api::iam::RoleOwner::Organization);
+    w.bindings[5].spec.role_uid = Some(uid(8));
+    w.grant(106, &dev, "admin", principal(CORP, "bob"));
+    for id in 100..107 {
+        assert_eq!(last(&w, &acme, id), id == 101, "{id}");
+    }
+    assert!(!last(&w, &dev, 106), "a project has no such rule");
+    w.grant(107, &acme, "admin", principal(CORP, "group:board"));
+    assert!(!last(&w, &acme, 101) && !last(&w, &acme, 107));
+    w.bindings.remove(1);
+    assert!(last(&w, &acme, 107), "a group of people counts");
+    w.providers[0].1.disabled = true;
+    assert!(!last(&w, &acme, 107));
+}
+
+/// S-R22: who gives an account a role holds all of it there, a person or an account alike.
+#[test]
+fn a_project_admin_gives_an_account_no_more_than_they_hold() {
+    let catalogue = Catalogue::predefined();
+    let dev = project("acme", "dev");
+    let app = account(&dev, 50);
+    let mut w = world();
+    w.grant(100, &dev, "admin", principal(CORP, "ann"));
+    w.grant(101, &dev, "viewer", to(&app));
+    let give = |who: &Who, r: &str, on: &Node| {
+        may_give(&catalogue, &w.facts(on), who, &role(r), scope(on)).unwrap()
+    };
+    let refused = |g| matches!(g, Give::NotHeld(Some(_)));
+    for r in ["viewer", "editor", "admin"] {
+        assert_eq!(give(&ann(), r, &dev), Give::Yes, "{r}");
+        for elsewhere in [org("acme"), project("acme", "prod")] {
+            assert!(refused(give(&ann(), r, &elsewhere)), "{r}");
+        }
+    }
+    assert_eq!(give(&who(&app), "viewer", &dev), Give::Yes);
+    assert!(refused(give(&who(&app), "editor", &dev)));
+}
+
+/// A refusal is the same for each account of a name, for a person and whatever is granted, and
+/// names custom roles to a person of the organization only.
+#[test]
+fn a_refusal_tells_an_account_nothing_of_another() {
+    let maker = Role {
+        name: role("maker"),
+        title: String::new(),
+        description: String::new(),
+        permissions: [WRITE].into(),
+        custom: Some(Custom {
+            owner: CustomOwner::Organization(name("acme")),
+            uid: uid(70),
+            inactive: Default::default(),
+        }),
+    };
+    let catalogue = Catalogue::predefined().with([maker]).unwrap();
+    let dev = project("acme", "dev");
+    let mut w = world();
+    let refusal = w.ask(&ann(), WRITE, &dev);
+    assert!(matches!(refusal, Ok(Outcome::Deny { .. })));
+    w.grant(100, &dev, "admin", to(&account(&dev, 60)));
+    let facts = w.facts(&dev);
+    let named = |who: &Who| custom_roles_for(&catalogue, &facts, who, WRITE, scope(&dev));
+    assert_eq!(named(&ann()), [role("maker")]);
+    for owner in [Node::Platform {}, org("acme"), dev.clone(), org("umbrella")] {
+        let app = who(&account(&owner, 50));
+        assert_eq!(w.ask(&app, WRITE, &dev), refusal, "{owner}");
+        assert_eq!(named(&app), [], "{owner}");
+    }
+}
+
+/// An account has no provider: its grant stands whatever the organization's are.
+#[test]
+fn an_account_s_grant_needs_no_provider() {
+    let acme = org("acme");
+    let mut w = world();
+    w.grant(100, &acme, "viewer", to(&account(&acme, 50)));
+    let on = &w.facts(&acme).chain[0];
+    let why = standing(&Catalogue::predefined(), on, &[], &on.bindings[0]);
+    assert_eq!(why, None);
+}

@@ -59,13 +59,21 @@ fn missing() -> ApiError {
 
 /// Refuses a change of the keys unless `keys` (the list read for its compare-and-swap) still holds
 /// the key the request was made with: one removed after the request was let in changes nothing.
-/// The key itself, never its name: another key may have taken that since.
-fn still_held(keys: &AdminKeys, by: &Principal) -> Result<(), ApiError> {
-    if keys.holds(&by.fingerprint()) {
-        Ok(())
-    } else {
-        Err(ApiError::Unauthenticated)
-    }
+/// The key itself, never its name: another key may have taken that since. The answer is that key.
+fn still_held(keys: &AdminKeys, by: &Principal) -> Result<AdminFingerprint, ApiError> {
+    let held = by.admin_key().map(|(_, key)| key);
+    held.filter(|key| keys.holds(key))
+        .ok_or(ApiError::Unauthenticated)
+}
+
+/// The administrator key `by` proved, its name and itself, for a change whose record keeps them as
+/// its author. Anyone else is refused: the record has no place for them, and none is made up.
+pub(crate) fn author(by: &Principal) -> Result<(&Name, AdminFingerprint), ApiError> {
+    by.admin_key().ok_or_else(|| {
+        ApiError::FailedPrecondition(
+            "this change records the administrator key that asks for it: ask with one".into(),
+        )
+    })
 }
 
 /// The name `keys` hold `fingerprint` under.
@@ -226,7 +234,7 @@ pub async fn add_key(
     let fingerprint =
         AdminFingerprint::parse(&req.fingerprint).map_err(ApiError::InvalidArgument)?;
     let (keys, revision) = read(&st.seam).await?;
-    still_held(&keys, &by)?;
+    let by = still_held(&keys, &by)?;
     if keys.keys().iter().any(|k| k.name == req.name) {
         return Err(ApiError::AlreadyExists(format!(
             "platform/adminKeys/{}",
@@ -246,7 +254,7 @@ pub async fn add_key(
     tracing::info!(
         name = %req.name,
         %fingerprint,
-        by = %by.fingerprint(),
+        %by,
         "administrator key added"
     );
     Ok(list(&keys))
@@ -268,7 +276,7 @@ pub async fn remove_key(
         .map(|f| AdminFingerprint::parse(&f).map_err(ApiError::InvalidArgument))
         .transpose()?;
     let (keys, revision) = read(&st.seam).await?;
-    still_held(&keys, &by)?;
+    let by = still_held(&keys, &by)?;
     let removed = keys
         .keys()
         .iter()
@@ -282,7 +290,7 @@ pub async fn remove_key(
             "the key named {n} is not {e}: it changed since it was read"
         )));
     }
-    if by.fingerprint() == removed {
+    if by == removed {
         return Err(ApiError::FailedPrecondition(format!(
             "{n} is the key this request was made with: remove it with another key"
         )));
@@ -295,7 +303,7 @@ pub async fn remove_key(
     tracing::info!(
         name = %n,
         fingerprint = %removed,
-        by = %by.fingerprint(),
+        %by,
         "administrator key removed"
     );
     Ok(list(&keys))
@@ -463,6 +471,27 @@ mod tests {
             .shutdown()
             .await
             .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// S-R23: a service account, even one named as an administrator key is, with a key of that name
+    /// too, changes no keys and is the author of no record that keeps an administrator's.
+    #[test]
+    fn a_service_account_is_no_administrator_key() {
+        let keys = AdminKeys::new(vec![key("test", 9), key("spare", 3)])
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let app = Principal::ServiceAccount {
+            account: torngat_iam::Account {
+                owner: torngat_api::iam::AccountOwner::Platform {},
+                owner_uid: None,
+                name: name("test"),
+                uid: uuid::Uuid::from_u128(1),
+            },
+            key: name("test"),
+        };
+        let held = still_held(&keys, &app);
+        assert!(matches!(held, Err(ApiError::Unauthenticated)), "{held:?}");
+        let by = author(&app);
+        assert!(matches!(by, Err(ApiError::FailedPrecondition(_))), "{by:?}");
     }
 
     /// A key is its fingerprint, never its name: when the caller's key was removed after its request

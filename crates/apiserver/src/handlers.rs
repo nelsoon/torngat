@@ -20,6 +20,7 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
+use crate::admin_keys::author;
 use crate::creates::{NotMade, RequestId, create_in};
 use crate::crud::{CAS_RETRIES, Input, Kind, Update, new_object, retry_wait};
 use crate::revision::{check_etag, etag};
@@ -732,6 +733,7 @@ pub async fn update_node(
     b: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
+    let (by_name, by) = author(&by)?;
     let mut upd = node_update(body(b)?)?;
     // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
     // strict reader): it is read here, once, and the spec checked and stored has no target.
@@ -832,7 +834,7 @@ pub async fn update_node(
         let joining = old.status.phase == NodePhase::Joining;
         if had != new.roles.contains(&Role::Compute) && !(had && joining) {
             let mut change = compute_change(&st, &old.metadata.name, had).await?;
-            change.by = Some(by.name().clone());
+            change.by = Some(by_name.clone());
             if let Ok(mut c) = compute.lock() {
                 *c = Some(change);
             }
@@ -875,27 +877,27 @@ pub async fn update_node(
     if let Some((old, new)) = change {
         let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
         tracing::info!(node = %n, old = %text(old), new = %text(new),
-            by_name = %by.name(), "host target changed");
+            %by_name, "host target changed");
     }
     let before = before.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some(before) = &before
         && before.roles != node.spec.roles
     {
         let names = |s: &NodeSpec| s.roles.iter().map(|r| r.name()).collect::<Vec<_>>();
-        tracing::info!(node = %n, old = ?names(before), new = ?names(&node.spec), by_name = %by.name(), "roles changed");
+        tracing::info!(node = %n, old = ?names(before), new = ?names(&node.spec), %by_name, "roles changed");
     }
     if let Some((node_placement, compute)) =
         placed.into_inner().unwrap_or_else(PoisonError::into_inner)
     {
         tracing::info!(node = %n, placement = node_placement.name(),
-            compute = compute.map(Placement::name), by = %by.fingerprint(),
-            by_name = %by.name(), "placement changed");
+            compute = compute.map(Placement::name), %by,
+            %by_name, "placement changed");
     }
     // The member record follows the roles written (and any written since).
     let undo = before.map(|before| crate::members::Undo {
         before,
         generation: node.metadata.generation,
-        by: by.name().clone(),
+        by: by_name.clone(),
     });
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     with_server_status(&st, &mut node, &members, &mut None).await?;

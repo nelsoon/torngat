@@ -51,6 +51,7 @@ use torngat_members::removal::Removal;
 use torngat_members::{MemberError, Members, removal};
 use torngat_seam::{EndWait, OpError};
 
+use crate::admin_keys::author;
 use crate::handlers::{body, name, node_key, query};
 use crate::members::{logged, member_err, nodes};
 use crate::{ApiError, AppState};
@@ -222,10 +223,10 @@ async fn force_compute(
     let wait = i64::try_from(wait_seconds)
         .map(Duration::seconds)
         .map_err(|_| ApiError::InvalidArgument("`wait_seconds` is out of range".into()))?;
-    let admin = Some(by.fingerprint());
+    let (by_name, by) = author(&by)?;
     let (r, applied) = compute_step(st, n, |l| {
         (l.number == number && !l.is_over() && l.force_started.is_none())
-            .then(|| l.with_force(now, admin, wait))
+            .then(|| l.with_force(now, Some(by), wait))
             .flatten()
     })
     .await?;
@@ -234,7 +235,7 @@ async fn force_compute(
         other => return Err(not_applied(n, number, other.as_ref(), "changed")),
     };
     let at = r.force_at.map(|t| t.to_string()).unwrap_or_default();
-    tracing::info!(node = %n, number, by = %by.fingerprint(), by_name = %by.name(), wait_seconds,
+    tracing::info!(node = %n, number, %by, %by_name, wait_seconds,
         force_at = %at,
         "a force of the removal of compute was asked: it starts once due, unless withdrawn");
     shown(st, n, &r, now).await
@@ -259,6 +260,7 @@ async fn withdraw_force(
     if st.seam.get(&node_key(&n)?).await?.is_none() {
         return Err(ApiError::NotFound(format!("platform/nodes/{n}")));
     }
+    let (by_name, by) = author(&by)?;
     let number = req.number;
     let (r, applied) = compute_step(st, &n, |l| {
         (l.number == number && l.force_waits()).then(|| l.without_force())
@@ -268,7 +270,7 @@ async fn withdraw_force(
         Some(r) if applied && r.number == number && r.forced.is_none() => r,
         other => return Err(not_applied(&n, number, other.as_ref(), "withdrawn")),
     };
-    tracing::info!(node = %n, number, by = %by.fingerprint(), by_name = %by.name(),
+    tracing::info!(node = %n, number, %by, %by_name,
         "the force of a removal of compute was withdrawn: a normal removal again");
     shown(st, &n, &r, OffsetDateTime::now_utc()).await
 }
@@ -426,10 +428,11 @@ async fn end(
     by: Principal,
     drop_report_time: bool,
 ) -> Result<Json<RoleRemoval>, ApiError> {
+    let (by_name, by) = author(&by)?;
     let ending = EndWait {
         how,
         kind,
-        by: Some(by.fingerprint()),
+        by: Some(by),
         drop_report_time,
     };
     let (record, mark) = st
@@ -440,8 +443,8 @@ async fn end(
             OpError::Member(e) => ended_err(n, e),
             e => e.into(),
         })?;
-    tracing::info!(node = %n, member = id, how = how.token(), by = %by.fingerprint(),
-        by_name = %by.name(), drop_report_time,
+    tracing::info!(node = %n, member = id, how = how.token(), %by,
+        %by_name, drop_report_time,
         "the wait for a removed member was ended by an administrator: nothing was erased on its node");
     removal::ended(id, &record, &mark, None)
         .map(Json)

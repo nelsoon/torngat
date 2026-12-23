@@ -3,8 +3,8 @@
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::iam::{
-    Node, NotApplied, Origin, Principal, PrincipalKind, RoleBinding, RoleBindingMeta,
-    RoleBindingSpec, RoleName,
+    Identity, Node, NotApplied, Origin, Principal, RoleBinding, RoleBindingMeta, RoleBindingSpec,
+    RoleName,
 };
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
@@ -67,16 +67,15 @@ pub fn active(id: u128) -> Option<StateKey> {
 
 /// A user, or a group (`group:<id>`), of the provider of this uid.
 pub fn principal(provider: u128, who: &str) -> Principal {
-    let (kind, id) = match who.strip_prefix("group:") {
-        Some(group) => (PrincipalKind::Group, group),
-        None => (PrincipalKind::User, who),
+    let (kind, id): (fn(Identity) -> Principal, _) = match who.strip_prefix("group:") {
+        Some(group) => (Principal::Group, group),
+        None => (Principal::User, who),
     };
-    Principal {
-        kind,
+    kind(Identity {
         provider: name("corp"),
         provider_uid: Some(uid(provider)),
         id: id.to_owned(),
-    }
+    })
 }
 
 /// A binding as it is read back.
@@ -91,6 +90,13 @@ pub type Damage = fn(&mut StoredBinding);
 
 fn of(stored: &mut StoredBinding) -> &mut RoleBinding {
     stored.binding.as_mut().unwrap()
+}
+
+fn identity(stored: &mut StoredBinding) -> &mut Identity {
+    match &mut of(stored).spec.principal {
+        Principal::User(who) | Principal::Group(who) => who,
+        Principal::ServiceAccount(_) => unreachable!(),
+    }
 }
 
 /// What can be wrong with a stored binding, on any node, and what is said of it.
@@ -125,15 +131,12 @@ pub const DAMAGES: [(Damage, NotApplied); 11] = [
         },
         NotApplied::Unreadable,
     ),
+    (|s| identity(s).provider_uid = None, NotApplied::Unreadable),
     (
-        |s| of(s).spec.principal.provider_uid = None,
+        |s| identity(s).provider_uid = Some(uid(0)),
         NotApplied::Unreadable,
     ),
-    (
-        |s| of(s).spec.principal.provider_uid = Some(uid(0)),
-        NotApplied::Unreadable,
-    ),
-    (|s| of(s).spec.principal.id.clear(), NotApplied::Unreadable),
+    (|s| identity(s).id.clear(), NotApplied::Unreadable),
     (
         |s| {
             s.id = uid(0).to_string();
