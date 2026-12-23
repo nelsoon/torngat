@@ -701,6 +701,22 @@ async fn applied(s: &Store, r: u64) {
         .unwrap();
 }
 
+/// A read index of the leader `s` past `revision`, once an entry after it is committed: also one
+/// that is not applied, or whose write already answered `Unavailable` (on a loaded disk it may give
+/// up before it is committed, and a read made then is right to answer the old value, #139). `s` has
+/// the store's bounds.
+async fn committed_past(s: &Store, revision: u64) -> torngat_store::ReadIndex {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let index = s.read_index().await.unwrap();
+        if index.index() > revision {
+            return index;
+        }
+        assert!(Instant::now() < deadline, "the write was never committed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Whether `text` uses the identifier `ident` as a whole word: not as part of a longer one such
 /// as `my_local_get` or `local_get_all`.
 fn uses(text: &str, ident: &str) -> bool {
@@ -1576,9 +1592,8 @@ async fn a_write_on_a_stalled_disk_is_unavailable_in_time_and_commits_later() {
         .await
         .unwrap();
 
-    // Long enough that the read after the write still meets the stall under load.
-    let stall = Duration::from_secs(3);
-    s.stall_apply_until(tokio::time::Instant::now() + stall)
+    // Long enough that the read after the write is committed still meets the stall under load.
+    s.stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(8))
         .unwrap();
     let started = Instant::now();
     let r = s.put(key("d"), b"2".to_vec(), Precondition::None).await;
@@ -1588,11 +1603,12 @@ async fn a_write_on_a_stalled_disk_is_unavailable_in_time_and_commits_later() {
         took >= bound && took < bound + Duration::from_secs(1),
         "{took:?}"
     );
+    let written = committed_past(&base, before).await.index();
     let r = s.get(&key("d")).await;
     assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
 
     // The disk comes back: the write that answered `Unavailable` was committed after all.
-    tokio::time::sleep(stall).await;
+    applied(&base, written).await;
     let v = base.get(&key("d")).await.unwrap().unwrap();
     assert_eq!(v.value, b"2");
     assert!(v.revision > before);
@@ -1628,15 +1644,7 @@ async fn a_read_index_is_ready_at_its_index_and_not_one_before() {
         let s = s.clone();
         tokio::spawn(async move { s.put(key("n"), b"2".to_vec(), Precondition::None).await })
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let index = loop {
-        let index = s.read_index().await.unwrap();
-        if index.index() > applied {
-            break index;
-        }
-        assert!(Instant::now() < deadline, "the write was never committed");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let index = committed_past(&s, applied).await;
     assert_eq!(index.index(), applied + 1);
     assert_eq!(s.progress().1, applied);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
@@ -2193,17 +2201,7 @@ async fn callers_of_a_cached_value_share_a_failed_read() {
         .put(key("setting"), b"two".to_vec(), Precondition::None)
         .await;
     assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
-    // On a loaded disk the write may give up before it is committed (#139): a read made then is
-    // right to answer "one".
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let two = loop {
-        let index = base.read_index().await.unwrap().index();
-        if index > one {
-            break index;
-        }
-        assert!(Instant::now() < deadline, "the write was never committed");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let two = committed_past(&base, one).await.index();
     let started = Instant::now();
     let calls: Vec<_> = (0..50)
         .map(|_| {
