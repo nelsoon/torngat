@@ -13,10 +13,7 @@
 
 pub mod admin;
 pub mod compute;
-pub mod constraints;
-pub mod custom_limit;
-pub mod deny;
-pub mod freeze;
+pub mod error;
 pub mod guest;
 pub mod iam;
 pub mod identity;

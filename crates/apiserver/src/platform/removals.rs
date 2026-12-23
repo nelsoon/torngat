@@ -24,20 +24,17 @@
 //!   over, of every node, or with `?state=ended` those that ended, records whose node record is
 //!   gone included. Display only: it decides nothing.
 //!
-//! Both custom methods share their path with another (`{node}:renewalToken`, `{node}:renew`):
-//! [`post_node`] and [`post_member`] pick the method by its suffix first, then read the body of
-//! that method, so that an earlier server answers the new methods `404`.
+//! The custom methods share their path with another (`{node}:renewalToken`, `{node}:renew`): the
+//! table picks the handler by its suffix before a body is read ([`crate::routes`]).
 
 use std::collections::BTreeMap;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{FromRequest, Path, Query, Request, State};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Query, State};
 use axum::{Extension, Json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use time::OffsetDateTime;
-use torngat_api::join::CreateRenewalTokenRequest;
-use torngat_api::{Name, Scope};
+use torngat_api::Name;
 
 use time::Duration;
 use torngat_api::compute::Instance;
@@ -56,7 +53,7 @@ use super::members::{logged, member_err, nodes};
 use super::node_records::NodeRecords;
 use crate::auth::Authorized;
 use crate::handlers::{body, name, node_key, query};
-use crate::merge::Only;
+use crate::routes::Target;
 use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:forceRemoveRole`.
@@ -66,80 +63,17 @@ pub(crate) const FORGET: &str = ":forget";
 /// The custom method on a node: `{node}:withdrawForce`.
 pub(crate) const WITHDRAW: &str = ":withdrawForce";
 
-/// `POST /v1/platform/nodes/{node}`: `{node}:forceRemoveRole` ([`force_remove_role`]), else the
-/// renewal token's method (`super::renewal_tokens::post_node`).
-pub(crate) async fn post_node(
-    State(st): State<AppState>,
-    Path(path): Path<String>,
-    Extension(by): Extension<Authorized>,
-    req: Request,
-) -> Response {
-    if let Some(node) = path.strip_suffix(WITHDRAW) {
-        let b = Json::<WithdrawForce>::from_request(req, &st).await;
-        return withdraw_force(&st, node, by, b).await.into_response();
-    }
-    match path.strip_suffix(FORCE) {
-        Some(node) => {
-            let b = Json::<ForceRemoveRole>::from_request(req, &st).await;
-            force_remove_role(&st, node, by, b).await.into_response()
-        }
-        None => {
-            let b = Json::<Only<CreateRenewalTokenRequest>>::from_request(req, &st).await;
-            super::renewal_tokens::post_node(State(st), Path(path), &by, b)
-                .await
-                .into_response()
-        }
-    }
-}
-
-/// `POST /v1/platform/members/{node}`: `{node}:forget` ([`forget`]), else the renewal's method
-/// (`super::members::renew`).
-pub(crate) async fn post_member(
-    State(st): State<AppState>,
-    Path(path): Path<String>,
-    Extension(by): Extension<Authorized>,
-    req: Request,
-) -> Response {
-    match path.strip_suffix(FORGET) {
-        Some(node) => {
-            let b = Json::<ForgetMember>::from_request(req, &st).await;
-            forget(&st, node, &by, b).await.into_response()
-        }
-        None => super::members::renew(State(st), Path(path), &by)
-            .await
-            .into_response(),
-    }
-}
-
-/// Who asked, as the log calls them, and as the record of what they ask keeps them.
-type Asked = (String, Author);
-
-/// Who `by` is: an administrator key by its fingerprint, a person by what they are called and the
-/// uid of their provider ([`Principal::author`]). `403` for a service account, the author of no
-/// record.
-fn asked(by: &Principal) -> Result<Asked, ApiError> {
-    let author = match by {
-        Principal::User(person) => Author::person(by.name().to_string(), person.provider_uid)
-            .map_err(|_| ApiError::Internal("a caller that no record can name".into()))?,
-        Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => {
-            admin_keys::author(by)?.1.into()
-        }
-    };
-    Ok((by.name().to_string(), author))
-}
-
 /// `POST /v1/platform/nodes/{node}:forceRemoveRole` (body [`ForceRemoveRole`]): for a member role,
 /// ends the wait for member `member` of the node, as forced ([`end`]). `404` for a node that does
 /// not exist (`forget` is the command for a record whose node record is gone). For `compute`,
 /// asks the force of removal `number` with its wait ([`force_compute`]).
-async fn force_remove_role(
-    st: &AppState,
-    node: &str,
-    authorized: Authorized,
+pub(crate) async fn force_remove_role(
+    State(st): State<AppState>,
+    Extension(Target(node)): Extension<Target>,
+    Extension(by): Extension<Principal>,
     b: Result<Json<ForceRemoveRole>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let by = asked(authorized.principal())?;
-    let n = name("node", node)?;
+    let n = name("node", &node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     if st.seam.get(&node_key(&n)?).await?.is_none() {
@@ -147,18 +81,20 @@ async fn force_remove_role(
     }
     match (req.role.member_kind(), req.member) {
         (Some(kind), Some(id)) => {
-            let ending = EndWait {
-                how: How::Forced,
-                kind: Some(kind),
-                by: Some(by.1),
-                drop_report_time: req.drop_report_time,
-            };
-            end(st, &authorized, &n, id, ending).await
+            end(
+                &st,
+                &n,
+                id,
+                How::Forced,
+                Some(kind),
+                by,
+                req.drop_report_time,
+            )
+            .await
         }
         _ => {
             let wait = req.wait_seconds.unwrap_or(FORCE_WAIT_DEFAULT_SECONDS);
-            let number = req.number.unwrap_or_default();
-            force_compute(st, &n, number, wait, &authorized, by).await
+            force_compute(&st, &n, req.number.unwrap_or_default(), wait, by).await
         }
     }
 }
@@ -264,24 +200,23 @@ async fn force_compute(
 /// Q239 c): clears the force of removal `number` of `compute` while it waits, in one
 /// compare-and-swap of the removal record; the removal is a normal one again, and the role can be
 /// given back. Refused for a node that does not exist (`404`), a removal that is not that one or
-/// not open, one with no force, and one whose force has started. Logged at info with who
-/// asked, by label, and the fingerprint of an administrator key: the record keeps no trace of it, so
-/// a service account may withdraw a force, unlike the acts whose author a record names. The answer
-/// is the removal as now written.
-async fn withdraw_force(
-    st: &AppState,
-    node: &str,
-    authorized: Authorized,
+/// not open, one with no force, and one whose force has started. Logged at info with the
+/// administrator's fingerprint (the record keeps no trace of it). The answer is the removal as now
+/// written.
+pub(crate) async fn withdraw_force(
+    State(st): State<AppState>,
+    Extension(Target(node)): Extension<Target>,
+    Extension(by): Extension<Principal>,
     b: Result<Json<WithdrawForce>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let n = name("node", node)?;
+    let n = name("node", &node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     if st.seam.get(&node_key(&n)?).await?.is_none() {
         return Err(ApiError::NotFound(format!("platform/nodes/{n}")));
     }
-    let (number, by) = (req.number, authorized.principal());
-    let (r, applied) = compute_step(&authorized, &n, |l| {
+    let number = req.number;
+    let (r, applied) = compute_step(&st, &n, |l| {
         (l.number == number && l.force_waits()).then(|| l.without_force())
     })
     .await?;
@@ -292,7 +227,7 @@ async fn withdraw_force(
     let by_key = by.admin_key().map(|(_, key)| tracing::field::display(key));
     tracing::info!(node = %n, number, by = by_key, by_name = %by.author(),
         "the force of a removal of compute was withdrawn: a normal removal again");
-    shown(st, &n, &r, OffsetDateTime::now_utc()).await
+    shown(&st, &n, &r, OffsetDateTime::now_utc()).await
 }
 
 /// Compute removal `r` of node `n` as the API shows it, with the node named, the number its node
@@ -413,23 +348,25 @@ fn unreadable(key: &torngat_store::Key) -> RoleRemoval {
 /// `member` of the node, as forgotten ([`end`]). Also for a record whose node record is gone (a
 /// node deleted under an earlier release, before a removal had to be over first): nothing else
 /// ends such a wait.
-async fn forget(
-    st: &AppState,
-    node: &str,
-    by: &Authorized,
+pub(crate) async fn forget(
+    State(st): State<AppState>,
+    Extension(Target(node)): Extension<Target>,
+    Extension(by): Extension<Principal>,
     b: Result<Json<ForgetMember>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let (_, key) = admin_keys::author(by.principal())?;
-    let n = name("node", node)?;
+    let n = name("node", &node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
-    let ending = EndWait {
-        how: How::Forgotten,
-        kind: None,
-        by: Some(key.into()),
-        drop_report_time: req.drop_report_time,
-    };
-    end(st, by, &n, req.member, ending).await
+    end(
+        &st,
+        &n,
+        req.member,
+        How::Forgotten,
+        None,
+        by,
+        req.drop_report_time,
+    )
+    .await
 }
 
 /// Ends the wait for member `id` of node `n` as `ending` says (its `by` who asked it), while what

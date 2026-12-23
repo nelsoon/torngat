@@ -714,26 +714,14 @@ pub struct Role {
 /// nothing of whether the resource exists, and names no binding and no other principal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionDenied {
+    /// The rules that refused it. Always empty in this version.
+    #[serde(default)]
+    pub decided_by: Vec<String>,
     pub permission: String,
     /// The node the permission was asked on, as the request named it.
     pub resource: String,
     /// The predefined roles that hold the permission on that kind of node.
     pub roles: Vec<RoleName>,
-    /// The custom roles that do, of the organization or the platform the node is in, at most
-    /// [`MAX_CUSTOM_ROLES_NAMED`]. Left out for a caller who does not belong to it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub custom_roles: Vec<RoleName>,
-    /// There are more of them than `custom_roles` names.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub more_roles: bool,
-    /// Why, when it is not for want of a role: [`DENIED_BY_RULE`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// The organization's deny rules that refused it, by full name and in their order, at most
-    /// [`MAX_DENY_RULES_NAMED`]: `orgs/acme/denyRules/no-deletes`. Only for a caller whose roles would
-    /// have allowed it; no role would do then, and none is named.
-    #[serde(default)]
-    pub decided_by: Vec<String>,
 }
 
 /// The [`PermissionDenied::reason`] of a refusal by a deny rule.

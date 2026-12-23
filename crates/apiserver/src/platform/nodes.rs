@@ -5,8 +5,10 @@ use std::sync::PoisonError;
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, State};
+use serde::Deserialize;
 use time::OffsetDateTime;
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
+use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
 use torngat_iam::{Permission, Principal};
 use torngat_seam::OpError;
@@ -30,6 +32,12 @@ const NODES: Kind = Kind {
     path: "nodes",
 };
 
+/// The body of a node update: an [`Update`] of a [`NodeSpec`], as it was sent, for [`node_update`]
+/// to read.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub struct NodeUpdateBody(serde_json::Value);
+
 /// Changes a node's roles, target host version and placement (#167 PR 5), the only parts of its
 /// spec that an administrator sets here, and its labels (#167, owner's decision Q254 b; checked
 /// as every object's, read by nothing in this release). They come from this call alone, never
@@ -39,14 +47,18 @@ pub async fn update_node(
     Path(node): Path<String>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
-    b: Result<Json<Update<NodeSpec>>, JsonRejection>,
+    b: Result<Json<NodeUpdateBody>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
-    // For the log: a key's name, or a person's label with their provider's uid.
-    let by_name = by.author();
-    let upd = body(b)?.tidied(|spec: &mut NodeSpec| {
-        // The target is cleared with the empty string too.
-        spec.host_version.take_if(|v| v.is_empty());
+    let mut upd = node_update(body(b)?.0)?;
+    // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
+    // strict reader): it is read here, once, and the spec checked and stored has no target.
+    let mut clears = false;
+    if let Some(spec) = upd.spec_mut() {
+        if spec.host_version.as_deref() == Some("") {
+            spec.host_version = None;
+            clears = true;
+        }
         // A role's entry `eligible` is no entry.
         spec.role_placement.retain(|_, p| !p.is_eligible());
     });
@@ -791,7 +803,7 @@ pub async fn delete_node(
     Extension(by): Extension<Authorized>,
     Path(node): Path<String>,
     q: Result<Query<DeleteQuery>, QueryRejection>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let n = name("node", &node)?;
     let q = query(q)?;
     if st.seam.node() == Some(&n) {
@@ -817,8 +829,8 @@ pub async fn delete_node(
         return Err(still_has(&n, &left));
     }
     // From here on in a task of its own: the caller going away does not leave it half done.
-    in_own_task(remove_node(st, by, n, key, cur, enrolled)).await?;
-    Ok(Json(serde_json::json!({})))
+    in_own_task(remove_node(st, n, key, cur, enrolled)).await?;
+    Ok(Json(Empty {}))
 }
 
 pub async fn list_nodes(

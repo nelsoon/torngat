@@ -1,9 +1,10 @@
 //! The API's routes, each registered with its group (spec "follow the leader", 5.2: what the
 //! group needs and where it is served) and what it asks of its caller ([`Access`]: a permission and
 //! the scope it is asked on, or nothing more than to be authenticated). A route is added only
-//! through [`Routes::add`], which takes both, so that no route exists without them
-//! (`every_route_has_a_group`, `every_route_names_its_permission`). What it answers, a type a
-//! tenant may read or a stored object, is read from its handler's type ([`Answer`]).
+//! through [`Routes::add`] or, for the custom methods that share a path, [`Routes::add_methods`],
+//! which take both, so that no route exists without them (`every_route_has_a_group`,
+//! `every_route_names_its_permission`). What it takes and answers is read from its handler's type:
+//! whether a tenant may read it or it is a stored object ([`Answer`]), and the types ([`Shape`]).
 //!
 //! Where a request is served is decided per group ([`Group::served`]), after its caller is
 //! authenticated ([`crate::auth::gate`]). In this version every group but the server's
@@ -22,17 +23,22 @@
 //! ([`crate::auth::gate`]).
 
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::{Path, Request, State};
 use axum::handler::Handler;
 use axum::http::Method;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, on};
 use torngat_iam::{Permission, Scope};
 use torngat_members::leader::{Known, Leading};
 
-use crate::AppState;
 pub use crate::answer::Answer;
-use crate::answer::Answers;
+use crate::shape::Typed;
+pub use crate::shape::{Form, Shape};
+use crate::{ApiError, AppState};
 
 /// What a route does, and so where it may be served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,11 +225,11 @@ pub struct Needs {
     pub scope: ScopeFrom,
     pub permission: Permission,
     /// The custom methods that share the route (`POST {node}:<method>` is one path to axum), each
-    /// by the suffix its handler tells it by, in the handler's order, and its own permission. A
-    /// request for none of them needs [`Needs::permission`], and its suffix is taken for part of
-    /// the name. So every method of the route is listed, one that needs [`Needs::permission`]
-    /// too, or its scope would be wrong (`every_route_names_its_permission`). `:renewalToken` and
-    /// `:renew` are not: they are on the platform's routes, whose scope has no name.
+    /// by its suffix, and its own permission. A request for none of them needs
+    /// [`Needs::permission`], and its suffix is taken for part of the name. So every method of the
+    /// route is listed, one that needs [`Needs::permission`] too, or its scope would be wrong
+    /// (`every_route_names_its_permission`). `:renewalToken` and `:renew` are not: they are on the
+    /// platform's routes, whose scope has no name.
     pub methods: &'static [(&'static str, Permission)],
     /// The suffixes of those `methods` that go through on what the operator froze (#552), though a
     /// freeze refuses their permission, and `""` for the route without a method: they only read, or
@@ -289,6 +295,14 @@ impl Access {
 
     const fn operation(permission: Permission) -> Self {
         Self::needs(ScopeFrom::Operation, permission)
+    }
+
+    /// The permission it asks for; `None`: any authenticated caller.
+    fn permission(self) -> Option<Permission> {
+        match self {
+            Self::AnyCaller => None,
+            Self::Needs(needs) => Some(needs.permission),
+        }
     }
 
     /// The same, for a path that `methods` share ([`Needs::methods`]).
@@ -420,13 +434,40 @@ impl Route {
     }
 }
 
-/// Every route of the API, with its group, what it asks of its caller and what it answers.
+/// One call of the API: a route, or one of the custom methods that share a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Call {
+    pub verb: Verb,
+    pub path: &'static str,
+    /// The custom method's suffix (`:renew`); empty for a route without them.
+    pub suffix: &'static str,
+    /// What the gate asks for it; `None`: any authenticated caller.
+    pub permission: Option<Permission>,
+    /// As [`Route::answer`].
+    pub answer: Answer,
+    /// The types it takes and answers.
+    pub shape: Shape,
+    /// As [`Route::handler`].
+    pub handler: &'static str,
+}
+
+/// Every route of the API, with its group, what it asks of its caller and what it answers; and
+/// every call, with its types.
 #[derive(Debug, Clone, Default)]
-pub struct Table(Vec<Route>);
+pub struct Table {
+    routes: Vec<Route>,
+    calls: Vec<Call>,
+}
 
 impl Table {
     pub fn routes(&self) -> &[Route] {
-        &self.0
+        &self.routes
+    }
+
+    /// The calls: one for each route, but for a path that custom methods share, which has one for
+    /// each of them and none for itself.
+    pub fn calls(&self) -> &[Call] {
+        &self.calls
     }
 
     /// The route of `method` on the matched `path` (axum's form); `HEAD` is answered as `GET`,
@@ -437,7 +478,7 @@ impl Table {
         } else {
             method
         };
-        self.0
+        self.routes
             .iter()
             .find(|r| r.path == path && r.verb.method() == method)
     }
@@ -591,10 +632,50 @@ pub fn wants_on(runs: crate::Runs, allows: Option<CopyRead>) -> torngat_members:
     }
 }
 
-/// The API's routes as they are added: the router, and the table of their groups.
+/// What `handler` takes and answers. Only a handler whose types are all known has it: with one that
+/// takes or answers free JSON this does not compile ([`crate::shape`]).
+pub fn shape_of<H, T>(_handler: &H) -> Shape
+where
+    H: Handler<T, AppState> + Typed<T>,
+{
+    H::shape()
+}
+
+/// The object a custom method is called on: the path's parameter without the method's suffix, not
+/// yet checked as a name. The table's code gives it to the method's handler.
+#[derive(Debug, Clone)]
+pub(crate) struct Target(pub(crate) String);
+
+type Serve =
+    Arc<dyn Fn(Request, AppState) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>;
+
+/// A custom method and its handler.
+struct Custom {
+    suffix: &'static str,
+    answer: Answer,
+    shape: Shape,
+    handler: &'static str,
+    serve: Serve,
+}
+
+/// The custom method `suffix`, served by `handler`, which gets its object as [`Target`].
+fn custom<H, T>(suffix: &'static str, handler: H) -> Custom
+where
+    H: Handler<T, AppState> + Typed<T>,
+{
+    Custom {
+        suffix,
+        answer: H::ANSWER,
+        shape: shape_of(&handler),
+        handler: std::any::type_name::<H>(),
+        serve: Arc::new(move |req, st| Box::pin(handler.clone().call(req, st))),
+    }
+}
+
+/// The API's routes as they are added: the router, and their table.
 struct Routes {
     router: Router<AppState>,
-    table: Vec<Route>,
+    table: Table,
     /// The side whose routes alone are taken; `None`: every route.
     only: Option<Side>,
 }
@@ -603,7 +684,7 @@ impl Routes {
     /// Adds `handler` for `verb` on `path`, in `group`, for the callers `access` says; not a route
     /// of the other side alone.
     fn add<H, T>(
-        mut self,
+        self,
         verb: Verb,
         path: &'static str,
         group: Group,
@@ -611,17 +692,10 @@ impl Routes {
         handler: H,
     ) -> Self
     where
-        H: Handler<T, AppState> + Answers<T>,
+        H: Handler<T, AppState> + Typed<T>,
         T: 'static,
     {
-        if self
-            .only
-            .is_some_and(|side| !sides_of(path).contains(&side))
-        {
-            return self;
-        }
-        self.router = self.router.route(path, on(verb.filter(), handler));
-        self.table.push(Route {
+        let route = Route {
             verb,
             path,
             group,
@@ -629,9 +703,91 @@ impl Routes {
             answer: H::ANSWER,
             query: H::query(),
             handler: std::any::type_name::<H>(),
-            refuses_others: H::refuses_others(),
-            output: H::output(),
+        };
+        let call = Call {
+            verb,
+            path,
+            suffix: "",
+            permission: access.permission(),
+            answer: route.answer,
+            shape: shape_of(&handler),
+            handler: route.handler,
+        };
+        self.put(route, vec![call], handler)
+    }
+
+    /// Adds the custom methods of `path`, whose one parameter is the object they are called on:
+    /// `own`, under the permission of `access`, and those of `others` that `access` lists
+    /// ([`Needs::methods`]), each under its own. One it does not list is not served: the gate would
+    /// ask the permission of `own` for it. Any other suffix, or none, is `404`, before a body is
+    /// read.
+    fn add_methods(
+        self,
+        verb: Verb,
+        path: &'static str,
+        group: Group,
+        access: Access,
+        own: Custom,
+        others: Vec<Custom>,
+    ) -> Self {
+        let route = Route {
+            verb,
+            path,
+            group,
+            access,
+            answer: own.answer,
+            handler: own.handler,
+        };
+        let listed = match access {
+            Access::AnyCaller => &[],
+            Access::Needs(needs) => needs.methods,
+        };
+        let others = others.into_iter().filter_map(|m| {
+            let (_, permission) = listed.iter().find(|(suffix, _)| *suffix == m.suffix)?;
+            Some((m, Some(*permission)))
         });
+        let (calls, served): (Vec<_>, Vec<_>) = std::iter::once((own, access.permission()))
+            .chain(others)
+            .map(|(m, permission)| {
+                let call = Call {
+                    verb,
+                    path,
+                    suffix: m.suffix,
+                    permission,
+                    answer: m.answer,
+                    shape: m.shape,
+                    handler: m.handler,
+                };
+                (call, (m.suffix, m.serve))
+            })
+            .unzip();
+        let served = Arc::new(served);
+        let pick = async move |State(st): State<AppState>,
+                               Path(object): Path<String>,
+                               mut req: Request| {
+            let mut served = served.iter();
+            let found = served.find_map(|(suffix, f)| Some((object.strip_suffix(suffix)?, f)));
+            let Some((object, serve)) = found else {
+                return ApiError::NotFound("resource".into()).into_response();
+            };
+            req.extensions_mut().insert(Target(object.to_owned()));
+            serve(req, st).await
+        };
+        self.put(route, calls, pick)
+    }
+
+    /// Adds `route`, served by `handler`, and its `calls`, unless it is of the other side alone.
+    fn put<H, T>(mut self, route: Route, calls: Vec<Call>, handler: H) -> Self
+    where
+        H: Handler<T, AppState>,
+        T: 'static,
+    {
+        if self.only.is_none_or(|side| route.sides().contains(&side)) {
+            let on = on(route.verb.filter(), handler);
+            self.router = self.router.route(route.path, on);
+            self.table.routes.push(route);
+            self.table.calls.extend(calls);
+        }
         self
     }
 }
@@ -641,24 +797,16 @@ impl Routes {
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, admin_keys, backup, freezes as platform_freezes, host_networks,
-        identity_providers as operators, join_tokens, members, nodes, organizations, placement,
-        pools, provider_networks, registrations, removals, settings, volume_types,
-    };
-    use crate::{
-        catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
-        images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy, tokens,
+        self, admin_keys, backup, host_networks, join_tokens, members, nodes, organizations,
+        placement, pools, provider_networks, registrations, removals, renewal_tokens, settings,
+        volume_types,
     };
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
     let (platform, project, operation) = (Access::platform, Access::project, Access::operation);
     let organization = Access::organization;
-    let signed_in = Access::SignedIn { scope: None };
-    let signed_in_to_it = Access::SignedIn {
-        scope: Some(ScopeFrom::Organization),
-    };
-    // The methods that share `POST {node}:<method>`: one the handler does not know is `404`.
+    // The methods that share `POST {node}:<method>`: any other is `404`.
     let node_methods = platform(PlatformNodesCreateRenewalToken).with_methods(&[
         (removals::WITHDRAW, PlatformNodesWithdrawForce),
         (removals::FORCE, PlatformNodesForceRemoveRole),
@@ -722,7 +870,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
         router: Router::new(),
-        table: Vec::new(),
+        table: Table::default(),
         only,
     }
     .add(
@@ -812,8 +960,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformNodesDelete),
         nodes::delete_node,
     )
-    // `{node}:renewalToken`, `{node}:forceRemoveRole`
-    .add(Post, NODE, Security, node_methods, removals::post_node)
+    .add_methods(
+        Post,
+        NODE,
+        Security,
+        node_methods,
+        custom(
+            renewal_tokens::RENEWAL_TOKEN,
+            renewal_tokens::create_renewal_token,
+        ),
+        vec![
+            custom(removals::WITHDRAW, removals::withdraw_force),
+            custom(removals::FORCE, removals::force_remove_role),
+        ],
+    )
     .add(
         Get,
         "/v1/platform/members",
@@ -824,12 +984,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     // `{node}:renew`, `{node}:forget`: writes (a forget writes a cleared mark). If `Nodes` reads
     // are ever served from any controller's copy (8d), these stay with the leader, as
     // `{node}:forceRemoveRole` does (`Security`).
-    .add(
+    .add_methods(
         Post,
         "/v1/platform/members/{node}",
         Nodes,
         member_methods,
-        removals::post_member,
+        custom(members::RENEW, members::renew),
+        vec![custom(removals::FORGET, removals::forget)],
     )
     .add(
         Get,
@@ -1892,7 +2053,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         organization(TenancyOrganizationsGet),
         catalog::get_network,
     );
-    (r.router, Table(r.table))
+    (r.router, r.table)
 }
 
 /// Every route of the API with its group: for tests that go through each one.
@@ -2418,61 +2579,138 @@ mod tests {
         assert!(of(Answer::Shown).len() > 25);
     }
 
-    /// What goes through on what the operator froze (#552) against the class of its permission, and
-    /// every change that goes through, written out. One added is something that a frozen customer
-    /// can do from then on, so it is the owner's decision. The rule (Q754): only what takes access
-    /// away and nothing else, but for the taking away of a role. Every read goes through.
+    /// #562: every route has its calls with their types: one, or one for each of its custom methods,
+    /// under the permission the gate asks for it. Free JSON does not compile ([`crate::shape`]), so
+    /// what is left to say here is what is not JSON, and what takes no body.
     #[test]
-    fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 2] = [
-            "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
-            "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
-        ];
-        // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
-        // passes. A change that comes here is decided as one of `KNOWN`: the two that are here make a
-        // session, as a frozen customer's people still sign in and read, and end one's own.
-        const NO_PERMISSION: [&str; 9] = [
-            "GET /v1/version",
-            "GET /v1/roles",
-            "GET /v1/roles/{role}",
-            "GET /v1/orgs/{org}/whoami",
-            "POST /v1/orgs/{org}/sessions",
-            "GET /v1/orgs/{org}/sessions/current",
-            "DELETE /v1/orgs/{org}/sessions/current",
-            "GET /v1/orgs/{org}/roles",
-            "GET /v1/orgs/{org}/roles/{role}",
-        ];
-        let (mut found, mut refused) = (Vec::new(), 0);
-        let mut no_permission = Vec::new();
-        for r in table().routes() {
-            let Access::Needs(needs) = r.access else {
-                no_permission.push(format!("{} {}", r.verb.method(), r.path));
-                continue;
+    fn every_route_knows_its_types() {
+        let table = table();
+        let mut calls = table.calls().iter();
+        for r in table.routes() {
+            let methods = match r.access {
+                Access::Needs(needs) => needs.methods,
+                Access::AnyCaller => &[],
             };
-            for suffix in needs.past_a_freeze {
-                let listed = suffix.is_empty() || needs.methods.iter().any(|(s, _)| s == suffix);
-                assert!(listed, "{r:?}: {suffix} is no method of it");
-            }
-            if !r.sides().contains(&Side::Tenant) {
-                continue;
-            }
-            let read = r.verb == Verb::Get;
-            let methods = needs.methods.iter().copied();
-            for (suffix, permission) in [("", needs.permission)].into_iter().chain(methods) {
-                let sent = [("last".to_owned(), format!("x{suffix}"))];
-                let stays = permission.under_a_freeze() == UnderFreeze::Stays;
-                let passes = needs.passes_a_freeze(&sent);
-                assert!(!read || stays || passes, "a read refused: {r:?}");
-                if passes || (stays && !read) {
-                    found.push(format!("{} {}{suffix}", r.verb.method(), r.path));
-                } else if !read {
-                    refused += 1;
-                }
+            let own = calls.next().unwrap();
+            assert_eq!((own.verb, own.path), (r.verb, r.path));
+            assert_eq!(own.suffix.is_empty(), methods.is_empty(), "{own:?}");
+            assert_eq!(own.permission, r.access.permission(), "{own:?}");
+            assert_eq!((own.handler, own.answer), (r.handler, r.answer));
+            for (suffix, permission) in methods {
+                let call = calls.next().unwrap();
+                assert_eq!((call.verb, call.path), (r.verb, r.path));
+                assert_eq!((call.suffix, call.permission), (*suffix, Some(*permission)));
+                assert!(r.needs_the_platform() || call.answer != Answer::Whole);
             }
         }
-        assert_eq!(found, KNOWN);
-        assert_eq!(no_permission, NO_PERMISSION);
-        assert!(refused > 20, "{refused}");
+        assert_eq!(calls.next(), None);
+
+        let named = |of: &dyn Fn(&&Call) -> bool| {
+            let found = table.calls().iter().filter(of);
+            let found = found.map(|c| format!("{} {}{}", c.verb.method(), c.path, c.suffix));
+            found.collect::<BTreeSet<_>>()
+        };
+        let known = |lines: &str| lines.lines().map(str::to_owned).collect::<BTreeSet<_>>();
+        assert_eq!(
+            named(&|c| c.shape.form == Form::Bytes),
+            known(
+                "GET /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput\n\
+                 GET /v1/platform/backup"
+            )
+        );
+        assert_eq!(
+            named(&|c| c.shape.form == Form::Upgrade),
+            known("GET /v1/orgs/{org}/projects/{project}/instances/{instance}/console")
+        );
+        let bytes = Some(crate::shape::BYTES);
+        assert_eq!(
+            named(&|c| c.shape.body == bytes),
+            known(
+                "PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}\n\
+                 PUT /v1/platform/images/{image}/upload/parts/{part}"
+            )
+        );
+        let reads = |c: &Call| matches!(c.verb, Verb::Get | Verb::Delete);
+        assert_eq!(named(&|c| reads(c) && c.shape.body.is_some()), known(""));
+        assert_eq!(
+            named(&|c| !reads(c) && c.shape.body.is_none()),
+            known(
+                "POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
+                 POST /v1/platform/images/{image}/upload:finish\n\
+                 POST /v1/platform/members/{node}:renew"
+            )
+        );
+    }
+
+    /// Each custom method with its handler and its types, all of them. That a request reaches that
+    /// handler is `a_custom_method_reaches_its_handler_and_any_other_is_404`.
+    #[test]
+    fn a_custom_method_has_a_handler_of_its_own() {
+        let table = table();
+        let last = |name: &'static str| name.rsplit("::").next().unwrap_or(name);
+        let found: Vec<_> = table
+            .calls()
+            .iter()
+            .filter(|c| !c.suffix.is_empty())
+            .map(|c| {
+                let body = c.shape.body.map_or("-", last);
+                (c.suffix, last(c.handler), body, last(c.shape.answer))
+            })
+            .collect();
+        let renewal = "CreateRenewalTokenRequest";
+        let want = [
+            (
+                ":renewalToken",
+                "create_renewal_token",
+                renewal,
+                "RenewalTokenInfo",
+            ),
+            (
+                ":withdrawForce",
+                "withdraw_force",
+                "WithdrawForce",
+                "RoleRemoval",
+            ),
+            (
+                ":forceRemoveRole",
+                "force_remove_role",
+                "ForceRemoveRole",
+                "RoleRemoval",
+            ),
+            (":renew", "renew", "-", "MemberStatus"),
+            (":forget", "forget", "ForgetMember", "RoleRemoval"),
+        ];
+        assert_eq!(found, want);
+        let a_method = |c: &&Call| !c.suffix.is_empty();
+        for c in table.calls().iter().filter(a_method) {
+            assert!(
+                c.handler.starts_with("torngat_apiserver::platform::"),
+                "{c:?}"
+            );
+        }
+    }
+
+    /// A custom method that the route's access does not list, so that the gate would ask another
+    /// permission for it, is not served.
+    #[test]
+    fn a_custom_method_without_its_permission_is_not_served() {
+        use crate::platform::members::renew;
+        const P: Permission = Permission::PlatformNodesUpdate;
+        let r = Routes {
+            router: Router::new(),
+            table: Table::default(),
+            only: None,
+        };
+        let r = r.add_methods(
+            Verb::Post,
+            "/v1/platform/x/{x}",
+            Group::Writes,
+            Access::platform(P).with_methods(&[(":b", P)]),
+            custom(":a", renew),
+            vec![custom(":b", renew), custom(":c", renew)],
+        );
+        let served: Vec<_> = r.table.calls().iter().map(|c| c.suffix).collect();
+        assert_eq!(served, [":a", ":b"]);
     }
 
     /// A custom method's suffix is in the path's last parameter, which can be the one its scope is

@@ -2,16 +2,15 @@
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::header;
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Path, Query, State};
 use torngat_api::Name;
 use torngat_api::join::{CreateJoinTokenRequest, JoinTokenInfo};
+use torngat_api::view::Empty;
 use torngat_pki::{JoinToken, JoinTokenRecord};
 use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction};
 
 use super::nodes::identity_key;
-use crate::auth::Authorized;
+use crate::answer::Once;
 use crate::handlers::{ListQuery, ListResponse, body, node_key, query};
 use crate::merge::Only;
 use crate::{ApiError, AppState};
@@ -147,10 +146,9 @@ async fn create_bound(
 
 pub async fn create_join_token(
     State(st): State<AppState>,
-    Extension(by): Extension<Authorized>,
-    b: Result<Json<Only<CreateJoinTokenRequest>>, JsonRejection>,
-) -> Result<Response, ApiError> {
-    let Only(req) = body(b)?;
+    b: Result<Json<CreateJoinTokenRequest>, JsonRejection>,
+) -> Result<Once<JoinTokenInfo>, ApiError> {
+    let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     let token = JoinToken::generate().map_err(|e| ApiError::Internal(e.to_string()))?;
     let mut rec = token.record(req.node.clone(), req.ttl(), req.description.clone());
@@ -166,12 +164,7 @@ pub async fn create_join_token(
     }
     tracing::info!(id = %rec.id, node = ?rec.node, ek = ?rec.ek_sha256, "join token created");
     let text = token.encode(&st.ca_hash);
-    // The secret appears in this response only: never cache it.
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(info(rec, Some(text))),
-    )
-        .into_response())
+    Ok(Once(info(rec, Some(text))))
 }
 
 pub async fn list_join_tokens(
@@ -231,7 +224,7 @@ pub async fn delete_join_token(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     if !torngat_pki::token::valid_id(&id) {
         return Err(not_found(&id));
     }
@@ -244,5 +237,5 @@ pub async fn delete_join_token(
             e => e.into(),
         })?;
     tracing::info!(%id, "join token revoked");
-    Ok(Json(serde_json::json!({})))
+    Ok(Json(Empty {}))
 }

@@ -21,9 +21,7 @@ use serde::Deserialize;
 use torngat_api::Name;
 use uuid::Uuid;
 
-use crate::answer::Stream;
-use crate::auth::Authorized;
-use crate::crud::jitter;
+use crate::answer::{Stream, Upgrade};
 use crate::handlers::load_instance;
 use crate::{ApiError, AppState};
 
@@ -268,8 +266,7 @@ pub async fn console_session(
     Path((org, project, instance)): Path<(String, String, String)>,
     q: Result<Query<SessionQuery>, QueryRejection>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-) -> Result<Stream, ApiError> {
-    let let_in = tokio::time::Instant::now();
+) -> Result<Upgrade, ApiError> {
     let Query(q) = q.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let ws = ws.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let (node, uid) = placed(&st, &org, &project, &instance).await?;
@@ -300,7 +297,7 @@ pub async fn console_session(
                 ended(end);
             }
         });
-    Ok(Stream(upgraded))
+    Ok(Upgrade(upgraded))
 }
 
 /// How often a session looks whether its controller still leads.

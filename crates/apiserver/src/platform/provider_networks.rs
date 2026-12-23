@@ -34,6 +34,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::network::{Network, NetworkSpec, ProviderNetwork, ProviderNetworkSpec};
+use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_seam::allocations::{self, Allocations};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
@@ -166,13 +167,15 @@ pub async fn delete_provider_network(
     Extension(by): Extension<Authorized>,
     Path(p): Path<String>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let n = name("provider network", &p)?;
     let cur = PROVIDER_NETWORKS
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
         .await?;
     let record = st.seam.get(&allocations_key(&n)?).await?;
-    delete_provider_network_read(&st, &by, &n, cur, record).await
+    delete_provider_network_read(&st, &n, cur, record)
+        .await
+        .map(|_| Json(Empty {}))
 }
 
 /// Deletes the provider network `n` as read (`cur`), with its allocation record as read

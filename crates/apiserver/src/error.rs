@@ -1,18 +1,14 @@
-//! Errors in the AIP-193 shape: `{"error": {"code", "status", "message"}}`, with `details` where a
-//! client may want the reason apart from the text ([`ApiError::PrincipalInFlight`],
-//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Frozen`],
-//! [`ApiError::ConstraintViolated`], [`ApiError::LimitsUnreadable`]).
+//! Errors, answered as an [`ErrorBody`] (the AIP-193 shape), with `details` where a client may want
+//! the reason apart from the text ([`ApiError::PrincipalInFlight`],
+//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`]).
+
+use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::{Value, json};
-use torngat_api::Scope;
-use torngat_api::constraints::Violation;
-use torngat_api::iam::{
-    DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
-};
-use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, SESSION_ENDED};
+use torngat_api::error::{ErrorBody, ErrorDetail, ErrorInfo, Status};
+use torngat_api::iam::PermissionDenied;
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
 use torngat_store::StoreError;
@@ -259,23 +255,69 @@ pub enum ApiError {
     Internal(String),
 }
 
-/// The reason of a freeze, after what it is on.
-fn why(reason: Option<&str>) -> String {
-    reason.map_or_else(String::new, |r| format!(": {r}"))
+/// A kind of [`ApiError`]: what each of its answers has in common.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorKind {
+    /// The variant's name.
+    pub name: &'static str,
+    pub code: StatusCode,
+    pub status: Status,
+    /// Nothing was done: it carries `Retry-After`, the client may send the request elsewhere, or
+    /// again after a while.
+    pub retry_after: bool,
 }
 
-/// What [`ApiError::DeniedAfter`] says, and the refusal it is, a [`ApiError::PermissionDenied`]: only
-/// [`ApiError::having_saved`] makes one.
-#[derive(Debug)]
-pub struct DeniedAfter {
-    denied: Box<ApiError>,
-    saved: String,
+/// The table of the kinds. A variant without its row does not compile.
+macro_rules! kinds {
+    ($($name:ident: $code:ident $status:ident $retry_after:literal,)+) => {
+        impl ApiError {
+            /// Every kind of error an answer can be.
+            pub fn kinds() -> &'static [ErrorKind] {
+                &[$(ErrorKind {
+                    name: stringify!($name),
+                    code: StatusCode::$code,
+                    status: Status::$status,
+                    retry_after: $retry_after,
+                },)+]
+            }
+
+            fn kind(&self) -> ErrorKind {
+                match self {
+                    $(Self::$name { .. } => ErrorKind {
+                        name: stringify!($name),
+                        code: StatusCode::$code,
+                        status: Status::$status,
+                        retry_after: $retry_after,
+                    },)+
+                }
+            }
+        }
+    };
 }
 
-impl std::fmt::Display for DeniedAfter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.denied, self.saved)
-    }
+// The HTTP status, the status in the body, and whether it carries `Retry-After`.
+kinds! {
+    InvalidArgument: BAD_REQUEST InvalidArgument false,
+    Unauthenticated: UNAUTHORIZED Unauthenticated false,
+    TooManyRefusals: TOO_MANY_REQUESTS ResourceExhausted false,
+    TooManyInFlight: TOO_MANY_REQUESTS ResourceExhausted true,
+    TooSoon: TOO_MANY_REQUESTS ResourceExhausted true,
+    PrincipalInFlight: TOO_MANY_REQUESTS ResourceExhausted true,
+    ApiBusy: TOO_MANY_REQUESTS ResourceExhausted true,
+    BodyTooSlow: REQUEST_TIMEOUT DeadlineExceeded false,
+    NotFound: NOT_FOUND NotFound false,
+    AlreadyExists: CONFLICT AlreadyExists false,
+    NameTaken: CONFLICT AlreadyExists false,
+    Aborted: CONFLICT Aborted false,
+    FailedPrecondition: BAD_REQUEST FailedPrecondition false,
+    Unavailable: SERVICE_UNAVAILABLE Unavailable false,
+    NoLeader: SERVICE_UNAVAILABLE Unavailable true,
+    NotCaughtUp: SERVICE_UNAVAILABLE Unavailable true,
+    KeyUnchecked: SERVICE_UNAVAILABLE Unavailable true,
+    PermissionDenied: FORBIDDEN PermissionDenied false,
+    PermissionUnchecked: SERVICE_UNAVAILABLE Unavailable true,
+    NotCleared: SERVICE_UNAVAILABLE Unavailable true,
+    Internal: INTERNAL_SERVER_ERROR Internal false,
 }
 
 impl ApiError {
@@ -307,116 +349,17 @@ impl ApiError {
     }
 
     fn parts(&self) -> (StatusCode, &'static str) {
-        match self {
-            ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
-            ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SessionEnded => {
-                (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED")
-            }
-            ApiError::TooManyRefusals
-            | ApiError::TooManyInFlight
-            | ApiError::PrincipalInFlight
-            | ApiError::ApiBusy
-            | ApiError::SessionsFull
-            | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
-            ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
-            ApiError::DeniedAfter(e) => e.denied.parts(),
-            ApiError::PermissionDenied { .. }
-            | ApiError::Frozen { .. }
-            | ApiError::NotOf(_)
-            | ApiError::RoleNotHeld { .. }
-            | ApiError::PermissionNotHeld { .. }
-            | ApiError::AdminKeyOnly => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
-            ApiError::NotFound(_) | ApiError::OnOperatorsSide => {
-                (StatusCode::NOT_FOUND, "NOT_FOUND")
-            }
-            ApiError::AlreadyExists(_) | ApiError::NameTaken(_) | ApiError::AlreadyGiven { .. } => {
-                (StatusCode::CONFLICT, "ALREADY_EXISTS")
-            }
-            ApiError::WouldLockOut(_) => (StatusCode::CONFLICT, "WOULD_LOCK_OUT"),
-            ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
-            ApiError::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
-            ApiError::ConstraintViolated(_) => (StatusCode::BAD_REQUEST, "CONSTRAINT_VIOLATED"),
-            ApiError::Unavailable
-            | ApiError::NoUid
-            | ApiError::LimitsUnreadable(_)
-            | ApiError::NoLeader
-            | ApiError::NotCaughtUp
-            | ApiError::KeyUnchecked
-            | ApiError::SignInUnchecked
-            | ApiError::SignInUnreadable
-            | ApiError::SignInBusy
-            | ApiError::SessionNotEnded
-            | ApiError::SignInRefusedForNow
-            | ApiError::PermissionUnchecked
-            | ApiError::PermissionUnread
-            | ApiError::DenyRulesUnreadable
-            | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
-            ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
-        }
+        let kind = self.kind();
+        (kind.code, kind.status.name())
     }
 
-    /// Nothing was done: the client may send the request elsewhere, or again after a second.
-    fn is_to_repeat(&self) -> bool {
-        matches!(
-            self,
-            ApiError::NoLeader
-                | ApiError::NotCaughtUp
-                | ApiError::KeyUnchecked
-                | ApiError::SignInUnchecked
-                | ApiError::SignInUnreadable
-                | ApiError::SignInBusy
-                | ApiError::SessionNotEnded
-                | ApiError::SignInRefusedForNow
-                | ApiError::PermissionUnchecked
-                | ApiError::PermissionUnread
-                | ApiError::DenyRulesUnreadable
-                | ApiError::NotCleared(_)
-                | ApiError::NoUid
-                | ApiError::TooManyInFlight
-                | ApiError::PrincipalInFlight
-                | ApiError::ApiBusy
-        )
-    }
-
-    /// Whether a caller may do something was not told because the store did not answer, or was not
-    /// asked for want of a place: asking again later helps, and nothing says that they may not.
-    pub(crate) fn is_unanswered(&self) -> bool {
-        matches!(
-            self,
-            ApiError::Unavailable
-                | ApiError::KeyUnchecked
-                | ApiError::SignInUnchecked
-                | ApiError::PermissionUnread
-        )
-    }
-
-    /// A client takes it that nothing was done: a `401` too, after which it signs in again and
-    /// repeats the request.
-    pub(crate) fn says_nothing_was_done(&self) -> bool {
-        self.parts().0 == StatusCode::UNAUTHORIZED || self.is_to_repeat()
-    }
-
-    /// The one entry of the AIP-193 `details`: which bound on the requests served at once
-    /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
-    /// `ErrorInfo`, or which role binding gives the same, or that the limits cannot be read; or `FROZEN`
-    /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
-    /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
-    /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]).
-    fn detail(&self) -> Option<Value> {
-        let of_request = json!({"place": "request"});
-        let (reason, metadata) = match self {
-            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", of_request),
-            ApiError::ApiBusy => ("API_BUSY", of_request),
-            ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, json!({})),
-            ApiError::SessionEnded => (SESSION_ENDED, json!({})),
-            ApiError::TokenRefused(refusal) => (refusal.public_reason()?, json!({})),
-            ApiError::AlreadyGiven { id: Some(id), .. } => {
-                ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
-            }
-            ApiError::DeniedAfter(e) => return e.denied.detail(),
-            ApiError::AlreadyGiven { id: None, .. } => ("ROLE_ALREADY_GIVEN", json!({})),
-            ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", json!({})),
-            ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", json!({})),
+    /// The one entry of the `details`: which bound on the requests served at once
+    /// ([`crate::places`]) refused the request, or the permission it lacks and the roles that would
+    /// do.
+    fn detail(&self) -> Option<ErrorDetail> {
+        let reason = match self {
+            ApiError::PrincipalInFlight => "PRINCIPAL_IN_FLIGHT",
+            ApiError::ApiBusy => "API_BUSY",
             ApiError::PermissionDenied {
                 permission,
                 resource,
@@ -433,44 +376,20 @@ impl ApiError {
                 roles,
                 ..
             } => {
-                let mut detail = json!(PermissionDenied {
+                return Some(ErrorDetail::PermissionDenied(PermissionDenied {
+                    decided_by: Vec::new(),
                     permission: permission.name().to_owned(),
                     resource: resource.clone(),
-                    roles: roles.predefined.clone(),
-                    custom_roles: (roles.custom.iter().take(MAX_CUSTOM_ROLES_NAMED))
-                        .cloned()
-                        .collect(),
-                    more_roles: roles.custom.len() > MAX_CUSTOM_ROLES_NAMED,
-                    reason: (!roles.rules.is_empty()).then(|| DENIED_BY_RULE.to_owned()),
-                    decided_by: roles.named_rules().to_vec(),
-                });
-                detail["@type"] = json!(format!("{}/PermissionDenied", torngat_pki::API_NAME));
-                return Some(detail);
-            }
-            ApiError::Frozen {
-                of,
-                freeze,
-                level,
-                reason,
-            } => {
-                let mut about = json!({"resource": of});
-                if let (Some(freeze), Some(level), Some(reason)) = (freeze, level, reason) {
-                    about["freeze"] = json!(freeze);
-                    about["level"] = json!(level);
-                    about["freeze_reason"] = json!(reason);
-                }
-                return Some(error_info("FROZEN", about));
-            }
-            ApiError::ConstraintViolated(over) => {
-                let violations: Vec<&Violation> = over.iter().map(|(_, v)| v).collect();
-                return Some(json!({
-                    "@type": format!("{}/ConstraintViolated", torngat_pki::API_NAME),
-                    "violations": violations,
+                    roles: roles.clone(),
                 }));
             }
             _ => return None,
         };
-        Some(error_info(reason, metadata))
+        Some(ErrorDetail::Reason {
+            domain: torngat_pki::API_NAME.to_owned(),
+            metadata: BTreeMap::from([("place".to_owned(), "request".to_owned())]),
+            reason: reason.to_owned(),
+        })
     }
 
     /// Logs this error of a request whose client went away: its status, and an internal error's
@@ -574,12 +493,14 @@ impl IntoResponse for ApiError {
         if let ApiError::Internal(detail) = &self {
             tracing::error!(%detail, "internal error");
         }
-        let (code, status) = self.parts();
-        let mut body = json!({"error": {"code": code.as_u16(), "status": status, "message": self.to_string()}});
-        if let Some(detail) = self.detail() {
-            body["error"]["details"] = json!([detail]);
-        }
-        let mut resp = (code, Json(body)).into_response();
+        let kind = self.kind();
+        let error = ErrorInfo {
+            code: kind.code.as_u16(),
+            details: self.detail().into_iter().collect(),
+            message: self.to_string(),
+            status: kind.status,
+        };
+        let mut resp = (kind.code, Json(ErrorBody { error })).into_response();
         // A refused caller does not keep its connection: hyper closes it after this answer, so
         // that refused requests cannot hold connections open. Nor does one whose body did not come.
         if matches!(
@@ -594,24 +515,161 @@ impl IntoResponse for ApiError {
                 axum::http::HeaderValue::from_static("close"),
             );
         }
-        if self.is_to_repeat() {
-            resp.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static(RETRY_AFTER),
-            );
-        }
-        if let ApiError::TooSoon { wait, .. } = self {
+        if kind.retry_after {
+            let after = match self {
+                ApiError::TooSoon { wait, .. } => wait.into(),
+                _ => axum::http::HeaderValue::from_static(RETRY_AFTER),
+            };
             resp.headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, wait.into());
+                .insert(axum::http::header::RETRY_AFTER, after);
         }
         resp
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use serde_json::json;
+
+    /// An error of each kind, and the body it was answered with before the body had a type
+    /// ([`ErrorBody`]): the same bytes, and every kind of the table is here.
+    #[tokio::test]
+    async fn an_error_answer_is_the_same_bytes_as_before() {
+        let s = String::from;
+        let answers = [
+            (
+                ApiError::InvalidArgument(s("a \"b\" <é>")),
+                r#"{"error":{"code":400,"message":"a \"b\" <é>","status":"INVALID_ARGUMENT"}}"#,
+            ),
+            (
+                ApiError::Unauthenticated,
+                r#"{"error":{"code":401,"message":"authentication required","status":"UNAUTHENTICATED"}}"#,
+            ),
+            (
+                ApiError::TooManyRefusals,
+                r#"{"error":{"code":429,"message":"too many failed authentications from this address: wait a minute","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::TooManyInFlight,
+                r#"{"error":{"code":429,"message":"too many requests from this address are being authenticated at once: retry","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::TooSoon {
+                    why: s("w"),
+                    wait: 7,
+                },
+                r#"{"error":{"code":429,"message":"w: retry in 7 s","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::PrincipalInFlight,
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"place":"request"},"reason":"PRINCIPAL_IN_FLIGHT"}],"message":"too many requests of this key are being served at once by this controller: retry","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::ApiBusy,
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"place":"request"},"reason":"API_BUSY"}],"message":"this controller is serving as many requests at once as it can: retry","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::BodyTooSlow,
+                r#"{"error":{"code":408,"message":"the request's body did not arrive in time: nothing was done","status":"DEADLINE_EXCEEDED"}}"#,
+            ),
+            (
+                ApiError::NotFound(s("x")),
+                r#"{"error":{"code":404,"message":"x not found","status":"NOT_FOUND"}}"#,
+            ),
+            (
+                ApiError::AlreadyExists(s("x")),
+                r#"{"error":{"code":409,"message":"x already exists","status":"ALREADY_EXISTS"}}"#,
+            ),
+            (
+                ApiError::NameTaken(s("x")),
+                r#"{"error":{"code":409,"message":"x","status":"ALREADY_EXISTS"}}"#,
+            ),
+            (
+                ApiError::Aborted(s("x")),
+                r#"{"error":{"code":409,"message":"x","status":"ABORTED"}}"#,
+            ),
+            (
+                ApiError::FailedPrecondition(s("x")),
+                r#"{"error":{"code":400,"message":"x","status":"FAILED_PRECONDITION"}}"#,
+            ),
+            (
+                ApiError::Unavailable,
+                r#"{"error":{"code":503,"message":"service unavailable, retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::NoLeader,
+                r#"{"error":{"code":503,"message":"no controller leads the cluster now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::NotCaughtUp,
+                r#"{"error":{"code":503,"message":"this controller has not caught up with the cluster yet: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::KeyUnchecked,
+                r#"{"error":{"code":503,"message":"the caller's key cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::PermissionDenied {
+                    permission: torngat_iam::Permission::ComputeInstancesGet,
+                    resource: s("orgs/acme"),
+                    roles: vec![torngat_api::iam::RoleName::new("viewer").unwrap()],
+                },
+                r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","decided_by":[],"permission":"compute.instances.get","resource":"orgs/acme","roles":["viewer"]}],"message":"compute.instances.get is not granted on orgs/acme","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                ApiError::PermissionUnchecked,
+                r#"{"error":{"code":503,"message":"the permission this request needs cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::NotCleared(s("project")),
+                r#"{"error":{"code":503,"message":"what the deleted project left is still being removed: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::Internal(s("not said")),
+                r#"{"error":{"code":500,"message":"internal error","status":"INTERNAL"}}"#,
+            ),
+        ];
+        let kinds: Vec<_> = answers.iter().map(|(e, _)| e.kind()).collect();
+        assert_eq!(kinds, ApiError::kinds());
+        for (e, text) in answers {
+            let kind = e.kind();
+            let resp = e.into_response();
+            assert_eq!(resp.status(), kind.code, "{kind:?}");
+            let retry = resp.headers().get(axum::http::header::RETRY_AFTER);
+            let wait = if kind.name == "TooSoon" { "7" } else { "1" };
+            assert_eq!(
+                retry.map(axum::http::HeaderValue::as_bytes),
+                kind.retry_after.then_some(wait.as_bytes()),
+                "{kind:?}"
+            );
+            let sent = axum::body::to_bytes(resp.into_body(), 1 << 16).await;
+            assert_eq!(sent.unwrap(), text, "{kind:?}");
+        }
+    }
+
+    /// The kinds that say "nothing was done, send it again", all of them.
+    #[test]
+    fn every_error_kind_is_in_the_table() {
+        let retried = ApiError::kinds().iter().filter(|k| k.retry_after);
+        assert_eq!(
+            retried.map(|k| k.name).collect::<Vec<_>>(),
+            [
+                "TooManyInFlight",
+                "TooSoon",
+                "PrincipalInFlight",
+                "ApiBusy",
+                "NoLeader",
+                "NotCaughtUp",
+                "KeyUnchecked",
+                "PermissionUnchecked",
+                "NotCleared",
+            ]
+        );
+        assert_eq!(ApiError::kinds().len(), 21);
+    }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a
     /// caller may give it, and no other answer, though it is a `503` too.

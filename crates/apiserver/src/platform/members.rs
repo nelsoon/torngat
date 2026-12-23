@@ -36,6 +36,7 @@ use torngat_seam::OpError;
 
 use crate::auth::Authorized;
 use crate::handlers::{decode, name, node_key};
+use crate::routes::Target;
 use crate::{ApiError, AppState};
 
 /// Rounds of [`follow_roles`] at most: each round makes or marks one record, then reads again.
@@ -275,7 +276,7 @@ pub(crate) fn removals(
 }
 
 /// The custom method on a member: `{node}:renew`.
-const RENEW: &str = ":renew";
+pub(crate) const RENEW: &str = ":renew";
 
 /// `POST /v1/platform/members/{node}:renew` (operator API, behind the administrator's token like
 /// every route): gives a standby controller a fresh copy of the store under a new member id. Its
@@ -291,13 +292,9 @@ const RENEW: &str = ":renew";
 /// (`removing`).
 pub(crate) async fn renew(
     axum::extract::State(st): axum::extract::State<AppState>,
-    axum::extract::Path(path): axum::extract::Path<String>,
-    by: &Authorized,
+    axum::Extension(Target(node)): axum::Extension<Target>,
 ) -> Result<axum::Json<MemberStatus>, ApiError> {
-    let Some(node) = path.strip_suffix(RENEW) else {
-        return Err(ApiError::NotFound("resource".into()));
-    };
-    let n = name("node", node)?;
+    let n = name("node", &node)?;
     let v = st
         .seam
         .get(&node_key(&n)?)
