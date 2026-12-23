@@ -578,16 +578,14 @@ impl Env {
 
     /// `n` ended operations of `acme/web`, as a deleted project left them.
     async fn leave_operations(&self, n: usize) {
-        let puts: Vec<_> = (0..n)
-            .map(|i| torngat_store::Operation::Put {
-                key: web_op(&format!("old-{i:05}")),
-                // One that does not decode goes like the others.
-                value: b"{".to_vec(),
-            })
-            .collect();
-        for some in puts.chunks(torngat_store::MAX_OPERATIONS) {
-            let txn = torngat_store::Transaction::new(Vec::new(), some.to_vec());
-            self.store.transact(txn).await.unwrap();
+        // Which do not decode: they go like the others.
+        let any = Precondition::None;
+        let puts = (0..n).map(|i| {
+            let key = web_op(&format!("old-{i:05}"));
+            self.store.put(key, b"{".to_vec(), any)
+        });
+        for put in futures_util::future::join_all(puts).await {
+            put.unwrap();
         }
     }
 }

@@ -618,6 +618,16 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the request record's key, from `create_organization`",
     ),
     (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "record_at",
+        "the record's key of the organization or project deleted, of its `Kind` (`record_of`)",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "what_is_in",
+        "the keyspaces of a project (`PROJECT_KEYSPACES`) and `tenancy`, under the path deleted",
+    ),
+    (
         "crates/controller/src/node_index.rs",
         "run",
         "the prefixes of the index's `Layout`, named in `Layout::new`",
