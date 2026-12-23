@@ -126,6 +126,7 @@ const OPERATIONS: &[&str] = &[
     "Node.RenewalToken",
     "Node.Remove",
     "Project.End",
+    "Scheduler.State",
     "Server.Certificate",
     "Uid.New",
     "Volume.DestroyKey",
@@ -3896,7 +3897,7 @@ fn the_list_of_operations_is_pinned() {
         "AdminKeys.Replace",
         "Level.Hold",
         "Project.End",
-        "Uid.New",
+        "Scheduler.State",
     ];
     /// On the wire in a service of its own, asked the other way (the controller program asks, the
     /// serving program answers), and that service's call (#144 S2-6b).
