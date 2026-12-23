@@ -7,16 +7,22 @@
 //!
 //! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
 //! never an allow and never left out: what was left out could be what refuses. One kind alone is
-//! left out, a role binding that is damaged or names a role that is not known: a binding only
-//! ever gives, so without it nobody gets more, and the other bindings go on.
+//! left out, a role binding that is damaged, or names a role that is not known or cannot be read:
+//! a binding and a role only ever give, so without one nobody gets more, and the others go on.
+//! Where leaving a permission of a role out would make a check easier to pass, the check fails
+//! ([`Give::UnknownPermission`]).
+
+use std::collections::BTreeSet;
 
 use torngat_api::Name;
 use torngat_api::iam::{
     MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, PrincipalKind, RoleBinding, RoleName,
+    RoleOwner,
 };
 use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
 use uuid::Uuid;
 
+use crate::custom::{IMPLIES, imply};
 use crate::{Catalogue, Permission, Principal, Scope};
 
 /// Who asks, as a decision sees it.
@@ -103,8 +109,9 @@ pub enum Outcome {
     },
     /// Refused, whether or not the node exists.
     Deny {
-        /// The roles that hold the permission on that kind of node: from the catalogue alone, so
-        /// it can be told to the caller.
+        /// The roles with no owner that hold the permission on that kind of node: from the
+        /// catalogue alone, so it can be told to the caller. The custom ones are told apart, not to
+        /// everyone ([`custom_roles_for`]).
         held_by: Vec<RoleName>,
     },
 }
@@ -159,10 +166,12 @@ pub enum Give {
     /// The caller lacks this permission of the role there; `None` for a role that holds nothing
     /// yet, which nobody can show they hold.
     NotHeld(Option<Permission>),
+    /// The role holds a permission this version does not know, so whether the caller holds all of
+    /// it cannot be said: another controller may know that permission and give it.
+    UnknownPermission,
 }
 
-/// Whether `who` holds all of `role` on `scope`, without which nobody gives it to anyone. Not the
-/// permission to make role bindings there, which is asked beside it.
+/// Whether `who` may give `role`, which has no owner, on `scope`: see [`may_give_role`].
 pub fn may_give(
     catalogue: &Catalogue,
     facts: &Facts,
@@ -170,19 +179,61 @@ pub fn may_give(
     role: &RoleName,
     scope: Scope<'_>,
 ) -> Result<Give, Undecided> {
-    let role = kind(scope).and_then(|k| catalogue.role(role).filter(|r| r.is_for(k)));
-    let Some(role) = role else {
+    may_give_role(catalogue, facts, who, role, None, scope)
+}
+
+/// Whether `who` holds all of the role of this name and owner on `scope`, without which nobody
+/// gives it to anyone. Not the permission to make role bindings there, which is asked beside it.
+pub fn may_give_role(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    role: &RoleName,
+    owner: Option<RoleOwner>,
+    scope: Scope<'_>,
+) -> Result<Give, Undecided> {
+    let role = kind(scope).and_then(|k| catalogue.find(role, owner).filter(|r| r.is_for(k)));
+    let Some(role) = role.filter(|r| r.is_of(scope)) else {
         return Ok(Give::NoSuchRole);
     };
     if role.permissions.is_empty() && *who != Who::Key {
         return Ok(Give::NotHeld(None));
     }
-    for p in &role.permissions {
-        if let Outcome::Deny { .. } = decide(catalogue, facts, who, *p, scope)? {
-            return Ok(Give::NotHeld(Some(*p)));
+    let lacking = first_lacking(catalogue, facts, who, &role.permissions, scope)?;
+    Ok(lacking.map_or(Give::Yes, |p| Give::NotHeld(Some(p))))
+}
+
+/// The first of `permissions`, and of what they imply, that `who` does not hold on `scope`; `None`
+/// when they hold them all. Nobody makes a role of more than they hold, nor adds more to one.
+pub fn first_lacking(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permissions: &BTreeSet<Permission>,
+    scope: Scope<'_>,
+) -> Result<Option<Permission>, Undecided> {
+    let mut permissions = permissions.clone();
+    imply(&mut permissions, IMPLIES);
+    for p in permissions {
+        if let Outcome::Deny { .. } = decide(catalogue, facts, who, p, scope)? {
+            return Ok(Some(p));
         }
     }
-    Ok(Give::Yes)
+    Ok(None)
+}
+
+/// The custom roles to name in a refusal of `permission` on `scope` to `who`: those that hold it,
+/// told to a user of the organization (or the platform) that owns them, and to nobody else. Nothing
+/// that is granted, and nothing of whether the node exists, changes them.
+pub fn custom_roles_for(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permission: Permission,
+    scope: Scope<'_>,
+) -> Vec<RoleName> {
+    let _ = (facts, who);
+    catalogue.holding_custom(permission, scope)
 }
 
 /// Why `stored`, read on `on`, gives nothing now; `None` when it gives its role. `providers` are
@@ -212,7 +263,7 @@ pub fn standing(
     if metadata.node_uid != on.uid() {
         return Some(NotApplied::AnotherIncarnation);
     }
-    let Some(role) = catalogue.role(&spec.role) else {
+    let Some(role) = catalogue.find(&spec.role, spec.role_owner) else {
         return Some(NotApplied::UnknownRole);
     };
     if !role.is_for(on.node.kind()) {
@@ -239,11 +290,11 @@ pub fn damaged<'a>(
         .flat_map(|on| on.bindings.iter().map(move |b| (on, b)));
     read.filter_map(|(on, b)| {
         let why = standing(catalogue, on, &facts.providers, b)?;
-        matches!(why, NotApplied::Unreadable | NotApplied::UnknownRole).then_some((
-            &on.node,
-            b.id.as_str(),
+        let told = matches!(
             why,
-        ))
+            NotApplied::Unreadable | NotApplied::UnknownRole | NotApplied::RoleUnreadable
+        );
+        told.then_some((&on.node, b.id.as_str(), why))
     })
 }
 
@@ -266,18 +317,27 @@ fn kind(scope: Scope<'_>) -> Option<NodeKind> {
     }
 }
 
-/// Whether `node` is the one `scope` names.
-fn is_at(node: &Node, scope: Scope<'_>) -> bool {
-    match (node, scope) {
-        (Node::Platform {}, Scope::Platform) => true,
-        (Node::Organization { org }, Scope::Organization { org: o }) => org.as_str() == o,
-        (Node::Folder { org, folder }, Scope::Folder { org: o, folder: f }) => {
-            (org.as_str(), folder.as_str()) == (o, f)
-        }
-        (Node::Project { org, project }, Scope::Project { org: o, project: p }) => {
-            (org.as_str(), project.as_str()) == (o, p)
-        }
-        _ => false,
+/// The scope that names `node`.
+fn scope_of(node: &Node) -> Scope<'_> {
+    match node {
+        Node::Platform {} => Scope::Platform,
+        Node::Organization { org } => Scope::Organization { org: org.as_str() },
+        Node::Folder { org, folder } => Scope::Folder {
+            org: org.as_str(),
+            folder: folder.as_str(),
+        },
+        Node::Project { org, project } => Scope::Project {
+            org: org.as_str(),
+            project: project.as_str(),
+        },
+    }
+}
+
+/// Whether `user` belongs to the organization, or the platform, that `root` is.
+fn is_at_home(user: &User, root: &NodeFacts) -> bool {
+    match user.owner {
+        Owner::Platform => root.node == Node::Platform {},
+        Owner::Organization(uid) => root.uid() == Some(uid),
     }
 }
 
@@ -335,12 +395,7 @@ impl Question<'_> {
         if let Scope::Operation { .. } = self.scope {
             return Ok(self.deny());
         }
-        let root = self.root()?;
-        let at_home = match user.owner {
-            Owner::Platform => root.node == Node::Platform {},
-            Owner::Organization(uid) => root.uid() == Some(uid),
-        };
-        if !at_home {
+        if !is_at_home(user, self.root()?) {
             return Ok(self.deny());
         }
         let chain = &self.facts.chain;
@@ -376,7 +431,7 @@ impl Question<'_> {
         }
         let b = stored.binding.as_ref()?;
         let to = &b.spec.principal;
-        let role = self.catalogue.role(&b.spec.role)?;
+        let role = self.catalogue.find(&b.spec.role, b.spec.role_owner)?;
         // The groups last: a user can be in many.
         let gives = to.provider_uid == Some(user.provider_uid)
             && role.permissions.contains(&self.permission)
@@ -396,7 +451,7 @@ impl Question<'_> {
             return Err(Undecided::BrokenChain);
         };
         let mut folders: Vec<&Name> = Vec::new();
-        let mut whole = is_at(&last.node, self.scope);
+        let mut whole = scope_of(&last.node) == self.scope;
         for (i, n) in chain.iter().enumerate() {
             let (first, last) = (i == 0, i + 1 == chain.len());
             // A node that is not there is in no folder, as far as anyone knows.

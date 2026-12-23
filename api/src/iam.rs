@@ -5,9 +5,15 @@
 //! It reaches that node and everything below it. A binding is never changed: it is deleted, and
 //! another is made.
 //!
+//! Some roles are predefined, the same everywhere; others are made by an organization or by the
+//! platform's operators for themselves (*custom* roles). A predefined role and a custom one can
+//! have the same name: a custom role is always named with its [`RoleOwner`], and a name alone is a
+//! predefined role's.
+//!
 //! What a role holds, and who is allowed what, is the server's to say; this module has the types
 //! of the requests and answers.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -22,6 +28,16 @@ pub const MAX_PRINCIPAL_ID_LEN: usize = 255;
 pub const MAX_ROLE_BINDINGS_PER_NODE: usize = 256;
 /// What the name of a role of the platform starts with, and of no other role.
 pub const PLATFORM_ROLE_PREFIX: &str = "platform.";
+/// Most custom roles of one owner: an organization, or the platform.
+pub const MAX_CUSTOM_ROLES_PER_OWNER: usize = 64;
+/// Most permissions in a custom role, which has at least one.
+pub const MAX_ROLE_PERMISSIONS: usize = 128;
+/// Longest title of a custom role, in bytes.
+pub const MAX_ROLE_TITLE_LEN: usize = 64;
+/// Longest description of a custom role, in bytes.
+pub const MAX_ROLE_DESCRIPTION_LEN: usize = 256;
+/// Longest custom role as the server stores it, in bytes.
+pub const MAX_ROLE_RECORD_LEN: usize = 8 * 1024;
 
 /// What is wrong with a role's name or a role binding. No message repeats a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -38,8 +54,12 @@ pub enum RoleBindingError {
         "principal.id must be 1 to {MAX_PRINCIPAL_ID_LEN} bytes without control or hidden characters"
     )]
     PrincipalId,
-    #[error("principal.provider_uid is set by the server")]
+    #[error("principal.provider_uid and role_uid are set by the server")]
     ServerSet,
+    #[error("role_owner is \"organization\" or \"platform\", or left out for a predefined role")]
+    RoleOwner,
+    #[error("a role with a role_owner is named as other objects are, without a \".\"")]
+    CustomRoleName,
 }
 
 /// A role's name: a [`Name`], or `platform.` and a [`Name`] for a role of the platform.
@@ -84,6 +104,55 @@ impl fmt::Display for RoleName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Who a custom role belongs to. A predefined role has no owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleOwner {
+    /// The organization of the node the role is granted on, never another.
+    Organization,
+    Platform,
+    /// Any word this version does not know, one of a later release. There is no such role here: it
+    /// gives nothing and is never granted. Never read as no owner, which would name the predefined
+    /// role of that name.
+    Other,
+}
+
+impl RoleOwner {
+    /// Whether a role of this owner and name can be granted on a node of this kind, if there is
+    /// one.
+    pub fn check_on(self, role: &RoleName, kind: NodeKind) -> Result<(), RoleBindingError> {
+        match (self, kind) {
+            (Self::Other, _) => Err(RoleBindingError::RoleOwner),
+            _ if role.is_platform() => Err(RoleBindingError::CustomRoleName),
+            (Self::Organization, NodeKind::Platform) => Err(RoleBindingError::TenantRole),
+            (Self::Platform, NodeKind::Platform) | (Self::Organization, _) => Ok(()),
+            (Self::Platform, _) => Err(RoleBindingError::PlatformRole),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RoleOwner {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(d)?.as_str() {
+            "organization" => Self::Organization,
+            "platform" => Self::Platform,
+            _ => Self::Other,
+        })
+    }
+}
+
+/// The owner, if it is one that this version knows.
+fn known<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RoleOwner>, D::Error> {
+    let owner = RoleOwner::deserialize(d)?;
+    Ok(Some(owner).filter(|o| *o != RoleOwner::Other))
+}
+
+/// The value of a field that is there: `null` is refused. Read as a field left out, it would turn
+/// a custom role into the predefined one of its name.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 /// Where a role is granted. Not a [`crate::Scope`], which says where a resource lives: nothing
@@ -169,6 +238,22 @@ pub struct Principal {
 #[serde(deny_unknown_fields)]
 pub struct RoleBindingSpec {
     pub role: RoleName,
+    /// Whose role it is. Left out for a predefined role, and then no other role is meant.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known"
+    )]
+    pub role_owner: Option<RoleOwner>,
+    /// Server-set, and refused in a request: the uid of a custom role, absent for a predefined one.
+    /// A role deleted and made again under its name is another one, and gets none of the first
+    /// one's bindings.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role_uid: Option<Uuid>,
     pub principal: Principal,
 }
 
@@ -183,9 +268,17 @@ impl CreateRoleBindingRequest {
     /// Checks a request for a binding on a node of this kind. Whether there is such a role, and
     /// such a provider, only the server knows.
     pub fn validate(&self, on: NodeKind) -> Result<(), RoleBindingError> {
-        let RoleBindingSpec { role, principal } = &self.spec;
-        role.check_on(on)?;
-        if principal.provider_uid.is_some() {
+        let RoleBindingSpec {
+            role,
+            role_owner,
+            role_uid,
+            principal,
+        } = &self.spec;
+        match role_owner {
+            None => role.check_on(on)?,
+            Some(owner) => owner.check_on(role, on)?,
+        }
+        if role_uid.is_some() || principal.provider_uid.is_some() {
             return Err(RoleBindingError::ServerSet);
         }
         let id = &principal.id;
@@ -236,8 +329,12 @@ pub enum NotApplied {
     Unreadable,
     /// It was made on an earlier object of the node's name.
     AnotherIncarnation,
-    /// The server knows no role of this name.
+    /// The server knows no role of this name and owner.
     UnknownRole,
+    /// The role was deleted, and another made under its name.
+    RoleReplaced,
+    /// What is stored of the role is not a role that this server writes.
+    RoleUnreadable,
     /// The role is not one that is granted on this kind of node.
     MisplacedRole,
     /// The identity provider was deleted.
@@ -282,16 +379,148 @@ pub struct Policy {
     pub inherited_hidden: bool,
 }
 
-/// Answer to `GET /v1/roles/{role}`.
+/// What is wrong with a custom role. No message repeats a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RoleError {
+    #[error("title is longer than {MAX_ROLE_TITLE_LEN} bytes or has control or hidden characters")]
+    Title,
+    #[error(
+        "description is longer than {MAX_ROLE_DESCRIPTION_LEN} bytes or has control or hidden characters"
+    )]
+    Description,
+    #[error("a role has 1 to {MAX_ROLE_PERMISSIONS} permissions")]
+    PermissionCount,
+    #[error("a permission is there twice")]
+    PermissionTwice,
+    #[error("the name of a permission has control or hidden characters")]
+    PermissionName,
+}
+
+/// Body of a `POST` that makes a custom role. Its name and its owner are in the address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRoleRequest {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// The names of the permissions it holds.
+    pub permissions: Vec<String>,
+}
+
+impl CreateRoleRequest {
+    /// Whether there are such permissions, and whether the name is free, only the server knows.
+    pub fn validate(&self) -> Result<(), RoleError> {
+        validate_role(
+            Some(&self.title),
+            Some(&self.description),
+            Some(&self.permissions),
+        )
+    }
+}
+
+/// Body of a `PATCH` of a custom role. What is left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRoleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The whole new list: a permission that is not in it is taken out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<String>>,
+    /// Refuses the change when the role is no longer the one this etag was read with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
+}
+
+impl UpdateRoleRequest {
+    /// Whether there are such permissions, only the server knows.
+    pub fn validate(&self) -> Result<(), RoleError> {
+        validate_role(
+            self.title.as_deref(),
+            self.description.as_deref(),
+            self.permissions.as_deref(),
+        )
+    }
+}
+
+fn validate_role(
+    title: Option<&str>,
+    description: Option<&str>,
+    permissions: Option<&[String]>,
+) -> Result<(), RoleError> {
+    let shows = |s: &str| !s.chars().any(crate::is_hidden);
+    let ok = |s: Option<&str>, max| s.is_none_or(|s| s.len() <= max && shows(s));
+    if !ok(title, MAX_ROLE_TITLE_LEN) {
+        return Err(RoleError::Title);
+    }
+    if !ok(description, MAX_ROLE_DESCRIPTION_LEN) {
+        return Err(RoleError::Description);
+    }
+    let Some(permissions) = permissions else {
+        return Ok(());
+    };
+    if !(1..=MAX_ROLE_PERMISSIONS).contains(&permissions.len()) {
+        return Err(RoleError::PermissionCount);
+    }
+    let mut seen = BTreeSet::new();
+    for p in permissions {
+        if !shows(p) {
+            return Err(RoleError::PermissionName);
+        }
+        if !seen.insert(p) {
+            return Err(RoleError::PermissionTwice);
+        }
+    }
+    Ok(())
+}
+
+/// A role, predefined or custom.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Role {
     pub name: RoleName,
+    /// Absent for a predefined role, as is all that says who made it and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<RoleOwner>,
+    /// A role made again under its name has another uid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
     pub title: String,
     pub description: String,
     /// The kinds of node it can be granted on.
     pub granted_on: Vec<NodeKind>,
     /// The names of the permissions it holds (`compute.instances.get`), sorted.
     pub permissions: Vec<String>,
+    /// Permissions it was stored with that this server does not know: they give nothing here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_permissions: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub create_time: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub update_time: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+    /// What is stored cannot be read: the role gives nothing, and only its name and owner are known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+    /// A custom role with the name of a predefined one, which a later release added. They are two
+    /// roles.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_name_as_predefined: bool,
 }
 
 /// The `details` of a `403 PERMISSION_DENIED`: what was refused, and which roles would do. It says
@@ -301,8 +530,12 @@ pub struct PermissionDenied {
     pub permission: String,
     /// The node the permission was asked on, as the request named it.
     pub resource: String,
-    /// The roles that hold the permission on that kind of node.
+    /// The predefined roles that hold the permission on that kind of node.
     pub roles: Vec<RoleName>,
+    /// The custom roles that do, of the organization or the platform the node is in. Left out for a
+    /// caller who does not belong to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_roles: Vec<RoleName>,
     /// The rules that refused it. Always empty in this version.
     #[serde(default)]
     pub decided_by: Vec<String>,

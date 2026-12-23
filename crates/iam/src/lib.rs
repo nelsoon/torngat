@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+mod class;
+mod custom;
 mod decide;
 mod permission;
 mod role;
@@ -17,9 +19,13 @@ use std::fmt;
 use torngat_api::Name;
 use torngat_pki::admin::AdminFingerprint;
 
+pub use class::Class;
+pub use custom::{
+    Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
+};
 pub use decide::{
     By, Facts, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, Undecided, User, Who,
-    damaged, decide, may_give, standing,
+    custom_roles_for, damaged, decide, first_lacking, may_give, may_give_role, standing,
 };
 pub use permission::Permission;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
