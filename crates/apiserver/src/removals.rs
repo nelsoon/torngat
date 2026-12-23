@@ -7,8 +7,8 @@
 //!   Q238): one compare-and-swap of the removal record writes `forced`, `by` and `force_at`. Asked
 //!   again before it started, it replaces them, counted from the new request;
 //!   `POST /v1/platform/nodes/{node}:withdrawForce` ([`withdraw_force`]) clears them (Q239 c).
-//!   Both are refused once the leader started the force. Each is logged at info with the
-//!   administrator's fingerprint (a withdrawn force leaves no trace in the record).
+//!   Both are refused once the leader started the force. Each is logged at info with
+//!   who asked (a withdrawn force leaves no trace in the record).
 //!
 //! - `POST /v1/platform/nodes/{node}:forceRemoveRole` ([`force_remove_role`]) and
 //!   `POST /v1/platform/members/{node}:forget` ([`forget`]) end the wait for one removed member
@@ -247,9 +247,9 @@ async fn force_compute(
 /// Q239 c): clears the force of removal `number` of `compute` while it waits, in one
 /// compare-and-swap of the removal record; the removal is a normal one again, and the role can be
 /// given back. Refused for a node that does not exist (`404`), a removal that is not that one or
-/// not open, one with no force, and one whose force has started. Logged at info with the
-/// administrator's fingerprint (the record keeps no trace of it). The answer is the removal as now
-/// written.
+/// not open, one with no force, and one whose force has started. Logged at info with who
+/// asked, by label, and the fingerprint of an administrator key (the record keeps no trace of it).
+/// The answer is the removal as now written.
 async fn withdraw_force(
     st: &AppState,
     node: &str,

@@ -1581,6 +1581,22 @@ mod tests {
         serde_json::to_vec(&v).unwrap()
     }
 
+    /// A node update refuses nobody for not being an administrator key: its author is only logged.
+    /// Whether the caller may make it is their permission's to say.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_account_can_change_a_node_s_roles() {
+        let (held, st, key, _, _) = node(json!(["compute"])).await;
+        let app = crate::testing::service_account(1);
+        let update = Ok(Json(json!({"spec": {"roles": []}})));
+        let r = update_node(State(st.clone()), Path("n1".into()), Extension(app), update).await;
+        let Json(answer) = r.unwrap();
+        assert!(answer.spec.roles.is_empty(), "{:?}", answer.spec);
+        let stored = st.seam.get(&key).await.unwrap().unwrap();
+        let stored: Node = decode(&st, stored).unwrap();
+        assert!(stored.spec.roles.is_empty(), "{:?}", stored.spec);
+        held.store.shutdown().await.unwrap();
+    }
+
     /// A force that lands between the give-back's read of the removal record and its write
     /// refuses the give-back ("withdraw the force first"): the transaction's condition on the
     /// record fails, and the check made again from the record as it is now is the answer.
