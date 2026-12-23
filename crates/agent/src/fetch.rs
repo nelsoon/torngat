@@ -4,36 +4,23 @@
 //! - every address that the host name resolves to is checked, at every redirect, and the
 //!   connection goes to an address that was checked (a second lookup could answer otherwise);
 //! - loopback, link-local (cloud metadata), multicast, reserved and documentation addresses are
-//!   never reached; private and shared (CGNAT) ones only where the operator allows them;
+//!   never reached; private and shared (CGNAT) ones only where the operator allows them (these
+//!   rules and the checked connection are `torngat_fetch`'s);
 //! - the length must be announced and is enforced, the checksum is computed while writing, and
 //!   connecting, the answer, each read and the number of redirects are bounded.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Empty};
-use hyper::body::{Bytes, Incoming};
-use hyper::{Request, Response, StatusCode, Uri, header};
-use hyper_util::rt::TokioIo;
-use rustls::pki_types::ServerName;
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::{Response, StatusCode, Uri, header};
 use sha2::Digest;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 use torngat_api::image::{Checksum, valid_url};
-
-/// Which addresses a download may reach.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reach {
-    /// Public addresses only.
-    Public,
-    /// Also private and shared (CGNAT) ones: for platform images, where the operator allows a
-    /// mirror on their own network.
-    Private,
-    /// Anything but the unspecified address: tests only.
-    #[cfg(test)]
-    Loopback,
-}
+pub use torngat_fetch::Reach;
+use torngat_fetch::{Dial, DialError, Names};
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -104,73 +91,19 @@ pub enum FetchError {
     Config(String),
 }
 
-/// Whether a download may reach `ip`.
-pub fn allowed(ip: IpAddr, reach: Reach) -> bool {
-    match ip {
-        IpAddr::V4(v4) => allowed_v4(v4, reach),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => allowed_v4(v4, reach),
-            None => allowed_v6(v6, reach),
-        },
+impl From<DialError> for FetchError {
+    fn from(e: DialError) -> Self {
+        match e {
+            DialError::Url => Self::Url,
+            DialError::NotAllowed(host) => Self::NotAllowed(host),
+            DialError::Connect(host) => Self::Connect(host),
+            DialError::Tls(host, e) => Self::Tls(host, e),
+            DialError::Http(e) => Self::Http(e),
+            DialError::Timeout => Self::Timeout,
+            DialError::NoRoots => Self::NoRoots,
+            DialError::Config(e) => Self::Config(e),
+        }
     }
-}
-
-fn in_v4(ip: Ipv4Addr, net: [u8; 4], len: u32) -> bool {
-    let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
-    u32::from(ip) & mask == u32::from(Ipv4Addr::from(net)) & mask
-}
-
-fn allowed_v4(ip: Ipv4Addr, reach: Reach) -> bool {
-    #[cfg(test)]
-    if reach == Reach::Loopback {
-        return !ip.is_unspecified();
-    }
-    const NEVER: &[([u8; 4], u32)] = &[
-        ([0, 0, 0, 0], 8),       // "this network"
-        ([127, 0, 0, 0], 8),     // loopback
-        ([169, 254, 0, 0], 16),  // link-local, cloud metadata
-        ([192, 0, 0, 0], 24),    // IETF protocol assignments
-        ([192, 0, 2, 0], 24),    // documentation
-        ([192, 88, 99, 0], 24),  // 6to4 relays
-        ([198, 18, 0, 0], 15),   // benchmarking
-        ([198, 51, 100, 0], 24), // documentation
-        ([203, 0, 113, 0], 24),  // documentation
-        ([224, 0, 0, 0], 4),     // multicast
-        ([240, 0, 0, 0], 4),     // reserved, broadcast
-    ];
-    const PRIVATE: &[([u8; 4], u32)] = &[
-        ([10, 0, 0, 0], 8),
-        ([100, 64, 0, 0], 10), // shared (CGNAT)
-        ([172, 16, 0, 0], 12),
-        ([192, 168, 0, 0], 16),
-    ];
-    if NEVER.iter().any(|(n, l)| in_v4(ip, *n, *l)) {
-        return false;
-    }
-    reach == Reach::Private || !PRIVATE.iter().any(|(n, l)| in_v4(ip, *n, *l))
-}
-
-fn in_v6(ip: Ipv6Addr, net: [u16; 8], len: u32) -> bool {
-    let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
-    u128::from(ip) & mask == u128::from(Ipv6Addr::from(net)) & mask
-}
-
-fn allowed_v6(ip: Ipv6Addr, reach: Reach) -> bool {
-    #[cfg(test)]
-    if reach == Reach::Loopback {
-        return !ip.is_unspecified();
-    }
-    // Only global unicast (2000::/3) can be public.
-    if !in_v6(ip, [0x2000, 0, 0, 0, 0, 0, 0, 0], 3) {
-        return reach == Reach::Private && in_v6(ip, [0xfc00, 0, 0, 0, 0, 0, 0, 0], 7);
-    }
-    const NEVER: &[([u16; 8], u32)] = &[
-        ([0x2001, 0, 0, 0, 0, 0, 0, 0], 23), // IETF protocol assignments, Teredo
-        ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32), // documentation
-        ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16), // 6to4: an IPv4 address inside
-        ([0x3fff, 0, 0, 0, 0, 0, 0, 0], 20), // documentation
-    ];
-    !NEVER.iter().any(|(n, l)| in_v6(ip, *n, *l))
 }
 
 pub(crate) enum Hasher {
@@ -240,9 +173,7 @@ pub struct Fetcher {
 impl Fetcher {
     /// Trusts the system's certificate authorities (with the operator's own, if added there).
     pub fn new(reach: Reach, limits: Limits) -> Result<Self, FetchError> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        Self::with_roots(roots, reach, limits)
+        Self::with_roots(torngat_fetch::system_roots(), reach, limits)
     }
 
     pub fn with_roots(
@@ -250,17 +181,8 @@ impl Fetcher {
         reach: Reach,
         limits: Limits,
     ) -> Result<Self, FetchError> {
-        if roots.is_empty() {
-            return Err(FetchError::NoRoots);
-        }
-        let provider = torngat_pki::tls::provider();
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| FetchError::Config(e.to_string()))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
         Ok(Self {
-            tls: Arc::new(tls),
+            tls: torngat_fetch::client_config(roots)?,
             reach,
             limits,
         })
@@ -354,8 +276,15 @@ impl Fetcher {
     /// The answer to a GET of `url`, after redirects: always 200.
     async fn get(&self, url: &str) -> Result<Response<Incoming>, FetchError> {
         let mut uri = parse(url)?;
+        let dial = Dial {
+            tls: &self.tls,
+            reach: self.reach,
+            connect: self.limits.connect,
+            answer: self.limits.response,
+            names: &Names::System,
+        };
         for hop in 0..=self.limits.max_redirects {
-            let resp = timeout(self.limits.response, self.request(&uri))
+            let resp = timeout(self.limits.response, dial.get(&uri, ()))
                 .await
                 .map_err(|_| FetchError::Timeout)??;
             let status = resp.status();
@@ -386,81 +315,6 @@ impl Fetcher {
         }
         Err(FetchError::Redirects(self.limits.max_redirects))
     }
-
-    /// The addresses of `uri`'s host, if the download may reach all of them.
-    async fn addresses(&self, uri: &Uri) -> Result<(String, Vec<SocketAddr>), FetchError> {
-        let host = uri.host().ok_or(FetchError::Url)?;
-        let port = uri.port_u16().unwrap_or(443);
-        // An IPv6 literal comes in brackets.
-        let bare = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_owned();
-        let addrs: Vec<SocketAddr> = match bare.parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_) => timeout(
-                self.limits.connect,
-                tokio::net::lookup_host((bare.as_str(), port)),
-            )
-            .await
-            .map_err(|_| FetchError::Timeout)?
-            .map_err(|_| FetchError::NotAllowed(bare.clone()))?
-            .collect(),
-        };
-        if addrs.is_empty() {
-            return Err(FetchError::NotAllowed(bare));
-        }
-        // All of them: which one a later connection gets is not ours to choose.
-        if !addrs.iter().all(|a| allowed(a.ip(), self.reach)) {
-            return Err(FetchError::NotAllowed(bare));
-        }
-        Ok((bare, addrs))
-    }
-
-    async fn request(&self, uri: &Uri) -> Result<Response<Incoming>, FetchError> {
-        let (host, addrs) = self.addresses(uri).await?;
-        let mut tcp = None;
-        for a in &addrs {
-            if let Ok(Ok(s)) = timeout(self.limits.connect, tokio::net::TcpStream::connect(a)).await
-            {
-                tcp = Some(s);
-                break;
-            }
-        }
-        let tcp = tcp.ok_or_else(|| FetchError::Connect(host.clone()))?;
-        let name = ServerName::try_from(host.clone()).map_err(|_| FetchError::Url)?;
-        let tls = timeout(
-            self.limits.connect,
-            tokio_rustls::TlsConnector::from(self.tls.clone()).connect(name, tcp),
-        )
-        .await
-        .map_err(|_| FetchError::Timeout)?
-        .map_err(|e| FetchError::Tls(host.clone(), e.to_string()))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .map_err(|e| FetchError::Http(e.to_string()))?;
-        // Ends when the answer and the sender are dropped.
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let authority = uri.authority().map(|a| a.as_str()).unwrap_or(&host);
-        // "https://h?q" has a query and no path.
-        let path = match uri.path_and_query().map(|p| p.as_str()) {
-            None | Some("") => "/".to_owned(),
-            Some(q) if q.starts_with('?') => format!("/{q}"),
-            Some(p) => p.to_owned(),
-        };
-        let req = Request::get(path)
-            .header(header::HOST, authority)
-            .header(header::USER_AGENT, "torngat")
-            .header(header::ACCEPT_ENCODING, "identity")
-            .body(Empty::<Bytes>::new())
-            .map_err(|e| FetchError::Http(e.to_string()))?;
-        sender
-            .send_request(req)
-            .await
-            .map_err(|e| FetchError::Http(e.to_string()))
-    }
 }
 
 #[cfg(test)]
@@ -468,60 +322,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use tokio::io::{AsyncBufReadExt, BufReader};
-
-    #[test]
-    fn addresses() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        for public in [
-            "1.1.1.1",
-            "8.8.8.8",
-            "2606:4700::1111",
-            "::ffff:1.1.1.1",
-            "100.128.0.1",
-        ] {
-            assert!(allowed(ip(public), Reach::Public), "{public}");
-            assert!(allowed(ip(public), Reach::Private), "{public}");
-        }
-        for private in [
-            "10.0.0.1",
-            "172.16.0.1",
-            "172.31.255.255",
-            "192.168.1.1",
-            "100.64.0.1",
-            "fd00::1",
-            "::ffff:10.0.0.1",
-        ] {
-            assert!(!allowed(ip(private), Reach::Public), "{private}");
-            assert!(allowed(ip(private), Reach::Private), "{private}");
-        }
-        for never in [
-            "0.0.0.0",
-            "127.0.0.1",
-            "169.254.169.254",
-            "224.0.0.1",
-            "255.255.255.255",
-            "192.0.2.1",
-            "198.18.0.1",
-            "::",
-            "::1",
-            "fe80::1",
-            "ff02::1",
-            "fec0::1",
-            "::ffff:127.0.0.1",
-            "::ffff:169.254.169.254",
-            "64:ff9b::a00:1",
-            "2001::1",
-            "2001:db8::1",
-            "2002:a00:1::",
-            "::127.0.0.1",
-            "100::1",
-        ] {
-            assert!(!allowed(ip(never), Reach::Public), "{never}");
-            assert!(!allowed(ip(never), Reach::Private), "{never}");
-        }
-        // Just outside 172.16.0.0/12.
-        assert!(allowed(ip("172.32.0.1"), Reach::Public));
-    }
 
     #[test]
     fn redirects() {
