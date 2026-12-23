@@ -2502,8 +2502,24 @@ fn logged(f: impl FnOnce()) -> String {
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
+    // With one subscriber in the process, `tracing` asks only the thread that first reaches a log line
+    // whether the line is wanted, and keeps the answer for all. With two it asks both (#139).
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     tracing::subscriber::with_default(subscriber, f);
     String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+/// [`logged`] has its own thread's line, and that one alone, when another thread, without a
+/// subscriber, reached the line first (#139).
+#[test]
+fn a_line_another_thread_reached_first_is_captured() {
+    let log = || super::super::log_passes(&PassCounts::default(), Duration::from_secs(60));
+    let text = logged(|| {
+        std::thread::spawn(log).join().unwrap();
+        log();
+    });
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("window_s=60"), "{text}");
 }
 
 /// #144 S2-4b, promised fix (fails first: a pause for a refused fence said "the store answers no

@@ -1,16 +1,17 @@
 //! Decisions, case by case.
 
 use torngat_api::iam::{MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, RoleBinding};
+use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    By, Catalogue, Facts, Give, Outcome, Owner, Permission, Principal, Provider, Scope, Undecided,
-    User, Who, damaged, decide, may_give, standing,
+    By, Catalogue, Evaluator, Facts, Give, Outcome, Owner, Permission, Principal, Provider, Roles,
+    Scope, Undecided, User, Who, damaged, decide, may_give, standing,
 };
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::roles::{TENANT_ROLES, net_ops};
 use crate::world::{
-    DAMAGES, World, active, folder, name, org, principal, project, role, scope, uid,
+    DAMAGES, World, active, folder, name, org, person, principal, project, role, scope, uid,
 };
 
 const READ: Permission = Permission::ComputeInstancesGet;
@@ -100,6 +101,27 @@ fn nothing_is_allowed_without_a_grant_but_to_the_key() {
     }
 }
 
+/// The same through the gate's evaluator, for a person as who makes a request: whoever they are and
+/// whatever their token says of groups, a grant to someone else gives them nothing.
+#[test]
+fn a_user_without_a_grant_is_refused() {
+    let mut w = world();
+    for to in ["bob", "group:dev"] {
+        w.grant(100, &org("acme"), "admin", principal(CORP, to));
+    }
+    let roles = Roles::default();
+    let staff = Groups::Stated(vec!["staff".to_owned()]);
+    for groups in [Groups::NotStated, Groups::Stated(Vec::new()), staff] {
+        let who = roles.who(&person(CORP, "ann", groups));
+        for p in Permission::ALL {
+            for on in everywhere() {
+                let told = roles.decide(&w.facts(&on), &who, *p, scope(&on));
+                assert!(matches!(told, Ok(Outcome::Deny { .. })), "{p} on {on}");
+            }
+        }
+    }
+}
+
 /// I3: every role, granted on every node, gives each permission it holds on that node and on what
 /// is below it, and nothing anywhere else.
 #[test]
@@ -182,6 +204,10 @@ fn a_user_of_one_organization_gets_nothing_in_another() {
     let corp = w.providers[0].1;
     w.providers.push((org("umbrella"), corp));
     w.providers.push((Node::Platform {}, corp));
+    // The same from the principal of a request.
+    let groups = Groups::Stated(vec!["staff".to_owned(), "ops".to_owned()]);
+    let caller = Who::from(&person(CORP, "ann", groups));
+    assert_eq!(caller, ann());
     for p in Permission::ALL {
         for on in [
             org("umbrella"),
@@ -189,7 +215,14 @@ fn a_user_of_one_organization_gets_nothing_in_another() {
             Node::Platform {},
         ] {
             assert!(!w.allows(&ann(), *p, &on), "{p} on {on}");
+            assert!(!w.allows(&caller, *p, &on), "{p} on {on}");
         }
+    }
+    // In their own organization the same person has what they and their group are given.
+    for to in ["ann", "group:ops"] {
+        let mut w = world();
+        w.grant(100, &org("acme"), "admin", principal(CORP, to));
+        assert!(w.allows(&caller, WRITE, &project("acme", "web")), "{to}");
     }
     // Umbrella's own Ann has the role.
     let theirs = user(Owner::Organization(uid(6)), OTHER);
