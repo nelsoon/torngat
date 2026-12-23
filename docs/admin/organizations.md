@@ -75,7 +75,8 @@ torngat org delete acme
 delete again, with `--uid UID`. In a script, give the `uid` yourself: by then, another project may have the name.
 
 An answer with a `cleanup` text means that the object is deleted, but that not all that was kept of it is removed yet: send
-the same delete again (a project's with `--uid`), until it answers `404`.
+the same delete again (a project's with `--uid`), until it answers `404`. A `403` after a project's delete can mean that it
+succeeded and that the caller's role went with the project: an `admin` of the organization can send it again to finish.
 
 ## From a program
 
@@ -115,6 +116,7 @@ organization: it answers the one the first request made, as it is now.
 | `200` | deleted. With a `cleanup` text: send the same delete again, until `404`, to remove the rest of what was kept of it |
 | `503`, "what the deleted ... left is still being removed" | deleted by an earlier try, and what was kept of it is still being removed: send the same delete again |
 | `404 NOT_FOUND` | there is none of this name: it was deleted, perhaps by an earlier try of yours |
+| `403 PERMISSION_DENIED` | the caller has no right to delete it, or, for a project, had it by a role on the project that an earlier try already deleted |
 | `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Nothing was changed |
 | `409 ABORTED`, "has another uid" | the name is another object's now. Yours is gone |
 | `409 ABORTED`, "changed: read it again" | other deletes of it ran at the same time. Read it, and send the delete again if it is still there |
