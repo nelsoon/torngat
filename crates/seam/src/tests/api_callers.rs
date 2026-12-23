@@ -37,14 +37,15 @@ const NODE_FACING: [&str; 10] = [
 ];
 
 /// The customers' caller writes nothing of the platform, and in a keyspace of resources nothing
-/// outside an organization; it reads no node, pool, member, join token nor other setting.
+/// outside an organization; it reads no platform image, node, pool, member, join token nor other
+/// setting.
 #[test]
 fn the_tenant_lists_hold_no_platform_write() {
     let (reads, writes) = (Caller::Tenant.reads(), Caller::Tenant.writes());
     for w in writes.allowed {
         assert!(!w.starts_with("platform") && !w.starts_with("keys"), "{w}");
-        let whole = ["ops", "tenancy"].contains(w);
-        assert!(whole || w.ends_with("/orgs"), "{w}");
+        let tenancy = ["tenancy/organizations", "tenancy/state"].contains(w);
+        assert!(tenancy || w.ends_with("/orgs"), "{w}");
     }
     for k in [
         "images/images/debian",
@@ -54,6 +55,8 @@ fn the_tenant_lists_hold_no_platform_write() {
         "platform/volumetypes/fast",
         "iam/platform/state",
         "iam/platform/bindings/b1",
+        "ops/operations/platform/o1",
+        "tenancy/requests/organizations/r1",
     ] {
         assert!(!writes.holds_key(k), "{k}");
     }
@@ -61,8 +64,11 @@ fn the_tenant_lists_hold_no_platform_write() {
         "compute",
         "iam/platform",
         "images",
+        "images/images",
         "network",
         "network/allocations",
+        "ops",
+        "ops/operations",
         "platform/bootchecks",
         "platform/hostnetworks",
         "platform/jointokens",
@@ -75,6 +81,8 @@ fn the_tenant_lists_hold_no_platform_write() {
         "platform/settings/tpm",
         "platform/storagepools",
         "storage",
+        "tenancy",
+        "tenancy/requests",
     ] {
         assert!(!reads.holds_prefix(p), "{p}");
     }
@@ -211,8 +219,8 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
 }
 
 /// Each side of the API is given the certificate of its own name alone, in both forms: another's is
-/// refused before the operation is asked. Of the other two, the serving program has every listener
-/// until the sides are programs, and the scheduling program none.
+/// refused before the operation is asked. Of the other two, the serving program is given
+/// the names of the listeners it has, not the operators', and the scheduling program none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_caller_gets_only_its_own_server_name() {
     const ROLES: [ServerRole; 3] = [
@@ -226,7 +234,7 @@ async fn each_caller_gets_only_its_own_server_name() {
     for (caller, own) in [
         (Caller::Tenant, &[ServerRole::Api][..]),
         (Caller::Platform, &[ServerRole::Platform]),
-        (Caller::Serving, &ROLES),
+        (Caller::Serving, &[ServerRole::Controller, ServerRole::Api]),
         (Caller::Scheduling, &[]),
     ] {
         assert_eq!(caller.server_roles(), own, "{caller:?}");
@@ -267,8 +275,11 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
                 "platform/nodes/n1",
                 "network/allocations/p1",
                 "iam/platform/state",
+                "images/images/debian",
+                "ops/operations/platform/o1",
+                "tenancy/requests/organizations/r1",
             ][..],
-            &["platform/volumetypes/fast", "images/images/debian"][..],
+            &["platform/volumetypes/fast"][..],
         ),
         (
             Caller::Platform,
@@ -277,6 +288,8 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
                 "compute/orgs/acme/x",
                 "storage/orgs/acme/x",
                 "iam/platform/state",
+                "tenancy/orgs/acme/projects/web",
+                "tenancy/state/orgs/acme/projects/web",
             ],
         ),
     ] {

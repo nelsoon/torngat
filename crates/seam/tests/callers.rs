@@ -2,9 +2,11 @@
 //! file under `src/` that names a join's registration is one of the platform's
 //! (`a_registration_is_named_only_by_the_join_and_the_api`, `crates/controller/src/join.rs`).
 
-use torngat_seam::Caller;
+use std::collections::BTreeSet;
+
 use torngat_seam::bounds::Bounds;
-use torngat_seam::server::{PLATFORM_CALLS, TENANT_CALLS};
+use torngat_seam::server::{PLATFORM_CALLS, SERVING_CALLS, TENANT_CALLS};
+use torngat_seam::{Caller, List};
 
 /// How many operations `calls` holds: which they are is pinned beside the lists of calls
 /// (`crates/seam/src/tests/api_callers.rs`).
@@ -74,7 +76,9 @@ fn the_callers_lists_known_answer() {
         "platform/settings",
         "platform/storagepools",
         "platform/volumetypes",
-        "tenancy",
+        "tenancy/organizations",
+        "tenancy/requests",
+        "tenancy/state/organizations",
     ];
     let platform_deletes = [
         "iam/gone/orgs",
@@ -88,16 +92,19 @@ fn the_callers_lists_known_answer() {
         "compute/orgs",
         "iam/gone/orgs",
         "iam/orgs",
-        "images/images",
         "images/orgs",
         "network/orgs",
-        "ops",
+        "ops/operations/orgs",
+        "ops/requests/orgs",
+        "ops/volumerequests/orgs",
         "platform/providernetworks",
         "platform/settings/adminkeys",
         "platform/settings/images",
         "platform/volumetypes",
         "storage/orgs",
-        "tenancy",
+        "tenancy/organizations",
+        "tenancy/orgs",
+        "tenancy/state",
     ];
     let tenant_writes = [
         "compute/orgs",
@@ -105,9 +112,13 @@ fn the_callers_lists_known_answer() {
         "iam/orgs",
         "images/orgs",
         "network/orgs",
-        "ops",
+        "ops/operations/orgs",
+        "ops/requests/orgs",
+        "ops/volumerequests/orgs",
         "storage/orgs",
-        "tenancy",
+        "tenancy/organizations",
+        "tenancy/orgs",
+        "tenancy/state",
     ];
     let t = Caller::Tenant;
     assert_eq!(t.reads().allowed, tenant_reads);
@@ -166,5 +177,54 @@ fn the_callers_lists_known_answer() {
             STORE_CALLS.len() + operations(calls),
             "of another service"
         );
+    }
+}
+
+/// Whether the caller of `of` may do to every key of `list` what `of` allows.
+fn inside(list: &List, of: &List) -> bool {
+    let under = |path: &str, rule: &str| {
+        path.strip_prefix(rule)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    list.allowed.iter().all(|a| {
+        of.allowed.iter().any(|o| under(a, o))
+            // What the wider list leaves out, the narrower does not hold or leaves out too.
+            && of.but.iter().all(|b| {
+                !under(a, b) && (!under(b, a) || list.but.iter().any(|own| under(b, own)))
+            })
+    })
+}
+
+/// Until each side of the API is a program, its routes run on the serving program's handle (#571),
+/// while the API's tests run on each side's own: what a side may do, the serving program may do too.
+/// A key added to a side's list alone would pass those tests and be refused in the running program.
+#[test]
+fn each_side_s_lists_lie_inside_the_serving_caller_s() {
+    let serving = Caller::Serving;
+    let calls: BTreeSet<_> = SERVING_CALLS.iter().flat_map(|l| l.iter()).collect();
+    for (side, its_calls) in [
+        (Caller::Tenant, TENANT_CALLS),
+        (Caller::Platform, PLATFORM_CALLS),
+    ] {
+        assert!(inside(side.reads(), serving.reads()), "{side:?} reads");
+        assert!(inside(side.writes(), serving.writes()), "{side:?} writes");
+        assert!(
+            inside(side.deletes_only(), serving.writes()),
+            "{side:?} deletes"
+        );
+        let mut local = side.local_gets().iter();
+        assert!(local.all(|k| serving.local_gets().contains(k)), "{side:?}");
+        let mut its_calls = its_calls.iter().flat_map(|l| l.iter());
+        assert!(its_calls.all(|c| calls.contains(c)), "{side:?} calls");
+    }
+    // The check itself: a key beside the list, a wider one, and one the list leaves out.
+    let of = List {
+        allowed: &["a/b", "c"],
+        but: &["c/no"],
+    };
+    let one = |allowed, but| inside(&List { allowed, but }, &of);
+    assert!(one(&["a/b", "a/b/x", "c/yes"], &[]) && one(&["c"], &["c/no"]));
+    for off in [&["a"][..], &["a/bc"], &["c"], &["c/no"], &["c/no/x"]] {
+        assert!(!one(off, &[]), "{off:?}");
     }
 }

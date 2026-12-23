@@ -284,6 +284,25 @@ pub fn router_of(side: Side, state: AppState) -> axum::Router {
     )
 }
 
+/// Whether `path` is an instance's console or console output, not an object of that name.
+fn is_console(path: &str) -> bool {
+    let segs: Vec<_> = path.split('/').collect();
+    matches!(
+        segs[..],
+        [
+            "",
+            "v1",
+            "orgs",
+            _,
+            "projects",
+            _,
+            "instances",
+            _,
+            "console" | "consoleOutput"
+        ]
+    )
+}
+
 /// Both sides of the API, each request served by the router of its path's side ([`router_of`]): what
 /// the tests of the API run on, so that each proves its routes to stay on their caller's lists.
 ///
@@ -304,7 +323,7 @@ pub fn both_sides(state: AppState) -> axum::Router {
         let path = req.uri().path();
         let side = if path.starts_with("/v1/platform/") {
             &platform
-        } else if path.ends_with("/console") || path.ends_with("/consoleOutput") {
+        } else if is_console(path) {
             &consoles
         } else {
             &tenant

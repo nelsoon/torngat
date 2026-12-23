@@ -173,15 +173,12 @@ impl Caller {
     }
 
     /// The server certificates it may ask for ([`Seam::server_certificate`]): those of the
-    /// listeners its program has. The serving program has the node-facing endpoints and, until each
-    /// API has a program, both sides of the API (#571).
+    /// listeners its program has. The serving program has the node-facing endpoints and the API's one
+    /// listener. It may not ask the operators' until it has a listener of theirs (#571): a
+    /// certificate taken before would stay valid past it.
     pub fn server_roles(self) -> &'static [ServerRole] {
         match self {
-            Caller::Serving => &[
-                ServerRole::Controller,
-                ServerRole::Api,
-                ServerRole::Platform,
-            ],
+            Caller::Serving => &[ServerRole::Controller, ServerRole::Api],
             Caller::Scheduling => &[],
             Caller::Tenant => &[ServerRole::Api],
             Caller::Platform => &[ServerRole::Platform],
@@ -370,25 +367,29 @@ pub const SCHEDULING_WRITES: List = List {
 };
 
 /// What the customers' API may read (#571): what is under an organization, and of the platform the
-/// images, volume types and provider networks customers use, the limits of an image, and the
-/// administrator keys while its listener takes one. No node, no pool, no member, no join token, no
-/// other setting: a read off it is refused, so a customers' route that needs more is seen in its
-/// test, and the list is not widened for it without the owner.
+/// volume types and provider networks customers use, the limits of an image, and the administrator
+/// keys while its listener takes one. No platform image, no node, no pool, no member, no join token,
+/// no other setting, and not what the creates of organizations asked (`tenancy/requests`): a read
+/// off it is refused, so a customers' route that needs more is seen in its test, and the list is not
+/// widened for it without the owner.
 pub const TENANT_READS: List = List {
     allowed: &[
         "compute/orgs",
         "iam/gone/orgs",
         "iam/orgs",
-        "images/images",
         "images/orgs",
         "network/orgs",
-        "ops",
+        "ops/operations/orgs",
+        "ops/requests/orgs",
+        "ops/volumerequests/orgs",
         "platform/providernetworks",
         "platform/settings/adminkeys",
         "platform/settings/images",
         "platform/volumetypes",
         "storage/orgs",
-        "tenancy",
+        "tenancy/organizations",
+        "tenancy/orgs",
+        "tenancy/state",
     ],
     but: &[],
 };
@@ -402,9 +403,13 @@ pub const TENANT_WRITES: List = List {
         "iam/orgs",
         "images/orgs",
         "network/orgs",
-        "ops",
+        "ops/operations/orgs",
+        "ops/requests/orgs",
+        "ops/volumerequests/orgs",
         "storage/orgs",
-        "tenancy",
+        "tenancy/organizations",
+        "tenancy/orgs",
+        "tenancy/state",
     ],
     but: &[],
 };
@@ -443,7 +448,8 @@ pub const PLATFORM_READS: List = List {
 };
 
 /// What the operators' API may write (#571): the platform's records but those the controller
-/// program's operations write, the platform's images, and organizations. No customer's resource.
+/// program's operations write, the platform's images, and organizations' own records, states and
+/// creates' request ids. No customer's resource, and no project: those it reads only.
 pub const PLATFORM_WRITES: List = List {
     allowed: &[
         "images/images",
@@ -456,7 +462,9 @@ pub const PLATFORM_WRITES: List = List {
         "platform/settings",
         "platform/storagepools",
         "platform/volumetypes",
-        "tenancy",
+        "tenancy/organizations",
+        "tenancy/requests",
+        "tenancy/state/organizations",
     ],
     but: SERVING_WRITES.but,
 };
@@ -1064,10 +1072,10 @@ impl Seam {
         source.read_prefixes(prefixes, deadline).await
     }
 
-    /// `ReadSet`, the serving caller's alone (#556 R3-5b): as [`Store::read_set`], the keys and
+    /// `ReadSet`, not the scheduling caller's (#556 R3-5b): as [`Store::read_set`], the keys and
     /// the rows of `set` from one view, whole or refused ([`StoreError::SetTooLarge`]), by
     /// `deadline` ([`StoreError::Unavailable`] past it). Every key and every prefix is checked
-    /// against the read list before anything is asked: one off it refuses the call. With a read
+    /// against the caller's read list before anything is asked: one off it refuses the call. With a read
     /// index source ([`Seam::with_read_index`]; always so across the socket) it is behind a read
     /// index of the leader asked after the call, on any replica, and its failures but the bound's
     /// are `Unavailable`, why in this program's log; without one it is the store's own, which

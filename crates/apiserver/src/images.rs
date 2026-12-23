@@ -9,7 +9,8 @@ use torngat_api::Scope;
 use torngat_api::image::{Image, ImageError, ImagePhase, ImageSpec, image_volume, staging_volume};
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::Volume;
-use torngat_store::{Key, Prefix};
+use torngat_api::view::{Empty, ImageView, Upload, UploadPart};
+use torngat_store::Key;
 use uuid::Uuid;
 
 use crate::answer::Show;
@@ -101,11 +102,11 @@ pub(crate) async fn delete(
             && v.status.owner.is_some()
             && v.metadata.delete_time.is_none()
     };
-    // The boot disk an image fills is in its instance's project: a project's image is looked for among
-    // the customers' volumes, which is all that their side of the API reads (#571).
+    // A boot disk is in its instance's project, and an instance boots only from an image of its own
+    // project or of the platform (`ImageRef::scope`): a project's image fills no disk elsewhere.
     let volumes = match scope {
         Scope::Platform => crate::storage::VOLUMES.all()?,
-        _ => Prefix::new("storage", ["orgs"]).map_err(|e| ApiError::Internal(e.to_string()))?,
+        _ => crate::storage::VOLUMES.prefix(&scope)?,
     };
     if any(st, &volumes, filling).await? {
         return Err(ApiError::FailedPrecondition(format!(

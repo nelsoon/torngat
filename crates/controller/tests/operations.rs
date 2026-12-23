@@ -421,6 +421,16 @@ const ROLES: [torngat_pki::ServerRole; 3] = [
     torngat_pki::ServerRole::Platform,
 ];
 
+/// The handle of the caller that may ask the certificate of `role`: the operators' (#571) for
+/// theirs, else the serving program's.
+fn asks(e: &Env, role: torngat_pki::ServerRole) -> torngat_seam::Seam {
+    let seam = e.ctl.seam.clone();
+    match role {
+        torngat_pki::ServerRole::Platform => seam.of_caller(torngat_seam::Caller::Platform),
+        _ => seam,
+    }
+}
+
 /// #144 Q364 c: `Server.Certificate` signs a server certificate for the CSR's key under the
 /// role's one name: a chain of the leaf and the CA. Through the operation's function with a
 /// fixed clock it is, but for its serial, the certificate the CA signed from the key itself
@@ -432,9 +442,7 @@ async fn a_server_certificate_is_signed_for_the_csr_s_key_under_the_role_s_name(
     for role in ROLES {
         let key = torngat_pki::ca::node_key().unwrap();
         let csr = torngat_pki::ca::node_csr(&key).unwrap();
-        let got = e
-            .ctl
-            .seam
+        let got = asks(&e, role)
             .server_certificate(role, csr.clone())
             .await
             .unwrap();
@@ -512,9 +520,7 @@ async fn a_voter_that_does_not_lead_gets_its_server_certificates() {
         "{r:?}"
     );
     for role in ROLES {
-        let got = e
-            .ctl
-            .seam
+        let got = asks(&e, role)
             .server_certificate(role, fresh_csr())
             .await
             .unwrap();
@@ -551,7 +557,7 @@ async fn the_server_certificate_s_refusals() {
         .to_vec();
     for role in ROLES {
         for csr in [b"junk".to_vec(), ed_csr.clone(), vec![0u8; 4097]] {
-            let r = e.ctl.seam.server_certificate(role, csr).await;
+            let r = asks(&e, role).server_certificate(role, csr).await;
             assert!(matches!(r, Err(OpError::Invalid(_))), "{role:?}: {r:?}");
         }
     }

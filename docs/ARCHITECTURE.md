@@ -1884,9 +1884,9 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   (the client cannot tell). A request over its message's bound is refused by the client unsent
   (`OpError::Invalid`): the join endpoint's bounds are below it, but the control service's CSR
   or certificate DER over 64 KiB is refused with the client's text, not the operation's.
-  `Store.ReadSet` (protocol 7, #556 R3-5b; the serving caller only, `Seam::read_set`) reads up to
+  `Store.ReadSet` (protocol 7, #556 R3-5b; not the scheduling caller's, `Seam::read_set`) reads up to
   16 keys and every key under up to 8 prefixes from one view, behind a read index of the leader
-  asked after the call, on any replica: every key and prefix checked against the caller's list
+  asked after the call, on any replica: every key and prefix checked against the caller's read list
   before anything is asked, at most 256 rows under each prefix and 2 MiB of keys and values in
   all, one message, whole or an error that names the bound passed. It is a call among the calls in
   flight, not a full reading. The API's gate reads with it what a decision needs.
@@ -2078,7 +2078,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   on the same trait and the same `Signing`, for a voter's own two server certificates
   (`controller.torngat`, the control and join endpoints'; `api.torngat`, the API's listeners').
   A third, `platform.torngat`, is the operators' side of the API's (#571), which no listener
-  presents yet; a caller is given its own role's only.
+  presents yet; a caller is given its own role's only, so the serving program not this one.
   It takes a role (one of three, by type) and a CSR of the caller's key, and answers a chain and
   its expiry: `torngat_controller::signing::server_certificate` signs with
   `Ca::sign_server_csr`, from its own clock, the certificate the CA made from the key itself

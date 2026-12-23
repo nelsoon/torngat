@@ -2947,12 +2947,17 @@ fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
 /// store: the operators' alone in their directory, both in what is shared, else the customers'. A new
 /// file is the customers', the narrower lists.
 fn api_sides(file: &str) -> &'static [Caller] {
-    const SHARED: [&str; 5] = [
+    const SHARED: [&str; 10] = [
         "admin_keys.rs",
         "auth.rs",
+        "creates.rs",
         "crud.rs",
+        "handlers.rs",
         "images.rs",
         "load.rs",
+        "storage.rs",
+        "tenancy.rs",
+        "tenancy/delete.rs",
     ];
     match file.strip_prefix("crates/apiserver/src/") {
         None => &[],
@@ -3008,6 +3013,10 @@ fn the_api_s_sides_keys_are_on_their_callers_lists() {
     assert!(seen.iter().all(|n| *n > 10), "{seen:?}");
 }
 
+/// Why the operators' caller may not do what the writes of instances and volumes do: only the
+/// customers' routes of a project call them, though their files are for both sides.
+const ONLY_IN_PROJECTS: &str = "of a project's routes, which are the customers'";
+
 /// The keys that a function names and its side's caller may not touch so: (file, function, caller,
 /// family, why). `Caller::Platform` here: named in a function that writes, and only read.
 const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
@@ -3060,6 +3069,62 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "Tenant",
         "platform/storagepools",
         "the table of every route: a side's router has its own only",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "create",
+        "Platform",
+        "compute",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "delete_then",
+        "Platform",
+        "compute",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "update_then",
+        "Platform",
+        "compute",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "create_requested",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "create_volume",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "delete_volume",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "undo",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "update_volume",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
     ),
 ];
 
