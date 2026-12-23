@@ -213,12 +213,15 @@ impl List {
 /// gets.
 ///
 /// Of `iam`, organizations' identity providers and what is left of deleted ones (#557), here and in
-/// [`SERVING_WRITES`]: nothing of the platform's own (`iam/platform`).
+/// [`SERVING_WRITES`]. The API's gate decides with those, with the role bindings beside them, and
+/// with the platform's own (`iam/platform`: its state key, role bindings and providers), which are
+/// read here and written by nothing (#556).
 pub const SERVING_READS: List = List {
     allowed: &[
         "compute",
         "iam/gone/orgs",
         "iam/orgs",
+        "iam/platform",
         "images",
         "network",
         "ops",

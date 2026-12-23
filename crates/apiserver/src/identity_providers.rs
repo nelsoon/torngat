@@ -27,15 +27,14 @@ use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
+use crate::auth::Authorized;
 use crate::crud::{At, Input, NewStatus, Params, Update, invalid, new_object, update_object};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, now, page,
-    query, resource_path, store_key,
+    DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
+    resource_path, store_key,
 };
 use crate::revision::etag;
-use crate::tenancy::{
-    Body, Resolved, log_change, path, put_within, resolve, transact_within, uid_now, unreadable,
-};
+use crate::tenancy::{Body, Resolved, log_change, put_within, transact_within, unreadable};
 use crate::{ApiError, AppState};
 
 /// A provider by its organization's name and its own.
@@ -246,14 +245,26 @@ fn needs_no_etag(
 /// "none". So a stricter `validate()` in a later version makes records already stored unreadable:
 /// it must come with what is done with those.
 fn record(st: &AppState, p: &ProviderName, v: Versioned) -> Result<IdentityProvider, ApiError> {
-    let whole = |o: &IdentityProvider| {
-        let m = &o.metadata;
-        let its_own = m.scope == p.scope() && m.name == p.name && !m.uid.is_nil();
-        its_own && o.status.keys_generation < u64::MAX && o.spec.validate().is_ok()
+    let Some(mut read) = whole_record(&p.scope(), p.name.as_str(), &v.value) else {
+        let why = "it does not decode, is another provider's, or no provider can have its values";
+        return Err(unreadable(&p.path(), why));
     };
-    let read = decode(st, v).ok().filter(whole);
-    let why = "it does not decode, is another provider's, or no provider can have its values";
-    read.ok_or_else(|| unreadable(&p.path(), why))
+    read.metadata.etag = Some(etag(st.cluster, v.revision));
+    Ok(read)
+}
+
+/// `value` as the record of the provider `name` of `of`, an organization or the platform; `None`:
+/// it is none that can be used ([`record`]). The gate reads them with it too ([`crate::load`]).
+pub(crate) fn whole_record(of: &Scope, name: &str, value: &[u8]) -> Option<IdentityProvider> {
+    // Serde alone reads a list too, as the fields in their order, and takes `disabled` for false when
+    // it is not there: right for a request, not for a record, where it is the emergency stop.
+    let stored: serde_json::Value = serde_json::from_slice(value).ok()?;
+    stored.pointer("/spec/disabled")?;
+    let read: IdentityProvider = serde_json::from_slice(value).ok()?;
+    let m = &read.metadata;
+    let its_own = m.scope == *of && m.name.as_str() == name && !m.uid.is_nil();
+    let can_be = read.status.keys_generation < u64::MAX && read.spec.validate().is_ok();
+    (its_own && can_be).then_some(read)
 }
 
 /// Where the record of the provider `p` is.
@@ -285,24 +296,18 @@ fn usable(spec: &IdentityProviderSpec) -> Result<(), ApiError> {
     }
 }
 
-/// The organization `org`, to read its providers: also while it is being deleted. One that is gone
-/// has none, though their records may still be stored.
-async fn readable(st: &AppState, org: &Name) -> Result<(), ApiError> {
-    let org = Scope::Organization { org: org.clone() };
-    match uid_now(st, &org).await? {
-        Some(_) => Ok(()),
-        None => Err(ApiError::NotFound(path(&org))),
-    }
-}
+// The providers of an organization are read also while it is being deleted. One that is gone has none
+// ([`Authorized::there`]), though their records may still be stored.
 
 pub async fn list_identity_providers(
     State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<IdentityProvider>>, ApiError> {
     let q = query(q)?;
     let org = name("organization", &org)?;
-    readable(&st, &org).await?;
+    authorized.there()?;
     let key = |n: &Name| provider_key(&org, n);
     let (rows, next_page_token) = page(&st, q, &providers(&org)?, key).await?;
     let items = rows
@@ -317,10 +322,11 @@ pub async fn list_identity_providers(
 
 pub async fn get_identity_provider(
     State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
     Path((org, provider)): Path<(String, String)>,
 ) -> Result<Json<IdentityProvider>, ApiError> {
     let p = ProviderName::parse(&org, &provider)?;
-    readable(&st, &p.org).await?;
+    authorized.there()?;
     let at = at(&p)?;
     record(&st, &p, at.find(&st).await?).map(Json)
 }
@@ -333,6 +339,7 @@ pub struct CreateIdentityProviderQuery {
 pub async fn create_identity_provider(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<CreateIdentityProviderQuery>,
     b: Body<Input<IdentityProviderSpec>>,
@@ -340,11 +347,8 @@ pub async fn create_identity_provider(
     let p = ProviderName::parse(&org, &query(q)?.identity_provider_id)?;
     let input = body(b)?;
     usable(&input.spec)?;
-    in_own_task(async move {
-        let within = resolve(&st, &p.scope()).await?;
-        create_in(&st, &by, within, p, input).await
-    })
-    .await
+    let within = authorized.within()?;
+    in_own_task(async move { create_in(&st, &by, within, p, input).await }).await
 }
 
 /// The rest of [`create_identity_provider`], in its organization as resolved.
@@ -441,16 +445,14 @@ async fn has_room(st: &AppState, p: &ProviderName, issuer: &str) -> Result<(), A
 pub async fn update_identity_provider(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     Path((org, provider)): Path<(String, String)>,
     b: Body<Update<IdentityProviderSpec>>,
 ) -> Result<Json<IdentityProvider>, ApiError> {
     let p = ProviderName::parse(&org, &provider)?;
     let upd = body(b)?;
-    in_own_task(async move {
-        let within = resolve(&st, &p.scope()).await?;
-        update_in(&st, &by, within, p, upd).await
-    })
-    .await
+    let within = authorized.within()?;
+    in_own_task(async move { update_in(&st, &by, within, p, upd).await }).await
 }
 
 /// The rest of [`update_identity_provider`], in its organization as resolved.
@@ -499,13 +501,14 @@ async fn update_in(
 pub async fn delete_identity_provider(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     Path((org, provider)): Path<(String, String)>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let p = ProviderName::parse(&org, &provider)?;
     let q = query(q)?;
+    let within = authorized.within()?;
     in_own_task(async move {
-        let within = resolve(&st, &p.scope()).await?;
         let found = to_delete(&st, &within, &p, q).await?;
         delete_in(&st, &by, within, p, found).await
     })
@@ -670,6 +673,7 @@ mod race_tests {
 
     use super::*;
     use crate::tenancy::race_tests::{Meanwhile, change_state};
+    use crate::tenancy::resolve;
 
     /// A create, a change and a delete of a provider on an organization read before a write made
     /// since to its state key: made while it is the same one and active, and otherwise refused with

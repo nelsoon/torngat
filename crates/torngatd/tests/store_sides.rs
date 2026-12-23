@@ -623,6 +623,16 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the request record's key, from `create_organization`",
     ),
     (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "record_at",
+        "the record's key of the organization or project deleted, of its `Kind` (`record_of`)",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "what_is_in",
+        "the keyspaces of a project (`PROJECT_KEYSPACES`) and `tenancy`, under the path deleted",
+    ),
+    (
         "crates/controller/src/node_index.rs",
         "run",
         "the prefixes of the index's `Layout`, named in `Layout::new`",
@@ -671,6 +681,8 @@ const SERVING_READS: &[&str] = &[
     "compute",
     "iam/gone/orgs",
     "iam/orgs",
+    // The API's gate, for its decisions (#556).
+    "iam/platform",
     "images",
     "network",
     "ops",
@@ -3158,7 +3170,8 @@ fn the_scan_follows_calls() {
 }
 
 /// `iam` is told apart by whose key it is, and one that cannot be read is all of it: a serving
-/// function that writes the platform's part, or a key the scan does not read, is off every list.
+/// function that writes the platform's part is off the list of writes, though the gate reads it, and
+/// one with a key the scan does not read is off every list.
 #[test]
 fn an_iam_key_is_its_part_or_the_whole_keyspace() {
     let one = |src: &str| {
@@ -3194,14 +3207,19 @@ fn an_iam_key_is_its_part_or_the_whole_keyspace() {
                  fn ours(s: &Store) { s.put(Key::new("iam", ["orgs", o])); }"#;
     let files = [file(path, "torngat_a", "crate", src)];
     let sites = analyze(&files, &methods, &BTreeMap::new());
-    for (function, listed) in [("state", false), ("any", false), ("ours", true)] {
+    // Read, written.
+    for (function, listed) in [
+        ("state", [true, false]),
+        ("any", [false, false]),
+        ("ours", [true, true]),
+    ] {
         let site = &sites[&(path.to_string(), function.to_string())];
         assert!(site.writes, "{function}");
         for fam in &site.families {
             let pinned = [SERVING_READS, SERVING_WRITES].map(|l| l.contains(&fam.as_str()));
-            assert_eq!(pinned, [listed; 2], "{function}: {fam}");
+            assert_eq!(pinned, listed, "{function}: {fam}");
             let seam = [&torngat_seam::SERVING_READS, &torngat_seam::SERVING_WRITES];
-            assert_eq!(seam.map(|l| l.holds_prefix(fam)), [listed; 2], "{fam}");
+            assert_eq!(seam.map(|l| l.holds_prefix(fam)), listed, "{fam}");
         }
         assert_eq!(site.families.len(), 1, "{function}");
     }

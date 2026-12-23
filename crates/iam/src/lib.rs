@@ -2,12 +2,13 @@
 //! [`Scope`]), and who decides ([`Evaluator`]). No I/O: the API's gate gives everything a decision
 //! is made from.
 //!
-//! In this version there is one kind of principal, the administrator's key, and the gate's one
-//! evaluator is [`AllowEvery`]. The roles ([`Catalogue`]) and what decides with them ([`decide`])
-//! are here, and nothing calls them yet.
+//! The gate's evaluator is [`Roles`]: the roles there are ([`Catalogue`]) and what decides with them
+//! ([`decide`]). In this version there is one kind of principal, the administrator's key.
 
 #![forbid(unsafe_code)]
 
+mod class;
+mod custom;
 mod decide;
 mod permission;
 mod role;
@@ -15,11 +16,16 @@ mod role;
 use std::fmt;
 
 use torngat_api::Name;
+use torngat_api::iam::{Node, NotApplied};
 use torngat_pki::admin::AdminFingerprint;
 
+pub use class::Class;
+pub use custom::{
+    Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
+};
 pub use decide::{
     By, Facts, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, Undecided, User, Who,
-    damaged, decide, may_give, standing,
+    custom_roles_for, damaged, decide, first_lacking, may_give, may_give_role, standing,
 };
 pub use permission::Permission;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
@@ -78,7 +84,7 @@ pub enum Scope<'a> {
     /// A project of an organization.
     Project { org: &'a str, project: &'a str },
     /// The scope of an operation's target, which its path does not say: only its record does.
-    /// An evaluator that tells scopes apart must refuse it until the gate gives that scope (#510).
+    /// The administrator's key alone has a permission on it, until the gate gives that scope (#510).
     Operation { id: &'a str },
 }
 
@@ -94,46 +100,53 @@ impl fmt::Display for Scope<'_> {
     }
 }
 
-/// What an evaluator decided.
-#[must_use]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    Allow,
-    Deny,
-}
-
-/// A decision that could not be made: never an allow.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("the permission cannot be evaluated: {0}")]
-pub struct EvaluationError(pub String);
-
-/// Decides whether `principal` has `permission` on `scope`. Only `Ok(Decision::Allow)` lets a
-/// request go on.
+/// Decides whether a caller has a permission. Only `Ok(Outcome::Allow { .. })` lets a request go on.
+/// The gate's is [`Roles`]; a trait for the gate's own tests.
 pub trait Evaluator: fmt::Debug + Send + Sync {
+    /// Who `principal` is to a decision, which says what is read for it.
+    fn who(&self, principal: &Principal) -> Who {
+        principal.into()
+    }
+
+    /// Whether `who` has `permission` on `scope`, from what was read for it.
     fn decide(
         &self,
-        principal: &Principal,
+        facts: &Facts,
+        who: &Who,
         permission: Permission,
         scope: Scope<'_>,
-    ) -> Result<Decision, EvaluationError>;
+    ) -> Result<Outcome, Undecided>;
+
+    /// The role bindings a decision from `facts` passes over ([`damaged`]).
+    fn damaged<'a>(&self, _: &'a Facts) -> Vec<(&'a Node, &'a str, NotApplied)> {
+        Vec::new()
+    }
 }
 
-/// The evaluator until roles exist: every principal may do everything, as the administrator's
-/// key, the only one, always could.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AllowEvery;
+/// Decides by the roles of a catalogue ([`decide`]).
+#[derive(Debug, Clone)]
+pub struct Roles(pub Catalogue);
 
-impl Evaluator for AllowEvery {
+impl Default for Roles {
+    /// The roles every platform has.
+    fn default() -> Self {
+        Self(Catalogue::predefined())
+    }
+}
+
+impl Evaluator for Roles {
     fn decide(
         &self,
-        principal: &Principal,
-        _: Permission,
-        _: Scope<'_>,
-    ) -> Result<Decision, EvaluationError> {
-        // A match, so that a new kind of principal is not allowed everything by default.
-        match principal {
-            Principal::AdminKey { .. } => Ok(Decision::Allow),
-        }
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        scope: Scope<'_>,
+    ) -> Result<Outcome, Undecided> {
+        decide(&self.0, facts, who, permission, scope)
+    }
+
+    fn damaged<'a>(&self, facts: &'a Facts) -> Vec<(&'a Node, &'a str, NotApplied)> {
+        damaged(&self.0, facts).collect()
     }
 }
 
@@ -158,9 +171,12 @@ mod tests {
         }
     }
 
-    /// The administrator's key has every permission on every scope.
+    /// The administrator's key has every permission on every scope, whatever was read.
     #[test]
     fn the_administrator_key_may_do_everything() {
+        let (roles, facts) = (Roles::default(), Facts::default());
+        let who = roles.who(&admin());
+        let by = By::AdminKey;
         for p in Permission::ALL {
             for scope in [
                 Scope::Platform,
@@ -169,7 +185,8 @@ mod tests {
                 PROJECT,
                 Scope::Operation { id: "1" },
             ] {
-                assert_eq!(AllowEvery.decide(&admin(), *p, scope), Ok(Decision::Allow));
+                let decided = roles.decide(&facts, &who, *p, scope);
+                assert_eq!(decided, Ok(Outcome::Allow { by: by.clone() }));
             }
         }
     }
