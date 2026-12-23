@@ -311,7 +311,7 @@ fn named(kind: &str) -> Vec<(&'static str, Named)> {
         "Instance" => vec![
             ("spec.boot_disk.image.name", InItsProjectOrOnThePlatform),
             ("spec.boot_disk.volume_type", OnThePlatform),
-            // Of a kind that is not served yet: nothing looks one up.
+            // Of a kind that is not served yet: nothing looks one up, and no request sets one.
             ("spec.claims[]", InItsProject),
             ("spec.disks[].volume", InItsProject),
             ("spec.interfaces[].network", InItsProject),
