@@ -1722,6 +1722,36 @@ async fn version_of_client_and_server() {
     }
 }
 
+/// #571: a standby controller has no customers' API: its version is the operators'. An answer of
+/// the customers' side, a refusal too, is the answer: the operators' is not asked then.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_version_is_the_operators_when_the_customers_api_does_not_answer() {
+    use torngat_api::version::{NAME, VERSION};
+    let e = Env::new().await;
+    let gone = nowhere().await;
+    let refusing = e
+        .api_failing(std::sync::Arc::new(|_, _, _| Some(401)))
+        .await;
+    let ca = e.dir.path().join(CA);
+    let version = async |apis| {
+        let args = ["-o", "json", "version"];
+        let o = exec_in(e.dir.path(), &args, "key", apis, Some(&ca)).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        (o.json()["server"].clone(), o.stderr)
+    };
+    let (server, said) = version([&gone, &e.api]).await;
+    assert_eq!(server, json!({"version": VERSION, "name": NAME}), "{said}");
+    let (server, said) = version([&refusing, &e.api]).await;
+    assert_eq!(server, json!(null));
+    assert!(said.contains("UNAUTHENTICATED"), "{said}");
+    let other = nowhere().await;
+    let (server, said) = version([&gone, &other]).await;
+    assert_eq!(server, json!(null));
+    for url in [&gone, &other] {
+        assert!(said.contains(url.trim_start_matches("https://")), "{said}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_level_is_shown_and_held_through_the_api() {
     let e = Env::new().await;

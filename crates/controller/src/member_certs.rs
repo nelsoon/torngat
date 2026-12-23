@@ -9,8 +9,8 @@
 //! And, asked for with a CSR, the controller certificate `<node>.controller.torngat`, for a key the
 //! node made and keeps, only to a member whose record is a controller's and that learns
 //! (`learner` or `ready`). The API certificate of a member that does not run the controller's
-//! services (`api.torngat`, for a key it made for its API listeners) is never issued by this call:
-//! it is asked on the member's peer connection ([`issue_api`], #144 8c).
+//! services (`platform.torngat`, for a key it made for its operators' API) is never issued by this
+//! call: it is asked on the member's peer connection ([`issue_api`], #144 8c).
 //!
 //! The limit of the first issuance (#144, stated in `docs/SECURITY-NOTES.md`): the leader cannot
 //! tell which program of the node made the key it pins first; after the pin, no other key is

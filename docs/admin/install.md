@@ -91,7 +91,10 @@ backups) is the **operators' API**. Each has its own two listeners and answers `
 - The loopback ones are for the controller itself and SSH tunnels to it. `torngat` on the controller uses them with no
   option. They take a loopback address only.
 - The serving program warns at start when both APIs answer on one network address, as they do by default. On a
-  machine with a network of its own for management, keep the operators' API there and move the customers' with `--api-tls`.
+  machine with a network of its own for management, and **with one controller only**, keep the operators' API there and move the
+  customers' with `--api-tls`. With several controllers, leave both on the peer address (or on every address): a
+  controller that does not lead sends customers to the leader's peer address, port 8443, and if nothing listens there
+  their requests fail.
 - A listener of the operators' API that cannot be opened (its port is taken, or its address is not on the machine)
   does not stop the rest: it is tried again every 30 seconds, and the log of the serving program says `the operators' API
   does not listen here` with the reason. `torngat node get` does not show it.

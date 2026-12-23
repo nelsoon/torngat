@@ -157,8 +157,10 @@ fn shared_address_warning(api_tls: SocketAddr, platform: SocketAddr) -> Option<S
     (covers(customers, operators) || covers(operators, customers)).then(|| {
         format!(
             "the customers' API ({api_tls}) and the operators' API ({platform}) answer on one \
-             network address: only their ports, names and keys keep them apart. On a machine with \
-             a management network, give each its own (--api-tls, --platform-api-tls)"
+             network address: only their ports, names and keys keep them apart. With one controller \
+             and a management network, give each its own (--api-tls, --platform-api-tls); with \
+             several, both must stay on this controller's peer address, where the others send \
+             their callers"
         )
     })
 }

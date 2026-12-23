@@ -708,9 +708,10 @@ membership is `learner` (within about 5 seconds), so it answers the API a few se
 answers `torngat version` itself and sends every other request to the controller that leads (`307`; the client
 follows), or answers `503` with `Retry-After` when it knows of none or does not yet hold the administrator
 keys. It never does the work itself, never takes part in a vote, and runs no control or join endpoint: the nodes
-still use the controllers. Its API certificate is renewed by the controller that leads,
-as its member certificate is. Under a controller of an earlier release it answers no API, and its log says so
-once a minute (`the leader is of an earlier release: this member serves no API until the leader is updated`):
+still use the controllers. Its certificate for the operators' API is renewed by the controller that leads,
+as its member certificate is. Under a controller of an earlier release it answers no API, and the log of its serving
+program says so once a minute (`the leader is of an earlier release: this member serves no operators' API until the
+leader is updated`):
 update the controllers (see [Updates and changes](changes.md#standbys-answer-the-api)).
 
 Taking the role away removes it: the controller takes the member out of the store's group (also when the node is
@@ -1591,10 +1592,10 @@ one year.
 
 - The controller renews its own certificate, for the same key, once two thirds of its lifetime have passed (about
   four months before it expires): when the serving program starts, then every hour while it runs. The API's two are renewed
-  the same way (log: `API certificate renewed`); its listeners present the new ones. Nodes see the new one
-  at their next connection; connections already open go on, and nothing restarts. The log says `controller
-  certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
-  starts again.
+  the same way (log: `API certificate renewed`, and `operators' API certificate renewed`); its listeners present the
+  new ones. Nodes see the new one at their next connection; connections already open go on, and nothing restarts. The
+  log says `controller certificate renewed`. One that has already expired (a controller switched off for a long time)
+  is renewed when it starts again.
 - Every node renews its own certificate, for the same key, once two thirds of its lifetime have passed: its agent
   asks the controller over its connection, checks the answer (its key, its name, the cluster's CA), writes it to
   `identity/node.pem` and uses it from its next connection on. The connection it has goes on until then, at the

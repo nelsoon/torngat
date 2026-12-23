@@ -50,9 +50,11 @@ controller leads. Instances and nodes are not affected.
   `platform.torngat`, as in [this example](nodes.md#add-a-node).
 - A standby answers the operators' API only: nothing listens on its ports 8443 and 8080 any more. Under a controller
   of the earlier version it answers no API. Its old certificate for `api.torngat` (`tls/api.pem`, `tls/api.key`) is not used
-  any more unless the node becomes a controller, and stays valid for up to 30 days.
-- To put the customers' and the operators' API on different networks, move the customers' with `--api-tls`: the serving
-  program warns at start while both answer on one address.
+  any more unless the node becomes a controller: both files stay on the node, and the certificate stays valid for up
+  to 30 days.
+- The serving program warns at start while both APIs answer on one address, as they do by default. With one controller, you
+  can move the customers' to another network with `--api-tls`. With several, do not: the others send customers to the
+  leader's peer address, port 8443.
 
 ## Projects and organizations can be deleted
 

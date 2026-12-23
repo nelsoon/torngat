@@ -29,8 +29,10 @@ torngat node list
 
 `torngat trust` connects, takes from the certificates the server presents the one whose SHA-256 is the fingerprint
 given, writes it to `~/.config/torngat/ca.pem` (or `--out FILE`, mode 0600), and uses nothing else from that
-connection: it sends no request. If no certificate has that fingerprint, it writes nothing; check the address and the
-line you kept. If the file already holds another CA certificate (a cluster set up again has a new CA), or anything
+connection: it sends no request. A standby has no customers' API: to take the CA from one, name its port 8444
+(`torngat trust --api https://<standby>:8444 ...`, or add `--platform-api https://<standby>:8444`).
+If no certificate has that fingerprint, it writes nothing; check the address and the line you kept.
+If the file already holds another CA certificate (a cluster set up again has a new CA), or anything
 that is not one CA certificate, it is refused and the file is left as it is: check that the new fingerprint is the
 one you expect, then run it again with `--force`. Instead, you can copy the CA certificate from the controller and
 check it yourself:

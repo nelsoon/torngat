@@ -14,8 +14,8 @@
 //! (for the log only). A taken-over serving program can have a certificate signed for a node's
 //! recorded key from a CSR it has seen (useless without that key), its own peer key pinned for a
 //! member not pinned yet, and a join token or a renewal token it sees used for a key of its own
-//! (S2-N7); and it can have `controller.torngat` or `api.torngat` signed for a key of its own, as
-//! often as it asks: `Server.Certificate` checks the CSR and nothing else.
+//! (S2-N7); and it can have `controller.torngat`, `api.torngat` or `platform.torngat` signed for a
+//! key of its own, as often as it asks: `Server.Certificate` checks the CSR and nothing else.
 
 use std::sync::Arc;
 

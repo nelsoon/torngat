@@ -69,13 +69,14 @@ addr=$(guest "ip -4 -o addr show scope global | awk '{ split(\$4, a, \"/\"); pri
 [ -n "$addr" ] || fail "the guest has no address but loopback"
 [ "$addr" = "$peer_address" ] || fail "the guest's address is $addr, not the peer address"
 # -brief keeps the session's secrets out of the output; only the verification lines are kept.
-for side in 8443:api.torngat 8444:platform.torngat; do
-  port_of=${side%:*} name=${side#*:}
-  guest "openssl s_client -brief -connect $addr:$port_of $(tls_as "$name") </dev/null 2>&1 |
+# On both listeners of each side: loopback, and the guest's own address.
+for side in 127.0.0.1:8080=api.torngat 127.0.0.1:8081=platform.torngat "$addr:8443=api.torngat" "$addr:8444=platform.torngat"; do
+  at=${side%=*} name=${side#*=}
+  guest "openssl s_client -brief -connect $at $(tls_as "$name") </dev/null 2>&1 |
     grep -E '^(Verification|Verified peername|verify error)'" >"$work/handshake" || true
   { grep -qx 'Verification: OK' "$work/handshake" && grep -qx "Verified peername: $name" "$work/handshake"; } ||
-    { cat "$work/handshake" >&2; fail "$port_of on $addr: the handshake does not verify against the cluster CA as $name"; }
-  echo "ok: $port_of on $addr: TLS verified against the cluster CA for $name"
+    { cat "$work/handshake" >&2; fail "$at: the handshake does not verify against the cluster CA as $name"; }
+  echo "ok: $at: TLS verified against the cluster CA for $name"
 done
 # HOST PORT: sends a plain request. Prints "connected" once the connection is made, then the reply.
 # bash, for /dev/tcp. The reply ends with the server closing (cat's 0) or after 5 s (timeout's 124).

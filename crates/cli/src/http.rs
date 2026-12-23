@@ -526,10 +526,26 @@ impl Client {
         Ok(answer.bytes().await?.to_vec())
     }
 
-    /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address of
-    /// the side that has its path in turn while nothing was done at one, following its redirects to
-    /// the leader; one more round, after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing
-    /// was done anywhere and a controller said to come back (see the module's documentation).
+    /// The version of the server, which both sides answer: the customers' API's, or the operators'
+    /// when no answer came from there (a standby controller has no customers' API).
+    pub async fn version(&self) -> Result<Vec<u8>, ApiError> {
+        let ask = async |apis| {
+            let path = "/v1/version";
+            let answer = self.fetch_from(apis, Method::GET, path, None, TIMEOUT);
+            Ok(answer.await?.bytes().await?.to_vec())
+        };
+        match ask(&self.customers).await {
+            Err(ApiError { status: 0, text }) => {
+                ask(&self.operators).await.map_err(|e: ApiError| ApiError {
+                    status: e.status,
+                    text: format!("{text}; {e}"),
+                })
+            }
+            answered => answered,
+        }
+    }
+
+    /// Sends a request to the side that has its path ([`Client::fetch_from`]).
     pub async fn fetch(
         &self,
         method: &str,
@@ -544,11 +560,26 @@ impl Client {
             .ok_or_else(|| {
                 local("not an HTTP method: GET, HEAD, POST, PATCH, PUT or DELETE".into())
             })?;
-        let body = body.map(Bytes::from);
         let apis = match Side::of(path) {
             Side::Customers => &self.customers,
             Side::Operators => &self.operators,
         };
+        self.fetch_from(apis, method, path, body, within).await
+    }
+
+    /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address of
+    /// `apis`, one side's, in turn while nothing was done at one, following its redirects to
+    /// the leader; one more round, after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing
+    /// was done anywhere and a controller said to come back (see the module's documentation).
+    async fn fetch_from(
+        &self,
+        apis: &[Api],
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        within: Duration,
+    ) -> Result<Answer, ApiError> {
+        let body = body.map(Bytes::from);
         // A read changes nothing: any `503` of one is passed over.
         let read = is_read(method);
         let mut failed = Vec::new();

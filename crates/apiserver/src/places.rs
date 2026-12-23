@@ -45,8 +45,10 @@ pub const KEY_RESERVE: u32 = 16;
 pub const MAX_PER_PRINCIPAL: u32 = 128;
 /// The operators' side's own (#571): its requests at once, both its listeners together, those of
 /// them for its loopback listener alone, and those of one principal from the network. No customer
-/// takes one, and an operator's repair never waits behind customers. Every one of its callers runs
-/// the platform, so it reserves none for such a caller. A starting judgement, as the others.
+/// takes one. A place is not a fast answer: in one program both sides share its handle on the
+/// store, with its 1,024 calls in flight and 4 full readings at once, so a customers' request that
+/// reads much can hold up an operator's, on loopback too. Every one of its callers runs the
+/// platform, so it reserves none for such a caller. A starting judgement, as the others.
 pub const OPERATORS_MAX_REQUESTS: u32 = 128;
 pub const OPERATORS_LOOPBACK_RESERVE: u32 = 32;
 pub const OPERATORS_MAX_PER_PRINCIPAL: u32 = 64;

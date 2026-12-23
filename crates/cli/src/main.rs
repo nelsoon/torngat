@@ -296,7 +296,7 @@ async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
     let server = async {
         let c = Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli))?;
-        let body = c.request("GET", "/v1/version", None).await?;
+        let body = c.version().await?;
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
     .await

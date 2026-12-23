@@ -962,8 +962,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `crates/peer/src/api_cert.rs`; the leader's checks in `member_certs::issue_api`), written to
   `tls/platform-api.pem`, renewed at two thirds of its life. Its listeners open once it holds one and are
   opened again every 30 s after a failure: they never stop the store. It never reports that it runs
-  the services. Under a leader of an earlier release (the call unknown) it serves no API and says
-  so once a minute.
+  the services. Under a leader of an earlier release (the call unknown, or answered for
+  `api.torngat`) it serves no API and says so once a minute.
 - Joins through any controller (`crates/controller/src/join_pass.rs`): the join endpoint of a
   controller that does not lead offers each accepted connection, before any TLS
   (`tls::incoming_diverted`, a `Divert`), to the pass, which looks at who leads (`Leader::leading`,
@@ -1850,7 +1850,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   Neither call is bound by the 30 s of a call (the server answers the head at once and a task
   holds the call), and the server sends HTTP/2 keepalives, so a serving program that hangs ends
   both. A member without the CA answers `Server.Certificate`'s
-  role `api` by asking its leader (`torngat_seam::FromLeader`) and refuses the other; across the
+  role `platform` by asking its leader (`torngat_seam::FromLeader`) and refuses the others; across the
   socket the client always asks the server. `Server::new` refuses a handle of the second form.
   Zero counts and times mean what they mean to the store in
   one process, and every call is answered within 30 s. For a write or an
