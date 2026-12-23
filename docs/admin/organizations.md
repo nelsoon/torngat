@@ -125,19 +125,23 @@ read. A text you leave out becomes empty.
 Nothing is created in a project that nobody made: an instance, a volume, an image or a network there is refused with
 `404 NOT_FOUND`, naming the project.
 
+**The disks of projects made by an earlier version cannot be opened again**: copy their data off, or delete them, before
+the update ([Updates and changes](changes.md#the-disks-of-projects-are-lost-at-this-update-breaking)).
+
 Instances, volumes, images and networks made before projects could be made are in projects that are only names in an
-address. They keep working, and can be read, changed and deleted. For each `ORG/PROJECT` you use, make the organization,
+address. They can still be read, changed and deleted. For each `ORG/PROJECT` you use, make the organization,
 then the project, with the same names. This changes nothing in what is already there, and `torngat --project ORG/PROJECT
 instance list` lists it as before.
 
 If the `ORG` you use is `default`, `platform`, `system` or `torngat`, it cannot be made: these names are reserved. What is
-under it keeps working, and can still be listed, stopped and deleted, but nothing new is created there. Nothing
+under it can still be listed, stopped and deleted, but nothing new is created there. Nothing
 can be moved to another organization, so:
 
-1. Make an organization with another name, and its projects.
-2. Create the networks, images, volumes and instances again there, and copy the data from inside the instances. The new
+1. Before the update, copy the data from inside the instances to a place outside the cluster.
+2. After it, make an organization with another name, and its projects.
+3. Create the networks, images, volumes and instances again there, and copy the data back. The new
    instances get other addresses: change what points to the old ones (DNS, firewalls, clients).
-3. Delete the old ones.
+4. Delete the old ones.
 
 ## After a restore
 

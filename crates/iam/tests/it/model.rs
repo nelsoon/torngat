@@ -1,0 +1,480 @@
+//! The evaluator against a small model written another way: it knows no chain, no facts and no
+//! catalogue, only a plan of who was given what where, and what the roles mean in words.
+
+use torngat_api::iam::Node;
+use torngat_api::tenancy::{State, StateKey};
+use torngat_iam::{By, Catalogue, Facts, Outcome, Owner, Permission, Provider, User, Who, decide};
+
+use crate::roles::net_ops;
+use crate::world::{DAMAGES, World, folder, name, org, principal, project, scope, stored, uid};
+
+/// splitmix64: a failure is found again by its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+
+    fn shuffle<T>(&mut self, v: &mut [T]) {
+        for i in (1..v.len()).rev() {
+            v.swap(i, self.below(i + 1));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    Platform,
+    Org(usize),
+    /// A folder or a project.
+    Place(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Life {
+    Here,
+    Deleting,
+    Gone,
+}
+
+#[derive(Debug)]
+struct Place {
+    org: usize,
+    inside: Option<usize>,
+    is_project: bool,
+    life: Life,
+}
+
+#[derive(Debug)]
+struct Grant {
+    spot: Spot,
+    /// Made on an earlier object of the name.
+    old: bool,
+    role: &'static str,
+    provider: usize,
+    to_group: bool,
+    to: usize,
+}
+
+#[derive(Debug)]
+struct Plan {
+    /// Where the caller asks.
+    asked: Spot,
+    orgs: [Life; 2],
+    places: Vec<Place>,
+    /// Whose each is, whether it is disabled, and whether it was deleted.
+    providers: Vec<(Spot, bool, bool)>,
+    grants: Vec<Grant>,
+    /// The caller: a user of this provider, and the groups they are in.
+    provider: usize,
+    user: usize,
+    groups: Vec<usize>,
+}
+
+const ROLES: [&str; 7] = [
+    "viewer",
+    "editor",
+    "admin",
+    "auditor",
+    "net-ops",
+    "platform.viewer",
+    "platform.admin",
+];
+
+impl Plan {
+    fn random(r: &mut Rng) -> Self {
+        let life = |r: &mut Rng| match r.below(12) {
+            0 => Life::Gone,
+            1 => Life::Deleting,
+            _ => Life::Here,
+        };
+        let mut places: Vec<Place> = Vec::new();
+        let mut depths = Vec::new();
+        for _ in 0..r.below(9) {
+            let org = r.below(2);
+            let is_project = r.one_in(2);
+            let folders: Vec<usize> = (0..places.len())
+                .filter(|p| {
+                    let up: &Place = &places[*p];
+                    up.org == org && !up.is_project && up.life != Life::Gone
+                })
+                .filter(|p| is_project || depths[*p] < 4)
+                .collect();
+            let inside =
+                (!folders.is_empty() && !r.one_in(4)).then(|| folders[r.below(folders.len())]);
+            depths.push(inside.map_or(1, |p| depths[p] + 1));
+            // What is gone is in no folder.
+            let life = match life(r) {
+                Life::Gone if inside.is_some() => Life::Deleting,
+                life => life,
+            };
+            places.push(Place {
+                org,
+                inside,
+                is_project,
+                life,
+            });
+        }
+        let homes = [
+            Spot::Org(0),
+            Spot::Org(0),
+            Spot::Org(1),
+            Spot::Platform,
+            Spot::Platform,
+        ];
+        let providers = homes.map(|home| (home, r.one_in(6), r.one_in(8))).to_vec();
+        let mut plan = Self {
+            orgs: [life(r), life(r)],
+            asked: match r.below(3 + places.len()) {
+                0 => Spot::Platform,
+                n @ 1..=2 => Spot::Org(n - 1),
+                n => Spot::Place(n - 3),
+            },
+            places,
+            provider: r.below(providers.len()),
+            providers,
+            grants: Vec::new(),
+            user: r.below(2),
+            groups: (0..2).filter(|_| r.one_in(2)).collect(),
+        };
+        // Mostly a caller who is at home where they ask, and grants that bear on the question:
+        // else hardly any is allowed.
+        while plan.providers[plan.provider].0 != plan.home(plan.asked) && !r.one_in(8) {
+            plan.provider = r.below(plan.providers.len());
+        }
+        let near: Vec<Spot> = std::iter::successors(Some(plan.asked), |s| plan.above(*s)).collect();
+        for _ in 0..r.below(8) {
+            let bears = r.one_in(2);
+            plan.grants.push(Grant {
+                spot: match r.below(3 + plan.places.len()) {
+                    _ if bears => near[r.below(near.len())],
+                    0 => Spot::Platform,
+                    n @ 1..=2 => Spot::Org(n - 1),
+                    n => Spot::Place(n - 3),
+                },
+                old: r.one_in(6),
+                role: ROLES[r.below(ROLES.len())],
+                provider: if bears {
+                    plan.provider
+                } else {
+                    r.below(plan.providers.len())
+                },
+                to_group: r.one_in(2),
+                to: r.below(2),
+            });
+        }
+        plan
+    }
+
+    fn above(&self, spot: Spot) -> Option<Spot> {
+        match spot {
+            Spot::Platform | Spot::Org(_) => None,
+            Spot::Place(p) => Some(match self.places[p].inside {
+                Some(folder) => Spot::Place(folder),
+                None => Spot::Org(self.places[p].org),
+            }),
+        }
+    }
+
+    /// The organization a spot is in, or the platform.
+    fn home(&self, spot: Spot) -> Spot {
+        self.above(spot).map_or(spot, |up| self.home(up))
+    }
+
+    /// Whether a grant on `spot` reaches `target`.
+    fn reaches(&self, spot: Spot, target: Spot) -> bool {
+        spot == target || self.above(target).is_some_and(|up| self.reaches(spot, up))
+    }
+
+    fn is_there(&self, spot: Spot) -> bool {
+        match spot {
+            Spot::Platform => true,
+            Spot::Org(o) => self.orgs[o] != Life::Gone,
+            Spot::Place(p) => self.places[p].life != Life::Gone && self.is_there(self.home(spot)),
+        }
+    }
+
+    /// Whether the grant gives the caller `p` on `target`.
+    fn gives(&self, g: &Grant, p: Permission, target: Spot) -> bool {
+        let (home, disabled, deleted) = self.providers[g.provider];
+        let to_caller = if g.to_group {
+            self.groups.contains(&g.to)
+        } else {
+            g.to == self.user
+        };
+        // There is only ever one platform, so no grant is of an earlier one.
+        let of_this_object = !g.old || g.spot == Spot::Platform;
+        self.reaches(g.spot, target)
+            && self.is_there(g.spot)
+            && of_this_object
+            && home == self.home(g.spot)
+            && !disabled
+            && !deleted
+            && g.provider == self.provider
+            && to_caller
+            && means(g.role, p.name(), g.spot == Spot::Platform)
+    }
+
+    fn node(&self, spot: Spot) -> Node {
+        let org_name = |o: usize| ["acme", "umbrella"][o];
+        match spot {
+            Spot::Platform => Node::Platform {},
+            Spot::Org(o) => org(org_name(o)),
+            Spot::Place(p) => {
+                let place = &self.places[p];
+                let make = if place.is_project { project } else { folder };
+                make(org_name(place.org), &format!("n{p}"))
+            }
+        }
+    }
+
+    fn world(&self) -> World {
+        let state = |life, id| {
+            let at = time::OffsetDateTime::UNIX_EPOCH;
+            let state = match life {
+                Life::Here => State::Active,
+                Life::Deleting => State::Deleting(at),
+                Life::Gone => State::Gone(at),
+            };
+            Some(StateKey { uid: id, state })
+        };
+        let mut world = World::default();
+        for (o, life) in self.orgs.iter().enumerate() {
+            let state = state(*life, uid(100 + o as u128));
+            world.nodes.push((self.node(Spot::Org(o)), None, state));
+        }
+        for (p, place) in self.places.iter().enumerate() {
+            // A folder or a project that is gone leaves no state key.
+            if place.life != Life::Gone {
+                let inside = place.inside.map(|f| name(&format!("n{f}")));
+                let state = state(place.life, uid(200 + p as u128));
+                world.nodes.push((self.node(Spot::Place(p)), inside, state));
+            }
+        }
+        for (i, (home, disabled, deleted)) in self.providers.iter().enumerate() {
+            if !deleted {
+                let provider = Provider {
+                    uid: uid(300 + i as u128),
+                    disabled: *disabled,
+                };
+                world.providers.push((self.node(*home), provider));
+            }
+        }
+        for (i, g) in self.grants.iter().enumerate() {
+            let to = format!("{}p{}", if g.to_group { "group:" } else { "" }, g.to);
+            let to = principal(300 + g.provider as u128, &to);
+            world.grant(1000 + i as u128, &self.node(g.spot), g.role, to);
+            world.bindings[i].metadata.node_uid = match g.spot {
+                Spot::Platform => None,
+                _ if g.old => Some(uid(900)),
+                Spot::Org(o) => Some(uid(100 + o as u128)),
+                Spot::Place(p) => Some(uid(200 + p as u128)),
+            };
+        }
+        world
+    }
+
+    fn who(&self) -> Who {
+        Who::User(User {
+            owner: match self.providers[self.provider].0 {
+                Spot::Org(o) => Owner::Organization(uid(100 + o as u128)),
+                _ => Owner::Platform,
+            },
+            provider_uid: uid(300 + self.provider as u128),
+            id: format!("p{}", self.user),
+            groups: self.groups.iter().map(|g| format!("p{g}")).collect(),
+        })
+    }
+}
+
+/// What each role means, in words: from the permission's name, not from the catalogue.
+fn means(role: &str, permission: &str, on_platform: bool) -> bool {
+    let platform = permission.starts_with("platform.");
+    let reads = permission.ends_with(".get") || permission.ends_with(".list");
+    let any = |words: &[&str]| words.iter().any(|w| permission.contains(w));
+    if platform != on_platform {
+        return false;
+    }
+    match role {
+        "viewer" => !platform && reads,
+        // An organization or a project itself is its administrator's to change and to delete.
+        "editor" => {
+            let itself = [".update", ".delete"]
+                .iter()
+                .any(|v| permission.ends_with(v));
+            !platform && !(permission.starts_with("tenancy.") && itself)
+        }
+        "admin" => !platform,
+        "auditor" => permission.starts_with("tenancy.") && reads,
+        "net-ops" => permission.starts_with("network."),
+        "platform.viewer" => {
+            let secret = [
+                "Settings.",
+                "joinTokens.",
+                "nodeRegistrations.",
+                "adminKeys.",
+            ];
+            platform && reads && !any(&secret)
+        }
+        "platform.admin" => platform && !any(&["adminKeys.", "backup.", "members.forget"]),
+        _ => false,
+    }
+}
+
+const CASES: u64 = 20_000;
+
+/// Runs `check` on one question about each of many plans: what is read for it, the caller, the
+/// permission and the node.
+fn each_case(mut check: impl FnMut(&mut Rng, &Plan, Facts, &Who, Permission, Spot)) {
+    for seed in 0..CASES {
+        let mut r = Rng(seed);
+        let plan = Plan::random(&mut r);
+        let spot = plan.asked;
+        // Mostly a permission that is asked on such a node.
+        let p = loop {
+            let p = Permission::ALL[r.below(Permission::ALL.len())];
+            if p.is_platform() == (spot == Spot::Platform) || r.one_in(20) {
+                break p;
+            }
+        };
+        let facts = plan.world().facts(&plan.node(spot));
+        check(&mut r, &plan, facts, &plan.who(), p, spot);
+    }
+}
+
+fn catalogue() -> Catalogue {
+    Catalogue::predefined().with([net_ops()]).unwrap()
+}
+
+/// The same answer as the model in every case. An allow names, for the log, a grant that gives it;
+/// a refusal names the same roles whatever is stored.
+#[test]
+fn the_evaluator_agrees_with_an_independent_model() {
+    let catalogue = catalogue();
+    let (mut allowed, mut refused) = (0, 0);
+    each_case(|_, plan, facts, who, p, spot| {
+        let node = plan.node(spot);
+        let gives: Vec<_> = (0..plan.grants.len())
+            .filter(|g| plan.gives(&plan.grants[*g], p, spot))
+            .map(|g| uid(1000 + g as u128))
+            .collect();
+        match decide(&catalogue, &facts, who, p, scope(&node)).unwrap() {
+            Outcome::Allow {
+                by: By::Binding { id, .. },
+            } => {
+                assert!(gives.contains(&id), "{p} on {node}: {plan:?}");
+                allowed += 1;
+            }
+            Outcome::Allow { by } => panic!("a user allowed by {by:?}"),
+            Outcome::Deny { held_by } => {
+                assert!(gives.is_empty(), "{p} on {node}: {plan:?}");
+                let on_platform = spot == Spot::Platform;
+                let holds = |r: &&str| means(r, p.name(), on_platform);
+                let known: Vec<_> = ROLES.into_iter().filter(holds).collect();
+                let held_by: Vec<_> = held_by.iter().map(|r| r.as_str()).collect();
+                assert_eq!(held_by, known, "{p} on {node}");
+                refused += 1;
+            }
+        }
+    });
+    // Enough of both for the comparison to mean something.
+    assert!(allowed > 500, "{allowed} allowed");
+    assert!(refused > 5_000, "{refused} refused");
+}
+
+/// One more grant, whatever it is, never takes away what the others give.
+#[test]
+fn adding_a_grant_never_removes_an_allow() {
+    let catalogue = catalogue();
+    let mut allowed = 0;
+    each_case(|r, plan, mut facts, who, p, spot| {
+        let node = plan.node(spot);
+        let before = decide(&catalogue, &facts, who, p, scope(&node)).unwrap();
+        if let Outcome::Deny { .. } = before {
+            return;
+        }
+        let at = r.below(facts.chain.len());
+        let on = &mut facts.chain[at];
+        // No grant is made on a node that is not there.
+        if on.state.is_none() && on.node != (Node::Platform {}) {
+            return;
+        }
+        let mut one = World {
+            nodes: vec![(on.node.clone(), None, on.state)],
+            ..World::default()
+        };
+        let to = principal(300 + r.below(5) as u128, ["p0", "group:p1"][r.below(2)]);
+        one.grant(
+            1 + r.below(5000) as u128,
+            &on.node,
+            ROLES[r.below(ROLES.len())],
+            to,
+        );
+        on.bindings.extend(one.bindings.iter().map(stored));
+        let after = decide(&catalogue, &facts, who, p, scope(&node)).unwrap();
+        assert!(matches!(after, Outcome::Allow { .. }), "{plan:?}");
+        allowed += 1;
+    });
+    assert!(allowed > 500, "{allowed} allowed");
+}
+
+/// The order the records were read in changes nothing, the grant named for the log included.
+#[test]
+fn the_order_of_the_records_does_not_matter() {
+    let catalogue = catalogue();
+    each_case(|r, plan, mut facts, who, p, spot| {
+        let node = plan.node(spot);
+        let before = decide(&catalogue, &facts, who, p, scope(&node));
+        for on in &mut facts.chain {
+            r.shuffle(&mut on.bindings);
+        }
+        r.shuffle(&mut facts.providers);
+        let after = decide(&catalogue, &facts, who, p, scope(&node));
+        assert_eq!(before, after, "{plan:?}");
+    });
+}
+
+/// I12: a damaged grant changes no decision: the answer is the one without it, so nobody gets more
+/// and nobody gets less. Often it would have allowed, had it not been damaged.
+#[test]
+fn a_damaged_grant_never_widens_a_decision() {
+    let catalogue = catalogue();
+    let mut lost = 0;
+    each_case(|r, plan, mut intact, who, p, spot| {
+        let node = plan.node(spot);
+        let ask = |facts| decide(&catalogue, facts, who, p, scope(&node)).unwrap();
+        let at = r.below(intact.chain.len());
+        let on = &mut intact.chain[at];
+        let mut one = World {
+            nodes: vec![(on.node.clone(), None, on.state)],
+            ..World::default()
+        };
+        let role = ["admin", "platform.admin"][usize::from(spot == Spot::Platform)];
+        let to = principal(300 + plan.provider as u128, &format!("p{}", plan.user));
+        one.grant(5000, &on.node, role, to);
+        on.bindings.extend(one.bindings.iter().map(stored));
+        let (mut damaged, mut without) = (intact.clone(), intact.clone());
+        for (d, w) in damaged.chain.iter_mut().zip(&mut without.chain) {
+            for i in (0..w.bindings.len()).rev() {
+                if w.bindings[i].id == uid(5000).to_string() || r.one_in(4) {
+                    w.bindings.remove(i);
+                    DAMAGES[r.below(DAMAGES.len())].0(&mut d.bindings[i]);
+                }
+            }
+        }
+        let answer = ask(&damaged);
+        assert_eq!(answer, ask(&without), "{p} on {node}: {plan:?}");
+        let refused = matches!(answer, Outcome::Deny { .. });
+        lost += usize::from(refused && matches!(ask(&intact), Outcome::Allow { .. }));
+    });
+    assert!(lost > 500, "{lost} would have been allowed");
+}

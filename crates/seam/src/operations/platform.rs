@@ -23,8 +23,8 @@ use super::OpError;
 
 /// What `Volume.Key` answers: the store writes it proposed for this call (0, 1 or 2: the
 /// project's key record, then the volume's; a write that lost its race or that a refusal
-/// followed is counted), and the volume's key or the refusal. Its `Debug` shows the count and
-/// `Secret(<redacted>)`.
+/// followed is counted, and two are the most: past them the caller is told to ask again), and the
+/// volume's key or the refusal. Its `Debug` shows the count and `Secret(<redacted>)`.
 #[derive(Debug)]
 pub struct VolumeKeyAnswer {
     pub writes: u8,

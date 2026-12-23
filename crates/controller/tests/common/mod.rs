@@ -216,6 +216,15 @@ pub async fn join_client(
     torngat_proto::v1::join_client::JoinClient::new(channel)
 }
 
+/// Where the key record of the project that has the name `scope` now is: by its uid.
+pub async fn project_key(store: &Store, scope: &torngat_api::Scope) -> torngat_store::Key {
+    use torngat_api::tenancy::{StateKey, TenancyKind};
+    let at = torngat_seam::tenancy_state_key(scope).unwrap();
+    let state = store.get(&at).await.unwrap().unwrap();
+    let state = StateKey::decode(TenancyKind::Project, &state.value).unwrap();
+    keys::project_key(state.uid).unwrap()
+}
+
 pub fn n(s: &str) -> Name {
     Name::new(s).unwrap()
 }

@@ -193,6 +193,90 @@ mod tests {
             .aad(),
             b"torngat/v1/project-key/00000000-0000-0000-0000-000000000001/orgs/a/projects/b"
         );
+        // A project by its uid (#555).
+        assert_eq!(
+            Purpose::Project {
+                id: A,
+                project: UID
+            }
+            .aad(),
+            b"torngat/v1/project-key/00000000-0000-0000-0000-000000000001/\
+              0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b"
+        );
+    }
+
+    /// A project's uid, as text.
+    const UID: &str = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
+
+    /// Known answers of stored project keys, computed apart from this code (AES-256-GCM of the
+    /// bytes 0 to 31 under 32 bytes of 0x11): by the project's uid, by a project's path (before
+    /// #555) and the platform's. Each opens for its own text only.
+    #[test]
+    fn a_stored_project_key_opens_as_ever() {
+        let platform = Secret::received(Zeroizing::new([0x11; KEY_LEN]));
+        let stored = [
+            (
+                UID,
+                "01010101010101010101010146b282df8a06cacb0901a3d5a3bc78b28f573190a2faecb4\
+                 4018b794e8c5888a747edba7f626ae004a3159dfc49eacbf",
+            ),
+            (
+                "orgs/a/projects/b",
+                "02020202020202020202020242310c2de244315da7c24514c78549f608022c00fe008ab5\
+                 a474ab11232019e21e53d63654eed7e3811d7df76b6fdaab",
+            ),
+            (
+                "platform",
+                "0303030303030303030303033278567f248d0bc18f84c8a27d4664a5d24ec69fd55cc456\
+                 df3e69dc05f087624f6cc3edfbcb54b75d17670319d06e2a",
+            ),
+        ];
+        for (of, wrapped) in stored {
+            let wrapped = Wrapped(wrapped.to_owned());
+            for (project, _) in stored {
+                let opened = platform.unwrap(&wrapped, Purpose::Project { id: A, project });
+                if project == of {
+                    let want: [u8; KEY_LEN] = std::array::from_fn(|i| i as u8);
+                    assert_eq!(opened.unwrap().expose(), &want, "{of}");
+                } else {
+                    assert!(matches!(opened, Err(KeyError::Unwrap)), "{of} as {project}");
+                }
+            }
+        }
+    }
+
+    /// A wrapped project key copied to the record of another uid does not unwrap.
+    #[test]
+    fn the_record_of_another_uid_does_not_unwrap() {
+        let (platform, key) = (Secret::generate().unwrap(), Secret::generate().unwrap());
+        let (one, other) = (A.to_string(), B.to_string());
+        let of = |project| Purpose::Project { id: A, project };
+        let wrapped = platform.wrap(&key, of(&one)).unwrap();
+        assert_eq!(
+            platform.unwrap(&wrapped, of(&one)).unwrap().expose(),
+            key.expose()
+        );
+        assert!(matches!(
+            platform.unwrap(&wrapped, of(&other)),
+            Err(KeyError::Unwrap)
+        ));
+    }
+
+    /// No uid's text is a path's: what a project key was bound to before #555 (`orgs/...`) and
+    /// what the platform's is bound to (`platform`) are never what a project's is bound to now.
+    #[test]
+    fn a_uid_is_never_a_path_text() {
+        for uid in [Uuid::nil(), Uuid::max(), A, UID.parse().unwrap()] {
+            let text = uid.to_string();
+            assert_eq!(text.len(), 36);
+            assert!(
+                text.bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+            );
+        }
+        for path in ["platform", "orgs/"] {
+            assert!(path.contains(|c: char| !c.is_ascii_hexdigit() && c != '-'));
+        }
     }
 
     /// A key received whole is the same key: it opens what the original wrapped.

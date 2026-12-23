@@ -405,15 +405,17 @@ async fn states() {
     v.metadata.delete_time = None;
     save(&e, &scope(), &v).await;
 
-    // The project key is never replaced either.
+    // The project key is never replaced either: refused with its own text since #555, not as an
+    // internal error.
+    let project_key = common::project_key(&e.store, &scope()).await;
     e.store
-        .delete(keys::project_key(&scope()).unwrap(), Precondition::None)
+        .delete(project_key, Precondition::None)
         .await
         .unwrap();
-    assert_eq!(key(&mut n1, &v).await, Err(Code::Internal));
+    assert_eq!(key(&mut n1, &v).await, Err(Code::FailedPrecondition));
     let w = volume(&e, &scope(), "b", &p).await;
     assert!(key(&mut n1, &w).await.is_ok());
-    assert_eq!(key(&mut n1, &v).await, Err(Code::Internal));
+    assert_eq!(key(&mut n1, &v).await, Err(Code::FailedPrecondition));
     e.store.shutdown().await.unwrap();
 }
 
@@ -522,8 +524,9 @@ async fn keys_are_destroyed_with_their_volumes() {
 
     // The uid comes back: no key.
     save(&e, &scope(), &gone).await;
+    let project_key = common::project_key(&e.store, &scope()).await;
     e.store
-        .delete(keys::project_key(&scope()).unwrap(), Precondition::None)
+        .delete(project_key, Precondition::None)
         .await
         .unwrap();
     assert_eq!(key(&mut n1, &gone).await, Err(Code::FailedPrecondition));
@@ -547,14 +550,15 @@ async fn the_platform_key_is_never_replaced() {
     assert_eq!(load().await.unwrap().id(), id);
 
     // Other keys in the store, but no record: neither a new key nor the file is trusted.
-    put(&e.store, keys::project_key(&scope()).unwrap(), &json!({})).await;
+    let project_key = common::project_key(&e.store, &scope()).await;
+    put(&e.store, project_key.clone(), &json!({})).await;
     e.store
         .delete(keys::platform_key().unwrap(), Precondition::None)
         .await
         .unwrap();
     assert!(matches!(load().await, Err(PlatformKeyError::NoRecord)));
     e.store
-        .delete(keys::project_key(&scope()).unwrap(), Precondition::None)
+        .delete(project_key, Precondition::None)
         .await
         .unwrap();
     assert_eq!(load().await.unwrap().id(), id);
@@ -1965,6 +1969,47 @@ async fn a_complete_format_that_does_not_open_is_never_wiped() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A store restored from before the volume's first key: no key record, and neither `format_started`
+/// nor `formatted`. A new key is made, which does not open the disk: an error on the volume, and
+/// the disk is neither wiped nor formatted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_whose_key_a_restore_lost_is_never_formatted_again() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, uid, agent) = agent_with_a_volume(&e, root.path()).await;
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("formatted reported", || async {
+        status_flag(&e, "v1", "formatted").await
+    })
+    .await;
+    let agent = agent.stop().await;
+    crypt.state().open.clear();
+    let first = crypt.state().formatted[&file].clone();
+    set_status(&e, "v1", "formatted", false).await;
+    set_status(&e, "v1", "format_started", false).await;
+    let at = keys::volume_key(uid).unwrap();
+    e.store
+        .delete(at.clone(), Precondition::None)
+        .await
+        .unwrap();
+    let _agent = agent.restart();
+    until("not opened", || async {
+        message(&e, "v1").await.contains("no key slot matches")
+    })
+    .await;
+    // Passes run every 100 ms: the same a while later.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(message(&e, "v1").await.contains("no key slot matches"));
+    assert!(
+        read::<serde_json::Value>(&e, at).await.is_some(),
+        "a new key"
+    );
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
+    assert_eq!(crypt.state().formatted[&file], first);
+    assert!(!status_flag(&e, "v1", "formatted").await);
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn instances_get_their_disks() {
     use torngat_agent::storage::{FakeCrypt, FileDriver, mapping};
@@ -3347,7 +3392,7 @@ async fn a_lost_node_s_volume_and_pool_are_not_removed() {
 
 /// All that the controller's passes, a node and the controller's keys write in a project keeps it
 /// from being deleted, or goes with it; one exception, the project's key record, which stays under
-/// its name (until R3-3c). An instance with a boot disk runs on a node: the project's delete is
+/// its uid (until R3-3c), and which a project made again under the name does not get. An instance with a boot disk runs on a node: the project's delete is
 /// refused while the instance or its volume is there, also while they are being deleted, and once
 /// it is deleted no pass writes anything under its name. The volume goes by its instance's delete,
 /// not by the project's.
@@ -3381,7 +3426,9 @@ async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
         let v: serde_json::Value = serde_json::from_slice(&body.unwrap().to_bytes()).unwrap();
         (s, v)
     };
-    // The keys that name the project, but its own record and state key.
+    let key_record = common::project_key(&e.store, &scope()).await;
+    let uid = key_record.as_str().rsplit('/').next().unwrap();
+    // The keys that name the project, by its path or its uid, but its own record and state key.
     let of_web = async || {
         let mut found = Vec::new();
         for keyspace in [
@@ -3389,15 +3436,13 @@ async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
         ] {
             let whole = torngat_store::Prefix::new(keyspace, []).unwrap();
             for (k, _) in e.store.list(&whole, None, 10_000).await.unwrap() {
-                if k.as_str().contains("orgs/acme/projects/web") {
+                if k.as_str().contains("orgs/acme/projects/web") || k.as_str().contains(uid) {
                     found.push(k.as_str().to_owned());
                 }
             }
         }
         found
     };
-    let key_record = "keys/projects/orgs/acme/projects/web";
-
     let spec = json!({"vcpus": 1, "memory_mib": 64,
                       "boot_disk": {"volume_type": "fast", "size_gib": 1}});
     let uri = format!(
@@ -3411,8 +3456,7 @@ async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
         vm["status"]["phase"] == "running"
     })
     .await;
-    let (_, web) = call("GET", "/web", json!({})).await;
-    let delete = format!("/web?uid={}", web["metadata"]["uid"].as_str().unwrap());
+    let delete = format!("/web?uid={uid}");
     let known = ["compute", "storage", "ops/requests", "ops/operations"]
         .map(|k| format!("{k}/orgs/acme/projects/web/"));
     let all = of_web().await;
@@ -3421,7 +3465,7 @@ async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
     }
     let is_known = |k: &&String| known.iter().any(|start| k.starts_with(start));
     let others: Vec<_> = all.iter().filter(|k| !is_known(k)).collect();
-    assert_eq!(others, [key_record]);
+    assert_eq!(others, [key_record.as_str()]);
 
     let (s, v) = call("DELETE", &delete, json!({})).await;
     let why = v["error"]["message"].as_str().unwrap_or_default();
@@ -3442,9 +3486,10 @@ async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
     .await;
     // Several passes later, still nothing.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert_eq!(of_web().await, [key_record]);
+    assert_eq!(of_web().await, [key_record.as_str()]);
     let (s, v) = call("POST", "?project_id=web", json!({"spec": {}})).await;
     assert_eq!(s, 200, "{v}");
-    assert_eq!(of_web().await, [key_record]);
+    assert_ne!(common::project_key(&e.store, &scope()).await, key_record);
+    assert_eq!(of_web().await, [key_record.as_str()]);
     e.store.shutdown().await.unwrap();
 }
