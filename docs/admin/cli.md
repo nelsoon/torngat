@@ -490,6 +490,25 @@ torngat project update acme/web --description "public site"
 
 See [organizations and projects](organizations.md).
 
+## Identity providers
+
+```sh
+torngat provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme
+torngat provider list --org acme
+torngat provider show acme/corp
+torngat provider update acme/corp --max-token-age 1800
+torngat provider disable acme/corp
+torngat provider enable acme/corp
+torngat provider delete acme/corp
+```
+
+- A provider is written `ORG/PROVIDER`. `update` replaces what is given and keeps the rest.
+- `--provider-ca FILE` is the certificate of the provider; `--ca-file` is always that of the cluster.
+- `disable` works at any time. `enable`, `create` and `delete` can answer that it is too soon, with the seconds to wait.
+- `delete` needs a provider that is disabled, and its name is never free again.
+
+For the options and what each provider needs, see [identity providers](identity-providers.md).
+
 ## Volumes
 
 ```sh

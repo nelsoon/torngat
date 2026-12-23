@@ -495,6 +495,150 @@ async fn organizations_and_projects_against_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A provider is recorded, listed, changed, disabled and deleted; a change keeps what was not given,
+/// and what comes too soon says how long to wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_provider_is_recorded_changed_and_deleted() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    let corp = |command: &'static str, rest: &[&'static str]| {
+        let mut args = vec!["provider", command, "acme/corp"];
+        args.extend_from_slice(rest);
+        args
+    };
+    let refused = async |args: &[&str], code: i32, why: &str| {
+        let o = e.run(args).await;
+        assert_eq!(o.code, code, "{args:?}: {}", o.stderr);
+        assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
+    };
+    let issuer = ["--issuer", "https://idp.example"];
+    refused(&corp("create", &issuer), 1, "give --client-id").await;
+    let new = [&issuer[..], &["--client-id", "torngat"]].concat();
+    let other = [
+        &new[..],
+        &["--subject-claim", "oid", "--algorithm", "RS256"],
+    ]
+    .concat();
+    let made = e.ok(&corp("create", &other)).await.json();
+    let mut spec = made["spec"].clone();
+    assert_eq!(spec["audiences"], json!(["torngat"]));
+    assert_eq!(spec["algorithms"], json!(["RS256"]));
+    assert_eq!(spec["subject_claim"], "oid");
+    let listed = e.ok(&["provider", "list", "--org", "acme"]).await.stdout;
+    let want = "NAME  ISSUER               CLIENT IDS  DISABLED\n\
+                corp  https://idp.example  torngat     false\n";
+    assert_eq!(listed, want);
+
+    refused(&corp("update", &[]), 1, "at least one option").await;
+    let all = [
+        "--client-id=a",
+        "--client-id=b",
+        "--algorithm=ES256",
+        "--algorithm=ML-DSA-65",
+        "--groups-claim=",
+        "--groups-are-names=true",
+        "--max-token-age=600",
+        "--scope=profile",
+        "--tokens-not-before=2026-12-22T10:00:00Z",
+    ];
+    let changed = e.ok(&corp("update", &all)).await.json();
+    for (field, value) in [
+        ("audiences", json!(["a", "b"])),
+        ("algorithms", json!(["ES256", "ML-DSA-65"])),
+        ("groups_claim", json!("")),
+        ("groups_are_names", json!(true)),
+        ("max_token_age_seconds", json!(600)),
+        ("scopes", json!(["profile"])),
+        ("tokens_not_before", json!("2026-12-22T10:00:00Z")),
+    ] {
+        spec[field] = value;
+    }
+    assert_eq!(changed["spec"], spec);
+    assert_eq!(e.ok(&corp("show", &[])).await.json(), changed);
+
+    // Within the minute: only the emergency stop.
+    for args in [corp("update", &["--new-keys"]), corp("create", &new)] {
+        let why = if args[1] == "create" {
+            "ALREADY_EXISTS"
+        } else {
+            "retry in"
+        };
+        refused(&args, 1, why).await;
+    }
+    let ca = e.dir.path().join("provider-ca.pem");
+    std::fs::write(&ca, e.ca.cert_pem()).unwrap();
+    let ca = format!("--provider-ca={}", ca.display());
+    refused(
+        &["provider", "update", "acme/corp", &ca],
+        1,
+        "RESOURCE_EXHAUSTED",
+    )
+    .await;
+    let off = e.ok(&corp("disable", &[])).await.json();
+    assert_eq!(off["spec"]["disabled"], true);
+    refused(&corp("enable", &[]), 1, "RESOURCE_EXHAUSTED").await;
+    refused(&corp("delete", &[]), 1, "RESOURCE_EXHAUSTED").await;
+    // Disabled, it waits for nothing.
+    let with_ca = e.ok(&["provider", "update", "acme/corp", &ca]).await.json();
+    assert_eq!(with_ca["spec"]["ca"], json!(e.ca.cert_pem()));
+    let args = corp("update", &["--no-provider-ca", "--new-keys"]);
+    let without = e.ok(&args).await.json();
+    assert_eq!(without["spec"]["ca"], Value::Null);
+    assert_eq!(without["spec"]["keys_generation"], 1);
+    assert_eq!(without["status"]["keys_generation"], 4);
+
+    // A minute later.
+    let last = Key::new("iam", ["orgs", "acme", "providerchange"]).unwrap();
+    e.store.delete(last, Precondition::None).await.unwrap();
+    assert_eq!(e.ok(&corp("delete", &[])).await.json(), json!({}));
+    refused(&corp("get", &[]), 1, "NOT_FOUND").await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// What the command line itself refuses of a provider: nothing is sent. A private key in the file
+/// for `--provider-ca` is not shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_provider_command_refuses_is_not_sent() {
+    let e = Env::new().await;
+    let got = counter();
+    let api = counting(e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes(), got.clone()).await;
+    let run = async |args: &[&str]| e.exec(args, "key", &api).await;
+    for (command, bad) in [
+        ("get", "acme"),
+        ("get", "acme/corp/x"),
+        ("delete", "Acme/corp"),
+        ("disable", "acme/"),
+    ] {
+        let o = run(&["provider", command, bad]).await;
+        assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
+    }
+    for bad in [
+        "--tokens-not-before=tomorrow",
+        "--algorithm=HS256",
+        "--max-token-age=long",
+        "--groups-are-names=maybe",
+    ] {
+        let o = run(&["provider", "update", "acme/corp", bad]).await;
+        assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
+    }
+    let key = &e.api_tls.1;
+    std::fs::write(
+        e.dir.path().join("both.pem"),
+        format!("{}{key}", e.ca.cert_pem()),
+    )
+    .unwrap();
+    for (file, why) in [("both.pem", "private key"), ("none.pem", "cannot read")] {
+        let ca = format!("--provider-ca={file}");
+        let o = run(&["provider", "update", "acme/corp", &ca]).await;
+        assert_eq!(o.code, 1, "{file}: {}", o.stderr);
+        assert!(o.stderr.contains(why), "{file}: {}", o.stderr);
+        let mut secret = key.lines().filter(|l| !l.starts_with("---"));
+        assert!(secret.all(|l| !o.stderr.contains(l)), "{}", o.stderr);
+    }
+    assert_eq!(count(&got), 0, "sent to the API");
+    e.store.shutdown().await.unwrap();
+}
+
 /// With no option, the client is set up for the controller itself: its loopback listener, over
 /// TLS, verified against the node's own copy of the cluster CA.
 #[tokio::test(flavor = "multi_thread")]
@@ -2960,6 +3104,17 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["org", "create", "acme", "--display-name=@"],
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
+        vec!["provider", "update", "acme/corp", "--client-id=@"],
+        vec!["provider", "update", "acme/corp", "--groups-claim=@"],
+        vec!["provider", "update", "acme/corp", "--provider-ca=@"],
+        vec!["provider", "update", "acme/corp", "--scope=@"],
+        vec![
+            "provider",
+            "create",
+            "acme/corp",
+            "--client-id=t",
+            "--issuer=@",
+        ],
         vec!["admin-key", "add", "x", "@"],
         vec!["admin-key", "remove", "x", "--fingerprint=@"],
         vec!["admin-key", "new", "--label=@"],

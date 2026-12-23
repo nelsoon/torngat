@@ -1,0 +1,90 @@
+# Identity providers
+
+An **identity provider** is the service where an organization's people already have an account: Keycloak, Microsoft
+Entra ID, Google, Okta, Zitadel, Kanidm. An organization can record its own (OpenID Connect), so that its people sign in
+to Torngat with that account.
+
+**Nobody can sign in this way yet.** A provider can be recorded, changed and deleted; until sign-in works, an
+administrator's key is still the only way in, for these commands too.
+
+## Before you record one
+
+- **Its address must be `https`, on port 443, at a public address.** The controllers fetch the provider's signing keys
+  from there. A provider on another port (Keycloak's default is 8443) needs a front, such as a reverse proxy, on port
+  443. A provider that only has a private address cannot be used, and no setting changes that.
+- **The issuer** is the address the provider puts in its tokens (`iss`). Copy it exactly, with or without its last `/`:
+  it is compared byte for byte, and it can never be changed.
+- **A client registration of its own.** Register a new application at the provider, for signing in to Torngat and nothing
+  else, and give its client id with `--client-id`. Never give the client id of another application, nor one that programs
+  use: every token made for it would be accepted. Torngat needs no client secret: do not give it one.
+- If the same provider also gives tokens to CI jobs (GitLab does), the author of a job can have a token made for any
+  client id. Such a token counts as an identity of its own: never grant it, or a group it is in, any access.
+
+## Record it
+
+```sh
+torngat provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme
+torngat provider list --org acme
+torngat provider get acme/corp
+```
+
+A provider is written `ORG/PROVIDER`. Options, for `create` and `update`:
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--client-id ID` | a client id accepted; give the option again for more (at most 4) | none: needed |
+| `--algorithm NAME` | a signature algorithm accepted: `ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`; again for more | `ES256` |
+| `--subject-claim` | what names a person: `sub` or `oid`. **For `create` only: it never changes** | `sub` |
+| `--groups-claim NAME` | the part of a token that lists the person's groups; `""` reads none | `groups` |
+| `--groups-are-names true` | the provider names groups by a name that can be given to another group later, not by an id | `false` |
+| `--provider-ca FILE` | one certificate (PEM), the only authority trusted when the keys are fetched | the system's |
+| `--max-token-age SECONDS` | a token is refused so long after its issue, whatever its own end: 300 to 86400 | `3600` |
+| `--scope NAME` | what clients ask for besides `openid`; again for more (at most 8) | none |
+
+An `update` replaces what you give and keeps the rest: to add a client id, give the ones there are too. `update` has two
+more: `--tokens-not-before` and `--new-keys` (below), and `--no-provider-ca` to trust the system's authorities again.
+
+An organization has at most 4 providers, each with another issuer. A name is used once: after `delete` it is never free
+again in that organization.
+
+## For each provider
+
+| | Algorithm | What names a person | Groups |
+|---|---|---|---|
+| Microsoft Entra ID | `--algorithm RS256` | `--subject-claim oid --scope profile`: with `sub`, the same person is another one for each client id. The issuer must be that of your one directory, never the shared `common` address | object ids. A person in more than 200 groups gets a token without the list, which is refused: have the provider send only the groups of this application |
+| Google | `--algorithm RS256` | `sub` | none: access is granted to each person |
+| Okta | the one your application signs with | `sub` | at most 100 |
+| Keycloak | the one the client's settings give | `sub` | what the client's mapper sends: often names, then add `--groups-are-names true` |
+| Zitadel | the one your application signs with | `sub` | what you set up there. Its tokens last 12 hours; Torngat refuses them after `--max-token-age` all the same |
+| Kanidm | `ES256` | `sub` | each group by its UUID and by its name: grant access to the UUID, as a name can be used again |
+
+## When something is wrong
+
+| You want | Command |
+|---|---|
+| Stop everything from this provider now (its signing key is stolen, for example) | `torngat provider disable acme/corp` |
+| Accept it again | `torngat provider enable acme/corp` |
+| Make everybody sign in again | `torngat provider update acme/corp --tokens-not-before "$(date -u -d '+60 seconds' +%FT%TZ)"` |
+| Throw the held signing keys away, so that they are fetched again | `torngat provider update acme/corp --new-keys` |
+| Remove it | `disable`, then `torngat provider delete acme/corp` |
+
+- **Give `--tokens-not-before` a time 60 seconds ahead**, as the command above does. The provider's clock can be up to a
+  minute ahead of yours, and with the time of now a token it has just made would still pass. For that minute, nobody can
+  sign in with this provider.
+- Disabling works at any time. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`) can
+  be done once a minute for each provider, and an organization can record or delete one provider a minute. Too soon, the
+  answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
+- A provider can only be deleted when it is disabled.
+
+**After a [restore](backup.md)**, a provider that was deleted since the backup is there again, and one that was disabled
+since is enabled. Compare `torngat provider list` with what you know of each organization, and disable those again first.
+
+## The API
+
+| Operation | Request |
+|---|---|
+| Create, list | `POST /v1/orgs/{org}/identityProviders?identity_provider_id={name}`, `GET /v1/orgs/{org}/identityProviders` |
+| Read, change, delete | `GET`, `PATCH`, `DELETE /v1/orgs/{org}/identityProviders/{name}` |
+
+A `PATCH` replaces the whole `spec`: read the provider, change its `spec`, and send it back with the `metadata.etag` you
+read. The answer to a change made too soon is `429`, with the seconds to wait in `Retry-After`.

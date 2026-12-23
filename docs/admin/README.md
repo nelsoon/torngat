@@ -13,7 +13,8 @@ Torngat is pre-alpha: do not run untrusted tenants or data you cannot lose on it
 9. [The command-line client](cli.md)
 10. [Troubleshooting](troubleshooting.md)
 11. [Organizations and projects](organizations.md): who the platform is for, by hand or from a billing program
-12. [Terms](terms.md): the words this guide uses, and what each means
+12. [Identity providers](identity-providers.md): how an organization's people will sign in with their own accounts
+13. [Terms](terms.md): the words this guide uses, and what each means
 
 ## The things to remember
 
