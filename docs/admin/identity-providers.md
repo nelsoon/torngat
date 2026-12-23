@@ -118,7 +118,7 @@ fetched again as long as the provider lists it.
 | Accept it again | `torngat provider enable acme/corp` |
 | Make everybody sign in again | `torngat provider update acme/corp --tokens-not-before "$(date -u -d '+60 seconds' +%FT%TZ)"` |
 | Throw the held signing keys away, so that they are fetched again | `torngat provider update acme/corp --new-keys` |
-| Remove it | `disable`, then `torngat provider delete acme/corp` |
+| Remove it | `disable`, take back the roles of its users and groups, then `torngat provider delete acme/corp` |
 
 - **Give `--tokens-not-before` a time 60 seconds ahead**, as the command above does. The provider's clock can be up to a
   minute ahead of yours, and with the time of now a token it has just made would still pass. For that minute, nobody can
@@ -128,19 +128,21 @@ fetched again as long as the provider lists it.
 - Disabling works at any time. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`,
   `--no-provider-ca`) can be done once a minute for each provider, and an organization can record or delete one provider
   a minute. Too soon, the answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
-- A provider can only be deleted when it is disabled.
-- `disable` changes nothing else of the provider, whatever another administrator changes at the same moment. If it fails,
-  it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record is
-  damaged (next points), nor when the organization is being deleted: its providers cannot be changed any more.
-  **Before you enable a provider again, check its record** as in step 3 above.
-- When another administrator changes the provider at the same moment, or disables it once more, `enable` does not try
-  again: look at the provider first, as it can have been changed for a reason.
-- `disable --acknowledge-lock-out` says that you know you may lock yourself out. Nothing asks for it yet, as nobody can
-  sign in through a provider yet.
+- A provider can only be deleted when it is disabled and no role is given to its users or groups any more. The refusal
+  names the first ten of these grants, on the organization or a project: take each back with
+  [`torngat access revoke`](cli.md#roles-and-access), and delete the provider again. The last `admin` of the organization
+  cannot be taken back: give `admin` to a user or a group of another provider first.
+- When another administrator changes the provider at the same moment, `disable` tries again, at most 4 times in all. If it
+  fails, it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record
+  is damaged (next point), nor when the organization is being deleted: its providers cannot be changed any more.
+  `disable` can undo the other change: **before you enable a provider again, check its record** as in step 3 above.
+- When another administrator changes the provider at the same moment, `enable` does not try again: look at the provider
+  first, as it can have been changed for a reason.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
-  stays taken: record the provider again under another one.
+  stays taken: record the provider again under another one. Then give its users and groups their roles again: those they
+  had were for the deleted one, and count for nothing.
 
 **After a [restore](backup.md)**, a provider that was deleted since the backup is there again, and one that was disabled
 since is enabled. Compare `torngat provider list` with what you know of each organization, and disable those again first.

@@ -103,6 +103,7 @@ const KNOWN: &[&str] = &[
     // Reads by a function of its own: the caller's key, the state for a decision, the list of keys,
     // the level, the members, whether something is on a node.
     "auth.rs authenticate: to ",
+    "auth.rs belongs: to read",
     "auth.rs decide: to read",
     "platform/admin_keys.rs add_key: to read",
     "platform/admin_keys.rs get_keys: to read",

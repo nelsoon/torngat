@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use super::Answer;
 use crate::load::tests::As;
-use crate::routes::{Route, Verb, table};
+use crate::routes::{Access, Route, Verb, table};
 use crate::{AppState, Consoles, Listener, testing};
 
 const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
@@ -52,6 +52,7 @@ const NAMES: [(&str, &str); 11] = [
     ("{type}", "fast"),
     ("{part}", "1"),
     ("{binding}", BINDING),
+    ("{role}", "viewer"),
     // `Operation::sample`'s.
     ("{id}", "00000000-0000-0000-0000-000000000005"),
 ];
@@ -501,25 +502,19 @@ fn row(route: &Route) -> Option<Row> {
         return alike(route.verb, single, shown, &whole.providers, new);
     }
 
-    // An item, alone or in a list that says nothing of the other.
-    let item = |shown| {
+    // What a predefined role has: nothing of it is stored.
+    if route.path.starts_with("/v1/roles") {
         let query = if single { "" } else { "page_size=1" };
-        Row::new(
-            &[samples::CATALOG_META_SHOWN, shown],
-            ask(live(), query, ""),
-        )
-    };
-    match route.path {
-        "/v1/orgs/{org}/catalog/images" | "/v1/orgs/{org}/catalog/images/{image}" => {
-            return Some(item(samples::CATALOG_IMAGE_SHOWN).of(&whole.platform_images));
-        }
-        "/v1/orgs/{org}/catalog/volumeTypes" | "/v1/orgs/{org}/catalog/volumeTypes/{type}" => {
-            return Some(item(samples::CATALOG_VOLUME_TYPE_SHOWN).of(&whole.volume_types));
-        }
-        "/v1/orgs/{org}/catalog/networks" | "/v1/orgs/{org}/catalog/networks/{network}" => {
-            return Some(item(samples::CATALOG_NETWORK_SHOWN).of(&whole.provider_networks));
-        }
-        _ => {}
+        let mut row = Row::new(&[samples::ROLE_SHOWN], ask(live(), query, ""));
+        let has = [
+            "description",
+            "granted_on[]",
+            "name",
+            "permissions[]",
+            "title",
+        ];
+        row.all = Some(set(&has));
+        return (route.verb == Verb::Get).then_some(row);
     }
 
     if route.path.ends_with("/policy") {
@@ -787,24 +782,37 @@ async fn no_tenant_route_shows_an_operator_field() {
 
         // The refusals every route has: no permission, a bad parameter, too many at once, and
         // nothing there.
-        let v = is_refused(&what, 403, e.send(route, &at, &ask, true).await);
-        let lacks = &v["error"]["details"][0];
-        assert!(lacks["permission"].is_string(), "{what}: {v}");
+        if matches!(route.access, Access::Needs(_)) {
+            let v = is_refused(&what, 403, e.send(route, &at, &ask, true).await);
+            let lacks = &v["error"]["details"][0];
+            assert!(lacks["permission"].is_string(), "{what}: {v}");
+        }
         let held = testing::hold_places(&e.st.places, Listener::Network, testing::admin_key().1);
         let v = is_refused(&what, 429, e.send(route, &at, &ask, false).await);
         let why = &v["error"]["details"][0]["reason"];
         assert_eq!(why, "PRINCIPAL_IN_FLIGHT", "{what}");
         drop(held);
-        let query = std::mem::replace(&mut ask.query, "min_revision=x".to_owned());
-        is_refused(&what, 400, e.send(route, &at, &ask, false).await);
-        ask.query = query;
+        // The roles are no stored state: one alone has no parameter to refuse.
+        if route.path != "/v1/roles/{role}" {
+            let bad = if route.path == "/v1/roles" {
+                "page_size=x"
+            } else {
+                "min_revision=x"
+            };
+            let query = std::mem::replace(&mut ask.query, bad.to_owned());
+            is_refused(&what, 400, e.send(route, &at, &ask, false).await);
+            ask.query = query;
+        }
         let mut params = route.path.split(['/', ':']).filter(|s| s.starts_with('{'));
-        let last = params.rfind(|p| *p != "{part}").unwrap();
-        let mut elsewhere = names.clone();
-        let nil = Uuid::nil().to_string();
-        elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
-        let nowhere = uri(route.path, &elsewhere) + method;
-        is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
+        if let Some(last) = params.rfind(|p| *p != "{part}") {
+            let mut elsewhere = names.clone();
+            let nil = Uuid::nil().to_string();
+            elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
+            let nowhere = uri(route.path, &elsewhere);
+            is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
+        } else {
+            assert_eq!(route.path, "/v1/roles");
+        }
 
         // What it answers, page by page.
         let first = ask.query.clone();

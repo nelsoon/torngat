@@ -1,5 +1,6 @@
 //! `torngat`: a command-line client for the Torngat API.
 
+mod access;
 mod admin;
 mod backup;
 mod catalog;
@@ -31,6 +32,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use torngat_api::admin::{AdminKeyEntry, AdminKeyList};
 
+use access::{AccessCmd, RoleCmd};
 use admin::{
     ADMIN_KEYS, AdminKeyCmd, admin_keys, admin_keys_rows, new_admin_key, remove_key_path,
     replace_admin_key, trust,
@@ -102,20 +104,7 @@ struct Cli {
     /// ~/.config/torngat/admin.pem
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
-    /// The session to act with, by its name: a person's sign-in, in place of the administrator's
-    /// key. An option goes before a variable, of --key-file and this; both as options, or both as
-    /// variables, are refused. Default: the key file if there is one, else the one session there is
-    #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
-    session: Option<torngat_api::Name>,
-    /// Whether --key-file and --session were given as options, not by their variables.
-    #[arg(skip)]
-    key_option: bool,
-    #[arg(skip)]
-    session_option: bool,
-    /// Whether --api was given, as an option or by its variable.
-    #[arg(skip)]
-    api_given: bool,
-    /// Project for volumes, instances, images and networks of a project, as ORG/PROJECT.
+    /// Project for volumes, instances, images, networks and roles of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
     project: Option<String>,
     /// Output format (default: a table for lists, JSON for get).
@@ -152,6 +141,12 @@ enum Command {
     /// Identity providers of an organization, for signing in
     #[command(subcommand)]
     Provider(ProviderCmd),
+    /// Who has which role on an organization (--org) or a project (--project)
+    #[command(subcommand)]
+    Access(AccessCmd),
+    /// Roles: what each holds and where it can be given
+    #[command(subcommand)]
+    Role(RoleCmd),
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
@@ -343,6 +338,8 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
+        Command::Access(cmd) => access::access(c, cli, cmd).await,
+        Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
         Command::Member(MemberCmd::List { removed: true }) => {
             show_removals(c, cli, None, true, |r| {

@@ -63,8 +63,8 @@ async fn a_side_answers_the_other_s_routes_as_unknown_paths() {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{side:?} {r:?}");
         }
     }
-    // The version is counted twice.
-    assert_eq!(seen[0] + seen[1], routes::table().routes().len() + 1);
+    // The version, the roles and one role are counted twice.
+    assert_eq!(seen[0] + seen[1], routes::table().routes().len() + 3);
     assert!(seen.iter().all(|n| *n > 25), "{seen:?}");
     store.shutdown().await.unwrap();
 }

@@ -125,14 +125,15 @@ pub enum Side {
     Platform,
 }
 
-/// The sides that serve the route on `path` (axum's form): one, but for the version, which both do.
-/// The one place that says it. A path it does not know is on none, and no side's router serves it.
+/// The sides that serve the route on `path` (axum's form): one, but for the version and the roles,
+/// which both do. The one place that says it. A path it does not know is on none, and no side's
+/// router serves it.
 pub fn sides_of(path: &str) -> &'static [Side] {
     let one_or_below = |of: &str| {
         path.strip_prefix(of)
             .is_some_and(|below| below.is_empty() || below.starts_with('/'))
     };
-    if path == "/v1/version" {
+    if path == "/v1/version" || one_or_below("/v1/roles") {
         &[Side::Tenant, Side::Platform]
     } else if path.starts_with("/v1/platform/") {
         &[Side::Platform]
@@ -182,9 +183,10 @@ pub enum Access {
     /// Nothing more: any authenticated caller, with no permission to hold. No route takes a caller
     /// that is not authenticated.
     AnyCaller,
-    /// No permission: any caller who belongs to what the path names, so that people without a role
-    /// can ask who they are. No route asks it yet, and the gate refuses everyone (#557).
-    SignedIn { scope: ScopeFrom },
+    /// No permission: any caller who belongs to what the path names ([`torngat_iam::belongs`]), so
+    /// that people without a role can ask what is for everyone there; `None`: any caller who is
+    /// authenticated at all. For reads alone. No person is let in until tokens are read (#557).
+    SignedIn { scope: Option<ScopeFrom> },
     /// A permission, on the scope the path names.
     Needs(Needs),
 }
@@ -216,6 +218,25 @@ pub enum ScopeFrom {
     Project,
     /// In the record of the operation `{id}`, not in the path ([`Scope::Operation`]).
     Operation,
+}
+
+impl ScopeFrom {
+    /// The scope that a path with the parameters `param` names; `None`: it lacks one.
+    pub(crate) fn of<'a>(self, param: impl Fn(&str) -> Option<&'a str>) -> Option<Scope<'a>> {
+        Some(match self {
+            Self::Platform => Scope::Platform,
+            Self::Organization => Scope::Organization { org: param("org")? },
+            Self::Folder => Scope::Folder {
+                org: param("org")?,
+                folder: param("folder")?,
+            },
+            Self::Project => Scope::Project {
+                org: param("org")?,
+                project: param("project")?,
+            },
+            Self::Operation => Scope::Operation { id: param("id")? },
+        })
+    }
 }
 
 impl Access {
@@ -270,19 +291,7 @@ impl Needs {
                 _ => Some(value.as_str()),
             }
         };
-        let scope = match self.scope {
-            ScopeFrom::Platform => Scope::Platform,
-            ScopeFrom::Organization => Scope::Organization { org: param("org")? },
-            ScopeFrom::Folder => Scope::Folder {
-                org: param("org")?,
-                folder: param("folder")?,
-            },
-            ScopeFrom::Project => Scope::Project {
-                org: param("org")?,
-                project: param("project")?,
-            },
-            ScopeFrom::Operation => Scope::Operation { id: param("id")? },
-        };
+        let scope = self.scope.of(param)?;
         Some((method.map_or(self.permission, |(_, p)| p), scope))
     }
 }
@@ -567,13 +576,14 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         placement, pools, provider_networks, registrations, removals, settings, volume_types,
     };
     use crate::{
-        catalog, console, identity_providers, images, networks, role_bindings, storage, tenancy,
+        console, identity_providers, images, networks, role_bindings, roles, storage, tenancy,
     };
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
     let (platform, project, operation) = (Access::platform, Access::project, Access::operation);
     let organization = Access::organization;
+    let signed_in = Access::SignedIn { scope: None };
     // The methods that share `POST {node}:<method>`: one the handler does not know is `404`.
     let node_methods = platform(PlatformNodesCreateRenewalToken).with_methods(&[
         (removals::WITHDRAW, PlatformNodesWithdrawForce),
@@ -671,6 +681,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         console::get_console_output,
     )
     .add(Get, "/v1/version", Version, Access::AnyCaller, get_version)
+    .add(Get, "/v1/roles", Reads, signed_in, roles::list_roles)
+    .add(Get, "/v1/roles/{role}", Reads, signed_in, roles::get_role)
     .add(
         Get,
         "/v1/operations/{id}",
@@ -1692,7 +1704,7 @@ mod tests {
     #[test]
     fn every_route_names_its_permission() {
         let table = table();
-        let mut any_caller = Vec::new();
+        let (mut any_caller, mut signed_in) = (Vec::new(), Vec::new());
         let mut used = BTreeSet::new();
         for r in table.routes() {
             let needs = match r.access {
@@ -1700,7 +1712,11 @@ mod tests {
                     any_caller.push((r.verb, r.path));
                     continue;
                 }
-                Access::SignedIn { .. } => panic!("{} is refused to everyone", r.path),
+                Access::SignedIn { scope } => {
+                    assert_eq!(r.verb, Verb::Get, "{} is for reads", r.path);
+                    signed_in.push((r.path, scope));
+                    continue;
+                }
                 Access::Needs(needs) => needs,
             };
             used.insert(needs.permission);
@@ -1750,6 +1766,8 @@ mod tests {
             assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
+        // What every platform has, the same for everyone.
+        assert_eq!(signed_in, [("/v1/roles", None), ("/v1/roles/{role}", None)]);
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
         // its own.
         let after_the_body = [
@@ -1783,7 +1801,10 @@ mod tests {
                     assert_eq!(r.path, "/v1/version", "both sides serve {r:?}");
                     &[Side::Tenant, Side::Platform]
                 }
-                Access::SignedIn { scope } => side(scope),
+                // What every platform has: operators ask it too.
+                Access::SignedIn { scope: None } => &[Side::Tenant, Side::Platform],
+                // A person who signed in belongs to an organization, never to the platform.
+                Access::SignedIn { scope: Some(_) } => &[Side::Tenant],
                 Access::Needs(needs) => {
                     let want = side(needs.scope);
                     let methods = needs.methods.iter().map(|(_, p)| *p);
@@ -1822,7 +1843,7 @@ mod tests {
             "/v1/operations",
             "/v1/operations/{id}/x",
             "/v1/version/x",
-            "/v1/catalog/images",
+            "/v1/roless",
             "/v2/orgs/{org}",
             "/",
         ] {
@@ -1867,10 +1888,14 @@ mod tests {
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/roleBindings
 /v1/orgs/{org}/roleBindings/{binding}
+/v1/roles
+/v1/roles/{role}
 /v1/version
 ";
         const PLATFORM: &str = "\
 /v1/version
+/v1/roles
+/v1/roles/{role}
 /v1/platform/adminKeys
 /v1/platform/adminKeys/{name}
 /v1/platform/backup
@@ -2073,6 +2098,8 @@ GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
 DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 GET /v1/version any-caller
+GET /v1/roles signed-in
+GET /v1/roles/{role} signed-in
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
 GET /v1/platform/nodes/{node} platform.nodes.get
@@ -2325,6 +2352,8 @@ GET /v1/orgs/{org}/projects/{project}/networks/{network}: viewer, editor, admin
 PATCH /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
 DELETE /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
 GET /v1/version: any authenticated caller
+GET /v1/roles: who signed in
+GET /v1/roles/{role}: who signed in
 GET /v1/operations/{id}: the administrator's key only
 GET /v1/platform/nodes: platform.viewer, platform.admin
 GET /v1/platform/nodes/{node}: platform.viewer, platform.admin
@@ -2406,7 +2435,12 @@ GET /v1/orgs/{org}/catalog/networks/{network}: viewer, editor, admin, auditor
             let (verb, path) = (r.verb.method(), r.path);
             match r.access {
                 Access::AnyCaller => found.push(format!("{verb} {path}: any authenticated caller")),
-                Access::SignedIn { .. } => found.push(format!("{verb} {path}: who belongs")),
+                Access::SignedIn { scope: None } => {
+                    found.push(format!("{verb} {path}: who signed in"));
+                }
+                Access::SignedIn { scope: Some(_) } => {
+                    found.push(format!("{verb} {path}: who belongs"));
+                }
                 Access::Needs(needs) => {
                     let may = who_may(needs.scope, needs.permission);
                     found.push(format!("{verb} {path}: {may}"));

@@ -927,8 +927,17 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
         Value::Number(n) => n.to_string(),
         _ => http_status.to_string(),
     };
+    let roles = (e["details"][0]["roles"].as_array()).filter(|roles| !roles.is_empty());
+    let roles = roles.map_or_else(String::new, |roles| {
+        let names: Vec<_> = roles.iter().filter_map(Value::as_str).collect();
+        let on = e["details"][0]["resource"].as_str().unwrap_or("it");
+        format!(
+            "\nOne of these roles on {on} would do: {}",
+            names.join(", ")
+        )
+    });
     match e["message"].as_str() {
-        Some(m) => format!("{status}: {m}"),
+        Some(m) => format!("{status}: {m}{roles}"),
         None => format!("{status}: unexpected answer"),
     }
 }
@@ -1196,5 +1205,11 @@ mod tests {
         let body = br#"{"error":{"code":404,"message":"no such node","status":"NOT_FOUND"}}"#;
         assert_eq!(error_text(404, body), "NOT_FOUND: no such node");
         assert_eq!(error_text(502, b"<html>"), "502: unexpected answer");
+        let lacks =
+            br#"{"error":{"message":"x is not granted on orgs/acme","status":"PERMISSION_DENIED",
+            "details":[{"permission":"x","resource":"orgs/acme","roles":["editor","admin"]}]}}"#;
+        let want = "PERMISSION_DENIED: x is not granted on orgs/acme\n\
+                    One of these roles on orgs/acme would do: editor, admin";
+        assert_eq!(error_text(403, lacks), want);
     }
 }

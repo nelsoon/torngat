@@ -5,7 +5,7 @@ use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     By, Catalogue, Evaluator, Facts, Give, Outcome, Owner, Permission, Principal, Provider, Roles,
-    Scope, Undecided, User, Who, damaged, decide, may_give, standing,
+    Scope, Undecided, User, Who, belongs, damaged, decide, may_give, standing,
 };
 use torngat_pki::admin::AdminFingerprint;
 
@@ -351,6 +351,50 @@ fn a_provider_made_again_inherits_no_grant() {
     ));
     assert!(!w.allows(&ann(), READ, &web));
     assert!(!w.allows(&user(Owner::Organization(uid(1)), 11), READ, &web));
+}
+
+/// Who belongs somewhere, with no role: a user of that organization through a provider that is there
+/// and is not disabled, and the administrator's key. Of the nodes above only the first counts.
+#[test]
+fn who_belongs_to_an_organization() {
+    let mut w = world();
+    let web = project("acme", "web");
+    let is = |w: &World, who: &Who, on: &Node| belongs(&w.facts(on), who, scope(on)).unwrap();
+    for on in [org("acme"), web.clone()] {
+        assert!(is(&w, &ann(), &on), "{on}");
+        assert!(is(&w, &Who::Key, &on), "{on}");
+    }
+    for on in [
+        org("umbrella"),
+        project("umbrella", "web"),
+        Node::Platform {},
+    ] {
+        assert!(!is(&w, &ann(), &on), "{on}");
+        assert!(is(&w, &Who::Key, &on), "{on}");
+    }
+    let of_platform = user(Owner::Platform, CORP);
+    assert!(!is(&w, &of_platform, &org("acme")));
+    assert!(!is(
+        &w,
+        &user(Owner::Organization(uid(1)), 11),
+        &org("acme")
+    ));
+    w.providers[0].1.disabled = true;
+    assert!(!is(&w, &ann(), &web));
+    let enabled = Provider {
+        uid: uid(CORP),
+        disabled: false,
+    };
+    w.providers.insert(0, (org("acme"), enabled));
+    assert!(!is(&w, &ann(), &web), "read twice, disabled once");
+    w.providers.drain(..2);
+    assert!(!is(&w, &ann(), &web));
+    // Nothing is said from a chain that was not read whole.
+    let mut facts = w.facts(&web);
+    facts.chain.pop();
+    assert!(belongs(&facts, &ann(), scope(&web)).is_err());
+    facts.chain.clear();
+    assert!(belongs(&facts, &ann(), scope(&web)).is_err());
 }
 
 /// Why a stored grant gives nothing, as a list of them says it.

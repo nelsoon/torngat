@@ -88,7 +88,7 @@ enum Needs {
 #[derive(Debug, Clone)]
 pub(super) struct Proof {
     again: Again,
-    asked: (Permission, On),
+    asked: (Option<Permission>, On),
     needs: Needs,
     now: Arc<Mutex<Now>>,
 }
@@ -137,7 +137,12 @@ impl Proof {
 }
 
 impl Authorized {
-    pub(super) fn new(gate: Gate, again: Again, asked: (Permission, On), decided: Decided) -> Self {
+    pub(super) fn new(
+        gate: Gate,
+        again: Again,
+        asked: (Option<Permission>, On),
+        decided: Decided,
+    ) -> Self {
         let Decided { caller, nodes } = decided.clone();
         let now = Now {
             decided,
@@ -496,7 +501,10 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
     let gate = test_gate(st);
     let key = Some(crate::testing::admin_key().1);
     let again = Again::by(st.clone(), key, KeyCheck::Current);
-    let asked = (Permission::TenancyOrganizationsGet, On::Node(on.clone()));
+    let asked = (
+        Some(Permission::TenancyOrganizationsGet),
+        On::Node(on.clone()),
+    );
     // The stores of some tests of other crates hold no administrator key.
     let keys = crate::admin_keys::admin_keys_key();
     let keys = keys.map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -509,6 +517,30 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
     };
     let decided = authorize(&gate, caller, || again.check(), asked.0, &asked.1, None).await?;
     Ok(Authorized::new(gate, again, asked, decided))
+}
+
+/// What the handler of a request of `principal` for a change of a node gets, no state key read,
+/// the roles to decide.
+#[cfg(test)]
+pub(crate) fn of(st: &AppState, principal: Principal) -> Authorized {
+    let gate = Gate {
+        state: st.clone(),
+        table: Arc::default(),
+        evaluator: Arc::new(torngat_iam::Roles::default()),
+    };
+    let caller = Caller {
+        principal,
+        checked: None,
+    };
+    let decided = Decided {
+        caller,
+        nodes: Vec::new(),
+    };
+    let asked = (
+        Some(Permission::PlatformNodesUpdate),
+        On::Node(Scope::Platform),
+    );
+    Authorized::new(gate, Again::never(), asked, decided)
 }
 
 #[cfg(test)]

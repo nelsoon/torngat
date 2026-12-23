@@ -308,6 +308,8 @@ of its reads, lists, creates and changes:
   `POST` to `/v1/orgs/{org}/roleBindings` or `/v1/orgs/{org}/projects/{project}/roleBindings`. `GET` lists what was given,
   `DELETE` with the id takes it away, from the next request on. The roles are `viewer`, `editor`, `auditor` and `admin`.
   **Nobody can sign in yet**, so in this version a role is only recorded.
+- `torngat access grant`, `list` and `revoke` do the same ([Roles and access](cli.md#roles-and-access)). `torngat role list`
+  and `GET /v1/roles` list the roles, and `GET /v1/roles/{role}` all that one allows, to every caller that is let in.
 - `GET /v1/orgs/{org}/projects/{project}/policy` lists the role bindings of a project and those of its organization, and
   `GET /v1/orgs/{org}/policy` those of an organization. `status` says which count. `inherited_hidden: true` means that
   some are not shown, as you may not list them on the organization.

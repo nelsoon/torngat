@@ -47,6 +47,7 @@ pub mod places;
 mod platform;
 pub mod revision;
 mod role_bindings;
+mod roles;
 pub mod routes;
 mod storage;
 mod tenancy;
