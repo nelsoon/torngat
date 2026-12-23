@@ -110,6 +110,8 @@ sign in again.
   try again: some providers would end your whole sign-in. The session works to its end; then sign in again.
 - While the platform is too busy to make the next session, the client uses the one it has, or tries for up to 30 seconds when that has
   ended. It then says `try again later`: you do not have to sign in again.
+- When your organization has as many sessions as it can, the client shows what the platform says and does not try again: sign out where you do
+  not need a session, or ask your administrator.
 - When the session's file cannot be written (a full disk), the command goes on with a note. The note says so if you will have to sign in again.
 - After an update of the client that says that the session's file `has format 1`, sign in again.
 

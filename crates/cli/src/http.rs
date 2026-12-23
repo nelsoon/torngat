@@ -14,7 +14,8 @@
 //! at the leader it was sent to), or it answered `503` with `Retry-After` (no leader known, said
 //! before any handler) or `429` (its address held back after refused requests, or with too many
 //! key checks in flight; its key, or the controller, with too many requests served at once: all
-//! before any handler), or `503` to a `GET` or `HEAD` (a read changes nothing). Any other answer, a
+//! before any handler; not one that names a reason and no time, a bound of the organization's: that
+//! is the answer), or `503` to a `GET` or `HEAD` (a read changes nothing). Any other answer, a
 //! `503` to a write included (its outcome may be unknown), is the answer; so is a write sent whose
 //! answer is lost, with a note that it may have been made. After a round of every address in which
 //! nothing was done and one said `Retry-After`, it waits that long (at most [`MAX_RETRY_WAIT`]) and
@@ -63,6 +64,9 @@ pub struct ApiError {
     /// The HTTP status, 0 if there was none.
     pub status: u16,
     pub text: String,
+    /// A `429` that names a reason and no time to come back: a bound that is full, not a matter of
+    /// waiting.
+    pub settled: bool,
 }
 
 impl ApiError {
@@ -102,7 +106,11 @@ impl From<ApiError> for String {
 }
 
 pub(crate) fn local(text: String) -> ApiError {
-    ApiError { status: 0, text }
+    ApiError {
+        status: 0,
+        text,
+        settled: false,
+    }
 }
 
 /// A side of the API: which addresses a request goes to, and the name they must have.
@@ -703,6 +711,7 @@ impl Client {
         let token = token.map_err(|why| ApiError {
             status: refused.status,
             text: format!("{refused}; {why}"),
+            settled: false,
         })?;
         self.rounds(&method, path, body, within, Some(&token)).await
     }
@@ -762,7 +771,12 @@ impl Client {
             .map(|e| e.text.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        Err((ApiError { status, text }, wait.filter(|_| nothing_done)))
+        let e = ApiError {
+            status,
+            text,
+            settled: false,
+        };
+        Err((e, wait.filter(|_| nothing_done)))
     }
 
     /// A verified connection to `api`: nothing is sent on it yet.
@@ -850,23 +864,28 @@ impl Client {
             }
             if answer.status != 307 {
                 let (status, after) = (answer.status, answer.retry_after());
-                let (text, nothing_done) = match answer.bytes().await {
-                    Ok(body) => (error_text(status, &body), says_nothing_done(&body)),
+                let (text, named) = match answer.bytes().await {
+                    Ok(body) => (error_text(status, &body), names_reason(&body)),
                     // A controller that does not lead may close before its refusal is read whole:
                     // the status says enough for a read to go on.
-                    Err(e) if can_repeat(method, path) => format!("{status}: {e}"),
+                    Err(e) if can_repeat(method, path) => (format!("{status}: {e}"), false),
                     Err(e) => return Err(Failed::Sent(e)),
                 };
+                let mut e = ApiError {
+                    status,
+                    text,
+                    settled: status == 429 && after.is_none() && named,
+                };
                 return Err(match (status, after) {
-                    (503 | 429, Some(after)) => Failed::ComeBack(ApiError { status, text }, after),
-                    (503, None) if !can_repeat(method, path) => Failed::Sent(ApiError {
-                        status,
-                        text: text + UNKNOWN_OUTCOME,
-                    }),
+                    (503 | 429, Some(after)) => Failed::ComeBack(e, after),
+                    (503, None) if !can_repeat(method, path) => {
+                        e.text.push_str(UNKNOWN_OUTCOME);
+                        Failed::Sent(e)
+                    }
                     // The refusal limit, before the key is looked at: nothing was done, and a
                     // short wait does not help.
-                    (429, None) => Failed::NothingDone(ApiError { status, text }),
-                    _ => Failed::Sent(ApiError { status, text }),
+                    (429, None) if !e.settled => Failed::NothingDone(e),
+                    _ => Failed::Sent(e),
                 });
             }
             if token.is_some() {
@@ -1118,50 +1137,11 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
     }
 }
 
-/// What a refusal for want of a permission adds to its message: the roles that would do, those that
-/// the organization made itself apart; nothing when a deny rule refuses, which the message names.
-/// Where the message says more than the lack itself, a role was given, made or widened by who does
-/// not hold all of it, and one of those roles would not do.
-fn what_would_do(message: &str, detail: &Value) -> String {
-    let text = |field: &str| detail[field].as_str().unwrap_or_default();
-    let (permission, on) = (text("permission"), text("resource"));
-    let by_rule = detail["decided_by"]
-        .as_array()
-        .is_some_and(|r| !r.is_empty());
-    if permission.is_empty() || by_rule {
-        return String::new();
-    }
-    if message != format!("{permission} is not granted on {on}") {
-        return if message.starts_with("the role ") {
-            format!(". Ask somebody who holds all of that role on {on} to give it")
-        } else {
-            format!(". Ask somebody who holds {permission} on {on} to do it")
-        };
-    }
-    let named = |field: &str| {
-        let names = detail[field].as_array().into_iter().flatten();
-        names.filter_map(Value::as_str).collect::<Vec<_>>()
-    };
-    let (roles, own) = (named("roles"), named("custom_roles"));
-    let mut would_do = String::new();
-    if !roles.is_empty() {
-        would_do = format!(
-            ". One of these roles on {on} would do: {}",
-            roles.join(", ")
-        );
-    }
-    if !own.is_empty() {
-        let more = if detail["more_roles"] == true {
-            ", and more"
-        } else {
-            ""
-        };
-        would_do += &format!(
-            ". Of your organization's own roles, one of these would do: {}{more}",
-            own.join(", ")
-        );
-    }
-    would_do
+/// Whether an API error body names a reason (AIP-193, `ErrorInfo`).
+fn names_reason(body: &[u8]) -> bool {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let details = v["error"]["details"].as_array();
+    details.is_some_and(|details| details.iter().any(|d| d["reason"].is_string()))
 }
 
 #[cfg(test)]

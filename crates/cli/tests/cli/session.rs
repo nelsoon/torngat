@@ -30,6 +30,8 @@ const END: &str = "DELETE /v1/orgs/acme/sessions/current";
 const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
 /// The status of an answer that is never sent.
 const HELD: StatusCode = StatusCode::IM_A_TEAPOT;
+/// The organization has as many sessions as it can: with that reason and no `Retry-After`.
+const FULL: (u16, Option<&str>) = (429, Some("full"));
 const REFRESH: &str = "refresh-secret+1/=";
 
 #[derive(Default)]
@@ -39,7 +41,7 @@ struct State {
     /// The sessions, by their token, and until when.
     sessions: HashMap<String, OffsetDateTime>,
     /// What the API answers to the next sign-ins handed in, before it makes a session of one: a
-    /// status, with a `Retry-After`; 0 for no answer, and 201 for one that is cut.
+    /// status, with a `Retry-After` or, for [`FULL`], a reason; 0 for no answer, and 201 for one that is cut.
     not_yet: VecDeque<(u16, Option<&'static str>)>,
     /// The API does not end a session: it fails.
     ends_none: bool,
@@ -262,8 +264,13 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             && let Some((status, after)) = s.not_yet.pop_front()
         {
             let code = StatusCode::from_u16(status).unwrap_or_default();
-            let error = json!({"error": {"code": status, "message": "not this one"}});
-            let after = after.map(|after| [(RETRY_AFTER, after)]);
+            let mut error = json!({"error": {"code": status, "message": "not this one"}});
+            if after == FULL.1 {
+                error["error"]["details"] = json!([{"reason": "ORGANIZATION_SESSIONS_FULL"}]);
+            }
+            let after = after
+                .filter(|_| after != FULL.1)
+                .map(|after| [(RETRY_AFTER, after)]);
             return match status {
                 0 => (HELD, "").into_response(),
                 201 => (code, [(CONTENT_LENGTH, "9")], "{").into_response(),
@@ -1089,26 +1096,34 @@ async fn a_renewal_gives_up_on_a_busy_api_after_30_seconds() {
 }
 
 /// An answer that says no is not asked for again: the session is used to its end, then the person
-/// signs in.
+/// reads the API's own text. That a new sign-in helps is only said where it does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_exchange_is_not_repeated() {
-    for status in [400, 403] {
+    for answer in [(400, None), (401, None), (403, None), FULL] {
         for (left, code) in [(30, 0), (-5, 1)] {
             let s = Signed::new(left).await;
             s.renews();
-            s.state().not_yet = [(status, None)].into();
-            let o = s.run(&["api", "GET", PROJECTS]).await;
+            s.state().not_yet = [answer].into();
+            // The first address has no leader: what the leader says counts.
+            let away = closing(&s.e, counter(), NO_LEADER).await;
+            let apis = format!("{away},{}", s.api);
+            let o = s.run_at(&apis, &["api", "GET", PROJECTS]).await;
             assert_eq!(o.code, code, "{}", o.stderr);
             let handed = s.sent().iter().filter(|(a, ..)| a == EXCHANGE).count();
             assert_eq!((handed, s.state().forms.len()), (1, 1));
             assert_eq!(s.kept()["refresh"]["token"], "refresh-secret-2");
             if code == 1 {
                 assert!(o.stderr.contains("not this one"), "{}", o.stderr);
-                assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
+                let advised = o.stderr.contains("sign in again");
+                assert_eq!(advised, answer.0 == 401, "{}", o.stderr);
+                assert!(!o.stderr.contains("try again"), "{}", o.stderr);
             }
         }
     }
 }
+
+const NO_LEADER: &str =
+    "HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-length: 0\r\n\r\n";
 
 /// The session made for it is nobody's, and ends by itself: the next command asks for another.
 #[tokio::test(flavor = "multi_thread")]

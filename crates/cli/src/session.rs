@@ -224,7 +224,13 @@ fn busy_wait(after: Duration, tries: u32, random: u8, left: Duration) -> Option<
 
 /// Whether the API may answer otherwise a little later: it is busy, fails, or was not reached.
 fn may_pass(e: &ApiError) -> bool {
-    matches!(e.status, 0 | 429 | 500..)
+    !e.settled && matches!(e.status, 0 | 429 | 500..)
+}
+
+/// Why there is no session to go on with, and what the person can do, if this client knows.
+struct Ended {
+    why: String,
+    advice: Option<&'static str>,
 }
 
 /// Hands the provider's token `id` to the API for a session: that, and until when it lasts by this
@@ -492,15 +498,18 @@ impl Place {
         };
         // Another command may have renewed it meanwhile, or put another session there.
         let mut s = self.read_for(c, path)?;
-        let mut why = format!("the session {} has ended", self.name);
+        let mut ended = Ended {
+            why: format!("the session {} has ended", self.name),
+            advice: Some("sign in again"),
+        };
         if s.until <= OffsetDateTime::now_utc() {
-            why.push_str(" by this machine's clock");
+            ended.why.push_str(" by this machine's clock");
         }
         if !s.lasts(EARLY, refused)
             && !self.gave_up.load(Ordering::Relaxed)
             && (refused != Some(&s.token) || !self.renewed_refused.swap(true, Ordering::Relaxed))
         {
-            if let Err(e) = self.renew(c, &lock, &mut s, refused, &mut why).await {
+            if let Err(e) = self.renew(c, &lock, &mut s, refused, &mut ended).await {
                 return if s.lasts(Duration::ZERO, refused) {
                     Ok(self.not_renewed(s, &e))
                 } else {
@@ -514,21 +523,18 @@ impl Place {
                     "note: the renewed session {} is not kept: {}",
                     self.name, unwritten.why
                 );
+                if unwritten.refresh_lost {
+                    ended.advice = Some("sign in again");
+                }
             }
         }
         if s.lasts(Duration::ZERO, refused) {
             return Ok(s.token);
         }
-        // With a token that the API did not refuse, the next command can renew the session.
-        let refresh_lost = locked(&self.unwritten)
-            .as_ref()
-            .is_some_and(|u| u.refresh_lost);
-        let advice = if self.has_unspent() && !refresh_lost {
-            "try again later"
-        } else {
-            "sign in again"
-        };
-        Err(format!("{why}: {advice}"))
+        Err(match ended.advice {
+            Some(advice) => format!("{}: {advice}", ended.why),
+            None => ended.why,
+        })
     }
 
     /// The token of `s`, which still lasts and cannot be renewed: this command does not try again.
@@ -619,20 +625,20 @@ impl Place {
     }
 
     /// Hands a new token of the provider to the API for a session, stores that, and ends the old one.
-    /// Without it, `s` stays the session it was, and says `why`.
+    /// Without it, `s` stays the session it was, and says why in `ended`.
     async fn renew(
         &self,
         c: &Client,
         lock: &File,
         s: &mut Session,
         refused: Option<&Secret>,
-        why: &mut String,
+        ended: &mut Ended,
     ) -> Result<(), String> {
         let unspent = locked(&self.unspent)
             .take()
             .filter(|id| issuer::is_ours(s, id));
         let id = match unspent {
-            None => self.new_token(lock, s, why).await?,
+            None => self.new_token(lock, s, &mut ended.why).await?,
             id => id,
         };
         let Some(id) = id else {
@@ -642,9 +648,14 @@ impl Place {
         let (made, until) = match exchange(c, &s.organization, &id, !lasted).await {
             Ok(made) => made,
             Err(e) => {
-                *why = format!("the API gives no new session ({e})");
+                ended.why = format!("the API gives no new session ({e})");
                 if may_pass(&e) {
+                    // The next command can renew the session.
+                    ended.advice = Some("try again later");
                     *locked(&self.unspent) = Some(id);
+                } else if e.status != 401 {
+                    // Only the API's own text says what helps.
+                    ended.advice = None;
                 }
                 return Ok(());
             }
