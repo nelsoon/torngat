@@ -1,6 +1,5 @@
 //! Sessions of people who signed in: what a client sends once, with the token of an identity
-//! provider, and the session it gets for every other request (`POST /v1/orgs/{org}/sessions`).
-//! **No server serves that route yet.**
+//! provider, and the session it gets for every other request. **No route serves this yet.**
 
 use std::fmt;
 
@@ -10,7 +9,7 @@ use time::OffsetDateTime;
 use crate::Name;
 use crate::whoami::WhoAmI;
 
-/// The reason in a `401`: the session is over, and a new sign-in gives another.
+/// The reason in a `401`: the session is over, and a new sign-in or renewal gives another.
 pub const SESSION_ENDED: &str = "SESSION_ENDED";
 /// The reason in a `429`: the organization has as many sessions as it can.
 pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
@@ -46,8 +45,7 @@ pub struct SessionInfo {
 /// once.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSessionResponse {
-    /// The full token text, the bearer of every other request. A plain text, which is not erased
-    /// when dropped: who makes or keeps it moves it to a type that is.
+    /// The full token text, the bearer of every other request.
     pub token: String,
     pub session: SessionInfo,
     pub who: WhoAmI,

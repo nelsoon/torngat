@@ -939,7 +939,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   provider's token, which they exchange for it once; it ends when that token would have. The types
   are there and nothing uses them: no route makes a session and the gate takes none. Its token is in
   `crates/pki/src/session.rs`, beside the join token; its record (the person, their provider and the
-  generation of its record, the end; never the secret) in `crates/iam/src/session.rs`.
+  generation of its record, the end; never the secret) in `crates/iam/src/session.rs`, at
+  `iam/orgs/<org>/sessions/<2>/<62>/<id>`, the 64 digits being a hash that is the same for all the
+  sessions of one person, and an operator's at `iam/platform/sessions/...`. `sessioncount` beside
+  `sessions` says how many there are. `api/src/session.rs` is what a client will send for one, and be
+  answered, at `POST /v1/orgs/{org}/sessions`: not served yet.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
