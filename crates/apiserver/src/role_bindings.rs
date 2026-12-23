@@ -498,7 +498,7 @@ async fn create_in(
     CreateRoleBindingRequest { spec }: CreateRoleBindingRequest,
 ) -> Result<Show<RoleBinding>, ApiError> {
     let gives = (spec.role.clone(), spec.role_owner);
-    authorized.giving(gives).await?;
+    authorized.giving(gives.clone()).await?;
     let uid = Uuid::now_v7();
     let key = binding_key(&on.of, &uid.to_string())?;
     for failed in 0..CAS_RETRIES {
@@ -524,10 +524,18 @@ async fn create_in(
         };
         if let Err(mut refused) = given.takes(&record) {
             if let ApiError::AlreadyGiven { id, .. } = &mut refused {
-                let may_list = authorized
-                    .also(Permission::IamRoleBindingsList, &on.of)
-                    .await;
-                *id = id.take().filter(|_| may_list.is_ok());
+                let list = Permission::IamRoleBindingsList;
+                match authorized.also(list, &on.of).await {
+                    Ok(()) => {}
+                    Err(ApiError::PermissionDenied { .. }) => *id = None,
+                    // Not in one view with the decision, which the role binding found may have come
+                    // after: both again, or the refusal would leave the id out by chance.
+                    Err(ApiError::PermissionUnchecked) => {
+                        authorized.giving(gives.clone()).await?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             return Err(refused);
         }

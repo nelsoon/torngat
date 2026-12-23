@@ -351,6 +351,39 @@ async fn a_grant_made_twice_is_refused() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The refusal names the role binding there is also when that was made once the request was decided:
+/// whether the caller may list them is then decided again, not left unsaid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_made_meanwhile_is_named() {
+    for by_key in [true, false] {
+        let e = Env::new().await;
+        e.grant(&web(), "admin", "pat").await;
+        // The handler's first read, after its decision.
+        let (reached, go) = e.store.pause_next_get(at(WEB_STATE));
+        let made = async {
+            reached.await.unwrap();
+            let id = e.given(&web(), "viewer", "ann").await;
+            e.moves(&web(), Vec::new()).await;
+            drop(go);
+            id
+        };
+        let body = give("viewer", "user", "ann");
+        let call = async {
+            match by_key {
+                true => e.call(Roles::default(), "POST", WEB, body).await,
+                false => e.call(e.user("pat"), "POST", WEB, body).await,
+            }
+        };
+        let ((status, _, body), id) = tokio::join!(call, made);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let error = &parsed(&body)["error"];
+        assert_eq!(error["status"], "ALREADY_EXISTS", "{body}");
+        let known = json!({"role_binding": id});
+        assert_eq!(error["details"][0]["metadata"], known, "{body}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
 /// I14: 256 on a node, every one stored counted, also what cannot be read and what is an earlier
 /// object's: one more would refuse every user there (`a_read_over_its_bound_refuses`). Two that ask
 /// for the last place at once do not both get it.
