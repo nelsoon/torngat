@@ -1344,7 +1344,7 @@ fn address_map(allocations: &[(&str, Uuid)]) -> serde_json::Map<String, Value> {
 
 /// The provider network `pr0` (uid 3) with `allocations` (address to uid) in its object's status:
 /// where they were kept before #144 S2-4n, no longer read.
-fn provider(egress: bool, dns: &[&str], allocations: &[(&str, Uuid)]) -> Vec<u8> {
+pub(crate) fn provider(egress: bool, dns: &[&str], allocations: &[(&str, Uuid)]) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "metadata": {"name": "pr0", "scope": Scope::Platform, "uid": uid(3), "generation": 1},
         "spec": {"physnet": "phys", "egress": egress, "dns": dns,
@@ -1364,7 +1364,7 @@ fn record_of(network_uid: Uuid, allocations: &[(&str, Uuid)]) -> Vec<u8> {
 }
 
 /// [`record_of`] `pr0`.
-fn record(allocations: &[(&str, Uuid)]) -> Vec<u8> {
+pub(crate) fn record(allocations: &[(&str, Uuid)]) -> Vec<u8> {
     record_of(uid(3), allocations)
 }
 
