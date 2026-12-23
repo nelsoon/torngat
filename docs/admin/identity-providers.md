@@ -41,8 +41,9 @@ A provider is written `ORG/PROVIDER`. Options, for `create` and `update`:
 | `--max-token-age SECONDS` | a token is refused so long after its issue, whatever its own end: 300 to 86400 | `3600` |
 | `--scope NAME` | what clients ask for besides `openid`; again for more (at most 8) | none |
 
-An `update` replaces what you give and keeps the rest: to add a client id, give the ones there are too. `update` has two
-more: `--tokens-not-before` and `--new-keys` (below), and `--no-provider-ca` to trust the system's authorities again.
+An `update` replaces what you give and keeps the rest: to add a client id, give the ones there are too. `update` has
+more: `--tokens-not-before` and `--new-keys` (below), `--no-provider-ca` to trust the system's authorities again, and
+`--no-scopes` to ask for `openid` alone again.
 
 An organization has at most 4 providers, each with another issuer. A name is used once: after `delete` it is never free
 again in that organization.
@@ -71,13 +72,17 @@ again in that organization.
 - **Give `--tokens-not-before` a time 60 seconds ahead**, as the command above does. The provider's clock can be up to a
   minute ahead of yours, and with the time of now a token it has just made would still pass. For that minute, nobody can
   sign in with this provider.
-- Disabling works at any time. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`) can
-  be done once a minute for each provider, and an organization can record or delete one provider a minute. Too soon, the
+- **`disable` stops the provider for this organization only.** Each organization has its own record. When a signing key is
+  stolen, disable the provider in every organization that has one with the same issuer: look with `torngat provider list
+  --org` for each.
+- Disabling works at any time. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`,
+  `--no-provider-ca`) can be done once a minute for each provider, and an organization can record or delete one provider a minute. Too soon, the
   answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
 - A provider can only be deleted when it is disabled.
-- `disable` does not wait for a change that another administrator makes at the same moment. It can undo that change.
-  **Before you enable a provider again, look at it** (`torngat provider get acme/corp`) and check that `ca` and
-  `audiences` are what they must be.
+- When another administrator changes the provider at the same moment, `disable` tries again, at most 4 times in all. If it
+  fails, it says that the provider is NOT stopped, or not known to be: run it again. It can undo the other change.
+  **Before you enable a provider again, look at it** (`torngat provider get acme/corp`) and check that `ca`,
+  `audiences`, `algorithms`, `max_token_age_seconds`, `groups_claim` and `groups_are_names` are what they must be.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name

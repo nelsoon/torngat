@@ -581,8 +581,9 @@ async fn an_identity_provider_is_recorded_changed_and_deleted() {
     // Disabled, it waits for nothing.
     let with_ca = e.ok(&["provider", "update", "acme/corp", &ca]).await.json();
     assert_eq!(with_ca["spec"]["ca"], json!(e.ca.cert_pem()));
-    let args = corp("update", &["--no-provider-ca", "--new-keys"]);
+    let args = corp("update", &["--no-provider-ca", "--new-keys", "--no-scopes"]);
     let without = e.ok(&args).await.json();
+    assert_eq!(without["spec"]["scopes"], json!([]));
     assert_eq!(without["spec"]["ca"], Value::Null);
     assert_eq!(without["spec"]["keys_generation"], 1);
     assert_eq!(without["status"]["keys_generation"], 4);
@@ -612,7 +613,7 @@ async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
                 seen.lock().unwrap().push((query, body));
             }
             axum::Json(json!({"metadata": {"etag": "\"Ab-_9\""},
-                              "spec": {"disabled": false, "later": 1}}))
+                              "spec": {"disabled": false, "later": 1, "keys_generation": 7}}))
         }
     });
     let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
@@ -621,6 +622,7 @@ async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
         &["disable", "acme/corp"][..],
         &["enable", "acme/corp"],
         &["update", "acme/corp", "--max-token-age=600"],
+        &["update", "acme/corp", "--new-keys"],
         &["delete", "acme/corp", "--etag=Ab-_9"],
         &["delete", "acme/corp", "--etag=\"Ab-_9\""],
     ] {
@@ -630,23 +632,89 @@ async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
     let etag = "\"Ab-_9\"";
     let none = String::new;
     let named = || "etag=%22Ab-_9%22".to_owned();
+    // The spec as read but for one field.
+    let but = |field: &str, value: Value| {
+        let mut spec = json!({"disabled": false, "later": 1, "keys_generation": 7});
+        spec[field] = value;
+        spec
+    };
+    let with_etag = |spec: Value| (none(), json!({"etag": etag, "spec": spec}));
     let want = [
-        (none(), json!({"spec": {"disabled": true, "later": 1}})),
-        (
-            none(),
-            json!({"etag": etag, "spec": {"disabled": false, "later": 1}}),
-        ),
-        (
-            none(),
-            json!({"etag": etag,
-                   "spec": {"disabled": false, "later": 1, "max_token_age_seconds": 600}}),
-        ),
+        (none(), json!({"spec": but("disabled", json!(true))})),
+        with_etag(but("disabled", json!(false))),
+        with_etag(but("max_token_age_seconds", json!(600))),
+        with_etag(but("keys_generation", json!(8))),
         (named(), Value::Null),
         (named(), Value::Null),
     ];
     assert_eq!(*sent.lock().unwrap(), want);
     let bad = ["provider", "delete", "acme/corp", "--etag=a&b"];
     assert_eq!(e.exec(&bad, "key", &api).await.code, 2);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change made between what `disable` read and what it sent is refused by the API (`400`: it would
+/// take back a sign-out; `409`: the write lost to another one): it reads and sends again, a bounded
+/// number of times and never with an etag. When it gives up it says that the provider is not
+/// stopped, or, when the answer does not tell, that it is not known to be.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_emergency_stop_is_sent_again_after_a_change_made_meanwhile() {
+    use axum::http::StatusCode;
+    let e = Env::new().await;
+    // The status of a refusal, how many there are, how often the stop is sent, what is said.
+    for (status, refusals, tries, said) in [
+        (400, 1, 2, None),
+        (409, 1, 2, None),
+        (409, 3, 4, None),
+        (400, 9, 4, Some("acme/corp is NOT stopped")),
+        (409, 9, 4, Some("acme/corp is NOT stopped")),
+        (403, 9, 1, Some("acme/corp is NOT stopped")),
+        (503, 9, 1, Some("acme/corp is not known to be stopped")),
+    ] {
+        // Each read finds another spec.
+        let (reads, sent) = (
+            counter(),
+            std::sync::Arc::new(std::sync::Mutex::new(vec![])),
+        );
+        let (read, seen) = (reads.clone(), sent.clone());
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let (read, seen) = (read.clone(), seen.clone());
+            async move {
+                if req.method() == "GET" {
+                    read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let spec = json!({"disabled": false, "read": count(&read)});
+                    let object = json!({"metadata": {"etag": "\"a\""}, "spec": spec});
+                    return (StatusCode::OK, axum::Json(object));
+                }
+                let body = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let mut seen = seen.lock().unwrap();
+                seen.push(body);
+                let refused = seen.len() <= refusals;
+                let code = if refused { status } else { 200 };
+                let error = json!({"error": {"status": "X", "message": "refused"}});
+                (StatusCode::from_u16(code).unwrap(), axum::Json(error))
+            }
+        });
+        let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+        let api = serve_app(app, Listener::Loopback, chain, key).await;
+        let o = e.exec(&["provider", "disable", "acme/corp"], "key", &api);
+        let o = o.await;
+        assert_eq!(o.code, i32::from(said.is_some()), "{status}: {}", o.stderr);
+        assert!(o.stderr.contains(said.unwrap_or("")), "{}", o.stderr);
+        let want: Vec<Value> = (1..=tries)
+            .map(|read| json!({"spec": {"disabled": true, "read": read}}))
+            .collect();
+        assert_eq!(*sent.lock().unwrap(), want, "{status}");
+    }
+    let nowhere = nowhere().await;
+    let o = e.exec(&["provider", "disable", "acme/corp"], "key", &nowhere);
+    let o = o.await;
+    assert!(
+        o.stderr.contains("acme/corp is NOT stopped"),
+        "{}",
+        o.stderr
+    );
     e.store.shutdown().await.unwrap();
 }
 
@@ -676,6 +744,14 @@ async fn what_the_provider_command_refuses_is_not_sent() {
         let o = run(&["provider", "update", "acme/corp", bad]).await;
         assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
     }
+    let both = [
+        "provider",
+        "update",
+        "acme/corp",
+        "--no-scopes",
+        "--scope=x",
+    ];
+    assert_eq!(run(&both).await.code, 2);
     let key = &e.api_tls.1;
     std::fs::write(
         e.dir.path().join("both.pem"),

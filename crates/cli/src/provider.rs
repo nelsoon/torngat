@@ -10,7 +10,7 @@ use torngat_api::Name;
 
 use crate::Cli;
 use crate::common::{
-    answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
+    RMW_TRIES, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
 use crate::http::Client;
 use crate::input::{holds_private_key, path_arg};
@@ -168,9 +168,12 @@ pub(crate) enum ProviderCmd {
         #[arg(long, conflicts_with = "provider_ca")]
         no_provider_ca: bool,
         /// Refuse every token issued before this time (RFC 3339), so that everybody signs in
-        /// again. Give a time 60 seconds ahead: the provider's clock can be
+        /// again. Give a time 60 seconds ahead: the provider's clock can be a minute ahead of yours
         #[arg(long, value_name = "TIME", value_parser = parse_time)]
         tokens_not_before: Option<String>,
+        /// Ask for no other scope than `openid` again
+        #[arg(long, conflicts_with = "scopes")]
+        no_scopes: bool,
         /// Throw away the provider's keys held and fetch them again, once a minute at most
         #[arg(long)]
         new_keys: bool,
@@ -227,12 +230,16 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             one,
             settings,
             no_provider_ca,
+            no_scopes,
             tokens_not_before,
             new_keys,
         } => {
             let mut fields = settings.fields()?;
             if *no_provider_ca {
                 fields.push(("ca", Value::Null));
+            }
+            if *no_scopes {
+                fields.push(("scopes", json!([])));
             }
             if let Some(time) = tokens_not_before {
                 fields.push(("tokens_not_before", json!(time)));
@@ -264,12 +271,36 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
     }
 }
 
-/// The emergency stop. Sent without the etag read: a change made meanwhile never holds it back.
+/// The emergency stop. Sent without the etag read, so that few changes made meanwhile are in its
+/// way. Those that are (`400`: a sign-out set since it read, which it would take back; `409`: a
+/// write at the same moment) have it read and sent again, at most [`RMW_TRIES`] times in all. A
+/// failure says whether the provider is stopped.
 async fn disable(c: &Client, one: &One) -> Result<(), String> {
-    let read = parse(&c.request("GET", &one.path(), None).await?)?;
-    let mut spec = read.get("spec").cloned().ok_or("the object has no spec")?;
-    spec["disabled"] = json!(true);
-    let body = json!({"spec": spec}).to_string().into_bytes();
-    answer(&c.request("PATCH", &one.path(), Some(body)).await?);
-    Ok(())
+    let path = one.path();
+    let ProviderName { org, provider } = &one.name;
+    let not_stopped = |why: String| format!("{why}. {org}/{provider} is NOT stopped");
+    let mut why = String::new();
+    for _ in 0..RMW_TRIES {
+        let read = c.request("GET", &path, None).await;
+        let read = parse(&read.map_err(|e| not_stopped(e.text))?).map_err(not_stopped)?;
+        let mut body = json!({"spec": read["spec"]});
+        body["spec"]["disabled"] = json!(true);
+        let body = body.to_string().into_bytes();
+        match c.request("PATCH", &path, Some(body)).await {
+            Ok(done) => {
+                answer(&done);
+                return Ok(());
+            }
+            Err(e) if matches!(e.status, 400 | 409) => why = e.text,
+            Err(e) if (401..500).contains(&e.status) => return Err(not_stopped(e.text)),
+            // It may have been made.
+            Err(e) => {
+                return Err(format!(
+                    "{}. {org}/{provider} is not known to be stopped: look at it, or run this again",
+                    e.text
+                ));
+            }
+        }
+    }
+    Err(not_stopped(why))
 }
