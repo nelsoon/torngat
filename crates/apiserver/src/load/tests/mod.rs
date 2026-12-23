@@ -267,6 +267,60 @@ async fn the_stored_roles_decide() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Who deletes a project: an administrator of it; an organization: the platform's. The caller is
+/// decided on once, so a delete that ends its caller's own role still clears what is left. Sent
+/// again it needs the right again: a role on the project went with it, one on its organization did
+/// not. An organization's roles end with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_that_ends_its_caller_s_role_still_clears() {
+    use StatusCode as S;
+    const ORG: &str = "/v1/platform/organizations/acme";
+    const OLD: &str = "ops/operations/orgs/acme/projects/web";
+    let e = Env::new().await;
+    e.grant(&org(), "editor", "eddy").await;
+    e.grant(&org(), "admin", "ada").await;
+    e.grant(&web(), "admin", "pat").await;
+    e.grant(&Scope::Platform, "platform.viewer", "vic").await;
+    e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    let left = async |under: &str| {
+        let (keyspace, path) = under.split_once('/').unwrap();
+        let prefix = Prefix::new(keyspace, path.split('/')).unwrap();
+        e.store.list(&prefix, None, 100).await.unwrap().len()
+    };
+    // More than one page.
+    let leave = async || {
+        for i in 0..20 {
+            e.put(&format!("{OLD}/{i}"), json!({})).await;
+        }
+    };
+    let web = uid(&e.store, &web()).await;
+    let web = format!("/v1/orgs/acme/projects/web?uid={web}");
+    let (pat, ada, olga) = (e.user("pat"), e.user("ada"), As::operator("olga"));
+
+    leave().await;
+    for who in [e.user("eddy"), olga.clone()] {
+        assert_eq!(e.status(who, "DELETE", &web).await, S::FORBIDDEN);
+    }
+    assert_eq!(left(OLD).await, 20);
+    assert_eq!(e.status(pat.clone(), "DELETE", &web).await, S::OK);
+    assert_eq!(left(OLD).await, 0);
+    leave().await;
+    assert_eq!(e.status(pat, "DELETE", &web).await, S::FORBIDDEN);
+    assert_eq!(left(OLD).await, 20);
+    let again = e.status(ada.clone(), "DELETE", &web).await;
+    assert_eq!((again, left(OLD).await), (S::NOT_FOUND, 0));
+
+    for who in [ada.clone(), As::operator("vic")] {
+        assert_eq!(e.status(who, "DELETE", ORG).await, S::FORBIDDEN);
+    }
+    assert_eq!(e.status(ada.clone(), "GET", PROVIDERS).await, S::OK);
+    assert_eq!(e.status(olga.clone(), "DELETE", ORG).await, S::OK);
+    assert_eq!(left("iam/orgs").await, 0);
+    assert_eq!(e.status(ada, "GET", PROVIDERS).await, S::FORBIDDEN);
+    assert_eq!(e.status(olga, "DELETE", ORG).await, S::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
 /// I5: a user without the permission gets the same answer, byte for byte, whether the project is
 /// there, is being deleted, was made again under its name or never was, and whether its
 /// organization is.

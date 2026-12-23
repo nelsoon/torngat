@@ -1,9 +1,9 @@
-//! Organizations as the operator makes and lists them (`/v1/platform/organizations`). What an
+//! Organizations as the operator makes, lists and deletes them (`/v1/platform/organizations`). What an
 //! organization is, and its own routes: [`crate::tenancy`].
 
 use std::collections::BTreeMap;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use torngat_api::tenancy::{
@@ -16,9 +16,10 @@ use uuid::Uuid;
 
 use crate::crud::{Input, Params, invalid, new_object, strict};
 use crate::handlers::{ListQuery, ListResponse, body, in_own_task, name, query, store_key};
+use crate::tenancy::delete::{DeleteTenancyQuery, delete};
 use crate::tenancy::{
-    Body, ORGANIZATIONS, created, find, list_shown, log_write, path, taken, unreadable,
-    write_of_new,
+    Body, ORGANIZATIONS, created, find, list_shown, log_write, organization, path, taken,
+    unreadable, write_of_new,
 };
 use crate::{ApiError, AppState};
 
@@ -36,10 +37,10 @@ pub struct CreateOrganizationQuery {
 /// shape is refused.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateRequest {
+pub(crate) struct CreateRequest {
     v: u32,
     org: Name,
-    uid: Uuid,
+    pub(crate) uid: Uuid,
     #[serde(deserialize_with = "strict")]
     spec: OrganizationSpec,
     labels: BTreeMap<String, String>,
@@ -53,7 +54,7 @@ impl CreateRequest {
         (&self.org, &self.spec, &self.labels) == (&other.org, &other.spec, &other.labels)
     }
 
-    fn decode(value: &[u8]) -> Result<Self, &'static str> {
+    pub(crate) fn decode(value: &[u8]) -> Result<Self, &'static str> {
         // serde would read an array too, as the fields in their order.
         value
             .starts_with(b"{")
@@ -161,6 +162,18 @@ pub async fn list_organizations(
 ) -> Result<Json<ListResponse<Organization>>, ApiError> {
     let of = |n: &Name| Scope::Organization { org: n.clone() };
     list_shown(&st, &ORGANIZATIONS, &Scope::Platform, query(q)?, of).await
+}
+
+/// `DELETE` of an organization. Its name is never another's, so the uid is not required.
+pub async fn delete_organization(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Path(org): Path<String>,
+    q: Params<DeleteTenancyQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let of = organization(&org)?;
+    let q = query(q)?;
+    in_own_task(async move { delete(&st, &by, &of, q).await }).await
 }
 
 #[cfg(test)]
