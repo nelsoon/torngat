@@ -10,7 +10,7 @@ use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
-use torngat_seam::project_key::{LiveProjectKey, ProjectKeyRecord};
+use torngat_seam::project_key::{LiveProjectKey, ProjectKeyRecord, is_a_system_project_s};
 use torngat_seam::{
     KeyFuture, OpError, PlatformKeyOperations, QuestionFuture, SchedulingQuestions, VolumeKeyAnswer,
 };
@@ -368,7 +368,8 @@ fn project_purpose(
 ///
 /// The uid is the state key's, which the serving program writes. So a key is used only for the
 /// scope its record was made for and for a volume that names it, and a record, the project's or the
-/// volume's, is made only while the project is active, on its state key as read. A key that is
+/// volume's, is made only while the project is active, on its state key as read; and no first key is
+/// made under the uid of a project of the platform's own organization for another one (#553). A key that is
 /// there is given in a project being deleted too: a delete cut short stops no running disk.
 async fn project_key(
     store: &Store,
@@ -435,6 +436,11 @@ async fn project_key(
     let (rec, revision) = match found {
         Some(found) => found,
         None => {
+            if is_a_system_project_s(store, scope, uid).await? {
+                tracing::error!(project_uid = %uid, asked = path,
+                    "the project's uid is that of a project of the platform's own organization");
+                return refused("the project's uid is another project's");
+            }
             let id = Uuid::now_v7();
             let key = Secret::generate().map_err(internal)?;
             let wrapped = platform.wrap(&key, project_purpose(id, uid, &mut text));

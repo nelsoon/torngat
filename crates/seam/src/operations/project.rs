@@ -44,6 +44,10 @@ pub(crate) const PROJECT_END_BUSY: &str =
 /// volume keys of `scope` keep `scope` from its end (owner's decision Q665 b), so that a project
 /// refused its key for this can be deleted and made again.
 ///
+/// So too with no key record, when `uid` is that of a project of the platform's own organization and
+/// `scope` is not in it ([`project_key::is_a_system_project_s`], #553): `scope` ends and leaves no
+/// tombstone, which would keep that project from a key.
+///
 /// A key record that is a tombstone already stays as it is. A refusal is definite: nothing was
 /// written.
 pub async fn end_project(
@@ -113,7 +117,16 @@ pub(crate) async fn end_between(
             |_| tracing::error!(project_uid = %uid, "the project's key record is unreadable"),
         )?;
         // The id of the key that ends here, whether a tombstone is written, and what is said then.
+        let uid_of_system =
+            key.is_none() && project_key::is_a_system_project_s(store, scope, uid).await?;
         let (key_id, tombstone, said) = match &key {
+            None if uid_of_system => {
+                tracing::error!(project_uid = %uid, asked = path,
+                    "the project's uid is that of a project of the platform's own organization");
+                let said =
+                    "project ended; its uid is another project's, which keeps its right to a key";
+                (None, false, said)
+            }
             None => (None, true, "project key destroyed"),
             Some(ProjectKeyRecord::Live(k)) if k.scope == *scope => {
                 (Some(k.id), true, "project key destroyed")

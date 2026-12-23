@@ -371,6 +371,41 @@ async fn an_empty_project_without_a_key_gets_a_tombstone() {
     w.close().await;
 }
 
+/// #553: a project that carries the uid of one of the platform's own organization, which has no key
+/// yet, is ended and leaves no tombstone under it (owner's decision Q665 b), also when that one is on
+/// a second page. A state key there that cannot be read stops nobody, and a project of that
+/// organization ends as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_leaves_no_tombstone_under_the_uid_of_a_platform_project() {
+    let w = World::new().await;
+    let system = |p: &str| format!("tenancy/state/orgs/system/projects/{p}");
+    let state = |uid, state| StateKey { uid, state }.encode().unwrap();
+    w.put(&system("a-damaged"), "{}").await;
+    for i in 0..torngat_store::MAX_LIST {
+        let one = state(Uuid::now_v7(), State::Active);
+        w.put(&system(&format!("p{i}")), one).await;
+    }
+    let (uid, marked) = w.marked("web").await;
+    w.put(&system("tools"), state(uid, State::Active)).await;
+    w.end("web", uid, marked).await;
+    assert_eq!(w.record(uid).await, None);
+
+    let (other, marked) = w.marked("db").await;
+    w.end("db", other, marked).await;
+    assert!(w.record(other).await.is_some());
+    let marked = state(uid, State::Deleting(now()));
+    let marked = w.put(&system("tools"), marked).await;
+    let tools = Scope::Project {
+        org: n("system"),
+        project: n("tools"),
+    };
+    w.seam.end_project(&tools, uid, marked).await.unwrap();
+    let record = w.record(uid).await;
+    let ended = matches!(record, Some(ProjectKeyRecord::Destroyed { id: None, .. }));
+    assert!(ended, "{record:?}");
+    w.close().await;
+}
+
 /// A tombstone that is there already (a state key put back by hand or by a partial copy) stays as it
 /// is, to the revision, and the project goes; the volume keys are read all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

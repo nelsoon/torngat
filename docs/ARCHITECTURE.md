@@ -2141,7 +2141,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   transaction, on the state key and the project's key record as read and still no freeze, puts a tombstone in the key
   record's place and deletes the project's record and its state key. A volume's key record is made
   only on the revision of an *active* state key, so none can appear while the end reads. A key
-  record made for another path stays, and only the asked path ends (Q665 b). The serving program
+  record made for another path stays, and only the asked path ends (Q665 b); so it is when there is
+  no key record yet and the uid is that of a project of `system` (#553). The serving program
   may ask it, one at a time on a socket, and each side of the API for the projects it serves (#553: the
   operators' for those of `system`, the customers' for the rest). Limits: docs/SECURITY-NOTES.md, **storage**.
 - **The operations of S2-3c** (owner's decisions Q363 a, Q368 a, Q398 b, Q399 a; built,

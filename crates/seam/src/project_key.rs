@@ -4,8 +4,9 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Scope;
+use torngat_api::tenancy::{SYSTEM_ORGANIZATION, StateKey, TenancyKind, is_on_operators_side};
 use torngat_keys::Wrapped;
-use torngat_store::{Key, KeyError};
+use torngat_store::{Key, KeyError, MAX_LIST, Prefix, Store};
 use uuid::Uuid;
 
 use crate::OpError;
@@ -13,6 +14,40 @@ use crate::OpError;
 /// Where the key record of the project whose uid is `uid` is stored.
 pub fn key(uid: Uuid) -> Result<Key, KeyError> {
     Key::new("keys", ["projects", &uid.hyphenated().to_string()])
+}
+
+/// Whether `uid` is that of a project of the platform's own organization, and `scope` is no project
+/// of it (#553): the customers' API writes the state key of `scope`, and so may give it a uid that is
+/// not its own. Asked before a first record is made under `uid`, which would keep that project from
+/// a key of its own.
+///
+/// Read after the state key of `scope`: that one can only name a uid that was there to be read. A
+/// state key of that organization that cannot be read is passed over, as its project gets no key
+/// anyway, and one damaged record must not keep every new project from its first.
+pub async fn is_a_system_project_s(
+    store: &Store,
+    scope: &Scope,
+    uid: Uuid,
+) -> Result<bool, OpError> {
+    if matches!(scope, Scope::Project { org, .. } if is_on_operators_side(org.as_str())) {
+        return Ok(false);
+    }
+    let states = Prefix::new(
+        "tenancy",
+        ["state", "orgs", SYSTEM_ORGANIZATION, "projects"],
+    )?;
+    let mut after = None;
+    loop {
+        let page = store.list(&states, after.as_ref(), MAX_LIST).await?;
+        let Some((end, _)) = page.last() else {
+            return Ok(false);
+        };
+        after = Some(end.clone());
+        let is = |v: &[u8]| StateKey::decode(TenancyKind::Project, v).is_ok_and(|s| s.uid == uid);
+        if page.iter().any(|(_, v)| is(&v.value)) {
+            return Ok(true);
+        }
+    }
 }
 
 /// The record of a project's key, by the project's uid ([`key`]), never by its name:
