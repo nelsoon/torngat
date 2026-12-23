@@ -351,8 +351,10 @@ pub(crate) fn make_folder_of(file: &FileArg) -> Result<(), String> {
 }
 
 /// Writes `data` to the new file `path` (refused if it exists), only its owner may read it, its
-/// directory made first (0700) if missing. A power loss after it does not take the file.
+/// directory made first (0700) if missing. A power loss after it does not take the file,
+/// where the file system can sync a folder and this user may read it.
 pub(crate) fn write_new_private(file: &FileArg, data: &[u8]) -> Result<(), String> {
+    use std::io::ErrorKind::{InvalidInput, PermissionDenied, Unsupported};
     use std::os::unix::fs::OpenOptionsExt;
     let path = file.path();
     let fail = |e: std::io::Error| format!("cannot write {file}: {e}");
@@ -364,7 +366,13 @@ pub(crate) fn write_new_private(file: &FileArg, data: &[u8]) -> Result<(), Strin
     let sync_folders = || {
         folder.ancestors().take(missing + 1).try_for_each(|d| {
             let d = if here(d) { Path::new(".") } else { d };
-            std::fs::File::open(d)?.sync_all()
+            match std::fs::File::open(d).and_then(|d| d.sync_all()) {
+                // Some network file systems, and a folder that one may only write to.
+                Err(e) if matches!(e.kind(), InvalidInput | Unsupported | PermissionDenied) => {
+                    Ok(())
+                }
+                synced => synced,
+            }
         })
     };
     let mut f = std::fs::OpenOptions::new()
@@ -388,6 +396,27 @@ mod tests {
     use super::*;
     use crate::tests::n;
     use serde_json::json;
+
+    /// A folder that one may write to and not read cannot be synced: the file is written.
+    #[test]
+    fn a_file_is_written_to_a_folder_that_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("drop");
+        std::fs::create_dir(&folder).unwrap();
+        let mode =
+            |m| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o300);
+        // Root reads any folder: nothing to test.
+        if std::fs::File::open(&folder).is_ok() {
+            return;
+        }
+        let file = FileArg::given(folder.join("k.pem"), "--out");
+        let written = write_new_private(&file, b"text");
+        mode(0o700);
+        assert_eq!(written, Ok(()));
+        assert_eq!(std::fs::read(file.path()).unwrap(), b"text");
+    }
 
     #[test]
     fn names_and_projects() {
