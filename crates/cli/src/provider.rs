@@ -49,11 +49,15 @@ fn parse_time(s: &str) -> Result<String, &'static str> {
         .map_err(|_| "not a time as 2026-12-22T10:00:00Z")
 }
 
+/// The longest etag taken. The API's have 34 characters; a line of a private key has 64, and what is
+/// taken here goes into an address.
+const MAX_ETAG: usize = 48;
+
 /// An etag, with or without its quotes: without them.
 fn parse_etag(s: &str) -> Result<String, &'static str> {
     let token = s.trim_matches('"');
     let of_token = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
-    if token.is_empty() || !token.bytes().all(of_token) {
+    if token.is_empty() || token.len() > MAX_ETAG || !token.bytes().all(of_token) {
         return Err("not an etag");
     }
     Ok(token.into())
