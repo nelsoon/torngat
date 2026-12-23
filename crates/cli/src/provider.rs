@@ -1,0 +1,345 @@
+//! `torngat provider`: the identity providers of an organization.
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use torngat_api::Name;
+
+use crate::Cli;
+use crate::common::{
+    RMW_TRIES, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
+    update_body,
+};
+use crate::http::Client;
+use crate::input::{holds_private_key, path_arg};
+use crate::output;
+
+/// `ORG/PROVIDER`.
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderName {
+    org: Name,
+    provider: Name,
+}
+
+fn parse_provider(s: &str) -> Result<ProviderName, &'static str> {
+    // Two names, as ORG/PROJECT is.
+    let (org, provider) = org_and_project(s).ok_or("ORG/PROVIDER, with valid names")?;
+    Ok(ProviderName { org, provider })
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct One {
+    /// ORG/PROVIDER
+    #[arg(value_parser = parse_provider)]
+    name: ProviderName,
+}
+
+impl One {
+    fn path(&self) -> String {
+        format!("{}/{}", collection(&self.name.org), self.name.provider)
+    }
+}
+
+/// An RFC 3339 time. Refused here: the API does not say what of a body it cannot read.
+fn parse_time(s: &str) -> Result<String, &'static str> {
+    let read = OffsetDateTime::parse(s, &Rfc3339);
+    read.map(|_| s.into())
+        .map_err(|_| "not a time as 2026-12-22T10:00:00Z")
+}
+
+/// The longest etag taken. The API's have 34 characters; a line of a private key has 64, and what is
+/// taken here goes into an address.
+const MAX_ETAG: usize = 48;
+
+/// An etag, with or without its quotes: without them.
+fn parse_etag(s: &str) -> Result<String, &'static str> {
+    let token = s.trim_matches('"');
+    let of_token = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    if token.is_empty() || token.len() > MAX_ETAG || !token.bytes().all(of_token) {
+        return Err("not an etag");
+    }
+    Ok(token.into())
+}
+
+fn collection(org: &Name) -> String {
+    format!("/v1/orgs/{org}/identityProviders")
+}
+
+/// What can change. The API checks the values.
+#[derive(Args, Debug)]
+pub(crate) struct Settings {
+    /// A client id accepted, made at the provider for signing in to Torngat and used for nothing
+    /// else. Several (at most 4): the option again
+    #[arg(long = "client-id")]
+    client_ids: Vec<String>,
+    /// A signature algorithm accepted. Several: the option again. A new provider accepts ES256 when
+    /// none is given
+    #[arg(long = "algorithm", value_parser = ["ES256", "RS256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])]
+    algorithms: Vec<String>,
+    /// The claim of a token that lists the person's groups ("groups" when none is given); empty: no
+    /// groups are read
+    #[arg(long)]
+    groups_claim: Option<String>,
+    /// Whether the provider names groups by a name that another group can have later, not by an id
+    #[arg(long, value_name = "BOOL")]
+    groups_are_names: Option<bool>,
+    /// A file with one certificate (PEM), the only authority trusted when the provider's keys are
+    /// fetched. A change throws away the keys held
+    #[arg(long, value_parser = path_arg())]
+    provider_ca: Option<PathBuf>,
+    /// The longest time after its issue that a token is accepted, in seconds: 300 to 86400 (3600
+    /// when none is given)
+    #[arg(long, value_name = "SECONDS")]
+    max_token_age: Option<u32>,
+    /// Another scope that clients ask for besides `openid`. Several (at most 8): the option again
+    #[arg(long = "scope")]
+    scopes: Vec<String>,
+}
+
+impl Settings {
+    /// The fields of the spec that were given.
+    fn fields(&self) -> Result<Vec<(&'static str, Value)>, String> {
+        let ca = self.provider_ca.as_deref().map(read_ca).transpose()?;
+        let list = |l: &Vec<String>| (!l.is_empty()).then(|| json!(l));
+        let fields = [
+            ("audiences", list(&self.client_ids)),
+            ("algorithms", list(&self.algorithms)),
+            ("groups_claim", self.groups_claim.as_ref().map(|c| json!(c))),
+            ("groups_are_names", self.groups_are_names.map(Value::from)),
+            ("ca", ca.map(Value::from)),
+            ("max_token_age_seconds", self.max_token_age.map(Value::from)),
+            ("scopes", list(&self.scopes)),
+        ];
+        let given = fields.into_iter().filter_map(|(k, v)| Some((k, v?)));
+        Ok(given.collect())
+    }
+}
+
+/// The certificate in `file`. One with a private key is not sent, and not shown.
+fn read_ca(file: &Path) -> Result<String, String> {
+    let text = std::fs::read(file)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| format!("cannot read the file given to --provider-ca: {e}"))?;
+    if holds_private_key(&text) {
+        return Err(
+            "the file given to --provider-ca holds a private key: it is not shown, and \
+                    nothing was sent. Give the certificate alone"
+                .into(),
+        );
+    }
+    let text = std::str::from_utf8(&text);
+    text.map(str::to_owned)
+        .map_err(|_| "the file given to --provider-ca is not text (PEM)".into())
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum ProviderCmd {
+    /// The identity providers of an organization
+    List {
+        #[arg(long, value_parser = parse_name)]
+        org: Name,
+    },
+    #[command(visible_alias = "show")]
+    Get(One),
+    /// Record a provider for an organization: at most 4, and one a minute. Its name and its issuer
+    /// never change
+    Create {
+        #[command(flatten)]
+        one: One,
+        /// The provider's address as its tokens give it in `iss`, to the byte: https, port 443
+        #[arg(long)]
+        issuer: String,
+        /// The claim that names a person: oid for Microsoft Entra ID, else sub, as when none is
+        /// given. It never changes
+        #[arg(long, value_parser = ["sub", "oid"])]
+        subject_claim: Option<String>,
+        #[command(flatten)]
+        settings: Settings,
+    },
+    /// Change a provider: what is given replaces what is there
+    Update {
+        #[command(flatten)]
+        one: One,
+        #[command(flatten)]
+        settings: Settings,
+        /// Trust the system's certificate authorities again. Throws away the keys held
+        #[arg(long, conflicts_with = "provider_ca")]
+        no_provider_ca: bool,
+        /// Refuse every token issued before this time (RFC 3339), so that everybody signs in
+        /// again. Give a time 60 seconds ahead: the provider's clock can be a minute ahead of yours
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        tokens_not_before: Option<String>,
+        /// Ask for no other scope than `openid` again
+        #[arg(long, conflicts_with = "scopes")]
+        no_scopes: bool,
+        /// Throw away the provider's keys held and fetch them again, once a minute at most
+        #[arg(long)]
+        new_keys: bool,
+    },
+    /// Refuse every token of a provider from now on, whatever its age: the emergency stop, for a
+    /// provider whose signing key is stolen
+    Disable(One),
+    /// Accept the tokens of a disabled provider again, with keys fetched again: a minute after the
+    /// last change of its keys at the earliest
+    Enable(One),
+    /// Delete a provider that is disabled. Its name cannot be used again in the organization
+    Delete {
+        #[command(flatten)]
+        one: One,
+        /// Delete it only as this etag names it. Needed for a provider whose record cannot be read:
+        /// the refusal of a delete without one gives it
+        #[arg(long, value_parser = parse_etag)]
+        etag: Option<String>,
+    },
+}
+
+pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), String> {
+    match cmd {
+        ProviderCmd::List { org } => {
+            show_list(c, cli, &collection(org), &output::IDENTITY_PROVIDERS).await
+        }
+        ProviderCmd::Get(one) => {
+            print_json(&parse(&c.request("GET", &one.path(), None).await?)?);
+            Ok(())
+        }
+        ProviderCmd::Create {
+            one,
+            issuer,
+            subject_claim,
+            settings,
+        } => {
+            let mut spec = json!({"issuer": issuer});
+            if let Some(claim) = subject_claim {
+                spec["subject_claim"] = json!(claim);
+            }
+            for (field, value) in settings.fields()? {
+                spec[field] = value;
+            }
+            if spec.get("audiences").is_none() {
+                return Err("give --client-id".into());
+            }
+            let ProviderName { org, provider } = &one.name;
+            let path = format!("{}?identity_provider_id={provider}", collection(org));
+            let body = json!({"spec": spec}).to_string().into_bytes();
+            answer(&c.request("POST", &path, Some(body)).await?);
+            Ok(())
+        }
+        ProviderCmd::Update {
+            one,
+            settings,
+            no_provider_ca,
+            no_scopes,
+            tokens_not_before,
+            new_keys,
+        } => {
+            let mut fields = settings.fields()?;
+            if *no_provider_ca {
+                fields.push(("ca", Value::Null));
+            }
+            if *no_scopes {
+                fields.push(("scopes", json!([])));
+            }
+            if let Some(time) = tokens_not_before {
+                fields.push(("tokens_not_before", json!(time)));
+            }
+            if fields.is_empty() && !new_keys {
+                return Err("nothing to change: give at least one option".into());
+            }
+            // Of the last try: the one made.
+            let taken_back = Cell::new(false);
+            patch_spec(c, &one.path(), |spec| {
+                let stored = spec["tokens_not_before"].as_str();
+                taken_back.set(is_earlier(tokens_not_before.as_deref(), stored));
+                for (field, value) in &fields {
+                    spec[*field] = value.clone();
+                }
+                if *new_keys {
+                    let now = spec["keys_generation"].as_u64().unwrap_or(0);
+                    spec["keys_generation"] = json!(now.wrapping_add(1));
+                }
+            })
+            .await?;
+            if taken_back.get() {
+                eprintln!(
+                    "note: this takes a sign-out back: --tokens-not-before is earlier than the \
+                     time it replaces, and tokens issued between the two can be accepted again"
+                );
+            }
+            Ok(())
+        }
+        ProviderCmd::Disable(one) => disable(c, one).await,
+        ProviderCmd::Enable(one) => enable(c, one).await,
+        ProviderCmd::Delete { one, etag } => {
+            let named = etag.as_ref().map(|e| format!("?etag=%22{e}%22"));
+            let path = one.path() + &named.unwrap_or_default();
+            answer(&c.request("DELETE", &path, None).await?);
+            Ok(())
+        }
+    }
+}
+
+/// Whether the time `new` is before `old`; no if either is not there or is no time.
+fn is_earlier(new: Option<&str>, old: Option<&str>) -> bool {
+    let time = |t: Option<&str>| OffsetDateTime::parse(t?, &Rfc3339).ok();
+    matches!((time(new), time(old)), (Some(new), Some(old)) if new < old)
+}
+
+/// Enables the provider as it was read. Not tried again when it changed meanwhile: the change can
+/// be one that must be seen first, as another stop.
+async fn enable(c: &Client, one: &One) -> Result<(), String> {
+    let path = one.path();
+    let read = parse(&c.request("GET", &path, None).await?)?;
+    let body = update_body(&read, |spec| spec["disabled"] = json!(false))?;
+    let body = body.to_string().into_bytes();
+    let done = c.request("PATCH", &path, Some(body)).await;
+    let done = done.map_err(|e| {
+        if e.status != 409 {
+            return e.text;
+        }
+        let ProviderName { org, provider } = &one.name;
+        format!(
+            "{org}/{provider} was not enabled. It changed: look at it, then run this again ({})",
+            e.text
+        )
+    })?;
+    answer(&done);
+    Ok(())
+}
+
+/// The emergency stop. Sent without the etag read, so that few changes made meanwhile are in its
+/// way. Those that are (`400`: a sign-out set since it read, which it would take back; `409`: a
+/// write at the same moment) have it read and sent again, at most [`RMW_TRIES`] times in all. A
+/// failure says whether the provider is stopped.
+async fn disable(c: &Client, one: &One) -> Result<(), String> {
+    let path = one.path();
+    let ProviderName { org, provider } = &one.name;
+    let not_stopped = |why: String| format!("{why}. {org}/{provider} is NOT stopped");
+    let mut why = String::new();
+    for _ in 0..RMW_TRIES {
+        let read = c.request("GET", &path, None).await;
+        let read = parse(&read.map_err(|e| not_stopped(e.text))?).map_err(not_stopped)?;
+        let mut body = json!({"spec": read["spec"]});
+        body["spec"]["disabled"] = json!(true);
+        let body = body.to_string().into_bytes();
+        match c.request("PATCH", &path, Some(body)).await {
+            Ok(done) => {
+                answer(&done);
+                return Ok(());
+            }
+            Err(e) if matches!(e.status, 400 | 409) => why = e.text,
+            Err(e) if (401..500).contains(&e.status) => return Err(not_stopped(e.text)),
+            // It may have been made.
+            Err(e) => {
+                return Err(format!(
+                    "{}. {org}/{provider} is not known to be stopped: look at it, or run this again",
+                    e.text
+                ));
+            }
+        }
+    }
+    Err(not_stopped(why))
+}
