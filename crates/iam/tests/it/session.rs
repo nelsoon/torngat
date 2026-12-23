@@ -4,8 +4,8 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, Person, SessionDamage, SignIn,
-    StoredSession, Subject,
+    Format, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, Person, SessionCount,
+    SessionDamage, SignIn, StoredSession, Subject,
 };
 use torngat_pki::{SessionId, SessionToken};
 use uuid::Uuid;
@@ -84,7 +84,7 @@ fn make(person: &Person, now: OffsetDateTime) -> Made {
     StoredSession::make(&from, Name::new("cli").unwrap(), now)
 }
 
-/// An at-rest format: vectors are only ever added.
+/// At-rest formats: vectors are only ever added.
 #[test]
 fn the_session_record_known_answer() {
     let not_stated = with(r#"["dev"]"#, "null");
@@ -99,6 +99,14 @@ fn the_session_record_known_answer() {
     assert_eq!(StoredSession::decode(token.id(), &value), Ok(made));
     let value = String::from_utf8(value).unwrap();
     assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), STORED);
+
+    let count = SessionCount {
+        v: Format,
+        sessions: 4096,
+    };
+    let known = br#"{"v":1,"sessions":4096}"#;
+    assert_eq!(count.encode().unwrap(), known);
+    assert_eq!(SessionCount::decode(known), Ok(count));
 }
 
 /// The caller of a session is the person who signed in, until its end.
@@ -225,4 +233,21 @@ fn a_session_is_written_only_as_long_as_it_is_read() {
     let room = MAX_SESSION_RECORD_LEN - session(0).unwrap();
     assert_eq!(session(room), Some(MAX_SESSION_RECORD_LEN));
     assert_eq!(session(room + 1), None);
+}
+
+/// V26, as far as the type goes: a damaged count is not a small one.
+#[test]
+fn a_damaged_session_count_is_not_read() {
+    use SessionDamage::{TooMany, Unreadable};
+    for (value, why) in [
+        ("", Unreadable),
+        ("[1,2]", Unreadable),
+        (r#"{"v":2,"sessions":2}"#, Unreadable),
+        (r#"{"v":1}"#, Unreadable),
+        (r#"{"v":1,"sessions":-1}"#, Unreadable),
+        (r#"{"v":1,"live":2}"#, Unreadable),
+        (r#"{"v":1,"sessions":4097}"#, TooMany),
+    ] {
+        assert_eq!(SessionCount::decode(value.as_bytes()), Err(why), "{value}");
+    }
 }

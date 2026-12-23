@@ -1,5 +1,6 @@
-//! A signed-in person's session, as the store keeps it. What its holder sends is a
-//! [`SessionToken`]. Nothing makes, reads or takes one yet (#558).
+//! A signed-in person's session, as the store keeps it: its record, how many an organization has,
+//! and where both are. What its holder sends is a [`SessionToken`]. Nothing makes, reads or takes
+//! one yet (#558).
 //!
 //! A record that is damaged, of another version, or states something that nothing enforces yet is
 //! nobody's session: it gives nothing, and stops no other.
@@ -19,9 +20,32 @@ use crate::{Format, Person, Subject};
 /// Longest session as the server stores it, in bytes: its groups are those of a token, which has at
 /// most 16 KiB.
 pub const MAX_SESSION_RECORD_LEN: usize = 20 << 10;
+/// Most sessions of an organization, those that ended and are not yet removed too.
+pub const MAX_SESSIONS_PER_ORGANIZATION: u32 = 4096;
 /// Longest a session can last from when its token was issued: the greatest age that a provider's
 /// record can allow its tokens.
 pub const MAX_SESSION_LIFE: Duration = Duration::seconds(*TOKEN_AGE_SECONDS.end() as i64);
+
+/// Where an organization's session is stored, from the keyspace on:
+/// `iam/orgs/<org>/sessions/<2 digits>/<62 digits>/<id>`, the digits being its holder's.
+pub fn session_path<'a>(org: &'a Name, session: &'a SessionId) -> (&'static str, [&'a str; 6]) {
+    let ((part, rest), id) = (session.holder().parts(), session.id());
+    ("iam", ["orgs", org.as_str(), "sessions", part, rest, id])
+}
+
+/// [`session_path`] of an operator's session, which belongs to the platform.
+pub fn platform_session_path(session: &SessionId) -> (&'static str, [&str; 5]) {
+    let ((part, rest), id) = (session.holder().parts(), session.id());
+    ("iam", ["platform", "sessions", part, rest, id])
+}
+
+/// Where the [`SessionCount`] of an organization is stored.
+pub fn session_count_path(org: &Name) -> (&'static str, [&str; 3]) {
+    ("iam", ["orgs", org.as_str(), "sessioncount"])
+}
+
+/// Where the platform's is.
+pub const PLATFORM_SESSION_COUNT_PATH: (&str, [&str; 2]) = ("iam", ["platform", "sessioncount"]);
 
 /// A session as stored, at-rest format version 1: JSON with these fields and no other. Its key says
 /// where it counts and whose it is. Nothing here changes one: its end is set when it is made.
@@ -89,7 +113,7 @@ enum ProviderOwner {
     },
 }
 
-/// Why a stored session cannot be used. For the log: it repeats nothing of what is stored.
+/// Why a stored session or count cannot be used. For the log: it repeats nothing of what is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SessionDamage {
     #[error("it is longer than {MAX_SESSION_RECORD_LEN} bytes")]
@@ -104,6 +128,8 @@ pub enum SessionDamage {
     BadTimes,
     #[error("its {0} is not enforced yet")]
     NotEnforced(&'static str),
+    #[error("it counts more than {MAX_SESSIONS_PER_ORGANIZATION} sessions")]
+    TooMany,
 }
 
 /// Why no session was made.
@@ -172,14 +198,7 @@ impl StoredSession {
 
     /// The session stored under `id`.
     pub fn decode(id: &SessionId, value: &[u8]) -> Result<Self, SessionDamage> {
-        if value.len() > MAX_SESSION_RECORD_LEN {
-            return Err(SessionDamage::TooLong);
-        }
-        // serde would read an array too, as the fields in their order.
-        if !value.starts_with(b"{") {
-            return Err(SessionDamage::Unreadable);
-        }
-        let session: Self = serde_json::from_slice(value).map_err(|_| SessionDamage::Unreadable)?;
+        let session: Self = read(value)?;
         session.check(id)?;
         Ok(session)
     }
@@ -297,5 +316,39 @@ impl fmt::Debug for StoredSession {
             .field("client", &self.client)
             .field("expire_time", &self.expire_time)
             .finish_non_exhaustive()
+    }
+}
+
+fn read<'a, T: Deserialize<'a>>(value: &'a [u8]) -> Result<T, SessionDamage> {
+    if value.len() > MAX_SESSION_RECORD_LEN {
+        return Err(SessionDamage::TooLong);
+    }
+    // serde would read an array too, as the fields in their order.
+    if !value.starts_with(b"{") {
+        return Err(SessionDamage::Unreadable);
+    }
+    serde_json::from_slice(value).map_err(|_| SessionDamage::Unreadable)
+}
+
+/// How many sessions an organization has in the store, as stored: at-rest format version 1. One
+/// that is damaged is never read as none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCount {
+    pub v: Format,
+    pub sessions: u32,
+}
+
+impl SessionCount {
+    pub fn decode(value: &[u8]) -> Result<Self, SessionDamage> {
+        let count: Self = read(value)?;
+        if count.sessions > MAX_SESSIONS_PER_ORGANIZATION {
+            return Err(SessionDamage::TooMany);
+        }
+        Ok(count)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
     }
 }

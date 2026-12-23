@@ -55,7 +55,9 @@ pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use session::{
-    MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, SessionDamage, SignIn, StoredSession,
+    MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, MAX_SESSIONS_PER_ORGANIZATION, NewSessionError,
+    PLATFORM_SESSION_COUNT_PATH, SessionCount, SessionDamage, SignIn, StoredSession,
+    platform_session_path, session_count_path, session_path,
 };
 
 /// Who makes a request, once authenticated. A new kind of caller is a new variant: every `match`
