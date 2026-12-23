@@ -1773,7 +1773,8 @@ async fn a_delete_leaves_the_tombstone_of_the_project_s_key() {
 }
 
 /// A delete that the controller program refuses, as a volume's key of the project is still there or
-/// a volume's key record cannot be read, says why and leaves the project active, with all it had;
+/// a volume's key record cannot be read, says why (of the second not which volume: it may be another
+/// organization's) and leaves the project active, with all it had;
 /// the same delete sent again once that is gone ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delete_refused_for_a_volume_s_key_puts_the_project_back() {
@@ -1793,7 +1794,9 @@ async fn a_delete_refused_for_a_volume_s_key_puts_the_project_back() {
             (400, &json!("FAILED_PRECONDITION"))
         );
         let why = v["error"]["message"].as_str().unwrap();
-        assert!(why.contains(want) && why.contains(&volume.to_string()));
+        assert!(why.contains(want), "{why}");
+        let its_own = want != "cannot be read";
+        assert_eq!(why.contains(&volume.to_string()), its_own, "{why}");
         assert_eq!(e.phase().await, "active", "{why}");
         assert_eq!(e.web_uid().await, uid);
         assert_eq!(e.project_key(uid).await, None);

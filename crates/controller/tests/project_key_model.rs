@@ -3,8 +3,9 @@
 //! `Project.End`, its name made again, and a taken-over serving program that writes what it can
 //! (state keys that name another project's uid, a project's own state changed and written back,
 //! volumes hidden from the end). One operation is held at a random place while others run whole. The
-//! rules checked after every step are [`Model::check`]'s. Each step is printed after its seed,
-//! for a run that fails.
+//! rules checked after every step are [`Model::check`]'s; at the end, without the hostile writer,
+//! every project can be ended ([`Model::end_all`]). Each step is printed after its seed, for a run
+//! that fails.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -412,6 +413,29 @@ impl Model {
         self.after(&op, done).await;
     }
 
+    /// The hostile writer is gone: whatever it left, each project made active again (or made, where
+    /// its name is free) and then deleted in order ends at the first try.
+    async fn end_all(&mut self) {
+        for p in 0..PATHS {
+            let uid = Uuid::now_v7();
+            self.uids.push(uid);
+            let mut ops = vec![Op::Create(p, uid), Op::PutBack(p)];
+            ops.extend((0..VOLUMES).map(|v| Op::Delete(p, v, self.volumes[p][v])));
+            ops.extend([Op::Pass, Op::Mark(p)]);
+            for op in ops {
+                self.whole(op).await;
+            }
+            let ended = self.tally.ended;
+            self.whole(Op::End { p, stale: false }).await;
+            assert_eq!(
+                self.tally.ended,
+                ended + 1,
+                "{}: {p} did not end",
+                self.seed
+            );
+        }
+    }
+
     async fn after(&mut self, op: &Op, done: Done) {
         let live = self.check().await;
         match done {
@@ -549,13 +573,14 @@ async fn run(seed: u64) -> Tally {
     for _ in 0..STEPS {
         model.step().await;
     }
+    model.end_all().await;
     model.w.store.shutdown().await.unwrap();
     model.tally
 }
 
 /// Whatever the order, and whatever a taken-over serving program writes: no volume key that is
 /// alive is under a destroyed project key, no project ends while one of its path is alive, and a
-/// destroyed key stays so.
+/// destroyed key stays so. And whatever it left, every project can then be ended.
 #[test]
 fn no_order_leaves_a_live_volume_key_under_a_destroyed_project_key() {
     // Most of a seed's time is its store's syncs: the seeds share the time.

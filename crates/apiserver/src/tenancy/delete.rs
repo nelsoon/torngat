@@ -35,7 +35,7 @@ use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreErro
 use uuid::Uuid;
 
 use super::{
-    CreateRequest, changed, changed_text, log_write, organization, path, record_of, state_key,
+    CreateRequest, changed, changed_text, log_write, organization, path, record_key, state_key,
     state_now, unreadable, write_at,
 };
 use crate::answer::Show;
@@ -289,8 +289,7 @@ async fn put_back(
 /// The condition that the record of `of` is still the one whose etag the request sent. `None`:
 /// there is no record.
 async fn record_at(st: &AppState, of: &Scope, sent: &Etag) -> Result<Option<Condition>, ApiError> {
-    let (kind, scope, n) = record_of(of)?;
-    let key = kind.key(&scope, n)?;
+    let key = record_key(of)?;
     let Some(record) = st.seam.get(&key).await? else {
         return Ok(None);
     };
@@ -343,8 +342,7 @@ async fn end(
     if !matches!(of, Scope::Organization { .. }) {
         return Ok(st.seam.end_project(of, uid, marked).await.map(|()| None));
     }
-    let (kind, scope, n) = record_of(of)?;
-    let record = kind.key(&scope, n)?;
+    let record = record_key(of)?;
     let gone = state_as(of, uid, Life::Gone(now()))?;
     let writes = vec![Operation::Delete { key: record }, gone];
     let done = write_at(st, of, Some(marked), None, writes).await?;

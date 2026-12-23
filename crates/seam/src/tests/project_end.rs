@@ -172,10 +172,11 @@ async fn the_end_refuses_a_project_with_a_volume() {
 
 /// No project is ended while a volume key record still holds a key that names the project's key, or
 /// its path (also one under another project's key, or where the project has no key record): the
-/// volume is named. Once every such record is a tombstone, it is ended; another project's live
-/// volume keys are no reason.
+/// volume is named, one that is not in the project in the log only, with its place. Once every such
+/// record is a tombstone, it is ended; another project's live volume keys are no reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_end_refuses_a_project_with_a_live_volume_key() {
+    keep_the_log();
     let w = World::new().await;
     for (has_key, by_path) in [(true, true), (true, false), (false, true)] {
         let (uid, marked) = w.marked("web").await;
@@ -192,15 +193,23 @@ async fn the_end_refuses_a_project_with_a_live_volume_key() {
         let why = text(w.refused("web", uid, marked).await);
         let want = match by_path {
             true => format!(
-                "orgs/acme/projects/web still has the key of volume {volume} (v1); it is destroyed \
-                 when the volume's deletion ends. Send the delete again then."
+                "orgs/acme/projects/web still has the key of volume {volume} (v1), which is gone: \
+                 the controller destroys that key in a minute or so. Send the delete again then."
             ),
-            false => format!(
-                "the key of orgs/acme/projects/web still wraps the key of volume {volume}, which \
-                 is not in it"
-            ),
+            false => "the key of orgs/acme/projects/web still wraps the key of a volume that is \
+                      not in it: the controller's log names the volume"
+                .into(),
         };
         assert_eq!(why, want);
+        let said = logged(&volume.to_string());
+        let place = match by_path {
+            true => "orgs/acme/projects/web/volumes/v1",
+            false => "orgs/acme/projects/api/volumes/v1",
+        };
+        assert!(
+            said.len() == 1 && said[0].contains("WARN") && said[0].contains(place),
+            "{said:?}"
+        );
         let at = format!("keys/volumes/{volume}");
         w.put(&at, volume_record("web", id, false)).await;
         w.end("web", uid, marked).await;
@@ -438,29 +447,73 @@ async fn a_volume_key_made_during_the_scan_cannot_exist() {
     w.close().await;
 }
 
-/// A volume key record that does not decode, wherever its volume is, refuses the end of every
-/// project, and the refusal and an error line name it: nobody can tell whose key it needs. So does
-/// one without its `wrapped`, which is neither a key nor a tombstone.
+/// A volume key record that does not decode is never taken for a tombstone or for none, also one
+/// without its `wrapped`. It refuses the end of a project unless it says both whose key it needs
+/// and in which project its volume is, and neither is this one: then it is no reason. An error line
+/// names the volume each time; the refusal does not, as the volume may be another organization's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undecodable_volume_key_stops_the_end_and_is_named() {
     keep_the_log();
     let w = World::new().await;
     let (uid, marked) = w.marked("web").await;
-    let api = scope("api");
-    let short = json!({"scope": api, "name": "v1", "project_key": Uuid::now_v7()});
-    let more = json!({"scope": api, "name": "v1", "project_key": Uuid::now_v7(), "wrapped": null,
-                      "v": 2});
-    for bad in ["{".to_owned(), short.to_string(), more.to_string()] {
+    let id = w.project_key(uid, "web").await;
+    let (web, api, other) = (scope("web"), scope("api"), Uuid::now_v7());
+    let named = |volume: &str| {
+        let said = logged(volume);
+        assert!(said.iter().any(|l| l.contains("ERROR")), "{said:?}");
+        for line in said {
+            assert!(!line.contains(&id.to_string()), "{line}");
+        }
+    };
+    let refusing = [
+        json!({}),
+        json!({"scope": web, "name": "v1", "project_key": other}),
+        json!({"scope": web, "name": "v1", "project_key": other, "wrapped": 7}),
+        json!({"scope": web, "name": "v1", "project_key": other, "wrapped": null, "v": 2}),
+        json!({"scope": api, "name": "v1", "project_key": id}),
+        json!({"scope": api, "name": "v1", "project_key": id, "wrapped": null, "v": 2}),
+        json!({"name": "v1", "project_key": other, "wrapped": null}),
+        json!({"scope": {"kind": "planet"}, "name": "v1", "project_key": other, "wrapped": null}),
+        json!({"scope": api, "name": "v1", "wrapped": null}),
+        json!({"scope": api, "name": "v1", "project_key": "x", "wrapped": null}),
+    ];
+    for bad in refusing
+        .map(|r| r.to_string())
+        .into_iter()
+        .chain(["{".into()])
+    {
         let volume = Uuid::now_v7().to_string();
         let at = format!("keys/volumes/{volume}");
-        w.put(&at, bad).await;
+        w.put(&at, bad.clone()).await;
         let why = text(w.refused("web", uid, marked).await);
-        assert!(why.contains(&volume) && why.contains("cannot be read"));
-        let said = logged(&volume);
-        assert!(said.iter().any(|l| l.contains("ERROR")), "{said:?}");
+        assert!(why.contains("cannot be read"), "{bad}: {why}");
+        assert!(!why.contains(&volume), "{why}");
+        named(&volume);
         w.remove(&at).await;
     }
+
+    let others = [
+        json!({"scope": api, "name": "v1", "project_key": other}),
+        json!({"scope": api, "name": "v1", "project_key": other, "wrapped": 7}),
+        json!({"scope": api, "name": "v1", "project_key": other, "wrapped": WRAPPED, "v": 2}),
+        json!({"scope": api, "project_key": other, "wrapped": WRAPPED}),
+    ];
+    let mut volumes = Vec::new();
+    for bad in others {
+        let volume = Uuid::now_v7().to_string();
+        w.put(&format!("keys/volumes/{volume}"), bad.to_string())
+            .await;
+        volumes.push(volume);
+    }
+    // They hide none that comes after them.
+    let live = w.volume_key("web", id, true).await;
+    let why = text(w.refused("web", uid, marked).await);
+    assert!(why.contains(&live.to_string()), "{why}");
+    w.remove(&format!("keys/volumes/{live}")).await;
     w.end("web", uid, marked).await;
+    for volume in volumes {
+        named(&volume);
+    }
     w.close().await;
 }
 

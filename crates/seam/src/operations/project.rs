@@ -1,5 +1,6 @@
 //! `Project.End` (#555 R3-3c): the end of a project and of its key, one write.
 
+use serde::Deserialize;
 use time::OffsetDateTime;
 use torngat_api::Scope;
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
@@ -24,7 +25,7 @@ pub(crate) const PROJECT_END_BUSY: &str =
 ///    message; what keeps a key that is needed is 3;
 /// 3. no volume key record (`keys/volumes/`, which the serving program cannot write) that still
 ///    holds a key names `scope` or the project's key. All are read; one that does not decode
-///    refuses every project's end, as nobody can tell whose key it needs;
+///    refuses too, unless it says that it names neither ([`Needs`]);
 /// 4. the write, on the condition that the state key is still at `marked` and that the project's
 ///    key record is as read: a tombstone in the key record's place, also where there was none, and
 ///    the project's record and its state key deleted. The name is then free.
@@ -169,8 +170,19 @@ pub(crate) async fn end_between(
     )))
 }
 
+/// Whose key a volume key record that does not decode needs, when it says so: the two fields that
+/// [`no_live_volume_key`] looks at. What else it holds, its `wrapped` too, is not known.
+#[derive(Deserialize)]
+struct Needs {
+    scope: Scope,
+    project_key: Uuid,
+}
+
 /// Refused if a volume key record that still holds a key names `scope`, or the project key
-/// `project_key`, or if one does not decode. How many were read: all there are.
+/// `project_key`. One that does not decode counts as one that holds a key, and refuses also when it
+/// does not say what it names. How many were read: all there are.
+///
+/// A volume that may be another project's is named in the log only.
 async fn no_live_volume_key(
     store: &Store,
     scope: &Scope,
@@ -179,8 +191,8 @@ async fn no_live_volume_key(
 ) -> Result<usize, OpError> {
     let all = volume::volume_keys()?;
     let path = scope.segments().join("/");
-    let refused = |volume: &str, why: String| {
-        tracing::warn!(project_uid = %project, volume, why, "Project.End refused");
+    let refused = |volume: &str, of: Option<String>, why: String| {
+        tracing::warn!(project_uid = %project, volume, of, why, "Project.End refused");
         Err(OpError::Refused(why))
     };
     let (mut checked, mut after) = (0, None);
@@ -196,29 +208,37 @@ async fn no_live_volume_key(
             // The error is not said: it can quote what is stored.
             let Ok(rec) = serde_json::from_slice::<VolumeKeyRecord>(&v.value) else {
                 tracing::error!(volume, "a volume's key record is unreadable");
+                let others = serde_json::from_slice::<Needs>(&v.value).is_ok_and(|needs| {
+                    needs.scope != *scope && Some(needs.project_key) != project_key
+                });
+                if others {
+                    continue;
+                }
                 let why = format!(
-                    "the key record of volume {volume} cannot be read, so it is not known which \
-                     project's key it needs: no project can be deleted"
+                    "the key record of a volume cannot be read, and it may need the key of {path}: \
+                     the controller's log names the volume"
                 );
-                return refused(volume, why);
+                return refused(volume, None, why);
             };
             if rec.wrapped.is_none() {
                 continue;
             }
-            if rec.scope == *scope {
-                let why = format!(
-                    "{path} still has the key of volume {volume} ({}); it is destroyed when the \
-                     volume's deletion ends. Send the delete again then.",
+            let why = if rec.scope == *scope {
+                format!(
+                    "{path} still has the key of volume {volume} ({}), which is gone: the \
+                     controller destroys that key in a minute or so. Send the delete again then.",
                     rec.name
-                );
-                return refused(volume, why);
-            }
-            if Some(rec.project_key) == project_key {
-                let why = format!(
-                    "the key of {path} still wraps the key of volume {volume}, which is not in it"
-                );
-                return refused(volume, why);
-            }
+                )
+            } else if Some(rec.project_key) == project_key {
+                format!(
+                    "the key of {path} still wraps the key of a volume that is not in it: the \
+                     controller's log names the volume"
+                )
+            } else {
+                continue;
+            };
+            let of = format!("{}/volumes/{}", rec.scope.segments().join("/"), rec.name);
+            return refused(volume, Some(of), why);
         }
     }
 }

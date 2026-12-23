@@ -1109,7 +1109,8 @@ async fn end(e: &Env, scope: &Scope, uid: Uuid) -> Result<(), OpError> {
 /// What a taken-over serving program can do with `Project.End`: nothing to a project with a disk
 /// that has its key, though it hides the disk's object, nor through another path that names the
 /// project's uid; a project without such a disk is ended for good: no key is made under its uid
-/// again, though the program writes its state key back, and no other project is touched.
+/// again, though the program writes its state key back, and no other project is touched. One that
+/// has no key yet can be denied one so through a made-up path, and stays listed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_serving_program_that_ends_a_project_without_live_keys_denies_it_for_good() {
     let (e, p, uid) = ready().await;
@@ -1147,6 +1148,23 @@ async fn a_serving_program_that_ends_a_project_without_live_keys_denies_it_for_g
     let destroyed = refused("the project's key is destroyed");
     assert_eq!(refusal(ask(&e, "n1", &v).await), destroyed);
     assert_eq!(key_records(&e).await, after);
+
+    // One without a key yet, through a path that nobody made.
+    let uid = Uuid::now_v7();
+    name_project(&e, &api(), uid).await;
+    let made_up = Scope::Project {
+        org: n("acme"),
+        project: n("made-up"),
+    };
+    end(&e, &made_up, uid).await.unwrap();
+    let record = project_record(&e, uid).await;
+    assert!(matches!(
+        record,
+        Some(ProjectKeyRecord::Destroyed { id: None, .. })
+    ));
+    assert!(get(&e.store, &state_at(&api())).await.is_some());
+    let v = volume(&e, &api(), "c", &p, true).await;
+    assert_eq!(refusal(ask(&e, "n1", &v).await), destroyed);
     e.store.shutdown().await.unwrap();
 }
 

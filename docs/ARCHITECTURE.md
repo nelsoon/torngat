@@ -103,7 +103,7 @@ project clears first what a cut delete left, so a new project starts with nothin
 under its path in `compute`, `images`, `storage` and `network`: a new keyspace must be listed there, or a test fails.
 The *end* of a project is the controller program's operation `Project.End`, which destroys the project's key in the same
 transaction, on its own checks ([the three programs](#the-controllers-three-programs-step-2)). When it refuses, because the
-key of a volume in the project is not destroyed yet, the API puts the project back to active and answers with the reason.
+key of a volume of the project is not destroyed, the API puts the project back to active and answers with the reason.
 When its answer is lost, the project may be gone, so nothing is put back: the delete sent again finds out. A project made
 again under the name has another uid, so another key.
 
@@ -1916,7 +1916,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `Project.End` takes a project, its uid and the revision its state key got when it was marked
   `deleting`, and on its own reads checks the state key, that no volume object is in the project,
   and that no volume key record that still holds a key names the project's key or its path (all
-  of `keys/volumes/` is read, in pages; a record that does not decode refuses the end). Then one
+  of `keys/volumes/` is read, in pages; a record that does not decode refuses the end, unless it
+  says that it is of another project and under another key). Then one
   transaction, on the state key and the project's key record as read, puts a tombstone in the key
   record's place and deletes the project's record and its state key. A volume's key record is made
   only on the revision of an *active* state key, so none can appear while the end reads. A key

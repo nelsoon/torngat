@@ -100,12 +100,18 @@ torngat org delete acme
 - With a project goes its key, which protects the keys of its disks: the platform no longer gives it out, and never makes
   another for that project. It is not erased from everything the cluster ever wrote: a backup made before, and for a time
   the controllers' own disks, still hold it, encrypted. Delete old backups that you no longer need.
-- A project whose volumes were just deleted can be refused for a moment more, "still has the key of volume ...": the
-  delete of the volume is not over. Send the project's delete again a little later.
+- A volume's key is destroyed before the volume disappears, so a project without volumes is not normally refused for one.
+  If the answer says that it "still has the key of volume ...", the stored records do not agree: the controller destroys
+  such a key by itself in about a minute. Send the project's delete again then; if it is still refused, see
+  [Troubleshooting](troubleshooting.md).
 - The controller log (`torngat-controller`) has one line for each project deleted, `project key destroyed`, with its `uid`.
 - The delete of a project reads one record for each volume that the cluster ever had, so it takes longer on an old, large
   cluster: seconds, for tens of thousands of volumes. If no answer comes in time, send the same delete again.
-- There is no way back, but for a [restore](backup.md).
+- One project's delete is finished at a time, for the whole cluster: one sent meanwhile can be answered `409 ABORTED`, "the
+  delete of a project is being finished". Many deletes in a row, of any customer, delay the others.
+- There is no way back, but for a [restore](backup.md). `torngat org delete` therefore asks you to type the organization's
+  name again: that name can never be used again. In a script, give it with
+  `--confirm acme`.
 - A delete that was cut short (a controller that stopped, no answer, `503`) can leave the object `deleting`: nothing can be
   made or changed in it, and what is in it can still be deleted. Send the delete again: it goes on, or makes the object
   active again if something is in it. Do that also before you change something in it, such as the protection of a volume.
@@ -156,9 +162,10 @@ organization: it answers the one the first request made, as it is now.
 | `503`, "what the deleted ... left is still being removed" | deleted by an earlier try, and what was kept of it is still being removed: send the same delete again |
 | `404 NOT_FOUND` | there is none of this name: it was deleted, perhaps by an earlier try of yours |
 | `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Nothing was changed |
-| `400 FAILED_PRECONDITION`, "still has the key of volume" | a volume of the project is still being deleted. The project is active again, with all it had: send the delete again once the volume is gone. If it stays so, see [Troubleshooting](troubleshooting.md) |
-| `400 FAILED_PRECONDITION`, "the key record of volume ... cannot be read" | a stored record is damaged, and until it is repaired no project can be deleted: see [Troubleshooting](troubleshooting.md). The project is active again |
-| `409 ABORTED`, "the delete of a project is being finished" | another project's delete is at its last step, and one ends at a time: send this one again |
+| `400 FAILED_PRECONDITION`, "still has the key of volume" | the volume is gone and its key is not: the stored records do not agree. The project is active again, with all it had. The controller destroys that key in about a minute: send the delete again then. If it is still refused, see [Troubleshooting](troubleshooting.md) |
+| `400 FAILED_PRECONDITION`, "the key record of a volume cannot be read" | a stored record is damaged, and it may need the key of this project; the controller log names the volume: see [Troubleshooting](troubleshooting.md). The project is active again |
+| `400 FAILED_PRECONDITION`, "still wraps the key of a volume that is not in it" | the stored records do not agree; the controller log names the volume: see [Troubleshooting](troubleshooting.md). The project is active again |
+| `409 ABORTED`, "the delete of a project is being finished" | a project's delete is at its last step, and one ends at a time: another project's, or this one's own, sent before and still going on. Send this one again; `404` then means that the earlier one did it |
 | `409 ABORTED`, "has another uid" | the name is another object's now. Yours is gone |
 | `409 ABORTED`, "changed: read it again" | other deletes of it ran at the same time, or roles on it were taken away again and again meanwhile. Read it, and send the delete again if it is still there |
 | `409 ABORTED`, "etag mismatch" | it was changed since you read the `etag` you sent. Nothing was deleted: read it again |

@@ -85,8 +85,8 @@ API that sends `{"spec": {"claims": []}}`. It can be deleted as it is.
   the project. Backups made before still hold them.
 - The key of a deleted project, which protects the keys of its disks, is no longer given out, and none is made for that
   project again; the controller log says `project key destroyed`. Backups made before still hold it. A project is only
-  deleted once the keys of all its volumes are destroyed, so a delete sent while a volume is still being deleted is
-  refused, and the project is as it was: send it again.
+  deleted once the keys of all its volumes are destroyed; otherwise the delete is refused, and the project is as it was.
+  One project's delete is finished at a time: another one can be answered `409 ABORTED`, send it again.
 - The create of a volume sent again after the volume was deleted always answers `404 NOT_FOUND`. Before, it could make the
   volume again, empty and never usable, if the first create had been cut short.
 
