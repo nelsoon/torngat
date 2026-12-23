@@ -967,7 +967,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   after its first commit (`finishing`) is not proved, so that a role taken away in between leaves nothing
   half done. So whoever changes what a decision reads (a role binding, a provider, a project's record) puts
   the state key of that place again in the same transaction. The controller program's named operations
-  (members, the level's hold, a node's removal, renewal tokens) take no such condition yet (#556); a change
+  (members, the level's hold, a node's removal, renewal tokens) take no such condition yet (#556), and the
+  end of a project (`Project.End`) takes none for good: it ends what a proved mark began. A change
   of the list of administrator keys is made on the revision at which the caller's key was still on it. A
   delete of a project or an organization that goes on from the mark of an earlier one is decided at the gate
   only: it does what that mark decided, and the mark was proved.
