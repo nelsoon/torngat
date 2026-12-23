@@ -56,6 +56,11 @@ Today every read is current, so it is always met. After your operator recovered 
 of its controllers, an `etag` from before is still accepted, though the change it names may have been lost: read
 the object again.
 
+## Signing in
+
+Your own account at your organization's identity provider will be a way in beside the key; it is not yet. See
+[Signing in](sign-in.md) for the sessions the command-line client keeps.
+
 ## Projects
 
 Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`.
