@@ -676,6 +676,13 @@ condition of their owner's record, not of the project.
   fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
+
+  A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
+  operators, for itself; no route makes one yet. It is told from a predefined role by its owner, a
+  field beside the name in a grant (`role_owner`, with the role's uid), as the two can have the
+  same name. A catalogue is the predefined roles, shared, and beside them the custom ones of the one
+  owner the request is about, decoded from their records. `Permission::class` says which permissions
+  a custom role may hold.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes

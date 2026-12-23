@@ -143,12 +143,6 @@ impl<'de> Deserialize<'de> for RoleOwner {
     }
 }
 
-/// The owner, if it is one that this version knows.
-fn known<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RoleOwner>, D::Error> {
-    let owner = RoleOwner::deserialize(d)?;
-    Ok(Some(owner).filter(|o| *o != RoleOwner::Other))
-}
-
 /// The value of a field that is there: `null` is refused. Read as a field left out, it would turn
 /// a custom role into the predefined one of its name.
 fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
@@ -242,7 +236,7 @@ pub struct RoleBindingSpec {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "known"
+        deserialize_with = "present"
     )]
     pub role_owner: Option<RoleOwner>,
     /// Server-set, and refused in a request: the uid of a custom role, absent for a predefined one.

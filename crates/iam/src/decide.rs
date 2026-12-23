@@ -196,8 +196,13 @@ pub fn may_give_role(
     let Some(role) = role.filter(|r| r.is_of(scope)) else {
         return Ok(Give::NoSuchRole);
     };
-    if role.permissions.is_empty() && *who != Who::Key {
-        return Ok(Give::NotHeld(None));
+    if *who != Who::Key {
+        if role.custom.as_ref().is_some_and(|c| !c.unknown.is_empty()) {
+            return Ok(Give::UnknownPermission);
+        }
+        if role.permissions.is_empty() {
+            return Ok(Give::NotHeld(None));
+        }
     }
     let lacking = first_lacking(catalogue, facts, who, &role.permissions, scope)?;
     Ok(lacking.map_or(Give::Yes, |p| Give::NotHeld(Some(p))))
@@ -232,8 +237,20 @@ pub fn custom_roles_for(
     permission: Permission,
     scope: Scope<'_>,
 ) -> Vec<RoleName> {
-    let _ = (facts, who);
-    catalogue.holding_custom(permission, scope)
+    let Who::User(user) = who else {
+        return Vec::new();
+    };
+    let question = Question {
+        catalogue,
+        facts,
+        who,
+        permission,
+        scope,
+    };
+    match question.root() {
+        Ok(root) if is_at_home(user, root) => catalogue.holding_custom(permission, scope),
+        _ => Vec::new(),
+    }
 }
 
 /// Why `stored`, read on `on`, gives nothing now; `None` when it gives its role. `providers` are
@@ -256,6 +273,8 @@ pub fn standing(
         || metadata.node_uid.is_some_and(|u| u.is_nil())
         || provider_uid.is_nil()
         || spec.principal.id.is_empty()
+        || spec.role_owner.is_some() != spec.role_uid.is_some()
+        || spec.role_uid.is_some_and(|u| u.is_nil())
     {
         return Some(NotApplied::Unreadable);
     }
@@ -263,11 +282,20 @@ pub fn standing(
     if metadata.node_uid != on.uid() {
         return Some(NotApplied::AnotherIncarnation);
     }
+    let (kind, scope) = (on.node.kind(), scope_of(&on.node));
     let Some(role) = catalogue.find(&spec.role, spec.role_owner) else {
-        return Some(NotApplied::UnknownRole);
+        return Some(match spec.role_owner {
+            None | Some(RoleOwner::Other) => NotApplied::UnknownRole,
+            Some(o) if o.check_on(&spec.role, kind).is_err() => NotApplied::MisplacedRole,
+            Some(_) if catalogue.is_damaged(&spec.role, scope) => NotApplied::RoleUnreadable,
+            Some(_) => NotApplied::UnknownRole,
+        });
     };
-    if !role.is_for(on.node.kind()) {
+    if !role.is_for(kind) || !role.is_of(scope) {
         return Some(NotApplied::MisplacedRole);
+    }
+    if role.custom.as_ref().map(|c| c.uid) != spec.role_uid {
+        return Some(NotApplied::RoleReplaced);
     }
     // Read twice and disabled once is disabled.
     let read = providers.iter().filter(|p| p.uid == provider_uid);

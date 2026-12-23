@@ -33,7 +33,10 @@ impl Role {
     /// Whether it can be granted on a node of this kind. A custom role's side is its owner's: its
     /// name says nothing of it.
     pub fn is_for(&self, kind: NodeKind) -> bool {
-        self.name.check_on(kind).is_ok()
+        match self.owner() {
+            None => self.name.check_on(kind).is_ok(),
+            Some(owner) => owner.check_on(&self.name, kind).is_ok(),
+        }
     }
 
     /// Whether it is one of the roles of `scope`: predefined, or of the owner that `scope` is or is
@@ -119,8 +122,7 @@ impl Catalogue {
         implies: Implies,
     ) -> Result<Self, CatalogueError> {
         for mut role in roles {
-            let is_it = |r: &Role| r.name == role.name && r.owner() == role.owner();
-            if self.roles.iter().chain(&self.custom).any(is_it) {
+            if self.find(&role.name, role.owner()).is_some() {
                 return Err(CatalogueError::Twice(role.name));
             }
             imply(&mut role.permissions, implies);
@@ -146,13 +148,22 @@ impl Catalogue {
 
     /// The role of this name that has no owner. Never a custom one.
     pub fn role(&self, name: &RoleName) -> Option<&Role> {
-        self.find(name, None)
+        self.roles.iter().find(|r| r.name == *name)
     }
 
     /// The role of this name and owner; with no owner, a predefined one.
-    pub fn find(&self, name: &RoleName, _: Option<RoleOwner>) -> Option<&Role> {
-        let mut all = self.roles.iter().chain(&self.custom);
-        all.find(|r| r.name == *name)
+    pub fn find(&self, name: &RoleName, owner: Option<RoleOwner>) -> Option<&Role> {
+        if owner.is_none() {
+            return self.role(name);
+        }
+        let mut custom = self.custom.iter();
+        custom.find(|r| r.name == *name && r.owner() == owner)
+    }
+
+    /// Whether the owner that `scope` is, or is in, has a role of this name that cannot be read.
+    pub(crate) fn is_damaged(&self, name: &RoleName, scope: Scope<'_>) -> bool {
+        let is_it = |d: &DamagedRole| d.name == name.as_str() && d.owner.has(scope);
+        self.damaged.iter().any(is_it)
     }
 
     /// The roles with no owner that hold `permission` and can be granted on a node of this kind, in
