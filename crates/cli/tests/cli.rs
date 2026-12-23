@@ -653,13 +653,101 @@ async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
     e.store.shutdown().await.unwrap();
 }
 
+/// An API with a provider that changes: each read finds the next of `specs` (then the last one
+/// again), and the first `refusals` changes are answered `status`. Its URL, and the changes sent.
+async fn changing_provider(
+    e: &Env,
+    specs: Vec<Value>,
+    refusals: usize,
+    status: u16,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::http::StatusCode;
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (reads, seen) = (counter(), sent.clone());
+    let specs = std::sync::Arc::new(specs);
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let (reads, seen, specs) = (reads.clone(), seen.clone(), specs.clone());
+        async move {
+            if req.method() == "GET" {
+                let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let spec = &specs[read.min(specs.len() - 1)];
+                let object = json!({"metadata": {"etag": "\"a\""}, "spec": spec});
+                return (StatusCode::OK, axum::Json(object));
+            }
+            let body = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let mut seen = seen.lock().unwrap();
+            seen.push(body);
+            let refused = seen.len() <= refusals;
+            let code = if refused { status } else { 200 };
+            let error = json!({"error": {"status": "X", "message": "refused"}});
+            (StatusCode::from_u16(code).unwrap(), axum::Json(error))
+        }
+    });
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    (serve_app(app, Listener::Loopback, chain, key).await, sent)
+}
+
+/// `enable` is of the provider as it was read: one that changed meanwhile is not enabled, and is to
+/// be looked at first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_changed_meanwhile_is_not_enabled() {
+    let e = Env::new().await;
+    let specs = vec![json!({"disabled": true})];
+    let (api, sent) = changing_provider(&e, specs, 1, 409).await;
+    let enable = ["provider", "enable", "acme/corp"];
+    let o = e.exec(&enable, "key", &api).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    let said = "acme/corp was not enabled. It changed: look at it, then run this again";
+    assert!(o.stderr.contains(said), "{}", o.stderr);
+    let enabled = json!({"etag": "\"a\"", "spec": {"disabled": false}});
+    assert_eq!(*sent.lock().unwrap(), std::slice::from_ref(&enabled));
+    let o = e.exec(&enable, "key", &api).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(*sent.lock().unwrap(), [enabled.clone(), enabled]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A `--tokens-not-before` earlier than the time it replaces is taken, with a note: it takes a
+/// sign-out back. The time that counts is the one replaced, not one read before a `409`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_out_taken_back_is_said() {
+    let e = Env::new().await;
+    let (ten, before, later) = (
+        json!("2026-12-22T10:00:00Z"),
+        // 09:00 UTC.
+        json!("2026-12-22T11:00:00+02:00"),
+        json!("2026-12-22T11:00:00Z"),
+    );
+    for (stored, refusals, noted) in [
+        (vec![Value::Null], 0, false),
+        (vec![before.clone()], 0, false),
+        (vec![ten.clone()], 0, false),
+        (vec![later.clone()], 0, true),
+        (vec![before.clone(), later.clone()], 1, true),
+        (vec![later, before], 1, false),
+    ] {
+        let specs = stored.iter().map(|t| json!({"tokens_not_before": t}));
+        let (api, sent) = changing_provider(&e, specs.collect(), refusals, 409).await;
+        let option = format!("--tokens-not-before={}", ten.as_str().unwrap());
+        let args = ["provider", "update", "acme/corp", &option];
+        let o = e.exec(&args, "key", &api).await;
+        assert_eq!(o.code, 0, "{stored:?}: {}", o.stderr);
+        let said = o.stderr.contains("note: this takes a sign-out back");
+        assert_eq!(said, noted, "{stored:?}: {}", o.stderr);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), refusals + 1);
+        assert_eq!(sent[refusals]["spec"]["tokens_not_before"], ten);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// A change made between what `disable` read and what it sent is refused by the API (`400`: it would
 /// take back a sign-out; `409`: the write lost to another one): it reads and sends again, a bounded
 /// number of times and never with an etag. When it gives up it says that the provider is not
 /// stopped, or, when the answer does not tell, that it is not known to be.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_emergency_stop_is_sent_again_after_a_change_made_meanwhile() {
-    use axum::http::StatusCode;
     let e = Env::new().await;
     // The status of a refusal, how many there are, how often the stop is sent, what is said.
     for (status, refusals, tries, said) in [
@@ -672,32 +760,8 @@ async fn the_emergency_stop_is_sent_again_after_a_change_made_meanwhile() {
         (503, 9, 1, Some("acme/corp is not known to be stopped")),
     ] {
         // Each read finds another spec.
-        let (reads, sent) = (
-            counter(),
-            std::sync::Arc::new(std::sync::Mutex::new(vec![])),
-        );
-        let (read, seen) = (reads.clone(), sent.clone());
-        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
-            let (read, seen) = (read.clone(), seen.clone());
-            async move {
-                if req.method() == "GET" {
-                    read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let spec = json!({"disabled": false, "read": count(&read)});
-                    let object = json!({"metadata": {"etag": "\"a\""}, "spec": spec});
-                    return (StatusCode::OK, axum::Json(object));
-                }
-                let body = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
-                let mut seen = seen.lock().unwrap();
-                seen.push(body);
-                let refused = seen.len() <= refusals;
-                let code = if refused { status } else { 200 };
-                let error = json!({"error": {"status": "X", "message": "refused"}});
-                (StatusCode::from_u16(code).unwrap(), axum::Json(error))
-            }
-        });
-        let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
-        let api = serve_app(app, Listener::Loopback, chain, key).await;
+        let specs = (1..=4).map(|read| json!({"disabled": false, "read": read}));
+        let (api, sent) = changing_provider(&e, specs.collect(), refusals, status).await;
         let o = e.exec(&["provider", "disable", "acme/corp"], "key", &api);
         let o = o.await;
         assert_eq!(o.code, i32::from(said.is_some()), "{status}: {}", o.stderr);

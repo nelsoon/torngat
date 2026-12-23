@@ -61,9 +61,23 @@ again in that organization.
 
 ## When something is wrong
 
+**The provider's signing key is stolen.** Whoever holds it can sign in as anybody of that provider:
+
+1. **Disable the provider in every organization that uses it**: `torngat provider disable acme/corp`. Each organization
+   has its own record, and `disable` stops that one only. Look for the same issuer with `torngat provider list --org`
+   for each organization.
+2. **Replace the key at the provider**, and see that the stolen one is gone from its key set (the address in `jwks_uri` of
+   `ISSUER/.well-known/openid-configuration`). While it is listed there, it is accepted again as soon as you enable.
+3. **Check each record**: `torngat provider get acme/corp`. `ca`, `audiences`, `algorithms`, `max_token_age_seconds`,
+   `groups_claim` and `groups_are_names` must be what you expect.
+4. **Enable it again**: `torngat provider enable acme/corp`. The keys are fetched again.
+
+`--tokens-not-before` and `--new-keys` do not stop a thief who holds the key: they make new tokens with it, and the key is
+fetched again as long as the provider lists it.
+
 | You want | Command |
 |---|---|
-| Stop everything from this provider now (its signing key is stolen, for example) | `torngat provider disable acme/corp` |
+| Stop everything from this provider now, in this organization | `torngat provider disable acme/corp` |
 | Accept it again | `torngat provider enable acme/corp` |
 | Make everybody sign in again | `torngat provider update acme/corp --tokens-not-before "$(date -u -d '+60 seconds' +%FT%TZ)"` |
 | Throw the held signing keys away, so that they are fetched again | `torngat provider update acme/corp --new-keys` |
@@ -71,18 +85,18 @@ again in that organization.
 
 - **Give `--tokens-not-before` a time 60 seconds ahead**, as the command above does. The provider's clock can be up to a
   minute ahead of yours, and with the time of now a token it has just made would still pass. For that minute, nobody can
-  sign in with this provider.
-- **`disable` stops the provider for this organization only.** Each organization has its own record. When a signing key is
-  stolen, disable the provider in every organization that has one with the same issuer: look with `torngat provider list
-  --org` for each.
+  sign in with this provider. `date -d` is that of Linux (GNU): elsewhere, write the time yourself, in UTC, as
+  `2026-12-22T10:01:00Z`. A time earlier than the one there takes that sign-out back: the command does it, and says so.
 - Disabling works at any time. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`,
-  `--no-provider-ca`) can be done once a minute for each provider, and an organization can record or delete one provider a minute. Too soon, the
-  answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
+  `--no-provider-ca`) can be done once a minute for each provider, and an organization can record or delete one provider
+  a minute. Too soon, the answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
 - A provider can only be deleted when it is disabled.
 - When another administrator changes the provider at the same moment, `disable` tries again, at most 4 times in all. If it
-  fails, it says that the provider is NOT stopped, or not known to be: run it again. It can undo the other change.
-  **Before you enable a provider again, look at it** (`torngat provider get acme/corp`) and check that `ca`,
-  `audiences`, `algorithms`, `max_token_age_seconds`, `groups_claim` and `groups_are_names` are what they must be.
+  fails, it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record
+  is damaged (next point), nor when the organization is being deleted: its providers cannot be changed any more.
+  `disable` can undo the other change: **before you enable a provider again, check its record** as in step 3 above.
+- When another administrator changes the provider at the same moment, `enable` does not try again: look at the provider
+  first, as it can have been changed for a reason.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
@@ -90,6 +104,8 @@ again in that organization.
 
 **After a [restore](backup.md)**, a provider that was deleted since the backup is there again, and one that was disabled
 since is enabled. Compare `torngat provider list` with what you know of each organization, and disable those again first.
+What was changed since the backup is lost too: a sign-out (`--tokens-not-before`), so that older tokens are accepted
+again, and a change of `ca` or of the client ids (`audiences`). Check them with `torngat provider get`, and set them again.
 
 ## The API
 

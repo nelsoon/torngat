@@ -1,5 +1,6 @@
 //! `torngat provider`: the identity providers of an organization.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -11,6 +12,7 @@ use torngat_api::Name;
 use crate::Cli;
 use crate::common::{
     RMW_TRIES, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
+    update_body,
 };
 use crate::http::Client;
 use crate::input::{holds_private_key, path_arg};
@@ -247,7 +249,11 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             if fields.is_empty() && !new_keys {
                 return Err("nothing to change: give at least one option".into());
             }
+            // Of the last try: the one made.
+            let taken_back = Cell::new(false);
             patch_spec(c, &one.path(), |spec| {
+                let stored = spec["tokens_not_before"].as_str();
+                taken_back.set(is_earlier(tokens_not_before.as_deref(), stored));
                 for (field, value) in &fields {
                     spec[*field] = value.clone();
                 }
@@ -256,12 +262,17 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
                     spec["keys_generation"] = json!(now.wrapping_add(1));
                 }
             })
-            .await
+            .await?;
+            if taken_back.get() {
+                eprintln!(
+                    "note: this takes a sign-out back: --tokens-not-before is earlier than the \
+                     time it replaces, and tokens issued between the two can be accepted again"
+                );
+            }
+            Ok(())
         }
         ProviderCmd::Disable(one) => disable(c, one).await,
-        ProviderCmd::Enable(one) => {
-            patch_spec(c, &one.path(), |spec| spec["disabled"] = json!(false)).await
-        }
+        ProviderCmd::Enable(one) => enable(c, one).await,
         ProviderCmd::Delete { one, etag } => {
             let named = etag.as_ref().map(|e| format!("?etag=%22{e}%22"));
             let path = one.path() + &named.unwrap_or_default();
@@ -269,6 +280,34 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             Ok(())
         }
     }
+}
+
+/// Whether the time `new` is before `old`; no if either is not there or is no time.
+fn is_earlier(new: Option<&str>, old: Option<&str>) -> bool {
+    let time = |t: Option<&str>| OffsetDateTime::parse(t?, &Rfc3339).ok();
+    matches!((time(new), time(old)), (Some(new), Some(old)) if new < old)
+}
+
+/// Enables the provider as it was read. Not tried again when it changed meanwhile: the change can
+/// be one that must be seen first, as another stop.
+async fn enable(c: &Client, one: &One) -> Result<(), String> {
+    let path = one.path();
+    let read = parse(&c.request("GET", &path, None).await?)?;
+    let body = update_body(&read, |spec| spec["disabled"] = json!(false))?;
+    let body = body.to_string().into_bytes();
+    let done = c.request("PATCH", &path, Some(body)).await;
+    let done = done.map_err(|e| {
+        if e.status != 409 {
+            return e.text;
+        }
+        let ProviderName { org, provider } = &one.name;
+        format!(
+            "{org}/{provider} was not enabled. It changed: look at it, then run this again ({})",
+            e.text
+        )
+    })?;
+    answer(&done);
+    Ok(())
 }
 
 /// The emergency stop. Sent without the etag read, so that few changes made meanwhile are in its
