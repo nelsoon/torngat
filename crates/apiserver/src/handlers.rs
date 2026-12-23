@@ -29,7 +29,7 @@ use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
 
 pub(crate) const DEFAULT_PAGE: usize = 100;
-const MAX_PAGE: usize = 1000;
+pub(crate) const MAX_PAGE: usize = 1000;
 
 pub(crate) fn name(kind: &str, s: &str) -> Result<Name, ApiError> {
     Name::new(s).map_err(|e| ApiError::InvalidArgument(format!("invalid {kind} name: {e}")))
@@ -306,7 +306,7 @@ pub async fn get_instance(
 }
 
 /// An instance as the API shows it: `deleting` while its delete waits for its node.
-fn shown(mut i: Instance) -> Instance {
+pub(crate) fn shown(mut i: Instance) -> Instance {
     if i.metadata.delete_time.is_some() {
         i.status.phase = InstancePhase::Deleting;
     }

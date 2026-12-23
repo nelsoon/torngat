@@ -502,7 +502,7 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::{
         admin_keys, backup, console, identity_providers, images, join_tokens, members, networks,
-        registrations, removals, settings, storage, tenancy,
+        placement, registrations, removals, settings, storage, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -1269,6 +1269,27 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         Writes,
         project(TenancyProjectsDelete),
         tenancy::delete_project,
+    )
+    .add(
+        Get,
+        "/v1/platform/placement/instances",
+        Reads,
+        platform(PlatformPlacementList),
+        placement::list_instances,
+    )
+    .add(
+        Get,
+        "/v1/platform/placement/volumes",
+        Reads,
+        platform(PlatformPlacementList),
+        placement::list_volumes,
+    )
+    .add(
+        Get,
+        "/v1/platform/placement/images",
+        Reads,
+        platform(PlatformPlacementList),
+        placement::list_images,
     );
     (r.router, Table(r.table))
 }
@@ -1724,6 +1745,9 @@ DELETE /v1/platform/images/{image} platform.images.delete
 GET /v1/platform/images/{image}/upload platform.images.upload
 PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.upload
 POST /v1/platform/images/{image}/upload:finish platform.images.upload
+GET /v1/platform/placement/instances platform.placement.list
+GET /v1/platform/placement/volumes platform.placement.list
+GET /v1/platform/placement/images platform.placement.list
 ";
         let mut found = Vec::new();
         for r in table().routes() {
@@ -1955,6 +1979,9 @@ DELETE /v1/platform/images/{image}: platform.admin
 GET /v1/platform/images/{image}/upload: platform.admin
 PUT /v1/platform/images/{image}/upload/parts/{part}: platform.admin
 POST /v1/platform/images/{image}/upload:finish: platform.admin
+GET /v1/platform/placement/instances: platform.admin
+GET /v1/platform/placement/volumes: platform.admin
+GET /v1/platform/placement/images: platform.admin
 ";
         let mut found = Vec::new();
         for r in table().routes() {
@@ -1979,7 +2006,8 @@ POST /v1/platform/images/{image}/upload:finish: platform.admin
     }
 
     /// `platform.viewer` holds what lists or gets on the platform outside the security settings,
-    /// keys and tokens and the backup: all of it, and nothing else.
+    /// keys and tokens and the backup: all of it, and nothing else, but for where the projects'
+    /// objects are (owner's decision Q652 a).
     #[test]
     fn the_platform_viewer_rule_holds_both_ways() {
         let catalogue = Catalogue::predefined();
@@ -1992,7 +2020,8 @@ POST /v1/platform/images/{image}/upload:finish: platform.admin
             };
             let name = needs.permission.name();
             let reads = name.ends_with(".get") || name.ends_with(".list");
-            let guarded = matches!(r.group, Group::Security | Group::Backup);
+            let guarded = matches!(r.group, Group::Security | Group::Backup)
+                || needs.permission == Permission::PlatformPlacementList;
             if needs.scope == ScopeFrom::Platform && reads && !guarded {
                 by_rule.insert(needs.permission);
             }

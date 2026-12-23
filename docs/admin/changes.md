@@ -66,6 +66,12 @@ volume's project is not found`. Delete the instance and the volume.
 Why: the key that protects a project's disks now belongs to the project itself (its `uid`) and no longer to its name, so
 a project made later under the same name never gets the key of an earlier one. Keys made under a name are not converted.
 
+## Where every project's instances, volumes and images are
+
+- The operator reads it with `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, or
+  [`torngat placement`](cli.md#where-instances-volumes-and-images-are): for every project the cell, the node, the runtime,
+  the pool, `granted_bytes`, `formatted` and `open`. Only the platform's administrator may.
+
 ## A limit on API requests at once
 
 - A controller serves at most 320 API requests at once, and at most 128 of one administrator key from the network. One
