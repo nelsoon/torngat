@@ -203,13 +203,17 @@ impl Writer {
         let own = differ(&sent, &all);
         let name = |name: &str| {
             let suffix = if own.contains(name) { "Input" } else { "" };
-            format!("{name}{suffix}")
+            format!("{}{suffix}", short(name))
         };
         let place = |to: &mut String| {
             if let Some(of) = to.strip_prefix(SENT) {
                 *to = format!("{SCHEMAS}{}", name(of));
+            } else if let Some(of) = to.strip_prefix(SCHEMAS) {
+                *to = format!("{SCHEMAS}{}", short(of));
             }
         };
+        let mut all: Map<_, _> = all.into_iter().map(|(n, v)| (short(&n), v)).collect();
+        all.values_mut().for_each(|v| references(v, &place));
         sent.values_mut().for_each(|v| references(v, &place));
         references(document, &place);
         for (of, schema) in sent {
@@ -220,6 +224,14 @@ impl Writer {
         }
         document["components"]["schemas"] = all.into();
         Ok(())
+    }
+}
+
+/// The name of a schema: a `Placed<InstancePhase>` is a `PlacedInstance`, as its alias is named.
+fn short(name: &str) -> String {
+    match name.strip_prefix("Placed") {
+        Some(of) => format!("Placed{}", of.replacen("Phase", "", 1)),
+        None => name.to_owned(),
     }
 }
 
@@ -416,13 +428,15 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
     Ok(operation)
 }
 
-/// Those of the path, of the call's query, and those that every read takes.
+/// Those of the path, of the call's query, and on a read those that every read takes.
 fn parameters(call: &Call, g: &mut SchemaGenerator) -> Result<Vec<Value>, String> {
     let mut all: Vec<_> = path_parameters(call.path, g).collect();
     if let Some(query) = call.shape.schemas.query {
         all.extend(query_parameters(query, g));
     }
-    all.extend(query_parameters(ReadParams::json_schema, g));
+    if call.verb == Verb::Get {
+        all.extend(query_parameters(ReadParams::json_schema, g));
+    }
     for p in &mut all {
         let text = texts::PARAMETERS
             .iter()

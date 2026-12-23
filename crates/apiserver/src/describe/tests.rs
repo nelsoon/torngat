@@ -268,7 +268,9 @@ fn the_description_uses_only_known_keywords() {
 #[test]
 fn no_operation_has_an_untyped_body() {
     let says = ["type", "$ref", "const", "enum", "oneOf", "anyOf", "allOf"];
+    let typed = |schema: &Value| says.iter().any(|s| !schema[s].is_null());
     for document in both() {
+        let mut untyped = Vec::new();
         for (call, operation) in operations(&document) {
             for part in [&operation["requestBody"], &operation["responses"]] {
                 walk(part, "", &mut |under, fields| {
@@ -279,10 +281,15 @@ fn no_operation_has_an_untyped_body() {
             }
         }
         for schema in schemas(&document) {
-            // Said in its text: there, and `true`.
-            let any = schema["description"].as_str();
-            let any = any.is_some_and(|d| d.starts_with("There, and `true`"));
-            assert!(any || says.iter().any(|s| !schema[s].is_null()), "{schema}");
+            for (name, field) in schema["properties"].as_object().into_iter().flatten() {
+                // Of any type to its reader, which its text says.
+                let any = name == torngat_api::node::UNKNOWN_PARTS;
+                assert!(any || typed(field), "{name}: {field}");
+                untyped.extend(any.then(|| field.clone()));
+            }
+        }
+        for schema in schemas(&document) {
+            assert!(typed(&schema) || untyped.contains(&schema), "{schema}");
         }
     }
 }
@@ -576,6 +583,60 @@ fn the_stream_routes_are_described_as_streams() {
     }
 }
 
+/// Every read takes the parameters that its description says every read takes: with them it is
+/// answered as without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_described_read_takes_the_parameters_of_a_read() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::testing::open_store(dir.path()).await;
+    let cluster = crate::testing::cluster();
+    let token = crate::revision::RevisionToken {
+        cluster,
+        position: 1,
+    };
+    let both = format!("?consistency=leader&min_revision={}", token.encode());
+    let mut asked = 0;
+    for side in [Side::Tenant, Side::Platform] {
+        let state = crate::testing::state(&store, dir.path());
+        let app = crate::testing::router_of(side, state);
+        let get = async |uri: String| {
+            let request = Request::builder()
+                .uri(uri)
+                .extension(crate::testing::admin())
+                .extension(crate::Listener::Network)
+                .body(Body::empty())
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            let status = answer.status();
+            let body = to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        };
+        for (call, _) in operations(&of(side)) {
+            let Some(path) = call.strip_prefix("GET ") else {
+                continue;
+            };
+            // A name, or an id, in place of each `{..}`.
+            let parts = path.split('/').map(|part| match part {
+                "{id}" => "00000000-0000-7000-8000-000000000000",
+                part if part.starts_with('{') => "x",
+                part => part,
+            });
+            let path = parts.collect::<Vec<_>>().join("/");
+            let (plain, _) = get(path.clone()).await;
+            let (with, body) = get(path + &both).await;
+            assert_eq!(with, plain, "{call}: {body}");
+            assert!(!body.contains("invalid query"), "{call}: {body}");
+            asked += 1;
+        }
+    }
+    assert!(asked > 40, "{asked}");
+    store.shutdown().await.unwrap();
+}
+
 /// What each operation says besides its types.
 #[test]
 fn an_operation_says_how_it_is_called() {
@@ -584,7 +645,9 @@ fn an_operation_says_how_it_is_called() {
         for (call, o) in operations(document) {
             let names: Vec<_> = o["parameters"].as_array().unwrap().iter().collect();
             let query = |n: &str| names.iter().any(|p| p["name"] == n && p["in"] == "query");
-            assert!(query("consistency") && query("min_revision"), "{call}");
+            let read = call.starts_with("GET ");
+            assert_eq!(query("consistency"), read, "{call}");
+            assert_eq!(query("min_revision"), read, "{call}");
             assert_eq!(o["security"], json!([{"adminKey": []}]), "{call}");
             assert_eq!(query("page_token"), o["x-torngat-paged"] == true, "{call}");
             let any = o["x-torngat-access"] == "any-caller";
@@ -635,6 +698,34 @@ fn the_limits_told_are_the_servers() {
     assert!(page.contains(&format!(
         "{DEFAULT_PAGE} if absent, never more than {MAX_PAGE}"
     )));
+
+    use torngat_api::{join, node};
+    let life = (
+        join::MIN_TTL_SECONDS,
+        join::MAX_TTL_SECONDS,
+        join::DEFAULT_TTL_SECONDS,
+    );
+    let wait = (
+        0,
+        node::FORCE_WAIT_MAX_SECONDS,
+        node::FORCE_WAIT_DEFAULT_SECONDS,
+    );
+    let operator = of(Side::Platform);
+    let field = |of: &str, name: &str| {
+        let field = &operator["components"]["schemas"][of]["properties"][name];
+        field["description"].as_str().unwrap().to_owned()
+    };
+    for (of, name, (least, most, absent)) in [
+        ("CreateJoinTokenRequest", "ttl_seconds", life),
+        ("CreateRenewalTokenRequest", "ttl_seconds", life),
+        ("ForceRemoveRole", "wait_seconds", wait),
+    ] {
+        let told = field(of, name);
+        let limits = format!(": {least} to {most}, {absent} if absent.");
+        assert!(told.contains(&limits), "{of}: {told}");
+    }
+    let peer = field("NodeSpec", "peer_address");
+    assert!(peer.ends_with(&format!("at port {}.", node::PEER_PORT)));
 }
 
 /// A text in `torngat_api` for a parameter or a status that no call has says nothing true.
@@ -684,6 +775,23 @@ fn every_description_comes_from_api() {
             assert!(ours.contains(text.trim()), "not in api/src: {text}");
         }
     }
+}
+
+/// The words that say how the platform is built or run, which a customer does not see.
+#[test]
+fn no_description_tells_a_customer_of_the_platforms_inside() {
+    const INSIDE: [&str; 5] = ["controller", "leader", "node", "region", "operator"];
+    // The parameter's value.
+    const ALLOWED: [&str; 1] = [
+        "`leader`: a read is answered from the newest state, never from a copy that may be some \
+         seconds old.",
+    ];
+    let customer = of(Side::Tenant);
+    let told = descriptions(&customer).into_iter().filter(|text| {
+        let text = text.to_lowercase();
+        INSIDE.iter().any(|word| text.contains(word))
+    });
+    assert_eq!(Vec::from_iter(told), ALLOWED);
 }
 
 /// What a text for the public does not hold: an issue or a decision of ours, a link or a name of the

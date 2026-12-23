@@ -283,7 +283,7 @@
         "oneOf": [
           {
             "const": "leader",
-            "description": "Served by the leader, current: never from another controller's copy.",
+            "description": "From the newest state, never from a copy that may be some seconds old.",
             "type": "string"
           }
         ]
@@ -456,7 +456,7 @@
             "type": "boolean"
           },
           "groups_are_names": {
-            "description": "Whether the provider names groups by a name that another group can have later, not by an id. For those who grant access to a group: nothing is decided by it.",
+            "description": "Set when the provider sends names of groups, not ids: a name can be another group's later. A note for whoever grants access to a group: the platform decides nothing by it.",
             "type": "boolean"
           },
           "groups_claim": {
@@ -550,7 +550,7 @@
             "type": "boolean"
           },
           "groups_are_names": {
-            "description": "Whether the provider names groups by a name that another group can have later, not by an id. For those who grant access to a group: nothing is decided by it.",
+            "description": "Set when the provider sends names of groups, not ids: a name can be another group's later. A note for whoever grants access to a group: the platform decides nothing by it.",
             "type": "boolean"
           },
           "groups_claim": {
@@ -720,7 +720,7 @@
             "$ref": "#/components/schemas/Checksum"
           },
           "url": {
-            "description": "Downloaded by a node. Only public addresses are reached, unless the operator allows others for platform images. Without one, the image is uploaded through the API.",
+            "description": "The `https` address that the image is downloaded from: a public one, but for the platform's own images if its settings allow others. Without one, the image is uploaded through the API.",
             "type": [
               "string",
               "null"
@@ -739,7 +739,7 @@
             "$ref": "#/components/schemas/ChecksumInput"
           },
           "url": {
-            "description": "Downloaded by a node. Only public addresses are reached, unless the operator allows others for platform images. Without one, the image is uploaded through the API.",
+            "description": "The `https` address that the image is downloaded from: a public one, but for the platform's own images if its settings allow others. Without one, the image is uploaded through the API.",
             "type": [
               "string",
               "null"
@@ -794,7 +794,7 @@
       "ImageStatusView": {
         "properties": {
           "download_bytes": {
-            "description": "Size of the file to download, from the server.",
+            "description": "Size of the file to download, as the server of its URL told it.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -1177,7 +1177,7 @@
       "NetworkSpec": {
         "anyOf": [
           {
-            "description": "Its own addresses, on the node only; out through the node's NAT, nothing comes in.",
+            "description": "Addresses of its own. Instances reach the outside through address translation, and nothing comes in from there. Two of its instances may be out of each other's reach for now.",
             "properties": {
               "private": {
                 "properties": {
@@ -1197,7 +1197,7 @@
             "type": "object"
           },
           {
-            "description": "A provider network that the operator opened to projects.",
+            "description": "A provider network that is open to projects.",
             "properties": {
               "provider": {
                 "properties": {
@@ -1227,7 +1227,7 @@
         "oneOf": [
           {
             "additionalProperties": false,
-            "description": "Its own addresses, on the node only; out through the node's NAT, nothing comes in.",
+            "description": "Addresses of its own. Instances reach the outside through address translation, and nothing comes in from there. Two of its instances may be out of each other's reach for now.",
             "properties": {
               "private": {
                 "properties": {
@@ -1248,7 +1248,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "A provider network that the operator opened to projects.",
+            "description": "A provider network that is open to projects.",
             "properties": {
               "provider": {
                 "properties": {
@@ -1426,7 +1426,7 @@
       "OrganizationSpec": {
         "properties": {
           "description": {
-            "description": "The operator writes it at the create; the organization's administrators can read and change it.",
+            "description": "First written when the organization is made; its administrators can read and change it.",
             "type": "string"
           },
           "display_name": {
@@ -1444,7 +1444,7 @@
         "additionalProperties": false,
         "properties": {
           "description": {
-            "description": "The operator writes it at the create; the organization's administrators can read and change it.",
+            "description": "First written when the organization is made; its administrators can read and change it.",
             "type": "string"
           },
           "display_name": {
@@ -1502,11 +1502,11 @@
             "type": "string"
           },
           "resource": {
-            "description": "The node the permission was asked on, as the request named it.",
+            "description": "The platform, organization, folder or project that the permission was asked on, as the request named it.",
             "type": "string"
           },
           "roles": {
-            "description": "The roles that hold the permission on that kind of node.",
+            "description": "The roles that hold the permission there.",
             "items": {
               "$ref": "#/components/schemas/RoleName"
             },
@@ -1658,7 +1658,7 @@
       "Scope": {
         "anyOf": [
           {
-            "description": "Infrastructure owned by the platform operator (nodes, regions, releases).",
+            "description": "The platform's own.",
             "properties": {
               "kind": {
                 "const": "platform",
@@ -2293,24 +2293,6 @@
             "schema": {
               "$ref": "#/components/schemas/Name"
             }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "requestBody": {
@@ -2540,24 +2522,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "requestBody": {
@@ -2667,24 +2631,6 @@
             "description": "The object's `metadata.etag` as it was read: refused if the object has changed since.",
             "in": "query",
             "name": "etag",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
             "required": false,
             "schema": {
               "type": "string"
@@ -2862,24 +2808,6 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
             }
           }
         ],
@@ -3110,24 +3038,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "requestBody": {
@@ -3249,24 +3159,6 @@
             "required": false,
             "schema": {
               "format": "uuid",
-              "type": "string"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
               "type": "string"
             }
           }
@@ -3442,24 +3334,6 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
             }
           }
         ],
@@ -3708,24 +3582,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "requestBody": {
@@ -3844,24 +3700,6 @@
             "description": "The object's `metadata.etag` as it was read: refused if the object has changed since.",
             "in": "query",
             "name": "etag",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
             "required": false,
             "schema": {
               "type": "string"
@@ -4057,24 +3895,6 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
             }
           }
         ],
@@ -4324,24 +4144,6 @@
               "minimum": 1,
               "type": "integer"
             }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "requestBody": {
@@ -4437,24 +4239,6 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
             }
           }
         ],
@@ -4672,24 +4456,6 @@
               "format": "uuid",
               "type": "string"
             }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "requestBody": {
@@ -4809,24 +4575,6 @@
             "description": "The object's `metadata.etag` as it was read: refused if the object has changed since.",
             "in": "query",
             "name": "etag",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
             "required": false,
             "schema": {
               "type": "string"
@@ -5023,24 +4771,6 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
             }
           }
         ],
@@ -5525,24 +5255,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "requestBody": {
@@ -5661,24 +5373,6 @@
             "description": "The object's `metadata.etag` as it was read: refused if the object has changed since.",
             "in": "query",
             "name": "etag",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
             "required": false,
             "schema": {
               "type": "string"
@@ -5874,24 +5568,6 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
             }
           }
         ],
@@ -6150,24 +5826,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "requestBody": {
@@ -6286,24 +5944,6 @@
             "description": "The object's `metadata.etag` as it was read: refused if the object has changed since.",
             "in": "query",
             "name": "etag",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
             "required": false,
             "schema": {
               "type": "string"
@@ -6499,24 +6139,6 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
             }
           }
         ],
