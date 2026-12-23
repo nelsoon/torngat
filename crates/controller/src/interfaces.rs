@@ -1450,6 +1450,18 @@ mod tests {
         interfaces_once(ctl.sched()).await.unwrap();
         let b = instance_of(&store, "b").await;
         assert_eq!(address(&b), Some(ip("203.0.113.10")));
+        // A change is held to it as a create is.
+        let key = keys::instance(&project(), &n("b")).unwrap();
+        let mut changed = serde_json::to_value(&b).unwrap();
+        changed["spec"]["interfaces"][0]["network"] = json!("lan");
+        put(&store, key, &changed).await;
+        interfaces_once(ctl.sched()).await.unwrap();
+        let b = instance_of(&store, "b").await;
+        assert_eq!(b.status.message.as_deref(), Some("there is no network lan"));
+        let key = keys::network(&other, &n("lan")).unwrap();
+        let theirs = store.get(&key).await.unwrap().unwrap();
+        let theirs: Value = serde_json::from_slice(&theirs.value).unwrap();
+        assert_eq!(theirs, lan, "no address given on the other project's");
         store.shutdown().await.unwrap();
     }
 

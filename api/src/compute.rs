@@ -34,7 +34,6 @@ pub enum PowerState {
 
 pub const MAX_VCPUS: u32 = 1024;
 pub const MAX_MEMORY_MIB: u64 = 16 * 1024 * 1024;
-pub const MAX_CLAIMS: usize = 32;
 /// Data volumes of one instance, the boot disk not counted.
 pub const MAX_DISKS: usize = 16;
 
@@ -86,7 +85,9 @@ pub struct InstanceSpec {
     pub capabilities: BTreeSet<Capability>,
     #[serde(default)]
     pub power_state: PowerState,
-    /// Claims (by name, in the same project) for devices this instance needs.
+    /// Claims (by name, in the same project) for devices this instance needs. Not available yet:
+    /// anything but an empty list is refused, as nothing looks one up, and a name kept now would
+    /// name something later that nobody was asked about.
     #[serde(default)]
     pub claims: Vec<crate::Name>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,7 +112,7 @@ pub enum InstanceError {
     Vcpus,
     #[error("memory_mib must be between 64 and {MAX_MEMORY_MIB}")]
     Memory,
-    #[error("at most {MAX_CLAIMS} distinct claims")]
+    #[error("claims are not available yet")]
     Claims,
     #[error("at most {MAX_DISKS} distinct disks")]
     Disks,
@@ -154,8 +155,7 @@ impl InstanceSpec {
         if !(64..=MAX_MEMORY_MIB).contains(&self.memory_mib) {
             return Err(InstanceError::Memory);
         }
-        let unique: BTreeSet<&crate::Name> = self.claims.iter().collect();
-        if self.claims.len() > MAX_CLAIMS || unique.len() != self.claims.len() {
+        if !self.claims.is_empty() {
             return Err(InstanceError::Claims);
         }
         let disks: BTreeSet<&crate::Name> = self.disks.iter().map(|d| &d.volume).collect();
@@ -358,6 +358,31 @@ mod tests {
             .validate(),
             Err(InstanceError::Memory)
         );
+    }
+
+    /// Refused at a create and at a change. One stored with claims by an earlier version can still
+    /// be changed, without them.
+    #[test]
+    fn claims_are_not_available_yet() {
+        let without: InstanceSpec = serde_json::from_str(r#"{"vcpus": 1, "memory_mib": 512}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let with = InstanceSpec {
+            claims: vec![n("gpu")],
+            ..without.clone()
+        };
+        assert_eq!(with.validate(), Err(InstanceError::Claims));
+        let running = InstanceStatus {
+            node: Some(n("n1")),
+            phase: InstancePhase::Running,
+            ..Default::default()
+        };
+        for (old, new, answer) in [
+            (&without, &with, Err(InstanceError::Claims)),
+            (&with, &with, Err(InstanceError::Claims)),
+            (&with, &without, Ok(())),
+        ] {
+            assert_eq!(old.validate_update(&running, new), answer);
+        }
     }
 
     fn n(s: &str) -> crate::Name {
