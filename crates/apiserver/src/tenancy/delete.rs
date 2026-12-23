@@ -215,7 +215,7 @@ fn not_empty(of: &Scope, left: &[String]) -> ApiError {
 }
 
 /// The write that makes `state` the state of `of`, whose object has `uid`.
-fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
+pub(super) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
     let value = StateKey { uid, state }.encode()?;
     let key = state_key(of)?;
     Ok(Operation::Put { key, value })
@@ -292,7 +292,7 @@ fn under(keyspace: &str, segs: Vec<&str>) -> Result<Prefix, ApiError> {
 ///
 /// R3-3c replaces the project's by the controller program's `Project.End`, which destroys the
 /// project's key in the same write, on its own checks.
-async fn end(
+pub(super) async fn end(
     st: &AppState,
     of: &Scope,
     uid: Uuid,

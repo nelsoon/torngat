@@ -104,14 +104,15 @@ a project made later under the same name never gets the key of an earlier one. K
 - Listing the instances, volumes, images or networks of a project that does not exist answers `404 NOT_FOUND`, naming
   the project; before, the list was empty. One object of it can still be read and deleted by its name. **Before the
   update, list what is in every `ORG/PROJECT` you use, and note the names**: above all under an `ORG` named `default`,
-  `platform`, `system` or `torngat`, whose projects can never be made, so that what is in them is not listed again.
+  `platform` or `torngat`, whose projects can never be made, so that what is in them is not listed again.
 - Creating an instance, a volume, an image or a network in a project that nobody made is refused with `404 NOT_FOUND`,
   naming the project. **Make the organization and the project of every `ORG/PROJECT` you use**, with the same names, right
   after the update: see [After an update](organizations.md#after-an-update). What is already in them can be read by its name, changed,
   stopped and deleted before that too, but [its disks cannot be opened
   again](#the-disks-of-projects-are-lost-at-this-update-breaking).
-- Under an `ORG` named `default`, `platform`, `system` or `torngat` nothing can be created any more: these names are
-  reserved, so the organization cannot be made.
+- Under an `ORG` named `default`, `platform` or `torngat` nothing can be created any more: these names are
+  reserved, so the organization cannot be made. `system` is [your own organization](#an-organization-of-your-own): it is
+  made for you, and you make only its projects.
 - Scripts that create something in a new project make the organization and the project first (`torngat org create`,
   `torngat project create`); both answer `409 ALREADY_EXISTS` when they are there already.
 - A create that is refused no longer uses its `request_id`: it can be sent again with the same id, also corrected. A
@@ -175,8 +176,8 @@ a project made later under the same name never gets the key of an earlier one. K
 - **Make the organization and the project of every `ORG/PROJECT` you already use**, with the same names: what is in them
   stays as it is (but for [its disks](#the-disks-of-projects-are-lost-at-this-update-breaking)), and nothing more is
   created in them before.
-- **An `ORG` named `default`, `platform`, `system` or `torngat` cannot be made**: these names are reserved. If you use one,
-  move to another name: see [After an update](organizations.md#after-an-update).
+- **An `ORG` named `default`, `platform` or `torngat` cannot be made**: these names are reserved. If you use one, move to
+  another name. `system` is made for you, as [your own organization](#an-organization-of-your-own). See [After an update](organizations.md#after-an-update).
 - Nothing can be deleted yet, and there are no folders yet.
 
 ## An organization's identity providers can be recorded

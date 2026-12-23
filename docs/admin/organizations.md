@@ -72,8 +72,10 @@ torngat project create system/tools
   there when the platform is down. The platform itself needs nothing in it.
 
 If the log of a controller or of a restore says "the platform's own organization cannot be used", what is stored of it is
-damaged. Nothing else is affected: the platform and every other organization work. A [backup](backup.md) from before the
-damage has it whole.
+damaged, or an earlier release deleted it while the cluster was being updated. The platform and every other organization
+go on working, but **listing organizations can fail for everyone**: a page that holds a damaged one is not shown. A
+[backup](backup.md) from before has it whole, but a restore puts back the whole cluster, not this alone. One that is
+deleted cannot be made again: make an organization under another name for your own machines.
 
 ## Delete
 

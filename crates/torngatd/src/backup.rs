@@ -1084,8 +1084,9 @@ pub(crate) async fn fill(
     }
     // A new history: nodes take this store's revisions, which are lower than theirs.
     torngat_controller::sync_history::replace_history(store).await?;
-    // The platform's own organization (#553), when the backup has none. A damaged one is logged and
-    // left, as any other organization's records are: it keeps no backup from being restored.
+    // The platform's own organization (#553), when the backup has none; active again when it was
+    // marked for deletion. A damaged one is logged and left, as any other organization's records
+    // are: it keeps no backup from being restored.
     torngat_apiserver::ensure_platform_organization(store).await?;
     torngat_controller::identity::enroll(store, name, kept.as_ref().unwrap_or(identity)).await?;
     // Its membership of the store: a new member, for that key, its member key pinned.
@@ -2349,8 +2350,8 @@ mod tests {
     }
 
     /// #553: a restore makes the platform's own organization when the backup has none, and keeps the
-    /// one it has with its uid. One that is damaged, or marked as being deleted, refuses nothing: the
-    /// backup is restored, that organization as it was in it.
+    /// one it has with its uid, active again when it was marked for deletion. One that is damaged
+    /// refuses nothing: the backup is restored, that organization as it was in it.
     #[tokio::test]
     async fn a_restore_keeps_or_makes_the_platform_organization_and_never_fails_for_it() {
         use torngat_api::tenancy::{State, StateKey};
@@ -2389,14 +2390,20 @@ mod tests {
         );
         assert_eq!(names, [record, state]);
         assert_eq!(restored(made.clone()).await, made);
-        let deleting = State::Deleting(OffsetDateTime::UNIX_EPOCH);
-        let deleting = StateKey {
-            uid: uuid::Uuid::now_v7(),
-            state: deleting,
+        let deleting = |uid| {
+            let state = State::Deleting(OffsetDateTime::UNIX_EPOCH);
+            StateKey { uid, state }.encode().unwrap()
         };
-        for damaged in [b"{}".to_vec(), deleting.encode().unwrap()] {
+        let with_state = |state| {
             let mut rows = made.clone();
-            rows[1].1 = damaged;
+            rows[1].1 = state;
+            rows
+        };
+        let record: serde_json::Value = serde_json::from_slice(&made[0].1).unwrap();
+        let uid = record["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+        assert_eq!(restored(with_state(deleting(uid))).await, made);
+        for damaged in [b"{}".to_vec(), deleting(uuid::Uuid::now_v7())] {
+            let rows = with_state(damaged);
             assert_eq!(restored(rows.clone()).await, rows);
         }
     }

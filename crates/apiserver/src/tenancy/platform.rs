@@ -11,10 +11,11 @@ use torngat_api::tenancy::{
     Organization, OrganizationSpec, OrganizationStatus, SYSTEM_ORGANIZATION, State as Life,
 };
 use torngat_api::{Name, Scope};
-use torngat_store::{Kv, StoreError, Transaction};
+use torngat_store::{Condition, Kv, StoreError, Transaction};
 use uuid::Uuid;
 
-use super::{path, read_state, record_key, state_key, write_of_new};
+use super::delete::state_as;
+use super::{changed, path, read_state, record_key, state_key, write_of_new};
 use crate::ApiError;
 use crate::crud::{Input, new_object};
 
@@ -27,14 +28,21 @@ pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 pub enum PlatformOrganization {
     Made,
     There,
-    /// What is stored under its name cannot be used, or says that it is being deleted or gone, which
-    /// nothing here writes: left as it is, and logged.
+    /// It was marked for deletion and is active again.
+    PutBack,
+    /// What is stored under its name cannot be used, or says that it is gone: left as it is, and
+    /// logged.
     Damaged,
 }
 
 /// Makes the platform's own organization where there is none: its record and its state key in one
 /// write, on the condition that neither is there. Safe to repeat, and from two replicas at once.
-/// `Err`: the store did not do it.
+/// `Err`: the store did not do it, or it changed meanwhile.
+///
+/// A controller of a release that does not refuse it can mark it for deletion. Whole, it is made
+/// active again, on the condition that its state key is still the one read: a delete that goes on
+/// from its mark then fails. One that ended has no way back: the name of a deleted organization is
+/// never given again.
 pub async fn ensure_platform_organization(kv: &impl Kv) -> Result<PlatformOrganization, ApiError> {
     let org = Name::new(SYSTEM_ORGANIZATION).map_err(|e| ApiError::Internal(e.to_string()))?;
     let of = Scope::Organization { org: org.clone() };
@@ -60,12 +68,29 @@ pub async fn ensure_platform_organization(kv: &impl Kv) -> Result<PlatformOrgani
     }
     // The state key first: the two are made together, so its record is there when it is.
     let (state, record) = (kv.get(&skey).await?, kv.get(&key).await?);
+    let revision = state.as_ref().map_or(0, |v| v.revision);
     let why = match (state.map(|v| read_state(&of, &v)), record) {
-        (Some(Ok(state)), _) if state.state != Life::Active => {
-            "its state key says that it is being deleted, or gone"
-        }
+        (Some(Ok(state)), _) if matches!(state.state, Life::Gone(_)) => "it is deleted",
         (Some(Ok(state)), Some(v)) => match serde_json::from_slice::<Organization>(&v.value) {
-            Ok(o) if o.metadata.uid == state.uid => return Ok(PlatformOrganization::There),
+            Ok(o) if o.metadata.uid == state.uid => {
+                if state.state == Life::Active {
+                    return Ok(PlatformOrganization::There);
+                }
+                let marked = vec![Condition::Revision {
+                    key: skey,
+                    revision,
+                }];
+                let active = vec![state_as(&of, state.uid, Life::Active)?];
+                return match kv.transact(Transaction::new(marked, active)).await {
+                    Ok(_) => {
+                        tracing::warn!(object = %path(&of), uid = %state.uid,
+                            "the platform's own organization was marked for deletion: active again");
+                        Ok(PlatformOrganization::PutBack)
+                    }
+                    Err(StoreError::ConditionFailed { .. }) => Err(changed(&of)),
+                    Err(e) => Err(e.into()),
+                };
+            }
             Ok(_) => "its state key is another object's",
             Err(_) => "its record does not decode",
         },
@@ -114,7 +139,7 @@ mod tests {
     use torngat_api::tenancy::StateKey;
     use torngat_store::{Precondition, Store};
 
-    use super::PlatformOrganization::{Damaged, Made, There};
+    use super::PlatformOrganization::{Damaged, Made, PutBack, There};
     use super::*;
 
     async fn store(dir: &TempDir) -> Store {
@@ -156,8 +181,8 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
-    /// One of the two missing, unreadable, another object's, being deleted or gone: nothing is
-    /// written, and nothing fails.
+    /// One of the two missing, unreadable, another object's, or gone; marked for deletion and not
+    /// whole: nothing is written, and nothing fails.
     #[tokio::test]
     async fn a_damaged_platform_organization_is_left_as_it_is() {
         let dir = TempDir::new().unwrap();
@@ -172,7 +197,17 @@ mod tests {
         let at = time::OffsetDateTime::now_utc();
         let says = |uid, state| Some(StateKey { uid, state }.encode().unwrap());
         for (what, state, record) in [
-            ("deleting", says(uid, Life::Deleting(at)), Some(&record)),
+            (
+                "deleting, another",
+                says(Uuid::now_v7(), Life::Deleting(at)),
+                Some(&record),
+            ),
+            (
+                "deleting, unreadable",
+                says(uid, Life::Deleting(at)),
+                Some(&b"{}".to_vec()),
+            ),
+            ("deleting, no record", says(uid, Life::Deleting(at)), None),
             ("gone", says(uid, Life::Gone(at)), None),
             ("another", says(Uuid::now_v7(), Life::Active), Some(&record)),
             ("unreadable", Some(b"{}".to_vec()), Some(&record)),
@@ -196,6 +231,40 @@ mod tests {
             assert_eq!(found, Damaged, "{what}");
             assert_eq!(store.export().await.unwrap(), before, "{what}");
         }
+        store.shutdown().await.unwrap();
+    }
+
+    /// Marked for deletion by a controller that does not refuse it: active again, as it was. The
+    /// delete that marked it goes on, and ends nothing.
+    #[tokio::test]
+    async fn a_platform_organization_marked_for_deletion_is_put_back() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir).await;
+        assert_eq!(ensure_platform_organization(&store).await.unwrap(), Made);
+        // Without the revisions, which each write moves.
+        let stored = async || {
+            let rows = store.export().await.unwrap().into_iter();
+            rows.map(|(k, v)| (k, v.value)).collect::<Vec<_>>()
+        };
+        let whole = stored().await;
+        let skey = state_key(&of()).unwrap();
+        let state = store.get(&skey).await.unwrap().unwrap();
+        let uid = read_state(&of(), &state).unwrap().uid;
+        let at = time::OffsetDateTime::now_utc();
+        let mark = StateKey {
+            uid,
+            state: Life::Deleting(at),
+        };
+        let mark = store.put(skey, mark.encode().unwrap(), Precondition::None);
+        let marked = mark.await.unwrap();
+        assert_eq!(ensure_platform_organization(&store).await.unwrap(), PutBack);
+        assert_eq!(stored().await, whole);
+        let st = crate::testing::state(&store, dir.path());
+        let ended = crate::tenancy::delete::end(&st, &of(), uid, marked).await;
+        let failed = matches!(ended, Ok(Err(StoreError::ConditionFailed { .. })));
+        assert!(failed, "the old delete ended it");
+        assert_eq!(stored().await, whole);
+        assert_eq!(ensure_platform_organization(&store).await.unwrap(), There);
         store.shutdown().await.unwrap();
     }
 

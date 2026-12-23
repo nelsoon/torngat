@@ -518,6 +518,34 @@ fn a_backup_carries_the_tenancy_keyspace() {
     assert_eq!(parsed(std::str::from_utf8(&again).unwrap()), before[0]);
 }
 
+/// The platform's own organization (#553): `init` itself makes it, before any program serves; and a
+/// controller that starts on a cluster without it, as one set up by an earlier release, makes it.
+#[test]
+fn init_and_a_start_without_it_make_the_platform_organization() {
+    const SYSTEM: &str = "/v1/orgs/system";
+    let keys = [
+        &["organizations", "system"][..],
+        &["state", "organizations", "system"],
+    ];
+    let keys = keys.map(|k| torngat_store::Key::new("tenancy", k.iter().copied()).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    ok(torngatd(&INIT_N1, &a, ""));
+    in_store(&a, Vec::new(), async |s| {
+        for key in keys {
+            assert!(s.get(&key).await.unwrap().is_some(), "{key:?}: not init's");
+            let none = torngat_store::Precondition::None;
+            s.delete(key, none).await.unwrap();
+        }
+    });
+    let r = run(&a);
+    let end = Instant::now() + Duration::from_secs(60);
+    while r.send(Some(&r.key), "GET", SYSTEM, "").0 != 200 {
+        assert!(Instant::now() < end, "never made");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// `restore --peer-address` writes the restored node's own `spec.peer_address` with its member
 /// record's: settings and record agree, so a later change of that node (its roles, with the spec
 /// read back as it is) is taken, not refused for an address it did not mean to change.

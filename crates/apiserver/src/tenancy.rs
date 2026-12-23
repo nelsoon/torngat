@@ -672,7 +672,8 @@ pub(crate) async fn create_organization_as(
     input: Input<OrganizationSpec>,
     request_id: Option<Uuid>,
 ) -> Result<Json<Organization>, ApiError> {
-    // Here and not in the route: whatever makes an organization comes through here (#553).
+    // Here and not in the route: whatever makes an organization comes through here (#553), but for
+    // the platform's own, whose name is reserved (`ensure_platform_organization`).
     validate_organization_name(&n)?;
     let of = Scope::Organization { org: n.clone() };
     let uid = Uuid::now_v7();
