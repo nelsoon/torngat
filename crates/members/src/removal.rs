@@ -7,14 +7,14 @@
 //! `{"version":2,"number":3,"requested":"<rfc3339>"}`, and once a force is asked also
 //! `"forced":"<rfc3339>"` (when the force was last asked), `"by"` (optional: the fingerprint of
 //! the administrator's key that asked it, `torngatk1-sha256:<64 lowercase hex>` as the API writes
-//! it, [`torngat_pki::admin::AdminFingerprint`], #141) and `"force_at"` (when it
-//! is due: the request's time plus its wait, at most [`FORCE_WAIT_MAX`] after `forced`); once the leader started it,
-//! `"force_started"` (not before `force_at`); and once ended, `"ended"` and `"how"` (`done`,
-//! `forced` or `cancelled`, together or neither). Refused, never read as something else: number
-//! 0; `forced` without `force_at` or the reverse; `by` empty, of another form, or without
-//! `forced`; `force_at` before `forced` or more than [`FORCE_WAIT_MAX`] after it;
-//! `force_started` without `force_at` or before it; an end `forced` without `force_started`; an
-//! end `done` with it; an end `cancelled` with any force.
+//! it, [`torngat_pki::admin::AdminFingerprint`], #141) and `"force_at"` (when it is due: the
+//! request's time plus its wait, at most [`FORCE_WAIT_MAX`] after `forced`); once the leader
+//! started it, `"force_started"` (not before `force_at`); and once ended, `"ended"` and `"how"`
+//! (`done`, `forced` or `cancelled`, together or neither). Refused, never read as something else:
+//! number 0; `forced` without `force_at` or the reverse; `by` empty, of another form, or without
+//! `forced`; `force_at` before `forced` or more than [`FORCE_WAIT_MAX`] after it; `force_started`
+//! without `force_at` or before it; an end `forced` without `force_started`; an end `done` with it;
+//! an end `cancelled` with any force.
 //!
 //! **Version 3** is the same with a `by` that is no key's but a person's ([`Author`], #557), and is
 //! written for those alone: a `by` of the other version's form is refused, and a record whose force
