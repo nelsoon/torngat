@@ -203,7 +203,7 @@ impl JsonSchema for UnknownParts {
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"type": "object", "properties": {UNKNOWN_PARTS: {
-            "description": "There, and `true`, when the report had a part that this release does \
+            "description": "There, and `true`, when the report had a part that the server does \
                 not know.",
         }}})
     }

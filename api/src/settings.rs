@@ -138,12 +138,14 @@ pub struct NodeStreams {
     pub streams: StreamsFrom,
 }
 
+/// Which controllers nodes get their work from.
+///
 /// Which controllers serve nodes their `Sync` stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StreamsFrom {
-    /// The leader only, as before 7d.
+    /// The leader only.
     #[default]
     Leader,
     /// Also a voting controller that does not lead, while it is current.
@@ -173,6 +175,9 @@ impl NodeStreams {
     }
 }
 
+/// Body of `GET` and `PUT /v1/platform/settings/nodestreams`: which controllers nodes get their
+/// work from.
+///
 /// Body of `GET` and `PUT /v1/platform/settings/nodestreams` (#144 7d): where nodes take their
 /// `Sync` stream. What is stored is [`NodeStreams`]; its format version is not part of this body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,8 +221,9 @@ pub struct NodeWrites {
     mode: Option<BudgetMode>,
 }
 
-/// What the node write budget does with a node that has no write left (#158). Read from a string
-/// only (`"count"`, `"enforce"`): the derive would also read `{"count":null}`.
+/// What the node write budget does with a node that has no write left (#158).
+///
+/// Read from a string only (`"count"`, `"enforce"`): the derive would also read `{"count":null}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -385,6 +391,9 @@ fn not_null<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     T::deserialize(d).map(Some)
 }
 
+/// Answer of `GET` and `PUT /v1/platform/settings/nodewrites`: the budget in effect, and which of
+/// its values are the default.
+///
 /// Answer of `GET` and `PUT /v1/platform/settings/nodewrites` (#158): the node write budget in
 /// effect, each value the stored one or the default, and `defaults`, the names of those that are
 /// the default (left out of the setting, so that they follow the release's).
@@ -416,9 +425,12 @@ impl NodeWritesSettings {
     }
 }
 
-/// Body of `PUT /v1/platform/settings/nodewrites` (#158): the setting to store, whole. A field
-/// left out is the default (and follows the release's); `null` is refused, as is `defaults` or
-/// the format version (the server's). Read from a JSON object only, each field once.
+/// Body of `PUT /v1/platform/settings/nodewrites`: the whole setting. A field left out is the
+/// default, and follows a later release's; `null` is refused.
+///
+/// Body of `PUT /v1/platform/settings/nodewrites` (#158): the setting to store, whole. A field left
+/// out is the default (and follows the release's); `null` is refused, as is `defaults` or the
+/// format version (the server's). Read from a JSON object only, each field once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
@@ -536,8 +548,10 @@ pub fn new_node_roles(roles: &BTreeSet<Role>) -> Result<(), String> {
     Ok(())
 }
 
-/// Body of `GET` and `PUT /v1/platform/settings/newnodes` (#167): the roles a new node receives
-/// at its join. What is stored is [`NewNodes`]; its format version is not part of this body.
+/// Body of `GET` and `PUT /v1/platform/settings/newnodes` (#167): the roles a new node receives at
+/// its join.
+///
+/// What is stored is [`NewNodes`]; its format version is not part of this body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

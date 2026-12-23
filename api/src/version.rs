@@ -19,8 +19,9 @@ pub const LONG: &str = concat!(
     ")"
 );
 
-/// Body of `GET /v1/version`. Unknown fields are accepted: a client must read the answer of a
-/// newer server.
+/// Body of `GET /v1/version`.
+///
+/// Unknown fields are accepted: a client must read the answer of a newer server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VersionInfo {

@@ -6,6 +6,8 @@ use uuid::Uuid;
 
 use crate::Scope;
 
+/// A change that goes on after its request was answered: read it again until it is done.
+///
 /// Returned by mutating calls that do not complete synchronously. Clients poll or watch it.
 ///
 /// Made by [`Operation::in_project`] or [`Operation::of_platform`] and ended by
@@ -30,6 +32,9 @@ pub struct Operation {
     /// What an operation that is not done waits for, if it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Server-set. The uid of the project the operation was made for: the name in `target` can pass
+    /// to another project once that one is deleted. Absent when it was not recorded.
+    ///
     /// Server-set. The uid of the project the operation was made for: `target` names the project,
     /// and a name can pass to another project once the first is deleted. Absent when the operation
     /// was recorded without one.

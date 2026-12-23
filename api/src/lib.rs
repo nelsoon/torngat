@@ -13,9 +13,8 @@
 
 pub mod admin;
 pub mod compute;
-pub mod constraints;
-pub mod custom_limit;
-pub mod deny;
+#[cfg(feature = "schema")]
+pub mod describe;
 pub mod error;
 pub mod freeze;
 pub mod guest;

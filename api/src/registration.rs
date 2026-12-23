@@ -125,7 +125,9 @@ impl NodeRegistration {
 
 /// Body of `POST /v1/platform/nodeRegistrations?node_registration_id=<name>`. `roles` is required
 /// (empty: the node gets no role, whatever the automatic setup says). `ek_sha256`, `serial` and
-/// `bmc_address` are refused when set: not in this release (#415).
+/// `bmc_address` are refused when set.
+///
+/// They are not in this release (#415).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

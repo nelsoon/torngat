@@ -26,6 +26,8 @@ pub const CONSISTENCY: &str = "consistency";
 /// The name of the query parameter that asks for a state at least as new as a revision token.
 pub const MIN_REVISION: &str = "min_revision";
 
+/// How a read is served.
+///
 /// What a client may ask of a read with [`CONSISTENCY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

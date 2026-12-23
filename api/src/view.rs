@@ -324,6 +324,8 @@ impl<S, St, V: From<St>> From<Object<S, St>> for View<S, V> {
     }
 }
 
+/// An object's metadata. The server sets all of it but the labels.
+///
 /// [`ObjectMeta`] without the cell, which is how the platform is divided.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
