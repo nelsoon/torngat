@@ -29,9 +29,8 @@ pub enum Author {
 }
 
 /// A person, by what the log calls them and the uid of their identity provider, which tells two
-/// of one label apart.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// of one label apart. Made by [`Author::person`] alone, which checks both.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Person {
     label: String,
     provider_uid: Uuid,
@@ -85,18 +84,23 @@ impl fmt::Display for Author {
 /// The stored form of an [`Author`]: which of the two a record's version allows is the record's to
 /// check.
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub(crate) enum Stored {
     /// `torngatk1-sha256:<64 lowercase hex>`.
     Key(String),
-    Person(Person),
+    /// Read from an object only, never from its two values in a list: a variant with its fields
+    /// here, not a type of its own.
+    Person { label: String, provider_uid: Uuid },
 }
 
 impl From<&Author> for Stored {
     fn from(by: &Author) -> Self {
         match by {
             Author::Key(key) => Self::Key(key.to_string()),
-            Author::Person(p) => Self::Person(p.clone()),
+            Author::Person(p) => Self::Person {
+                label: p.label.clone(),
+                provider_uid: p.provider_uid,
+            },
         }
     }
 }
@@ -108,7 +112,10 @@ impl TryFrom<Stored> for Author {
             Stored::Key(key) => AdminFingerprint::parse(&key)
                 .map(Self::Key)
                 .map_err(|_| FormatError),
-            Stored::Person(p) => Self::person(p.label, p.provider_uid),
+            Stored::Person {
+                label,
+                provider_uid,
+            } => Self::person(label, provider_uid),
         }
     }
 }

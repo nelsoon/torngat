@@ -888,7 +888,8 @@ Until then:
 
 Once a removal is over, `torngat node removals --ended` (or `torngat member list --removed`) shows how it ended
 (`reported`: the node said so; `never joined`; `restore`: a restore ended it; `forced` or `forgotten`: an
-administrator ended the wait, with the fingerprint of the key that did) and when.
+administrator ended the wait, with the fingerprint of the key that did, or, for a person, what they are called and
+the uid of their identity provider) and when.
 
 A node that reports no membership at all runs an earlier release, or could not read its `node.json` (its log says
 so): update it. A node that reports holding nothing has not reported that membership cleared: it does not end the

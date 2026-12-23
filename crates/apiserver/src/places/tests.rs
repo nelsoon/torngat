@@ -327,6 +327,20 @@ fn people_never_take_the_last_places_of_the_platform() {
     assert!(matches!(take(&bob), Err(ApiError::ApiBusy)));
 }
 
+/// Nor would a service account of the platform, once there are any (#558): the last places are the
+/// administrator keys' alone.
+#[test]
+fn a_service_account_never_takes_the_last_places_of_the_platform() {
+    let p = Places::default();
+    let take = |n| p.take_as(Listener::Network, &crate::testing::service_account(n), true);
+    let _held: Vec<_> = (1..).map_while(|n| take(n).ok()).collect();
+    assert_eq!(free(&p), (32, 0, 16, 272));
+    assert_eq!(
+        p.take(Listener::Network, &key(1)).unwrap().part,
+        Part::Platform
+    );
+}
+
 /// The refusals kept by name are bounded, whoever is refused; the counts have all.
 #[test]
 fn the_refusals_named_are_bounded() {

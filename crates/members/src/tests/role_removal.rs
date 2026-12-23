@@ -933,6 +933,8 @@ fn what_a_person_asked_known_answers() {
         named(person, "7"),
         more,
         r#"{"label":"user:a"}"#.to_owned(),
+        // The two values without their names.
+        format!(r#"["user:a","{uid}"]"#),
         "null".to_owned(),
     ];
     let texts = |removal_version, mark_version, by: &str| {

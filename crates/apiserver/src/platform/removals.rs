@@ -268,8 +268,9 @@ async fn force_compute(
 /// compare-and-swap of the removal record; the removal is a normal one again, and the role can be
 /// given back. Refused for a node that does not exist (`404`), a removal that is not that one or
 /// not open, one with no force, and one whose force has started. Logged at info with who
-/// asked, by label, and the fingerprint of an administrator key (the record keeps no trace of it).
-/// The answer is the removal as now written.
+/// asked, by label, and the fingerprint of an administrator key: the record keeps no trace of it, so
+/// a service account may withdraw a force, unlike the acts whose author a record names. The answer
+/// is the removal as now written.
 async fn withdraw_force(
     st: &AppState,
     node: &str,
@@ -677,10 +678,8 @@ mod tests {
         assert_ne!(one, two);
     }
 
-    /// An operator who signed in forces a removal of `compute` and withdraws it: the record and
-    /// the answer name them. To forget a member stays an administrator key's.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_force_names_the_person_who_asked() {
+    /// A store that holds node `n1`, without a role.
+    async fn with_node() -> (tempfile::TempDir, torngat_store::Store, AppState, Name) {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
         let st = crate::testing::state(&store, dir.path());
@@ -695,6 +694,56 @@ mod tests {
             .put(node_key(&n).unwrap(), node, absent)
             .await
             .unwrap();
+        (dir, store, st, n)
+    }
+
+    /// An operator who signed in ends the wait for a member role: the cleared mark, version 2, and
+    /// the answer name them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_force_of_a_member_role_names_the_person_who_asked() {
+        use torngat_api::node::MemberState::{Adding, Removed, Removing};
+        let (_dir, store, st, n) = with_node().await;
+        let now = OffsetDateTime::now_utc();
+        let member = |node, kind| torngat_members::NewMember {
+            node,
+            kind,
+            address: Some("10.0.0.9:7445".parse().unwrap()),
+            spki_sha256: "ab".repeat(32),
+        };
+        let first = member(Name::new("c1").unwrap(), MemberKind::Controller);
+        torngat_members::init_first(&store, first, now)
+            .await
+            .unwrap();
+        let new = member(n, MemberKind::NonVoting);
+        let id = torngat_members::create(&store, &new, now).await.unwrap();
+        for (from, to) in [(Adding, Removing), (Removing, Removed)] {
+            torngat_members::set_state(&store, id, &[from], to, now)
+                .await
+                .unwrap();
+        }
+
+        let ann = operator(7, "ann");
+        let by = crate::auth::proof::of(&st, ann.clone());
+        let force = sent(json!({"role": "standby-controller", "member": id}));
+        let Json(shown) = force_remove_role(&st, "n1", by, force).await.unwrap();
+        assert_eq!(shown.by, Some(ann.author()));
+        let key = torngat_members::cleared::mark_key(id).unwrap();
+        let stored = store.get(&key).await.unwrap().unwrap().value;
+        let value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(
+            (&value["version"], &value["how"]),
+            (&json!(2), &json!("forced"))
+        );
+        let mark = torngat_members::cleared::decode_mark(&stored).unwrap();
+        assert_eq!(mark.by, Some(asked(&ann).unwrap().1));
+        store.shutdown().await.unwrap();
+    }
+
+    /// An operator who signed in forces a removal of `compute` and withdraws it: the record and
+    /// the answer name them. To forget a member stays an administrator key's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_force_names_the_person_who_asked() {
+        let (_dir, store, st, n) = with_node().await;
         let requested = OffsetDateTime::now_utc();
         removal::change(&store, &n, Role::Compute, |_| {
             Some(Removal::open(1, requested))

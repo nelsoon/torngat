@@ -38,8 +38,7 @@ pub const MAX_REQUESTS: u32 = 320;
 pub const LOOPBACK_RESERVE: u32 = 32;
 /// Those of [`MAX_REQUESTS`] that only a caller that runs the platform can take.
 pub const PLATFORM_RESERVE: u32 = 32;
-/// Those of [`PLATFORM_RESERVE`] that no person takes, however many sign in: for the administrator
-/// keys.
+/// Those of [`PLATFORM_RESERVE`] that only administrator keys take, however many people sign in.
 pub const KEY_RESERVE: u32 = 16;
 /// Requests of one principal served at once, from the network.
 pub const MAX_PER_PRINCIPAL: u32 = 128;
@@ -211,8 +210,8 @@ struct Summary {
     most_refused: Vec<(String, Caller, u64)>,
 }
 
-/// Whether `principal` runs the platform, and so may take the places of [`PLATFORM_RESERVE`] (a
-/// person not the last [`KEY_RESERVE`]).
+/// Whether `principal` runs the platform, and so may take the places of [`PLATFORM_RESERVE`]
+/// (the last [`KEY_RESERVE`] of them as an administrator key only).
 fn runs_the_platform(principal: &Principal) -> bool {
     match principal {
         Principal::AdminKey { .. } => true,
@@ -258,7 +257,7 @@ impl Places {
     /// [`Places::take`], for a caller that runs the platform or not. In one step under the lock:
     /// the principal's own bound first (from the network only), then the first part with a free
     /// place, the shared one before the reserve of the platform's callers, whose last places
-    /// ([`KEY_RESERVE`]) no person takes.
+    /// ([`KEY_RESERVE`]) only an administrator key takes.
     fn take_as(
         &self,
         from: Listener,
@@ -278,8 +277,8 @@ impl Places {
             return Err(ApiError::PrincipalInFlight);
         }
         let kept = match principal {
-            Principal::User(_) => bounds.key_reserve,
-            Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => 0,
+            Principal::AdminKey { .. } => 0,
+            Principal::User(_) | Principal::ServiceAccount { .. } => bounds.key_reserve,
         };
         let mut parts = [
             (Part::Loopback, from == Listener::Loopback),
