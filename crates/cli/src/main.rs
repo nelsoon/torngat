@@ -6,11 +6,14 @@ mod common;
 mod compute;
 mod http;
 mod input;
+mod issuer;
 mod members;
 mod network;
 mod nodes;
 mod output;
 mod placement;
+mod provider;
+mod session;
 mod settings;
 mod storage;
 mod tenancy;
@@ -52,6 +55,7 @@ use nodes::{
 };
 use output::FileArg;
 use placement::PlacementCmd;
+use provider::ProviderCmd;
 use settings::{
     BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
     change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
@@ -91,6 +95,16 @@ struct Cli {
     /// ~/.config/torngat/admin.pem
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
+    /// The session to act with, by its name: a person's sign-in, in place of the administrator's
+    /// key. An option goes before a variable, of --key-file and this; both as options, or both as
+    /// variables, are refused. Default: the key file if there is one, else the one session there is
+    #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
+    session: Option<torngat_api::Name>,
+    /// Whether --key-file and --session were given as options, not by their variables.
+    #[arg(skip)]
+    key_option: bool,
+    #[arg(skip)]
+    session_option: bool,
     /// Project for volumes, instances, images and networks of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
     project: Option<String>,
@@ -125,6 +139,9 @@ enum Command {
     /// Projects of an organization
     #[command(subcommand)]
     Project(ProjectCmd),
+    /// Identity providers of an organization, for signing in
+    #[command(subcommand)]
+    Provider(ProviderCmd),
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
@@ -193,6 +210,15 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Who the API takes you for: with a session, the person, their groups and until when
+    Whoami {
+        /// The organization to ask in (default: the session's)
+        #[arg(long, value_parser = common::parse_name)]
+        organization: Option<torngat_api::Name>,
+    },
+    /// Remove a session from this machine (--session, or the one there is). The identity provider
+    /// is not told
+    Logout,
     /// The version of this client and of the server
     Version,
     /// A raw API call: prints the answer, if it is text (`torngat backup save` saves a backup)
@@ -211,7 +237,7 @@ enum Command {
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
     let server = async {
-        let c = Client::new(&cli.api, &key_file(cli)?, &ca_file(cli))?;
+        let c = client(cli)?;
         let body = c.request("GET", "/v1/version", None).await?;
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
@@ -232,6 +258,25 @@ async fn version(cli: &Cli) {
         rows.push(vec!["server".into(), s.version.clone(), s.name.clone()]);
     }
     print(&output::table(&["", "VERSION", "NAME"], &rows));
+}
+
+/// `args` as a command, and which of its ways to act were options.
+fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
+    let mut command = <Cli as clap::CommandFactory>::command();
+    let matches = command.try_get_matches_from_mut(args)?;
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches);
+    let mut cli = cli.map_err(|e| e.format(&mut command))?;
+    let option = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    (cli.key_option, cli.session_option) = (option("key_file"), option("session"));
+    Ok(cli)
+}
+
+/// The API's client: with the session chosen, else with the administrator's key.
+fn client(cli: &Cli) -> Result<Client, String> {
+    match session::chosen(cli)? {
+        Some(session) => Client::signed_in(&cli.api, session, &ca_file(cli)),
+        None => Client::new(&cli.api, &key_file(cli)?, &ca_file(cli)),
+    }
 }
 
 async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(), String> {
@@ -261,14 +306,16 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
             };
             return trust(&cli.api, ca_fingerprint, &out, *force).await;
         }
+        Command::Logout => return session::logout(cli).await,
         _ => {}
     }
-    let client = Client::new(&cli.api, &key_file(cli)?, &ca_file(cli))?;
+    let client = client(cli)?;
     let c = &client;
     let project = cli.project.as_deref();
     match &cli.command {
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
+        Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
         Command::Member(MemberCmd::List { removed: true }) => {
             show_removals(c, cli, None, true, |r| {
@@ -534,7 +581,9 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
             Ok(())
         }
         Command::Backup(BackupCmd::Save { file }) => backup::save(c, file).await,
+        Command::Whoami { organization } => session::whoami(c, organization.as_ref()).await,
         Command::Version
+        | Command::Logout
         | Command::Trust { .. }
         | Command::AdminKey(
             AdminKeyCmd::New { .. } | AdminKeyCmd::Fingerprint | AdminKeyCmd::Replace { .. },
@@ -575,7 +624,7 @@ async fn main() -> ExitCode {
         eprintln!("error: {ARMOUR_REFUSED}");
         return ExitCode::from(2);
     }
-    let cli = Cli::try_parse().unwrap_or_else(|e| without_input(e).exit());
+    let cli = parse_args(std::env::args_os()).unwrap_or_else(|e| without_input(e).exit());
     // `torngat api`'s body is read first: one that holds a private key is refused before
     // anything else, as a usage error.
     let data = match &cli.command {

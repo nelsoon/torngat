@@ -34,6 +34,7 @@ pub mod storage;
 pub mod tenancy;
 pub mod version;
 pub mod view;
+pub mod whoami;
 
 pub use meta::{Etag, Object, ObjectMeta};
 

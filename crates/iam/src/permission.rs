@@ -24,6 +24,14 @@ macro_rules! catalogue {
                     $(Self::$variant => $name,)*
                 }
             }
+
+            /// The permission of this name, if there is one.
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
         }
     };
 }
