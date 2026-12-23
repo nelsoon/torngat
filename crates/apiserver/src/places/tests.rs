@@ -400,7 +400,7 @@ impl std::io::Write for Logs {
 }
 
 /// What this thread logs until the guard is dropped: the lines with `text`.
-fn logged(text: &'static str) -> (impl Sized, impl Fn() -> Vec<String>) {
+pub(crate) fn logged(text: &'static str) -> (impl Sized, impl Fn() -> Vec<String>) {
     let logs = Logs::default();
     let writer = logs.clone();
     let all = tracing_subscriber::fmt()

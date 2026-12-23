@@ -5,15 +5,13 @@ use torngat_oidc::testing::{Answer as Sends, DISCOVERY, Double};
 use torngat_oidc::{ProviderKeys, Record, Unverified};
 use torngat_store::Operation;
 
-use super::custom::{READS as ROLE_READS, give_own};
-use super::custom_routes::{NEW_OPS, OPS, OPS_KEY, ROLES};
-use super::grants::ACME;
-use super::rules::{denied_by, rule_key};
+mod exchange;
+
 use super::*;
 use crate::Listener;
 use crate::auth::{Limited, RefusalLimit, Source};
 use crate::handlers::now;
-use crate::tokens::{MAX_KEPT, READS, SignIn, Token, checks, take_token, verified};
+use crate::tokens::{Checked, MAX_KEPT, READS, SignIn, Token, take_token};
 
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
@@ -905,7 +903,7 @@ async fn a_person_s_owner_is_whose_providers_were_read() {
         uid: uid(&s.e.store, &org()).await,
     };
     for again in [false, true] {
-        let (person, record) = presented.check(&s.e.st.seam, again).await.unwrap();
+        let Checked { person, record, .. } = presented.check(&s.e.st.seam, again).await.unwrap();
         assert_eq!(person.owner, owner);
         assert_eq!(person.provider_uid, IDP);
         assert_eq!(record.key, at(IDP_KEY));
@@ -1283,7 +1281,8 @@ async fn the_last_list_lets_on_and_refuses_nobody() {
 }
 
 /// Somebody who signed in and was granted nothing: `403` on every route of an organization and of
-/// what is in it, and `whoami` alone answers them.
+/// what is in it, and `whoami` alone answers them, but for the exchange, which makes
+/// them a session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
     let s = SignedIn::new().await;
@@ -1297,10 +1296,10 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
         let uri = named.replace(['{', '}'], "");
         let method = format!("{:?}", route.verb).to_uppercase();
         let (status, _, v) = s.send(request(&method, &uri, &ann, json!({}))).await;
-        let want = match (route.access, route.path.ends_with("/{role}")) {
-            // The organization has no role `role`.
-            (crate::routes::Access::SignedIn { .. }, true) => 404,
-            (crate::routes::Access::SignedIn { .. }, false) => 200,
+        let want = match route.access {
+            crate::routes::Access::SignedIn { .. } => 200,
+            // It asks for no role, and this body asks for nothing.
+            crate::routes::Access::Exchange => 400,
             _ => 403,
         };
         assert_eq!(status, want, "{method} {uri}: {v}");

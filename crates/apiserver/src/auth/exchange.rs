@@ -1,0 +1,490 @@
+//! The exchange (`POST /v1/orgs/{org}/sessions`, #558): the token of an organization's identity
+//! provider, which the gate checked as a person's ([`crate::tokens`]), for a session of Torngat's own
+//! ([`torngat_iam::StoredSession`]).
+//!
+//! It asks no permission, so what it writes is not proved by an [`super::Authorized`] but by its own
+//! conditions, in one transaction: the provider's record and the organization's state are as they
+//! were when the token was checked and the counts were judged, and so is the count of the
+//! organization's sessions. When one of them changed, all is judged again from the token on,
+//! [`TRIES`] times at most.
+//!
+//! The count is exact because whoever adds or removes a session writes it in the same transaction,
+//! on the condition that it is as it was read. While it is missing (a new organization, a restore)
+//! or damaged, nobody does either, so the sessions can be counted page by page.
+//!
+//! A session that ended is removed by a later exchange: of the same person all of them, of others
+//! those found in one of 256 parts of the organization's sessions, taken at random. Nothing runs in
+//! the background.
+//!
+//! At most [`AT_ONCE_IN_ORGANIZATION`] exchanges are made at once in one organization and
+//! [`AT_ONCE`] in the program, apart from the places of the decisions' reads. Both are taken after the
+//! token's signature held and the body was read: a stranger, or a slow body, takes none.
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::Extension;
+use axum::http::header::CACHE_CONTROL;
+use time::OffsetDateTime;
+use torngat_api::Name;
+use torngat_api::session::{CreateSessionRequest, CreateSessionResponse, SessionInfo};
+use torngat_iam::{
+    NewSessionError, Owner, Person, PersonOwner, SessionCount, SignIn, StoredSession,
+    session_count_path, session_path,
+};
+use torngat_oidc::Refusal;
+use torngat_pki::{Holder, SessionId, SessionToken};
+use torngat_store::{
+    Condition, Key, Operation, Prefix, ReadSet, Rows, StoreError, Transaction, Versioned,
+};
+use zeroize::Zeroize;
+
+use super::proof::Again;
+use super::*;
+use crate::answer::{Answer, Answered, Show};
+use crate::crud::retry_wait;
+use crate::handlers::{body, now, store_key};
+use crate::load::LOAD_WITHIN;
+use crate::tenancy::{Body, read_state, state_key};
+
+/// Exchanges at once in one organization. They end one after another on its count in any case: a few
+/// keep the tries few. Chosen, not measured, as [`AT_ONCE`] is.
+pub const AT_ONCE_IN_ORGANIZATION: usize = 4;
+/// Exchanges at once in one program.
+pub const AT_ONCE: usize = 32;
+/// Sessions of one person in an organization: one more ends the oldest.
+pub const MAX_SESSIONS_PER_PERSON: usize = 8;
+/// Sessions of an organization, those that ended and are not yet removed too.
+pub const MAX_SESSIONS: u32 = 4096;
+/// Of those, the last ones, which only people with a role on the organization itself get: a provider
+/// that vouches for strangers does not keep out who can stop it.
+pub const KEPT_FOR_ROLES: u32 = 256;
+/// Rows of other people read to find sessions that ended, and how many of those are removed: with a
+/// person's own, one transaction holds them ([`torngat_store::MAX_OPERATIONS`]).
+const LOOKED_AT: usize = 32;
+const REMOVED: usize = 5;
+/// Rows of a page while an organization's sessions are counted.
+const PAGE: usize = 100;
+/// How often one exchange is tried while what it rests on changes.
+const TRIES: usize = 5;
+
+/// The exchanges being made, by organization, shared by its clones.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Exchanges(Arc<Mutex<HashMap<Name, usize>>>);
+
+/// The place of one exchange, given back when dropped.
+#[derive(Debug)]
+pub(crate) struct Taken {
+    of: Exchanges,
+    org: Name,
+}
+
+impl Exchanges {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Name, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Only for a person whose token held: so `org` is an organization that is there.
+    pub(crate) fn take(&self, org: &Name) -> Result<Taken, ApiError> {
+        let mut made = self.lock();
+        let here = made.get(org).copied().unwrap_or(0);
+        if here >= AT_ONCE_IN_ORGANIZATION || made.values().sum::<usize>() >= AT_ONCE {
+            return Err(ApiError::SignInBusy);
+        }
+        made.insert(org.clone(), here + 1);
+        Ok(Taken {
+            of: self.clone(),
+            org: org.clone(),
+        })
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut made = self.of.lock();
+        if let Some(here) = made.get_mut(&self.org) {
+            *here -= 1;
+            if *here == 0 {
+                made.remove(&self.org);
+            }
+        }
+    }
+}
+
+/// A person let in by the token of their provider, to be given a session.
+#[derive(Debug, Clone)]
+pub(crate) struct Exchange {
+    gate: Gate,
+    caller: Caller,
+    again: Again,
+    /// Where the request came from, for the log.
+    source: Option<Source>,
+}
+
+/// What the checks of one moment gave.
+struct SignedInNow<'a> {
+    person: &'a Person,
+    org: &'a Name,
+    uid: uuid::Uuid,
+    record: &'a Stamp,
+    vouched: Vouched,
+}
+
+impl<'a> SignedInNow<'a> {
+    fn of(caller: &'a Caller) -> Result<Self, ApiError> {
+        match (&caller.principal, &caller.checked, caller.vouched) {
+            (Principal::User(person), Some(record), Some(vouched)) => match &person.owner {
+                PersonOwner::Organization { name, uid } => Ok(Self {
+                    person,
+                    org: name,
+                    uid: *uid,
+                    record,
+                    vouched,
+                }),
+                PersonOwner::Platform => Err(ApiError::Unauthenticated),
+            },
+            _ => Err(ApiError::Unauthenticated),
+        }
+    }
+}
+
+/// What one try read, in one view of the store.
+struct Found {
+    state: Option<Versioned>,
+    /// The revision of the provider's record.
+    record: Option<u64>,
+    count: Option<Versioned>,
+    /// The person's sessions.
+    own: Rows,
+}
+
+impl Exchange {
+    /// Of a `caller` whose token held. An administrator's key is refused with what to do instead.
+    pub(super) fn new(
+        gate: &Gate,
+        caller: Caller,
+        again: Again,
+        source: Option<Source>,
+    ) -> Result<Self, ApiError> {
+        if matches!(caller.principal, Principal::AdminKey { .. }) {
+            return Err(ApiError::FailedPrecondition(
+                "an administrator key needs no session: make each request with the key itself"
+                    .into(),
+            ));
+        }
+        SignedInNow::of(&caller)?;
+        Ok(Self {
+            gate: gate.clone(),
+            caller,
+            again,
+            source,
+        })
+    }
+
+    /// A session for the person, and what its holder is told.
+    async fn make(&self, client: Name) -> Result<CreateSessionResponse, ApiError> {
+        let tokens = self.gate.tokens.as_ref();
+        let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
+        let _place = tokens
+            .exchanges()
+            .take(SignedInNow::of(&self.caller)?.org)?;
+        let mut caller = self.caller.clone();
+        for tried in 0..TRIES {
+            if tried > 0 {
+                retry_wait(tried).await;
+            }
+            if let Some((token, session)) = self.once(&mut caller, &client).await? {
+                return self.answer(caller.principal, token, &session);
+            }
+        }
+        Err(ApiError::SignInBusy)
+    }
+
+    /// One try. `None`: something it rests on changed, or the sessions had to be counted; `caller` is
+    /// then who the token names now.
+    async fn once(
+        &self,
+        caller: &mut Caller,
+        client: &Name,
+    ) -> Result<Option<(SessionToken, StoredSession)>, ApiError> {
+        let by = SignedInNow::of(caller)?;
+        let holder = Holder::person(by.person.provider_uid, by.person.subject.as_str());
+        let (part, rest) = holder.parts();
+        let own = sessions_under(by.org, &[part, rest])?;
+        let found = self.read(&by, own.clone()).await?;
+        let here = (found.state.as_ref()).is_some_and(|v| is_here(&by, v));
+        if !here || found.record != by.record.revision {
+            // Who the token names, by the records as they are: refused when it is nobody now.
+            *caller = self.again.check().await?;
+            return Ok(None);
+        }
+        let count = found.count.as_ref();
+        let count = count.and_then(|v| SessionCount::decode(&v.value).ok());
+        let Some(SessionCount(count)) = count else {
+            self.count_again(&by, &found).await?;
+            return Ok(None);
+        };
+
+        let now = now();
+        let from = SignIn {
+            person: by.person,
+            token_iat: by.vouched.issued,
+            provider_generation: by.vouched.generation,
+        };
+        let made = StoredSession::make(&from, client.clone(), now);
+        let (token, session) = made.map_err(|e| match e {
+            // Within the minute that a token is accepted for after its end.
+            NewSessionError::Ended => ApiError::TokenRefused(Refusal::TokenExpired),
+            e => ApiError::Internal(e.to_string()),
+        })?;
+        let id = token.id();
+
+        let mut removed = no_longer_kept(&by, found.own, now);
+        // Read after the count: a session removed since is not in it or moved the count, and the
+        // write then fails. The part is one in 256, by what is random in the new session's name.
+        let part = sessions_under(by.org, &[&id.id()[..2]])?;
+        let others = self.gate.state.seam.list(&part, None, LOOKED_AT).await;
+        let others = others.map_err(|e| unread(by.org, e))?.into_iter();
+        let ended = others
+            .filter(|(key, v)| !key.has_prefix(&own) && is_over(&by, key, v, now))
+            .map(|(key, _)| key);
+        removed.extend(ended.take(REMOVED));
+
+        let Some(kept) = count.checked_sub(removed.len() as u32) else {
+            // It says fewer than there are.
+            self.count_again(&by, &found).await?;
+            return Ok(None);
+        };
+        if kept >= MAX_SESSIONS {
+            return Err(ApiError::SessionsFull);
+        }
+        if kept >= MAX_SESSIONS - KEPT_FOR_ROLES && !self.has_a_role(caller, &by, &found).await? {
+            return Ok(None);
+        }
+
+        let (keyspace, path) = session_path(by.org, id);
+        let key = store_key(keyspace, &path)?;
+        let value = session.encode()?;
+        let value = value.ok_or_else(|| ApiError::Internal("a session is too long".into()))?;
+        let mut operations = vec![
+            Operation::Put {
+                key: key.clone(),
+                value,
+            },
+            count_as(by.org, SessionCount(kept + 1))?,
+        ];
+        operations.extend(removed.into_iter().map(|key| Operation::Delete { key }));
+        let mut conditions = vec![Condition::Absent { key }];
+        conditions.extend(as_read(&by, &found)?);
+        conditions.push(at(by.record.key.clone(), found.record));
+        let txn = Transaction::new(conditions, operations);
+        match self.gate.state.seam.transact(txn).await {
+            Ok(_) => Ok(Some((token, session))),
+            Err(StoreError::ConditionFailed { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn read(&self, by: &SignedInNow<'_>, own: Prefix) -> Result<Found, ApiError> {
+        let of = organization(by.org);
+        let keys = vec![state_key(&of)?, by.record.key.clone(), count_key(by.org)?];
+        let set = ReadSet::new(keys, vec![own])?;
+        let until = tokio::time::Instant::now() + LOAD_WITHIN;
+        let read = self.gate.state.seam.read_set(set, until).await;
+        let read = read.map_err(|e| unread(by.org, e))?;
+        let mut values = read.keys.into_iter();
+        let mut next = || values.next().flatten();
+        Ok(Found {
+            state: next(),
+            record: next().map(|v| v.revision),
+            count: next(),
+            own: read.prefixes.into_iter().next().unwrap_or_default(),
+        })
+    }
+
+    /// Whether the person has a role on the organization itself: one that reads it, as every
+    /// predefined one does. `false`: the organization changed since `found`. Refused, as full, when
+    /// they have none.
+    async fn has_a_role(
+        &self,
+        caller: &Caller,
+        by: &SignedInNow<'_>,
+        found: &Found,
+    ) -> Result<bool, ApiError> {
+        let (state, evaluator) = (&self.gate.state, &self.gate.evaluator);
+        let on = On::Node(organization(by.org));
+        let reads = Permission::TenancyOrganizationsGet;
+        match decide(state, evaluator, caller, reads, &on, true).await {
+            Ok(Some(decided)) => {
+                let now = decided.nodes.first().and_then(|n| n.stamp.revision);
+                Ok(now == found.state.as_ref().map(|v| v.revision))
+            }
+            Ok(None) => Ok(false),
+            Err(ApiError::PermissionDenied { .. }) => Err(ApiError::SessionsFull),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Makes the count from the sessions there are, while the one that `found` holds cannot be used.
+    /// When something changed meanwhile, nothing is written.
+    async fn count_again(&self, by: &SignedInNow<'_>, found: &Found) -> Result<(), ApiError> {
+        if found.count.is_some() {
+            tracing::warn!(org = %by.org, "the count of an organization's sessions is damaged: \
+                they are counted again");
+        }
+        let all = sessions_under(by.org, &[])?;
+        let (mut sessions, mut after) = (0, None);
+        loop {
+            let read = self.gate.state.seam.list(&all, after.as_ref(), PAGE);
+            let page = read.await;
+            let page = page.map_err(|e| unread(by.org, e))?;
+            sessions += page.len() as u32;
+            match page.into_iter().next_back() {
+                Some((last, _)) => after = Some(last),
+                None => break,
+            }
+        }
+        let made = vec![count_as(by.org, SessionCount(sessions))?];
+        let txn = Transaction::new(as_read(by, found)?, made);
+        match self.gate.state.seam.transact(txn).await {
+            Ok(_) | Err(StoreError::ConditionFailed { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn answer(
+        &self,
+        by: Principal,
+        token: SessionToken,
+        session: &StoredSession,
+    ) -> Result<CreateSessionResponse, ApiError> {
+        let (id, client) = (token.id().id(), session.client());
+        let (person, source) = (by.name(), self.source);
+        tracing::info!(%person, session = id, %client, ?source, "signed in: a session was made");
+        let expire_time = session.expire_time();
+        let left = (expire_time - now()).whole_seconds();
+        Ok(CreateSessionResponse {
+            token: std::mem::take(&mut *token.encode()),
+            session: SessionInfo {
+                id: id.to_owned(),
+                create_time: session.create_time(),
+                expire_time,
+                expires_in: left.try_into().unwrap_or(0),
+                client: client.clone(),
+            },
+            who: tokens::who(by),
+        })
+    }
+}
+
+fn organization(org: &Name) -> Scope {
+    Scope::Organization { org: org.clone() }
+}
+
+/// Whether the state key `v` says that the organization that vouched is there, and no other.
+fn is_here(by: &SignedInNow<'_>, v: &Versioned) -> bool {
+    let state = read_state(&organization(by.org), v);
+    state.is_ok_and(|s| s.uid == by.uid && !matches!(s.state, Life::Gone(_)))
+}
+
+/// The sessions of `org` whose holder begins with `below`: all, one part in 256, one person's.
+fn sessions_under(org: &Name, below: &[&str]) -> Result<Prefix, ApiError> {
+    let path = [&["orgs", org.as_str(), "sessions"], below].concat();
+    Prefix::new("iam", path).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+fn count_key(org: &Name) -> Result<Key, ApiError> {
+    let (keyspace, path) = session_count_path(org);
+    store_key(keyspace, &path)
+}
+
+fn count_as(org: &Name, count: SessionCount) -> Result<Operation, ApiError> {
+    let (key, value) = (count_key(org)?, count.encode()?);
+    Ok(Operation::Put { key, value })
+}
+
+/// That `key` is as it was read.
+fn at(key: Key, revision: Option<u64>) -> Condition {
+    match revision {
+        Some(revision) => Condition::Revision { key, revision },
+        None => Condition::Absent { key },
+    }
+}
+
+/// That the organization and its count are as `found`.
+fn as_read(by: &SignedInNow<'_>, found: &Found) -> Result<Vec<Condition>, ApiError> {
+    let revision = |v: &Option<Versioned>| v.as_ref().map(|v| v.revision);
+    let state = state_key(&organization(by.org))?;
+    Ok(vec![
+        at(state, revision(&found.state)),
+        at(count_key(by.org)?, revision(&found.count)),
+    ])
+}
+
+/// The session stored at `key`; `None`: one that the gate lets nobody in with.
+fn session_at(by: &SignedInNow<'_>, key: &Key, v: &Versioned) -> Option<StoredSession> {
+    let mut end = key.as_str().rsplit('/');
+    let (id, rest, part) = (end.next()?, end.next()?, end.next()?);
+    let id = SessionId::parse(&format!("{part}{rest}"), id).ok()?;
+    StoredSession::decode(Owner::Organization(by.uid), &id, &v.value).ok()
+}
+
+fn is_over(by: &SignedInNow<'_>, key: &Key, v: &Versioned, now: OffsetDateTime) -> bool {
+    session_at(by, key, v).is_none_or(|s| s.ended(now))
+}
+
+/// Of the person's own sessions, those to remove for one more: those that are over, and the oldest
+/// ones past [`MAX_SESSIONS_PER_PERSON`]. No more than that many: there never are.
+fn no_longer_kept(by: &SignedInNow<'_>, own: Rows, now: OffsetDateTime) -> Vec<Key> {
+    // `None`, for one that is over, comes first.
+    let mut own: Vec<_> = own
+        .into_iter()
+        .map(|(key, v)| {
+            let going = session_at(by, &key, &v).filter(|s| !s.ended(now));
+            (going.map(|s| s.create_time()), key)
+        })
+        .collect();
+    own.sort();
+    let over = own.iter().filter(|(made, _)| made.is_none()).count();
+    let past = (own.len() + 1).saturating_sub(MAX_SESSIONS_PER_PERSON);
+    let keys = own.into_iter().map(|(_, key)| key);
+    keys.take(over.max(past).min(MAX_SESSIONS_PER_PERSON))
+        .collect()
+}
+
+/// The sessions of `org` were not read: nothing was done. Logged at most once every few seconds.
+fn unread(org: &Name, why: impl std::fmt::Display) -> ApiError {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if due(&LAST) {
+        tracing::error!(%org, error = %why, "an organization's sessions were not read: nobody \
+            is signed in");
+    }
+    ApiError::SignInUnchecked
+}
+
+/// A new session, told this once.
+#[derive(Debug)]
+pub(crate) struct NewSession(CreateSessionResponse);
+
+impl IntoResponse for NewSession {
+    fn into_response(mut self) -> Response {
+        let told = Json(&self.0);
+        let answer = (StatusCode::CREATED, [(CACHE_CONTROL, "no-store")], told).into_response();
+        self.0.token.zeroize();
+        answer
+    }
+}
+
+impl Answered for NewSession {
+    const ANSWER: Answer = Show::<CreateSessionResponse>::ANSWER;
+}
+
+/// `POST /v1/orgs/{org}/sessions`: a session for the person whom the token of their provider names.
+/// It needs no role.
+pub(crate) async fn create_session(
+    Extension(exchange): Extension<Exchange>,
+    asked: Body<CreateSessionRequest>,
+) -> Result<NewSession, ApiError> {
+    let CreateSessionRequest::ProviderToken { client } = body(asked)?;
+    exchange.make(client).await.map(NewSession)
+}

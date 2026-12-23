@@ -42,11 +42,13 @@ use crate::load::{Loaded, Loads, NodeRead, Stamp};
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, Side};
 use crate::tenancy::path;
-use crate::tokens::{self, Presented};
-use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
+use crate::tokens::{self, Presented, Vouched};
+use crate::{ApiError, AppState, Gate, Listener, body_time, places};
 
+pub mod exchange;
 pub(crate) mod proof;
 
+use exchange::Exchange;
 use proof::{Again, Proof};
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
@@ -441,6 +443,9 @@ enum Credential {
     Key(Option<AdminFingerprint>),
     /// The token of a person of the organization in its path.
     Token(Presented),
+    /// A bearer sent to the exchange on a controller that does not lead, not looked at: it cannot be
+    /// judged here, so it is neither good nor refused.
+    NotHere,
 }
 
 impl From<Option<AdminFingerprint>> for Credential {
@@ -459,14 +464,19 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
     let token = tokens::take_token(req.headers_mut());
     let network = req.extensions().get::<Listener>() == Some(&Listener::Network);
     let here = admitted.place == Place::Here && admitted.check == KeyCheck::Current;
-    if let (None, Some(token), Some(tokens), true) = (key, token, &gate.tokens, network && here)
+    let exchange = admitted.route.is_some_and(|r| r.access == Access::Exchange);
+    if let (None, Some(token), Some(tokens), true) = (key, token, &gate.tokens, network)
         && admitted.route.is_some_and(takes_people)
+        && (here || exchange)
         && let Some(org) = organization_in(req.uri().path())
         && gate
             .only
             .is_none_or(|side| side == Side::of_organization(org.as_str()))
     {
-        return Credential::Token(tokens.presented(token, org));
+        return match here {
+            true => Credential::Token(tokens.presented(token, org)),
+            false => Credential::NotHere,
+        };
     }
     Credential::Key(key)
 }
@@ -491,6 +501,8 @@ struct Caller {
     /// it so ([`proof`]). For an administrator's key the list of the keys; for a person their
     /// provider's record. `None`: this member's own copy, with which nothing is served that writes.
     checked: Option<Stamp>,
+    /// Of a person who came with their provider's token.
+    vouched: Option<Vouched>,
 }
 
 impl Caller {
@@ -570,6 +582,7 @@ async fn identify(
     let token = match presented {
         Credential::Key(key) => return authenticate(state, *key, check, in_check).await,
         Credential::Token(token) => token,
+        Credential::NotHere => return Err(ApiError::SignInUnchecked),
     };
     let person = signed_in(state, token, false).await;
     let refused = matches!(
@@ -584,10 +597,11 @@ async fn identify(
 
 /// Who `token` names; `again`: by the providers' records as they are now ([`Presented::check`]).
 async fn signed_in(state: &AppState, token: &Presented, again: bool) -> Result<Caller, ApiError> {
-    let (person, record) = token.check(&state.seam, again).await?;
+    let by = token.check(&state.seam, again).await?;
     Ok(Caller {
-        principal: Principal::User(person),
-        checked: Some(record),
+        principal: Principal::User(by.person),
+        checked: Some(by.record),
+        vouched: Some(by.vouched),
     })
 }
 
@@ -625,6 +639,7 @@ async fn authenticate(
                     return Ok(Caller {
                         principal: Principal::AdminKey { name, fingerprint },
                         checked: revision.is_some().then_some(Stamp { key, revision }),
+                        vouched: None,
                     });
                 }
                 Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => return Err(e),
@@ -705,8 +720,11 @@ enum Asked {
     /// Nothing more than to be authenticated; or it matched no route: no handler is there, and it
     /// is answered `404` or `405`.
     Nothing,
-    /// A permission, or with none only to belong there ([`Access::SignedIn`]).
-    For(Option<Permission>, On),
+    For(Permission, On),
+    /// To have come with a provider's token, for a session.
+    Exchange,
+    /// To be somebody there, with no permission to hold.
+    Belonging(On),
     /// A path parameter does not decode, so on what cannot be told: nothing is decided, and this
     /// answer (the one every handler's own reading of it gives) stands in for the handler's.
     Undecoded(Response),
@@ -715,46 +733,26 @@ enum Asked {
 /// The permission that `route` asks for `req`, and on what ([`Access`]).
 async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<Asked, ApiError> {
     let access = match route.map(|r| r.access) {
-        None | Some(Access::AnyCaller | Access::SignedIn { scope: None }) => {
-            return Ok(Asked::Nothing);
-        }
+        None | Some(Access::AnyCaller) => return Ok(Asked::Nothing),
+        Some(Access::Exchange) => return Ok(Asked::Exchange),
         Some(access) => access,
     };
     let params = match req.extract_parts::<Path<Vec<(String, String)>>>().await {
         Ok(Path(params)) => params,
         Err(e) => return Ok(Asked::Undecoded(e.into_response())),
     };
-    let asked = match access {
-        Access::Needs(needs) => needs.of(&params).map(|(p, scope)| (Some(p), scope)),
-        Access::SignedIn { scope } => scope.and_then(|from| {
-            let param = |name: &str| Some(params.iter().find(|(n, _)| n == name)?.1.as_str());
-            Some((None, from.of(param)?))
-        }),
-        Access::AnyCaller => None,
-    };
-    let (permission, scope) =
-        asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
-    let past_a_freeze = matches!(access, Access::Needs(needs) if needs.passes_a_freeze(&params));
-    let on = match On::new(scope)? {
-        On::Node(on) if past_a_freeze => On::PastAFreeze(on),
-        on => on,
-    };
-    Ok(Asked::For(permission, on))
-}
-
-/// Whether the path of `req` is of an organization that the operators' side does not serve (#553):
-/// any but the platform's own, also where its name does not decode.
-async fn is_a_customer_s(req: &mut Request) -> bool {
-    let matched = req.extensions().get::<MatchedPath>();
-    if !matched.is_some_and(|p| p.as_str().starts_with("/v1/orgs/")) {
-        return false;
-    }
-    let params = req.extract_parts::<Path<Vec<(String, String)>>>().await;
-    let params = params.map_or_else(|_| Vec::new(), |Path(params)| params);
-    let org = params.iter().find(|(name, _)| name == "org");
-    // A custom method's suffix is no part of the name, which has no `:`.
-    let org = org.and_then(|(_, org)| org.split(':').next());
-    org.is_none_or(|org| Side::of_organization(org) != Side::Platform)
+    let no_scope = || ApiError::Internal(format!("{access:?}: no scope in its path"));
+    Ok(match access {
+        Access::AnyCaller => Asked::Nothing,
+        Access::Exchange => Asked::Exchange,
+        Access::SignedIn { scope } => {
+            Asked::Belonging(On::new(scope.named_in(&params).ok_or_else(no_scope)?)?)
+        }
+        Access::Needs(needs) => {
+            let (permission, scope) = needs.of(&params).ok_or_else(no_scope)?;
+            Asked::For(permission, On::new(scope)?)
+        }
+    })
 }
 
 /// The gate's third step ([`gate`]): `caller`, once they have what `route` asks for `req`
@@ -781,6 +779,16 @@ async fn permit(
     match needs_of(route, req).await? {
         Asked::Nothing => Ok((caller, None)),
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
+        Asked::Exchange => {
+            let source = req.extensions().get::<Limited>().map(|l| l.source);
+            let exchange = Exchange::new(gate, caller.clone(), again, source)?;
+            req.extensions_mut().insert(exchange);
+            Ok((caller, None))
+        }
+        Asked::Belonging(on) => {
+            let caller = belonging(&gate.state, caller, || again.check(), &on).await?;
+            Ok((caller, None))
+        }
         Asked::For(permission, on) => {
             let on = on.asked_of(gate.only);
             let check = || again.check();
@@ -2575,6 +2583,7 @@ mod tests {
             let caller = Caller {
                 principal,
                 checked: None,
+                vouched: None,
             };
             let again = proof::Again::answering(|| Err(ApiError::KeyUnchecked));
             let mut req = request(Method::GET, path, Body::empty());
@@ -2617,6 +2626,7 @@ mod tests {
                 let caller = Caller {
                     principal,
                     checked: None,
+                    vouched: None,
                 };
                 let gate = gate.clone();
                 let again = proof::Again::answering(|| Err(ApiError::KeyUnchecked));

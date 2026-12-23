@@ -1,6 +1,6 @@
 //! A signed-in person's session, as the store keeps it: its record, how many an organization has,
-//! and where both are. What its holder sends is a [`SessionToken`]. Nothing makes, reads or takes
-//! one yet (#558).
+//! and where both are. What its holder sends is a [`SessionToken`]. The exchange of the
+//! API makes one; no request is made with one yet (#558).
 //!
 //! A record that is damaged, of another version, or states something that nothing enforces yet is
 //! nobody's session: it gives nothing, and stops no other.

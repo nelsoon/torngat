@@ -1,5 +1,6 @@
 //! Sessions of people who signed in: what a client sends once, with the token of an identity
-//! provider, and the session it gets for every other request. **No route serves this yet.**
+//! provider, and the session it gets for every other request. The route is there
+//! (`POST /v1/orgs/{org}/sessions`), and **no server takes a provider's token yet**.
 
 use std::fmt;
 

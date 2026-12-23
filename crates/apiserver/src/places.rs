@@ -464,4 +464,4 @@ pub(crate) fn carry<T>(work: impl Future<Output = T>) -> impl Future<Output = T>
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

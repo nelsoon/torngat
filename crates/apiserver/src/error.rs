@@ -7,11 +7,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use torngat_api::Scope;
-use torngat_api::constraints::Violation;
-use torngat_api::iam::{
-    DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
-};
+use torngat_api::session::ORGANIZATION_SESSIONS_FULL;
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
 use torngat_store::StoreError;
@@ -139,11 +135,18 @@ pub enum ApiError {
     /// `Retry-After` as [`ApiError::NoLeader`].
     #[error("a sign-in cannot be checked now: retry")]
     SignInUnchecked,
-    /// The same answer, to a token whose signature was checked and which was refused by a list of
-    /// providers that may be out of date: that check is work, so it is counted against the caller's
-    /// address as a refusal.
-    #[error("a sign-in cannot be checked now: retry")]
-    SignInRefusedForNow,
+    /// As many sign-ins are made at once as may be, in the caller's organization or on this
+    /// controller, or the organization changed too often to end this one ([`crate::auth::exchange`]).
+    /// Nothing was done: `503` with `Retry-After`.
+    #[error("too many sign-ins are being made at once: retry")]
+    SignInBusy,
+    /// The organization has as many sessions as it may, those kept for its administrators apart:
+    /// `429` without `Retry-After`, as waiting a second does not help. Nothing was done.
+    #[error(
+        "this organization has the most sessions it can have: sign out elsewhere, or ask its \
+         administrator"
+    )]
+    SessionsFull,
     /// The caller, authenticated, does not have the permission its request needs. Names the
     /// permission and what it was asked on, both from the request itself.
     #[error("{}", .roles.says(*.permission, .resource))]
@@ -282,6 +285,7 @@ impl ApiError {
             | ApiError::TooManyInFlight
             | ApiError::PrincipalInFlight
             | ApiError::ApiBusy
+            | ApiError::SessionsFull
             | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
             ApiError::DeniedAfter(e) => e.denied.parts(),
@@ -307,7 +311,7 @@ impl ApiError {
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
             | ApiError::SignInUnchecked
-            | ApiError::SignInRefusedForNow
+            | ApiError::SignInBusy
             | ApiError::PermissionUnchecked
             | ApiError::DenyRulesUnreadable
             | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
@@ -323,7 +327,7 @@ impl ApiError {
                 | ApiError::NotCaughtUp
                 | ApiError::KeyUnchecked
                 | ApiError::SignInUnchecked
-                | ApiError::SignInRefusedForNow
+                | ApiError::SignInBusy
                 | ApiError::PermissionUnchecked
                 | ApiError::DenyRulesUnreadable
                 | ApiError::NotCleared(_)
@@ -348,8 +352,9 @@ impl ApiError {
     fn detail(&self) -> Option<Value> {
         let of_request = json!({"place": "request"});
         let (reason, metadata) = match self {
-            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", of_request),
-            ApiError::ApiBusy => ("API_BUSY", of_request),
+            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", json!({"place": "request"})),
+            ApiError::ApiBusy => ("API_BUSY", json!({"place": "request"})),
+            ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, json!({})),
             ApiError::TokenRefused(refusal) => (refusal.public_reason()?, json!({})),
             ApiError::AlreadyGiven { id: Some(id), .. } => {
                 ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
