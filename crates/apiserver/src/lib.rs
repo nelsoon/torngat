@@ -29,6 +29,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin_keys;
+mod answer;
 pub mod auth;
 mod backup;
 pub mod body_time;
@@ -42,6 +43,7 @@ mod join_tokens;
 pub mod load;
 mod members;
 mod networks;
+mod placement;
 pub mod places;
 mod registrations;
 mod removals;

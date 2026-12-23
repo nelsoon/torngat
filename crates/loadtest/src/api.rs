@@ -411,11 +411,14 @@ impl Api {
     }
 
     /// Every instance of `project` (`org/project`): its node and generation, read page by page
-    /// (not one view: the checks allow for that).
+    /// (not one view: the checks allow for that), from the platform's placement list, as a
+    /// project's own list does not say the node.
     pub async fn instances(&self, project: &str) -> Result<ApiView, ApiError> {
         let started = Instant::now();
+        let (org, p) = split_project(project);
+        let list = format!("/v1/platform/placement/instances?org={org}&project={p}&");
         let view = self
-            .all::<Item>(project)
+            .all::<Item>(&list)
             .await?
             .into_iter()
             .map(|i| (i.metadata.uid, (i.status.node, i.metadata.generation)))
@@ -429,13 +432,15 @@ impl Api {
         &self,
         project: &str,
     ) -> Result<Vec<serde_json::Value>, ApiError> {
-        self.all(project).await
+        self.all(&format!("{}/instances?", project_path(project)))
+            .await
     }
 
-    /// Every instance of `project`, page by page, decoded as `T`.
-    async fn all<T: serde::de::DeserializeOwned>(&self, project: &str) -> Result<Vec<T>, ApiError> {
+    /// Every object of `list` (a path, and its query as far as it goes), page by page, decoded as
+    /// `T`.
+    async fn all<T: serde::de::DeserializeOwned>(&self, list: &str) -> Result<Vec<T>, ApiError> {
         let mut out = Vec::new();
-        let first = format!("{}/instances?page_size=1000", project_path(project));
+        let first = format!("{list}page_size=1000");
         let mut token: Option<String> = None;
         loop {
             let path = match &token {

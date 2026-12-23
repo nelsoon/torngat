@@ -212,9 +212,11 @@ async fn create_instance(api: &axum::Router, id: &str) {
 }
 
 async fn on_node(api: &axum::Router, id: &str) -> Option<String> {
-    let (s, v) = call(api, "GET", &format!("{BASE}/{id}"), None).await;
+    let path = format!("/v1/platform/placement/instances?org=acme&project=web&name={id}");
+    let (s, v) = call(api, "GET", &path, None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    v["status"]["node"].as_str().map(str::to_owned)
+    assert_eq!(v["items"][0]["metadata"]["name"], id, "{v}");
+    v["items"][0]["status"]["node"].as_str().map(str::to_owned)
 }
 
 async fn placed_on(api: &axum::Router, id: &str, node: &str) {

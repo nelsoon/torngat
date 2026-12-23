@@ -181,6 +181,19 @@ fn operation_shown_fields() {
     );
 }
 
+/// An upload's answers are made for their readers, with no stored object behind them.
+#[test]
+fn upload_shown_fields() {
+    fn seen(v: &impl Shown) -> BTreeSet<String> {
+        paths(&to_json(v))
+    }
+    let upload = samples::upload();
+    let part = seen(&upload.parts[0]);
+    assert!(part.iter().eq(samples::UPLOAD_PART_SHOWN), "{part:?}");
+    let upload = seen(&upload);
+    assert!(upload.iter().eq(samples::UPLOAD_SHOWN), "{upload:?}");
+}
+
 /// Each marker is in a stored object: one that is in none would prove nothing of the views.
 #[test]
 fn every_marker_is_in_a_stored_object() {

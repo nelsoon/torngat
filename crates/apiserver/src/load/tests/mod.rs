@@ -22,11 +22,11 @@ const PLATFORM_IDP: Uuid = Uuid::from_u128(8);
 
 /// Decides by the roles, and takes the caller, whoever it is, for a user.
 #[derive(Debug, Clone)]
-struct As(User);
+pub(crate) struct As(User);
 
 impl As {
     /// `id` of the provider of the organization `org`.
-    fn of(org: Uuid, id: &str) -> Self {
+    pub(crate) fn of(org: Uuid, id: &str) -> Self {
         Self(User {
             owner: Owner::Organization(org),
             provider_uid: IDP,
@@ -208,6 +208,31 @@ fn network() -> Value {
 
 const NETWORKS: &str = "/v1/orgs/acme/projects/web/networks";
 const NEW_NETWORK: &str = "/v1/orgs/acme/projects/web/networks?network_id=n1";
+
+/// #145: where things are is read with a role on the platform. The administrator of an organization,
+/// and of the project the things are in, is refused it for that project too, and is told of no
+/// role that is not the platform's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn placement_is_the_operator_s() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ann").await;
+    e.grant(&web(), "admin", "ann").await;
+    e.grant(&Scope::Platform, "platform.viewer", "olga").await;
+    for kind in ["instances", "volumes", "images"] {
+        for query in ["", "?org=acme&project=web"] {
+            let uri = format!("/v1/platform/placement/{kind}{query}");
+            let (status, _, v) = e.call(e.user("ann"), "GET", &uri, json!(null)).await;
+            assert_eq!(status, 403, "{uri}: {v}");
+            let v: Value = serde_json::from_str(&v).unwrap();
+            let lacks = &v["error"]["details"][0];
+            assert_eq!(lacks["permission"], "platform.placement.list", "{v}");
+            assert_eq!(lacks["roles"], json!(["platform.viewer", "platform.admin"]));
+            let status = e.status(As::operator("olga"), "GET", &uri).await;
+            assert_eq!(status, 200, "{uri}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
 
 /// The roles in the store decide: a viewer reads and does not write, an editor writes, a role on
 /// the organization reaches its project, one on the project does not reach the organization, and a

@@ -952,6 +952,7 @@ mod tests {
             path: "/v1/x",
             group,
             access: Access::AnyCaller,
+            answer: crate::routes::Answer::Shown,
         };
         let groups = [
             Group::Writes,

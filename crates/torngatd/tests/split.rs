@@ -1488,7 +1488,9 @@ fn the_scheduling_program_killed_mid_burst_places_nothing_twice() {
     assert!(one.is_disjoint(&two), "placed twice: {one:?} {two:?}");
     assert_eq!(one.len() + two.len(), BURST);
     for i in 0..BURST {
-        let (_, vm) = n.call("GET", &format!("{INSTANCES}/vm-{i}"), None);
+        let placed = format!("/v1/platform/placement/instances?name=vm-{i}");
+        let (_, vm) = n.call("GET", &placed, None);
+        let vm = &vm["items"][0];
         let uid = vm["metadata"]["uid"].as_str().unwrap();
         let on = if one.contains(uid) { "w1" } else { "w2" };
         assert_eq!(vm["status"]["node"], on, "{vm}");

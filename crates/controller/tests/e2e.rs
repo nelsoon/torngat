@@ -336,6 +336,15 @@ async fn give_compute(e: &Env, node: &str) {
     panic!("{node}: the roles were never set: it kept changing");
 }
 
+/// The node of the one instance there is, `name`, as the operator reads it.
+async fn placed_on(api: &axum::Router, name: &str) -> Value {
+    let (s, v) = call(api, "GET", "/v1/platform/placement/instances", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["items"][0]["metadata"]["name"], name, "{v}");
+    v["items"][0]["status"]["node"].clone()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn instance_lifecycle_through_agent() {
     let e = env().await;
@@ -368,7 +377,7 @@ async fn instance_lifecycle_through_agent() {
         v["status"]["phase"] == "running"
     })
     .await;
-    assert_eq!(vm["status"]["node"], "n1");
+    assert_eq!(placed_on(&e.api, "vm-1").await, "n1");
     assert_eq!(vm["status"]["observed_generation"], 1);
     let op = eventually(
         &e.api,
@@ -711,7 +720,7 @@ async fn a_deleted_instance_goes_once_its_node_stopped_it() {
     let (s, vm) = call(&e.api, "GET", &one, None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(vm["status"]["phase"], "deleting");
-    assert_eq!(vm["status"]["node"], "n1");
+    assert_eq!(placed_on(&e.api, "vm-1").await, "n1");
     let (_, still) = call(&e.api, "GET", &op_uri, None).await;
     assert_eq!(still, op);
     assert_eq!(

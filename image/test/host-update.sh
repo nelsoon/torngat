@@ -1365,7 +1365,7 @@ node_pools() { "$cli" -o json pool list | jq -r --arg n "$NODE_NAME" '.[] | sele
 volumes_attached() { # VOLS UID PID WHAT
   local name vuid v
   while read -r name vuid; do
-    v=$("$cli" volume get "$name" | jq -r '"\(.status.attached_to) \(.status.open)"') || fail "$4: volume $name: cannot read it"
+    v=$("$cli" -o json placement volumes | jq -r --arg u "$vuid" '.[] | select(.metadata.uid == $u) | "\(.status.attached_to) \(.status.open)"') || fail "$4: volume $name: cannot read it"
     [ "$v" = "$2 true" ] || fail "$4: volume $name is not attached to the instance and open: $v"
     guest "d=\$(readlink -e /dev/mapper/torngat-vol-$vuid) && ls -l /proc/$3/fd | grep -qF \" -> \$d\"" ||
       fail "$4: volume $name: its device is not open in the instance's hypervisor ($3)"

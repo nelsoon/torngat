@@ -534,6 +534,27 @@ torngat instance delete vm-1
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
   drive your terminal.
 
+## Where instances, volumes and images are
+
+```sh
+torngat placement instances
+torngat placement instances --node n1
+torngat placement volumes --pool n1-data
+torngat --project acme/web placement volumes
+torngat placement images -o json
+```
+
+`instance list`, `volume list` and `image list` show what a project's users may read, which says nothing of a node or a
+storage pool. `placement` shows it, for every project and the platform, or for the project of `--project` (or
+`TORNGAT_PROJECT`) alone.
+
+- `--node` shows only what is on that node, and `--pool` only the volumes of that storage pool. A volume is on the node of
+  its pool. A name that does not exist gives an empty list.
+- `-o json` prints each object with every field, among them `status.node`, and for a volume `status.pool`,
+  `status.formatted` and `status.open` (its node has it open).
+- The API: `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, with `org`, `project` (with its `org`),
+  `name`, `uid`, `node`, `pool` (volumes only), `page_size` and `page_token` in the query.
+
 ## Images
 
 ```sh

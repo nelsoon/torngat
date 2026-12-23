@@ -26,6 +26,7 @@ use crate::tenancy::{
     Folder, FolderSpec, FolderStatus, Organization, OrganizationSpec, OrganizationStatus, Project,
     ProjectSpec, ProjectStatus, TenancyPhase,
 };
+use crate::view::{Upload, UploadPart};
 use crate::{Name, ObjectMeta, Scope};
 
 const MARKER_UID: &str = "0193b2a4-dead-7000-8000-00000000dead";
@@ -183,6 +184,10 @@ pub const OPERATION_SHOWN: &[&str] = &[
     "request_id",
     "target",
 ];
+
+/// The fields of an [`Upload`], and of an [`UploadPart`] alone.
+pub const UPLOAD_SHOWN: &[&str] = &["parts[].bytes", "parts[].part", "uploaded"];
+pub const UPLOAD_PART_SHOWN: &[&str] = &["bytes", "part"];
 
 /// The path of every value in `v`: names joined by dots, `[]` for the entries of an array, `*`
 /// for a key that is data (a label's, an address), not a field.
@@ -439,6 +444,14 @@ pub fn images() -> Vec<Image> {
         i.status.format = Some(f);
     });
     all
+}
+
+/// An upload of one part.
+pub fn upload() -> Upload {
+    Upload {
+        parts: vec![UploadPart { part: 1, bytes: 5 }],
+        uploaded: true,
+    }
 }
 
 /// A private network, `net`.

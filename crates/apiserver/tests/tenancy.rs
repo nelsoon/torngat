@@ -103,7 +103,7 @@ fn now() -> time::OffsetDateTime {
 
 /// An organization and a project are made, read, listed and changed. The uid, the status and the
 /// times are the server's, whatever the request says of them, and every answer has the phase; an
-/// organization answers the same under both of its paths.
+/// organization answers the same under both of its paths, but for its cell, which is the operator's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_organization_and_a_project_are_made_read_listed_and_changed() {
     let e = Env::new().await;
@@ -146,7 +146,12 @@ async fn an_organization_and_a_project_are_made_read_listed_and_changed() {
             want
         };
         for path in &paths {
-            assert_eq!(e.get(path).await, shown(&made), "{path}");
+            let mut want = shown(&made);
+            if path == ACME {
+                let cell = want["metadata"].as_object_mut().unwrap().remove("cell");
+                assert_eq!(cell, Some(json!("c0")));
+            }
+            assert_eq!(e.get(path).await, want, "{path}");
         }
         assert_eq!(e.get(list).await, json!({"items": [made]}));
 
@@ -241,7 +246,10 @@ async fn an_organization_s_create_is_repeated_safely() {
     let changed = json!({"spec": {"display_name": "Acme"}});
     let changed = e.ok("PATCH", ACME, Some(changed)).await;
     // Compared with what was asked, not with the organization as it is now.
-    assert_eq!(create(empty()).await, changed);
+    let shown = e.get(&format!("{ORGS}/acme")).await;
+    assert_eq!(shown["metadata"]["etag"], changed["metadata"]["etag"]);
+    assert_eq!(shown["spec"], changed["spec"]);
+    assert_eq!(create(empty()).await, shown);
     let before = e.stored().await;
     let mut taken = Vec::new();
     for (org, body) in [

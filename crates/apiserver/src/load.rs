@@ -387,4 +387,4 @@ fn bindings(rows: Rows) -> Vec<StoredBinding> {
 }
 
 #[cfg(all(test, feature = "test-util"))]
-mod tests;
+pub(crate) mod tests;

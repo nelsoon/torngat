@@ -682,7 +682,7 @@ async fn create_get_update_delete() {
         "00000000-0000-0000-0000-000000000001"
     );
     assert_eq!(vm["metadata"]["generation"], 1);
-    assert_eq!(vm["metadata"]["cell"], "c0");
+    assert_eq!(placed(&e, "instances").await["metadata"]["cell"], "c0");
     let etag = vm["metadata"]["etag"].as_str().unwrap().to_owned();
 
     // Duplicate create.
@@ -1146,7 +1146,9 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     assert_eq!(vm["status"]["phase"], "deleting");
     assert!(vm["metadata"]["delete_time"].is_string(), "{vm}");
     assert_eq!(vm["metadata"]["generation"], 2);
-    assert_eq!(vm["status"]["node"], "n1");
+    let there = placed(&e, "instances").await;
+    assert_eq!(there["status"]["node"], "n1");
+    assert_eq!(there["status"]["phase"], "deleting");
     assert_eq!(vm["status"]["pending_operation"], op["id"]);
     assert_eq!(vm["metadata"]["uid"], before["metadata"]["uid"]);
     let (_, list) = call(&e.app, "GET", BASE, None, true).await;
@@ -3665,7 +3667,8 @@ async fn volumes() {
     let (s, v) = post("v1", json!({"volume_type": "fast", "size_gib": 10})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["phase"], "pending");
-    assert_eq!(v["status"].get("pool"), None);
+    assert_eq!(v["metadata"]["name"], "v1");
+    assert_eq!(placed(&e, "volumes").await["status"].get("pool"), None);
     for bad in [
         json!({"volume_type": "nope", "size_gib": 10}),
         json!({"volume_type": "fast", "size_gib": 0}),
@@ -4630,6 +4633,14 @@ async fn a_part_cut_on_its_way_is_the_client_s_error() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The one object of `kind` that there is, as the operator reads it.
+async fn placed(e: &Env, kind: &str) -> Value {
+    let (s, v) = e_get(e, &format!("/v1/platform/placement/{kind}")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+    v["items"][0].clone()
+}
+
 /// #181: `node_uid` is server-set. A client that sends one, on the create or the update of a pool
 /// or a host network, or on the create of an instance, has it ignored: a pool and a host network
 /// take the id of their node's record when they are made, and keep it through an update; an
@@ -4679,7 +4690,8 @@ async fn the_api_strips_a_node_uid_a_client_sends() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (_, v) = e_get(&e, &format!("{BASE}/vm-1")).await;
+    let v = placed(&e, "instances").await;
+    assert_eq!(v["metadata"]["name"], "vm-1");
     assert!(v["status"].get("node_uid").is_none(), "{v}");
     assert!(v["status"].get("node").is_none(), "{v}");
     e.store.shutdown().await.unwrap();
@@ -7556,7 +7568,8 @@ async fn boot_checks_are_shown_to_administrators_only() {
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         assert!(!v.to_string().contains("pcr"), "{v}");
     }
-    // An instance placed on the node: its node's name, nothing of its boot.
+    // An instance placed on the node: to the operator its node's name, nothing of its boot; to a
+    // tenant nothing of the node.
     let (s, _) = call(
         &e.app,
         "POST",
@@ -7577,12 +7590,17 @@ async fn boot_checks_are_shown_to_administrators_only() {
     )
     .await;
     let (_, vm) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;
-    assert_eq!(vm["status"]["node"], "n1", "{vm}");
-    let text = vm.to_string();
-    assert!(
-        !text.contains("pcr") && !text.contains("foreign_signer"),
-        "{vm}"
-    );
+    assert_eq!(vm["metadata"]["name"], "vm-1");
+    assert!(vm["status"].get("node").is_none(), "{vm}");
+    let there = placed(&e, "instances").await;
+    assert_eq!(there["status"]["node"], "n1", "{there}");
+    for v in [vm, there] {
+        let text = v.to_string();
+        assert!(
+            !text.contains("pcr") && !text.contains("foreign_signer"),
+            "{v}"
+        );
+    }
     // A stored status is not what is shown: the record is.
     edit(&e.store, &["nodes", "n1"], "platform", |v| {
         v["status"]["boot"] = json!({"time": "2026-12-01T10:00:00Z", "result": "passed"});

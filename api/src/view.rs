@@ -137,6 +137,8 @@ shown!(
     FolderView,
     ProjectView,
     Operation,
+    Upload,
+    UploadPart,
     Empty
 );
 
@@ -150,6 +152,21 @@ pub struct List<T> {
     /// Given back as `page_token`, it asks for the next page. Absent on the last one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_page_token: Option<String>,
+}
+
+/// What has arrived of an image that is uploaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Upload {
+    pub parts: Vec<UploadPart>,
+    /// The upload is complete and matches its checksum.
+    pub uploaded: bool,
+}
+
+/// A part of an upload, as it arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadPart {
+    pub part: u32,
+    pub bytes: u64,
 }
 
 /// The answer of a call that has nothing to say: `{}`.
