@@ -54,6 +54,18 @@ volume's project is not found`. Delete the instance and the volume.
 Why: the key that protects a project's disks now belongs to the project itself (its `uid`) and no longer to its name, so
 a project made later under the same name never gets the key of an earlier one. Keys made under a name are not converted.
 
+## A limit on API requests at once
+
+- A controller serves at most 320 API requests at once, and at most 128 of one administrator key from the network. One
+  more is answered `429 RESOURCE_EXHAUSTED` with `Retry-After: 1`; nothing was done, send it again. Before, there was no
+  limit.
+- 32 of the 320 are kept for the controller's own loopback listener, so a busy script cannot keep you out. See
+  [Too many requests at once](install.md#too-many-requests-at-once).
+- `torngat` now waits and tries once more when every controller answered such a `429`.
+- A request must send its data within 30 seconds; a part of an image may take longer, but not stop for 30 seconds.
+  Otherwise it is ended with `408 DEADLINE_EXCEEDED`, and nothing was done. Before, there was no limit.
+- **Scripts that send more than 128 requests at once with one key** must send fewer, or try again after a `429`.
+
 ## Nothing is created in a project that does not exist (breaking)
 
 - Creating an instance, a volume, an image or a network in a project that nobody made is refused with `404 NOT_FOUND`,
