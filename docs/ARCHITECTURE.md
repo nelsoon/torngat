@@ -1914,11 +1914,12 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   them first; what it cannot do is write a key record or an identity itself.
 - **The end of a project** (#555 R3-3c; built, `crates/seam/src/operations/project.rs`):
   `Project.End` takes a project, its uid and the revision its state key got when it was marked
-  `deleting`, and on its own reads checks the state key, that no volume object is in the project,
+  `deleting`, and on its own reads checks the state key, that no freeze is on the project, that no
+  volume object is in it,
   and that no volume key record that still holds a key names the project's key or its path (all
   of `keys/volumes/` is read, in pages; a record that does not decode refuses the end, unless it
   is damaged in today's form and says that it is of another project and under another key). Then one
-  transaction, on the state key and the project's key record as read, puts a tombstone in the key
+  transaction, on the state key and the project's key record as read and still no freeze, puts a tombstone in the key
   record's place and deletes the project's record and its state key. A volume's key record is made
   only on the revision of an *active* state key, so none can appear while the end reads. A key
   record made for another path stays, and only the asked path ends (Q665 b). The serving program

@@ -949,28 +949,48 @@ async fn a_freeze_after_the_mark_puts_the_project_back() {
 }
 
 /// A freeze that refused a delete's last write and is lifted before the delete asks why: the delete
-/// goes on, and leaves no project `deleting`.
+/// goes on, and leaves no project `deleting`, nor an organization.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_freeze_lifted_during_a_delete_does_not_leave_it_half_done() {
-    let e = Env::with_project().await;
-    let uid = e.web_uid().await;
-    let uri = delete_of(uid);
-    let freeze = freeze_of(&uri);
-    e.set_state(Some(uid), true).await;
-    let any = Precondition::None;
-    let put = e.store.put(freeze.clone(), b"no record".to_vec(), any);
-    put.await.unwrap();
-    // A delete that goes on after its mark asks only once its last write was refused.
-    let (reached, release) = e.store.pause_next_get(freeze.clone());
-    let lift = async {
-        reached.await.unwrap();
-        e.remove(freeze.as_str()).await;
-        release.send(()).unwrap();
-    };
-    let ((s, why), ()) = tokio::join!(e.answer("DELETE", &uri), lift);
-    assert_eq!(s, 200, "{why}");
-    assert_eq!(e.answer("GET", WEB).await.0, 404);
-    e.store.shutdown().await.unwrap();
+    for of_org in [false, true] {
+        let e = Env::with_project().await;
+        let uri = delete_of(e.web_uid().await);
+        let (uri, at) = if of_org {
+            e.ok("DELETE", &uri).await;
+            (ORG.to_owned(), ORG)
+        } else {
+            (uri, WEB)
+        };
+        let (_, made) = e.call("GET", at, None).await;
+        let uid: Uuid = made["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+        let state = if of_org {
+            Key::new("tenancy", ["state", "organizations", "acme"]).unwrap()
+        } else {
+            web_state()
+        };
+        let deleting = State::Deleting(time::OffsetDateTime::now_utc());
+        let mark = StateKey {
+            uid,
+            state: deleting,
+        };
+        let any = Precondition::None;
+        let mark = e.store.put(state, mark.encode().unwrap(), any);
+        mark.await.unwrap();
+        let freeze = freeze_of(&uri);
+        let put = e.store.put(freeze.clone(), b"no record".to_vec(), any);
+        put.await.unwrap();
+        // The delete goes on after its mark: it asks for the freeze first at its end.
+        let (reached, release) = e.store.pause_next_get(freeze.clone());
+        let lift = async {
+            reached.await.unwrap();
+            e.remove(freeze.as_str()).await;
+            release.send(()).unwrap();
+        };
+        let ((s, why), ()) = tokio::join!(e.answer("DELETE", &uri), lift);
+        assert_eq!(s, 200, "{why}");
+        assert_eq!(e.answer("GET", at).await.0, 404);
+        e.store.shutdown().await.unwrap();
+    }
 }
 
 /// A project's delete names the uid: without it, or with another one, nothing is written. Nor with

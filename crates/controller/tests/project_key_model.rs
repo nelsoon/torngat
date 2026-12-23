@@ -2,7 +2,7 @@
 //! `Volume.Key`, `Volume.DestroyKey`, the leader's pass, a project's mark, put back and
 //! `Project.End`, its name made again, and a taken-over serving program that writes what it can
 //! (state keys that name another project's uid, a project's own state changed and written back,
-//! volumes hidden from the end). One operation is held at a random place while others run whole. The
+//! volumes hidden from the end), and the operator's freeze and its lift. One operation is held at a random place while others run whole. The
 //! rules checked after every step are [`Model::check`]'s; at the end, without the hostile writer,
 //! every project can be ended ([`Model::end_all`]). Each step is printed after its seed, for a run
 //! that fails.
@@ -59,6 +59,10 @@ fn path(p: usize) -> Scope {
     }
 }
 
+fn freeze(p: usize) -> Key {
+    torngat_seam::holds::key_of(&path(p)).unwrap().unwrap()
+}
+
 /// One operation. A volume is its project's place, its own, and its uid.
 #[derive(Debug, Clone)]
 enum Op {
@@ -84,6 +88,9 @@ enum Op {
     DropState(usize),
     /// The hostile writer: the objects of the project's volumes are gone, their keys are not.
     Hide(usize),
+    /// The operator's freeze of the project, on its name. The serving program cannot write one.
+    Freeze(usize),
+    Lift(usize),
 }
 
 /// Where an operation is held.
@@ -235,6 +242,14 @@ impl World {
                     self.drop_volume(p, v).await;
                 }
             }
+            Op::Freeze(p) => {
+                let put = self.store.put(freeze(p), vec![], Precondition::None);
+                put.await.unwrap();
+            }
+            Op::Lift(p) => {
+                let lift = self.store.delete(freeze(p), Precondition::None);
+                lift.await.unwrap();
+            }
         }
         Done::Nothing
     }
@@ -248,6 +263,8 @@ struct Tally {
     /// Ends that left a live key record, another path's, as it was.
     ended_beside: usize,
     end_refused: usize,
+    /// Of those, as the project is frozen.
+    end_frozen: usize,
     end_conflicts: usize,
     /// Volumes refused as their project's key is destroyed.
     denied: usize,
@@ -272,7 +289,7 @@ struct Model {
 impl Model {
     fn op(&mut self) -> Op {
         let (p, v) = (self.rng.below(PATHS), self.rng.below(VOLUMES));
-        match self.rng.below(20) {
+        match self.rng.below(22) {
             0 | 1 => {
                 let uid = Uuid::now_v7();
                 self.uids.push(uid);
@@ -298,6 +315,8 @@ impl Model {
                 }
             }
             17 => Op::DropState(p),
+            18 if self.rng.one_in(2) => Op::Freeze(p),
+            18 | 19 => Op::Lift(p),
             _ => Op::Hide(p),
         }
     }
@@ -325,6 +344,7 @@ impl Model {
                 let forge = Op::Forge { p, uid, deleting };
                 vec![forge, Op::Key(p, v, self.volumes[p][v])]
             }
+            Op::End { p, .. } if self.rng.one_in(3) => vec![Op::Freeze(p)],
             Op::Key(p, ..) if self.rng.one_in(2) => vec![Op::Mark(p), Op::End { p, stale: false }],
             _ => (0..self.rng.below(4)).map(|_| self.op()).collect(),
         }
@@ -419,7 +439,7 @@ impl Model {
         for p in 0..PATHS {
             let uid = Uuid::now_v7();
             self.uids.push(uid);
-            let mut ops = vec![Op::Create(p, uid), Op::PutBack(p)];
+            let mut ops = vec![Op::Lift(p), Op::Create(p, uid), Op::PutBack(p)];
             ops.extend((0..VOLUMES).map(|v| Op::Delete(p, v, self.volumes[p][v])));
             ops.extend([Op::Pass, Op::Mark(p)]);
             for op in ops {
@@ -459,6 +479,9 @@ impl Model {
             }
             Done::End(p, uid, Ok(())) => {
                 self.tally.ended += 1;
+                // What ran beside it was whole before its write.
+                let frozen = self.w.store.get(&freeze(p)).await.unwrap();
+                assert_eq!(frozen, None, "{p} ended and is frozen");
                 let of_path = live.values().filter(|r| r.scope == path(p)).count();
                 assert_eq!(of_path, 0, "{p} ended with live volume keys");
                 let (_, record) = &self.projects[&uid];
@@ -470,7 +493,10 @@ impl Model {
                     }
                 }
             }
-            Done::End(_, _, Err(OpError::Refused(_))) => self.tally.end_refused += 1,
+            Done::End(_, _, Err(OpError::Refused(why))) => {
+                self.tally.end_refused += 1;
+                self.tally.end_frozen += usize::from(why.contains("is frozen"));
+            }
             Done::End(_, _, Err(OpError::Conflict(_) | OpError::NotFound(_))) => {
                 self.tally.end_conflicts += 1;
             }
@@ -579,8 +605,9 @@ async fn run(seed: u64) -> Tally {
 }
 
 /// Whatever the order, and whatever a taken-over serving program writes: no volume key that is
-/// alive is under a destroyed project key, no project ends while one of its path is alive, and a
-/// destroyed key stays so. And whatever it left, every project can then be ended.
+/// alive is under a destroyed project key, no project ends while one of its path is alive or while
+/// it is frozen, and a destroyed key stays so. And whatever it left, every project can then be
+/// ended.
 #[test]
 fn no_order_leaves_a_live_volume_key_under_a_destroyed_project_key() {
     // Most of a seed's time is its store's syncs: the seeds share the time.
@@ -606,6 +633,7 @@ fn no_order_leaves_a_live_volume_key_under_a_destroyed_project_key() {
     least("ends", 20, |t| t.ended);
     least("ends beside another path's key", 3, |t| t.ended_beside);
     least("ends refused", 50, |t| t.end_refused);
+    least("ends refused for a freeze", 10, |t| t.end_frozen);
     least("ends too late", 50, |t| t.end_conflicts);
     least("keys denied", 4, |t| t.denied);
 }
