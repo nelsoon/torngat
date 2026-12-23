@@ -347,13 +347,16 @@ async fn a_lag_never_splits_a_group() {
 async fn a_transaction_on_a_stalled_disk_is_unavailable_in_time_and_commits_later() {
     let net = TestNet::default();
     let dir = TempDir::new().unwrap();
-    let bound = Duration::from_millis(400);
-    let s = open(&net, dir.path(), 1).await.with_timeouts(bound, bound);
+    let s = open(&net, dir.path(), 1).await;
     s.initialize(members(&[1])).await.unwrap();
     wait_leader(&[&s], None).await;
     s.put(key("before"), b"0".to_vec(), Precondition::None)
         .await
         .unwrap();
+    // Only from here: the setup above goes through the store's own bounds (#139: on a loaded
+    // machine its write took more than 400 ms and answered `Unavailable`).
+    let bound = Duration::from_millis(400);
+    let s = s.with_timeouts(bound, bound);
     let stall = Duration::from_secs(3);
     s.stall_apply_until(tokio::time::Instant::now() + stall)
         .unwrap();
