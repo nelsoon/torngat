@@ -69,7 +69,11 @@ impl Login {
     /// What it said and wrote, without the address's random values: `eyJ`, by which
     /// `checked_output` knows a token, can be in one. Each is shorter than any token.
     fn end(mut self) -> Out {
-        let random = ["state", "nonce", "code_challenge"].map(|name| self.asked(name));
+        // Without the person's yes, it ended before the address.
+        let addressed = self.url().starts_with("https://");
+        let random = ["state", "nonce", "code_challenge"].iter();
+        let random = random.filter(|_| addressed).map(|name| self.asked(name));
+        let random: Vec<String> = random.collect();
         let (mut stdout, mut stderr) = (String::new(), self.said);
         for value in random {
             assert_eq!(value.len(), 43, "{value}");
