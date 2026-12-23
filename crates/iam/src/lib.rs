@@ -268,16 +268,29 @@ mod tests {
         }
     }
 
-    /// An account has nothing by default: where nothing was read for it, it is never allowed.
+    /// An account has nothing by default: nothing is decided for it where nothing was read, and it
+    /// is refused where no grant was found.
     #[test]
     fn a_service_account_is_not_allowed_everything() {
         let (roles, facts) = (Roles::default(), Facts::default());
+        let platform = NodeFacts {
+            node: Node::Platform {},
+            parent: None,
+            state: None,
+            bindings: Vec::new(),
+        };
+        let no_grant = Facts {
+            chain: vec![platform],
+            providers: Vec::new(),
+        };
         let who = roles.who(&account(AccountOwner::Platform {}, 1));
         for p in Permission::ALL {
             for scope in [Scope::Platform, PROJECT] {
                 let decided = roles.decide(&facts, &who, *p, scope);
-                assert!(!matches!(decided, Ok(Outcome::Allow { .. })), "{decided:?}");
+                assert_eq!(decided, Err(Undecided::BrokenChain));
             }
+            let decided = roles.decide(&no_grant, &who, *p, Scope::Platform);
+            assert!(matches!(decided, Ok(Outcome::Deny { .. })), "{decided:?}");
         }
     }
 
