@@ -275,10 +275,14 @@ fn forge(mut body: Value) -> Value {
 
 /// What is stored of the object at `one`, if it is of a tenant: its routes do not show it whole.
 async fn stored(e: &Env, one: &str) -> Option<Value> {
-    let segs: Vec<_> = one.strip_prefix("/v1/orgs/")?.split('/').collect();
+    let mut segs: Vec<_> = one.strip_prefix("/v1/orgs/")?.split('/').collect();
     let (keyspace, above) = match segs[..] {
         [_] => ("tenancy", "organizations"),
-        [_, _, _] => ("tenancy", "orgs"),
+        [_, "projects", _] => ("tenancy", "orgs"),
+        [_, "identityProviders", _] => {
+            segs[1] = "providers";
+            ("iam", "orgs")
+        }
         [_, _, _, "instances", _] => ("compute", "orgs"),
         [_, _, _, "volumes", _] => ("storage", "orgs"),
         [_, _, _, "images", _] => ("images", "orgs"),
