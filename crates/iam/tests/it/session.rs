@@ -4,8 +4,8 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Format, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, Person, SessionCount,
-    SessionDamage, SignIn, StoredSession, Subject,
+    MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, Owner, Person, SessionDamage,
+    SignIn, StoredSession, Subject,
 };
 use torngat_pki::{SessionId, SessionToken};
 use uuid::Uuid;
@@ -22,8 +22,8 @@ const STORED: &str = concat!(
     r#""owner_uid":"00000000-0000-0000-0000-000000000001","principal":{"kind":"user","#,
     r#""owner":{"kind":"organization","org":"acme","uid":"00000000-0000-0000-0000-000000000001"},"#,
     r#""provider":"corp","provider_uid":"00000000-0000-0000-0000-000000000007","#,
-    r#""provider_generation":3,"subject":"ann","groups":["dev"],"groups_are_names":true},"#,
-    r#""token_iat":"2026-12-23T10:00:00Z","create_time":"2026-12-23T10:00:05Z","#,
+    r#""provider_generation":3,"token_iat":"2026-12-23T10:00:00Z","#,
+    r#""subject":"ann","groups":["dev"],"groups_are_names":true},"create_time":"2026-12-23T10:00:05Z","#,
     r#""expire_time":"2026-12-23T11:00:00Z","#,
     r#""client":"cli","bound_key":null,"ceiling":"none","acting_for":null}"#
 );
@@ -37,8 +37,14 @@ fn id() -> SessionId {
     token("09").id().clone()
 }
 
+const HOME: Owner = Owner::Organization(Uuid::from_u128(1));
+
+fn decode_at(owner: Owner, value: &str) -> Result<StoredSession, SessionDamage> {
+    StoredSession::decode(owner, &id(), value.as_bytes())
+}
+
 fn decode(value: &str) -> Result<StoredSession, SessionDamage> {
-    StoredSession::decode(&id(), value.as_bytes())
+    decode_at(HOME, value)
 }
 
 /// [`STORED`] with `from`, which it has, made `to`.
@@ -89,14 +95,19 @@ fn make(person: &Person, now: OffsetDateTime) -> Made {
 fn the_session_record_known_answer() {
     let not_stated = with(r#"["dev"]"#, "null");
     let none = with(r#"["dev"]"#, "[]");
-    for known in [STORED, &not_stated, &none, &operator()] {
-        let value = decode(known).unwrap().encode().unwrap().unwrap();
+    for (owner, known) in [
+        (HOME, STORED),
+        (HOME, &not_stated),
+        (HOME, &none),
+        (Owner::Platform, &operator()),
+    ] {
+        let value = decode_at(owner, known).unwrap().encode().unwrap().unwrap();
         assert_eq!(String::from_utf8(value).unwrap(), known);
     }
     // What is made is that same record, but for its random secret.
     let (token, made) = make(&ann(Groups::Stated(vec!["dev".into()])), at(5)).unwrap();
     let value = made.encode().unwrap().unwrap();
-    assert_eq!(StoredSession::decode(token.id(), &value), Ok(made));
+    assert_eq!(StoredSession::decode(HOME, token.id(), &value), Ok(made));
     let value = String::from_utf8(value).unwrap();
     assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), STORED);
 
@@ -117,12 +128,11 @@ fn a_session_gives_back_its_person() {
         assert!(session.person() == Some(ann(groups)));
         assert!(session.groups_are_names());
         assert_eq!(session.provider_generation(), 3);
-        assert_eq!(session.owner_uid(), Some(Uuid::from_u128(1)));
         assert_eq!((session.token_iat(), session.create_time()), (at(0), at(5)));
         assert_eq!(session.client().as_str(), "cli");
     }
-    let operator = decode(&operator()).unwrap();
-    assert!(operator.person().is_none() && operator.owner_uid().is_none());
+    let operator = decode_at(Owner::Platform, &operator()).unwrap();
+    assert!(operator.person().is_none());
 }
 
 /// It ends when the token did, to the moment, and none is made after that, or for longer than any
@@ -155,8 +165,8 @@ fn a_stored_session_is_proved_by_its_token_alone() {
 /// Each of these would give its holder more than it says if it were passed over.
 #[test]
 fn a_session_with_a_field_that_nothing_enforces_is_refused() {
-    let own = format!(r#""owner_uid":"{ACME}""#);
-    let guest = format!(r#""owner_uid":"{OTHER}""#);
+    let own = format!(r#""org":"acme","uid":"{ACME}""#);
+    let guest = format!(r#""org":"other","uid":"{OTHER}""#);
     for (from, to, field) in [
         (r#""bound_key":null"#, r#""bound_key":"ab""#, "bound_key"),
         (r#""bound_key":null"#, r#""bound_key":{}"#, "bound_key"),
@@ -170,14 +180,35 @@ fn a_session_with_a_field_that_nothing_enforces_is_refused() {
     }
 }
 
+/// A session is nobody's at another organization, at one made again under the name, and across to
+/// the platform and back.
+#[test]
+fn a_session_is_read_only_for_its_own_owner() {
+    let another = Owner::Organization(Uuid::from_u128(2));
+    let operator = operator();
+    for (owner, value) in [
+        (another, STORED),
+        (Owner::Platform, STORED),
+        (HOME, &operator),
+    ] {
+        let refused = decode_at(owner, value);
+        assert_eq!(refused, Err(SessionDamage::AnotherOwner), "{owner:?}");
+    }
+}
+
 /// V21: one that is damaged or of a later version gives nothing, and the line for the log has
 /// nothing of it.
 #[test]
 fn a_damaged_session_is_nobody_s_and_is_told_without_its_content() {
-    use SessionDamage::{AnotherHolder, BadIdentity, BadTimes, TooLong, Unreadable};
+    use SessionDamage::{AnotherHolder, AnotherOwner, BadIdentity, BadTimes, TooLong, Unreadable};
     let nil = Uuid::nil().to_string();
     let null_owner = operator().replace(r#""v":1"#, r#""v":1,"owner_uid":null"#);
     let generation = r#""provider_generation":3"#;
+    let issued = r#""token_iat":"2026-12-23T10:00:00Z""#;
+    // As far ahead as a provider's clock can be.
+    assert!(decode(&with(issued, r#""token_iat":"2026-12-23T10:01:05Z""#)).is_ok());
+    let none = Owner::Organization(Uuid::nil());
+    assert_eq!(decode_at(none, &with(ACME, &nil)), Err(BadIdentity));
     for (value, why) in [
         (String::new(), Unreadable),
         ("null".into(), Unreadable),
@@ -188,6 +219,14 @@ fn a_damaged_session_is_nobody_s_and_is_told_without_its_content() {
         (with(r#""v":1"#, r#""v":1,"more":1"#), Unreadable),
         (with(r#""org":"acme""#, r#""org":"acme","x":1"#), Unreadable),
         (with(r#""kind":"user""#, r#""kind":"robot""#), Unreadable),
+        (
+            with(r#""kind":"user""#, r#""kind":"user","x":1"#),
+            Unreadable,
+        ),
+        (
+            operator().replace(r#""platform""#, r#""platform","x":1"#),
+            Unreadable,
+        ),
         (with(r#""client":"cli""#, r#""client":"C L I""#), Unreadable),
         // What says nothing is never read as "none".
         (with(&format!("{generation},"), ""), Unreadable),
@@ -198,13 +237,21 @@ fn a_damaged_session_is_nobody_s_and_is_told_without_its_content() {
         (null_owner, Unreadable),
         (with("dev", &"a".repeat(MAX_SESSION_RECORD_LEN)), TooLong),
         (with(generation, r#""provider_generation":0"#), BadIdentity),
-        (with(ACME, &nil), BadIdentity),
+        (with(ACME, &nil), AnotherOwner),
         (with(CORP, &nil), BadIdentity),
         (with(SECRET_SHA256, &SECRET_SHA256[1..]), BadIdentity),
         (with(r#""ann""#, r#""a\nb""#), BadIdentity),
         (with(r#""ann""#, r#""bob""#), AnotherHolder),
         (with("23T11:00:00Z", "24T10:00:01Z"), BadTimes),
         (with("T11:00:00Z", "T10:00:05Z"), BadTimes),
+        (
+            with(issued, r#""token_iat":"2030-12-23T10:00:00Z""#),
+            BadTimes,
+        ),
+        (
+            with(issued, r#""token_iat":"2026-12-23T10:01:06Z""#),
+            BadTimes,
+        ),
     ] {
         let refused = decode(&value).unwrap_err();
         assert_eq!(refused, why, "{value}");
@@ -226,7 +273,7 @@ fn a_session_is_written_only_as_long_as_it_is_read() {
         let person = ann(Groups::Stated(vec!["g".repeat(len)]));
         let (token, session) = make(&person, at(5)).unwrap();
         let value = session.encode().unwrap()?;
-        assert_eq!(StoredSession::decode(token.id(), &value), Ok(session));
+        assert_eq!(StoredSession::decode(HOME, token.id(), &value), Ok(session));
         Some(value.len())
     };
     assert!(session(16 << 10).is_some());

@@ -15,43 +15,26 @@ use torngat_api::identity::{Groups, TOKEN_AGE_SECONDS};
 use torngat_pki::{Holder, PkiError, SessionId, SessionToken};
 use uuid::Uuid;
 
-use crate::{Format, Person, Subject};
+use crate::{Format, Owner, Person, Subject};
 
 /// Longest session as the server stores it, in bytes: its groups are those of a token, which has at
 /// most 16 KiB.
 pub const MAX_SESSION_RECORD_LEN: usize = 20 << 10;
-/// Most sessions of an organization, those that ended and are not yet removed too.
-pub const MAX_SESSIONS_PER_ORGANIZATION: u32 = 4096;
-/// Longest a session can last from when its token was issued: the greatest age that a provider's
-/// record can allow its tokens.
+/// Longest a person's session can last from when their provider's token was issued: the greatest age
+/// that a provider's record can allow its tokens.
 pub const MAX_SESSION_LIFE: Duration = Duration::seconds(*TOKEN_AGE_SECONDS.end() as i64);
+/// How far a provider's clock can be ahead: as much as when its token was checked.
+const TOKEN_LEEWAY: Duration = Duration::seconds(60);
 
-/// Where an organization's session is stored, from the keyspace on:
-/// `iam/orgs/<org>/sessions/<2 digits>/<62 digits>/<id>`, the digits being its holder's.
-pub fn session_path<'a>(org: &'a Name, session: &'a SessionId) -> (&'static str, [&'a str; 6]) {
-    let ((part, rest), id) = (session.holder().parts(), session.id());
-    ("iam", ["orgs", org.as_str(), "sessions", part, rest, id])
-}
+/// A session that was made or read here, so one that holds together. Nothing
+/// changes one: its end is set when it is made.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredSession(Record);
 
-/// [`session_path`] of an operator's session, which belongs to the platform.
-pub fn platform_session_path(session: &SessionId) -> (&'static str, [&str; 5]) {
-    let ((part, rest), id) = (session.holder().parts(), session.id());
-    ("iam", ["platform", "sessions", part, rest, id])
-}
-
-/// Where the [`SessionCount`] of an organization is stored.
-pub fn session_count_path(org: &Name) -> (&'static str, [&str; 3]) {
-    ("iam", ["orgs", org.as_str(), "sessioncount"])
-}
-
-/// Where the platform's is.
-pub const PLATFORM_SESSION_COUNT_PATH: (&str, [&str; 2]) = ("iam", ["platform", "sessioncount"]);
-
-/// A session as stored, at-rest format version 1: JSON with these fields and no other. Its key says
-/// where it counts and whose it is. Nothing here changes one: its end is set when it is made.
+/// A session as stored, at-rest format version 1: JSON with these fields and no other.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StoredSession {
+struct Record {
     v: Format,
     secret_sha256: String,
     /// The uid of the organization it is a session at; left out for the platform.
@@ -62,16 +45,13 @@ pub struct StoredSession {
     )]
     owner_uid: Option<Uuid>,
     principal: SessionPrincipal,
-    /// When the provider issued the token it was made from.
-    #[serde(with = "time::serde::rfc3339")]
-    token_iat: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     create_time: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     expire_time: OffsetDateTime,
     client: Name,
     // The three that narrow a session or say for whom it acts. Nothing enforces one yet, so only
-    // `null`, `"none"` and `null` pass (`check`).
+    // `null`, `"none"` and `null` pass.
     bound_key: Value,
     ceiling: Value,
     acting_for: Value,
@@ -97,6 +77,9 @@ struct SessionUser {
     provider: Name,
     provider_uid: Uuid,
     provider_generation: u64,
+    /// When the provider issued the token it was made from.
+    #[serde(with = "time::serde::rfc3339")]
+    token_iat: OffsetDateTime,
     subject: String,
     groups: Groups,
     groups_are_names: bool,
@@ -124,7 +107,9 @@ pub enum SessionDamage {
     BadIdentity,
     #[error("it is of another person than its key's")]
     AnotherHolder,
-    #[error("it ends before it begins, or outlasts any token")]
+    #[error("it is at another organization than its key's, or not the platform's")]
+    AnotherOwner,
+    #[error("it ends before it begins, is older than its token, or outlasts any token")]
     BadTimes,
     #[error("its {0} is not enforced yet")]
     NotEnforced(&'static str),
@@ -169,7 +154,7 @@ impl StoredSession {
         }
         let holder = Holder::person(person.provider_uid, person.subject.as_str());
         let token = SessionToken::generate(holder)?;
-        let session = Self {
+        let record = Record {
             v: Format,
             secret_sha256: token.secret_sha256(),
             owner_uid: Some(person.organization_uid),
@@ -181,11 +166,11 @@ impl StoredSession {
                 provider: person.provider.clone(),
                 provider_uid: person.provider_uid,
                 provider_generation: from.provider_generation,
+                token_iat: from.token_iat,
                 subject: person.subject.as_str().to_owned(),
                 groups: person.groups.clone(),
                 groups_are_names: from.groups_are_names,
             }),
-            token_iat: from.token_iat,
             create_time: now,
             expire_time: person.until,
             client,
@@ -193,44 +178,60 @@ impl StoredSession {
             ceiling: "none".into(),
             acting_for: Value::Null,
         };
-        session.check(token.id())?;
+        let owner = Owner::Organization(person.organization_uid);
+        let session = Self::checked(record, owner, token.id())?;
         Ok((token, session))
     }
 
-    /// The session stored under `id`.
-    pub fn decode(id: &SessionId, value: &[u8]) -> Result<Self, SessionDamage> {
-        let session: Self = read(value)?;
-        session.check(id)?;
-        Ok(session)
+    /// The session stored under `id` of `owner`: the organization there is now, by its uid, or the
+    /// platform.
+    pub fn decode(owner: Owner, id: &SessionId, value: &[u8]) -> Result<Self, SessionDamage> {
+        if value.len() > MAX_SESSION_RECORD_LEN {
+            return Err(SessionDamage::TooLong);
+        }
+        // serde would read an array too, as the fields in their order.
+        if !value.starts_with(b"{") {
+            return Err(SessionDamage::Unreadable);
+        }
+        let record = serde_json::from_slice(value).map_err(|_| SessionDamage::Unreadable)?;
+        Self::checked(record, owner, id)
     }
 
     /// As stored; `None` when that would be longer than a session is read.
     pub fn encode(&self) -> Result<Option<Vec<u8>>, serde_json::Error> {
-        let value = serde_json::to_vec(self)?;
+        let value = serde_json::to_vec(&self.0)?;
         Ok((value.len() <= MAX_SESSION_RECORD_LEN).then_some(value))
     }
 
-    fn check(&self, id: &SessionId) -> Result<(), SessionDamage> {
+    /// The one way to have a session.
+    fn checked(record: Record, owner: Owner, id: &SessionId) -> Result<Self, SessionDamage> {
         for (field, unused) in [
-            ("bound_key", self.bound_key.is_null()),
-            ("ceiling", self.ceiling == "none"),
-            ("acting_for", self.acting_for.is_null()),
+            ("bound_key", record.bound_key.is_null()),
+            ("ceiling", record.ceiling == "none"),
+            ("acting_for", record.acting_for.is_null()),
         ] {
             if !unused {
                 return Err(SessionDamage::NotEnforced(field));
             }
         }
-        let user = self.user();
+        if record
+            .owner_uid
+            .map_or(Owner::Platform, Owner::Organization)
+            != owner
+        {
+            return Err(SessionDamage::AnotherOwner);
+        }
+        let SessionPrincipal::User(user) = &record.principal;
         let home = match user.owner {
-            ProviderOwner::Platform {} => None,
-            ProviderOwner::Organization { uid, .. } => Some(uid),
+            ProviderOwner::Platform {} => Owner::Platform,
+            ProviderOwner::Organization { uid, .. } => Owner::Organization(uid),
         };
         // A guest: a person of one organization with a session at another.
-        if self.owner_uid != home {
+        if owner != home {
             return Err(SessionDamage::NotEnforced("principal's owner"));
         }
-        if torngat_pki::unhex::<32>(&self.secret_sha256).is_none()
-            || home.is_some_and(|uid| uid.is_nil())
+        if torngat_pki::unhex::<32>(&record.secret_sha256).is_none()
+            || home == Owner::Organization(Uuid::nil())
             || user.provider_uid.is_nil()
             || user.provider_generation == 0
             || Subject::new(&user.subject).is_err()
@@ -240,26 +241,30 @@ impl StoredSession {
         if Holder::person(user.provider_uid, &user.subject) != *id.holder() {
             return Err(SessionDamage::AnotherHolder);
         }
-        let latest = self.token_iat.saturating_add(MAX_SESSION_LIFE);
-        if self.expire_time <= self.create_time || self.expire_time > latest {
+        // The bounds of a session made from a provider's token; another kind of caller has its own.
+        let (create, expire) = (record.create_time, record.expire_time);
+        if expire <= create
+            || user.token_iat > create.saturating_add(TOKEN_LEEWAY)
+            || expire > user.token_iat.saturating_add(MAX_SESSION_LIFE)
+        {
             return Err(SessionDamage::BadTimes);
         }
-        Ok(())
+        Ok(Self(record))
     }
 
     fn user(&self) -> &SessionUser {
-        let SessionPrincipal::User(user) = &self.principal;
+        let SessionPrincipal::User(user) = &self.0.principal;
         user
     }
 
     /// What [`SessionToken::proves`] compares with.
     pub fn secret_sha256(&self) -> &str {
-        &self.secret_sha256
+        &self.0.secret_sha256
     }
 
     /// Whether it is over at `now`, with no leeway.
     pub fn ended(&self, now: OffsetDateTime) -> bool {
-        now >= self.expire_time
+        now >= self.0.expire_time
     }
 
     /// The caller it makes, who ends with it. `None` for an operator, whom no [`Person`] is yet.
@@ -275,7 +280,7 @@ impl StoredSession {
             provider_uid: user.provider_uid,
             subject: Subject::new(&user.subject).ok()?,
             groups: user.groups.clone(),
-            until: self.expire_time,
+            until: self.0.expire_time,
         })
     }
 
@@ -289,24 +294,20 @@ impl StoredSession {
         self.user().groups_are_names
     }
 
-    pub fn owner_uid(&self) -> Option<Uuid> {
-        self.owner_uid
-    }
-
     pub fn token_iat(&self) -> OffsetDateTime {
-        self.token_iat
+        self.user().token_iat
     }
 
     pub fn create_time(&self) -> OffsetDateTime {
-        self.create_time
+        self.0.create_time
     }
 
     pub fn expire_time(&self) -> OffsetDateTime {
-        self.expire_time
+        self.0.expire_time
     }
 
     pub fn client(&self) -> &Name {
-        &self.client
+        &self.0.client
     }
 }
 
@@ -314,8 +315,8 @@ impl StoredSession {
 impl fmt::Debug for StoredSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredSession")
-            .field("client", &self.client)
-            .field("expire_time", &self.expire_time)
+            .field("client", &self.0.client)
+            .field("expire_time", &self.0.expire_time)
             .finish_non_exhaustive()
     }
 }
