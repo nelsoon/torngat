@@ -1,5 +1,4 @@
-//! `torngat placement`: which node, or which storage pool, everything is on. For the operator: a
-//! project's own lists do not say it.
+//! `torngat placement`: which node, or which storage pool, everything is on. For the operator.
 
 use std::fmt::Write as _;
 

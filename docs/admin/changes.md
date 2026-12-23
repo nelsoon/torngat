@@ -66,9 +66,8 @@ of its reads, lists, creates and changes:
 | volume | `status.pool`, `status.granted_bytes`, `status.formatted`, `status.format_started`, `status.open`, `status.fill.volume`, `status.fill.size_bytes` |
 | image | `status.node`, `status.node_uid` |
 
-- The operator's new lists, `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, or
-  [`torngat placement`](cli.md#where-instances-volumes-and-images-are), show for every project the cell, the node, the
-  runtime, the pool, `granted_bytes`, `formatted` and `open`. The other fields of the table are shown nowhere any more.
+- The operator's lists of [the next entry](#where-every-projects-instances-volumes-and-images-are) show them, but for
+  `status.format_started`, `status.fill.volume` and `status.fill.size_bytes`, which are shown nowhere any more.
 - `status.message` and the error of an operation are still shown as the platform wrote them, and can hold the words of a
   node: a device, a path or the name of a pool.
 - `torngat instance list` has no `NODE` column any more: use `torngat placement instances`.
@@ -76,6 +75,12 @@ of its reads, lists, creates and changes:
   before the update. What a script sends does not change.
 - The version of the client before this one shows `-` for the node.
 - `metadata.etag` is still shown, and holds the cluster's id and a number that grows with each write of the platform.
+
+## Where every project's instances, volumes and images are
+
+- The operator reads it with `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, or
+  [`torngat placement`](cli.md#where-instances-volumes-and-images-are): for every project the cell, the node, the runtime,
+  the pool, `granted_bytes`, `formatted` and `open`. Only the platform's administrator may.
 
 ## A limit on API requests at once
 

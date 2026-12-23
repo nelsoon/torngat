@@ -1,7 +1,6 @@
 //! Where instances, volumes and images are: for the operator, of every project and of the platform.
 //! They are answered as a type of their own ([`torngat_api::placement`]), with nothing of what a
-//! customer wrote in them. A tenant's routes answer views, which do not say where a thing is
-//! ([`crate::answer`]).
+//! customer wrote in them but the names.
 
 use std::sync::{Mutex, PoisonError};
 

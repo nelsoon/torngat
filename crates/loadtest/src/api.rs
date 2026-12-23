@@ -411,8 +411,8 @@ impl Api {
     }
 
     /// Every instance of `project` (`org/project`): its node and generation, read page by page
-    /// (not one view: the checks allow for that), from the platform's placement list, as a
-    /// project's own list does not say the node.
+    /// (not one view: the checks allow for that), from the platform's placement list: the
+    /// node is the operator's to know.
     pub async fn instances(&self, project: &str) -> Result<ApiView, ApiError> {
         let started = Instant::now();
         let (org, p) = split_project(project);
