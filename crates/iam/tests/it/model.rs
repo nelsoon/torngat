@@ -496,3 +496,28 @@ fn a_damaged_grant_never_widens_a_decision() {
     });
     assert!(lost > 500, "{lost} would have been allowed");
 }
+
+/// Tags and the time are there for what is to come: whatever they are, the answer is the one without
+/// them (#559).
+#[test]
+fn tags_and_the_time_change_no_decision() {
+    let catalogue = catalogue();
+    let (mut allowed, mut tagged) = (0, 0);
+    each_case(|r, plan, mut facts, who, p, spot| {
+        let node = plan.node(spot);
+        let before = decide(&catalogue, &facts, who, p, scope(&node));
+        for on in &mut facts.chain {
+            for key in 0..r.below(3) {
+                let value = uid(410 + r.below(3) as u128);
+                on.tags.insert(uid(400 + key as u128), value);
+                tagged += 1;
+            }
+        }
+        let at = i64::try_from(r.below(4_000_000_000)).unwrap();
+        facts.now = Some(time::OffsetDateTime::from_unix_timestamp(at).unwrap());
+        let after = decide(&catalogue, &facts, who, p, scope(&node));
+        assert_eq!(before, after, "{plan:?}");
+        allowed += usize::from(matches!(after, Ok(Outcome::Allow { .. })));
+    });
+    assert!(allowed > 500 && tagged > 5_000, "{allowed}, {tagged}");
+}

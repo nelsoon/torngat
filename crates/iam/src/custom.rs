@@ -80,8 +80,8 @@ pub struct Custom {
     pub inactive: BTreeSet<String>,
 }
 
-/// The version of the format of a [`StoredRole`] and of a [`crate::BindingRecord`]: `1`, and no
-/// other is read.
+/// The version of the format of a [`StoredRole`], of a [`crate::BindingRecord`] and of the records of
+/// tags ([`crate::StoredTagKey`], [`crate::encode_tags`]): `1`, and no other is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
 pub struct Format;
@@ -274,7 +274,7 @@ mod tests {
     use crate::decide::first_lacking_implied;
     use crate::{
         BindingRecord, Catalogue, Class, Facts, Give, NodeFacts, Outcome, Owner, Provider,
-        StoredBinding, User, Who, decide, may_give_role,
+        StoredBinding, Tags, User, Who, decide, may_give_role,
     };
 
     const SPLIT: Permission = Permission::ComputeInstancesUpdate;
@@ -315,11 +315,13 @@ mod tests {
                     id: id.to_string(),
                     binding: Some(grant),
                 }],
+                tags: Tags::new(),
             }],
             providers: vec![Provider {
                 uid: corp,
                 disabled: false,
             }],
+            now: None,
         };
         let who = Who::User(User {
             owner: Owner::Organization(acme),
