@@ -406,8 +406,8 @@ impl ApiError {
     }
 
     /// The one entry of the `details`: which bound on the requests served at once
-    /// ([`crate::places`]) refused the request, which role binding gives the same, or which key it is already; or the
-    /// permission it lacks and the roles that would do.
+    /// ([`crate::places`]) refused the request, which role binding gives the same, or which
+    /// key it is already; or the permission it lacks and the roles that would do.
     fn detail(&self) -> Option<ErrorDetail> {
         let place = || BTreeMap::from([("place".to_owned(), "request".to_owned())]);
         let none = BTreeMap::new();

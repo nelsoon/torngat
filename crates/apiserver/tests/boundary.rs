@@ -1247,7 +1247,8 @@ const FREEZE: &str = "/v1/platform/freezes/{id}";
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
 /// and a status: node registrations, administrator keys, join tokens, role bindings, service
-/// accounts (`load/tests/accounts.rs`) and the settings (`PUT`); those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
+/// accounts (`load/tests/accounts.rs`) and the settings (`PUT`); those with a `validate()` are in
+/// [`every_validate_runs_on_the_other_requests`].
 #[test]
 fn the_kinds_checked_are_every_kind_a_client_writes() {
     let kinds = kinds();

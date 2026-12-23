@@ -26,9 +26,8 @@ fn fingerprint(n: u8) -> String {
 /// fails then, and does not hang.
 async fn made(reached: oneshot::Receiver<()>) {
     let waited = tokio::time::timeout(Duration::from_secs(20), reached).await;
-    waited
-        .expect("the change came to the paused read within 20 s")
-        .unwrap();
+    assert!(waited.is_ok(), "no change came to the paused read in 20 s");
+    waited.unwrap().unwrap();
 }
 
 /// A request for the key `name` with the fingerprint number `n`.
@@ -360,7 +359,7 @@ async fn a_deleted_account_leaves_no_key() {
     e.new_key("web", "ci", 3).await;
     let uri = format!("{ALL}/app");
     let old = first["metadata"]["etag"].as_str().unwrap();
-    let late = format!("{uri}?etag={old}");
+    let late = format!("{uri}?etag={}", old.replace('"', "%22"));
     e.refused(
         ("DELETE", &late, json!({})),
         StatusCode::CONFLICT,

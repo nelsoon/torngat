@@ -136,9 +136,20 @@ struct Decided {
     writes: Vec<Operation>,
 }
 
-/// Makes `change`, and answers the account after it with the revision of its record. When anything
-/// it was decided from has changed meanwhile, all is read again.
+/// Makes `change` in a task of its own, and answers the account after it with the revision of its
+/// record.
 async fn write(
+    st: &AppState,
+    by: Authorized,
+    a: AccountName,
+    change: Change,
+) -> Result<(AccountRecord, u64), ApiError> {
+    let st = st.clone();
+    in_own_task(async move { write_in(&st, &by, &a, change).await }).await
+}
+
+/// [`write`]. When anything the change was decided from has changed meanwhile, all is read again.
+async fn write_in(
     st: &AppState,
     authorized: &Authorized,
     a: &AccountName,
@@ -279,7 +290,8 @@ async fn decide(
         }
         Change::RemoveKey(named) => {
             let at = account.keys.iter().position(|k| k.name == *named);
-            let at = at.ok_or_else(|| ApiError::NotFound(format!("{}/keys/{named}", a.path())))?;
+            let at =
+                at.ok_or_else(|| ApiError::NotFound(format!("key {named} of {}", a.path())))?;
             let removed = account.keys.remove(at);
             let (as_read, count) = fewer_keys(st, a, 1).await?;
             let writes = [gone(&removed)?].into_iter().chain(count).collect();
@@ -326,7 +338,7 @@ async fn new_key(
         return Err(ApiError::KeyRecorded(same.name.clone()));
     }
     if account.keys.iter().any(|k| k.name == asked.name) {
-        let what = format!("{}/keys/{}", a.path(), asked.name);
+        let what = format!("key {} of {}", asked.name, a.path());
         return Err(ApiError::AlreadyExists(what));
     }
     if account.keys.len() >= MAX_ACCOUNT_KEYS {
@@ -488,7 +500,8 @@ pub async fn create_service_account(
 ) -> Result<Show<ServiceAccount>, ApiError> {
     let a = AccountName::parse(&org, &query(q)?.service_account_id)?;
     let change = Change::Create(body(b)?);
-    changed_to(st, by, a, change).await
+    let (account, revision) = write(&st, by, a, change).await?;
+    Ok(Show(shown(&st, account, revision)))
 }
 
 pub async fn update_service_account(
@@ -499,21 +512,8 @@ pub async fn update_service_account(
 ) -> Result<Show<ServiceAccount>, ApiError> {
     let a = AccountName::parse(&org, &account)?;
     let change = Change::Update(body(b)?);
-    changed_to(st, by, a, change).await
-}
-
-/// Makes `change`, and answers the account after it.
-async fn changed_to(
-    st: AppState,
-    by: Authorized,
-    a: AccountName,
-    change: Change,
-) -> Result<Show<ServiceAccount>, ApiError> {
-    in_own_task(async move {
-        let (account, revision) = write(&st, &by, &a, change).await?;
-        Ok(Show(shown(&st, account, revision)))
-    })
-    .await
+    let (account, revision) = write(&st, by, a, change).await?;
+    Ok(Show(shown(&st, account, revision)))
 }
 
 /// Deletes an account and its keys. The roles given to it stay until they are removed, and give
@@ -526,7 +526,7 @@ pub async fn delete_service_account(
 ) -> Result<Show<Empty>, ApiError> {
     let a = AccountName::parse(&org, &account)?;
     let change = Change::Delete(query(q)?.etag.map(Etag));
-    in_own_task(async move { write(&st, &by, &a, change).await }).await?;
+    write(&st, by, a, change).await?;
     Ok(Show(Empty {}))
 }
 
@@ -538,7 +538,7 @@ pub async fn create_service_account_key(
 ) -> Result<Show<ServiceAccountKey>, ApiError> {
     let a = AccountName::parse(&org, &account)?;
     let change = Change::AddKey(body(b)?);
-    let (mut account, _) = in_own_task(async move { write(&st, &by, &a, change).await }).await?;
+    let (mut account, _) = write(&st, by, a, change).await?;
     let added = account.keys.pop().map(shown_key).map(Show);
     added.ok_or_else(|| ApiError::Internal("a key added to an account that has none".into()))
 }
@@ -550,6 +550,6 @@ pub async fn delete_service_account_key(
 ) -> Result<Show<Empty>, ApiError> {
     let a = AccountName::parse(&org, &account)?;
     let change = Change::RemoveKey(name("key", &key)?);
-    in_own_task(async move { write(&st, &by, &a, change).await }).await?;
+    write(&st, by, a, change).await?;
     Ok(Show(Empty {}))
 }
