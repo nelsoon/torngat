@@ -1,6 +1,18 @@
 //! The administrator keys' routes (`/v1/platform/adminKeys`). The keys themselves, and the gate's
 //! reading of them: [`crate::admin_keys`].
 
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::{Extension, Json};
+use torngat_api::Name;
+use torngat_api::admin::{AdminKeyEntry, AdminKeyList, RemoveAdminKey};
+use torngat_iam::Principal;
+use torngat_pki::admin::AdminFingerprint;
+
+use crate::admin_keys::{AdminKey, AdminKeys, read};
+use crate::handlers::{body, query};
+use crate::{ApiError, AppState};
+
 /// Refuses a change of the keys unless `keys` (the list read for its compare-and-swap) still holds
 /// the key the request was made with: one removed after the request was let in changes nothing.
 /// The key itself, never its name: another key may have taken that since. The answer is that key.
@@ -18,18 +30,6 @@ fn still_held(keys: &AdminKeys, by: &Principal) -> Result<AdminFingerprint, ApiE
 pub(crate) fn author(by: &Principal) -> Result<(&Name, AdminFingerprint), ApiError> {
     by.admin_key().ok_or(ApiError::AdminKeyOnly)
 }
-
-use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
-use axum::{Extension, Json};
-use torngat_api::Name;
-use torngat_api::admin::{AdminKeyEntry, AdminKeyList, RemoveAdminKey};
-use torngat_iam::Principal;
-use torngat_pki::admin::AdminFingerprint;
-
-use crate::admin_keys::{AdminKey, AdminKeys, read};
-use crate::handlers::{body, query};
-use crate::{ApiError, AppState};
 
 fn list(keys: &AdminKeys) -> Json<AdminKeyList> {
     Json(AdminKeyList {
@@ -57,7 +57,8 @@ pub async fn get_keys(State(st): State<AppState>) -> Result<Json<AdminKeyList>, 
     Ok(list(&read(&st.seam).await?.0))
 }
 
-/// Adds a key: refused for a name or a key already kept, and past [`MAX_ADMIN_KEYS`].
+/// Adds a key: refused for a name or a key already kept, and past
+/// [`crate::admin_keys::MAX_ADMIN_KEYS`].
 pub async fn add_key(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
