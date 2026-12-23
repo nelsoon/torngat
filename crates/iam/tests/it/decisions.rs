@@ -306,10 +306,15 @@ fn a_platform_person_is_not_an_organization_s() {
     let to = || principal(CORP, "ann");
     w.grant(100, &org("acme"), "admin", to());
     w.grant(101, &Node::Platform {}, "platform.admin", to());
+    assert!(w.allows(&customer, WRITE, &project("acme", "web")));
     let node = Permission::PlatformNodesUpdate;
-    for (who, in_acme, on_platform) in [(&customer, true, false), (&operator, false, true)] {
-        assert_eq!(w.allows(who, WRITE, &project("acme", "web")), in_acme);
-        assert_eq!(w.allows(who, node, &Node::Platform {}), on_platform);
+    assert!(w.allows(&operator, node, &Node::Platform {}));
+    for p in Permission::ALL {
+        for on in everywhere() {
+            let on_platform = on == Node::Platform {};
+            let other = if on_platform { &customer } else { &operator };
+            assert!(!w.allows(other, *p, &on), "{p} on {on}");
+        }
     }
 }
 

@@ -800,7 +800,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   gets a listener, then a program, of its own (#571).
 - An authenticated request that is served here takes a place, or is answered `429` at once
   (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
-  listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the
+  listener and 32 for callers that run the platform (the last 16 of those for administrator keys), and at most 128 for
+  one key from the network. The gate takes it after the key matched and before the
   permission; it is given back when the request, or the task that finishes its work, ends. The version takes none.
   Such a request's body has 30 s, an image part's 30 s without a byte (`body_time.rs`), then `408`.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
