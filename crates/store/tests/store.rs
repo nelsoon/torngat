@@ -2405,7 +2405,8 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/seam/src/server/mod.rs`, `crates/seam/src/client/mod.rs`, #144 S2-5b: the handle's
 /// `transact` spoken over the seam's socket) with the server's tests
 /// (`crates/seam/src/server/tests.rs`), the scheduling caller's tests
-/// (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a: its lists hold for a transaction too), and
+/// (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a: its lists hold for a transaction too), those
+/// of the two callers for the API (`crates/seam/src/tests/api_callers.rs`, #571, likewise), and
 /// the provider networks' address allocations (#144 S2-4n): the interface pass
 /// (`crates/controller/src/interfaces.rs`, an address given on the condition that the provider
 /// network and its record are as read) and the API's provider networks
@@ -2433,7 +2434,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 35] = [
+    const ALLOWED: [&str; 29] = [
         "crates/store/src/lib.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
         "crates/torngatd/tests/store_sides.rs",
@@ -2460,6 +2461,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/seam/src/client/mod.rs",
         "crates/seam/src/server/tests.rs",
         "crates/seam/src/tests/scheduling.rs",
+        "crates/seam/src/tests/api_callers.rs",
         "crates/controller/src/interfaces.rs",
         "crates/apiserver/src/platform/provider_networks.rs",
         "crates/seam/src/remove_instance.rs",
@@ -2509,7 +2511,8 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/controller/src/ops.rs`, #157, likewise), `Node.Remove`
 /// (`crates/seam/src/operations/remove.rs`, #144 S2-2, likewise), the serving program's
 /// handle's tests (`crates/seam/src/tests.rs`) and the scheduling caller's
-/// (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a), the seam's server's tests
+/// (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a), those of the two callers for the API
+/// (`crates/seam/src/tests/api_callers.rs`, #571), the seam's server's tests
 /// (`crates/seam/src/server/tests.rs`, #144 S2-5b: transactions sent over the socket to the
 /// handle) and the scheduler view's tests
 /// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1), the interface pass
@@ -2549,6 +2552,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/tests.rs"
             || f == "crates/seam/src/tests/project_end.rs"
             || f == "crates/seam/src/tests/scheduling.rs"
+            || f == "crates/seam/src/tests/api_callers.rs"
             || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"
             || f == "crates/controller/src/interfaces.rs"

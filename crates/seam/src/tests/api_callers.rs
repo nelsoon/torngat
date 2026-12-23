@@ -90,9 +90,9 @@ fn the_tenant_caller_s_operations_are_a_pinned_list_of_one() {
 }
 
 /// What a node's request asks and what an administrator's does are two lists, with the server
-/// certificate alone in both; the three sides' together are the serving program's, so an operation
-/// added there is given a side here. The serving program itself holds them all until each side of the API is a
-/// program of its own (#571).
+/// certificate alone in both; the three sides' together are the serving program's, so an
+/// operation added there is given a side here. The serving program itself holds them all until each
+/// side of the API is a program of its own (#571).
 #[test]
 fn the_node_facing_caller_holds_no_administrator_operation() {
     let node = BTreeSet::from(NODE_FACING);

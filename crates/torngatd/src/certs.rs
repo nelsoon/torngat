@@ -47,13 +47,13 @@ fn validity(chain_pem: &[u8]) -> Res<Validity> {
     Ok(Validity::of(&leaf(chain_pem)?)?)
 }
 
-/// The files of a server certificate in their directory: the chain, then the key.
-pub(crate) fn files(role: ServerRole) -> (&'static str, &'static str) {
+/// The files of a server certificate in their directory: the chain, then the key. The operators' has
+/// none: no program makes one yet (#571).
+pub(crate) fn files(role: ServerRole) -> Res<(&'static str, &'static str)> {
     match role {
-        ServerRole::Controller => ("controller.pem", "controller.key"),
-        ServerRole::Api => ("api.pem", "api.key"),
-        // No program makes it yet (#571). Not `platform.key`: that is the platform key's file.
-        ServerRole::Platform => ("platform-api.pem", "platform-api.key"),
+        ServerRole::Controller => Ok(("controller.pem", "controller.key")),
+        ServerRole::Api => Ok(("api.pem", "api.key")),
+        ServerRole::Platform => Err("no program makes this server certificate yet".into()),
     }
 }
 
@@ -69,7 +69,7 @@ fn named(dir: &Path, file: &str) -> String {
 /// removal cut between the two is finished at the next start.
 pub(crate) fn drop_other_clusters(dir: &Path, cluster_der: &[u8]) -> Res<()> {
     for role in [ServerRole::Controller, ServerRole::Api] {
-        let (chain, key) = files(role);
+        let (chain, key) = files(role)?;
         let Ok(held) = std::fs::read(dir.join(chain)) else {
             continue;
         };
@@ -94,7 +94,7 @@ pub(crate) async fn finish(
     asker: &Asker,
     now: OffsetDateTime,
 ) -> Res<()> {
-    let (chain, key) = files(role);
+    let (chain, key) = files(role)?;
     let (chain, key) = (dir.join(chain), dir.join(key));
     if chain.try_exists()? || !key.try_exists()? {
         return Ok(());
@@ -149,7 +149,8 @@ impl Asker {
         key_pem: &str,
         now: OffsetDateTime,
     ) -> Res<(Vec<u8>, Validity)> {
-        let csr = crate::promotion::csr(key_pem).map_err(|e| format!("{}: {e}", files(role).1))?;
+        let (_, key) = files(role)?;
+        let csr = crate::promotion::csr(key_pem).map_err(|e| format!("{key}: {e}"))?;
         let key = torngat_pki::ca::csr_spki_der(&csr)?;
         let chain = (self.ask)(role, csr).await?.chain_pem.into_bytes();
         let l = leaf(&chain)?;
@@ -201,7 +202,7 @@ fn for_role_alone(cert_der: &[u8], role: ServerRole) -> Res<bool> {
 async fn make(dir: &Path, role: ServerRole, asker: &Asker, now: OffsetDateTime) -> Res<()> {
     let key_pem = Zeroizing::new(torngat_pki::ca::node_key()?.serialize_pem());
     let (chain_pem, _) = asker.certificate(role, &key_pem, now).await?;
-    let (chain, key) = files(role);
+    let (chain, key) = files(role)?;
     replace_private(&dir.join(key), key_pem.as_bytes())?;
     replace_private(&dir.join(chain), &chain_pem)
 }
@@ -227,7 +228,7 @@ impl ServerCert {
         let read = |n: &str| {
             std::fs::read(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()))
         };
-        let (chain, key) = files(role);
+        let (chain, key) = files(role)?;
         let mut cert = Self {
             role,
             chain_pem: read(chain)?,
@@ -262,7 +263,7 @@ impl ServerCert {
         asker: &Asker,
         now: OffsetDateTime,
     ) -> Res<Self> {
-        let (chain, key) = files(role);
+        let (chain, key) = files(role)?;
         let there = |n: &str| {
             dir.join(n)
                 .try_exists()
@@ -296,17 +297,16 @@ impl ServerCert {
 
     /// A slot presenting it. Refused if the key is not the certificate's.
     pub fn slot(&self) -> Res<Arc<CertSlot>> {
-        let slot = CertSlot::from_pem(&self.chain_pem, self.key_pem.as_bytes()).map_err(|e| {
-            let (chain, key) = files(self.role);
-            format!("{chain}, {key}: {e}")
-        })?;
+        let (chain, key) = files(self.role)?;
+        let slot = CertSlot::from_pem(&self.chain_pem, self.key_pem.as_bytes())
+            .map_err(|e| format!("{chain}, {key}: {e}"))?;
         Ok(Arc::new(slot))
     }
 
     /// A new certificate for the same key from `now`, written to `dir`.
     async fn renewed(&self, dir: &Path, asker: &Asker, now: OffsetDateTime) -> Res<Vec<u8>> {
         let (chain, v) = asker.certificate(self.role, &self.key_pem, now).await?;
-        replace_private(&dir.join(files(self.role).0), &chain)?;
+        replace_private(&dir.join(files(self.role)?.0), &chain)?;
         tracing::info!(not_after = %v.not_after, "{} certificate renewed", label(self.role));
         Ok(chain)
     }
@@ -427,7 +427,7 @@ mod tests {
         let first = ca.issue_server(role).unwrap();
         let key = first.key_pem.unwrap();
         let issued = ca.reissue_server(role, &key, v).unwrap();
-        let (chain, key_file) = files(role);
+        let (chain, key_file) = files(role).unwrap();
         std::fs::write(pki.join(chain), &issued.chain_pem).unwrap();
         std::fs::write(pki.join(key_file), &key).unwrap();
         torngat_pki::spki_sha256(&issued.cert_der).unwrap()
@@ -898,7 +898,7 @@ mod tests {
     async fn finishes(role: ServerRole) {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
-        let (chain, key_file) = files(role);
+        let (chain, key_file) = files(role).unwrap();
         let ca = Ca::generate().unwrap();
         let (asker, asked) = signing(&ca, Some(now()));
         finish(d, role, &asker, now()).await.unwrap();
@@ -940,7 +940,7 @@ mod tests {
         for role in [ServerRole::Controller, ServerRole::Api] {
             let dir = tempfile::tempdir().unwrap();
             let d = dir.path();
-            let (chain, key) = files(role);
+            let (chain, key) = files(role).unwrap();
             let (asker, _) = signing(&ca, Some(now()));
             let start = async || {
                 finish(d, role, &asker, now()).await?;
@@ -1068,7 +1068,7 @@ mod tests {
                 .await
                 .unwrap();
             made.slot().unwrap();
-            let (chain, key) = files(role);
+            let (chain, key) = files(role).unwrap();
             let key_pem = std::fs::read_to_string(dir.path().join(key)).unwrap();
             let (r, csr) = asked.lock().unwrap().last().cloned().unwrap();
             assert_eq!(r, role);
@@ -1113,7 +1113,7 @@ mod tests {
                 .unwrap()
                 .to_string();
             assert!(e.contains("does not sign server certificates"), "{e}");
-            let (chain, key) = files(role);
+            let (chain, key) = files(role).unwrap();
             assert!(!dir.path().join(chain).exists(), "{chain}");
             assert!(!dir.path().join(key).exists(), "{key}");
         }

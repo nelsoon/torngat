@@ -2963,9 +2963,9 @@ fn api_sides(file: &str) -> &'static [Caller] {
 }
 
 /// What each side of the API touches, as the scan finds it, is on its caller's lists (#571), but
-/// what [`API_OFF_LIST`] says why. The scan
-/// tells keys apart by keyspace alone where a list goes by `orgs`: that a request stays there is
-/// proven by the API's tests, each side's on its caller's handle (`testing::both_sides`).
+/// what [`API_OFF_LIST`] gives with a reason. The scan tells keys apart by keyspace alone where a
+/// list goes by `orgs`: that a request stays there is shown by the API's tests, each side's on its
+/// caller's handle (`testing::both_sides`).
 #[test]
 fn the_api_s_sides_keys_are_on_their_callers_lists() {
     // `compute` is on a list that holds any part of it.
