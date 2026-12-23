@@ -167,7 +167,8 @@ impl Resolved {
     /// The same one as it is now ([`resolve`]), for a write tried again: `ABORTED` when another one
     /// has the name by now.
     pub(crate) async fn afresh(self, st: &AppState) -> Result<Self, ApiError> {
-        let now = resolve(st, &self.of).await?;
+        // On the heap: in the future of every write here, it passes the compiler's limit of depth.
+        let now = Box::pin(resolve(st, &self.of)).await?;
         if now.uid != self.uid {
             return Err(changed(&self.of));
         }
