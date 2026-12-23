@@ -1,8 +1,56 @@
 # Signing in
 
-**Nobody can sign in yet.** The command that signs you in (`torngat login`) comes in a later version, and the platform
-does not read a sign-in yet. This page says how the command-line client keeps a sign-in, a **session**, once there is
-one.
+**Nobody can sign in yet.** The command-line client can (`torngat login`), but the platform does not read a sign-in
+yet: the command ends with its refusal and keeps nothing. This page says how it works once the platform does.
+
+## Sign in
+
+Your organization's administrator gives you four things: the API's address and the cluster's CA certificate (as for every
+command), the address of your identity provider (its **issuer**) and a **client id**.
+
+```sh
+torngat login --organization acme --issuer https://login.example.com/realms/acme --client-id torngat-acme
+```
+
+The client shows an address and opens it in your browser. Sign in there; the browser then says that you can close the
+page, and the client says who you are signed in as, and what your provider calls that person: **check that it is you**. You have 5 minutes.
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--session NAME` | the session's name | the organization's name |
+| `--scope NAME` | something more to ask the provider for; again for more. Many providers let the client renew the session only with `offline_access` | none |
+| `--no-refresh` | keep nothing to renew the session with: sign in again when it ends | |
+| `--no-browser` | only show the address: open it yourself, on this machine | |
+| `--redirect-host localhost` | the browser comes back to `http://localhost`, not `http://127.0.0.1`: what is registered at the provider decides | `127.0.0.1` |
+| `--redirect-port PORT` | the port it comes back to, when the provider wants an exact one; again for more, and the first free one is used | any free one |
+| `--issuer-ca-file FILE` | one certificate (PEM), the only authority trusted for the provider | the system's |
+| `--client-secret-file FILE` | a file with the client's secret, if your provider gives one | none |
+
+- The browser comes back to this machine. If you work on another machine over SSH, choose a port and forward it: connect
+  with `ssh -L 8250:127.0.0.1:8250 HOST`, run `torngat login ... --no-browser --redirect-port 8250` there, and open the
+  address in your own browser.
+- A client secret is kept in the session's file if the session can be renewed. Delete the file you gave when you do not
+  need it any more.
+- On a machine that other people use, sign in with `--no-browser` and paste the address into a browser that is already
+  open. Otherwise they can see the address in the list of running programs. It lets nobody act as you, but somebody
+  could finish the sign-in with their own account in your place, and you would then work as them: that is why you check
+  the name. The provider may let people choose the name it shows, so also check the first one (`torngat whoami` shows it
+  again).
+- A session of another person is not replaced: give the new one another name with `--session`, or remove the old one
+  first (`torngat --session NAME logout`).
+
+### For each provider
+
+None of these was tried with a real provider yet. What an administrator registers is in
+[Identity providers](../admin/identity-providers.md#for-the-command-line-client).
+
+| | Options |
+|---|---|
+| Microsoft Entra ID | `--redirect-host localhost --scope profile --scope offline_access` |
+| Google | `--client-secret-file FILE`; no `offline_access`: a desktop client can always renew |
+| Okta | `--scope offline_access`, and `--redirect-port` with the port registered |
+| Kanidm | `--redirect-host localhost` |
+| Keycloak, Zitadel, others | none; `--scope offline_access` if `torngat login` says that the session cannot be renewed |
 
 ## Use a session
 
@@ -16,7 +64,8 @@ one.
   the one session there is. If you give both a session and a key file, an option goes before a variable; two options, or
   two variables, are refused.
 - A session is of one cluster, the one whose CA certificate you signed in with. With another cluster's certificate the
-  client stops and sends nothing. If your cluster gets a new CA certificate, sign in again.
+  client stops and sends nothing. If your cluster gets a new CA certificate, remove the session
+  first (`torngat --session NAME logout`), then sign in again.
 - A session is of one organization, and works only for what is in it. For anything else the client stops and sends
   nothing.
 - Give the address of each controller to `--api`, not one name for all of them: only the one that leads takes a

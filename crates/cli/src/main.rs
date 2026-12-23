@@ -7,6 +7,7 @@ mod compute;
 mod http;
 mod input;
 mod issuer;
+mod login;
 mod members;
 mod network;
 mod nodes;
@@ -47,6 +48,7 @@ use input::{
     ARMOUR_REFUSED, PRIVATE_KEY_REFUSED, api_body, armoured, holds_private_key, path_arg,
     without_input,
 };
+use login::LoginArgs;
 use members::{MemberCmd, end_waits, force_compute, show_removals, withdraw_force};
 use network::{NetKind, NetworkArgs, NetworkCmd};
 use nodes::{
@@ -210,6 +212,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Sign in to an organization at its identity provider, in a browser, and keep the session (named
+    /// by --session, or by the organization)
+    Login(LoginArgs),
     /// Who the API takes you for: with a session, the person, their groups and until when
     Whoami {
         /// The organization to ask in (default: the session's)
@@ -306,6 +311,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
             };
             return trust(&cli.api, ca_fingerprint, &out, *force).await;
         }
+        Command::Login(a) => return login::login(cli, a).await,
         Command::Logout => return session::logout(cli).await,
         _ => {}
     }
@@ -583,6 +589,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Backup(BackupCmd::Save { file }) => backup::save(c, file).await,
         Command::Whoami { organization } => session::whoami(c, organization.as_ref()).await,
         Command::Version
+        | Command::Login(_)
         | Command::Logout
         | Command::Trust { .. }
         | Command::AdminKey(

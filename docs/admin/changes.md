@@ -212,7 +212,8 @@ of its reads, lists, creates and changes:
 ## The command-line client can keep a person's sign-in
 
 - `torngat --session NAME`, `torngat whoami` and `torngat logout` use a sign-in kept in `~/.config/torngat/sessions`
-  ([Signing in](../user/sign-in.md)). **No command makes one yet**, and the API takes none yet.
+  ([Signing in](../user/sign-in.md)). `torngat login` signs a person in, in a browser, at their
+  organization's identity provider. **The API takes no sign-in yet**, so that `torngat login` ends with its refusal.
 - Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
   named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 

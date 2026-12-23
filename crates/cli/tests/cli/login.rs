@@ -1,0 +1,670 @@
+//! `torngat login`: the real binary, with the test as the person's browser.
+
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::process::{Child, Stdio};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sha2::Digest as _;
+
+use super::*;
+
+const CODE: &str = "code-secret+1/=";
+const CLIENT_SECRET: &str = "client-secret+1/=";
+
+/// A sign-in under way: the command waits for the browser.
+struct Login {
+    child: Child,
+    stderr: BufReader<std::process::ChildStderr>,
+    /// What it said until the address, which is the last line of it.
+    said: String,
+}
+
+impl Login {
+    fn url(&self) -> &str {
+        self.said.lines().last().unwrap()
+    }
+
+    /// The value of `name` in the address, decoded.
+    fn asked(&self, name: &str) -> String {
+        let query = self.url().split_once('?').unwrap().1;
+        let mut fields = query.split('&').map(|f| f.split_once('=').unwrap());
+        let value = fields.find(|(n, _)| *n == name).unwrap().1;
+        let decoded = [("%3A", ":"), ("%2F", "/"), ("%20", " ")];
+        decoded
+            .iter()
+            .fold(value.to_owned(), |v, (from, to)| v.replace(from, to))
+    }
+
+    /// The host and port the browser is sent to.
+    fn authority(&self) -> String {
+        let to = self.asked("redirect_uri");
+        to.strip_prefix("http://").unwrap().to_owned()
+    }
+
+    /// The right answer, with `more` in it.
+    fn answer(&self, more: &str) -> String {
+        format!("/?state={}&{more}", self.asked("state"))
+    }
+
+    /// What `address` answers to the browser that is sent to `target` there.
+    fn visit_at(&self, address: &str, host: &str, target: &str) -> String {
+        let port = self.authority().rsplit_once(':').unwrap().1.to_owned();
+        let mut tcp = std::net::TcpStream::connect(format!("{address}:{port}")).unwrap();
+        write!(tcp, "GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        let mut page = String::new();
+        tcp.read_to_string(&mut page).unwrap();
+        page
+    }
+
+    fn visit(&self, target: &str) -> String {
+        self.visit_at("127.0.0.1", &self.authority(), target)
+    }
+
+    /// The person signed in.
+    fn succeed(&self) -> String {
+        self.visit(&self.answer("code=code-secret%2B1%2F%3D"))
+    }
+
+    /// What it said and wrote, without the address's random values: `eyJ`, by which
+    /// `checked_output` knows a token, can be in one. Each is shorter than any token.
+    fn end(mut self) -> Out {
+        let random = ["state", "nonce", "code_challenge"].map(|name| self.asked(name));
+        let (mut stdout, mut stderr) = (String::new(), self.said);
+        for value in random {
+            assert_eq!(value.len(), 43, "{value}");
+            stderr = stderr.replace(&value, "");
+        }
+        self.stderr.read_to_string(&mut stderr).unwrap();
+        let mut out = self.child.stdout.take().unwrap();
+        out.read_to_string(&mut stdout).unwrap();
+        let code = self.child.wait().unwrap().code().unwrap();
+        checked_output(Out {
+            code,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+impl Signed {
+    /// The provider's address: its certificate is for it.
+    fn issuer(&self) -> String {
+        self.endpoint.strip_suffix("/token").unwrap().to_owned()
+    }
+
+    /// The doubles, no session yet, and a provider that serves its documents.
+    async fn unsigned() -> Self {
+        let s = Self::new(3600).await;
+        std::fs::remove_file(s.path("acme.json")).unwrap();
+        s.serves("/keys", s.idp.key_set());
+        s.serves("/.well-known/openid-configuration", s.document());
+        s
+    }
+
+    fn document(&self) -> Value {
+        let issuer = self.issuer();
+        json!({"issuer": issuer, "authorization_endpoint": format!("{issuer}/authorize?a=b"),
+            "token_endpoint": self.endpoint, "jwks_uri": format!("{issuer}/keys")})
+    }
+
+    fn serves(&self, path: &str, document: Value) {
+        self.state().documents.insert(path.to_owned(), document);
+    }
+
+    fn login_command(&self, more: &[&str]) -> Command {
+        let issuer = self.issuer();
+        let args = "login --organization acme --client-id torngat-cli --issuer";
+        let args: Vec<&str> = args.split(' ').chain([issuer.as_str()]).collect();
+        self.command(&self.api, &[&args, more].concat())
+    }
+
+    /// Begins a sign-in, up to where the person is in the browser.
+    fn login(&self, more: &[&str]) -> Login {
+        self.begin(self.login_command(&[&["--no-browser"], more].concat()))
+    }
+
+    fn begin(&self, mut cmd: Command) -> Login {
+        let cmd = cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut said = String::new();
+        while !said.contains("\nhttps://") {
+            assert_ne!(stderr.read_line(&mut said).unwrap(), 0, "{said}");
+        }
+        Login {
+            child,
+            stderr,
+            said,
+        }
+    }
+
+    /// The provider gives an ID token with `changes`, and a refresh token; the API takes the token.
+    fn signs_in(&self, l: &Login, changes: &Value) -> String {
+        let mut claims = json!({"iss": self.issuer(), "aud": "torngat-cli", "sub": "ada",
+            "nonce": l.asked("nonce"), "iat": ahead(0).unix_timestamp(),
+            "exp": ahead(43_200).unix_timestamp()});
+        for (name, value) in changes.as_object().unwrap() {
+            claims[name] = value.clone();
+        }
+        let token = self.idp.token(&claims);
+        self.state().takes.insert(token.clone(), ahead(3600));
+        self.renews_with(200, json!({"id_token": token, "refresh_token": REFRESH}));
+        token
+    }
+
+    /// No session, and the API was not asked.
+    fn keeps_nothing(&self) {
+        assert!(!self.path("acme.json").exists());
+        assert_eq!(self.sent(), []);
+    }
+}
+
+fn form_field(form: &str, name: &str) -> Option<String> {
+    let mut fields = form.split('&').map(|f| f.split_once('=').unwrap());
+    fields.find(|(n, _)| *n == name).map(|(_, v)| v.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_signs_in_in_a_browser() {
+    let s = Signed::unsigned().await;
+    std::fs::remove_dir(s.path("")).unwrap();
+    let l = s.login(&["--scope", "offline_access"]);
+    let base = format!("{}/authorize?a=b&response_type=code&", s.issuer());
+    assert!(l.url().starts_with(&base), "{}", l.url());
+    assert!(l.authority().starts_with("127.0.0.1:"));
+    assert_eq!(l.asked("client_id"), "torngat-cli");
+    assert_eq!(l.asked("scope"), "openid offline_access");
+    assert_eq!(l.asked("code_challenge_method"), "S256");
+    let token = s.signs_in(&l, &json!({"preferred_username": "ada@acme.test"}));
+    let (state, challenge, redirect) = (
+        l.asked("state"),
+        l.asked("code_challenge"),
+        l.asked("redirect_uri"),
+    );
+    assert_ne!(state, l.asked("nonce"));
+    assert_eq!(state.len(), 43);
+
+    let page = l.succeed();
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(!page.contains(&state) && !page.contains("secret"), "{page}");
+    for header in ["no-store", "no-referrer", "default-src 'none'"] {
+        assert!(page.contains(header), "{page}");
+    }
+    let o = l.end();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains(
+            "signed in to acme as ada (your provider calls this person \"ada@acme.test\"), session"
+        ),
+        "{}",
+        o.stdout
+    );
+    assert!(o.stderr.contains(&s.endpoint), "{}", o.stderr);
+
+    let forms = std::mem::take(&mut s.state().forms);
+    let [form] = &forms[..] else {
+        panic!("{forms:?}")
+    };
+    let field = |name| form_field(form, name).unwrap();
+    let verifier = field("code_verifier");
+    let digest = sha2::Sha256::digest(&verifier);
+    assert_eq!(URL_SAFE_NO_PAD.encode(digest), challenge);
+    assert_eq!(field("grant_type"), "authorization_code");
+    assert_eq!(
+        field("code"),
+        CODE.replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D")
+    );
+    assert_eq!(
+        field("redirect_uri")
+            .replace("%3A", ":")
+            .replace("%2F", "/"),
+        redirect
+    );
+    assert_eq!(form_field(form, "client_secret"), None);
+
+    let mode = std::fs::metadata(s.path("")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let kept = s.kept();
+    let mut whole = s.session(&token, None);
+    whole["issuer"] = json!(s.issuer());
+    whole["refresh"]["scopes"] = json!(["openid", "offline_access"]);
+    whole["until"] = kept["until"].clone();
+    assert_eq!(kept, whole);
+    assert_eq!(s.sent().len(), 1);
+    // The session is used as it is.
+    let o = s.run(&["whoami"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!((s.sent().len(), s.state().forms.len()), (1, 0));
+}
+
+/// Both names that providers register, and everything that is not the answer: refused, and waited
+/// past, with a connection open that the browser never uses.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_answer_with_our_state_at_our_address_is_taken() {
+    let s = Signed::unsigned().await;
+    for name in ["127.0.0.1", "localhost"] {
+        let l = s.login(&["--redirect-host", name]);
+        let ours = l.authority();
+        let port = ours.strip_prefix(&format!("{name}:")).unwrap();
+        let _unused = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let right = l.answer("code=1");
+        for (host, target, status) in [
+            (ours.as_str(), "/?code=1".to_owned(), "400"),
+            (&ours, "/?code=1&state=other".to_owned(), "400"),
+            (&ours, format!("{right}&state=other"), "400"),
+            (&ours, format!("{right}&code=2"), "400"),
+            (&ours, right.replacen('/', "/callback", 1), "404"),
+            ("rebound.example", right.clone(), "400"),
+            (&format!("rebound.example:{port}"), right.clone(), "400"),
+            (name, right.clone(), "400"),
+        ] {
+            let page = l.visit_at("127.0.0.1", host, &target);
+            let expected = format!("HTTP/1.1 {status}");
+            assert!(page.starts_with(&expected), "{host} {target}: {page}");
+        }
+        assert_eq!(s.state().forms.len(), 0);
+        s.signs_in(&l, &json!({}));
+        // `localhost` may lead a browser to either address.
+        let v6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+        let address = if name == "localhost" && v6 {
+            "[::1]"
+        } else {
+            "127.0.0.1"
+        };
+        let page = l.visit_at(address, &ours, &right);
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        let o = l.end();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(std::mem::take(&mut s.state().forms).len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_sign_in_keeps_nothing() {
+    let s = Signed::unsigned().await;
+    for (answer, why) in [
+        (
+            "error=access_denied&error_description=secret",
+            "(access_denied)",
+        ),
+        ("error=secret&code=1", "(for a reason of its own)"),
+        (
+            "iss=https%3A%2F%2Fother.test&code=1",
+            "not come from the identity provider asked",
+        ),
+        ("other=1", "without a code"),
+    ] {
+        let l = s.login(&[]);
+        l.visit(&l.answer(answer));
+        let o = l.end();
+        assert_eq!(o.code, 1);
+        assert!(o.stderr.contains(why), "{}", o.stderr);
+    }
+    assert_eq!(s.state().forms.len(), 0);
+
+    // The provider refuses the code.
+    let l = s.login(&[]);
+    s.renews_with(
+        400,
+        json!({"error": "invalid_grant", "error_description": "secret"}),
+    );
+    l.succeed();
+    let o = l.end();
+    assert!(o.stderr.contains("400 (invalid_grant)"), "{}", o.stderr);
+    s.keeps_nothing();
+
+    // The API refuses the token: its reason is shown as it is.
+    let l = s.login(&[]);
+    s.signs_in(&l, &json!({}));
+    s.state().takes.clear();
+    l.succeed();
+    let o = l.end();
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("does not take it") && o.stderr.contains("401: too old"),
+        "{}",
+        o.stderr
+    );
+    assert!(!s.path("acme.json").exists());
+
+    // A session that was there stays as it was.
+    let session = s.session(&s.token("1", "https://idp.test"), Some(ahead(3600)));
+    s.keep(&session);
+    let l = s.login(&[]);
+    l.visit(&l.answer("error=access_denied"));
+    assert_eq!(l.end().code, 1);
+    let l = s.login(&[]);
+    s.signs_in(&l, &json!({}));
+    s.state().takes.clear();
+    l.succeed();
+    assert_eq!(l.end().code, 1);
+    assert_eq!(s.kept(), session);
+}
+
+/// Somebody else on the machine who saw the address could finish the sign-in with their own account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_not_replaced_by_another_person_s() {
+    let s = Signed::unsigned().await;
+    // Bob of the same provider; and the one that another provider calls ada too.
+    let mut session = Value::Null;
+    for (subject, issuer) in [("bob", s.issuer()), ("ada", "https://idp.test".to_owned())] {
+        session = s.session(&s.token_of(subject, "1", &issuer), Some(ahead(3600)));
+        session["issuer"] = json!(issuer);
+        s.keep(&session);
+        let l = s.login(&[]);
+        s.signs_in(&l, &json!({}));
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, 1, "{subject}");
+        assert!(o.stderr.contains("of another person"), "{}", o.stderr);
+        assert!(o.stderr.contains("--session acme logout"), "{}", o.stderr);
+        assert_eq!(s.kept(), session);
+    }
+
+    let l = s.login(&["--session", "mine"]);
+    s.signs_in(&l, &json!({}));
+    l.succeed();
+    let o = l.end();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(s.path("mine.json").exists());
+    assert_eq!(s.kept(), session);
+}
+
+/// RFC 9207: a provider that says that it names itself in its answers must do so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_without_the_issuer_is_refused_when_the_provider_always_gives_it() {
+    let s = Signed::unsigned().await;
+    let mut document = s.document();
+    document["authorization_response_iss_parameter_supported"] = json!(true);
+    s.serves("/.well-known/openid-configuration", document);
+    let l = s.login(&[]);
+    l.succeed();
+    let o = l.end();
+    assert_eq!(o.code, 1);
+    let why = "not come from the identity provider asked";
+    assert!(o.stderr.contains(why), "{}", o.stderr);
+    assert_eq!(s.state().forms.len(), 0);
+
+    let l = s.login(&[]);
+    s.signs_in(&l, &json!({}));
+    let issuer = s.issuer().replace(':', "%3A").replace('/', "%2F");
+    l.visit(&l.answer(&format!("code=1&iss={issuer}")));
+    let o = l.end();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_browser_comes_back_to_the_first_port_given_that_is_free() {
+    let s = Signed::unsigned().await;
+    // Below the ports that the system gives out by itself.
+    let first = 26_000 + u16::try_from(std::process::id() % 5_000).unwrap();
+    let listen = |port| std::net::TcpListener::bind(("127.0.0.1", port)).ok();
+    let mut free = (first..).filter_map(|port| listen(port).map(|held| (port, held)));
+    let ((held, _socket), (other, socket)) = (free.next().unwrap(), free.next().unwrap());
+    drop(socket);
+    let (held, other) = (held.to_string(), other.to_string());
+    let l = s.login(&["--redirect-port", &held, "--redirect-port", &other]);
+    assert_eq!(l.authority(), format!("127.0.0.1:{other}"));
+    s.signs_in(&l, &json!({}));
+    l.succeed();
+    let o = l.end();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+}
+
+/// Each is signed by the provider or says that it is; none reaches the API.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_token_that_is_not_of_this_sign_in_is_refused() {
+    let s = Signed::unsigned().await;
+    for changes in [
+        json!({"nonce": "other"}),
+        json!({"nonce": null}),
+        json!({"iss": "https://other.test"}),
+        json!({"aud": "other"}),
+        json!({"exp": ahead(-600).unix_timestamp()}),
+    ] {
+        let l = s.login(&[]);
+        s.signs_in(&l, &changes);
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, 1, "{changes}");
+        assert!(o.stderr.contains("ID token is refused"), "{}", o.stderr);
+        s.keeps_nothing();
+    }
+    // Signed with a key that the provider does not list.
+    let l = s.login(&[]);
+    s.idp.rotate("k1");
+    s.signs_in(&l, &json!({}));
+    l.succeed();
+    let o = l.end();
+    assert!(o.stderr.contains("ID token is refused"), "{}", o.stderr);
+    s.keeps_nothing();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_refresh_token_the_session_ends_and_login_says_so() {
+    let s = Signed::unsigned().await;
+    // Asked for: nothing is said. Not given: what to ask for.
+    for (options, given, note) in [
+        (["--no-refresh"].as_slice(), true, None),
+        (&[], false, Some("--scope offline_access")),
+        (
+            &["--scope", "offline_access"],
+            false,
+            Some("settings for this client"),
+        ),
+    ] {
+        let l = s.login(options);
+        let token = s.signs_in(&l, &json!({}));
+        if !given {
+            s.renews_with(200, json!({ "id_token": token }));
+        }
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(s.kept()["refresh"], Value::Null);
+        match note {
+            Some(note) => assert!(o.stderr.contains(note), "{}", o.stderr),
+            None => assert!(!o.stderr.contains("note:"), "{}", o.stderr),
+        }
+    }
+}
+
+/// Both are kept with the session, and its renewal uses them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_secret_and_an_authority_of_the_provider_are_used_and_kept() {
+    let s = Signed::unsigned().await;
+    let folder = s.e.dir.path();
+    let ca = std::fs::read_to_string(folder.join("idp-ca.pem")).unwrap();
+    std::fs::write(folder.join("own-ca.pem"), &ca).unwrap();
+    write_private(
+        &folder.join("client.txt"),
+        format!("{CLIENT_SECRET}\n").as_bytes(),
+    );
+    // The system does not trust it any more.
+    std::fs::write(folder.join("idp-ca.pem"), s.e.ca.cert_pem()).unwrap();
+    let o = checked_output(output(s.login_command(&["--no-browser"])).await);
+    assert!(o.stderr.contains("no trusted connection"), "{}", o.stderr);
+
+    let l = s.login(&[
+        "--issuer-ca-file",
+        "own-ca.pem",
+        "--client-secret-file",
+        "client.txt",
+    ]);
+    s.signs_in(&l, &json!({}));
+    l.succeed();
+    let o = l.end();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let mut kept = s.kept();
+    assert_eq!(kept["refresh"]["client_secret"], CLIENT_SECRET);
+    assert_eq!(kept["refresh"]["issuer_ca"], ca);
+
+    kept["until"] = json!(ahead(-1).format(&Rfc3339).unwrap());
+    s.keep(&kept);
+    let token = s.token("2", &s.issuer());
+    s.state().takes.insert(token.clone(), ahead(3600));
+    s.renews_with(200, json!({ "id_token": token }));
+    let o = s.run(&["whoami"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let forms = s.state().forms.clone();
+    assert_eq!(forms.len(), 2);
+    for form in forms {
+        let secret = form_field(&form, "client_secret");
+        assert_eq!(secret.as_deref(), Some("client-secret%2B1%2F%3D"));
+    }
+}
+
+/// Before the person is sent anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn login_stops_at_a_document_or_a_session_that_is_not_ours() {
+    let s = Signed::unsigned().await;
+    let refused = async |why: &str| {
+        let o = checked_output(output(s.login_command(&["--no-browser"])).await);
+        assert_eq!(o.code, 1);
+        assert!(o.stderr.contains(why), "{}", o.stderr);
+        assert!(!o.stderr.contains("Sign in to"), "{}", o.stderr);
+    };
+    let path = "/.well-known/openid-configuration";
+    for (field, value, why) in [
+        ("issuer", format!("{}/", s.issuer()), "another issuer"),
+        (
+            "authorization_endpoint",
+            "http://a.test/".into(),
+            "not an https://",
+        ),
+        ("token_endpoint", "http://a.test/".into(), "not an https://"),
+        ("jwks_uri", "https://a@a.test/".into(), "not an https://"),
+        (
+            "authorization_endpoint",
+            format!("{}/authorize#a", s.issuer()),
+            "not an https://",
+        ),
+        (
+            "token_endpoint",
+            format!("{}#a", s.endpoint),
+            "not an https://",
+        ),
+        (
+            "jwks_uri",
+            format!("{}/keys?\u{e9}", s.issuer()),
+            "not an https://",
+        ),
+    ] {
+        let mut document = s.document();
+        document[field] = json!(value);
+        s.serves(path, document);
+        refused(why).await;
+    }
+    s.serves(path, s.document());
+
+    for (field, why) in [
+        ("organization", "of the organization other"),
+        ("cluster", "of another cluster"),
+    ] {
+        let mut session = s.session("eyJ", None);
+        session[field] = json!("other");
+        s.keep(&session);
+        refused(why).await;
+        assert_eq!(s.kept(), session);
+    }
+    std::fs::remove_file(s.path("acme.json")).unwrap();
+    let mode = |mode| std::fs::set_permissions(s.path(""), Permissions::from_mode(mode)).unwrap();
+    mode(0o755);
+    refused("open to other users").await;
+    mode(0o700);
+    let mut cmd = s.login_command(&["--no-browser"]);
+    cmd.env("TORNGAT_API", "https://127.0.0.1:1");
+    let o = checked_output(output(cmd).await);
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("nobody was asked"), "{}", o.stderr);
+    // One that cannot be read is replaced.
+    s.keep(&json!("damaged"));
+    let l = s.login(&[]);
+    let token = s.signs_in(&l, &json!({}));
+    l.succeed();
+    assert_eq!(l.end().code, 0);
+    assert_eq!(s.kept()["token"], token);
+}
+
+/// The renewal's answer comes after the sign-in's: it must not take the new session's place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_waits_for_a_renewal_and_replaces_it() {
+    let s = Signed::unsigned().await;
+    let mut session = s.session(&s.token("1", &s.issuer()), Some(ahead(-5)));
+    session["issuer"] = json!(s.issuer());
+    s.keep(&session);
+    let renewed = s.token("2", &s.issuer());
+    s.state().takes.insert(renewed.clone(), ahead(3600));
+    s.renews_with(
+        200,
+        json!({"id_token": renewed, "refresh_token": "refresh-secret-2"}),
+    );
+    s.state().hold = true;
+    let sign_in = async {
+        until(|| !s.state().forms.is_empty()).await;
+        let mut l = s.login(&[]);
+        let token = s.signs_in(&l, &json!({}));
+        l.succeed();
+        while !has_lock(l.child.id()) && l.child.try_wait().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        s.state().hold = false;
+        (l.end(), token)
+    };
+    let (_, (o, token)) = tokio::join!(s.run(&["whoami"]), sign_in);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let kept = s.kept();
+    assert_eq!(kept["token"], token);
+    assert_eq!(kept["refresh"]["token"], REFRESH);
+}
+
+/// The address holds `&`, which a shell would take for its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_browser_gets_the_address_as_one_argument() {
+    let s = Signed::unsigned().await;
+    let bin = s.e.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let opened = s.e.dir.path().join("opened");
+    let script = "#!/bin/sh\nprintf '%s %s' \"$#\" \"$1\" > \"$OPENED.new\"\n\
+                  /bin/mv \"$OPENED.new\" \"$OPENED\"\n";
+    std::fs::write(bin.join("xdg-open"), script).unwrap();
+    std::fs::set_permissions(bin.join("xdg-open"), Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = s.login_command(&[]);
+    cmd.env("PATH", &bin).env("OPENED", &opened);
+    let l = s.begin(cmd);
+    let done = tokio::time::timeout(Duration::from_secs(20), until(|| opened.exists())).await;
+    assert!(done.is_ok(), "no browser was started");
+    let got = std::fs::read_to_string(&opened).unwrap();
+    assert_eq!(got, format!("1 {}", l.url()));
+    s.signs_in(&l, &json!({}));
+    l.succeed();
+    assert_eq!(l.end().code, 0);
+}
+
+/// A request without a caller is a refusal, which counts against the machine's address.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_is_only_connected_to_before_the_browser() {
+    use tokio::io::AsyncReadExt as _;
+    let s = Signed::unsigned().await;
+    let config = testing::server_config(&s.e.api_tls.0, &s.e.api_tls.1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("https://{}", listener.local_addr().unwrap());
+    let seen = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut sent = Vec::new();
+        // However the client closes it.
+        let _ = tls.read_to_end(&mut sent).await;
+        sent
+    });
+    let mut cmd = s.login_command(&["--no-browser"]);
+    cmd.env("TORNGAT_API", api);
+    let l = s.begin(cmd);
+    assert_eq!(seen.await.unwrap(), b"");
+    l.visit(&l.answer("error=access_denied"));
+    assert_eq!(l.end().code, 1);
+}

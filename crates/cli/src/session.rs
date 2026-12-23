@@ -22,14 +22,16 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
+use torngat_oidc::Unverified;
 use zeroize::Zeroizing;
 
 use crate::Cli;
-use crate::common::{config_file, parse, print, print_json, write_new_private};
-use crate::http::{Client, TIMEOUT};
+use crate::common::{config_file, make_folder_of, parse, print, print_json, write_new_private};
+use crate::http::{ApiError, Client, TIMEOUT, local};
 use crate::issuer::{self, NotRenewed};
 use crate::output::FileArg;
 
@@ -48,6 +50,10 @@ const LOCK_WAIT: Duration = Duration::from_secs(60);
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {
+    pub fn new(text: String) -> Self {
+        Self(Zeroizing::new(text))
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -61,7 +67,7 @@ impl std::fmt::Debug for Secret {
 
 impl<'de> Deserialize<'de> for Secret {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        String::deserialize(d).map(|s| Self(Zeroizing::new(s)))
+        String::deserialize(d).map(Self::new)
     }
 }
 
@@ -96,6 +102,21 @@ pub struct Refresh {
     pub token: Secret,
     pub token_endpoint: String,
     pub scopes: Vec<String>,
+    /// The client's secret, for a provider that wants one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<Secret>,
+    /// The one certificate (PEM) trusted for the provider, in place of the system's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_ca: Option<String>,
+}
+
+/// A sign-in to keep.
+pub struct SignedIn {
+    pub organization: Name,
+    pub issuer: String,
+    pub client_id: String,
+    pub token: Secret,
+    pub refresh: Option<Refresh>,
 }
 
 impl Session {
@@ -137,6 +158,23 @@ fn is_below(organization: &Name, path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Who the API takes the bearer of `token` for, and until when.
+async fn ask_api(
+    c: &Client,
+    organization: &Name,
+    token: &Secret,
+) -> Result<(Value, OffsetDateTime), ApiError> {
+    let path = whoami_path(organization);
+    let get = http::Method::GET;
+    let answer = c.rounds(&get, &path, None, TIMEOUT, Some(token)).await?;
+    let who = parse(&answer.bytes().await?).map_err(local)?;
+    let until = who["until"]
+        .as_str()
+        .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+        .ok_or_else(|| local("the API did not say until when it takes the token".into()))?;
+    Ok((who, until))
+}
+
 fn whoami_path(organization: &Name) -> String {
     format!("/v1/orgs/{organization}/whoami")
 }
@@ -157,7 +195,7 @@ pub struct Place {
 }
 
 impl Place {
-    fn new(dir: PathBuf, name: Name) -> Self {
+    pub fn new(dir: PathBuf, name: Name) -> Self {
         Self {
             dir,
             name,
@@ -176,15 +214,25 @@ impl Place {
         format!("there is no session {}: sign in first", self.name)
     }
 
+    /// Whether the folder is there; an error if others can open it.
+    fn has_folder(&self) -> Result<bool, String> {
+        let folder = FileArg::default(self.dir.clone());
+        match std::fs::metadata(folder.path()) {
+            Ok(about) => private(&folder, &about, "0700").map(|()| true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("cannot read {folder}: {e}")),
+        }
+    }
+
     fn read(&self) -> Result<Session, String> {
-        let dir = FileArg::default(self.dir.clone());
         let file = self.file("json");
         let failed = |file: &FileArg, e: std::io::Error| match e.kind() {
             ErrorKind::NotFound => self.missing(),
             _ => format!("cannot read {file}: {e}"),
         };
-        let folder = std::fs::metadata(dir.path()).map_err(|e| failed(&dir, e))?;
-        private(&dir, &folder, "0700")?;
+        if !self.has_folder()? {
+            return Err(self.missing());
+        }
         let open = File::open(file.path()).map_err(|e| failed(&file, e))?;
         private(
             &file,
@@ -295,8 +343,9 @@ impl Place {
         if s.cluster != c.cluster().to_string() {
             return Err(format!(
                 "the session {} is of another cluster: its CA is not the one given. Nothing was \
-                 sent. Give the --api and --ca-file of its cluster, or sign in again to this one",
-                self.name
+                 sent. Give the --api and --ca-file of its cluster. If this is its cluster with a \
+                 new CA certificate, run `torngat --session {} logout` and sign in again",
+                self.name, self.name
             ));
         }
         if !is_below(&s.organization, path) {
@@ -329,19 +378,13 @@ impl Place {
         s: &mut Session,
         why: &mut String,
     ) -> Result<(), String> {
-        let path = whoami_path(&s.organization);
-        let get = http::Method::GET;
-        let answer = match c.rounds(&get, &path, None, TIMEOUT, Some(&s.token)).await {
+        let (_, until) = match ask_api(c, &s.organization, &s.token).await {
             Err(e) if e.status == 401 => {
                 *why = format!("the API refuses the session's token ({e})");
                 return Ok(());
             }
-            answer => parse(&answer?.bytes().await?)?,
+            answer => answer?,
         };
-        let until = answer["until"]
-            .as_str()
-            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
-            .ok_or("the API did not say until when it takes the session's token")?;
         s.until = Some(until);
         if !s.lasts(Duration::ZERO, None) {
             if !self.clock_is_wrong() {
@@ -403,9 +446,70 @@ impl Place {
         }
     }
 
-    /// Removes the session, whatever its file holds.
+    /// Refuses a sign-in to `organization` at the API of `c` where a session of another one, or of
+    /// another cluster, is kept. A file that cannot be used is no reason: the sign-in replaces it.
+    /// A folder that others can open is one: nothing is kept there.
+    pub fn is_free_for(&self, c: &Client, organization: &Name) -> Result<(), String> {
+        self.has_folder()?;
+        self.is_free(c, organization, None)
+    }
+
+    /// With the sign-in to keep, also where the session kept is another person's.
+    fn is_free(
+        &self,
+        c: &Client,
+        organization: &Name,
+        new: Option<&SignedIn>,
+    ) -> Result<(), String> {
+        let other = match self.read() {
+            Ok(s) if s.cluster != c.cluster().to_string() => "of another cluster".into(),
+            Ok(s) if s.organization != *organization => {
+                format!("of the organization {}", s.organization)
+            }
+            Ok(s) if new.is_some_and(|new| is_of_another(&s, new)) => {
+                "of another person than the one who signed in now".into()
+            }
+            _ => return Ok(()),
+        };
+        Err(format!(
+            "there is a session {} {other}: give this one another name with --session, or remove \
+             that one first with `torngat --session {} logout`",
+            self.name, self.name
+        ))
+    }
+
+    /// Keeps `new`, in place of the session there was, if the API takes its token: for whom (its
+    /// `subject`) and until when. Else nothing is kept, and the API's reason is the error.
+    pub async fn keep(&self, c: &Client, new: SignedIn) -> Result<(String, String), String> {
+        let (who, until) = ask_api(c, &new.organization, &new.token)
+            .await
+            .map_err(|e| match e.status {
+                0 => format!("this sign-in is not kept: {e}"),
+                _ => format!("this sign-in is not kept, the API does not take it: {e}"),
+            })?;
+        make_folder_of(&self.file("json"))?;
+        self.has_folder()?;
+        let lock = self.lock().await?;
+        self.is_free(c, &new.organization, Some(&new))?;
+        let s = Session {
+            version: VERSION,
+            cluster: c.cluster().to_string(),
+            organization: new.organization,
+            issuer: new.issuer,
+            client_id: new.client_id,
+            token: new.token,
+            until: Some(until),
+            refresh: new.refresh,
+        };
+        self.write(&lock, &s)?;
+        let until = until.format(&Rfc3339).map_err(|e| e.to_string())?;
+        Ok((who["subject"].as_str().unwrap_or("?").into(), until))
+    }
+
+    /// Removes the session, whatever its file holds, and what a command cut short left of it.
     async fn remove(&self) -> Result<(), String> {
-        if !self.file("json").path().exists() {
+        let has = |kind| self.file(kind).path().exists();
+        if !has("json") && !has("new") {
             return Err(self.missing());
         }
         // A renewal that runs now would write the file again.
@@ -413,6 +517,14 @@ impl Place {
         remove(&self.file("new"))?;
         remove(&self.file("json"))
     }
+}
+
+/// Whether `new` is of another person than `kept`: a subject names one person at one issuer only. A
+/// kept token that cannot be read is of nobody.
+fn is_of_another(kept: &Session, new: &SignedIn) -> bool {
+    let tokens = [&kept.token, &new.token];
+    let [old, now] = tokens.map(|token| Unverified::parse(token.expose().as_bytes()));
+    kept.issuer != new.issuer || matches!((old, now), (Ok(old), Ok(now)) if !now.same_subject(&old))
 }
 
 /// Removes `file` if it is there.
