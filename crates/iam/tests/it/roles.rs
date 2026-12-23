@@ -71,6 +71,7 @@ platform.nodes.list: platform.viewer, platform.admin
 platform.nodes.get: platform.viewer, platform.admin
 platform.nodes.update: platform.admin
 platform.nodes.delete: platform.admin
+platform.nodes.makeController: the administrator's key only
 platform.nodes.createRenewalToken: platform.admin
 platform.nodes.forceRemoveRole: platform.admin
 platform.nodes.withdrawForce: platform.admin

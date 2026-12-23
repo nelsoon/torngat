@@ -1459,6 +1459,15 @@ mod tests {
             assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
+        // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
+        // its own.
+        let after_the_body = [
+            // `making_a_controller_is_the_administrator_key_s_alone`
+            Permission::PlatformNodesMakeController,
+        ];
+        for p in after_the_body {
+            assert!(used.insert(p), "{p}: a route names it");
+        }
         let all: std::collections::BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
     }
@@ -1761,9 +1770,8 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
         may.join(", ")
     }
 
-    /// Who may call each route, one line a route, a custom method's with its suffix. The roles
-    /// decide nothing yet: until the gate asks them, the administrator's key alone calls every
-    /// route, and it always may. A route added has no line until someone has decided who may call
+    /// Who may call each route, one line a route, a custom method's with its suffix. The
+    /// administrator's key always may. A route added has no line until someone has decided who may call
     /// it.
     ///
     /// An operation is the key's alone until its path says which project it is of.

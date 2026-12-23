@@ -68,9 +68,11 @@ a project made later under the same name never gets the key of an earlier one. K
 
 ## Nothing is created in a project that does not exist (breaking)
 
+- Listing the instances, volumes, images or networks of a project that does not exist answers `404 NOT_FOUND`, naming
+  the project; before, the list was empty. One object of it can still be read and deleted by its name.
 - Creating an instance, a volume, an image or a network in a project that nobody made is refused with `404 NOT_FOUND`,
   naming the project. **Make the organization and the project of every `ORG/PROJECT` you use**, with the same names, right
-  after the update: see [After an update](organizations.md#after-an-update). What is already in them can be read, changed,
+  after the update: see [After an update](organizations.md#after-an-update). What is already in them can be read by its name, changed,
   stopped and deleted before that too, but [its disks cannot be opened
   again](#the-disks-of-projects-are-lost-at-this-update-breaking).
 - Under an `ORG` named `default`, `platform`, `system` or `torngat` nothing can be created any more: these names are

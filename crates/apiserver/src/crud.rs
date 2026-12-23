@@ -21,7 +21,7 @@ use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
 use crate::revision::{check_etag, etag};
-use crate::tenancy::{Resolved, resolve};
+use crate::tenancy::Resolved;
 use crate::{ApiError, AppState};
 
 pub(crate) const CAS_RETRIES: usize = 10;
@@ -216,12 +216,11 @@ impl Kind {
         list(st, query(q)?, &self.prefix(scope)?, |n| self.key(scope, n)).await
     }
 
-    /// Makes an object of the platform, or of a project ([`Kind::create_in`]) that exists and is
-    /// not being deleted.
+    /// Makes an object of the project `within` ([`Kind::create_in`]), or of the platform (`None`).
     pub(crate) async fn create<S, So>(
         &self,
         st: &AppState,
-        scope: Scope,
+        within: Option<Resolved>,
         n: Name,
         uid: Uuid,
         input: Input<S>,
@@ -230,14 +229,15 @@ impl Kind {
         S: Serialize,
         So: Serialize + Default,
     {
-        let full_name = self.full_name(&scope, &n);
-        if scope != Scope::Platform {
-            let within = resolve(st, &scope).await?;
+        if let Some(within) = within {
+            let full_name = self.full_name(&within.of, &n);
             let made = self.create_in(st, &within, (n, uid), input, None).await?;
             return made
                 .map(|(obj, _)| Json(obj))
                 .map_err(|_| ApiError::AlreadyExists(full_name));
         }
+        let scope = Scope::Platform;
+        let full_name = self.full_name(&scope, &n);
         let key = self.key(&scope, &n)?;
         let mut obj = new_object((scope, n, uid), input, So::default())?;
         let rev = st

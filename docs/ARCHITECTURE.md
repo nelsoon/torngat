@@ -652,17 +652,18 @@ condition of their owner's record, not of the project.
      fingerprint). Handlers read the principal; the raw key is taken off the request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
-     in the path, or any authenticated caller (`GET /v1/version`). The evaluator
-     (`torngat_iam::Evaluator`) decides; only an allow goes on, a denial is `403`, an evaluation
-     that fails `503`. Then the request is served here or sent to the leader. (A path that does
+     in the path, or any authenticated caller (`GET /v1/version`). The gate reads what the
+     decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
+     an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
-  wildcard) and the evaluator, and does no I/O. The gate's one evaluator, `AllowEvery`, allows the
-  administrator's key everything. A custom method that shares a
+  wildcard) and the evaluator, and does no I/O. The gate's evaluator is `Roles`: `decide` with the
+  predefined catalogue, which allows the administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 
-  **Roles** are in the same crate, and nothing calls them yet. A role is a named list of
+  **Roles** are in the same crate. No user can sign in and no role binding can be made yet, so in
+  this version they decide for the administrator's key alone. A role is a named list of
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
@@ -676,6 +677,21 @@ condition of their owner's record, not of the project.
   fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
+
+  **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
+  and nothing of it is kept for another: for the administrator's key the state keys of the
+  organization and the project in the path (nothing on the platform); for a user also the role
+  bindings on each, the organization's identity providers and the project's record, or the
+  platform's state key, bindings and providers. A state, record or provider that cannot be read
+  refuses (`503`); so does a project in a folder, whose bindings nothing reads yet. At most 32 run
+  at once in one program, each with 3 s from the wait for a place on. When the read shows the key
+  the caller's check rested on at another revision, the caller is checked again first.
+  The handler gets an `Authorized`: the caller, and the nodes of the path with their state and the
+  revision (or absence) of each state key. A create takes the project it writes in from there
+  (`within`) and so reads it once, a list its scope (`there`: `404` when the project is not there),
+  and a permission that only the body shows to be needed is asked with `also`: today
+  `platform.nodes.makeController`, when a change of a node gives it `controller` or
+  `standby-controller`, which is the administrator key's alone.
 - An authenticated request that is served here takes a place, or is answered `429` at once
   (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
   listener, and at most 128 for one key from the network. The gate takes it after the key matched and before the
@@ -1609,7 +1625,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   asked after the call, on any replica: every key and prefix checked against the caller's list
   before anything is asked, at most 256 rows under each prefix and 2 MiB of keys and values in
   all, one message, whole or an error that names the bound passed. It is a call among the calls in
-  flight, not a full reading. Nothing calls it yet: the load of a principal's grants will (R3-5c).
+  flight, not a full reading. The API's gate reads with it what a decision needs.
   `Backup.Make` is a stream: its length, then chunks of at most 1 MiB that must add up to it; one
   at a time on the server, a second answered `conflict` with the API's text, and one of the 4
   full readings until its last part has left the server's queue for the transport. Its head is

@@ -322,7 +322,15 @@ fn means(role: &str, permission: &str, on_platform: bool) -> bool {
             ];
             platform && reads && !any(&secret)
         }
-        "platform.admin" => platform && !any(&["adminKeys.", "backup.", "members.forget"]),
+        "platform.admin" => {
+            platform
+                && !any(&[
+                    "adminKeys.",
+                    "backup.",
+                    "members.forget",
+                    "nodes.makeController",
+                ])
+        }
         _ => false,
     }
 }

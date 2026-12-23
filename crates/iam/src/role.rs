@@ -8,12 +8,13 @@ use crate::Permission;
 
 /// The permissions the administrator's key alone has: no catalogue takes a role that holds one.
 /// Each is worth the whole platform.
-pub const KEY_ONLY: [Permission; 5] = [
+pub const KEY_ONLY: [Permission; 6] = [
     Permission::PlatformAdminKeysList,
     Permission::PlatformAdminKeysCreate,
     Permission::PlatformAdminKeysDelete,
     Permission::PlatformBackupDownload,
     Permission::PlatformMembersForget,
+    Permission::PlatformNodesMakeController,
 ];
 
 /// A role.

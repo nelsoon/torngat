@@ -664,6 +664,8 @@ const KEYLESS: &[(&str, &str, &str)] = &[
 /// pins, never the whole prefix (no recovery record).
 const SERVING_READS: &[&str] = &[
     "compute",
+    // The API's gate, for its decisions (#556).
+    "iam",
     "images",
     "network",
     "ops",
@@ -751,7 +753,7 @@ const SCHEDULING_WRITES: &[&str] = &[
 ];
 
 const KEYSPACES: &[&str] = &[
-    "compute", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
+    "compute", "iam", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
 ];
 
 /// What a store call does: whether it writes (takes a `Precondition` or a `Transaction`: a

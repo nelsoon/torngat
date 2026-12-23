@@ -211,9 +211,13 @@ impl List {
 /// step from its own pin (`takes_a_removal_step`), and the node index puts the leader's pinned
 /// peer key (the SHA-256 of its public key, not a secret) in the instruction a joining member
 /// gets.
+///
+/// `iam` (role bindings, identity providers, the platform's state key) is read by the API's gate
+/// alone, for its decisions (#556 R3-5c); nothing writes there yet.
 pub const SERVING_READS: List = List {
     allowed: &[
         "compute",
+        "iam",
         "images",
         "network",
         "ops",
