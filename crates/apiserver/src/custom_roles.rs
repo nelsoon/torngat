@@ -65,7 +65,8 @@ impl Named {
         format!("orgs/{}/roles/{}", self.org, self.role)
     }
 
-    fn key(&self) -> Result<Key, ApiError> {
+    /// The key of the organization's own.
+    fn stored_at(&self) -> Result<Key, ApiError> {
         role_key(&self.org, self.role.as_str())
     }
 
@@ -257,7 +258,7 @@ pub async fn get_custom_role(
 ) -> Result<Show<Role>, ApiError> {
     let named = Named::parse(&org, role)?;
     authorized.there()?;
-    if let Some(stored) = st.seam.get(&named.key()?).await? {
+    if let Some(stored) = st.seam.get(&named.stored_at()?).await? {
         return Ok(Show(shown(&st, &named.org, named.role, &stored)));
     }
     let role = named.predefined().map(|r| crate::roles::shown(&r));
@@ -267,7 +268,7 @@ pub async fn get_custom_role(
 
 /// The organization's own role, to change or to delete it.
 async fn stored(st: &AppState, named: &Named) -> Result<Versioned, ApiError> {
-    let found = st.seam.get(&named.key()?).await?;
+    let found = st.seam.get(&named.stored_at()?).await?;
     found.ok_or_else(|| match named.predefined() {
         Some(r) => ApiError::FailedPrecondition(format!(
             "{} is a predefined role: it is the same everywhere, and nobody changes it",
@@ -330,7 +331,7 @@ async fn create_in(
         update_time: time,
         updated_by: by.author(),
     };
-    let (key, value) = (named.key()?, encoded(&role)?);
+    let (key, value) = (named.stored_at()?, encoded(&role)?);
     let change = format!("made: {}", listed(&role.permissions));
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
@@ -422,7 +423,7 @@ async fn update_in(
         role.title = asked.title.clone().unwrap_or(role.title);
         role.description = asked.description.clone().unwrap_or(role.description);
         (role.update_time, role.updated_by) = (now(), by.author());
-        let (key, value) = (named.key()?, encoded(&role)?);
+        let (key, value) = (named.stored_at()?, encoded(&role)?);
         let was = as_read(key.clone(), old.revision);
         let put = Operation::Put {
             key,
@@ -482,7 +483,7 @@ async fn delete_in(
             &named.path(),
         )
         .await?;
-        let key = named.key()?;
+        let key = named.stored_at()?;
         let was = as_read(key.clone(), old.revision);
         let log = |done: &_| {
             let uid = uid.unwrap_or_default();

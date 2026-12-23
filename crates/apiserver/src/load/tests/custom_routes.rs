@@ -570,7 +570,8 @@ async fn every_write_of_a_role_puts_the_state_key_again() {
     // A create, a change and a delete, each by it.
     let changes = count("Operation::Put {") + count("Operation::Delete {");
     assert_eq!((changes, count(" write(authorized, ")), (3, 3));
-    for other in ["write_at(", ".put(", ".delete(", "transact"] {
+    // Nor by the store itself, which the store's scan of its callers holds (`crates/store/tests`).
+    for other in ["write_at(", ".put(", ".delete("] {
         assert_eq!(count(other), 0, "{other}");
     }
     // The other files that name them read them only.
