@@ -478,6 +478,33 @@ async fn a_session_is_not_replaced_by_another_person_s() {
     assert_eq!(s.kept(), session);
 }
 
+/// A new sign-in in place of one's own session: that one is ended, also from a file that others could
+/// open. The API may be busy first, and may fail to end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_sign_in_ends_the_session_it_replaces() {
+    let s = Signed::unsigned().await;
+    let mut session = s.session(&session_token(0), ahead(3600));
+    session["issuer"] = json!(s.issuer());
+    for (n, mode, fails) in [(1, 0o600, false), (2, 0o644, false), (3, 0o600, true)] {
+        s.keep(&session);
+        std::fs::set_permissions(s.path("acme.json"), Permissions::from_mode(mode)).unwrap();
+        s.state().ends_none = fails;
+        s.state().not_yet = [(503, Some("1"))].into();
+        s.state().forms.clear();
+        let l = s.login(&[]);
+        let id = s.signs_in(&l, &json!({}));
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(o.stderr.contains("did not end"), fails, "{}", o.stderr);
+        assert_eq!(s.kept()["token"], session_token(n));
+        let exchange = (EXCHANGE.to_owned(), id, false);
+        let end = (END.to_owned(), session_token(0), false);
+        assert_eq!(s.sent(), [exchange.clone(), exchange, end]);
+        assert_eq!(s.state().forms.len(), 1);
+    }
+}
+
 /// RFC 9207: a provider that says that it names itself in its answers must do so.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_without_the_issuer_is_refused_when_the_provider_always_gives_it() {

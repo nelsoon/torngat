@@ -108,6 +108,9 @@ sign in again.
 
 - If a command is stopped, or the connection to your provider is cut, at the very moment the session is renewed, the client does not
   try again: some providers would end your whole sign-in. The session works to its end; then sign in again.
+- While the platform is too busy to make the next session, the client uses the one it has, or tries for up to 30 seconds when that has
+  ended. It then says `try again later`: you do not have to sign in again.
+- When the session's file cannot be written (a full disk), the command goes on with a note. The note says so if you will have to sign in again.
 - After an update of the client that says that the session's file `has format 1`, sign in again.
 
 ## The session's file
@@ -119,7 +122,8 @@ it, send it or put it in a backup that others can read.
   may have read it: run `torngat logout`, set the modes the message names (`chmod 700 ~/.config/torngat/sessions`) and
   sign in again.
 - `torngat logout` removes the file and ends the session at the platform. If it cannot reach the platform, the file is removed all
-  the same, and the command says until when a copy of it would still work.
-- It does not tell your identity provider. **If somebody may have a copy of the file, end the sign-in at the provider too**:
+  the same, and the command says for how many minutes a copy of it would still work.
+- A new sign-in in place of a session ends the old one too.
+- `torngat logout` does not tell your identity provider. **If somebody may have a copy of the file, end the sign-in at the provider too**:
   a copy can be used to renew the session until then.
 - The empty file `NAME.lock` beside it stays: it keeps two commands from renewing the session at the same time.

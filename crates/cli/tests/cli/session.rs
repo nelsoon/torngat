@@ -1,7 +1,7 @@
 //! Sessions: the real binary with a session file, against a double of the API and one of a person's
 //! identity provider, both over TLS on loopback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
@@ -28,8 +28,8 @@ const EXCHANGE: &str = "POST /v1/orgs/acme/sessions";
 const END: &str = "DELETE /v1/orgs/acme/sessions/current";
 /// What the API answers to anything but `whoami`.
 const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
-/// A command of two requests: it reads the object, then changes it on the etag read.
-const READ_THEN_CHANGE: [&str; 3] = ["provider", "enable", "acme/web"];
+/// The status of an answer that is never sent.
+const HELD: StatusCode = StatusCode::IM_A_TEAPOT;
 const REFRESH: &str = "refresh-secret+1/=";
 
 #[derive(Default)]
@@ -38,8 +38,11 @@ struct State {
     takes: HashMap<String, OffsetDateTime>,
     /// The sessions, by their token, and until when.
     sessions: HashMap<String, OffsetDateTime>,
-    /// How many times the API is still too busy to make a session.
-    busy: usize,
+    /// What the API answers to the next sign-ins handed in, before it makes a session of one: a
+    /// status, with a `Retry-After`; 0 for no answer, and 201 for one that is cut.
+    not_yet: VecDeque<(u16, Option<&'static str>)>,
+    /// The API does not end a session: it fails.
+    ends_none: bool,
     /// How many sessions the API made.
     made: usize,
     /// How long the API says that a session lasts, if not until its time.
@@ -255,11 +258,20 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             s.takes.clear();
             s.sessions.clear();
         }
-        if asked == EXCHANGE && s.busy > 0 {
-            s.busy -= 1;
-            let busy = json!({"error": {"code": 503, "message": "too many at once"}});
-            let after = [(RETRY_AFTER, "1")];
-            return (StatusCode::SERVICE_UNAVAILABLE, after, axum::Json(busy)).into_response();
+        if asked == EXCHANGE
+            && let Some((status, after)) = s.not_yet.pop_front()
+        {
+            let code = StatusCode::from_u16(status).unwrap_or_default();
+            let error = json!({"error": {"code": status, "message": "not this one"}});
+            let after = after.map(|after| [(RETRY_AFTER, after)]);
+            return match status {
+                0 => (HELD, "").into_response(),
+                201 => (code, [(CONTENT_LENGTH, "9")], "{").into_response(),
+                _ => (code, after, axum::Json(error)).into_response(),
+            };
+        }
+        if asked == END && s.ends_none {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         let taken = if asked == EXCHANGE {
             &s.takes
@@ -297,6 +309,9 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         let (req, body) = req.into_parts();
         let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
         let answer = answer(&state, &req, &body);
+        if answer.status() == HELD {
+            std::future::pending::<()>().await;
+        }
         while req.uri.path().starts_with(PROJECTS) && state.lock().unwrap().holds {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -433,9 +448,10 @@ async fn the_session_file_is_private_and_of_a_known_format() {
         assert!(o.stderr.contains(why), "{}", o.stderr);
     }
     assert_eq!(s.sent(), []);
-    // One that cannot be used can still be removed.
+    // One that cannot be used can still be removed: what it held is not ended, which is said.
     let o = s.run(&["logout"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stderr.contains("nothing was ended"), "{}", o.stderr);
     assert!(!s.path("acme.json").exists());
     let o = s.run(&["--session", "acme", "logout"]).await;
     assert!(o.stderr.contains("there is no session"), "{}", o.stderr);
@@ -461,7 +477,7 @@ async fn a_file_of_format_1_is_refused() {
     assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
     assert_eq!(s.kept(), old);
     let o = s.run(&["logout"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     assert!(!s.path("acme.json").exists());
     assert_eq!((s.sent().len(), s.state().forms.len()), (0, 0));
 }
@@ -964,13 +980,15 @@ async fn logout_ends_the_session_at_the_api() {
         assert!(s.state().sessions.is_empty());
         assert_eq!(s.sent(), [(END.to_owned(), session_token(0), false)]);
     }
-    // One that the API does not know any more, and one that has ended: nothing is left to end.
-    for (until, asked) in [(3600, 1), (-1, 0)] {
+    // One that the API does not know any more, and one that has ended by a clock that may be wrong:
+    // the API is asked. That it then fails is no matter.
+    for (until, fails) in [(3600, false), (-1, false), (-1, true)] {
+        s.state().ends_none = fails;
         s.keep(&s.session(&session_token(0), ahead(until)));
         let o = s.run(&["logout"]).await;
-        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!((o.code, o.stderr.as_str()), (0, ""));
         assert!(!s.path("acme.json").exists());
-        assert_eq!(s.sent().len(), asked);
+        assert_eq!(s.sent(), [(END.to_owned(), session_token(0), false)]);
     }
     assert_eq!(s.state().forms.len(), 0);
 }
@@ -987,8 +1005,8 @@ async fn logout_removes_the_file_when_the_api_is_not_reached() {
         let o = s.run_at(&nowhere().await, &["logout"]).await;
         assert_eq!(o.code, 1);
         assert!(!s.path("acme.json").exists());
-        let until = session["until"].as_str().unwrap();
-        for said in ["removed from this machine", "did not end it", until] {
+        let lasts = "for 60 more minutes";
+        for said in ["removed from this machine", "did not end it", lasts] {
             assert!(o.stderr.contains(said), "{}", o.stderr);
         }
         assert_eq!(o.stderr.contains("your identity provider"), renewed);
@@ -1009,15 +1027,193 @@ async fn a_busy_api_gets_the_same_token_again_and_the_provider_is_asked_once() {
         assert!(handed.clone().all(|(_, token, _)| *token == id));
         handed.count()
     };
-    s.state().busy = 9;
+    s.state().not_yet = vec![(503, Some("1")); 9].into();
     let o = s.run(&get).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     assert_eq!((handed_in(), s.state().forms.len()), (1, 1));
 
     // It ends early: the token that nobody waited for is the one handed in again.
     s.state().sessions.clear();
-    s.state().busy = 2;
+    s.state().not_yet = vec![(503, Some("1")); 2].into();
     let o = s.run(&get).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     assert_eq!((handed_in(), s.state().forms.len()), (3, 2));
+}
+
+/// Each of them with a session that has ended: the provider's token is handed in again, a second or
+/// more apart whatever the API says, for 30 seconds in all. The person is not sent to sign in, as the
+/// next command can renew the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_gives_up_on_a_busy_api_after_30_seconds() {
+    let mut runs = tokio::task::JoinSet::new();
+    let (now, later) = ((503, Some("0")), (503, Some("1")));
+    for (answers, addresses) in [
+        ([now, now], 1),
+        ([(429, None), (429, None)], 1),
+        ([(503, None), (503, None)], 1),
+        ([(500, None), (500, None)], 1),
+        // Of two addresses, only one says when to come back.
+        ([later, (503, None)], 2),
+        ([(503, None), later], 2),
+        // The first try is never answered.
+        ([(0, None), later], 1),
+    ] {
+        runs.spawn(async move {
+            let s = Signed::new(-5).await;
+            let id = s.renews();
+            s.state().not_yet = answers.repeat(99).into();
+            let begun = std::time::Instant::now();
+            let apis = vec![s.api.clone(); addresses].join(",");
+            let o = s.run_at(&apis, &["whoami"]).await;
+            let took = begun.elapsed().as_secs();
+            assert!((10..40).contains(&took), "{answers:?}: {took} s");
+            assert_eq!(o.code, 1);
+            assert!(o.stderr.contains("try again later"), "{}", o.stderr);
+            assert!(!o.stderr.contains("sign in again"), "{}", o.stderr);
+            let sent = s.sent();
+            assert!(
+                sent.iter()
+                    .all(|(a, token, _)| a == EXCHANGE && *token == id)
+            );
+            let tries = sent.len() / addresses;
+            let least = if answers[0].0 == 0 { 1 } else { 3 };
+            assert!((least..=6).contains(&tries), "{answers:?}: {tries}");
+            assert_eq!(s.state().forms.len(), 1);
+            assert_eq!(s.kept()["refresh"]["token"], "refresh-secret-2");
+            assert_eq!(s.kept()["refresh"]["sent"], Value::Null);
+        });
+    }
+    while let Some(run) = runs.join_next().await {
+        run.unwrap();
+    }
+}
+
+/// An answer that says no is not asked for again: the session is used to its end, then the person
+/// signs in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_exchange_is_not_repeated() {
+    for status in [400, 403] {
+        for (left, code) in [(30, 0), (-5, 1)] {
+            let s = Signed::new(left).await;
+            s.renews();
+            s.state().not_yet = [(status, None)].into();
+            let o = s.run(&["api", "GET", PROJECTS]).await;
+            assert_eq!(o.code, code, "{}", o.stderr);
+            let handed = s.sent().iter().filter(|(a, ..)| a == EXCHANGE).count();
+            assert_eq!((handed, s.state().forms.len()), (1, 1));
+            assert_eq!(s.kept()["refresh"]["token"], "refresh-secret-2");
+            if code == 1 {
+                assert!(o.stderr.contains("not this one"), "{}", o.stderr);
+                assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
+            }
+        }
+    }
+}
+
+/// The session made for it is nobody's, and ends by itself: the next command asks for another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_answer_is_cut_is_not_kept() {
+    let s = Signed::new(-5).await;
+    let old = s.kept();
+    s.renews();
+    s.state().not_yet = [(201, None)].into();
+    let o = s.run(&["whoami"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("try again later"), "{}", o.stderr);
+    assert_eq!(s.kept()["token"], old["token"]);
+    let o = s.run(&["whoami"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+}
+
+/// An API that takes a sign-in and does not answer: tried once in a command, for a few seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_whose_session_lasts_does_not_wait_for_the_next_one() {
+    let s = Signed::new(55).await;
+    s.renews();
+    s.state().not_yet = [(0, None)].into();
+    let begun = std::time::Instant::now();
+    let update = ["project", "update", "acme/web", "--display-name", "Web"];
+    let o = s.run(&update).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+    let sent = s.sent();
+    assert_eq!((sent.len(), sent[0].0.as_str()), (3, EXCHANGE));
+
+    // Nor for another command that renews it.
+    let lock = std::fs::File::create(s.path("acme.lock")).unwrap();
+    lock.lock().unwrap();
+    let o = s.run(&update).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert_eq!((s.sent().len(), s.state().forms.len()), (2, 1));
+}
+
+/// A folder is where the new file goes, as if the disk were full: from the start, once the provider
+/// was asked, and once the API was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_cannot_be_written_is_used_by_its_command() {
+    let update = ["project", "update", "acme/web", "--display-name", "Web"];
+    let s = Signed::new(30).await;
+    s.renews();
+    let full = s.path("acme.new");
+    std::fs::create_dir(&full).unwrap();
+    let o = s.run(&update).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        o.stderr.matches("is not renewed").count(),
+        1,
+        "{}",
+        o.stderr
+    );
+    assert_eq!((s.sent().len(), s.state().forms.len()), (2, 0));
+    std::fs::remove_dir(&full).unwrap();
+
+    for left in [30, -5] {
+        for provider in [true, false] {
+            let s = Signed::new(left).await;
+            let old = s.kept();
+            s.renews();
+            let full = s.path("acme.new");
+            if provider {
+                s.state().hold = true;
+            } else {
+                // Busy once, so that there is time between the two writes.
+                s.state().not_yet = [(503, Some("1"))].into();
+            }
+            let fills = async {
+                if provider {
+                    until(|| !s.state().forms.is_empty()).await;
+                } else {
+                    until(|| !s.state().api.is_empty()).await;
+                }
+                std::fs::create_dir(&full).unwrap();
+                s.state().hold = false;
+            };
+            let (o, ()) = tokio::join!(s.run(&update), fills);
+            assert_eq!(o.code, 0, "{}", o.stderr);
+            assert_eq!(s.kept()["token"], old["token"]);
+            assert_eq!(s.state().forms.len(), 1);
+            // While the old one lasts, a busy API is not waited for: nothing is left to write.
+            let written = !provider && left > 0;
+            let told = o.stderr.matches("is not kept").count();
+            assert_eq!(told, usize::from(!written), "{}", o.stderr);
+            assert_eq!(o.stderr.contains("sign in again"), provider, "{}", o.stderr);
+            let sent = s.sent();
+            let used = if written { 0 } else { 1 };
+            let last = &sent[sent.len() - 2..];
+            assert!(
+                last.iter()
+                    .all(|(_, token, _)| *token == session_token(used))
+            );
+            // The session that the file still holds is not ended.
+            assert!(sent.iter().all(|(asked, ..)| asked != END));
+
+            // The next command, with room again.
+            std::fs::remove_dir(&full).unwrap();
+            let mut ended = s.kept();
+            ended["until"] = json!(ahead(-1).format(&Rfc3339).unwrap());
+            s.keep(&ended);
+            let o = s.run(&["whoami"]).await;
+            assert_eq!(o.code, i32::from(provider), "{}", o.stderr);
+        }
+    }
 }
