@@ -264,7 +264,11 @@ condition of their owner's record, not of the project.
   (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only in the last health of an offline node's role), a
   pinned lowercase `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each
   read (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
-  `status.role_removals`, never stores it and never takes it from input. `compute` is `removing` while its removal
+  `status.role_removals`, never stores it and never takes it from input. A page of nodes reads what the server keeps
+  apart from their records (the removals of `compute`, the boot checks, the identities) together (#160,
+  `crates/apiserver/src/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
+  to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
+  it); each record is linearizable, the kinds and the nodes are not one view. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
   is `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while
   its kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held`

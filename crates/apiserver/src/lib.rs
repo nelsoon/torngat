@@ -38,6 +38,7 @@ mod images;
 mod join_tokens;
 mod members;
 mod networks;
+mod node_records;
 mod registrations;
 mod removals;
 mod renewal_tokens;

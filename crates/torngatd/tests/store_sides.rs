@@ -603,6 +603,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the node's key, from `delete_node` and `remove_node`",
     ),
     (
+        "crates/apiserver/src/node_records.rs",
+        "read_together",
+        "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'",
+    ),
+    (
         "crates/apiserver/src/networks.rs",
         "exists",
         "the key of the `Kind` given, named by its caller's constant (`PROVIDER_NETWORKS`)",
