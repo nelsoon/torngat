@@ -516,7 +516,10 @@ impl Question<'_> {
             Who::User(user) => is_at_home(user, root),
             Who::Account(account) => account.is_at_home(chain),
         };
-        if !at_home {
+        // Whoever is asking has nothing in an organization that is gone, or not there: a project that
+        // is still there does not keep its accounts. A folder that is not there is a broken chain.
+        let root_is_there = root.node == Node::Platform {} || root.uid().is_some();
+        if !at_home || !root_is_there {
             return Ok(self.deny());
         }
         let over = |on: &&NodeFacts| on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE;

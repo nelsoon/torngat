@@ -1,8 +1,10 @@
 //! Service accounts: what an account's key can do, and what never makes one account another.
 
+use time::OffsetDateTime;
 use torngat_api::iam::{
     AccountOwner, AccountRef, MAX_ROLE_BINDINGS_PER_NODE, Node, NotApplied, Principal, RoleOwner,
 };
+use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     Account, Catalogue, Custom, CustomOwner, Give, KEY_ONLY, Outcome, Owner, Permission, Provider,
     Role, Undecided, User, Who, custom_roles_for, damaged, decide, is_last_administrator, may_give,
@@ -140,6 +142,47 @@ fn an_account_never_acts_beyond_its_owner() {
                 assert_eq!(w.allows(&who(a), *p, &on), want, "{a:?}: {p} on {on}");
             }
         }
+    }
+}
+
+/// An organization that is gone, or not there, takes the accounts of its projects with it, as it does
+/// its people: that the project is still there is not enough. One being deleted is there, and gives
+/// what it gave.
+#[test]
+fn an_account_holds_nothing_where_its_organization_is_not_there() {
+    let dev = project("acme", "dev");
+    let (app, corp) = (account(&dev, 50), Owner::Organization(uid(1)));
+    let ann = Who::User(User {
+        owner: corp,
+        provider_uid: uid(CORP),
+        id: "ann".to_owned(),
+        groups: Vec::new(),
+    });
+    let mut w = world();
+    w.grant(100, &dev, "viewer", to(&app));
+    w.grant(101, &dev, "viewer", principal(CORP, "ann"));
+    let at = OffsetDateTime::UNIX_EPOCH;
+    let state = |state| Some(StateKey { uid: uid(1), state });
+    for (organization, there) in [
+        (state(State::Active), true),
+        (state(State::Deleting(at)), true),
+        (state(State::Gone(at)), false),
+        (None, false),
+    ] {
+        w.nodes[0].2 = organization;
+        for who in [who(&app), ann.clone()] {
+            let allowed = w.allows(&who, READ, &dev);
+            assert_eq!(allowed, there, "{who:?}, {organization:?}");
+            let give = may_give(
+                &Catalogue::predefined(),
+                &w.facts(&dev),
+                &who,
+                &role("viewer"),
+                scope(&dev),
+            );
+            assert_eq!(give == Ok(Give::Yes), there, "{who:?}, {organization:?}");
+        }
+        assert!(w.allows(&Who::Key, READ, &dev), "{organization:?}");
     }
 }
 

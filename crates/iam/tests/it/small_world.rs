@@ -225,6 +225,9 @@ impl Case {
 
     /// Whether the caller is allowed.
     fn expected(&self) -> bool {
+        // I12: nobody but the key has anything below what is not there.
+        let (_, above) = self.path().split_last().unwrap();
+        let is_in_something = above.iter().all(|p| self.is_there(*p));
         let belongs = match self.caller {
             Caller::Key => return true,
             Caller::AnnBefore => false,
@@ -235,7 +238,7 @@ impl Case {
                 !before && self.path().contains(&owner) && self.is_there(owner)
             }
         };
-        belongs && self.grants.iter().any(|g| self.counts(g))
+        belongs && is_in_something && self.grants.iter().any(|g| self.counts(g))
     }
 
     /// Whether this grant gives the caller the permission.
@@ -680,7 +683,7 @@ fn every_question_with_one_grant() {
     for asked in [Platform, Acme, Eng, Web, Db] {
         ONE.sweep(asked, false, &mut compared);
     }
-    compared.end(3_169_114, 246_564);
+    compared.end(3_169_114, 246_444);
 }
 
 /// In parts, a test each, that run at the same time.
