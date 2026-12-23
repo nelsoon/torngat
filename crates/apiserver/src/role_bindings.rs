@@ -3,19 +3,21 @@
 //! In the keyspace `iam`, `<the node's path>/bindings/<id>` ([`BindingRecord`]). One is never
 //! changed: it is made or removed, and that write puts the state key of its node again, as it is, on
 //! the condition that it is the one that was read with the node's bindings and its organization's
-//! identity providers. So what a change was decided from (how many there are, whether one gives the
-//! same, whether an administrator is left) still holds when it is made; and whatever was let in on
-//! a binding that is gone is decided again ([`crate::auth::proof`]).
+//! identity providers and custom roles. So what a change was decided from (how many there are,
+//! whether one gives the same, whether an administrator is left) still holds when it is made; and
+//! whatever was let in on a binding that is gone is decided again ([`crate::auth::proof`]).
 //!
 //! Nobody gives a role of which they lack a permission there ([`Authorized::giving`]). A binding
 //! that cannot be read gives nothing; it is listed, and removed by its id, as any other.
+
+use std::collections::BTreeMap;
 
 use axum::extract::{Extension, Path, State};
 use tokio::sync::OwnedSemaphorePermit;
 use torngat_api::iam::{
     CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE,
-    NotApplied, Origin, Policy, Principal as Grantee, RoleBinding, RoleBindingError,
-    RoleBindingMeta, RoleBindingSpec, RoleBindingStatus,
+    NotApplied, Origin, Principal as Grantee, RoleBinding, RoleBindingError, RoleBindingMeta,
+    RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
 };
 use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{State as Life, StateKey};
@@ -36,8 +38,7 @@ use crate::handlers::{
     store_key,
 };
 use crate::identity_providers::whole_record;
-use crate::load::{NodeRead, decoded, given_on, node};
-use crate::revision::etag;
+use crate::load::{LOAD_WITHIN, NodeRead, custom_roles, decoded, given_on, node};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
 use crate::{ApiError, AppState};
@@ -81,9 +82,10 @@ struct Given {
     at: u64,
     on: NodeFacts,
     providers: Vec<ProviderRead>,
+    /// The predefined roles and the organization's own.
     catalogue: Catalogue,
-    /// Given back with what was read ([`crate::load::Loads::given`]).
-    _turn: Option<OwnedSemaphorePermit>,
+    /// For each of its own, by its name, that its record is as it was read.
+    roles: BTreeMap<String, Condition>,
 }
 
 impl Given {
@@ -110,9 +112,11 @@ impl Given {
             }
         };
         let of_node = given_on(&of, "bindings")?;
-        let prefixes = vec![of_node.clone(), given_on(&root, "providers")?];
-        let (rows, turn) = if whole {
-            (st.seam.read_prefixes(&prefixes).await?.0, None)
+        let of_roles = given_on(&root, "roles")?;
+        let of_providers = given_on(&root, "providers")?;
+        let prefixes = vec![of_node.clone(), of_providers, of_roles.clone()];
+        let mut rows: Vec<_> = if whole {
+            st.seam.read_prefixes(&prefixes).await?.0
         } else {
             let set = ReadSet::new(Vec::new(), prefixes)?;
             let (turn, by) = st.loads.given(&of).await?;
@@ -123,16 +127,22 @@ impl Given {
             let rows = read.prefixes.into_iter().flatten().collect();
             (rows, Some(turn))
         };
-        let (bindings, providers): (Vec<_>, Vec<_>) = rows
-            .into_iter()
-            .partition(|(key, _)| key.has_prefix(&of_node));
+        let bindings = rows.extract_if(.., |(key, _)| key.has_prefix(&of_node));
+        let bindings = decoded(bindings.collect());
+        let roles: Vec<_> = rows
+            .extract_if(.., |(key, _)| key.has_prefix(&of_roles))
+            .collect();
+        let catalogue = Catalogue::predefined().with_stored(custom_roles(&root, &roles));
+        let catalogue = catalogue.map_err(|e| unreadable(&path(&root), e))?;
+        let as_read = |key, revision| Condition::Revision { key, revision };
         let provider = |(key, v): (Key, Versioned)| ProviderRead {
             name: last_segment(&key).to_owned(),
             record: whole_record(&root, last_segment(&key), &v.value),
-            at: Condition::Revision {
-                key,
-                revision: v.revision,
-            },
+            at: as_read(key, v.revision),
+        };
+        let role = |(key, v): (Key, Versioned)| {
+            let name = last_segment(&key).to_owned();
+            (name, as_read(key, v.revision))
         };
         Ok(Self {
             state,
@@ -141,11 +151,11 @@ impl Given {
                 node: node(&of),
                 parent: None,
                 state: Some(state),
-                bindings: decoded(bindings),
+                bindings,
             },
-            providers: providers.into_iter().map(provider).collect(),
-            catalogue: Catalogue::predefined(),
-            _turn: turn,
+            providers: rows.into_iter().map(provider).collect(),
+            catalogue,
+            roles: roles.into_iter().map(role).collect(),
             of,
         })
     }
@@ -235,8 +245,25 @@ impl Given {
         }
     }
 
-    fn all(&self) -> impl Iterator<Item = RoleBinding> {
-        self.on.bindings.iter().map(|b| self.shown(b))
+    /// The uid of the role that a request gives, and the condition that its record is still the
+    /// same; neither for a predefined one. On a project the proof alone does not keep a role made
+    /// again out: that moves the organization's state key, on which the request is decided again
+    /// and its write then sent as it was, with the uid of the first.
+    fn role(
+        &self,
+        role: &RoleName,
+        owner: Option<RoleOwner>,
+    ) -> Result<(Option<Uuid>, Option<Condition>), ApiError> {
+        let Some(found) = self.catalogue.find(role, owner) else {
+            let own = self.catalogue.find(role, Some(RoleOwner::Organization));
+            return Err(no_such_role(role, owner, own.is_some(), path(&self.of)));
+        };
+        let Some(custom) = &found.custom else {
+            return Ok((None, None));
+        };
+        let read = self.roles.get(role.as_str()).cloned();
+        let read = read.ok_or_else(|| ApiError::Internal("a role without its record".into()))?;
+        Ok((Some(custom.uid), Some(read)))
     }
 
     /// Whom a request gives a role to, as it is stored: with the uid of the provider there is now
@@ -286,8 +313,12 @@ impl Given {
         });
         if let Some(same) = same {
             return Err(ApiError::AlreadyGiven {
-                what: format!("the role {} of {}", new.role, shown_as(&new.principal)),
-                id: same.id.clone(),
+                what: format!(
+                    "the role {} of {}",
+                    role_as(&new.role, new.role_owner),
+                    shown_as(&new.principal)
+                ),
+                id: Some(same.id.clone()),
             });
         }
         if self.on.bindings.len() >= MAX_ROLE_BINDINGS_PER_NODE {
@@ -320,126 +351,15 @@ impl Given {
     }
 }
 
-/// How many role bindings a refused delete of a provider names.
-const NAMED: usize = 10;
-/// How many rows one read of the search for them has.
-const SEARCH: usize = 500;
-
-/// The role bindings, on the organization `org` and in it, that give a role to a user or a group of
-/// the provider with this `uid`: their paths, one more than [`NAMED`] at most.
-///
-/// Not among them are those that cannot be read, as nobody can say whom they name: how many is
-/// logged. Nor are those of an object that is gone or was made again, which give nothing.
-///
-/// Every place that has role bindings is searched: those of folders must join it with the first
-/// route that makes one there.
-async fn of_provider(st: &AppState, org: &Name, uid: Uuid) -> Result<Vec<String>, ApiError> {
-    let root = Scope::Organization { org: org.clone() };
-    let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"])
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let (mut found, mut damaged) = (Vec::new(), 0_u32);
-    // The node of the last one found, and its uid if it is there.
-    let mut last: Option<(Scope, Option<Uuid>)> = None;
-    for prefix in [given_on(&root, "bindings")?, below] {
-        let mut after = None;
-        loop {
-            let rows = st.seam.list(&prefix, after.as_ref(), SEARCH).await?;
-            for (key, v) in &rows {
-                let Some(of) = node_of(&root, key) else {
-                    continue;
-                };
-                let id = last_segment(key);
-                let Some(binding) = StoredBinding::decode(id, &v.value).binding else {
-                    damaged += 1;
-                    continue;
-                };
-                let (Grantee::User(who) | Grantee::Group(who)) = &binding.principal else {
-                    continue;
-                };
-                if who.provider_uid != Some(uid) {
-                    continue;
-                }
-                let there = match &last {
-                    Some((node, there)) if *node == of => *there,
-                    _ => {
-                        let state = state_now(st, &of).await?.map(|(s, _)| s);
-                        let there = state.filter(|s| !matches!(s.state, Life::Gone(_)));
-                        there.map(|s| s.uid)
-                    }
-                };
-                if there.is_some() && binding.node_uid == there {
-                    found.push(binding_path(&of, id));
-                    if found.len() > NAMED {
-                        return Ok(found);
-                    }
-                }
-                last = Some((of, there));
-            }
-            if rows.len() < SEARCH {
-                break;
-            }
-            after = rows.into_iter().next_back().map(|(key, _)| key);
-        }
+/// A role's name and its owner, for messages and the log: the name alone does not say which it is.
+/// Nothing else prints the role of a role binding (`a_grant_s_role_is_printed_with_its_owner`).
+pub(crate) fn role_as(role: &RoleName, owner: Option<RoleOwner>) -> String {
+    match owner {
+        None => role.to_string(),
+        Some(RoleOwner::Organization) => format!("{role} of the organization"),
+        Some(RoleOwner::Platform) => format!("{role} of the platform"),
+        Some(RoleOwner::Other) => format!("{role} of an owner that is not known"),
     }
-    if damaged > 0 {
-        tracing::warn!(%org, damaged,
-            "role bindings that cannot be read do not hold back the delete of an identity provider");
-    }
-    Ok(found)
-}
-
-/// The node, in the organization `root`, of the role binding at `key`; `None`: it is no role
-/// binding's.
-fn node_of(root: &Scope, key: &Key) -> Option<Scope> {
-    let segments: Vec<&str> = key.as_str().split('/').collect();
-    match (root, &segments[..]) {
-        (_, ["iam", "orgs", _, "bindings", _]) => Some(root.clone()),
-        (Scope::Organization { org }, ["iam", "orgs", _, "projects", project, "bindings", _]) => {
-            Some(Scope::Project {
-                org: org.clone(),
-                project: Name::new(*project).ok()?,
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Refuses the delete of the provider `what`, of `uid`, while a role binding names it: whoever has
-/// one would lose the role for good, as the uid is never another provider's.
-///
-/// The caller read the provider disabled before this, and deletes it on the condition that its
-/// record is still the one it read. A role binding is made only for a provider that is not disabled,
-/// on the same condition: so none is made after this search that the delete does not see.
-///
-/// One search at a time, as each reads every role binding of an organization and goes on when its
-/// client is gone.
-pub(crate) async fn none_names(
-    st: &AppState,
-    org: &Name,
-    uid: Uuid,
-    what: &str,
-) -> Result<(), ApiError> {
-    let Some(_turn) = st.loads.search() else {
-        return Err(ApiError::TooSoon {
-            why: "another delete of an identity provider is looking for the roles that rest on it"
-                .into(),
-            wait: 1,
-        });
-    };
-    let mut found = of_provider(st, org, uid).await?;
-    if found.is_empty() {
-        return Ok(());
-    }
-    let more = if found.len() > NAMED {
-        ", and more"
-    } else {
-        ""
-    };
-    found.truncate(NAMED);
-    Err(ApiError::FailedPrecondition(format!(
-        "{what} has users or groups with a role, remove these role bindings first: {}{more}",
-        found.join(", ")
-    )))
 }
 
 /// A user, a group or an account, for messages and the log: an identifier in quotes, and escaped.
@@ -462,9 +382,11 @@ fn log(
     let (uid, what) = match &binding.binding {
         None => (Uuid::nil(), "one that cannot be read".to_owned()),
         Some(b) => {
-            let (role, origin, node) = (&b.role, b.origin, b.node_uid.unwrap_or_default());
-            let who = shown_as(&b.principal);
-            (b.uid, format!("{role} to {who} on {node}, {origin:?}"))
+            let (origin, node) = (b.origin, b.node_uid.unwrap_or_default());
+            let (what, who) = (role_as(&b.role, b.role_owner), shown_as(&b.principal));
+            let uid = b.role_uid.map(|u| format!(" ({u})")).unwrap_or_default();
+            let what = format!("{what}{uid} to {who} on {node}, {origin:?}");
+            (b.uid, what)
         }
     };
     let change = format!("{change}: {what}");
@@ -580,9 +502,7 @@ async fn create_in(
         }
         let given = Given::read(st, on, false).await?;
         resolved(&on.of, Some(given.state))?;
-        let role = given.catalogue.find(&spec.role, spec.role_owner);
-        let role = role.ok_or_else(|| no_such_role(&spec.role, spec.role_owner, path(&on.of)))?;
-        let role_uid = role.custom.as_ref().map(|c| c.uid);
+        let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;
         let (principal, provider) = given.grantee(&spec.principal)?;
         let record = BindingRecord {
             v: Format,
@@ -597,13 +517,22 @@ async fn create_in(
             created_by: by.author(),
             origin: Origin::Direct,
         };
-        given.takes(&record)?;
+        if let Err(mut refused) = given.takes(&record) {
+            if let ApiError::AlreadyGiven { id, .. } = &mut refused {
+                let may_list = authorized
+                    .also(Permission::IamRoleBindingsList, &on.of)
+                    .await;
+                *id = id.take().filter(|_| may_list.is_ok());
+            }
+            return Err(refused);
+        }
         let value = record.encode()?.ok_or_else(|| {
             invalid(format!(
                 "the role binding is longer than {MAX_ROLE_BINDING_RECORD_LEN} bytes as stored"
             ))
         })?;
-        let conditions = vec![Condition::Absent { key: key.clone() }, provider];
+        let absent = Condition::Absent { key: key.clone() };
+        let conditions = [absent, provider].into_iter().chain(role).collect();
         let put = Operation::Put {
             key: key.clone(),
             value,

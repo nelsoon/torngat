@@ -28,13 +28,15 @@ use axum::response::{IntoResponse, Response};
 use torngat_api::Scope;
 use torngat_api::iam::{RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
-use torngat_iam::{Evaluator, Give, Outcome, Permission, Principal, Who};
+use torngat_iam::{By, Evaluator, Facts, Give, Outcome, Permission, Principal, Who};
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::admin_keys::admin_keys_key;
+use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
 use crate::load::{NodeRead, Stamp};
+use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place};
 use crate::tenancy::path;
 use crate::{ApiError, AppState, Gate, Listener, body_time, places};
@@ -751,10 +753,10 @@ async fn decide(
     // What a decision about a service account needs is not read yet (#558): it is refused, not told
     // to try again.
     if matches!(who, Who::Account(_)) {
-        return Err(denied(Vec::new()));
+        return Err(denied(WouldDo::default()));
     }
     let checked = caller.checked.as_ref();
-    let read = match on {
+    let mut read = match on {
         On::Node(on) => {
             let loads = &state.loads;
             loads.read(&state.seam, &who, on, checked, later).await?
@@ -768,19 +770,35 @@ async fn decide(
     {
         return Ok(None);
     }
-    state.loads.log_damaged(&evaluator.damaged(&read.facts));
     let scope = on.scope();
-    let unchecked = |e| {
+    let unchecked = |e: &dyn std::fmt::Display| {
         tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
         ApiError::PermissionUnchecked
     };
+    state.loads.log_damaged_roles(&read.roles);
+    let with_custom = evaluator.with_stored(std::mem::take(&mut read.roles));
+    let with_custom = with_custom.map_err(|e| unchecked(&e))?;
+    let evaluator = with_custom.as_ref().unwrap_or(evaluator);
+    state.loads.log_damaged(&evaluator.damaged(&read.facts));
+    let would_do = |lacks, predefined| WouldDo {
+        predefined,
+        custom: evaluator.custom_roles(&read.facts, &who, lacks, scope),
+    };
     match evaluator.decide(&read.facts, &who, permission, scope) {
         Ok(Outcome::Allow { by }) => {
-            if let Some((role, owner)) = gives {
-                let may = evaluator.may_give(&read.facts, &who, role, *owner, scope);
-                match may.map_err(unchecked)? {
+            // The administrator's key gives any role there is, and no custom role is read for it
+            // here: whether this one is there is what the write is made on.
+            if let Some((role, owner)) = gives.filter(|_| who != Who::Key) {
+                let may = |owner| {
+                    let may = evaluator.may_give(&read.facts, &who, role, owner, scope);
+                    may.map_err(|e| unchecked(&e))
+                };
+                match may(*owner)? {
                     Give::Yes => {}
-                    Give::NoSuchRole => return Err(no_such_role(role, *owner, scope)),
+                    Give::NoSuchRole => {
+                        let own = may(Some(RoleOwner::Organization))? != Give::NoSuchRole;
+                        return Err(no_such_role(role, *owner, own, scope));
+                    }
                     Give::NotHeld(Some(lacks)) => {
                         state.places.denied(&caller.principal);
                         let holding = evaluator.decide(&read.facts, &who, lacks, scope);
@@ -788,37 +806,68 @@ async fn decide(
                             return Err(ApiError::PermissionUnchecked);
                         };
                         return Err(ApiError::RoleNotHeld {
-                            role: role.clone(),
+                            role: role_as(role, *owner),
                             permission: lacks,
                             resource: scope.to_string(),
-                            roles,
+                            roles: would_do(lacks, roles),
                         });
                     }
+                    Give::InactivePermission => {
+                        return Err(crate::crud::invalid(format!(
+                            "the role {} has a permission that gives nothing on this server: only an \
+                             administrator key can give it",
+                            role_as(role, *owner)
+                        )));
+                    }
                     // Nobody can show that they hold all of it.
-                    Give::NotHeld(None) | Give::InactivePermission => {
+                    Give::NotHeld(None) => {
                         state.places.denied(&caller.principal);
                         return Err(ApiError::AdminKeyOnly);
                     }
                 }
             }
-            tracing::debug!(caller = %caller.principal.name(), %permission, ?scope, ?by, "allowed");
+            tracing::debug!(caller = %caller.principal.name(), %permission, ?scope,
+                by = allowed_by(&by, &read.facts), "allowed");
             Ok(Some(Decided {
                 caller: caller.clone(),
                 nodes: read.nodes,
             }))
         }
-        Ok(Outcome::Deny { held_by }) => Err(denied(held_by)),
-        Err(e) => Err(unchecked(e)),
+        Ok(Outcome::Deny { held_by }) => Err(denied(would_do(permission, held_by))),
+        Err(e) => Err(unchecked(&e)),
     }
 }
 
+/// What allowed a request, for the log.
+fn allowed_by(by: &By, facts: &Facts) -> String {
+    let By::Binding { id, node, role } = by else {
+        return "the administrator's key".into();
+    };
+    let mut on = facts.chain.iter().filter(|on| on.node == *node);
+    let stored = on.find_map(|on| on.bindings.iter().find(|b| b.id == id.to_string()));
+    let owner = stored.and_then(|b| b.binding.as_ref()?.role_owner);
+    format!("the role {}, by {id} on {node}", role_as(role, owner))
+}
+
+/// `own`: the organization has a custom role of this name. That is said, and never taken for what
+/// was meant.
 pub(crate) fn no_such_role(
     role: &RoleName,
     owner: Option<RoleOwner>,
+    own: bool,
     on: impl std::fmt::Display,
 ) -> ApiError {
+    let hint = if own && owner.is_none() {
+        ": the organization has a custom role of that name, which is given with its role_owner, \
+         organization"
+    } else {
+        ""
+    };
     let custom = if owner.is_some() { "custom " } else { "" };
-    crate::crud::invalid(format!("there is no {custom}role {role} to give on {on}"))
+    let role = role_as(role, owner);
+    crate::crud::invalid(format!(
+        "there is no {custom}role {role} to give on {on}{hint}"
+    ))
 }
 
 /// What an allow rests on.

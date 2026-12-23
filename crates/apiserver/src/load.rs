@@ -1,13 +1,15 @@
 //! What the gate reads for a decision ([`crate::auth`]): the state keys of the nodes in the
-//! request's path and, for a user, the role bindings on them and the identity providers of their
-//! organization (or of the platform), all in one view of the store ([`torngat_store::ReadSet`]).
+//! request's path and, for a user, the role bindings on them, and the identity providers and custom
+//! roles of their organization (or of the platform), all in one view of the store
+//! ([`torngat_store::ReadSet`]).
 //! For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
 //! platform. With them, what the check of the caller rested on (for the administrator's key the
 //! list of the keys), so that the caller and the facts are of one moment.
 //!
 //! What cannot be read whole refuses: a state key, a project's record or a provider's that this
-//! version does not read, a read over a bound or past [`LOAD_WITHIN`]. A role binding that does
-//! not decode is the one exception: it is given to the evaluator as such, which passes it over.
+//! version does not read, a read over a bound or past [`LOAD_WITHIN`]. A role binding or a custom
+//! role that does not decode is the one exception: it is given to the evaluator as such, which
+//! passes it over.
 //!
 //! At most [`SETS`] of these reads run at once in one program for users, and [`KEY_SETS`] for the
 //! administrator's keys, whose reads users therefore cannot hold up. The places of
@@ -22,10 +24,12 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use torngat_api::Scope;
-use torngat_api::iam::{Node, NotApplied};
+use torngat_api::iam::{MAX_CUSTOM_ROLES_PER_OWNER, Node, NotApplied};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
-use torngat_iam::{Facts, NodeFacts, Owner, Provider, StoredBinding, Who};
+use torngat_iam::{
+    CustomOwner, Facts, NodeFacts, Owner, Provider, StoredBinding, StoredRoles, Who, decode_roles,
+};
 use torngat_seam::Seam;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
 
@@ -44,7 +48,7 @@ pub const KEY_SETS: usize = 32;
 const GIVEN: usize = 16;
 /// How long a decision waits for its read, the wait for its turn included.
 pub const LOAD_WITHIN: Duration = Duration::from_secs(3);
-/// How often one damaged role binding is logged, at most, and how many of them in that time.
+/// How often one damaged role binding or role is logged, at most, and how many in that time.
 const DAMAGED_EVERY: Duration = Duration::from_secs(60);
 const DAMAGED_LOGGED: usize = 32;
 
@@ -56,7 +60,7 @@ pub struct Loads {
     given: Arc<Semaphore>,
     search: Arc<Semaphore>,
     within: Duration,
-    /// The damaged role bindings logged since the time beside them.
+    /// The damaged role bindings and roles logged since the time beside them.
     damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,
 }
 
@@ -87,6 +91,8 @@ pub(crate) struct NodeRead {
 #[derive(Debug, Default)]
 pub(crate) struct Loaded {
     pub(crate) facts: Facts,
+    /// The custom roles of the first node of the facts, for a user who belongs to it.
+    pub(crate) roles: StoredRoles,
     /// The nodes of the facts, in their order.
     pub(crate) nodes: Vec<NodeRead>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
@@ -145,6 +151,11 @@ impl Loads {
         let found = plan
             .found(read)
             .map_err(|key| unreadable(on, format!("{} cannot be read", key.as_str())))?;
+        // Nothing makes so many.
+        if found.roles.roles.len() + found.roles.damaged.len() > MAX_CUSTOM_ROLES_PER_OWNER {
+            let why = format!("more than {MAX_CUSTOM_ROLES_PER_OWNER} custom roles");
+            return Err(unreadable(on, why));
+        }
         Ok(Loaded {
             _permit: Some(permit),
             ..found
@@ -182,12 +193,34 @@ impl Loads {
         }
     }
 
-    fn first_seen(&self, binding: String) -> bool {
+    /// The same for the custom roles that cannot be used, and for those with permissions that are
+    /// set aside.
+    pub(crate) fn log_damaged_roles(&self, stored: &StoredRoles) {
+        for role in &stored.damaged {
+            let of = &role.owner;
+            if self.first_seen(format!("{of:?} {}", role.name)) {
+                tracing::warn!(?of, name = ?role.name, why = %role.why,
+                    "a stored custom role gives nothing: delete it and make it again");
+            }
+        }
+        for role in &stored.roles {
+            let Some(custom) = role.custom.as_ref().filter(|c| !c.inactive.is_empty()) else {
+                continue;
+            };
+            let of = &custom.owner;
+            if self.first_seen(format!("{of:?} {}", role.name)) {
+                tracing::warn!(?of, name = %role.name, permissions = ?custom.inactive,
+                    "a stored custom role has permissions that give nothing here");
+            }
+        }
+    }
+
+    fn first_seen(&self, what: String) -> bool {
         let mut logged = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.0.elapsed() >= DAMAGED_EVERY {
             *logged = (Instant::now(), BTreeSet::new());
         }
-        logged.1.len() < DAMAGED_LOGGED && logged.1.insert(binding)
+        logged.1.len() < DAMAGED_LOGGED && logged.1.insert(what)
     }
 }
 
@@ -223,7 +256,8 @@ struct Plan {
     record: Option<Key>,
     /// What the caller was checked against.
     checked: Option<Key>,
-    /// For a user: the role bindings of each node, in their order, then the providers of the first.
+    /// For a user: the role bindings of each node, in their order, then the providers and the custom
+    /// roles of the first.
     prefixes: Vec<Prefix>,
 }
 
@@ -258,9 +292,9 @@ impl Plan {
         }
         if user {
             let bindings = plan.nodes.iter().map(|(of, _)| given_on(of, "bindings"));
-            let root = plan.nodes.first();
-            let providers = root.map(|(root, _)| given_on(root, "providers"));
-            plan.prefixes = bindings.chain(providers).collect::<Result<_, _>>()?;
+            let root = plan.nodes.iter().take(1);
+            let of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);
+            plan.prefixes = bindings.chain(of_root).collect::<Result<_, _>>()?;
         }
         Ok(plan)
     }
@@ -335,13 +369,16 @@ impl Plan {
             let (uid, disabled) = (metadata.uid, spec.disabled);
             found.facts.providers.push(Provider { uid, disabled });
         }
+        if let Some(root) = found.nodes.first() {
+            found.roles = custom_roles(&root.of, &rows.next().unwrap_or_default());
+        }
         Ok(found)
     }
 }
 
-/// The prefix of what is given on a node: its role bindings or its providers (`what`), for a
-/// decision to read and for a delete to clear. Each is written out for the scan of what the serving
-/// program touches (`crates/torngatd/tests/store_sides.rs`).
+/// The prefix of what is given on a node: its role bindings, its providers or its custom roles
+/// (`what`), for a decision to read and for a delete to clear. Each is written out for the scan of
+/// what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
 pub(crate) fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
     let prefix = match of {
         Scope::Platform => Prefix::new("iam", ["platform", what]),
@@ -354,7 +391,7 @@ pub(crate) fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
     prefix.map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// The platform's state key: its revision says that its role bindings or providers changed.
+/// The platform's state key: its revision says that its role bindings, providers or roles changed.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlatformState {
@@ -385,6 +422,18 @@ pub(crate) fn node(of: &Scope) -> Node {
         Scope::Organization { org } => Node::Organization { org },
         Scope::Project { org, project } => Node::Project { org, project },
     }
+}
+
+/// The custom roles in `rows`, which are those of `root`: an organization, or the platform.
+pub(crate) fn custom_roles(root: &Scope, rows: &[(Key, Versioned)]) -> StoredRoles {
+    let owner = match root {
+        Scope::Platform => CustomOwner::Platform,
+        Scope::Organization { org } | Scope::Project { org, .. } => {
+            CustomOwner::Organization(org.clone())
+        }
+    };
+    let rows = rows.iter().map(|(k, v)| (last_segment(k), &v.value[..]));
+    decode_roles(&owner, rows)
 }
 
 /// The role bindings in `rows`, each with the id in its key; one that does not decode too.

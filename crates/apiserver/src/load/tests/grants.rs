@@ -7,9 +7,9 @@ use torngat_iam::{Catalogue, Role};
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
-const ACME: &str = "/v1/orgs/acme/roleBindings";
-const WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
-const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";
+pub(super) const ACME: &str = "/v1/orgs/acme/roleBindings";
+pub(super) const WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
+pub(super) const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";
 const TENANT_ROLES: [&str; 4] = ["viewer", "editor", "auditor", "admin"];
 
 fn collection(on: &Scope) -> &'static str {
@@ -17,19 +17,19 @@ fn collection(on: &Scope) -> &'static str {
 }
 
 /// A request for a role binding.
-fn give(role: &str, kind: &str, id: &str) -> Value {
+pub(super) fn give(role: &str, kind: &str, id: &str) -> Value {
     json!({"spec": {
         "role": role,
         "principal": {"kind": kind, "provider": "idp", "id": id},
     }})
 }
 
-fn parsed(body: &str) -> Value {
+pub(super) fn parsed(body: &str) -> Value {
     serde_json::from_str(body).unwrap()
 }
 
 /// The roles there are, and `granter`, who may make role bindings and holds nothing else.
-fn with_granter() -> Roles {
+pub(super) fn with_granter() -> Roles {
     let granter = Role {
         name: RoleName::new("granter").unwrap(),
         title: String::new(),
@@ -42,7 +42,7 @@ fn with_granter() -> Roles {
 
 impl Env {
     /// The ids of the role bindings stored on `on`.
-    async fn ids(&self, on: &Scope) -> Vec<String> {
+    pub(super) async fn ids(&self, on: &Scope) -> Vec<String> {
         let prefix = given_on(on, "bindings").unwrap();
         let rows = self.store.list(&prefix, None, 1000).await.unwrap();
         rows.iter().map(|(k, _)| last_segment(k).into()).collect()
@@ -95,7 +95,7 @@ impl Env {
         uid
     }
 
-    async fn state(&self, on: &Scope) -> Versioned {
+    pub(super) async fn state(&self, on: &Scope) -> Versioned {
         let read = self.store.get(&state_key(on).unwrap()).await;
         read.unwrap().unwrap()
     }
