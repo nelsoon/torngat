@@ -761,7 +761,8 @@ async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
     s.end().await;
 }
 
-/// N1: no program takes a token yet. The first that does is the customers' side of the API server,
+/// N1: no program takes a token yet, and none is to before R3-11d2, which leaves a provider's tokens
+/// to the exchange alone. The first that does is the customers' side of the API server,
 /// together with what the notes say of it (`docs/SECURITY-NOTES.md`, IAM).
 #[test]
 fn only_the_api_server_checks_tokens() {

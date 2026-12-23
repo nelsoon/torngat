@@ -200,10 +200,6 @@ impl Presented {
         let vouches = |v: &&Vouches| token.vouched_by(&v.provider).is_ok();
         let by = providers.iter().find(vouches);
         let by = by.ok_or(ApiError::Unauthenticated)?;
-        // Before the keys are asked for: those of a provider started again since would be dropped.
-        if known.old && by.provider.disabled {
-            return Err(ApiError::SignInUnchecked);
-        }
         let record = Record {
             provider: &by.provider,
             organization,
