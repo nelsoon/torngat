@@ -3467,7 +3467,19 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
     (
         "crates/apiserver/src/load.rs",
         "platform",
-        2,
+        1,
+        "a part of `iam`",
+    ),
+    (
+        "crates/apiserver/src/platform/identity_providers.rs",
+        "platform",
+        3,
+        "a part of `iam`",
+    ),
+    (
+        "crates/apiserver/src/platform/state.rs",
+        "platform",
+        1,
         "a part of `iam`",
     ),
     ("crates/cli/src/main.rs", "torngat", 1, "the command"),
@@ -3476,6 +3488,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         "platform",
         1,
         "what is in no project, in a table",
+    ),
+    (
+        "crates/cli/src/provider.rs",
+        "platform",
+        2,
+        "the option `--platform`, by its name",
     ),
     (
         "crates/controller/src/keys.rs",

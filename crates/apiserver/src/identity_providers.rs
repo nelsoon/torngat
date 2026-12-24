@@ -459,10 +459,6 @@ pub async fn create_identity_provider(
     let p = organization(&org, keys(&org)?).provider(&q.identity_provider_id)?;
     let input = to_create(b)?;
     let within = Within::organization(&authorized)?;
-    refuse_for_the_platform_s(
-        &org,
-        "it has no identity provider of its own, the people in it are the platform's",
-    )?;
     in_own_task(async move { create_in(&st, &by, within, p, input).await }).await
 }
 
@@ -484,6 +480,12 @@ pub(crate) async fn create_in(
     p: ProviderName,
     input: Input<IdentityProviderSpec>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
+    if let Scope::Organization { org } = &p.owner.scope {
+        refuse_for_the_platform_s(
+            org,
+            "it has no identity provider of its own, the people in it are the platform's",
+        )?;
+    }
     let what = p.path();
     let status = IdentityProviderStatus {
         keys_generation: 1,
