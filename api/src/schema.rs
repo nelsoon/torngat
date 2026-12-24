@@ -219,7 +219,7 @@ impl<S: JsonSchema, St: JsonSchema> JsonSchema for Object<S, St> {
     }
 
     fn schema_id() -> Cow<'static, str> {
-        format!("Object<{}, {}>", S::schema_id(), St::schema_id()).into()
+        format!("Object of {}, {}", S::schema_id(), St::schema_id()).into()
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {

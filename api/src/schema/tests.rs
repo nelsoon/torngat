@@ -45,6 +45,10 @@ macro_rules! described {
     };
 }
 
+// Of the one kind of object that `Object` is looked at with below.
+type S = crate::compute::InstanceSpec;
+type St = crate::compute::InstanceStatus;
+
 // Every type of the crate that is read or written as JSON, but `NOT_DESCRIBED`.
 described! {
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
@@ -58,7 +62,7 @@ described! {
     crate::image: Checksum, ImageSource, ImageSpec, ImagePhase, ImageFormat, ImageStatus, Image;
     crate::join: CreateJoinTokenRequest, CreateRenewalTokenRequest, RenewalTokenInfo,
         JoinTokenInfo;
-    crate::meta: Etag, Cell, ObjectMeta, Object<compute::InstanceSpec, compute::InstanceStatus>;
+    crate::meta: Etag, Cell, ObjectMeta, Object<S, St>;
     crate::name: Name, Scope;
     crate::network: Cidr, Binding, NetworkInterfaceSpec, NetworkInterfaceStatus, TrafficRole,
         HostNetworkSpec, HostNetworkStatus, PoolScope, IpPool, ProviderNetworkSpec, NodeEgress,
@@ -587,6 +591,21 @@ const OPEN: [(&str, &[&str]); 6] = [
         &["starting", "ready", "error", "removing", "off", "unknown"],
     ),
     ("ListedKind", &["unknown", "controller"]),
+    (
+        "NotApplied",
+        &[
+            "provider_disabled",
+            "unreadable",
+            "another_incarnation",
+            "unknown_role",
+            "role_replaced",
+            "role_unreadable",
+            "misplaced_role",
+            "misplaced_account",
+            "provider_gone",
+        ],
+    ),
+    ("Origin", &["direct", "setup", "setup_code", "recovery"]),
     ("PlacementFrom", &["node", "role", "health", "unknown"]),
     ("ReachabilityState", &["online", "offline", "unknown"]),
     ("SchedulerRunState", &["placing", "paused", "unknown"]),
