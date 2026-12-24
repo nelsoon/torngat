@@ -237,7 +237,7 @@ an organization is frozen, its projects. Everything else stays refused.
 | `200` to a freeze sent again | it was there already, with the same reason and note: nothing was made |
 | `409 ALREADY_EXISTS`, "is frozen already, by the freeze ..." | another freeze is on it, with another reason, note or `deletes`: change or lift that one |
 | `409 ALREADY_EXISTS`, "by a record that cannot be read" | the stored record is damaged. It still freezes. `torngat freeze list` shows it as `unreadable`; lift it by the name of what it is on |
-| `409 ABORTED` to a change | the freeze changed since the `etag` that you sent: read it again |
+| `409 ABORTED` to a change | the freeze changed since the `etag` that you sent: read it again. After about 30 seconds, "changed: read it again": the change was not made, for the reason above; send it again |
 | `400 FAILED_PRECONDITION`, "can only be made stricter now" | it has no room for more changes: it can refuse deletes, not allow them. Lift it and freeze again; the instances start in between |
 | `400 FAILED_PRECONDITION`, "made for another object" | the freeze is of an earlier project of the name: lift it |
 | `400 FAILED_PRECONDITION`, "is being deleted" | it cannot be frozen any more |

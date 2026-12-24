@@ -426,6 +426,56 @@ async fn a_freeze_is_not_changed_on_a_project_marked_or_made_again() {
     }
 }
 
+/// Whoever is to be frozen can move the state key that the freeze is written on, with every change of
+/// a role, a provider or the project: the freeze outlasts more of these than any other write would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_outlasts_changes_of_what_it_is_on() {
+    let e = Env::new().await;
+    let beaten = e.beaten(4 * crate::crud::CAS_RETRIES);
+    let asked = ("POST", FREEZES, freeze_of_web());
+    let (status, body) = e.call_beside(Roles::default(), asked, beaten).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(e.value(WEB_FREEZE).await.is_some());
+    e.store.shutdown().await.unwrap();
+}
+
+/// So does a change that makes a freeze stricter: it is against the same people.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stricter_freeze_outlasts_changes_of_what_it_is_on() {
+    let e = Env::new().await;
+    let mut allowed = freeze_of_web();
+    allowed["deletes"] = json!("allowed");
+    let made = e.call(Roles::default(), "POST", FREEZES, allowed).await;
+    let made: Value = serde_json::from_str(&made.2).unwrap();
+    let uri = format!("{FREEZES}/{}", made["uid"].as_str().unwrap());
+    let beaten = e.beaten(4 * crate::crud::CAS_RETRIES);
+    let refuse = json!({"deletes": "refused", "reason": "evidence"});
+    let asked = ("PATCH", uri.as_str(), refuse);
+    let (status, body) = e.call_beside(Roles::default(), asked, beaten).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let changed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(changed["deletes"], "refused");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A freeze that is beaten at every try ends with its time, and leaves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_that_does_not_land_ends_and_leaves_nothing() {
+    let e = Env::new().await;
+    let by = crate::auth::proof::let_in(&e.st, &Scope::Platform).await;
+    let (by, before) = (by.unwrap(), e.held().await);
+    let asked = serde_json::from_value(freeze_of_web()).unwrap();
+    let within = Duration::from_millis(300);
+    let ended = tokio::select! {
+        ended = crate::platform::freezes::create(&e.st, &by, asked, within) => Some(ended),
+        () = e.beaten(usize::MAX) => None,
+    };
+    let refused = matches!(ended, Some(Err(crate::ApiError::Aborted(_))));
+    assert!(refused, "{ended:?}");
+    assert_eq!(e.held().await, before);
+    e.store.shutdown().await.unwrap();
+}
+
 /// An administrator's key taken off the list between the decision and the commit writes nothing, in
 /// a project or on the platform; one still on the list, changed meanwhile, goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

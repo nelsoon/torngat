@@ -245,8 +245,19 @@ fn deletes(asked: FreezeDeletes) -> Deletes {
     }
 }
 
-/// The rest of [`create_freeze`]. The same freeze asked for again answers the one there is.
-async fn create(st: &AppState, by: &Authorized, asked: NewFreeze) -> Result<Freeze, ApiError> {
+/// How long a freeze, or a change of one, is tried while others move the state key that it is written
+/// on. Whoever may change a role, a provider or the project does, and that can be whom the freeze is
+/// for.
+const LAND_WITHIN: Duration = Duration::from_secs(30);
+
+/// The rest of [`create_freeze`], tried for `within`. The same freeze asked for again answers the
+/// one there is.
+pub(crate) async fn create(
+    st: &AppState,
+    by: &Authorized,
+    asked: NewFreeze,
+    within: Duration,
+) -> Result<Freeze, ApiError> {
     let of = scope(asked.organization, asked.project);
     let uid = resolved(&of, state_now(st, &of).await?.map(|(s, _)| s))?;
     let hold = Hold {
@@ -409,10 +420,8 @@ async fn change(
 ) -> Result<Freeze, ApiError> {
     let key = freeze_key(&of)?;
     let what = path(&of);
-    for failed in 0..CAS_RETRIES {
-        if failed > 0 {
-            retry_wait(failed).await;
-        }
+    let give_up = Instant::now() + LAND_WITHIN;
+    loop {
         let missing = || ApiError::NotFound(format!("platform/freezes/{uid}"));
         let v = st.seam.get(&key).await?.ok_or_else(missing)?;
         let there = read(&v).filter(|h| h.uid == uid);
@@ -462,12 +471,16 @@ async fn change(
         };
         let at = state.map(|(_, at)| at);
         let done = write_at(by, &of, at, Some(as_read), writes).await?;
-        let changed = match hold.deletes {
+        let said = match hold.deletes {
             Deletes::Refused => "changed: deletes refused",
             Deletes::Allowed => "changed: deletes allowed",
         };
-        log(by.principal(), &of, Some(uid), changed, &done);
+        log(by.principal(), &of, Some(uid), said, &done);
         if matches!(done, Err(StoreError::ConditionFailed { .. })) {
+            if Instant::now() >= give_up {
+                return Err(changed(&of));
+            }
+            retry_wait(1).await;
             continue;
         }
         let at = done?;
@@ -478,7 +491,6 @@ async fn change(
         let note = note_of(st, Some(uid)).await.unwrap_or_default();
         return answer(st, of, hold, at, note).await;
     }
-    Err(changed(&of))
 }
 
 // ---------- the lift ----------
