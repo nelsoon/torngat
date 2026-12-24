@@ -905,12 +905,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` and
   `/v1/roles` are on both. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
   object, and no customers' route has one from there (`an_operators_handler_is_in_platform`). `routes::all` makes the
-  router of both sides or of one. In this version the router of both is served, on both listeners; each side
-  gets a listener, then a program, of its own (#571).
+  router of both sides or of one. Each side's router is served on listeners of its own, in one program in this
+  version; each side gets a program of its own (#571).
 - An authenticated request that is served here takes a place, or is answered `429` at once
-  (`crates/apiserver/src/places.rs`): 320 in all for both listeners, of which 32 are kept for the loopback
+  (`crates/apiserver/src/places.rs`): 320 in all for both listeners of the customers' side, of which 32 are kept for the loopback
   listener and 32 for callers that run the platform (the last 16 of those for administrator keys), and at most 128 for
-  one key from the network. The gate takes it after the key matched and before the
+  one key from the network; the operators' side has 128 of its own, 32 for its loopback listener and 16 for
+  administrator keys, and at most 64 for one key. The gate takes it after the key matched and before the
   permission; it is given back when the request, or the task that finishes its work, ends. The version takes none.
   Such a request's body has 30 s, an image part's 30 s without a byte (`body_time.rs`), then `408`.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs

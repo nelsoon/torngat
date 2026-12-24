@@ -48,7 +48,8 @@ pub const MAX_PER_PRINCIPAL: u32 = 128;
 /// takes one. A place is not a fast answer: in one program both sides share its handle on the
 /// store, with its 1,024 calls in flight and 4 full readings at once, so a customers' request that
 /// reads much can hold up an operator's, on loopback too. Every one of its callers runs the
-/// platform, so it reserves none for such a caller. A starting judgement, as the others.
+/// platform, so of the reserve for such callers it has only the administrator keys' part
+/// ([`KEY_RESERVE`]). A starting judgement, as the others.
 pub const OPERATORS_MAX_REQUESTS: u32 = 128;
 pub const OPERATORS_LOOPBACK_RESERVE: u32 = 32;
 pub const OPERATORS_MAX_PER_PRINCIPAL: u32 = 64;
@@ -89,7 +90,8 @@ impl Bounds {
             side: "operators",
             total: OPERATORS_MAX_REQUESTS,
             loopback_reserve: OPERATORS_LOOPBACK_RESERVE,
-            platform_reserve: 0,
+            platform_reserve: KEY_RESERVE,
+            key_reserve: KEY_RESERVE,
             per_principal: OPERATORS_MAX_PER_PRINCIPAL,
         }
     }

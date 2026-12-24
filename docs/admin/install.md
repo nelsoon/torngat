@@ -200,8 +200,8 @@ controller and SSH users who can open a tunnel to it reach that listener, and th
 
 A controller serves at most 320 requests of the customers' API at once. One administrator key may have 128 of them at
 once from the network, and 32 of the 320 are kept for the controller's own loopback listener. The operators' API is
-counted apart: 128 requests at once, 64 of one key from the network, and 32 kept for its loopback listener. Customers
-never take its places. One request more is answered
+counted apart: 128 requests at once, 64 of one key from the network, 32 kept for its loopback listener and 16 for
+administrator keys. Customers never take its places. One request more is answered
 `429 RESOURCE_EXHAUSTED` with `Retry-After: 1`. Nothing was done, a create or a delete neither: send the same request
 again after a second. The message says which limit it was, and a program can read it in `error.details[0].reason`:
 
