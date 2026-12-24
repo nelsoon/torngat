@@ -1595,9 +1595,11 @@ async fn a_member_never_seen_in_the_membership_has_no_evidence_from_being_out() 
 }
 
 /// S1-6b fix round 3 (B3): the guard never holds Raft's metrics borrowed while it waits for its
-/// own lock of the members seen. With that lock held elsewhere (here by another thread, for 3 s),
+/// own lock of the members seen. With that lock held elsewhere (here by another thread, until the
+/// writes were seen applied, however long the disk takes for them),
 /// and the guard's watch noting a membership meanwhile (its loop on each metrics change, and one
-/// more call), Raft goes on publishing its metrics: writes are made and seen applied. Before,
+/// more call), Raft goes on publishing its metrics: writes are made and seen applied, and Raft
+/// answers at once what needs no disk ([`turns_of_raft`]), before them and after. Before,
 /// the watch borrowed the metrics, then waited for the lock, and Raft's core blocked on its next
 /// publication (a writer-preferring lock) until the lock was let go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1607,32 +1609,48 @@ async fn the_lock_of_the_members_seen_never_holds_raft_back() {
     leader_of(&[&s], None).await;
     let watch = guard.replica.lock().unwrap().clone().unwrap();
     let (locked, is_locked) = std::sync::mpsc::channel();
+    let (let_go, may_let_go) = std::sync::mpsc::channel::<()>();
     let w = watch.clone();
     let holder = std::thread::spawn(move || {
         let _held = w.seen.lock().unwrap();
         locked.send(()).unwrap();
-        std::thread::sleep(Duration::from_secs(3));
+        // Told once the writes were made. Behind the lock they would never be, and whoever reads
+        // Raft's metrics would wait with them: the limit only lets the test end, and fail.
+        may_let_go.recv_timeout(Duration::from_secs(25)).is_ok()
     });
     is_locked.recv().unwrap();
     let w = watch.clone();
     let noting = std::thread::spawn(move || w.see_membership(&w.committed()));
     std::thread::sleep(Duration::from_millis(100));
-    let since = Instant::now();
-    let written = tokio::time::timeout(Duration::from_secs(2), async {
-        for k in ["seen-1", "seen-2", "seen-3"] {
-            let at = put(&[&s], k).await;
-            applied(&s, at).await;
-        }
-    })
-    .await;
-    holder.join().unwrap();
+    let before = turns_of_raft(&s).await;
+    for k in ["seen-1", "seen-2", "seen-3"] {
+        let at = put(&[&s], k).await;
+        applied(&s, at).await;
+    }
+    let after = turns_of_raft(&s).await;
+    // Refused when the holder gave up waiting: the lock is let go already.
+    let _ = let_go.send(());
+    let held_until_written = holder.join().unwrap();
     noting.join().unwrap();
-    assert!(
-        written.is_ok(),
-        "Raft held back behind the lock ({:?})",
-        since.elapsed()
-    );
+    for (when, took) in [("before", before), ("after", after)] {
+        assert!(
+            took < Duration::from_secs(2),
+            "Raft held back {when} the writes: {took:?}"
+        );
+    }
+    assert!(held_until_written, "Raft held back behind the lock");
     m.stop().await;
+}
+
+/// How long Raft's core takes to answer three questions, one after the other, about what it holds in
+/// memory. It publishes its metrics between two of them, so one that is held back there answers the
+/// second late; no disk is waited for.
+async fn turns_of_raft(s: &Store) -> Duration {
+    let since = Instant::now();
+    for _ in 0..3 {
+        s.raft().with_raft_state(|_| ()).await.unwrap();
+    }
+    since.elapsed()
 }
 
 /// The timings keep their constraints (next to [`Timing::DEFAULT`]).

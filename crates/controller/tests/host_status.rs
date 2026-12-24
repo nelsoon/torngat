@@ -8,7 +8,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{Env, env, n, node_cfg};
+use common::{Env, env, env_with_time, n, node_cfg};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use torngat_agent::{AgentConfig, Kept};
@@ -421,11 +421,78 @@ async fn writes_in_one_session(e: &Env, cfg: &AgentConfig, kept: &Kept) -> Vec<N
     writes
 }
 
+/// `writes`, the first made to `before`, without those that say only that the memory of the machine
+/// the test runs on drifted: that of a virtual machine can, every few seconds, and the node then
+/// rightly reports it.
+fn but_for_the_memory(mut before: Node, mut writes: Vec<Node>) -> Vec<Node> {
+    writes.retain(|node| !only_drifted(&std::mem::replace(&mut before, node.clone()), node));
+    writes
+}
+
+/// Whether `node` differs from `last` in the size of its memory and in nothing else, and that by at
+/// most a twentieth on each NUMA node. A drift is what the machine's kernel or its host takes for
+/// itself or gives back, far less than that; more, or a size of 0 on either side, is a wrong size
+/// that was reported, or the correction of one.
+fn only_drifted(last: &Node, node: &Node) -> bool {
+    let (old, new) = (&last.status.inventory, &node.status.inventory);
+    let near = old.numa_nodes.iter().zip(&new.numa_nodes).all(|(a, b)| {
+        let (a, b) = (a.memory_bytes, b.memory_bytes);
+        a == b || (a.min(b) > 0 && a.abs_diff(b) <= a.max(b) / 20)
+    });
+    let mut same = last.status.clone();
+    for (numa, now) in same.inventory.numa_nodes.iter_mut().zip(&new.numa_nodes) {
+        numa.memory_bytes = now.memory_bytes;
+    }
+    near && last.status != node.status && same == node.status
+}
+
+/// What [`but_for_the_memory`] leaves out is a small drift of the memory alone: a size that was 0 or
+/// far off and is put right by a second write is a write that counts, and so is one that changes
+/// nothing.
+#[test]
+fn only_a_small_drift_of_the_memory_is_not_counted() {
+    let node = |memory: u64, version: &str| -> Node {
+        serde_json::from_value(json!({
+            "metadata": {"name": "n1", "uid": uuid::Uuid::from_u128(1), "scope": {"kind": "platform"}},
+            "spec": {"roles": []},
+            "status": {"agent_version": version, "inventory": {
+                "arch": "x86_64",
+                "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": memory}]
+            }},
+        }))
+        .unwrap()
+    };
+    let counted = |a: &Node, b: Node| but_for_the_memory(a.clone(), vec![b]).len();
+    let last = node(1000, "1");
+    for (memory, version, counts) in [
+        (1000, "1", 1),
+        (1050, "1", 0),
+        (950, "1", 0),
+        (1053, "1", 1),
+        (949, "1", 1),
+        (0, "1", 1),
+        (1050, "2", 1),
+    ] {
+        assert_eq!(
+            counted(&last, node(memory, version)),
+            counts,
+            "{memory} {version}"
+        );
+    }
+    assert_eq!(
+        counted(&node(0, "1"), node(1000, "1")),
+        1,
+        "first reported as 0"
+    );
+}
+
 /// A session starts with the host status last reported (a controller restarted, the agent kept
 /// running): one `Register`, with the same `host`, and nothing more unless it changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reconnect_sends_the_host_status_once() {
-    let e = env(Vec::new(), false).await;
+    // A report that failed is sent again by the next session: that nothing changed is only true
+    // of reports that were all taken.
+    let e = env_with_time().await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let tree = host_tree("2026.1.1");
     let kept = Kept::with_host_root(tree.path().to_path_buf());
@@ -444,7 +511,9 @@ async fn a_reconnect_sends_the_host_status_once() {
     );
 
     // A reconnect, nothing changed: its `Register` carries the same host and writes nothing.
+    let (before, _) = stored(&e, "n1").await;
     let again = writes_in_one_session(&e, &cfg, &kept).await;
+    let again = but_for_the_memory(before, again);
     assert!(again.is_empty(), "{again:?}");
 
     // A reconnect after the platform changed: the first `Register` still says what was
@@ -455,7 +524,9 @@ async fn a_reconnect_sends_the_host_status_once() {
         "SYSEXT_VERSION_ID=2026.1.2\n",
     )
     .unwrap();
+    let (before, _) = stored(&e, "n1").await;
     let changed = writes_in_one_session(&e, &cfg, &kept).await;
+    let changed = but_for_the_memory(before, changed);
     assert_eq!(changed.len(), 1, "{changed:?}");
     assert_eq!(
         changed[0]

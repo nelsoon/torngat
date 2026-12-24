@@ -1277,7 +1277,18 @@ async fn an_instance_with_disks_and_one_without_never_overfill_a_node() {
     put_instance_with_volume(&ctl, "app", "n1").await;
     put_instance(&ctl, "web", instance("web", None, &[])).await;
     let task = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(50)));
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The first may take a while on a busy machine; then 3 s more, in which the other must not
+    // follow. The node is heard all along, so that it is only its room that refuses it.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut placed_at = None;
+    while placed_at.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(3)) {
+        assert!(Instant::now() < deadline, "nothing placed");
+        ctl.live.touch(&caller("n1"));
+        if on(&ctl, "app").await.is_some() || on(&ctl, "web").await.is_some() {
+            placed_at.get_or_insert_with(Instant::now);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     task.abort();
     let _ = task.await;
     let placed = [on(&ctl, "app").await, on(&ctl, "web").await];
@@ -2466,8 +2477,10 @@ async fn nothing_is_completed_from_a_view_that_is_not_settled_or_of_another_lead
 async fn an_unknown_answer_to_a_completion_does_not_unsettle_the_view() {
     let (_dir, s) = store().await;
     let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), Duration::from_millis(300)));
+    // Only the pass whose write is held has to meet the short limit.
+    let steady = unhurried(&ctl);
     assert_eq!(
-        loop_pass(&ctl, Instant::now()).await.unwrap(),
+        loop_pass_on(&steady, Instant::now()).await.unwrap(),
         0,
         "the view"
     );
@@ -2485,7 +2498,7 @@ async fn an_unknown_answer_to_a_completion_does_not_unsettle_the_view() {
         assert!(tokio::time::Instant::now() < by, "the late write landed");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
+    assert_eq!(loop_pass_on(&steady, Instant::now()).await.unwrap(), 0);
     assert_eq!(settles(&ctl, Why::First).await, 1, "no view built again");
     assert_eq!(settles(&ctl, Why::Unknown).await, 0);
     ctl.store.shutdown().await.unwrap();

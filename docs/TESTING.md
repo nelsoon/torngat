@@ -57,7 +57,21 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   members'). A confirmation of that leader with a short bound waits for the same first entry
   (`a_cut_off_leader_is_not_confirmed`).
 - A bound shorter than the store's, given to a store handle to make a step time out, applies to
-  that handle only: the test's own writes and reads go through a handle with the store's bounds.
+  that handle only: the test's own writes and reads go through a handle with the store's bounds
+  (`a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken`).
+- A test that something is not held back by a lock holds that lock until the work is done, not for a
+  time that the work must be quicker than. What it times meanwhile is something that needs no disk
+  (`the_lock_of_the_members_seen_never_holds_raft_back`).
+- An agent sends a report again that failed: a test that counts writes gives the store more time
+  (`env_with_time` in `crates/controller/tests/common/mod.rs`), so that a call is slow and does not fail.
+- The memory of a virtual machine can drift while a test runs on it, and an agent reports it: a report
+  of a small drift alone is not one of the writes a test counts (`but_for_the_memory` in
+  `crates/controller/tests/host_status.rs`).
+- A case that is only there when two things happen within a time measures that time, and is made again
+  when the machine took longer (`a_session_its_node_closed_just_before_the_change_is_closed_with_1012`).
+- Two things that a program must find together, with none of its passes between them, are made while a
+  pass is held, not one quickly after the other (`a_frozen_instance_is_not_started_again` in
+  `crates/controller/tests/freeze.rs`).
 - A write that answered `Unavailable` may not be committed yet, and a read made then may answer the
   old value: a test that needs it committed and not applied waits until a read index is past it,
   with a deadline (`callers_of_a_cached_value_share_a_failed_read`).
@@ -67,7 +81,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   and says with what (`make_with` in `crates/apiserver/src/storage/type_tests.rs`).
 - A test that something stops at a point waits until that point is reached, with a deadline, and
   only then watches for a fixed time that it goes no further
-  (`the_boot_image_s_install_halts_at_the_stop_asked` in `crates/agent/src/stage/system.rs`): one
+  (`the_boot_image_s_install_halts_at_the_stop_asked` in `crates/agent/src/stage/system.rs`,
+  `an_instance_with_disks_and_one_without_never_overfill_a_node` in the controller): one
   that watched from the start read a file whose sync before the rename had not ended.
 - A window asserted "not before" a bound is measured from the instant the code measures it from
   (an index's last identity read, not the cut that came after it), and a floor of work done is
