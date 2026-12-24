@@ -1328,6 +1328,7 @@ fn no_decision_is_kept_between_requests() {
             "key_sets: Arc<Semaphore>,",
             "given: Arc<Semaphore>,",
             "search: Arc<Semaphore>,",
+            "platform_search: Arc<Semaphore>,",
             "within: Duration,",
             "damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,",
         ]

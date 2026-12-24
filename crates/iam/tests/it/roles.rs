@@ -79,6 +79,11 @@ platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
 platform.organizations.delete: platform.admin
+platform.identityProviders.list: platform.viewer, platform.admin
+platform.identityProviders.create: platform.admin
+platform.identityProviders.get: platform.viewer, platform.admin
+platform.identityProviders.update: platform.admin
+platform.identityProviders.delete: platform.admin
 platform.nodes.list: platform.viewer, platform.admin
 platform.nodes.get: platform.viewer, platform.admin
 platform.nodes.update: platform.admin

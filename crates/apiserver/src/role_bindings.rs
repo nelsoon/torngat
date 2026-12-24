@@ -380,27 +380,31 @@ const NAMED: usize = 10;
 /// How many rows one read of the search for them has.
 const SEARCH: usize = 500;
 
-/// The role bindings, on the organization `org` and in it, that give a role to a user or a group of
-/// the provider with this `uid`: their paths, one more than [`NAMED`] at most.
+/// The role bindings that give a role to a user or a group of the provider with this `uid`, on its
+/// owner `root` and in it: their paths, one more than [`NAMED`] at most. Of the platform's, only
+/// those on the platform itself: an organization's role bindings name its own providers alone.
 ///
 /// Not among them are those that cannot be read, as nobody can say whom they name: how many is
 /// logged. Nor are those of an object that is gone or was made again, which give nothing.
 ///
 /// Every place that has role bindings is searched: those of folders must join it with the first
 /// route that makes one there.
-async fn of_provider(st: &AppState, org: &Name, uid: Uuid) -> Result<Vec<String>, ApiError> {
-    let root = Scope::Organization { org: org.clone() };
-    let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"])
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+async fn of_provider(st: &AppState, root: &Scope, uid: Uuid) -> Result<Vec<String>, ApiError> {
+    let mut places = vec![given_on(root, "bindings")?];
+    if let Scope::Organization { org } = root {
+        let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"]);
+        places.push(below.map_err(|e| ApiError::Internal(e.to_string()))?);
+    }
     let (mut found, mut damaged) = (Vec::new(), 0_u32);
-    // The node of the last one found, and its uid if it is there.
-    let mut last: Option<(Scope, Option<Uuid>)> = None;
-    for prefix in [given_on(&root, "bindings")?, below] {
+    // The node of the last one found and, if it is there, what a role binding on it has as the
+    // node's uid: the platform has none.
+    let mut last: Option<(Scope, Option<Option<Uuid>>)> = None;
+    for prefix in places {
         let mut after = None;
         loop {
             let rows = st.seam.list(&prefix, after.as_ref(), SEARCH).await?;
             for (key, v) in &rows {
-                let Some(of) = node_of(&root, key) else {
+                let Some(of) = node_of(root, key) else {
                     continue;
                 };
                 let id = last_segment(key);
@@ -416,13 +420,14 @@ async fn of_provider(st: &AppState, org: &Name, uid: Uuid) -> Result<Vec<String>
                 }
                 let there = match &last {
                     Some((node, there)) if *node == of => *there,
+                    _ if of == Scope::Platform => Some(None),
                     _ => {
                         let state = state_now(st, &of).await?.map(|(s, _)| s);
                         let there = state.filter(|s| !matches!(s.state, Life::Gone(_)));
-                        there.map(|s| s.uid)
+                        there.map(|s| Some(s.uid))
                     }
                 };
-                if there.is_some() && binding.node_uid == there {
+                if there == Some(binding.node_uid) {
                     found.push(binding_path(&of, id));
                     if found.len() > NAMED {
                         return Ok(found);
@@ -437,17 +442,18 @@ async fn of_provider(st: &AppState, org: &Name, uid: Uuid) -> Result<Vec<String>
         }
     }
     if damaged > 0 {
-        tracing::warn!(%org, damaged,
+        tracing::warn!(owner = %path(root), damaged,
             "role bindings that cannot be read do not hold back the delete of an identity provider");
     }
     Ok(found)
 }
 
-/// The node, in the organization `root`, of the role binding at `key`; `None`: it is no role
-/// binding's.
+/// The node, `root` or in it, of the role binding at `key`; `None`: it is no role binding's.
 fn node_of(root: &Scope, key: &Key) -> Option<Scope> {
     let segments: Vec<&str> = key.as_str().split('/').collect();
     match (root, &segments[..]) {
+        // Of the platform nothing but its own role bindings is listed.
+        (Scope::Platform, _) => Some(root.clone()),
         (_, ["iam", "orgs", _, "bindings", _]) => Some(root.clone()),
         (Scope::Organization { org }, ["iam", "orgs", _, "projects", project, "bindings", _]) => {
             Some(Scope::Project {
@@ -459,29 +465,29 @@ fn node_of(root: &Scope, key: &Key) -> Option<Scope> {
     }
 }
 
-/// Refuses the delete of the provider `what`, of `uid`, while a role binding names it: whoever has
-/// one would lose the role for good, as the uid is never another provider's.
+/// Refuses the delete of the provider `what`, of `uid` and owned by `root`, while a role binding
+/// names it: whoever has one would lose the role for good, as the uid is never another provider's.
 ///
 /// The caller read the provider disabled before this, and deletes it on the condition that its
 /// record is still the one it read. A role binding is made only for a provider that is not disabled,
 /// on the same condition: so none is made after this search that the delete does not see.
 ///
-/// One search at a time, as each reads every role binding of an organization and goes on when its
-/// client is gone.
+/// One search at a time ([`crate::load::Loads::search`]), as each reads every role binding of the
+/// provider's owner and goes on when its client is gone.
 pub(crate) async fn none_names(
     st: &AppState,
-    org: &Name,
+    root: &Scope,
     uid: Uuid,
     what: &str,
 ) -> Result<(), ApiError> {
-    let Some(_turn) = st.loads.search() else {
+    let Some(_turn) = st.loads.search(root) else {
         return Err(ApiError::TooSoon {
             why: "another delete of an identity provider is looking for the roles that rest on it"
                 .into(),
             wait: 1,
         });
     };
-    let mut found = of_provider(st, org, uid).await?;
+    let mut found = of_provider(st, root, uid).await?;
     if found.is_empty() {
         return Ok(());
     }

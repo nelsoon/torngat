@@ -19,7 +19,6 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -34,8 +33,9 @@ use torngat_seam::Seam;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
 
 use crate::ApiError;
-use crate::handlers::{last_segment, store_key};
+use crate::handlers::last_segment;
 use crate::identity_providers::whole_record;
+use crate::platform::state;
 use crate::tenancy::{read_state, record_key, state_key};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
@@ -62,6 +62,7 @@ pub struct Loads {
     key_sets: Arc<Semaphore>,
     given: Arc<Semaphore>,
     search: Arc<Semaphore>,
+    platform_search: Arc<Semaphore>,
     within: Duration,
     /// The damaged role bindings and roles logged since the time beside them.
     damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,
@@ -133,6 +134,7 @@ impl Loads {
             key_sets: Arc::new(Semaphore::new(key_sets)),
             given: Arc::new(Semaphore::new(GIVEN)),
             search: Arc::new(Semaphore::new(1)),
+            platform_search: Arc::new(Semaphore::new(1)),
             within,
             damaged: Arc::new(Mutex::new((Instant::now(), BTreeSet::new()))),
         }
@@ -201,10 +203,15 @@ impl Loads {
         }
     }
 
-    /// The one turn there is to search an organization for the role bindings that name a provider,
-    /// a read of all of them; `None` while another search has it.
-    pub(crate) fn search(&self) -> Option<OwnedSemaphorePermit> {
-        self.search.clone().try_acquire_owned().ok()
+    /// The turn to search `root` for the role bindings that name a provider of it, a read of all of
+    /// them; `None` while another search has it. There is one for all organizations, and one for the
+    /// platform, which no organization holds up.
+    pub(crate) fn search(&self, root: &Scope) -> Option<OwnedSemaphorePermit> {
+        let turn = match root {
+            Scope::Platform => &self.platform_search,
+            _ => &self.search,
+        };
+        turn.clone().try_acquire_owned().ok()
     }
 
     /// Logs the role bindings a decision passed over, each at most once every [`DAMAGED_EVERY`],
@@ -308,8 +315,7 @@ impl Plan {
         };
         match on {
             Scope::Platform if user => {
-                let state = store_key("iam", &["platform", "state"])?;
-                plan.nodes.push((Scope::Platform, state));
+                plan.nodes.push((Scope::Platform, state::key()?));
             }
             Scope::Platform => {}
             Scope::Organization { .. } => plan.nodes.push((on.clone(), state_key(on)?)),
@@ -353,9 +359,9 @@ impl Plan {
             let value = values.next().flatten();
             let state = match (&of, value.as_ref().filter(|_| !stranger)) {
                 (_, None) => None,
-                (Scope::Platform, Some(v)) => match object(&v.value) {
-                    Some(PlatformState { v: 1 }) => None,
-                    _ => return Err(key),
+                (Scope::Platform, Some(v)) => match state::is_whole(&v.value) {
+                    true => None,
+                    false => return Err(key),
                 },
                 (of, Some(v)) => match read_state(of, v) {
                     Ok(state) => Some(state),
@@ -417,13 +423,6 @@ pub(crate) fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
         }
     };
     prefix.map_err(|e| ApiError::Internal(e.to_string()))
-}
-
-/// The platform's state key: its revision says that its role bindings, providers or roles changed.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlatformState {
-    v: u32,
 }
 
 /// A stored value that is a JSON object: serde alone reads an array too, as the fields in order.

@@ -291,6 +291,9 @@ of its reads, lists, creates and changes:
   is refused** (`400`): change scripts that sent one. So is any change of the `spec` without the etag, also while the
   provider is disabled. Update all controllers before you use the new `torngat`: it cannot stop a provider on an older
   controller.
+- The platform can have identity providers of its own, for operators: `torngat provider` with `--platform`, and
+  `/v1/platform/identityProviders`. Nobody can sign in with those yet either. A cluster that is
+  updated has nothing to do for them.
 
 ## The command-line client can keep a person's sign-in
 

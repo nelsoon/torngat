@@ -2419,7 +2419,9 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/tenancy.rs` and `crates/apiserver/src/platform/organizations.rs`, #555: a
 /// record made with its state key, on the condition that neither is there, and a write in one on
 /// the condition that its state key is as read), the platform's own
-/// (`crates/apiserver/src/tenancy/platform.rs`, #553, made in the same way), and `Volume.Key`
+/// (`crates/apiserver/src/tenancy/platform.rs`, #553, made in the same way), the platform's state key
+/// (`crates/apiserver/src/platform/state.rs`, #557: a write of what decides who may do what on the
+/// platform, with that key put again on the condition that it is as read), and `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a volume's, on the
 /// condition that the project's state key is as read), and the writes of the API's requests
 /// (`crates/apiserver/src/auth/proof.rs`, #556: each on what its request was decided from), with
@@ -2428,7 +2430,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 32] = [
+    const ALLOWED: [&str; 33] = [
         "crates/store/src/lib.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
         "crates/torngatd/tests/store_sides.rs",
@@ -2460,6 +2462,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/tenancy.rs",
         "crates/apiserver/src/tenancy/platform.rs",
         "crates/apiserver/src/platform/organizations.rs",
+        "crates/apiserver/src/platform/state.rs",
         "crates/controller/src/volume_keys.rs",
         "crates/controller/tests/freeze.rs",
     ];
@@ -2512,7 +2515,8 @@ fn transact_is_called_only_where_allowed() {
 /// `crates/controller/src/images.rs` too), the API's organizations and projects
 /// (`crates/apiserver/src/tenancy.rs` and
 /// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), the platform's own
-/// (`crates/apiserver/src/tenancy/platform.rs`, #553, likewise), `Volume.Key`
+/// (`crates/apiserver/src/tenancy/platform.rs`, #553, likewise), the platform's state key
+/// (`crates/apiserver/src/platform/state.rs`, #557, likewise), `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555, likewise), the API's plain writes made on the
 /// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), with its tests,
 /// and the freeze's tests (`crates/controller/tests/freeze.rs`, #552). (A struct literal or a decoded
@@ -2546,6 +2550,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/tenancy.rs"
             || f == "crates/apiserver/src/tenancy/platform.rs"
             || f == "crates/apiserver/src/platform/organizations.rs"
+            || f == "crates/apiserver/src/platform/state.rs"
             || f == "crates/controller/src/volume_keys.rs"
             || f == "crates/apiserver/src/auth/proof.rs"
             || f == "crates/apiserver/src/load/tests/proof.rs"

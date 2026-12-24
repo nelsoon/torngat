@@ -213,15 +213,15 @@ impl List {
 /// peer key (the SHA-256 of its public key, not a secret) in the instruction a joining member
 /// gets.
 ///
-/// Of `iam`, organizations' identity providers and what is left of deleted ones (#557), here and in
-/// [`SERVING_WRITES`]. The API's gate decides with those, with the role bindings beside them, and
-/// with the platform's own (`iam/platform`: its state key, role bindings and providers), which are
-/// read here and written by nothing (#556).
+/// Of `iam`, organizations' identity providers and what is left of deleted ones (#557), and the
+/// platform's, here and in [`SERVING_WRITES`]. The API's gate decides with them, with the role
+/// bindings beside them and with the platform's state key (`iam/platform/state`, #556).
 pub const SERVING_READS: List = List {
     allowed: &[
         "compute",
         "holds/orgs",
         "iam/gone/orgs",
+        "iam/gone/platform",
         "iam/orgs",
         "iam/platform",
         "images",
@@ -253,12 +253,17 @@ pub const SERVING_READS: List = List {
 /// What the serving program may write (the planned list of S2-1; owner's decision Q331 a: no
 /// exception). Nothing under `keys/`, `platform/nodeidentities`, `platform/bootchecks`,
 /// `platform/raft`, nor the administrator keys and the level: those go through the controller
-/// program's operations.
+/// program's operations. Not `iam/platform/bindings` either: a role binding there makes an operator,
+/// and no route writes one yet (#556).
 pub const SERVING_WRITES: List = List {
     allowed: &[
         "compute",
         "iam/gone/orgs",
+        "iam/gone/platform",
         "iam/orgs",
+        "iam/platform/providerchange",
+        "iam/platform/providers",
+        "iam/platform/state",
         "images",
         "network",
         "ops",

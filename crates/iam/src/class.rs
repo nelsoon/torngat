@@ -31,6 +31,9 @@ impl Permission {
             Self::IamProvidersCreate
             | Self::IamProvidersUpdate
             | Self::IamProvidersDelete
+            | Self::PlatformIdentityProvidersCreate
+            | Self::PlatformIdentityProvidersUpdate
+            | Self::PlatformIdentityProvidersDelete
             | Self::PlatformJoinTokensCreate
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
@@ -80,6 +83,8 @@ impl Permission {
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
+            | Self::PlatformIdentityProvidersList
+            | Self::PlatformIdentityProvidersGet
             | Self::PlatformOrganizationsDelete
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
@@ -191,6 +196,11 @@ platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open
 platform.organizations.delete: Open
+platform.identityProviders.list: Open
+platform.identityProviders.create: PredefinedOnly
+platform.identityProviders.get: Open
+platform.identityProviders.update: PredefinedOnly
+platform.identityProviders.delete: PredefinedOnly
 platform.nodes.list: Open
 platform.nodes.get: Open
 platform.nodes.update: Open

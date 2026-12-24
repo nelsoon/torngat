@@ -381,6 +381,46 @@ async fn more_roles_than_the_bound_refuses() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A custom role of the platform gives an operator what it may hold, and nothing on the platform's
+/// identity providers but to read them: who writes one decides who operates the platform. Written
+/// into the store with such a permission, the role goes on without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_custom_role_of_the_platform_never_writes_its_providers() {
+    let e = Env::new().await;
+    let holds = [
+        "platform.identityProviders.list",
+        "platform.identityProviders.create",
+        "platform.identityProviders.update",
+        "platform.identityProviders.delete",
+    ];
+    let Operation::Put { value, .. } = put_role("idp-reader", 5, &holds) else {
+        unreachable!()
+    };
+    e.put_raw("iam/platform/roles/idp-reader", value).await;
+    let id = Uuid::from_u128(4);
+    let mut given = grant(id, &Scope::Platform, None, "idp-reader", "olga");
+    given["role_owner"] = json!("platform");
+    given["role_uid"] = json!(Uuid::from_u128(5));
+    e.put(&format!("iam/platform/bindings/{id}"), given).await;
+
+    const ALL: &str = "/v1/platform/identityProviders";
+    let one = format!("{ALL}/idp");
+    let of = |method, uri: &str| (method, uri.to_owned());
+    let list = e.status(As::operator("olga"), "GET", ALL).await;
+    assert_eq!(list, StatusCode::OK);
+    for (method, uri) in [
+        of("POST", &format!("{ALL}?identity_provider_id=new")),
+        of("PATCH", &one),
+        of("DELETE", &one),
+        of("POST", &format!("{one}:disable")),
+        of("POST", &format!("{one}:enable")),
+    ] {
+        let told = e.status(As::operator("olga"), method, &uri).await;
+        assert_eq!(told, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// X43: a role asked for by its name alone is a predefined one: never the organization's own of
 /// that name, which the refusal names to who belongs there. Nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

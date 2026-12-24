@@ -572,8 +572,9 @@ impl Routes {
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, admin_keys, backup, host_networks, join_tokens, members, nodes, organizations,
-        placement, pools, provider_networks, registrations, removals, settings, volume_types,
+        self, admin_keys, backup, host_networks, identity_providers as operators, join_tokens,
+        members, nodes, organizations, placement, pools, provider_networks, registrations,
+        removals, settings, volume_types,
     };
     use crate::{
         catalog, console, identity_providers, images, networks, role_bindings, roles, storage,
@@ -617,6 +618,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATIONS: &str = "/v1/platform/organizations";
     const PLATFORM_ORGANIZATION: &str = "/v1/platform/organizations/{org}";
     const ORGANIZATION: &str = "/v1/orgs/{org}";
+    const PLATFORM_PROVIDERS: &str = "/v1/platform/identityProviders";
+    const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const ORGANIZATION_BINDINGS: &str = "/v1/orgs/{org}/roleBindings";
@@ -1279,6 +1282,51 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        PLATFORM_PROVIDERS,
+        Reads,
+        platform(PlatformIdentityProvidersList),
+        operators::list_platform_identity_providers,
+    )
+    .add(
+        Post,
+        PLATFORM_PROVIDERS,
+        Writes,
+        platform(PlatformIdentityProvidersCreate),
+        operators::create_platform_identity_provider,
+    )
+    .add(
+        Get,
+        PLATFORM_PROVIDER,
+        Reads,
+        platform(PlatformIdentityProvidersGet),
+        operators::get_platform_identity_provider,
+    )
+    .add(
+        Patch,
+        PLATFORM_PROVIDER,
+        Writes,
+        platform(PlatformIdentityProvidersUpdate),
+        operators::update_platform_identity_provider,
+    )
+    .add(
+        Post,
+        PLATFORM_PROVIDER,
+        Writes,
+        platform(PlatformIdentityProvidersUpdate).with_methods(&[
+            (identity_providers::DISABLE, PlatformIdentityProvidersUpdate),
+            (identity_providers::ENABLE, PlatformIdentityProvidersUpdate),
+        ]),
+        operators::post_platform_identity_provider,
+    )
+    .add(
+        Delete,
+        PLATFORM_PROVIDER,
+        Writes,
+        platform(PlatformIdentityProvidersDelete),
+        operators::delete_platform_identity_provider,
+    )
+    .add(
+        Get,
         ORGANIZATION,
         Reads,
         organization(TenancyOrganizationsGet),
@@ -1903,6 +1951,8 @@ mod tests {
 /v1/platform/backup
 /v1/platform/hostNetworks
 /v1/platform/hostNetworks/{network}
+/v1/platform/identityProviders
+/v1/platform/identityProviders/{provider}
 /v1/platform/images
 /v1/platform/images/{image}
 /v1/platform/images/{image}/upload
@@ -2074,6 +2124,14 @@ GET /v1/platform/organizations platform.organizations.list
 POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
 DELETE /v1/platform/organizations/{org} platform.organizations.delete
+GET /v1/platform/identityProviders platform.identityProviders.list
+POST /v1/platform/identityProviders platform.identityProviders.create
+GET /v1/platform/identityProviders/{provider} platform.identityProviders.get
+PATCH /v1/platform/identityProviders/{provider} platform.identityProviders.update
+POST /v1/platform/identityProviders/{provider} platform.identityProviders.update
+POST /v1/platform/identityProviders/{provider}:disable platform.identityProviders.update
+POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.update
+DELETE /v1/platform/identityProviders/{provider} platform.identityProviders.delete
 GET /v1/orgs/{org} tenancy.organizations.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
 GET /v1/orgs/{org}/identityProviders iam.providers.list
@@ -2303,6 +2361,14 @@ GET /v1/platform/organizations: platform.viewer, platform.admin
 POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
 DELETE /v1/platform/organizations/{org}: platform.admin
+GET /v1/platform/identityProviders: platform.viewer, platform.admin
+POST /v1/platform/identityProviders: platform.admin
+GET /v1/platform/identityProviders/{provider}: platform.viewer, platform.admin
+PATCH /v1/platform/identityProviders/{provider}: platform.admin
+POST /v1/platform/identityProviders/{provider}: platform.admin
+POST /v1/platform/identityProviders/{provider}:disable: platform.admin
+POST /v1/platform/identityProviders/{provider}:enable: platform.admin
+DELETE /v1/platform/identityProviders/{provider}: platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
 GET /v1/orgs/{org}/identityProviders: admin, auditor

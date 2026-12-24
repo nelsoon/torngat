@@ -719,6 +719,55 @@ async fn an_identity_provider_is_recorded_changed_and_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// `--platform` names the platform's own provider: every command, on its own
+/// record, and none of an organization's. One of the two is named, never both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_of_the_platform_is_recorded_changed_and_deleted() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    let new = ["--issuer=https://idp.example", "--client-id=ops"];
+    let of_platform = |command: &'static str| ["provider", command, "--platform", "corp"];
+    let made = e.ok(&[&of_platform("create")[..], &new].concat()).await;
+    assert_eq!(
+        made.json()["metadata"]["scope"],
+        json!({"kind": "platform"})
+    );
+    let listed = e.ok(&["provider", "list", "--platform"]).await.stdout;
+    let want = "NAME  ISSUER               CLIENT IDS  DISABLED\n\
+                corp  https://idp.example  ops         false\n";
+    assert_eq!(listed, want);
+    let o = e.ok(&["provider", "list", "--org", "acme"]).await;
+    assert!(!o.stdout.contains("corp"), "{}", o.stdout);
+    let shorter = [&of_platform("update")[..], &["--max-token-age=600"]].concat();
+    let changed = e.ok(&shorter).await.json();
+    assert_eq!(changed["spec"]["max_token_age_seconds"], 600);
+    let off = e.ok(&of_platform("disable")).await.json();
+    assert_eq!(off["spec"]["disabled"], true);
+    assert_eq!(e.ok(&of_platform("get")).await.json(), off);
+    for command in ["enable", "delete"] {
+        let o = e.run(&of_platform(command)).await;
+        assert_eq!(o.code, 1, "{command}: {}", o.stdout);
+        assert!(o.stderr.contains("RESOURCE_EXHAUSTED"), "{}", o.stderr);
+    }
+    let last = Key::new("iam", ["platform", "providerchange"]).unwrap();
+    e.store.delete(last, Precondition::None).await.unwrap();
+    e.ok(&of_platform("delete")).await;
+    let o = e.run(&of_platform("disable")).await;
+    let said = "the platform's corp is NOT stopped";
+    assert!(o.stderr.contains(said), "{}", o.stderr);
+    for bad in [
+        &["provider", "get", "acme/corp", "--platform", "corp"][..],
+        &["provider", "get", "--platform", "acme/corp"],
+        &["provider", "get"],
+        &["provider", "list", "--org", "acme", "--platform"],
+        &["provider", "list"],
+        &["provider", "login-file", "--platform", "corp"],
+    ] {
+        assert_eq!(e.run(bad).await.code, 2, "{bad:?}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// Roles are given, listed and taken back on an organization and on a project; what is wrong on the
 /// command line is not sent.
 #[tokio::test(flavor = "multi_thread")]
@@ -3665,6 +3714,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
         vec!["project", "delete", "acme/web", "--uid=@"],
+        vec!["provider", "get", "--platform=@"],
         vec!["provider", "update", "acme/corp", "--client-id=@"],
         vec!["provider", "update", "acme/corp", "--groups-claim=@"],
         vec!["provider", "update", "acme/corp", "--provider-ca=@"],

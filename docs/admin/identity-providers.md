@@ -96,18 +96,42 @@ torngat --api https://api-1.example.com:8443,https://api-2.example.com:8443 \
 Without the file, tell people the issuer and the client id, exactly as recorded, and the options they need. A provider that takes the client's
 secret only in an `Authorization` header (`client_secret_basic`) is not supported.
 
+## The platform's own providers, for operators
+
+Operators can have providers of their own, beside those of the organizations: at most 4, for signing in to
+operate the platform. **Nobody can sign in this way yet**: record them now, and keep using your administrator's key.
+
+```sh
+torngat provider create --platform ops --issuer https://login.example.com/realms/ops --client-id torngat-ops
+torngat provider list --platform
+torngat provider update --platform ops --max-token-age 1800
+torngat provider disable --platform ops
+```
+
+- Write `--platform PROVIDER` where a command above has `ORG/PROVIDER`. The options and the rules are the same.
+  There is no login file for them yet.
+- They have nothing to do with an organization's: a platform provider gives nobody access to an organization, and an
+  organization's gives nobody access to the platform. The same name or issuer can be used in both.
+- **Whoever controls such a provider will be able to sign in as any operator it knows.** Use one that only operators
+  administer.
+- **Your administrator's keys do not depend on it.** They work with every platform provider stopped or broken. Keep at
+  least two keys, in two places.
+- They are recorded and changed with an administrator's key only.
+
 ## When something is wrong
 
 **The provider's signing key is stolen.** Whoever holds it can sign in as anybody of that provider:
 
 1. **Disable the provider in every organization that uses it**: `torngat provider disable acme/corp`. Each organization
    has its own record, and `disable` stops that one only. Look for the same issuer with `torngat provider list --org`
-   for each organization.
+   for each organization. If the platform uses it too (`torngat provider list --platform`), disable it there:
+   `torngat provider disable --platform ops`.
 2. **Replace the key at the provider**, and see that the stolen one is gone from its key set (the address in `jwks_uri` of
    `ISSUER/.well-known/openid-configuration`). While it is listed there, it is accepted again as soon as you enable.
-3. **Check each record**: `torngat provider get acme/corp`. `ca`, `audiences`, `algorithms`, `max_token_age_seconds`,
-   `groups_claim` and `groups_are_names` must be what you expect.
-4. **Enable it again**: `torngat provider enable acme/corp`. The keys are fetched again.
+3. **Check each record**: `torngat provider get acme/corp`, `torngat provider get --platform ops`. `ca`,
+   `audiences`, `algorithms`, `max_token_age_seconds`, `groups_claim` and `groups_are_names` must be what you expect.
+4. **Enable it again**: `torngat provider enable acme/corp`, `torngat provider enable --platform ops`. The keys are
+   fetched again.
 
 `--tokens-not-before` and `--new-keys` do not stop a thief who holds the key: they make new tokens with it, and the key is
 fetched again as long as the provider lists it.
@@ -146,9 +170,14 @@ fetched again as long as the provider lists it.
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
   stays taken: record the provider again under another one. Then give its users and groups their roles again: those they
   had were for the deleted one, and count for nothing.
+- **The platform's state cannot be read.** Every change of a platform provider then answers `UNAVAILABLE`, and the log
+  (`journalctl -u torngat-controller-serve`) names `iam/platform/state`. **`disable` still works**, and so do `get`,
+  `list` and the providers of organizations. If a controller went back to an older version, start the newer one again.
+  Otherwise the only way out today is a [restore](backup.md) of a backup made before; report it.
 
 **After a [restore](backup.md)**, a provider that was deleted since the backup is there again, and one that was disabled
-since is enabled. Compare `torngat provider list` with what you know of each organization, and disable those again first.
+since is enabled. Compare `torngat provider list --org` with what you know of each organization, and `torngat provider
+list --platform` with the platform's own, and disable those again first.
 What was changed since the backup is lost too: a sign-out (`--tokens-not-before`), so that older tokens are accepted
 again, and a change of `ca` or of the client ids (`audiences`). Check them with `torngat provider get`, and set them again.
 
@@ -160,6 +189,8 @@ again, and a change of `ca` or of the client ids (`audiences`). Check them with 
 | Read, change, delete | `GET`, `PATCH`, `DELETE /v1/orgs/{org}/identityProviders/{name}` |
 | Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}` |
 | Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
+
+The platform's own are at `/v1/platform/identityProviders`, with the same requests.
 
 A `PATCH` holds only what changes ([Changing an object](../user/README.md#changing-an-object)). Send a change of the
 `spec` with the `metadata.etag` you read. Without the etag it is refused (`400`), also while the provider is disabled: an

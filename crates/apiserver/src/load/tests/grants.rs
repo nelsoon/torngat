@@ -785,6 +785,50 @@ async fn what_does_not_name_a_provider_does_not_hold_its_delete_back() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A provider of the platform is kept by a role binding on the platform that names it. Not by what
+/// gives nothing (one that cannot be read, one that states a node with a uid) nor by an
+/// organization's, which can only be about its own providers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_provider_that_a_role_binding_names_is_not_deleted() {
+    const PLATFORM: Scope = Scope::Platform;
+    let e = Env::new().await;
+    let mut idp = provider(&PLATFORM, PLATFORM_IDP);
+    idp["spec"]["disabled"] = json!(true);
+    e.put("iam/platform/providers/idp", idp).await;
+    let ids: Vec<_> = (0..4).map(|_| Uuid::now_v7()).collect();
+    let there = Some(uid(&e.store, &org()).await);
+    let mut of_acme = grant(ids[0], &org(), there, "admin", "ada");
+    of_acme["principal"]["provider_uid"] = json!(PLATFORM_IDP);
+    let mut with_a_uid = grant(ids[1], &PLATFORM, there, "platform.admin", "ada");
+    with_a_uid["principal"]["provider_uid"] = json!(PLATFORM_IDP);
+    e.put_given(&org(), ids[0], of_acme).await;
+    e.put_given(&PLATFORM, ids[1], with_a_uid).await;
+    e.put_given(&PLATFORM, ids[2], json!({"v": 9})).await;
+    let names = grant(ids[3], &PLATFORM, None, "platform.admin", "ada");
+    e.put_given(&PLATFORM, ids[3], names).await;
+    let delete = async || {
+        let uri = "/v1/platform/identityProviders/idp";
+        let (status, _, body) = e.call(Roles::default(), "DELETE", uri, json!({})).await;
+        (status, body)
+    };
+    // The platform's searches have a turn of their own.
+    let turn = e.st.loads.search(&PLATFORM).unwrap();
+    let (status, body) = delete().await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    drop(turn);
+    let _of_an_organization = e.st.loads.search(&org()).unwrap();
+    let (status, body) = delete().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let named = format!("first: platform/roleBindings/{}\"", ids[3]);
+    assert!(body.contains(&named), "{body}");
+    // No route removes one yet.
+    let key = at(&format!("iam/platform/bindings/{}", ids[3]));
+    e.store.delete(key, Precondition::None).await.unwrap();
+    let (status, body) = delete().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// The search goes on past its first page of rows, and a refusal names ten at most.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_search_for_who_names_a_provider_is_whole() {
@@ -852,7 +896,7 @@ async fn one_search_for_who_names_a_provider_at_a_time() {
     e.given(&org(), "viewer", "vera").await;
     e.put_provider(true).await;
     let too_many = StatusCode::TOO_MANY_REQUESTS;
-    let search = e.st.loads.search().unwrap();
+    let search = e.st.loads.search(&org()).unwrap();
     let (status, body) = e.delete_provider().await;
     assert_eq!(status, too_many, "{body}");
     assert!(body.contains("another delete"), "{body}");

@@ -4,6 +4,7 @@
 pub(crate) mod admin_keys;
 pub(crate) mod backup;
 pub(crate) mod host_networks;
+pub(crate) mod identity_providers;
 pub(crate) mod images;
 pub(crate) mod join_tokens;
 pub(crate) mod members;
@@ -17,4 +18,5 @@ pub(crate) mod registrations;
 pub(crate) mod removals;
 pub(crate) mod renewal_tokens;
 pub(crate) mod settings;
+pub(crate) mod state;
 pub(crate) mod volume_types;

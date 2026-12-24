@@ -17,6 +17,7 @@ const N1: &str = "/v1/platform/nodes/n1";
 const VM: &str = "/v1/orgs/acme/projects/web/instances/vm";
 const DATA: &str = "/v1/orgs/acme/projects/web/volumes/data";
 const CORP: &str = "/v1/orgs/acme/identityProviders/corp";
+const OPS: &str = "/v1/platform/identityProviders/ops";
 const MERGE: &str = "application/merge-patch+json";
 
 struct Env {
@@ -25,7 +26,8 @@ struct Env {
     _dir: TempDir,
 }
 
-/// The API with a node, and an organization with an instance, a volume and an identity provider.
+/// The API with a node, and an organization with an instance, a volume and an identity provider,
+/// and one of the platform's.
 async fn env() -> Env {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
@@ -63,6 +65,10 @@ async fn env() -> Env {
         ),
         (
             "/v1/orgs/acme/identityProviders?identity_provider_id=corp",
+            json!({"issuer": "https://idp.example", "audiences": ["one", "two"]}),
+        ),
+        (
+            "/v1/platform/identityProviders?identity_provider_id=ops",
             json!({"issuer": "https://idp.example", "audiences": ["one", "two"]}),
         ),
     ] {
@@ -161,7 +167,7 @@ async fn a_patch_changes_only_what_it_sends() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_with_an_unknown_or_server_set_field_is_refused() {
     let e = env().await;
-    for uri in [VM, DATA, CORP, N1, "/v1/orgs/acme"] {
+    for uri in [VM, DATA, CORP, OPS, N1, "/v1/orgs/acme"] {
         let before = e.get(uri).await;
         for spec in [json!({"s3cret": 1}), json!({"s3cret": null})] {
             let answer = e.patch(uri, json!({ "spec": spec })).await;
@@ -180,12 +186,16 @@ async fn a_patch_with_an_unknown_or_server_set_field_is_refused() {
     e.store.shutdown().await.unwrap();
 }
 
-/// E15: a patch that changes nothing is answered with the object, and nothing is written.
+/// E15: a patch that changes nothing is answered with the object, and nothing is written, the
+/// platform's state key included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_that_changes_nothing_writes_nothing() {
     let e = env().await;
-    for uri in [VM, DATA, CORP, N1, "/v1/orgs/acme"] {
+    let state = Key::new("iam", ["platform", "state"]).unwrap();
+    let state = async || e.store.get(&state).await.unwrap().unwrap().revision;
+    for uri in [VM, DATA, CORP, OPS, N1, "/v1/orgs/acme"] {
         let before = e.get(uri).await;
+        let platform = state().await;
         for body in [
             json!({}),
             json!({"spec": {}, "labels": {}}),
@@ -194,6 +204,7 @@ async fn a_patch_that_changes_nothing_writes_nothing() {
         ] {
             let after = ok(e.patch(uri, body).await);
             assert_eq!(after["metadata"], before["metadata"], "{uri}");
+            assert_eq!(state().await, platform, "{uri}");
         }
     }
     e.store.shutdown().await.unwrap();
@@ -221,6 +232,8 @@ async fn a_null_never_stands_for_a_default() {
         (VM, "delete_protection"),
         (CORP, "disabled"),
         (CORP, "audiences"),
+        (OPS, "disabled"),
+        (OPS, "audiences"),
         (N1, "roles"),
         (N1, "placement"),
     ] {
