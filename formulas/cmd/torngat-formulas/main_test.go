@@ -1,0 +1,230 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nelsoon/torngat/formulas/internal/wire"
+)
+
+// The program itself, as it is built for the image.
+
+const (
+	hello = `{"protocol":1,"views":[],"implementation":"test"}`
+	// memoryMax is MemoryMax= of the program's unit.
+	memoryMax = 256 << 20
+)
+
+type program struct {
+	*exec.Cmd
+	socket string
+	// what it wrote; read it only after stop
+	said bytes.Buffer
+}
+
+func run(t *testing.T) *program {
+	t.Helper()
+	// Not t.TempDir: with the test's name in it a socket's path can be too long.
+	dir, err := os.MkdirTemp("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	bin := filepath.Join(dir, "torngat-formulas")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	p := &program{socket: filepath.Join(dir, "s")}
+	// A socket that an earlier run left there is no hindrance.
+	if l, err := net.ListenUnix("unix", &net.UnixAddr{Name: p.socket, Net: "unix"}); err == nil {
+		l.SetUnlinkOnClose(false)
+		l.Close()
+	}
+	p.Cmd = exec.Command(bin, p.socket)
+	p.Stdout, p.Stderr = &p.said, &p.said
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.stop)
+	for range 200 {
+		if c, err := net.Dial("unix", p.socket); err == nil {
+			c.Close()
+			return p
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	p.stop()
+	t.Fatalf("never ready: %s", p.said.String())
+	return nil
+}
+
+func (p *program) stop() {
+	p.Process.Kill()
+	p.Wait()
+}
+
+// ask sends one request on a connection of its own.
+func (p *program) ask(body string) (string, error) {
+	c, err := net.Dial("unix", p.socket)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(20 * time.Second))
+	var answer []byte
+	for _, b := range []string{hello, body} {
+		if err := wire.WriteFrame(c, []byte(b)); err != nil {
+			return "", err
+		}
+		size, err := wire.ReadLen(c)
+		if err != nil {
+			return "", err
+		}
+		if answer, err = wire.ReadBody(c, size); err != nil {
+			return "", err
+		}
+	}
+	return string(answer), nil
+}
+
+// peak is the most memory that it has had, in bytes.
+func (p *program) peak(t *testing.T) int {
+	t.Helper()
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", p.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(string(status)) {
+		if kib, ok := strings.CutPrefix(line, "VmHWM:"); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(kib), "kB")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n << 10
+		}
+	}
+	t.Fatal("no VmHWM")
+	return 0
+}
+
+// instance is an object with 16 disks and a label as long as a request can hold.
+func instance(label string) string {
+	spec := `{"vcpus":0,"memory_mib":0,"power_state":"","capabilities":[],"boot_disk":{"volume_type":"","size_gib":0,"keep":false,"image":{"name":"","platform":false}},"disks":[%s],"interfaces":[]}`
+	object := `{"name":"n","labels":{"a":"%s"},"spec":` + spec + `}`
+	disks := strings.TrimSuffix(strings.Repeat(`{"volume":"a"},`, 16), ",")
+	return `{"resource":` + fmt.Sprintf(object, label, disks) + `,"old":` + fmt.Sprintf(object, "", "") +
+		`,"project":{"name":"p","tags":{}},"request":{"method":"create"}}`
+}
+
+func request(op string, formulas []string, input string) string {
+	texts, _ := json.Marshal(formulas)
+	if op == "check" {
+		input = ""
+	} else {
+		input = `,"input":` + input
+	}
+	return fmt.Sprintf(`{"id":1,"op":"%s","env":"limit/instance/1","formulas":%s%s}`, op, texts, input)
+}
+
+// Nothing of a formula or an object is written out, whatever is wrong with it: the library's parser,
+// left to itself, writes to the standard error.
+func TestNothingOfAFormulaIsLogged(t *testing.T) {
+	p := run(t)
+	object := instance("SECRET")
+	for _, text := range []string{
+		"resource.labels.a == 'SECRET'", "SECRET", "SECRET(1)", "'SECRET", "SECRET #", "'\\qSECRET'", "$SECRET",
+		"resource.SECRET", "resource.labels.SECRET == ''", "resource.labels.`SECRET` == ''", "`SECRET", "1 / 0 == size('SECRET')",
+		"((((((((((((((((((((((((((((((((((((SECRET", "9999999999999999999999 == SECRET",
+	} {
+		for _, op := range []string{"check", "evaluate"} {
+			answer, err := p.ask(request(op, []string{text}, object))
+			if err != nil || strings.Contains(answer, "SECRET") {
+				t.Errorf("%s %q: %s, %v", op, text, answer, err)
+			}
+		}
+	}
+	if answer, err := p.ask(`{"SECRET":1}`); err == nil {
+		t.Errorf("answered %s", answer)
+	}
+	p.stop()
+	if got := p.said.String(); got != "ready\nclosed a connection that did not keep to the protocol\n" {
+		t.Errorf("logged %q", got)
+	}
+}
+
+// Four requests at once, each the most costly that the bounds let through: a formula has an answer
+// or none, all within the time of a request, and the program stays under the kernel's limit.
+func TestFourCostlyRequestsAtOnceStayUnderTheMemoryLimit(t *testing.T) {
+	p := run(t)
+	object := instance(strings.Repeat("a", 125<<10))
+	joined := "resource.labels.a" + strings.Repeat("+resource.labels.a", 14)
+	costly := []string{
+		"resource.spec.disks.all(d, size(" + joined + ") > 0)",
+		"resource.spec.disks.all(d, " + joined + " != d.volume)",
+		"size(" + joined + ") > 1",
+		"resource.spec.disks.all(d, [" + strings.Repeat("resource.labels.a, ", 40) + "d.volume].size() > 0)",
+		"resource.spec.disks.all(d, resource.labels.a.contains('" + strings.Repeat("a", 500) + "b') || true)",
+		"resource.spec.disks.all(d, [" + strings.Repeat("resource, ", 60) + "old].size() > 0)",
+	}
+	small := p.peak(t)
+	var all sync.WaitGroup
+	for caller := range 4 {
+		all.Go(func() {
+			for round := range 20 {
+				var formulas []string
+				for i := range wire.MaxFormulas {
+					// A text of its own each time: none is kept already.
+					formulas = append(formulas, costly[i%len(costly)]+strings.Repeat(" ", round*8+i)+strings.Repeat("\t", caller))
+				}
+				start := time.Now()
+				answer, err := p.ask(request("evaluate", formulas, object))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if round == 0 && caller == 0 {
+					t.Logf("%s in %s", answer, time.Since(start))
+				}
+			}
+		})
+	}
+	all.Wait()
+	peak := p.peak(t)
+	t.Logf("%d MiB before, %d MiB at most", small>>20, peak>>20)
+	if peak > memoryMax*3/4 {
+		t.Errorf("%d MiB of the %d MiB that the kernel gives", peak>>20, memoryMax>>20)
+	}
+	if answer, err := p.ask(request("evaluate", []string{"true"}, object)); err != nil || !strings.Contains(answer, `"value":true`) {
+		t.Errorf("%s, %v", answer, err)
+	}
+}
+
+func TestItDoesNotStartWithoutItsSocket(t *testing.T) {
+	if err := serveOn(filepath.Join(t.TempDir(), "nowhere", "s")); err == nil {
+		t.Error("it serves")
+	}
+	// What stands in the way and is not empty is not removed.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "kept"), nil, fs.FileMode(0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if err := serveOn(dir); err == nil {
+		t.Error("it serves")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "kept")); err != nil {
+		t.Error(err)
+	}
+}

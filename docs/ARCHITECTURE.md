@@ -848,6 +848,14 @@ Only the API writes a type's record; the controller's passes read it, whether it
   was sent is followed to its end also when its caller is gone. Whatever is not an answer in the protocol fails every
   formula of the request, and only a clear `true` passes.
 
+  `formulas/` is that program, `torngat-formulas`: Go, with Google's `cel-go` and all its modules in `formulas/vendor/`,
+  built static and without cgo. It does the same five steps for a check and before a first run: the parser with its
+  own bounds, a walk that refuses what is not in our part of the language (`internal/formula/language.go`), the check
+  of types against the view, a look at the types it gave, and the making of the program to run, which it keeps by view
+  and text (4,096 of them). A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. Nothing
+  starts it yet: its unit and its place in the image come next. `formulas/README.md` has the rules for its tests and
+  for another version of the library.
+
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.
 

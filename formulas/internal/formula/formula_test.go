@@ -1,0 +1,300 @@
+package formula
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"cel.dev/cel-go/cel"
+)
+
+// vector is a formula on limit/instance/1 and what it gives for the object `instance`. Vectors are
+// only ever added, in a file of their own: a stored formula means what it meant. They name no
+// implementation, so that another one is held to them.
+type vector struct {
+	Formula string
+	// Refused is why the check refuses it.
+	Refused Reason
+	// Reads are the names that the check gives for one that it takes.
+	Reads []string
+	// Answer is what it gives, or Fails why it gives none.
+	Answer *bool
+	Fails  Reason
+}
+
+func vectors(t testing.TB) []vector {
+	t.Helper()
+	files, err := filepath.Glob("testdata/vectors/*.json")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no vectors: %v", err)
+	}
+	var all []vector
+	for _, file := range files {
+		content, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var some []vector
+		if err := json.Unmarshal(content, &some); err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, some...)
+	}
+	return all
+}
+
+func TestTheVectorsOfTheLanguage(t *testing.T) {
+	e := NewEngine(views(t))
+	v := e.Views["limit/instance/1"]
+	input, ok := v.Input(said(t, instance))
+	if !ok {
+		t.Fatal("the object is not one of the view")
+	}
+	for _, c := range vectors(t) {
+		m, refused := e.Check(v, c.Formula)
+		answer, failed := e.Evaluate(context.Background(), v, c.Formula, input)
+		if c.Refused != "" {
+			// A formula that the check refuses does not run either.
+			if refused == nil || refused.Reason != c.Refused || failed == nil || failed.Reason != c.Refused {
+				t.Errorf("%q: %v and %v, not refused as %s", c.Formula, refused, failed, c.Refused)
+			} else if refused.At != nil && int(*refused.At) > len([]rune(c.Formula)) {
+				t.Errorf("%q: refused at %d", c.Formula, *refused.At)
+			}
+			continue
+		}
+		switch {
+		case refused != nil:
+			t.Errorf("%q: refused as %s", c.Formula, refused.Reason)
+		case !slices.Equal(m.Names, c.Reads):
+			t.Errorf("%q: reads %q", c.Formula, m.Names)
+		case c.Answer == nil && (failed == nil || failed.Reason != c.Fails):
+			t.Errorf("%q: gives %v, %v, and must fail as %s", c.Formula, answer, failed, c.Fails)
+		case c.Answer != nil && (failed != nil || answer != *c.Answer):
+			t.Errorf("%q: gives %v, %v", c.Formula, answer, failed)
+		}
+	}
+}
+
+func TestWhereAFormulaIsWrongIsInCharacters(t *testing.T) {
+	v := views(t)["limit/instance/1"]
+	input, _ := v.Input(said(t, instance))
+	for text, want := range map[string]int32{
+		"'é𝄞' == '' && 1 == 'x'":             16,
+		"'é𝄞' == ''\n&& resource.speck == 1": 22,
+		"'é𝄞' == '' || 1.5 > 1":              14,
+		"'é𝄞' != 'a' && 1 / 0 == 1":          17,
+		"'é𝄞' == '' ||":                      13,
+	} {
+		m, f := v.make(text)
+		if f == nil {
+			_, f = m.run(context.Background(), input)
+		}
+		if f == nil || f.At == nil || *f.At != want {
+			t.Errorf("%q: %+v", text, f)
+		}
+	}
+}
+
+func TestAViewThatCannotBeDeclaredIsRefused(t *testing.T) {
+	for _, bad := range []string{
+		`{}`,
+		`{"a": "double"}`,
+		`{"a": 1}`,
+		`{"a": {}}`,
+		`{"a": {"object": {}}}`,
+		`{"a": {"object": "int"}}`,
+		`{"a": {"set": "int"}}`,
+		`{"a": {"list": "int", "map": "int"}}`,
+		`{"a": {"list": {"list": "bytes"}}}`,
+	} {
+		if _, err := NewView("bad/1", said(t, bad)); err == nil {
+			t.Errorf("%s is declared", bad)
+		}
+	}
+}
+
+func TestAnInputMustBeAsItsViewSays(t *testing.T) {
+	v, err := NewView("test/1", said(t, `{"n": "int", "o": {"object": {"b": "bool", "s": {"list": "string"}}},
+		"m": {"map": "string"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := v.Input(said(t, `{"n": -1, "o": {"b": true, "s": ["a"]}, "m": {"k": "v"}}`)); !ok {
+		t.Error("a right input is refused")
+	}
+	for _, bad := range []string{
+		`{}`,
+		`{"n": 1, "o": {"b": true, "s": []}}`,
+		`{"n": 1, "o": {"b": true, "s": []}, "m": {}, "more": 1}`,
+		`{"n": 1, "o": {"b": true}, "m": {}}`,
+		`{"n": 1, "o": {"b": true, "s": [], "more": 1}, "m": {}}`,
+		`{"n": 1, "o": {"b": true, "s": [], "S": 1}, "m": {}}`,
+		`{"n": 1.0, "o": {"b": true, "s": []}, "m": {}}`,
+		`{"n": 1e2, "o": {"b": true, "s": []}, "m": {}}`,
+		`{"n": 9223372036854775808, "o": {"b": true, "s": []}, "m": {}}`,
+		`{"n": "1", "o": {"b": true, "s": []}, "m": {}}`,
+		`{"n": null, "o": {"b": true, "s": []}, "m": {}}`,
+		`{"n": 1, "o": {"b": 1, "s": []}, "m": {}}`,
+		`{"n": 1, "o": {"b": true, "s": [1]}, "m": {}}`,
+		`{"n": 1, "o": {"b": true, "s": {}}, "m": {}}`,
+		`{"n": 1, "o": [], "m": {}}`,
+		`{"n": 1, "o": {"b": true, "s": []}, "m": {"k": 1}}`,
+		`{"n": {}, "o": {"b": true, "s": []}, "m": {}}`,
+		`{"n": [], "o": {"b": true, "s": []}, "m": {}}`,
+	} {
+		if _, ok := v.Input(said(t, bad)); ok {
+			t.Errorf("%s is taken", bad)
+		}
+	}
+}
+
+// The cost limit stops a formula by itself, long before its time is over.
+func TestTheCostLimitStopsAFormula(t *testing.T) {
+	v, input := wide(t, 60_000)
+	m, f := v.make("many.all(n, n + 1 + 1 + 1 + 1 > 0)")
+	if f != nil {
+		t.Fatal(f)
+	}
+	_, _, err := m.program.ContextEval(context.Background(), map[string]any(input))
+	if err == nil || !strings.Contains(err.Error(), "cost limit exceeded") {
+		t.Fatalf("not stopped by its cost: %v", err)
+	}
+	if _, f := m.run(context.Background(), input); f == nil || f.Reason != TooSlow {
+		t.Fatalf("%+v", f)
+	}
+	// It does not end what follows.
+	if m, f = v.make("many.exists(n, n == 1)"); f != nil {
+		t.Fatal(f)
+	}
+	if out, f := m.run(context.Background(), input); f != nil || out.Value() != true {
+		t.Fatalf("%v, %+v", out, f)
+	}
+}
+
+// The time stops a formula also when its cost does not: here it is made without a cost limit.
+func TestTheTimeStopsAFormula(t *testing.T) {
+	v, input := wide(t, 60_000)
+	tree, issues := v.env.Compile("many.all(n, many.all(o, n + o > 0 || true))")
+	if issues.Err() != nil {
+		t.Fatal(issues.Err())
+	}
+	program, err := v.env.Program(tree, cel.InterruptCheckFrequency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), Within)
+	defer cancel()
+	start := time.Now()
+	_, f := (&made{program: program}).run(ctx, input)
+	if f == nil || f.Reason != TooSlow {
+		t.Fatalf("%+v", f)
+	}
+	if took := time.Since(start); took > 10*Within {
+		t.Errorf("took %s", took)
+	}
+}
+
+// An answer that comes after the time is over is none.
+func TestALateAnswerIsNone(t *testing.T) {
+	e := NewEngine(views(t))
+	v := e.Views["limit/instance/1"]
+	input, _ := v.Input(said(t, instance))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, f := e.Evaluate(ctx, v, "true", input); f == nil || f.Reason != TooSlow {
+		t.Errorf("%+v", f)
+	}
+}
+
+func wide(t testing.TB, n int) (*View, Input) {
+	t.Helper()
+	v, err := NewView("test/1", said(t, `{"many": {"list": "int"}, "big": "string"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	many := make([]any, n)
+	for i := range many {
+		many[i] = int64(i % 10)
+	}
+	return v, Input{"many": many, "big": strings.Repeat("a", 120<<10)}
+}
+
+// What cel-go does not count or has got wrong before is not in the allowed part, whatever the types
+// around it: every function of the library that is not in the list is refused by name.
+func TestNoOtherFunctionOfTheLibraryIsAllowed(t *testing.T) {
+	v := views(t)["limit/instance/1"]
+	std, err := cel.NewEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	for name := range std.Functions() {
+		if _, ok := functions[name]; ok || name == "in" || strings.ContainsAny(name, "_@!-") {
+			continue
+		}
+		refused++
+		for _, text := range []string{name + "('a')", "'a'." + name + "()", "'a'." + name + "('b', 1)"} {
+			if _, f := v.make(text); f == nil || f.Reason != NotAllowed {
+				t.Errorf("%s: %+v", text, f)
+			}
+		}
+	}
+	if refused < 20 {
+		t.Errorf("only %d other functions: are the names still read right?", refused)
+	}
+	for name := range v.env.Functions() {
+		if _, ok := functions[name]; !ok {
+			t.Errorf("the environment has %s", name)
+		}
+	}
+}
+
+func TestTheEngineKeepsSoManyFormulas(t *testing.T) {
+	e := NewEngine(views(t))
+	one, other := e.Views["limit/instance/1"], e.Views["limit/volume/1"]
+	first, _ := e.get(one, "true")
+	if again, _ := e.get(one, "true"); again != first {
+		t.Error("made again")
+	}
+	if there, _ := e.get(other, "true"); there == first {
+		t.Error("kept without its view")
+	}
+	// The text does not change what a name is in the other view.
+	if _, f := e.Check(one, "resource.spec.vcpus > 1"); f != nil {
+		t.Error(f)
+	}
+	if _, f := e.Check(other, "resource.spec.vcpus > 1"); f == nil || f.Reason != UnknownName {
+		t.Errorf("%+v", f)
+	}
+	for i := range maxKept {
+		if _, f := e.get(one, strings.Repeat(" ", i%1000)+strings.Repeat("!", i/1000*2)+"true"); f != nil {
+			t.Fatal(f)
+		}
+		e.get(one, "true")
+	}
+	if len(e.kept) != maxKept || e.order.Len() != maxKept {
+		t.Errorf("keeps %d and %d", len(e.kept), e.order.Len())
+	}
+	if again, _ := e.get(one, "true"); again != first {
+		t.Error("the last used one was dropped")
+	}
+	if e.kept[key{other, "true"}] != nil {
+		t.Error("the one not used for the longest time is still there")
+	}
+}
+
+func TestTheImplementationIsTheOneThatIsBuiltIn(t *testing.T) {
+	content, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, _ := strings.CutPrefix(Implementation, "cel-go ")
+	if !strings.Contains(string(content), "cel.dev/cel-go v"+version+"\n") {
+		t.Errorf("go.mod does not have %s", Implementation)
+	}
+}
