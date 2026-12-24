@@ -153,6 +153,9 @@ To stop it, send a `PATCH`:
   seconds, less often while it keeps ending (up to 5 minutes apart), and is `starting` for as long: after a restart,
   the guest already runs while it shows `starting`. To keep it off, set `power_state` to `stopped`. To start it at
   once, set `power_state` to `stopped`, wait until `status.phase` is `stopped`, then set it to `running`.
+- If `status.message` says that the instance's node cannot tell which instances run on it, `status.phase` is the
+  last one known: an instance that runs goes on, one that is to start waits. It ends by itself; if it lasts, ask
+  the platform's operator.
 - Organization, project and instance names: lowercase letters, digits and `-`, starting with a letter, at
   most 63 characters.
 - The platform changes an object's `etag` too, when it writes its `status`: a change with an `etag` can be refused

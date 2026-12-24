@@ -1,0 +1,190 @@
+//! The real agent against this crate's fake controller, while its runtime cannot list what runs
+//! (systemd does not answer): that says nothing of any instance (#139).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use torngat_agent::runtime::{PROCESS_ENDED, UNLISTED};
+use torngat_agent::{FakeRuntime, STORAGE_RETRY};
+use torngat_proto::v1::Kind;
+use uuid::Uuid;
+
+use crate::agent_holds::{put, session, until};
+use crate::fake::{Fake, Pki, instance};
+
+/// Puts instance `uid` again, with `change` made to it.
+fn change(a: &Fake, uid: Uuid, revision: u64, change: impl FnOnce(&mut Value)) {
+    let name = format!("i-{uid}");
+    let mut json: Value = serde_json::from_slice(&instance("n1", &name, uid)).unwrap();
+    change(&mut json);
+    let json = serde_json::to_vec(&json).unwrap();
+    a.put(Kind::Instance, &uid.to_string(), revision, json);
+}
+
+/// What the node said of `uid`: each phase, generation and message.
+fn told(a: &Fake, uid: Uuid) -> Vec<(String, u64, String)> {
+    let told = a.told(uid).into_iter();
+    told.map(|r| (r.phase, r.observed_generation, r.message))
+        .collect()
+}
+
+fn says(phase: &str, generation: u64, message: &str) -> (String, u64, String) {
+    (phase.into(), generation, message.into())
+}
+
+/// Waits until `f`, for which the node may need two passes that nothing but time brings.
+async fn in_time(what: &str, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15) + 2 * STORAGE_RETRY;
+    while !f() {
+        assert!(Instant::now() < deadline, "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until a pass begun after now ended: another look follows its own, however few. Or until a start is held
+/// ([`FakeRuntime::hold_starts`]), which holds the pass.
+async fn a_whole_pass(runtime: &FakeRuntime) {
+    let looks = runtime.looks();
+    let ended = || runtime.looks() >= looks + 2 || runtime.holding() > 0;
+    in_time("two passes", ended).await;
+}
+
+/// A pass made while what runs cannot be listed says nothing of an instance: neither of one that
+/// runs, nor of one to start, nor of one to stop. The passes go on, and the first that can list
+/// does what is to be done, also for one whose process ended meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_that_fails_says_nothing_of_an_instance() {
+    let pki = Pki::new();
+    let a = Fake::start(&pki).await;
+    let runtime = FakeRuntime::default();
+    let (runs, stops, ends) = (put(&a, "one", 1), put(&a, "two", 2), put(&a, "three", 3));
+    let s = session(&pki, &a, &runtime);
+    until("all run", || {
+        [runs, stops, ends].iter().all(|u| told(&a, *u).len() == 1)
+    })
+    .await;
+
+    runtime.unlisted(true);
+    runtime.ends(ends);
+    let new = put(&a, "four", 4);
+    change(&a, stops, 5, |i| {
+        i["spec"]["power_state"] = "stopped".into();
+        i["metadata"]["generation"] = 2.into();
+    });
+    in_time("a stop tried", || runtime.stops(stops) > 0).await;
+    a_whole_pass(&runtime).await;
+    for uid in [runs, stops, ends] {
+        assert_eq!(told(&a, uid), [says("running", 1, "")]);
+    }
+    assert_eq!(told(&a, new), []);
+
+    runtime.unlisted(false);
+    in_time("the new one runs", || {
+        told(&a, new) == [says("running", 1, "")]
+    })
+    .await;
+    in_time("the other stops", || {
+        told(&a, stops)[1..] == [says("stopped", 2, "")]
+    })
+    .await;
+    in_time("the ended one is started again", || {
+        told(&a, ends)[1..] == [says("starting", 1, PROCESS_ENDED)] && runtime.starts(ends) == 2
+    })
+    .await;
+    assert_eq!(told(&a, runs), [says("running", 1, "")]);
+    assert_eq!(runtime.starts(runs), 1);
+    assert!(!s.is_finished());
+    s.abort();
+}
+
+/// No start is even tried while what runs cannot be listed, by an agent that ran before or one
+/// just started, which knows nothing of what runs: whether an instance runs already is not known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_started_while_what_runs_cannot_be_listed() {
+    let pki = Pki::new();
+    let a = Fake::start(&pki).await;
+    let runtime = FakeRuntime::default();
+    let one = put(&a, "one", 1);
+    let s = session(&pki, &a, &runtime);
+    until("it runs", || told(&a, one).len() == 1).await;
+
+    // A start that is tried waits here, and is seen.
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_starts(hold.clone());
+    runtime.unlisted(true);
+    let two = put(&a, "two", 2);
+    a_whole_pass(&runtime).await;
+    assert_eq!(runtime.holding(), 0, "a start was tried");
+
+    s.abort();
+    let _ = s.await;
+    let s = session(&pki, &a, &runtime);
+    a_whole_pass(&runtime).await;
+    assert_eq!(runtime.holding(), 0, "a start was tried after a restart");
+    assert_eq!(told(&a, one), [says("running", 1, "")]);
+
+    runtime.unlisted(false);
+    hold.add_permits(100);
+    in_time("the second runs", || {
+        told(&a, two) == [says("running", 1, "")]
+    })
+    .await;
+    assert_eq!((runtime.starts(one), runtime.starts(two)), (1, 1));
+    assert!(!s.is_finished());
+    s.abort();
+}
+
+/// Once what runs could not be listed for long, each instance says so, once, with the phase and
+/// the generation last known: what the node said last, else what its record holds. One never
+/// reported is `starting`. A delete is not confirmed by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_that_fails_for_long_shows_in_the_messages_only() {
+    let pki = Pki::new();
+    let a = Fake::start(&pki).await;
+    let runtime = FakeRuntime::default();
+    let (runs, deleted) = (put(&a, "one", 1), put(&a, "two", 2));
+    let s = session(&pki, &a, &runtime);
+    until("both run", || {
+        [runs, deleted].iter().all(|u| told(&a, *u).len() == 1)
+    })
+    .await;
+
+    runtime.unlisted_for_long();
+    change(&a, deleted, 3, |i| {
+        i["metadata"]["generation"] = 2.into();
+        i["metadata"]["delete_time"] = "2026-12-24T00:00:00Z".into();
+    });
+    let new = put(&a, "three", 4);
+    let known = Uuid::now_v7();
+    change(&a, known, 5, |i| {
+        i["metadata"]["generation"] = 5.into();
+        i["status"] = json!({"node": "n1", "phase": "failed", "observed_generation": 3});
+    });
+    in_time("the record's", || {
+        told(&a, known) == [says("failed", 3, UNLISTED)]
+    })
+    .await;
+    a_whole_pass(&runtime).await;
+    for uid in [runs, deleted] {
+        let both = [says("running", 1, ""), says("running", 1, UNLISTED)];
+        assert_eq!(told(&a, uid), both);
+    }
+    assert_eq!(told(&a, new), [says("starting", 0, UNLISTED)]);
+    assert_eq!(told(&a, known), [says("failed", 3, UNLISTED)]);
+
+    runtime.unlisted(false);
+    in_time("it says so no more", || {
+        told(&a, runs)[2..] == [says("running", 1, "")]
+    })
+    .await;
+    in_time("the delete is confirmed", || {
+        told(&a, deleted)[2..] == [says("stopped", 2, "")]
+    })
+    .await;
+    assert_eq!(runtime.starts(runs), 1);
+    assert!(!s.is_finished());
+    s.abort();
+}

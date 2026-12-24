@@ -56,6 +56,7 @@ use torngat_api::storage::Throttle;
 use uuid::Uuid;
 
 use crate::backoff;
+use crate::controllers::{SAY_EVERY, spaced};
 use crate::qmp::Qmp;
 use crate::runtime::{Disk, Runtime};
 
@@ -120,6 +121,8 @@ pub struct QemuRuntime {
     started: Arc<Mutex<HashSet<Uuid>>>,
     /// The last [`Runtime::running`] could not tell about some instance.
     unsettled: Arc<AtomicBool>,
+    /// Since when it could not list what runs at all, and when that was last logged.
+    unlisted: Arc<Mutex<(Option<Instant>, Option<Instant>)>>,
     /// The disks each running instance has, with the size QEMU has for them.
     given: Arc<Mutex<HashMap<Uuid, BTreeMap<Uuid, u64>>>>,
     /// The limits QEMU applies to each running instance's disks, as this agent set them.
@@ -1042,6 +1045,7 @@ impl QemuRuntime {
             cfg,
             started: Arc::default(),
             unsettled: Arc::default(),
+            unlisted: Arc::default(),
             given: Arc::default(),
             limited: Arc::default(),
             failing: Arc::default(),
@@ -1088,6 +1092,18 @@ impl QemuRuntime {
 
     fn limited_map(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Limited>> {
         self.limited.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn unlisted_at(&self) -> std::sync::MutexGuard<'_, (Option<Instant>, Option<Instant>)> {
+        self.unlisted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records that what runs could not be listed at `now`. Whether to log it: at most once per
+    /// [`SAY_EVERY`], also when a list succeeded in between.
+    fn not_listed(&self, now: Instant) -> bool {
+        let mut at = self.unlisted_at();
+        at.0.get_or_insert(now);
+        spaced(&mut at.1, now, SAY_EVERY)
     }
 
     async fn is_running(&self, uid: Uuid) -> Result<bool, String> {
@@ -1830,12 +1846,15 @@ impl Runtime for QemuRuntime {
         let units = match self.list_units().await {
             Ok(u) => u,
             Err(e) => {
-                tracing::warn!(error = %e, "cannot list instance units");
+                if self.not_listed(Instant::now()) {
+                    tracing::warn!(error = %e, "cannot list instance units");
+                }
                 // Nothing is known to run, nor known not to: nothing of theirs is removed.
                 self.unsettled.store(true, Ordering::Relaxed);
                 return vec![];
             }
         };
+        self.unlisted_at().0 = None;
         self.started_set().retain(|u| units.contains(u));
         self.given_map().retain(|u, _| units.contains(u));
         self.limited_map().retain(|u, _| units.contains(u));
@@ -1888,6 +1907,10 @@ impl Runtime for QemuRuntime {
 
     fn unsettled(&self) -> bool {
         self.unsettled.load(Ordering::Relaxed)
+    }
+
+    fn unlisted_for(&self) -> Option<Duration> {
+        self.unlisted_at().0.map(|since| since.elapsed())
     }
 }
 
@@ -2646,6 +2669,30 @@ mod tests {
         let (r, uid) = (QemuRuntime::new(QemuConfig::default()), Uuid::now_v7());
         let e = r.attach(uid, &[]).await.unwrap_err();
         assert_eq!(r.held_off(uid), Err(e));
+    }
+
+    /// What runs not being listed is logged at most once per [`SAY_EVERY`], counted from the first
+    /// failure, and a list that succeeds ends it.
+    #[test]
+    fn a_list_that_keeps_failing_is_logged_now_and_then() {
+        let r = QemuRuntime::new(QemuConfig::default());
+        assert_eq!(r.unlisted_for(), None);
+        let first = Instant::now();
+        assert!(r.not_listed(first));
+        assert!(!r.not_listed(first + SAY_EVERY / 2));
+        assert_eq!(r.unlisted_at().0, Some(first));
+        r.unlisted_at().0 = None;
+        assert!(!r.not_listed(first + SAY_EVERY * 3 / 4), "one that flaps");
+        assert!(r.not_listed(first + SAY_EVERY));
+        in_order(
+            source("async fn running(&self)", "\n    }\n"),
+            &[
+                "self.list_units().await",
+                "self.not_listed(",
+                "return vec![];",
+                "self.unlisted_at().0 = None;",
+            ],
+        );
     }
 
     /// This file without its tests.
