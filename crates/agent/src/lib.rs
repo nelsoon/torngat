@@ -2728,8 +2728,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             // A restart for its roles waits for its datapath's tables to be emptied ([`left`]):
             // the node starts nothing meanwhile.
             let mut leaving = false;
-            // Its instances whose interfaces are another's on this node (see [`reconcile`]).
-            let mut taken = BTreeSet::new();
+            // Its instances whose interfaces are another's on this node; `None`: not known (see
+            // [`reconcile`]).
+            let mut taken = Some(BTreeSet::new());
             // What their guests get from the metadata service.
             let mut guests = metadata::Guests::default();
             loop {
@@ -2858,7 +2859,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 // After the instances: their interfaces exist once they run. Before a restart
                 // too, so that what is left of the instances gone (their metadata, user data
                 // included) leaves the datapath.
-                if let Some(n) = &v.networks {
+                // Not while it is not known whose an interface is: all stays as it is.
+                if let (Some(n), Some(taken)) = (&v.networks, &taken) {
                     guests.refresh(&mut client, &v.instances).await;
                     let own = |i: &&Instance| !taken.contains(&i.metadata.uid);
                     let instances = if taken.is_empty() {
@@ -3223,7 +3225,8 @@ async fn stop_frozen<R: Runtime>(
 /// ([`net::same_ports`]): one that runs keeps them, assigned or not, and the other is not started
 /// ([`crate::runtime::INTERFACES_TAKEN`]). While neither runs, the one that has run here goes
 /// first. `taken` is left with the assigned instances whose interfaces are another's that runs:
-/// they stay out of the datapath, which would put that one's port on their network.
+/// they stay out of the datapath, which would put that one's port on their network. It is left
+/// `None` when the runtime could not say what runs and two assigned ones have the same names.
 ///
 /// A report is sent only as `holdback` allows ([`budget`]); one the controller refuses for its
 /// write budget is sent again, at its latest state, by a later pass. Starts and stops never wait
@@ -3239,7 +3242,7 @@ pub async fn reconcile<'s, R: Runtime>(
     standing: impl Fn(&Scope) -> holds::Standing,
     held: impl Fn() -> bool,
     begin: impl Fn() -> Option<sweep::Begun<'s>>,
-    taken: &mut BTreeSet<Uuid>,
+    taken: &mut Option<BTreeSet<Uuid>>,
     holdback: &mut budget::HeldBack,
 ) -> Result<bool, AgentError> {
     let mut waiting = false;
@@ -3416,10 +3419,18 @@ pub async fn reconcile<'s, R: Runtime>(
             Err(s) => return Err(s.into()),
         }
     }
-    // What the runtime could not tell about may run still: none is let in for that.
-    taken.retain(|u| unsettled && !up.contains(u));
-    let uids = assigned.iter().map(|i| i.metadata.uid);
-    taken.extend(uids.filter(|u| up.iter().any(|o| net::same_ports(*o, *u))));
+    let alike = |of: &BTreeSet<Uuid>, u: Uuid| of.iter().any(|o| net::same_ports(*o, u));
+    // One unit that does not answer is still listed: only a list that failed says nothing.
+    let unlisted = unsettled && running.is_empty();
+    *taken = if unlisted && wanted.iter().any(|u| alike(&wanted, *u)) {
+        None
+    } else {
+        // What the runtime could not tell about may run still: none is let in for that.
+        let mut out = taken.take().unwrap_or_default();
+        out.retain(|u| unsettled && !up.contains(u));
+        out.extend(wanted.iter().filter(|u| alike(&up, **u)));
+        Some(out)
+    };
     Ok(waiting)
 }
 

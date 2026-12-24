@@ -104,6 +104,9 @@ pub struct FakeHolds {
     stops: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Starts and stops that wait for a permit now.
     holding: std::sync::atomic::AtomicUsize,
+    /// While set, what runs cannot be listed, as when systemd does not answer: nothing is started
+    /// or stopped then.
+    unlisted: std::sync::atomic::AtomicBool,
     /// Calls of [`Runtime::running`]: one per pass over the instances.
     looks: std::sync::atomic::AtomicU64,
     /// The count of looks when each instance was last started: the pass that started it.
@@ -134,6 +137,20 @@ impl FakeRuntime {
     /// From now on, each stop waits for a permit of `hold`, after its count of stops moved.
     pub fn hold_stops(&self, hold: Arc<tokio::sync::Semaphore>) {
         *self.5.stops.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
+    }
+
+    /// From now on, whether what runs cannot be listed.
+    pub fn unlisted(&self, unlisted: bool) {
+        self.5
+            .unlisted
+            .store(unlisted, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn listed(&self) -> Result<(), String> {
+        if self.5.unlisted.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("simulated list failure".into());
+        }
+        Ok(())
     }
 
     /// How many starts and stops wait for a permit now.
@@ -219,6 +236,7 @@ impl Runtime for FakeRuntime {
 
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
         self.5.wait(&self.5.starts).await;
+        self.listed()?;
         if inst.metadata.name.as_str().starts_with("fail-") {
             return Err("simulated start failure".into());
         }
@@ -271,6 +289,7 @@ impl Runtime for FakeRuntime {
             .entry(uid)
             .or_default() += 1;
         self.5.wait(&self.5.stops).await;
+        self.listed()?;
         if self
             .3
             .lock()
@@ -343,12 +362,19 @@ impl Runtime for FakeRuntime {
         self.5
             .looks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.listed().is_err() {
+            return Vec::new();
+        }
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .copied()
             .collect()
+    }
+
+    fn unsettled(&self) -> bool {
+        self.listed().is_err()
     }
 }
 
@@ -362,8 +388,8 @@ pub const COMPUTE_BEING_REMOVED: &str = "not started: this node's compute role i
 /// Why an instance is not started whose interfaces would have the name of another's on this node
 /// (their uids end alike, [`crate::net::same_ports`]). Its owner reads it: it names no other.
 pub const INTERFACES_TAKEN: &str = "not started: another instance on this node has the same \
-    network interface name, made from the end of an instance's uid, and keeps it; delete this \
-    instance and create it again to give it another uid";
+    network interface name, made from the end of an instance's uid, and keeps it; this one starts \
+    by itself once the other is gone; to have it run sooner, ask the platform's operator";
 
 /// The runtime of a node by its roles ([`crate::roles`]): `None` on a node that constructs no guest
 /// path (no `compute` and no instance of its own). It runs nothing, lists nothing, stops nothing,
