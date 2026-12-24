@@ -1,6 +1,7 @@
 //! The routes of an organization's service accounts and their keys ([`crate::service_accounts`]).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use torngat_api::iam::{
@@ -977,6 +978,106 @@ async fn a_deleted_account_s_role_binding_says_that_it_is_gone() {
         .await;
     assert_eq!(status().await, json!({}), "unreadable");
     e.done("DELETE", &one, json!({})).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// The policy of a project, its organization's part too, and a list of one role say of an account's
+/// role binding what reading that one does: that it applies, and that its account is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_and_a_list_of_a_role_know_the_accounts() {
+    let e = Env::new().await;
+    e.new_account("app").await;
+    let below = e.done("POST", WEB, acme_s("viewer", "app")).await;
+    let above = e.done("POST", ACME, acme_s("editor", "app")).await;
+    let filtered = async |uri: &str, role: &str| {
+        let uri = format!("{uri}?role={role}");
+        e.done("GET", &uri, json!({})).await["items"].clone()
+    };
+    for (deleted, status) in [
+        (false, json!({"applies": true})),
+        (true, json!({"applies": false, "reason": "account_gone"})),
+    ] {
+        if deleted {
+            e.done("DELETE", &format!("{ALL}/app"), json!({})).await;
+        }
+        let now = |made: &Value| {
+            let mut now = made.clone();
+            now["status"] = status.clone();
+            now
+        };
+        let (below, above) = (now(&below), now(&above));
+        let policy = e
+            .done("GET", "/v1/orgs/acme/projects/web/policy", json!({}))
+            .await;
+        assert_eq!(policy["bindings"], json!([below, above]));
+        let policy = e.done("GET", "/v1/orgs/acme/policy", json!({})).await;
+        assert_eq!(policy["bindings"], json!([above]));
+        assert_eq!(filtered(WEB, "viewer").await, json!([below]));
+        assert_eq!(filtered(WEB, "editor").await, json!([]));
+        assert_eq!(filtered(ACME, "editor").await, json!([above]));
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// Reads the store as it is, and notes by when each read of accounts alone must be over. With
+/// `stalls`, only the first of those is answered.
+struct AccountReads {
+    store: Store,
+    by: Mutex<Vec<Instant>>,
+    stalls: AtomicBool,
+}
+
+impl ReadIndexed for AccountReads {
+    fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
+        Box::pin(async { Err("not asked".into()) })
+    }
+
+    fn read_set(&self, set: ReadSet, by: Instant) -> Answer<'_, SetRead> {
+        let of_an_account = |k: &Key| k.as_str().contains("/serviceaccounts/");
+        let mut nth = 0;
+        if set.prefixes().is_empty() && set.keys().iter().any(of_an_account) {
+            let mut all = self.by.lock().unwrap();
+            all.push(by);
+            nth = all.len();
+        }
+        let stalls = nth > 1 && self.stalls.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if stalls {
+                std::future::pending::<()>().await;
+            }
+            Ok(self.store.read_set(&set).await?)
+        })
+    }
+}
+
+/// However many accounts a list or a policy names, all the reads of them must be over by one time:
+/// one that is not answered ends the request, which gives its turn back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_the_accounts_of_an_answer_are_read_by_one_time() {
+    let mut e = Env::new().await;
+    for n in 0..=MAX_SET_KEYS {
+        let name = format!("a{n}");
+        e.new_account(&name).await;
+        e.done("POST", WEB, acme_s("viewer", &name)).await;
+    }
+    let reads = Arc::new(AccountReads {
+        store: e.store.clone(),
+        by: Mutex::default(),
+        stalls: AtomicBool::new(false),
+    });
+    e.st.seam = e.st.seam.clone().with_read_index(reads.clone());
+    for uri in [WEB, "/v1/orgs/acme/projects/web/policy"] {
+        reads.stalls.store(false, Ordering::SeqCst);
+        e.done("GET", uri, json!({})).await;
+        let by = std::mem::take(&mut *reads.by.lock().unwrap());
+        assert_eq!(by.len(), 2, "{uri}");
+        assert_eq!(by[0], by[1], "{uri}");
+        reads.stalls.store(true, Ordering::SeqCst);
+        let (status, v) = e.by_key("GET", uri, json!({})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {v}");
+        assert_eq!(e.st.loads.given.available_permits(), GIVEN, "{uri}");
+        reads.by.lock().unwrap().clear();
+    }
     e.store.shutdown().await.unwrap();
 }
 
