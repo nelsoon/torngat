@@ -713,7 +713,7 @@ async fn no_tenant_route_shows_an_operator_field() {
         let mut elsewhere = names.clone();
         let nil = Uuid::nil().to_string();
         elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
-        let nowhere = uri(route.path, &elsewhere);
+        let nowhere = uri(route.path, &elsewhere) + method;
         is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
 
         // What it answers, page by page.

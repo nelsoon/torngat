@@ -59,6 +59,11 @@ the object again.
 No field of an answer says on which node of the platform an instance, a volume or an image is: only the operator can
 read that. The text of a `status.message` or of an operation's error can still name a part of the platform.
 
+## Signing in
+
+Your own account at your organization's identity provider will be a way in beside the key; it is not yet. See
+[Signing in](sign-in.md) for the sessions the command-line client keeps.
+
 ## What the platform offers
 
 The images, volume types and provider networks that your operator made for every project are in the catalog. Read it in your
