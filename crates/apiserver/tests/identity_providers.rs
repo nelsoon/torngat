@@ -776,8 +776,8 @@ async fn a_stop_is_never_held_back() {
 }
 
 /// A change made between a stop's reading and its write does not refuse it, and is kept; an enable
-/// in the same place is refused. Nor does somebody who changes the provider again just before each
-/// later look at the organization: a new try takes both as they are then.
+/// in the same place is refused. Nor does somebody who changes the provider again while the request
+/// is decided again: a new try takes both as they are then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_during_a_stop_does_not_refuse_it() {
     let e = Env::with_corp().await;
@@ -786,18 +786,30 @@ async fn a_change_during_a_stop_does_not_refuse_it() {
         e.ok("PATCH", CORP, Some(body)).await
     };
     let organization = Key::new("tenancy", ["state", "organizations", "acme"]).unwrap();
+    let keys = torngat_apiserver::admin_keys::admin_keys_key().unwrap();
+    // What a change of the provider writes. Not by a request: its check would wait for the read of
+    // the keys that is held.
+    let change = async |n: u32| {
+        e.edit(RECORD, |v| {
+            v["metadata"]["labels"] = json!({"n": n.to_string()})
+        })
+        .await;
+        let state = e.store.get(&organization).await.unwrap().unwrap().value;
+        let again = e.store.put(organization.clone(), state, Precondition::None);
+        again.await.unwrap();
+    };
 
-    // Once, after its reading; then again whenever it looks at the organization.
+    // Once, after its reading; then at each read of the keys, with which a new decision begins.
     let made = std::sync::atomic::AtomicU32::new(0);
     let changes = async {
         let (read, go) = e.store.pause_after_next_get(iam(RECORD));
         read.await.unwrap();
         let mut held = go;
         loop {
-            label(1 + made.fetch_add(1, std::sync::atomic::Ordering::SeqCst)).await;
-            let (looks, go) = e.store.pause_next_get(organization.clone());
+            change(1 + made.fetch_add(1, std::sync::atomic::Ordering::SeqCst)).await;
+            let (decides, go) = e.store.pause_next_get(keys.clone());
             drop(std::mem::replace(&mut held, go));
-            looks.await.unwrap();
+            decides.await.unwrap();
         }
     };
     let (code, _, stopped) = tokio::select! {
@@ -808,7 +820,7 @@ async fn a_change_during_a_stop_does_not_refuse_it() {
     assert_eq!(code, 200, "{stopped}");
     assert_eq!(stopped["spec"]["disabled"], json!(true));
     let made = made.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(made >= 1);
+    assert!(made >= 2, "{made}");
     assert_eq!(stopped["metadata"]["labels"]["n"], json!(made.to_string()));
     assert_eq!(
         e.ok("GET", CORP, None).await["metadata"],
