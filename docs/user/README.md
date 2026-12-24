@@ -98,8 +98,9 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
   `running`, `stopping`, `stopped`, `failed` or `deleting` (see [Deleting an instance](#deleting-an-instance)).
 - While its `power_state` is `running`, an instance whose virtual machine ends (its guest shuts itself down, or it
   crashes) is started again, within about 10 seconds: `status.phase` is `starting` and `status.message` says that its
-  process ended, until it has run for a moment. One that ends again and again is started at most once every 10 seconds.
-  To keep it off, set `power_state` to `stopped`.
+  process ended, until it has run for a while. One that ends again and again is started at most once every 10
+  seconds, less often while it keeps ending (up to 5 minutes apart), and is `starting` for as long. To keep it off,
+  set `power_state` to `stopped`.
 - Organization, project and instance names: lowercase letters, digits and `-`, starting with a letter, at
   most 63 characters.
 - `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused (`409`): someone

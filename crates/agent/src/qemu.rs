@@ -55,6 +55,7 @@ use torngat_api::network::{MAX_INTERFACES, mac_of};
 use torngat_api::storage::Throttle;
 use uuid::Uuid;
 
+use crate::backoff;
 use crate::qmp::Qmp;
 use crate::runtime::{Disk, Runtime};
 
@@ -77,9 +78,6 @@ const IO_WORKERS: u64 = 32;
 const QMP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on a QMP session with a running QEMU (several commands).
 const QMP_SESSION: Duration = Duration::from_secs(10);
-/// First wait before asking a QEMU that failed again, doubled up to [`MAX_RETRY_WAIT`].
-const RETRY_WAIT: Duration = Duration::from_secs(10);
-const MAX_RETRY_WAIT: Duration = Duration::from_secs(300);
 /// Time allowed for QEMU to come up and answer on QMP.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// Time systemd gives QEMU after SIGTERM before it kills it.
@@ -1077,10 +1075,9 @@ impl QemuRuntime {
         let mut m = self.failing_map();
         let now = Instant::now();
         // Doubled while it keeps failing; from the start again after a long quiet time.
-        let wait = match m.get(&uid) {
-            Some((until, w, _)) if now < *until + MAX_RETRY_WAIT => (*w * 2).min(MAX_RETRY_WAIT),
-            _ => RETRY_WAIT,
-        };
+        let last = m.get(&uid);
+        let recent = last.filter(|(until, ..)| now < *until + backoff::FAILED_MAX);
+        let wait = backoff::after_failure(recent.map(|(_, w, _)| *w));
         m.insert(uid, (now + wait, wait, e.clone()));
         e
     }

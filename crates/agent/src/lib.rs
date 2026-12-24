@@ -1303,14 +1303,34 @@ type Runs = BTreeMap<Uuid, Run>;
 pub struct Run {
     /// When this session started it, or found it running.
     since: tokio::time::Instant,
+    /// How long after `since` it is not started again if it ends. Doubled at each end that is
+    /// soon after a start ([`backoff::after_failure`]).
+    hold: Duration,
     /// It was started because its process had ended.
     again: bool,
 }
 
 impl Run {
-    /// Less than [`STORAGE_RETRY`] ago: one that ends now is not started again yet.
-    fn young(&self) -> bool {
-        self.since.elapsed() < STORAGE_RETRY
+    fn new() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            hold: backoff::after_failure(None),
+            again: false,
+        }
+    }
+
+    fn held(&self) -> bool {
+        self.since.elapsed() < self.hold
+    }
+
+    /// Its next run, which starts now because this one ended.
+    fn next(&self) -> Self {
+        let soon = self.since.elapsed() < self.hold + backoff::FAILED_MAX;
+        Self {
+            hold: backoff::after_failure(soon.then_some(self.hold)),
+            again: true,
+            ..Self::new()
+        }
     }
 }
 
@@ -3286,9 +3306,9 @@ async fn stop_frozen<R: Runtime>(
 /// say what runs and two assigned ones have the same names.
 ///
 /// `runs` is left with those that run and are to run. One of them that no longer runs at the next
-/// pass is started again, at most once per [`STORAGE_RETRY`], and reported `starting` with
-/// [`crate::runtime::PROCESS_ENDED`] until it has run that long: one that ends again and again
-/// costs no report each time.
+/// pass is started again, after a hold from its last start that doubles while it keeps ending
+/// ([`Run`]), and reported `starting` with [`crate::runtime::PROCESS_ENDED`] until it has run for
+/// the next hold: one that ends again and again costs no report each time.
 ///
 /// A report is sent only as `holdback` allows ([`budget`]); one the controller refuses for its
 /// write budget is sent again, at its latest state, by a later pass. Starts and stops never wait
@@ -3389,11 +3409,8 @@ pub async fn reconcile<'s, R: Runtime>(
                         ("running", format!("cannot update its disks: {e}"))
                     }
                     Ok(()) => {
-                        let run = runs.entry(uid).or_insert_with(|| Run {
-                            since: tokio::time::Instant::now(),
-                            again: false,
-                        });
-                        run.again &= run.young();
+                        let run = runs.entry(uid).or_insert_with(Run::new);
+                        run.again &= run.held();
                         waiting |= d.waiting.is_some() || run.again;
                         match d.waiting {
                             None if run.again => ended(),
@@ -3418,7 +3435,7 @@ pub async fn reconcile<'s, R: Runtime>(
                 waiting = true;
                 ("failed", crate::runtime::INTERFACES_TAKEN.to_owned())
             }
-            PowerState::Running if let Some(run) = before.filter(Run::young) => {
+            PowerState::Running if let Some(run) = before.filter(Run::held) => {
                 runs.insert(uid, run);
                 waiting = true;
                 ended()
@@ -3441,10 +3458,8 @@ pub async fn reconcile<'s, R: Runtime>(
                                 up.insert(uid);
                                 let again = before.is_some();
                                 // Known already when the list failed: it may have run all along.
-                                runs.entry(uid).or_insert_with(|| Run {
-                                    since: tokio::time::Instant::now(),
-                                    again,
-                                });
+                                runs.entry(uid)
+                                    .or_insert_with(|| before.map_or_else(Run::new, |r| r.next()));
                                 waiting |= again;
                                 match again {
                                     true => ended(),
@@ -3606,6 +3621,26 @@ pub(crate) fn read_trimmed(path: &std::path::Path) -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// The hold of an instance that keeps ending soon after its start doubles from 10 seconds to 5
+    /// minutes, and begins again at 10 seconds after a long run.
+    #[tokio::test(start_paused = true)]
+    async fn an_instance_that_keeps_ending_is_held_longer_each_time() {
+        let mut run = Run::new();
+        let mut holds = Vec::new();
+        for _ in 0..7 {
+            holds.push(run.hold.as_secs());
+            tokio::time::advance(run.hold - Duration::from_millis(1)).await;
+            assert!(run.held());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(!run.held());
+            run = run.next();
+            assert!(run.again);
+        }
+        assert_eq!(holds, [10, 20, 40, 80, 160, 300, 300]);
+        tokio::time::advance(run.hold + backoff::FAILED_MAX).await;
+        assert_eq!(run.next().hold.as_secs(), 10);
+    }
 
     /// The connections to the controller (the control endpoint, and the join endpoint when its CA
     /// is looked up) do not wait for acknowledgements before sending small messages.
