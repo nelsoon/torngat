@@ -1598,7 +1598,8 @@ async fn a_member_never_seen_in_the_membership_has_no_evidence_from_being_out() 
 /// own lock of the members seen. With that lock held elsewhere (here by another thread, until the
 /// writes were seen applied, however long the disk takes for them),
 /// and the guard's watch noting a membership meanwhile (its loop on each metrics change, and one
-/// more call), Raft goes on publishing its metrics: writes are made and seen applied. Before,
+/// more call), Raft goes on publishing its metrics: writes are made and seen applied, and Raft
+/// answers at once what needs no disk ([`turns_of_raft`]), before them and after. Before,
 /// the watch borrowed the metrics, then waited for the lock, and Raft's core blocked on its next
 /// publication (a writer-preferring lock) until the lock was let go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1621,16 +1622,35 @@ async fn the_lock_of_the_members_seen_never_holds_raft_back() {
     let w = watch.clone();
     let noting = std::thread::spawn(move || w.see_membership(&w.committed()));
     std::thread::sleep(Duration::from_millis(100));
+    let before = turns_of_raft(&s).await;
     for k in ["seen-1", "seen-2", "seen-3"] {
         let at = put(&[&s], k).await;
         applied(&s, at).await;
     }
+    let after = turns_of_raft(&s).await;
     // Refused when the holder gave up waiting: the lock is let go already.
     let _ = let_go.send(());
     let held_until_written = holder.join().unwrap();
     noting.join().unwrap();
+    for (when, took) in [("before", before), ("after", after)] {
+        assert!(
+            took < Duration::from_secs(2),
+            "Raft held back {when} the writes: {took:?}"
+        );
+    }
     assert!(held_until_written, "Raft held back behind the lock");
     m.stop().await;
+}
+
+/// How long Raft's core takes to answer three questions, one after the other, about what it holds in
+/// memory. It publishes its metrics between two of them, so one that is held back there answers the
+/// second late; no disk is waited for.
+async fn turns_of_raft(s: &Store) -> Duration {
+    let since = Instant::now();
+    for _ in 0..3 {
+        s.raft().with_raft_state(|_| ()).await.unwrap();
+    }
+    since.elapsed()
 }
 
 /// The timings keep their constraints (next to [`Timing::DEFAULT`]).

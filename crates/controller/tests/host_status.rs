@@ -422,21 +422,68 @@ async fn writes_in_one_session(e: &Env, cfg: &AgentConfig, kept: &Kept) -> Vec<N
 }
 
 /// `writes`, the first made to `before`, without those that say only that the memory of the machine
-/// the test runs on changed: that of a virtual machine can, every few seconds, and the node then
+/// the test runs on drifted: that of a virtual machine can, every few seconds, and the node then
 /// rightly reports it.
 fn but_for_the_memory(mut before: Node, mut writes: Vec<Node>) -> Vec<Node> {
-    let without = |node: &Node| {
-        let mut status = node.status.clone();
-        for numa in &mut status.inventory.numa_nodes {
-            numa.memory_bytes = 0;
-        }
-        status
-    };
-    writes.retain(|node| {
-        let last = std::mem::replace(&mut before, node.clone());
-        node.status == last.status || without(node) != without(&last)
-    });
+    writes.retain(|node| !only_drifted(&std::mem::replace(&mut before, node.clone()), node));
     writes
+}
+
+/// Whether `node` differs from `last` in the size of its memory and in nothing else, and that by at
+/// most a twentieth on each NUMA node. A drift is what the machine's kernel or its host takes for
+/// itself or gives back, far less than that; more, or a size of 0 on either side, is a wrong size
+/// that was reported, or the correction of one.
+fn only_drifted(last: &Node, node: &Node) -> bool {
+    let (old, new) = (&last.status.inventory, &node.status.inventory);
+    let near = old.numa_nodes.iter().zip(&new.numa_nodes).all(|(a, b)| {
+        let (a, b) = (a.memory_bytes, b.memory_bytes);
+        a == b || (a.min(b) > 0 && a.abs_diff(b) <= a.max(b) / 20)
+    });
+    let mut same = last.status.clone();
+    for (numa, now) in same.inventory.numa_nodes.iter_mut().zip(&new.numa_nodes) {
+        numa.memory_bytes = now.memory_bytes;
+    }
+    near && last.status != node.status && same == node.status
+}
+
+/// What [`but_for_the_memory`] leaves out is a small drift of the memory alone: a size that was 0 or
+/// far off and is put right by a second write is a write that counts, and so is one that changes
+/// nothing.
+#[test]
+fn only_a_small_drift_of_the_memory_is_not_counted() {
+    let node = |memory: u64, version: &str| -> Node {
+        serde_json::from_value(json!({
+            "metadata": {"name": "n1", "uid": uuid::Uuid::from_u128(1), "scope": {"kind": "platform"}},
+            "spec": {"roles": []},
+            "status": {"agent_version": version, "inventory": {
+                "arch": "x86_64",
+                "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": memory}]
+            }},
+        }))
+        .unwrap()
+    };
+    let counted = |a: &Node, b: Node| but_for_the_memory(a.clone(), vec![b]).len();
+    let last = node(1000, "1");
+    for (memory, version, counts) in [
+        (1000, "1", 1),
+        (1050, "1", 0),
+        (950, "1", 0),
+        (1053, "1", 1),
+        (949, "1", 1),
+        (0, "1", 1),
+        (1050, "2", 1),
+    ] {
+        assert_eq!(
+            counted(&last, node(memory, version)),
+            counts,
+            "{memory} {version}"
+        );
+    }
+    assert_eq!(
+        counted(&node(0, "1"), node(1000, "1")),
+        1,
+        "first reported as 0"
+    );
 }
 
 /// A session starts with the host status last reported (a controller restarted, the agent kept

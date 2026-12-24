@@ -532,6 +532,16 @@ async fn a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken
             .await
     ));
     drop(held);
+    // The handle that got `Unavailable` goes on: its next barrier is taken. Its short bound can be
+    // too short again on a busy disk, so it asks until one is.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match hurried.barrier(v2).await {
+            Ok(_) => break,
+            Err(StoreError::Unavailable) if Instant::now() < deadline => {}
+            Err(e) => panic!("the next barrier of the same handle: {e}"),
+        }
+    }
     seam.barrier(v2).await.unwrap();
     seam.transact_in(&lead, v2, put_txn(&placed("a"), b"2"))
         .await
