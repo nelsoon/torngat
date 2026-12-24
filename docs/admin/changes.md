@@ -216,6 +216,11 @@ of its reads, lists, creates and changes:
   **Nobody can sign in with one yet**: the administrator's key is still the only way in.
 - An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
   one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
+- `tokens_not_before`, which signs everybody out, can be set to at most 120 seconds after the controller's time: a later
+  one is refused with `400`, as nobody could sign in until then. A minute ahead covers a provider whose clock is fast.
+  To stop a provider in an emergency, set `disabled: true` on its own first, with the rest of the spec as you read it,
+  and `tokens_not_before` in a second request. If the controller's clock is more than two minutes behind yours, your
+  "now" is refused, and a `disabled: true` in the same request with it.
 
 ## The command-line client can keep a person's sign-in
 

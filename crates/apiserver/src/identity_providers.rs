@@ -239,6 +239,27 @@ fn needs_no_etag(
     )))
 }
 
+/// How far ahead of this server's clock a request may set `tokens_not_before`: twice
+/// `torngat_oidc::LEEWAY`, once for a provider whose clock is ahead and once for ours. To be derived
+/// from it when this crate uses that one (#557 R3-8d2).
+const NOT_BEFORE_AHEAD: Duration = Duration::minutes(2);
+
+/// Refuses to set `tokens_not_before` to a time so far ahead of `now` that nobody could sign in
+/// until then. Not in `validate()`, which a stored record must pass too ([`record`]).
+fn not_ahead(
+    tokens_not_before: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    if tokens_not_before.is_some_and(|at| at - now > NOT_BEFORE_AHEAD) {
+        return Err(invalid(format!(
+            "tokens_not_before must be at most {} seconds later than the server's time: until then \
+             nobody could sign in",
+            NOT_BEFORE_AHEAD.whole_seconds()
+        )));
+    }
+    Ok(())
+}
+
 // ---------- the routes ----------
 
 /// The record of the provider `p`. One that cannot be read, is another one's, has no uid or no next
@@ -348,6 +369,7 @@ pub async fn create_identity_provider(
     let p = ProviderName::parse(&org, &query(q)?.identity_provider_id)?;
     let input = body(b)?;
     usable(&input.spec)?;
+    not_ahead(input.spec.tokens_not_before, now())?;
     let within = authorized.within()?;
     in_own_task(async move { create_in(&st, &by, within, p, input).await }).await
 }
@@ -477,6 +499,10 @@ async fn update_in(
     let check = async |old: IdentityProvider, new: IdentityProviderSpec| {
         old.spec.validate_change(&new)?;
         usable(&new)?;
+        // One that is stored holds back no other change, the emergency stop above all.
+        if new.tokens_not_before != old.spec.tokens_not_before {
+            not_ahead(new.tokens_not_before, now())?;
+        }
         if !has_etag {
             needs_no_etag(&what, &old.spec, &new)?;
         }
@@ -647,6 +673,20 @@ mod tests {
         ] {
             assert_eq!(LastChange::decode(bad.as_bytes()), None, "{bad}");
         }
+    }
+
+    /// Two minutes ahead, and not a moment more; any time that is past, or none.
+    #[test]
+    fn a_sign_out_is_set_two_minutes_ahead_at_most() {
+        let ahead = |by: Duration| not_ahead(Some(at() + by), at());
+        assert!(not_ahead(None, at()).is_ok());
+        assert!(not_ahead(Some(OffsetDateTime::UNIX_EPOCH), at()).is_ok());
+        assert!(ahead(Duration::seconds(120)).is_ok());
+        let over = ahead(Duration::seconds(120) + Duration::NANOSECOND);
+        assert!(
+            matches!(over, Err(ApiError::InvalidArgument(_))),
+            "{over:?}"
+        );
     }
 
     /// A minute from the last change, also by a clock that is behind the one that wrote it; never
