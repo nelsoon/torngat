@@ -65,7 +65,8 @@ An earlier `torngat` with this version does not remove labels with `node set-lab
 ## A create takes only what you can set (breaking)
 
 The create of an object takes its `labels` and its `spec`, and nothing else: any other field, anywhere in the body, is
-now refused (`400`), as a change refuses it, and so is a name sent twice in one object. Before:
+now refused (`400`), as a change refuses it, and so is a name sent twice in one object. (An organization's own role
+has no `spec`: its create names `title`, `description` and `permissions` directly.) Before:
 
 - `metadata`, `status`, `etag` and `uid`, which the platform sets, were ignored: remove them. **To make an object from one
   you read, send its `spec`, and its `metadata.labels` as `labels`.**

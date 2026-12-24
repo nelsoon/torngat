@@ -419,6 +419,10 @@ fn creates() -> Vec<(String, Value)> {
             "/v1/platform/adminKeys",
             json!({"name": "new", "fingerprint": key}),
         ),
+        (
+            "/v1/orgs/acme/roles?role_id=billing",
+            json!({"title": "Billing", "description": "", "permissions": ["compute.instances.list"]}),
+        ),
     ];
     let with_a_spec = kinds().into_iter().filter_map(|k| {
         let (collection, id) = k.create?;
