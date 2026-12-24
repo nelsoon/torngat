@@ -12,6 +12,7 @@ const SMALL: Bounds = Bounds {
     total: 6,
     loopback_reserve: 1,
     platform_reserve: 1,
+    key_reserve: 0,
     per_principal: 2,
 };
 /// [`free`] of [`SMALL`] with nothing taken.
@@ -47,6 +48,7 @@ fn the_bounds_are_pinned() {
             total: 320,
             loopback_reserve: 32,
             platform_reserve: 32,
+            key_reserve: 16,
             per_principal: 128,
         }
     );
@@ -290,6 +292,39 @@ fn two_people_never_share_a_place_count() {
     let uid = Uuid::from_u128(1);
     assert_eq!(said, format!(r#"user:orgs/acme/idp/"x\", k1" ({uid}): 1"#));
     assert!(take(&crate::testing::principal()).is_ok(), "the reserve");
+}
+
+/// A person of the platform runs it: they take a place of its reserve when no other is free, a
+/// person of an organization does not.
+#[test]
+fn a_platform_person_runs_the_platform() {
+    let p = Places::with(SMALL);
+    let take = |who: &Principal| p.take(Listener::Network, who);
+    let customers = (1..).map(|n| crate::testing::person(n, "ann"));
+    let held: Vec<_> = customers.map_while(|who| take(&who).ok()).collect();
+    assert!(held.iter().all(|h| h.part == Part::Shared));
+    let last = take(&crate::testing::operator(1, "ann")).unwrap();
+    assert_eq!(last.part, Part::Platform);
+}
+
+/// However many people of the platform come, the last 16 of its places stay for administrator keys;
+/// a place a person gives back is a person's again.
+#[test]
+fn people_never_take_the_last_places_of_the_platform() {
+    let p = Places::default();
+    let take = |who: &Principal| p.take(Listener::Network, who);
+    let people = (1..).map(|n| crate::testing::operator(n, "ann"));
+    let mut held: Vec<_> = people.map_while(|who| take(&who).ok()).collect();
+    assert_eq!(free(&p), (32, 0, 16, 272));
+    let bob = crate::testing::operator(1, "bob");
+    assert!(matches!(take(&bob), Err(ApiError::ApiBusy)));
+    let keys: Vec<_> = (0..16).map(|_| take(&key(1)).unwrap()).collect();
+    assert!(keys.iter().all(|h| h.part == Part::Platform));
+    assert!(matches!(take(&key(1)), Err(ApiError::ApiBusy)));
+    drop(keys);
+    assert_eq!(held.pop().unwrap().part, Part::Platform);
+    let _bob = take(&bob).unwrap();
+    assert!(matches!(take(&bob), Err(ApiError::ApiBusy)));
 }
 
 /// The refusals kept by name are bounded, whoever is refused; the counts have all.

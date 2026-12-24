@@ -24,7 +24,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use torngat_iam::{Principal, Subject};
+use torngat_iam::{PersonOwner, Principal, Subject};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -38,6 +38,9 @@ pub const MAX_REQUESTS: u32 = 320;
 pub const LOOPBACK_RESERVE: u32 = 32;
 /// Those of [`MAX_REQUESTS`] that only a caller that runs the platform can take.
 pub const PLATFORM_RESERVE: u32 = 32;
+/// Those of [`PLATFORM_RESERVE`] that no person takes, however many sign in: for the administrator
+/// keys.
+pub const KEY_RESERVE: u32 = 16;
 /// Requests of one principal served at once, from the network.
 pub const MAX_PER_PRINCIPAL: u32 = 128;
 /// How often what was held back is logged, at most ([`Places::log_every_minute`]).
@@ -50,6 +53,8 @@ struct Bounds {
     total: u32,
     loopback_reserve: u32,
     platform_reserve: u32,
+    /// Of the platform's reserve.
+    key_reserve: u32,
     per_principal: u32,
 }
 
@@ -59,6 +64,7 @@ impl Default for Bounds {
             total: MAX_REQUESTS,
             loopback_reserve: LOOPBACK_RESERVE,
             platform_reserve: PLATFORM_RESERVE,
+            key_reserve: KEY_RESERVE,
             per_principal: MAX_PER_PRINCIPAL,
         }
     }
@@ -205,14 +211,15 @@ struct Summary {
     most_refused: Vec<(String, Caller, u64)>,
 }
 
-/// Whether `principal` runs the platform, and so may take the places of [`PLATFORM_RESERVE`].
+/// Whether `principal` runs the platform, and so may take the places of [`PLATFORM_RESERVE`] (a
+/// person not the last [`KEY_RESERVE`]).
 fn runs_the_platform(principal: &Principal) -> bool {
     match principal {
         Principal::AdminKey { .. } => true,
         // The platform's own too, until it has any (#558).
         Principal::ServiceAccount { .. } => false,
-        // An organization's, never the platform's.
-        Principal::User(_) => false,
+        // Whatever they are granted: that is read after the place is taken.
+        Principal::User(person) => person.owner == PersonOwner::Platform,
     }
 }
 
@@ -250,7 +257,8 @@ impl Places {
 
     /// [`Places::take`], for a caller that runs the platform or not. In one step under the lock:
     /// the principal's own bound first (from the network only), then the first part with a free
-    /// place, the shared one before the reserve of the platform's callers.
+    /// place, the shared one before the reserve of the platform's callers, whose last places
+    /// ([`KEY_RESERVE`]) no person takes.
     fn take_as(
         &self,
         from: Listener,
@@ -269,10 +277,14 @@ impl Places {
             st.minute.refused.add(bounds, principal);
             return Err(ApiError::PrincipalInFlight);
         }
+        let kept = match principal {
+            Principal::User(_) => bounds.key_reserve,
+            Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => 0,
+        };
         let mut parts = [
             (Part::Loopback, from == Listener::Loopback),
             (Part::Shared, true),
-            (Part::Platform, platform),
+            (Part::Platform, platform && st.platform > kept),
         ]
         .into_iter();
         let Some((part, _)) = parts.find(|(part, may)| *may && *st.free(*part) > 0) else {

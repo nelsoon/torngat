@@ -6,7 +6,7 @@ use torngat_api::iam::{Identity, Node, NotApplied, Origin, Principal, RoleName};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    BindingRecord, Catalogue, Facts, Format, NodeFacts, Outcome, Permission, Person,
+    BindingRecord, Catalogue, Facts, Format, NodeFacts, Outcome, Permission, Person, PersonOwner,
     Principal as Caller, Provider, Scope, StoredBinding, Subject, Undecided, Who, decide,
 };
 use uuid::Uuid;
@@ -43,9 +43,20 @@ pub fn project(o: &str, p: &str) -> Node {
 
 /// `subject` of the provider `provider` of `acme`, whose uid is 1, as who makes a request.
 pub fn person(provider: u128, subject: &str, groups: Groups) -> Caller {
+    person_of(of_org("acme", 1), provider, subject, groups)
+}
+
+pub fn of_org(o: &str, id: u128) -> PersonOwner {
+    PersonOwner::Organization {
+        name: name(o),
+        uid: uid(id),
+    }
+}
+
+/// `subject` of the provider `provider` of `owner`, as who makes a request.
+pub fn person_of(owner: PersonOwner, provider: u128, subject: &str, groups: Groups) -> Caller {
     Caller::User(Person {
-        organization: name("acme"),
-        organization_uid: uid(1),
+        owner,
         provider: name("corp"),
         provider_uid: uid(provider),
         subject: Subject::new(subject).unwrap(),

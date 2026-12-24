@@ -3460,6 +3460,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         1,
         "the platform's scope, in its text",
     ),
+    (
+        "crates/iam/src/person.rs",
+        "platform",
+        1,
+        "whose person it is, in their text",
+    ),
     ("crates/pki/src/lib.rs", "platform", 3, "a keyspace"),
     (
         "crates/pki/src/lib.rs",

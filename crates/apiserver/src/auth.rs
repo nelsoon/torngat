@@ -2361,10 +2361,11 @@ mod tests {
             let table = routes::table();
             let routes = table.routes().iter().map(Some);
             for route in routes.chain([None]) {
-                let ann = crate::testing::person(7, "ann");
-                let told = permitted(&e, ann, route, "/v1/x").await;
-                let refused = matches!(told, Err(ApiError::Unauthenticated));
-                assert!(refused, "{route:?}: {told:?}");
+                for ann in [crate::testing::person, crate::testing::operator] {
+                    let told = permitted(&e, ann(7, "ann"), route, "/v1/x").await;
+                    let refused = matches!(told, Err(ApiError::Unauthenticated));
+                    assert!(refused, "{route:?}: {told:?}");
+                }
             }
             e.store.shutdown().await.unwrap();
         }
@@ -2412,8 +2413,13 @@ mod tests {
                 app.oneshot(req).await.unwrap();
                 answer.lock().unwrap().take().unwrap()
             };
-            let ann = told(crate::testing::person(7, "ann")).await;
-            assert!(matches!(ann, Err(ApiError::Unauthenticated)), "{ann:?}");
+            for ann in [
+                crate::testing::person(7, "ann"),
+                crate::testing::operator(7, "ann"),
+            ] {
+                let ann = told(ann).await;
+                assert!(matches!(ann, Err(ApiError::Unauthenticated)), "{ann:?}");
+            }
             let program = told(crate::testing::service_account(1)).await;
             assert!(matches!(program, Err(ApiError::NotOf(_))), "{program:?}");
             // The handler gets the organization as it was read: there is none.
@@ -2426,7 +2432,8 @@ mod tests {
         /// Who belongs to an organization: its own people, by its uid and through a provider of it
         /// that is there and not disabled. Anyone else gets one refusal, the same for an
         /// organization that is not there and where something stored cannot be read; its own people
-        /// are told to try again then. The administrator's key belongs everywhere.
+        /// are told to try again then. The administrator's key belongs everywhere, and a person of
+        /// the platform to no organization, also when a provider there has the uid of theirs.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn only_who_belongs_to_an_organization_is_signed_in_there() {
             let e = env().await;
@@ -2455,7 +2462,10 @@ mod tests {
                 let Principal::User(mut p) = crate::testing::person(provider, "ann") else {
                     unreachable!()
                 };
-                p.organization_uid = org_uid;
+                p.owner = torngat_iam::PersonOwner::Organization {
+                    name: torngat_api::Name::new("acme").unwrap(),
+                    uid: org_uid,
+                };
                 Principal::User(p)
             };
             let ask = async |principal: Principal, org: &str| {
@@ -2477,6 +2487,7 @@ mod tests {
             };
             let (own, key) = (|| person(state.uid, 7), crate::testing::principal);
             let stranger = || person(uuid::Uuid::from_u128(1), 7);
+            let operator = || crate::testing::operator(7, "ann");
             assert_eq!(e.state.places.denied_so_far(), 0);
             let not_there = ask(own(), "none").await.unwrap_err().to_string();
             // Counted for the line of a minute in the log.
@@ -2498,6 +2509,8 @@ mod tests {
                 "who is let in is not counted"
             );
             is_refused(own(), "other").await;
+            is_refused(operator(), "acme").await;
+            is_refused(operator(), "none").await;
             is_refused(person(state.uid, 8), "acme").await;
             is_refused(stranger(), "acme").await;
             put(provider(true)).await;
@@ -2509,6 +2522,7 @@ mod tests {
                 "{told:?}"
             );
             is_refused(stranger(), "acme").await;
+            is_refused(operator(), "acme").await;
             e.store.shutdown().await.unwrap();
         }
 

@@ -1804,7 +1804,7 @@ mod tests {
                 }
                 // What every platform has: operators ask it too.
                 Access::SignedIn { scope: None } => &[Side::Tenant, Side::Platform],
-                // A person who signed in belongs to an organization, never to the platform.
+                // The path names an organization: a person of the platform belongs to none.
                 Access::SignedIn { scope: Some(_) } => &[Side::Tenant],
                 Access::Needs(needs) => {
                     let want = side(needs.scope);

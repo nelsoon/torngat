@@ -171,23 +171,33 @@ async fn stored(e: &Env, node: &str) -> Node {
     serde_json::from_slice(&v.value).unwrap()
 }
 
-/// Sets `node`'s roles through the API, as `torngat node set-roles` does: read again if a
-/// registration changed the node in between (409).
-async fn set_roles(api: &axum::Router, node: &str, roles: Value) -> (StatusCode, Value) {
+/// Changes `node`'s spec through the API with its etag, as `torngat node` does: read again while
+/// other writes (the node's own reports) move it, which answers 409. Any other answer is the result,
+/// and so is a 409 that lasts.
+async fn change_node(
+    api: &axum::Router,
+    node: &str,
+    change: impl Fn(&mut Value),
+) -> (StatusCode, Value) {
     let uri = format!("/v1/platform/nodes/{node}");
-    let mut last = (StatusCode::CONFLICT, Value::Null);
-    for _ in 0..4 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
         let (s, cur) = call(api, "GET", &uri, None).await;
         assert_eq!(s, StatusCode::OK);
         let mut spec = cur["spec"].clone();
-        spec["roles"] = roles.clone();
+        change(&mut spec);
         let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
-        last = call(api, "PATCH", &uri, Some(body)).await;
-        if last.0 != StatusCode::CONFLICT {
-            break;
+        let answer = call(api, "PATCH", &uri, Some(body)).await;
+        if answer.0 != StatusCode::CONFLICT || Instant::now() >= deadline {
+            return answer;
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    last
+}
+
+/// Sets `node`'s roles through the API.
+async fn set_roles(api: &axum::Router, node: &str, roles: Value) -> (StatusCode, Value) {
+    change_node(api, node, |spec| spec["roles"] = roles.clone()).await
 }
 
 async fn register(c: &mut ControlClient<Channel>, status: Value) -> Result<(), tonic::Status> {
@@ -2079,18 +2089,12 @@ async fn a_node_report_cannot_change_a_placement() {
     let cfg = join_and_run(&e, "n2", FakeRuntime::default()).await;
     let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let uri = "/v1/platform/nodes/n2";
-    // With the etag, read again while the node's own reports move it.
-    for _ in 0..4 {
-        let (_, cur) = call(&api, "GET", uri, None).await;
-        let mut spec = cur["spec"].clone();
+    let (s, v) = change_node(&api, "n2", |spec| {
         spec["placement"] = json!("ineligible");
         spec["role_placement"] = json!({"compute": "ineligible"});
-        let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
-        if call(&api, "PATCH", uri, Some(body)).await.0 != StatusCode::CONFLICT {
-            break;
-        }
-    }
+    })
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let before = stored(&e, "n2").await;
     assert!(
         !before.spec.configured_to_take_instances(),
