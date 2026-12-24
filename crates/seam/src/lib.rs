@@ -253,7 +253,8 @@ pub const SERVING_READS: List = List {
 /// What the serving program may write (the planned list of S2-1; owner's decision Q331 a: no
 /// exception). Nothing under `keys/`, `platform/nodeidentities`, `platform/bootchecks`,
 /// `platform/raft`, nor the administrator keys and the level: those go through the controller
-/// program's operations.
+/// program's operations. Not `iam/platform/bindings` either: a role binding there makes an operator,
+/// and no route writes one yet (#556).
 pub const SERVING_WRITES: List = List {
     allowed: &[
         "compute",
