@@ -176,6 +176,11 @@ pub(crate) async fn delete(
             None => None,
         };
         let (mark, marked) = if state.state == Life::Active {
+            if is_frozen(st, of).await? {
+                // Unless the freeze is of another object, which got the name since.
+                to_delete(st, of, Some(uid)).await?;
+                return Err(frozen(of));
+            }
             let left = what_is_in(st, of).await?;
             if !left.is_empty() {
                 // Unless it is in another object, which got the name since.
@@ -198,7 +203,7 @@ pub(crate) async fn delete(
         let by = by.finishing();
         let left = what_is_in(st, of).await?;
         if !left.is_empty() {
-            if put_back(st, &by, of, (uid, mark), marked).await? {
+            if put_back(st, &by, of, (uid, mark), marked, NOT_EMPTY).await? {
                 return Err(not_empty(of, &left));
             }
             continue;
@@ -214,10 +219,17 @@ pub(crate) async fn delete(
             }
             Err(StoreError::ConditionFailed { .. }) => {
                 let (now, _) = to_delete(st, of, Some(uid)).await?;
-                if now.state == mark {
-                    continue;
+                if now.state != mark {
+                    // Another delete ended it, or found something in it and put it back.
+                    return Err(changed(of));
                 }
-                Err(changed(of))
+                if is_frozen(st, of).await?
+                    && put_back(st, &by, of, (uid, mark), marked, FROZEN).await?
+                {
+                    return Err(frozen(of));
+                }
+                // The freeze that refused the write is lifted since, or a role binding was removed.
+                continue;
             }
             Err(e) => Err(e.into()),
         };
@@ -261,15 +273,17 @@ const NOT_EMPTY: &str = "active again, as it is not empty";
 const FROZEN: &str = "active again, as it is frozen";
 
 /// Makes `of` active again, on the condition that its state key is still at `marked`: it was not
-/// empty after its mark. Done also when another delete put it back or marked it again since; one
-/// that ended it, or that the name has another object, is [`to_delete`]'s error. Not done (`false`)
-/// when it still has this very `mark`, at another revision: a role binding on it was removed.
+/// empty after its mark, or a freeze is on it. Done also when another delete put it back or marked
+/// it again since; one that ended it, or that the name has another object, is [`to_delete`]'s error.
+/// Not done (`false`) when it still has this very `mark`, at another revision: a role binding on it
+/// was removed.
 async fn put_back(
     st: &AppState,
     by: &Authorized,
     of: &Scope,
     (uid, mark): (Uuid, Life),
     marked: u64,
+    why: &'static str,
 ) -> Result<bool, ApiError> {
     let active = vec![state_as(of, uid, Life::Active)?];
     let done = write_at(by, of, Some(marked), None, active).await?;

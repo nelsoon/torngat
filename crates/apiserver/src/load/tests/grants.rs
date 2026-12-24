@@ -484,10 +484,18 @@ async fn a_removed_binding_is_refused_at_once() {
 }
 
 /// While a project is being deleted a role on it can be taken away and none is given. The delete
-/// that is under way then looks again, and ends the project, or puts it back when something is in it.
+/// that is under way then looks again, and ends the project, or puts it back when something is in it
+/// or a freeze is on it (#552).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoke_works_in_a_deleting_project() {
-    for filled in [false, true] {
+    for (meanwhile_put, refused) in [
+        (None, ""),
+        (
+            Some("network/orgs/acme/projects/web/networks/n1"),
+            "is not empty",
+        ),
+        (Some("holds/orgs/acme/projects/web"), "is frozen"),
+    ] {
         let e = Env::new().await;
         let web_uid = uid(&e.store, &web()).await;
         let viewer = e.given(&web(), "viewer", "vera").await;
@@ -503,9 +511,8 @@ async fn a_revoke_works_in_a_deleting_project() {
             let now = e.state(&web()).await;
             assert_eq!(now.value, marked.value);
             assert!(now.revision > marked.revision);
-            if filled {
-                let network = "network/orgs/acme/projects/web/networks/n1";
-                e.put(network, json!({})).await;
+            if let Some(key) = meanwhile_put {
+                e.put(key, json!({})).await;
             }
             drop(go);
         };
@@ -513,9 +520,9 @@ async fn a_revoke_works_in_a_deleting_project() {
         let asked = ("DELETE", uri.as_str(), json!({}));
         let (status, body) = e.call_beside(Roles::default(), asked, meanwhile).await;
         let state = e.store.get(&at(WEB_STATE)).await.unwrap();
-        if filled {
+        if meanwhile_put.is_some() {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-            assert!(body.contains("is not empty"), "{body}");
+            assert!(body.contains(refused), "{body}");
             let state = read_state(&web(), &state.unwrap()).unwrap().state;
             assert_eq!(state, torngat_api::tenancy::State::Active);
         } else {

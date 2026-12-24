@@ -566,7 +566,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         self, admin_keys, backup, host_networks, join_tokens, members, nodes, organizations,
         placement, pools, provider_networks, registrations, removals, settings, volume_types,
     };
-    use crate::{console, identity_providers, images, networks, role_bindings, storage, tenancy};
+    use crate::{
+        catalog, console, identity_providers, images, networks, role_bindings, storage, tenancy,
+    };
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
@@ -1701,9 +1703,10 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
+                || r.path.starts_with("/v1/orgs/{org}/catalog/")
             {
                 // The organization itself, the collection of its projects, its identity providers,
-                // the role bindings on it.
+                // the role bindings on it, the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")

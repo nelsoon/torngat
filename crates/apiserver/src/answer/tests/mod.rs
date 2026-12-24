@@ -494,6 +494,27 @@ fn row(route: &Route) -> Option<Row> {
         return alike(route.verb, single, shown, &whole.providers, new);
     }
 
+    // An item, alone or in a list that says nothing of the other.
+    let item = |shown| {
+        let query = if single { "" } else { "page_size=1" };
+        Row::new(
+            &[samples::CATALOG_META_SHOWN, shown],
+            ask(live(), query, ""),
+        )
+    };
+    match route.path {
+        "/v1/orgs/{org}/catalog/images" | "/v1/orgs/{org}/catalog/images/{image}" => {
+            return Some(item(samples::CATALOG_IMAGE_SHOWN).of(&whole.platform_images));
+        }
+        "/v1/orgs/{org}/catalog/volumeTypes" | "/v1/orgs/{org}/catalog/volumeTypes/{type}" => {
+            return Some(item(samples::CATALOG_VOLUME_TYPE_SHOWN).of(&whole.volume_types));
+        }
+        "/v1/orgs/{org}/catalog/networks" | "/v1/orgs/{org}/catalog/networks/{network}" => {
+            return Some(item(samples::CATALOG_NETWORK_SHOWN).of(&whole.provider_networks));
+        }
+        _ => {}
+    }
+
     if route.path.contains("/roleBindings") {
         let row = |ok| Row::new(&[samples::ROLE_BINDING_SHOWN], ok);
         let give = |id: &str| {
