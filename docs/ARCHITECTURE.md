@@ -127,11 +127,11 @@ node the corrected one. The kinds that are the platform's alone are decoded as t
 
 **One object for a uid** (`used` in `crates/seam/src/record.rs`, `crates/controller/src/one_uid.rs`; #571). Of the
 instances, the volumes or the images that say one uid, the one at a key that the customers' API cannot write is used;
-without exactly one such, none is. The node index keeps the others out of every node's set (two customers' instances hold
-their nodes instead), and the passes over disks, storage, images and addresses do nothing for them, but count them as
-present. A uid that a record names is looked up in the record's own scope, an image's also among the platform's.
-`Volume.Key` and `Volume.DestroyKey` look for the uid among the volumes of the platform and of its own organization
-before they write a first key record under it.
+without exactly one such, none is. The node index keeps the others out of every node's set (two customers' instances
+hold their nodes instead), and the passes over deletes, disks, storage, images and addresses do nothing for them, but
+count them as present. The uid of an instance or an image that a volume names is looked up in the record's own scope,
+an image's also among the platform's. `Volume.Key` and `Volume.DestroyKey` look for the uid among the volumes of the
+platform and of its own organization before they write a first key record under it.
 
 **What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the

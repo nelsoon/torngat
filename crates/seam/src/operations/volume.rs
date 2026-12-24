@@ -59,8 +59,12 @@ pub(super) const TRIES: usize = 8;
 ///
 /// Read after the record of `name`, so that no race is left: a volume's uid is random and made with
 /// its record, so that one can only say the uid of a volume whose record was there to be read, and
-/// this read, linearizable and later, shows it, unless it went meanwhile, which leaves a tombstone:
-/// the caller's write, on the condition that there is no key record, then fails.
+/// this read, linearizable and later, shows it, unless it went meanwhile. One that had a pool leaves
+/// a tombstone: the caller's write, on the condition that there is no key record, then fails. One
+/// without a pool leaves none: it held no data and is gone, so nothing needs a key under its uid.
+///
+/// One read for each 1,000 of those volumes, at each ask without a key record: a node that is refused
+/// asks again.
 ///
 /// Of each record only its uid is read, so one that does not decode as a volume counts too. One whose
 /// uid cannot be read is passed over with a warning: every customer's first key would wait for it.

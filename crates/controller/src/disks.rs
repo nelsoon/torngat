@@ -78,9 +78,11 @@ impl World {
             volumes: Unused::of::<Volume>(volumes.iter().map(|(v, _)| &v.metadata)),
             images: Unused::of::<Image>(images.iter().map(|(i, _)| &i.metadata)),
         };
-        unused.instances.warn("instance");
-        unused.volumes.warn("volume");
-        unused.images.warn("image");
+        // Of the instances the deletes pass tells.
+        unused
+            .volumes
+            .warn("volume", "attached to nothing and sent to no node");
+        unused.images.warn("image", "nothing is filled from them");
         let mut by_scope: BTreeMap<Scope, BTreeMap<Name, Volume>> = BTreeMap::new();
         let mut by_uid = BTreeMap::new();
         for (v, _) in volumes {

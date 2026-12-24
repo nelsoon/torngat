@@ -54,13 +54,15 @@ impl Unused {
         &self.uids
     }
 
-    /// One warning for all of them, if any: never what the records say but their uids.
-    pub(crate) fn warn(&self, kind: &str) {
+    /// One warning for all of them, if any, with what comes of it: never what the records say but their
+    /// uids.
+    pub(crate) fn warn(&self, kind: &str, effect: &str) {
         if !self.keys.is_empty() {
             let keys: Vec<&str> = self.keys.iter().take(NAMED).map(Key::as_str).collect();
             let uids: Vec<&Uuid> = self.uids.iter().take(NAMED).collect();
             tracing::warn!(
                 kind,
+                effect,
                 count = self.keys.len(),
                 ?keys,
                 ?uids,

@@ -22,7 +22,8 @@
 //! volumes held, and nothing else. An instance without a node runs nowhere and is removed at once
 //! (the API does so itself; this pass only for one marked otherwise). The reads are linearizable
 //! and the writes conditional, so only the confirmed leader removes anything, and a new leader
-//! finishes what the last one did not.
+//! finishes what the last one did not. An instance that is not used, as another says its uid (#571),
+//! stays.
 
 use std::collections::BTreeMap;
 
@@ -34,6 +35,7 @@ use torngat_seam::record::Record;
 use torngat_store::{Condition, Key, StoreError};
 
 use crate::node_refs::{NodeUids, node_uids, off};
+use crate::one_uid::Unused;
 use crate::scheduler::{ScheduleError, list_all};
 use crate::{Sched, keys, ops};
 
@@ -74,19 +76,26 @@ async fn finish_deletes_then(
     // record that this later read sees, or that is gone by then. Read the other way, a node
     // removed and joined again after the node read would make an instance placed on its new
     // record look on no node, and its delete confirmed without the node stopping it.
-    let instances = list_all(seam, &keys::all_instances()?).await?;
+    let rows = list_all(seam, &keys::all_instances()?).await?;
     between.await;
     let nodes = node_uids(seam).await?;
-    let mut lets = Lets::new();
-    for (k, v) in instances {
-        // One that does not decode is left: it may be anything.
-        let Ok(inst) = Instance::decode(&k, &v.value) else {
-            continue;
-        };
-        if inst.metadata.delete_time.is_none() {
-            continue;
-        }
-        match finish_one(seam, v.revision, &inst, &nodes, &mut lets).await {
+    // One that does not decode is left: it may be anything.
+    let instances: Vec<(Instance, u64)> = rows
+        .into_iter()
+        .filter_map(|(k, v)| Some((Instance::decode(&k, &v.value).ok()?, v.revision)))
+        .collect();
+    let unused = Unused::of::<Instance>(instances.iter().map(|(i, _)| &i.metadata));
+    // Told here, as this pass goes on when an object does not decode.
+    unused.warn(
+        "instance",
+        "a node with an instance whose uid others say, none of them used, is held: nothing there is \
+         started, stopped or deleted",
+    );
+    for (inst, revision) in instances
+        .iter()
+        .filter(|(i, _)| i.metadata.delete_time.is_some() && !unused.has(&i.metadata))
+    {
+        match finish_one(seam, *revision, inst, &nodes).await {
             Ok(true) => {
                 tracing::info!(instance = %inst.metadata.uid, "deleted instance removed");
                 removed += 1;
@@ -428,6 +437,32 @@ mod tests {
         assert!(store.get(&ikey("c")).await.unwrap().is_none());
         assert!(op_done(&store, op2).await);
         assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
+        store.shutdown().await.unwrap();
+    }
+
+    /// An instance being deleted that says the uid of another (#571) stays, on no node too, and its
+    /// operation is not done; it goes once no other says that uid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_with_another_s_uid_is_not_removed() {
+        let (_dir, store) = store().await;
+        let ctl = ctl(&store);
+        let op = Uuid::now_v7();
+        let marked = deleting("a", None, "pending", 0, op);
+        let mut other: Value = serde_json::from_slice(&instance("b", None, &[])).unwrap();
+        let uid = serde_json::from_slice::<Value>(&marked).unwrap()["metadata"]["uid"].clone();
+        other["metadata"]["uid"] = uid;
+        for (key, v) in [
+            (ikey("a"), marked),
+            (ikey("b"), serde_json::to_vec(&other).unwrap()),
+        ] {
+            store.put(key, v, Precondition::None).await.unwrap();
+        }
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
+        assert!(store.get(&ikey("a")).await.unwrap().is_some());
+        assert!(!op_done(&store, op).await);
+        store.delete(ikey("b"), Precondition::None).await.unwrap();
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
+        assert!(store.get(&ikey("a")).await.unwrap().is_none());
         store.shutdown().await.unwrap();
     }
 
