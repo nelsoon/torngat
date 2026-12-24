@@ -2323,6 +2323,13 @@ const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
     "crates/torngatd/src/standby_api.rs",
 ];
 
+/// The addresses in the API of a service account's keys, whose part `keys` is no directory (owner's
+/// decision Q742 a: these texts and no other).
+const KEYS_OF_AN_ACCOUNT: &[&str] = &[
+    "/v1/orgs/{org}/serviceAccounts/{account}/keys",
+    "/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
+];
+
 /// The words of `t` (code without comments and tests) that name a key, a holder of a key or of the
 /// store, the CA, or the store's or the keys' files: `torngat_keys`, `PlatformKey`, `platform_key`;
 /// the CA's forms (`Ca`, a field or binding `ca` but the module path `torngat_pki::ca::` of the
@@ -2333,9 +2340,9 @@ const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
 /// the module of the key files and its names (`key_files`, `PLATFORM_KEY`, `PKI_DIR`); and, in
 /// each `/`-separated part of a literal, the files and directories `ca.key`, `platform.key`,
 /// `pki`, `keys`, `store`, and any other part that ends in `.key` (said as `.key`) but the serving
-/// program's own server keys, `controller.key`, `api.key` and `platform-api.key` (#571; owner's
-/// decision Q364 c: the key is the serving program's, the controller program signs its CSR;
-/// spec-144-step2 8.2).
+/// program's own server keys, `controller.key` and `api.key` (owner's decision Q364 c: the key is
+/// the serving program's, the controller program signs its CSR; spec-144-step2 8.2). A literal that
+/// is one of [`KEYS_OF_AN_ACCOUNT`], whole, names none.
 fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
     const WORDS: &[&str] = &[
         "torngat_keys",
@@ -2374,6 +2381,7 @@ fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
                     }
                 }
             }
+            Tok::Str(v) if KEYS_OF_AN_ACCOUNT.contains(&v.as_str()) => {}
             Tok::Str(v) => {
                 for part in v.split('/') {
                     if let Some(found) = FILES.iter().find(|k| **k == part) {
@@ -2503,6 +2511,30 @@ fn the_serving_program_names_no_key_and_no_store_file() {
         let seen = names_a_key_or_a_store_file(&lex(&format!("d.join(\"{path}\")")));
         assert_eq!(seen, parts.iter().copied().collect(), "{path}");
     }
+    // The addresses of a service account's keys pass as they are; `keys` in any other text does not.
+    let in_routes = |path: &str| names_a_key_or_a_store_file(&lex(&format!("f(\"{path}\")")));
+    for path in KEYS_OF_AN_ACCOUNT {
+        assert!(in_routes(path).is_empty(), "{path}");
+    }
+    for path in [
+        "keys",
+        "/keys",
+        "/var/lib/torngat/keys",
+        "/v1/orgs/{org}/keys",
+        "/v1/orgs/{org}/serviceAccounts/keys",
+        "/v1/orgs/{org}/serviceAccounts/{account}/keys/",
+        "/v1/orgs/{org}/serviceAccounts/{account}/keys/x",
+        "/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}/x",
+        "/v1/orgs/acme/serviceAccounts/{account}/keys",
+        "/x/v1/orgs/{org}/serviceAccounts/{account}/keys",
+        "v1/orgs/{org}/serviceAccounts/{account}/keys",
+        "/v1/orgs/{org}/projects/{project}/serviceAccounts/{account}/keys",
+        "/v1/orgs/{org}/serviceaccounts/{account}/keys",
+    ] {
+        assert_eq!(in_routes(path), ["keys"].into(), "{path}");
+    }
+    let hidden = in_routes("/v1/orgs/{org}/serviceAccounts/{account}/keys/ca.key");
+    assert_eq!(hidden, ["ca.key", "keys"].into());
     assert!(
         names_a_key_or_a_store_file(&lex(
             "MemberKind::Controller; Role::Controller; CaError; cab; resign(x); my_platform_key; \
