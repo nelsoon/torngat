@@ -141,7 +141,7 @@ async fn a_freeze_is_made_read_and_lifted() {
             (&made["by"], &made["note"]),
             (&json!("admin:test"), &json!("ticket 4711"))
         );
-        assert_eq!(made["not_enforced_yet"], json!(["changes", "deletes"]));
+        assert_eq!(made["not_enforced_yet"], json!([]));
         assert_eq!(made["instances"]["total"], 0);
         let stored = e.store.get(&freeze).await.unwrap().unwrap();
         let hold = Hold::decode(&stored.value).unwrap();
@@ -428,7 +428,7 @@ async fn a_freeze_refuses_the_delete_s_mark() {
     };
     let ((s, v), state) = tokio::join!(e.call("DELETE", &uri, None), freeze);
     let why = v["error"]["message"].as_str().unwrap();
-    assert!(s == 400 && why.contains("is frozen"), "{s} {why}");
+    assert!(s == 403 && why.contains("is frozen"), "{s} {why}");
     assert_eq!(e.store.get(&web_state()).await.unwrap(), state);
     e.store.shutdown().await.unwrap();
 }

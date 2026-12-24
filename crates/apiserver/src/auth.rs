@@ -642,9 +642,9 @@ async fn authenticate(
 #[derive(Debug, Clone, PartialEq)]
 enum On {
     Node(Scope),
-    /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
-    /// is not there, and nothing of it is read. An administrator's key alone is told where it is.
-    Elsewhere(Scope),
+    /// The same, by a method that a freeze does not refuse though it does refuse its permission
+    /// ([`routes::Needs::past_a_freeze`]).
+    PastAFreeze(Scope),
     /// An operation, whose node its path does not say.
     Operation(String),
 }
@@ -684,7 +684,7 @@ impl On {
         use torngat_iam::Scope as InPath;
         match self {
             Self::Operation(id) => InPath::Operation { id },
-            Self::Node(of) | Self::Elsewhere(of) => match of {
+            Self::Node(on) | Self::PastAFreeze(on) => match on {
                 Scope::Platform => InPath::Platform,
                 Scope::Organization { org } => InPath::Organization { org: org.as_str() },
                 Scope::Project { org, project } => InPath::Project {
@@ -720,17 +720,16 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
         Ok(Path(params)) => params,
         Err(e) => return Ok(Asked::Undecoded(e.into_response())),
     };
-    let asked = match access {
-        Access::Needs(needs) => needs.of(&params).map(|(p, scope)| (Some(p), scope)),
-        Access::SignedIn { scope } => scope.and_then(|from| {
-            let param = |name: &str| Some(params.iter().find(|(n, _)| n == name)?.1.as_str());
-            Some((None, from.of(param)?))
-        }),
-        Access::AnyCaller => None,
-    };
-    let (permission, scope) =
-        asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
-    Ok(Asked::For(permission, On::new(scope)?))
+    let (permission, scope) = needs
+        .of(&params)
+        .ok_or_else(|| ApiError::Internal(format!("{}: no scope in its path", needs.permission)))?;
+    Ok(Asked::For(
+        permission,
+        match On::new(scope)? {
+            On::Node(on) if needs.passes_a_freeze(&params) => On::PastAFreeze(on),
+            on => on,
+        },
+    ))
 }
 
 /// Whether the path of `req` is of an organization that the operators' side does not serve (#553):
@@ -912,8 +911,8 @@ async fn decide(
         return Err(ApiError::OnOperatorsSide);
     }
     let checked = caller.checked.as_ref();
-    let read = match on {
-        On::Node(on) => {
+    let mut read = match on {
+        On::Node(on) | On::PastAFreeze(on) => {
             let loads = &state.loads;
             let asked = Some(permission);
             loads
@@ -930,6 +929,8 @@ async fn decide(
     {
         return Ok(None);
     }
+    read.facts.frozen &= !matches!(on, On::PastAFreeze(_));
+    state.loads.log_damaged(&evaluator.damaged(&read.facts));
     let scope = on.scope();
     let unchecked = |e: &dyn std::fmt::Display| {
         tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
@@ -1048,8 +1049,17 @@ async fn decide(
                 nodes: read.nodes,
             }))
         }
-        Ok(Outcome::Deny { held_by, rules }) => Err(denied(would_do(permission, held_by, rules)?)),
-        Err(e) => Err(undecided(e)),
+        Ok(Outcome::Deny { held_by }) => Err(denied(held_by)),
+        Ok(Outcome::Frozen) => {
+            let (of, hold) = read.freeze.ok_or_else(|| {
+                ApiError::Internal("a refusal by a freeze that was not read".into())
+            })?;
+            Err(ApiError::frozen(&of, hold))
+        }
+        Err(e) => {
+            tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
+            Err(ApiError::PermissionUnchecked)
+        }
     }
 }
 

@@ -1,9 +1,11 @@
 //! Decides, from the roles there are and the facts the gate read, whether a caller has a
 //! permission on a node.
 //!
-//! The order never changes: what refuses everyone, the organization's deny rules, the credential's
-//! own ceiling, the built-in rule of the administrator's key, role bindings; whatever none of them
-//! allows is refused. The first and the third are empty in this version.
+//! The order never changes: deny rules, the credential's own ceiling, the built-in rule of the
+//! administrator's key, role bindings; whatever none of them allows is refused. The first two
+//! steps are empty in this version. Last, the operator's freeze refuses what they allowed, to every
+//! caller ([`Outcome::Frozen`]): it is asked after them because only someone whom it alone refuses is
+//! told of it. Anyone else gets the refusal they would get without it.
 //!
 //! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
 //! never an allow and never left out: what was left out could be what refuses. One kind alone is
@@ -29,10 +31,7 @@ use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
 use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
-use crate::{
-    Account, BindingRecord, Catalogue, DenyRule, Formula, MAX_FORMULAS_ASKED, Permission,
-    PersonOwner, Principal, Scope, StoredBinding, StoredDenyRule, Tags,
-};
+use crate::{Account, Catalogue, Permission, Principal, Scope, UnderFreeze};
 
 /// Who asks, as a decision sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,16 +90,8 @@ pub struct Facts {
     pub chain: Vec<NodeFacts>,
     /// The identity providers of the first node of the chain, the organization or the platform.
     pub providers: Vec<Provider>,
-    /// Every deny rule stored for that organization, those on its projects and one that does not
-    /// decode too. `None`: they were not read, which is not that there are none: nobody they could
-    /// be about is allowed anything.
-    pub rules: Option<Vec<StoredDenyRule>>,
-    /// The time the decision is made at. `None`: none was given, and what needs it must be an error,
-    /// never an allow. Nothing here needs it yet (#559): a formula does, and is answered elsewhere.
-    pub now: Option<OffsetDateTime>,
-    /// Whether each of the formulas that [`formulas_asked`] names is true, for the node asked about,
-    /// with its tags and at `now`. One that is not here has no answer, which is not that it is false.
-    pub answers: BTreeMap<Formula, bool>,
+    /// Whether the operator froze a node of the chain, by a record that can be read or not.
+    pub frozen: bool,
 }
 
 /// One node of a chain.
@@ -143,6 +134,9 @@ pub enum Outcome {
         /// refused anyway is not told of them.
         rules: Vec<Name>,
     },
+    /// Refused by a freeze ([`Facts::frozen`]), and by nothing else: the caller may do it again once
+    /// the freeze is lifted.
+    Frozen,
 }
 
 /// What allowed a request. For the server's log, never for an answer: it says where a grant is.
@@ -180,8 +174,8 @@ pub enum Undecided {
     NoAnswer,
 }
 
-/// Whether `who` has `permission` on `scope`. `facts` are not looked at for an administrator's key.
-/// The formulas are asked before, by [`formulas_asked`] alone, which bounds them.
+/// Whether `who` has `permission` on `scope`. Of `facts`, only whether it is frozen is looked at for
+/// an administrator's key.
 pub fn decide(
     catalogue: &Catalogue,
     facts: &Facts,
@@ -340,25 +334,12 @@ pub(crate) fn first_lacking_implied(
 ) -> Result<Option<Permission>, Undecided> {
     let mut permissions = permissions.clone();
     imply(&mut permissions, implies);
-    // Once for all of them: a user can be in many groups.
-    let rules = &rules_about(facts, who, scope);
-    let mut is_open = false;
-    for permission in permissions {
-        let question = Question {
-            catalogue,
-            facts,
-            who,
-            permission,
-            scope,
-            rules,
-            for_giving: true,
-        };
-        match STEPS.decide(&question) {
-            Ok(Outcome::Allow { .. }) => {}
-            Ok(Outcome::Deny { .. }) => return Ok(Some(permission)),
-            // One of the others may be lacking whatever the answer is.
-            Err(Undecided::NoAnswer) => is_open = true,
-            Err(e) => return Err(e),
+    for p in permissions {
+        if !matches!(
+            decide(catalogue, facts, who, p, scope)?,
+            Outcome::Allow { .. }
+        ) {
+            return Ok(Some(p));
         }
     }
     if is_open {
@@ -673,18 +654,15 @@ impl Steps {
         if refused(self.deny)? {
             return Ok(q.deny());
         }
-        let rules = denying(q.rules, q.permission)?;
-        if refused(self.ceiling)? {
-            return Ok(q.deny());
-        }
         let outcome = match q.who {
             Who::Key => Outcome::Allow { by: By::AdminKey },
             Who::User(_) | Who::Account(_) => q.by_binding()?,
         };
-        match outcome {
-            Outcome::Allow { .. } => Ok(q.refused_by(&rules)?.unwrap_or(outcome)),
-            Outcome::Deny { .. } => Ok(outcome),
-        }
+        let stays = !q.facts.frozen || q.permission.under_a_freeze() == UnderFreeze::Stays;
+        Ok(match outcome {
+            Outcome::Allow { .. } if !stays => Outcome::Frozen,
+            outcome => outcome,
+        })
     }
 }
 
@@ -915,9 +893,7 @@ mod tests {
                 uid: provider_uid,
                 disabled: false,
             }],
-            rules: Some(Vec::new()),
-            now: None,
-            answers: BTreeMap::new(),
+            frozen: false,
         };
         let ask = |who| {
             let outcome = Steps { deny, ceiling }.decide(&Question {

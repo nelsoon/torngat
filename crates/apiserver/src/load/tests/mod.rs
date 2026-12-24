@@ -976,7 +976,7 @@ fn the_load_s_worst_case_fits_its_bound() {
         MAX_SCOPES,
     };
     use torngat_api::meta::{MAX_LABEL_KEY_LEN, MAX_LABEL_VALUE_LEN, MAX_LABELS};
-    // A state key and its key. A project's record, its 64 labels at their longest.
+    // A state key and its key. The largest record of a freeze. A project's record, its 64 labels at their longest.
     const STATE: usize = 512;
     const RECORD: usize = 32 << 10;
     let long = "n".repeat(torngat_api::name::MAX_NAME_LEN);
@@ -1045,17 +1045,8 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert!(stored > 2 * (MAX_CA_LEN - 100), "{stored}");
     let provider = format!("iam/orgs/{long}/providers/{long}").len() + stored;
     let providers = MAX_PROVIDERS_PER_ORGANIZATION * provider;
-    // The custom roles of the organization (#559).
-    let role = format!("iam/orgs/{long}/roles/{long}").len() + MAX_ROLE_RECORD_LEN;
-    let roles = MAX_CUSTOM_ROLES_PER_OWNER * role;
-    // Its deny rules (#560).
-    let rule = format!("iam/orgs/{long}/denyrules/{long}").len() + MAX_DENY_RULE_RECORD_LEN;
-    let rules = MAX_DENY_RULES_PER_ORGANIZATION * rule;
-    let tags = MAX_NODE_TAGS_RECORD_LEN;
-    assert_eq!(plan.tags.len(), nodes);
-    // The conditions of its role bindings, beside the rest of each (#559).
-    let of_node = STATE + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
-    let worst = nodes * of_node + RECORD + providers + roles + rules;
+    let freeze = torngat_seam::holds::MAX_HOLD_BYTES + key.len();
+    let worst = nodes * (STATE + freeze + rows * row) + RECORD + providers;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
     // And every formula stored on them can be asked in one decision.
     let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
@@ -1505,10 +1496,7 @@ fn no_decision_is_kept_between_requests() {
     }
 }
 
-mod constraints;
-mod custom;
-mod custom_routes;
-mod grants;
+mod freeze;
 mod proof;
 mod rule_routes;
 mod rules;

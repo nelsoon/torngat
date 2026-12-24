@@ -1,0 +1,206 @@
+//! What the operator's freeze of an organization or a project leaves to its people (#552 R3-12).
+
+use crate::Permission;
+
+/// What becomes of a permission on what is frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnderFreeze {
+    /// It stays: it changes nothing. So everybody there still reads, also why it is frozen, and uses
+    /// the console of what runs.
+    Stays,
+    /// Refused to every caller, the administrator's key included.
+    Refused,
+    /// It is asked on the platform alone, where there is no freeze: what the operator does, the lift
+    /// of a freeze too. On an organization or a project it would be refused.
+    Platform,
+}
+
+impl Permission {
+    /// Every permission is named here, so that a new one does not build until someone has decided
+    /// (`the_freeze_of_a_permission_has_no_catch_all`).
+    pub const fn under_a_freeze(self) -> UnderFreeze {
+        match self {
+            Self::ComputeInstancesList
+            | Self::ComputeInstancesGet
+            | Self::ComputeInstancesOpenConsole
+            | Self::ComputeInstancesReadConsoleOutput
+            | Self::ComputeImagesList
+            | Self::ComputeImagesGet
+            | Self::StorageVolumesList
+            | Self::StorageVolumesGet
+            | Self::NetworkNetworksList
+            | Self::NetworkNetworksGet
+            | Self::OpsOperationsGet
+            | Self::TenancyOrganizationsGet
+            | Self::TenancyProjectsList
+            | Self::TenancyProjectsGet
+            | Self::TenancyFreezesList
+            | Self::IamProvidersList
+            | Self::IamProvidersGet => UnderFreeze::Stays,
+            Self::ComputeInstancesCreate
+            | Self::ComputeInstancesUpdate
+            | Self::ComputeInstancesDelete
+            | Self::ComputeImagesCreate
+            | Self::ComputeImagesUpdate
+            | Self::ComputeImagesDelete
+            | Self::ComputeImagesUpload
+            | Self::StorageVolumesCreate
+            | Self::StorageVolumesUpdate
+            | Self::StorageVolumesDelete
+            | Self::NetworkNetworksCreate
+            | Self::NetworkNetworksUpdate
+            | Self::NetworkNetworksDelete
+            | Self::TenancyOrganizationsUpdate
+            | Self::TenancyProjectsCreate
+            | Self::TenancyProjectsUpdate
+            | Self::TenancyProjectsDelete
+            | Self::IamProvidersCreate
+            | Self::IamProvidersUpdate
+            | Self::IamProvidersDelete => UnderFreeze::Refused,
+            Self::PlatformOrganizationsList
+            | Self::PlatformOrganizationsCreate
+            | Self::PlatformOrganizationsGet
+            | Self::PlatformOrganizationsDelete
+            | Self::PlatformFreezesList
+            | Self::PlatformFreezesCreate
+            | Self::PlatformFreezesGet
+            | Self::PlatformFreezesLift
+            | Self::PlatformNodesList
+            | Self::PlatformNodesGet
+            | Self::PlatformNodesUpdate
+            | Self::PlatformNodesDelete
+            | Self::PlatformNodesMakeController
+            | Self::PlatformNodesCreateRenewalToken
+            | Self::PlatformNodesForceRemoveRole
+            | Self::PlatformNodesWithdrawForce
+            | Self::PlatformMembersList
+            | Self::PlatformMembersRenew
+            | Self::PlatformMembersForget
+            | Self::PlatformRoleRemovalsList
+            | Self::PlatformJoinTokensList
+            | Self::PlatformJoinTokensCreate
+            | Self::PlatformJoinTokensGet
+            | Self::PlatformJoinTokensDelete
+            | Self::PlatformNodeRegistrationsList
+            | Self::PlatformNodeRegistrationsCreate
+            | Self::PlatformNodeRegistrationsGet
+            | Self::PlatformNodeRegistrationsDelete
+            | Self::PlatformAdminKeysList
+            | Self::PlatformAdminKeysCreate
+            | Self::PlatformAdminKeysDelete
+            | Self::PlatformBackupDownload
+            | Self::PlatformTpmSettingsGet
+            | Self::PlatformTpmSettingsUpdate
+            | Self::PlatformLevelSettingsGet
+            | Self::PlatformLevelSettingsUpdate
+            | Self::PlatformBootSettingsGet
+            | Self::PlatformBootSettingsUpdate
+            | Self::PlatformNodeStreamsSettingsGet
+            | Self::PlatformNodeStreamsSettingsUpdate
+            | Self::PlatformNewNodesSettingsGet
+            | Self::PlatformNewNodesSettingsUpdate
+            | Self::PlatformNodeWritesSettingsGet
+            | Self::PlatformNodeWritesSettingsUpdate
+            | Self::PlatformImageSettingsGet
+            | Self::PlatformImageSettingsUpdate
+            | Self::PlatformStoragePoolsList
+            | Self::PlatformStoragePoolsCreate
+            | Self::PlatformStoragePoolsGet
+            | Self::PlatformStoragePoolsUpdate
+            | Self::PlatformStoragePoolsDelete
+            | Self::PlatformVolumeTypesList
+            | Self::PlatformVolumeTypesCreate
+            | Self::PlatformVolumeTypesGet
+            | Self::PlatformVolumeTypesUpdate
+            | Self::PlatformVolumeTypesDelete
+            | Self::PlatformHostNetworksList
+            | Self::PlatformHostNetworksCreate
+            | Self::PlatformHostNetworksGet
+            | Self::PlatformHostNetworksUpdate
+            | Self::PlatformHostNetworksDelete
+            | Self::PlatformProviderNetworksList
+            | Self::PlatformProviderNetworksCreate
+            | Self::PlatformProviderNetworksGet
+            | Self::PlatformProviderNetworksUpdate
+            | Self::PlatformProviderNetworksDelete
+            | Self::PlatformImagesList
+            | Self::PlatformImagesCreate
+            | Self::PlatformImagesGet
+            | Self::PlatformImagesUpdate
+            | Self::PlatformImagesDelete
+            | Self::PlatformImagesUpload
+            | Self::PlatformPlacementList => UnderFreeze::Platform,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// F7: what a freeze does with each permission that a customer can hold, written out. Lines are
+    /// only ever added: one that moves to `Stays` is something that a frozen customer can do from
+    /// then on. A permission on the platform is of no freeze, and no other is.
+    #[test]
+    fn every_permission_is_classed_for_a_freeze() {
+        const KNOWN: &str = "\
+compute.instances.list: Stays
+compute.instances.create: Refused
+compute.instances.get: Stays
+compute.instances.update: Refused
+compute.instances.delete: Refused
+compute.instances.openConsole: Stays
+compute.instances.readConsoleOutput: Stays
+compute.images.list: Stays
+compute.images.create: Refused
+compute.images.get: Stays
+compute.images.update: Refused
+compute.images.delete: Refused
+compute.images.upload: Refused
+storage.volumes.list: Stays
+storage.volumes.create: Refused
+storage.volumes.get: Stays
+storage.volumes.update: Refused
+storage.volumes.delete: Refused
+network.networks.list: Stays
+network.networks.create: Refused
+network.networks.get: Stays
+network.networks.update: Refused
+network.networks.delete: Refused
+ops.operations.get: Stays
+tenancy.organizations.get: Stays
+tenancy.organizations.update: Refused
+tenancy.projects.list: Stays
+tenancy.projects.create: Refused
+tenancy.projects.get: Stays
+tenancy.projects.update: Refused
+tenancy.projects.delete: Refused
+tenancy.freezes.list: Stays
+iam.providers.list: Stays
+iam.providers.create: Refused
+iam.providers.get: Stays
+iam.providers.update: Refused
+iam.providers.delete: Refused
+";
+        let (mut found, mut platform) = (Vec::new(), 0);
+        for p in Permission::ALL {
+            let under = p.under_a_freeze();
+            let on_platform = p.name().starts_with("platform.");
+            assert_eq!(under == UnderFreeze::Platform, on_platform, "{p}");
+            if on_platform {
+                platform += 1;
+            } else {
+                found.push(format!("{p}: {under:?}"));
+            }
+        }
+        assert_eq!(found, KNOWN.lines().collect::<Vec<_>>());
+        assert!(platform > 0);
+    }
+
+    #[test]
+    fn the_freeze_of_a_permission_has_no_catch_all() {
+        let source = include_str!("freeze.rs");
+        let decided = source.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(decided.contains("match self {") && !decided.contains("_ =>"));
+    }
+}

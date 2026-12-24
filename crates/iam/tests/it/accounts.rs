@@ -7,9 +7,9 @@ use torngat_api::iam::{
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Account, Catalogue, Custom, CustomOwner, Give, KEY_ONLY, Outcome, Owner, Permission, Provider,
-    Role, Undecided, User, Who, custom_roles_for, damaged, decide, is_last_administrator, may_give,
-    standing,
+    Account, Catalogue, Custom, CustomOwner, Facts, Give, KEY_ONLY, Outcome, Owner, Permission,
+    Provider, Role, Undecided, UnderFreeze, User, Who, custom_roles_for, damaged, decide,
+    is_last_administrator, may_give, standing,
 };
 use uuid::Uuid;
 
@@ -447,4 +447,49 @@ fn an_account_s_grant_needs_no_provider() {
     let on = &w.facts(&acme).chain[0];
     let why = standing(&Catalogue::predefined(), on, &[], &on.bindings[0]);
     assert_eq!(why, None);
+}
+
+/// F7, F11, F12: a freeze refuses each change to whoever may make it, the administrator's key and a
+/// service account too, and nothing that only reads. Only they are told of it: for anyone else,
+/// and for a caller of another organization, every answer is what it was before.
+#[test]
+fn a_freeze_holds_for_every_caller() {
+    let (acme, dev) = (org("acme"), project("acme", "dev"));
+    let app = account(&dev, 50);
+    let mut w = world();
+    w.grant(100, &acme, "admin", principal(CORP, "ann"));
+    w.grant(101, &acme, "viewer", principal(CORP, "bob"));
+    w.grant(102, &dev, "admin", to(&app));
+    let person = |id: &str, home| {
+        Who::User(User {
+            owner: Owner::Organization(uid(home)),
+            provider_uid: uid(CORP),
+            id: id.to_owned(),
+            groups: Vec::new(),
+        })
+    };
+    // Of `umbrella`, with the identifier that `acme` has as its administrator.
+    let stranger = person("ann", 5);
+    let callers = [Who::Key, ann(), person("bob", 1), who(&app), stranger];
+    let mut told = [0; 5];
+    for (i, caller) in callers.iter().enumerate() {
+        for (p, on) in Permission::ALL.iter().flat_map(|p| [(p, &acme), (p, &dev)]) {
+            let mut facts = w.facts(on);
+            let ask =
+                |facts: &Facts| decide(&Catalogue::predefined(), facts, caller, *p, scope(on));
+            let before = ask(&facts).unwrap();
+            facts.frozen = true;
+            let after = ask(&facts).unwrap();
+            let may = matches!(before, Outcome::Allow { .. });
+            if may && p.under_a_freeze() != UnderFreeze::Stays {
+                assert_eq!(after, Outcome::Frozen, "{caller:?} {p} on {on}");
+                told[i] += 1;
+            } else {
+                assert_eq!(after, before, "{caller:?} {p} on {on}");
+            }
+        }
+    }
+    let [key, admin, viewer, account, stranger] = told;
+    assert!(key > admin && admin > account && account > 5, "{told:?}");
+    assert_eq!((viewer, stranger), (0, 0));
 }

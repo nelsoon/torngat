@@ -14,8 +14,7 @@ mod class;
 mod condition;
 mod custom;
 mod decide;
-mod deny;
-mod grant;
+mod freeze;
 mod permission;
 mod person;
 mod record;
@@ -46,10 +45,7 @@ pub use decide::{
     custom_roles_for, damaged, decide, decide_for_giving, first_lacking, formulas_asked,
     is_last_administrator, may_give, may_give_role, standing, unusable_rules,
 };
-pub use deny::{
-    DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
-};
-pub use grant::{BindingRecord, StoredBinding};
+pub use freeze::UnderFreeze;
 pub use permission::Permission;
 pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use record::Misread;
@@ -429,7 +425,8 @@ mod tests {
         };
         let no_grant = Facts {
             chain: vec![platform],
-            ..Facts::default()
+            providers: Vec::new(),
+            frozen: false,
         };
         let who = roles.who(&account(AccountOwner::Platform {}, 1));
         for p in Permission::ALL {

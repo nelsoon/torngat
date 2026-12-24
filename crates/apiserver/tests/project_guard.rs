@@ -875,7 +875,8 @@ async fn a_freeze_of_an_earlier_project_holds_nothing() {
         put.await.unwrap();
         let before = e.store.export().await.unwrap();
         let (s, why) = e.answer("DELETE", uri).await;
-        assert_eq!(s, 400, "{why}");
+        // The customer's own delete is refused by the gate, as every change (g2).
+        assert_eq!(s, if uri == ORG { 400 } else { 403 }, "{why}");
         assert!(
             why.ends_with("is frozen by the platform's operator"),
             "{why}"
@@ -923,10 +924,16 @@ async fn a_freeze_after_the_mark_puts_the_project_back() {
                 uid,
                 state: deleting,
             };
-            let mark = e.store.put(state, mark.encode().unwrap(), any);
+            let mark = e.store.put(state.clone(), mark.encode().unwrap(), any);
             mark.await.unwrap();
-            freeze.await.unwrap();
-            e.answer("DELETE", &uri).await
+            // Once the gate let the delete in: it refuses one of what is frozen already.
+            let (reached, release) = e.store.pause_next_get(state);
+            let meanwhile = async {
+                reached.await.unwrap();
+                freeze.await.unwrap();
+                release.send(()).unwrap();
+            };
+            tokio::join!(e.answer("DELETE", &uri), meanwhile).0
         } else {
             let (reached, release) = e.store.pause_after_next_put(state);
             let meanwhile = async {
@@ -974,14 +981,18 @@ async fn a_freeze_lifted_during_a_delete_does_not_leave_it_half_done() {
             state: deleting,
         };
         let any = Precondition::None;
-        let mark = e.store.put(state, mark.encode().unwrap(), any);
+        let mark = e.store.put(state.clone(), mark.encode().unwrap(), any);
         mark.await.unwrap();
         let freeze = freeze_of(&uri);
         let put = e.store.put(freeze.clone(), b"no record".to_vec(), any);
-        put.await.unwrap();
+        // Once the gate let the delete in: it refuses one of what is frozen already.
+        let (let_in, go_on) = e.store.pause_next_get(state);
         // The delete goes on after its mark: it asks for the freeze first at its end.
         let (reached, release) = e.store.pause_next_get(freeze.clone());
         let lift = async {
+            let_in.await.unwrap();
+            put.await.unwrap();
+            go_on.send(()).unwrap();
             reached.await.unwrap();
             e.remove(freeze.as_str()).await;
             release.send(()).unwrap();

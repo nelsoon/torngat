@@ -3,7 +3,8 @@
 //! identity providers and custom roles of their organization (or of the platform), and the
 //! organization's deny rules, all in one view of the store ([`torngat_store::ReadSet`]).
 //! For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
-//! platform. With them, what the check of the caller rested on (for the administrator's key the
+//! platform. For everyone the freezes of these nodes (#552), of which only that there is one
+//! decides. With them, what the check of the caller rested on (for the administrator's key the
 //! list of the keys), so that the caller and the facts are of one moment.
 //!
 //! What cannot be read whole refuses: a state key, a project's record or a provider's that this
@@ -33,20 +34,20 @@ use torngat_iam::{
     StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles, unusable_rules,
 };
 use torngat_seam::Seam;
+use torngat_seam::holds::Hold;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
 
-use crate::ApiError;
-use crate::handlers::last_segment;
+use crate::handlers::{last_segment, store_key};
 use crate::identity_providers::whole_record;
-use crate::platform::state;
-use crate::tags::tags_at;
-use crate::tenancy::{path, read_state, record_key, state_key};
+use crate::tenancy::delete::freeze_key;
+use crate::tenancy::{read_state, record_key, state_key};
+use crate::{ApiError, freezes};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
 /// counts until its decision is made, so together they hold at most this many times
 /// [`torngat_store::MAX_SET_BYTES`], as stored.
 pub const SETS: usize = 32;
-/// The same for the administrator's keys, whose reads are three small records at most.
+/// The same for the administrator's keys, whose reads are five small records at most.
 pub const KEY_SETS: usize = 32;
 /// Reads at once of what the routes of role bindings answer and change ([`Loads::given`]).
 const GIVEN: usize = 16;
@@ -123,6 +124,8 @@ pub(crate) struct Loaded {
     earlier_tags: Vec<Scope>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
     pub(crate) checked: Option<Stamp>,
+    /// The first node of the chain that is frozen, with its record if that can be read.
+    pub(crate) freeze: Option<(Scope, Option<Hold>)>,
     /// Given back with the facts: the memory they take is bounded too.
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -353,11 +356,9 @@ struct Plan {
     tags: Vec<Key>,
     /// What the caller was checked against.
     checked: Option<Key>,
-    /// Whether that is one of the providers that are read. It is then not read by itself too: twice,
-    /// the longest record would not fit [`torngat_store::MAX_SET_BYTES`] beside all the rest.
-    checked_is_provider: bool,
-    /// For a user: the role bindings of each node, in their order, then the providers and the custom
-    /// roles of the first, then its deny rules, if they are read ([`Plan::rules`]).
+    /// The key of the freeze of each organization and project, in their order.
+    holds: Vec<(Scope, Key)>,
+    /// For a user: the role bindings of each node, in their order, then the providers of the first.
     prefixes: Vec<Prefix>,
     /// Whether the deny rules of the organization are read.
     rules: bool,
@@ -382,7 +383,7 @@ impl Plan {
             record: None,
             tags: Vec::new(),
             checked: checked.map(|s| s.key.clone()),
-            checked_is_provider: false,
+            holds: Vec::new(),
             prefixes: Vec::new(),
             rules: user && *on != Scope::Platform && asked.is_some_and(Permission::deniable),
         };
@@ -399,10 +400,9 @@ impl Plan {
                 plan.record = user.then(|| record_key(on)).transpose()?;
             }
         }
-        if user && *on != Scope::Platform {
-            let tags = plan.nodes.iter().map(|(of, _)| tags_at(of));
-            plan.tags = tags.collect::<Result<_, _>>()?;
-        }
+        let frozen = plan.nodes.iter().filter(|(of, _)| *of != Scope::Platform);
+        let holds = frozen.map(|(of, _)| Ok::<_, ApiError>((of.clone(), freeze_key(of)?)));
+        plan.holds = holds.collect::<Result<_, _>>()?;
         if user {
             let bindings = plan.nodes.iter().map(|(of, _)| given_on(of, "bindings"));
             let root = plan.nodes.iter().take(1);
@@ -421,8 +421,9 @@ impl Plan {
 
     fn set(&self) -> Result<ReadSet, StoreError> {
         let states = self.nodes.iter().map(|(_, key)| key);
-        let keys = states.chain(&self.record).chain(&self.tags);
-        let keys = keys.chain(self.checked.iter().filter(|_| !self.checked_is_provider));
+        let holds = self.holds.iter().map(|(_, key)| key);
+        let keys = states.chain(&self.record).chain(&self.checked);
+        let keys = keys.chain(holds);
         let keys = keys.cloned().collect();
         ReadSet::new(keys, self.prefixes.clone())
     }
@@ -493,6 +494,11 @@ impl Plan {
             let revision = stored.map(|v| v.revision);
             found.checked = Some(Stamp { key, revision });
         }
+        // A stranger is refused without it.
+        let frozen = self.holds.into_iter().zip(values).filter(|_| !stranger);
+        let mut frozen = frozen.filter_map(|((of, _), v)| Some((of, freezes::read(&v?))));
+        found.freeze = frozen.next();
+        found.facts.frozen = found.freeze.is_some();
         if stranger {
             rows = Vec::new().into_iter();
         }

@@ -236,9 +236,7 @@ impl World {
         Facts {
             chain,
             providers,
-            rules: Some(self.rules.clone()),
-            now: None,
-            answers: Default::default(),
+            frozen: false,
         }
     }
 

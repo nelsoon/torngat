@@ -94,7 +94,7 @@ torngat org constraints set acme --max-vcpus none
 ## When the operator froze it
 
 The platform's operator can **freeze** a project, or your whole organization: the instances in it are stopped, and none
-starts until the operator lifts the freeze. Nothing is deleted. Your settings stay: the instances that should run start
+starts and nothing can be changed until the operator lifts the freeze. Nothing is deleted. Your settings stay: the instances that should run start
 again by themselves then.
 
 - `GET /v1/orgs/{org}/freezes` lists the freezes on your organization and its projects: what is frozen (`project`; without
@@ -102,9 +102,18 @@ again by themselves then.
   `reason` and no `time`; it freezes all the same. The list is asked on the organization: with a role on one project alone
   you see in the `status.message` of its instances that it is frozen, and not why. Ask an administrator of your organization.
 - A frozen instance does not run, and its `status.message` says that the operator froze it. One that was running becomes
-  `stopped`; one made meanwhile waits in `pending`. A start is accepted, and takes effect when the freeze is lifted.
-- A project with a freeze of its own cannot be deleted: the answer is `400 FAILED_PRECONDITION`. A freeze of the whole
-  organization does not stop the delete of its projects yet.
+  `stopped`; one that no node had yet waits in `pending`.
+- Every create, change and delete in what is frozen is refused with `403 PERMISSION_DENIED`, a start of an instance and
+  the parts of an image's upload too. The message says what is frozen and the operator's reason. In `details`, `reason` is
+  `FROZEN`, and `metadata` has the frozen `resource`, the id of the `freeze`, its `level` and the operator's reason as
+  `freeze_reason`; only `resource` when the freeze's record is damaged. Someone who may not make the change anyway gets the
+  usual refusal, which does not speak of the freeze.
+- You can still sign in, read everything, and open the console of an instance. An administrator of a frozen organization can
+  still **disable** an identity provider, for example when its signing key was stolen, but not enable it again before the
+  lift.
+- An instance that was being deleted when the freeze came stays until the lift, then goes by itself. A volume or an image
+  that was being deleted is deleted.
+- An upload that was not finished can go on after the lift: the parts that you sent are kept.
 - Only the operator can lift a freeze. Ask them, and name what is frozen.
 
 ## Delete a project

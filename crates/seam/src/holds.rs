@@ -1,7 +1,8 @@
 //! The operator's freeze of an organization or a project (#552 R3-12): a record of its own,
 //! `holds/orgs/<org>` or `holds/orgs/<org>/projects/<project>`, never a change of what the
 //! customer asked for. While the record is there, no instance under its scope is placed or
-//! started, and its node stops those that run. Here, because the controller and the API server
+//! started, and its node stops those that run; the API refuses the customer's changes, and an
+//! instance being deleted is not removed. Here, because the controller and the API server
 //! both name it; it is no part of the public API (`api/`).
 //!
 //! At-rest format, version 1: JSON
@@ -180,6 +181,15 @@ pub fn key_of(of: &Scope) -> Option<Result<Key, KeyError>> {
         Scope::Project { org, project } => Some(project_key(org, project)),
         _ => None,
     }
+}
+
+/// The keys of the freezes that `of` is under: its organization's, and a project's own.
+pub fn keys_over(of: &Scope) -> Result<Vec<Key>, KeyError> {
+    let org = match of {
+        Scope::Project { org, .. } => Some(org_key(org)),
+        _ => None,
+    };
+    org.into_iter().chain(key_of(of)).collect()
 }
 
 /// Every freeze in force.
