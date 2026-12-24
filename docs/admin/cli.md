@@ -540,8 +540,8 @@ torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
 ```
 
 - A freeze stops the instances of the organization or the project, and none starts until it is lifted. It deletes nothing.
-- With `--deletes allowed`, what is in the organization or project can be deleted while it is frozen, by its people too.
-  A deleted disk is erased for good, with any evidence on it.
+- With `--deletes allowed`, what is in the organization or project can be deleted while it is frozen, by its people too,
+  unless another freeze on it refuses. A deleted disk is erased for good, with any evidence on it.
 - The customer reads the `--reason` of a freeze. It never reads the `--note`, nor the reason of a change or a lift.
 - `freeze org` and `freeze project` ask you to type the name again before they send anything; `--confirm` gives it, and
   is needed without a terminal.

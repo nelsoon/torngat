@@ -739,7 +739,43 @@ async fn a_freeze_is_changed() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze is changed only as often as its lift still has room for its history, and only while what
+/// A freeze whose record has no room for another change, by their number or by the length of their
+/// reasons, is not loosened, and can always be made to refuse deletes again: they are refused from
+/// then on, and it can be lifted. Only its history lacks that change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_can_always_be_made_stricter() {
+    let network = format!("{WEB}/networks/none");
+    // Of the long ones 14 fit, an even number: the freeze allows deletes when it is full.
+    for (reason, most) in [("x".to_owned(), true), ("r".repeat(460), false)] {
+        let e = Env::new().await;
+        let mut body = asked(true);
+        body["deletes"] = json!("allowed");
+        let made = e.ok("POST", FREEZES, Some(body)).await;
+        let one = format!("{FREEZES}/{}", made["uid"].as_str().unwrap());
+        let to = |deletes| Some(json!({"deletes": deletes, "reason": reason}));
+        let mut entries = 0;
+        let full = loop {
+            assert_eq!(e.call("DELETE", &network, None).await.0, 404);
+            let strict = e.ok("PATCH", &one, to("refused")).await;
+            assert_eq!(strict["deletes"], "refused");
+            assert_eq!(e.call("DELETE", &network, None).await.0, 403);
+            if strict["changes"].as_array().unwrap().len() == entries {
+                break strict;
+            }
+            e.ok("PATCH", &one, to("allowed")).await;
+            entries += 2;
+        };
+        assert!(entries > 2 && (entries == holds::MAX_CHANGES) == most);
+        assert_eq!(e.call("PATCH", &one, to("allowed")).await.0, 400);
+        let lift = format!("{one}:lift");
+        let lifted = e.ok("POST", &lift, Some(json!({"reason": reason}))).await;
+        assert_eq!(lifted["changes"], full["changes"]);
+        assert_eq!(e.items(&format!("{FREEZES}?state=lifted")).await, [lifted]);
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// A freeze is loosened only as often as its lift still has room for its history, and only while what
 /// it is on is the object it was made for. It can always be lifted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_freeze_that_cannot_be_changed_is_lifted() {

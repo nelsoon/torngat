@@ -12,8 +12,9 @@
 //! `boot_disk.keep`: `torngat_seam::remove_instance`), as for any instance that is gone, and the
 //! node gets the instance's `Remove` (`crate::node_index`).
 //!
-//! What the operator froze is not removed, though its node stopped it (#552): the delete waits for
-//! the lift. The write is on the condition that no freeze is there.
+//! What the operator froze is not removed, though its node stopped it (#552): the delete waits until
+//! no freeze is over it, or every one there allows deletes. The write is on the condition that they
+//! are as this pass read them.
 //!
 //! What finishes a delete is the instance's own status, which only its node writes
 //! (`ReportInstance`, refused from any other node): a report from before the delete is at an older

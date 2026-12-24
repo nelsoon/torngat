@@ -8318,10 +8318,13 @@ async fn a_change_of_a_freeze_is_logged() {
     assert_eq!(s, StatusCode::OK, "{made}");
     let uid = made["uid"].as_str().unwrap();
     let one = format!("{FREEZES}/{uid}");
-    for deletes in ["allowed", "refused", "allowed"] {
+    let say = async |deletes| {
         let to = json!({"deletes": deletes, "reason": "secret two"});
         let (s, v) = call(&e.app, "PATCH", &one, Some(to), true).await;
         assert_eq!(s, StatusCode::OK, "{v}");
+    };
+    for deletes in ["allowed", "refused", "allowed"] {
+        say(deletes).await;
     }
     let text = logs.text();
     let lines: Vec<_> = text
@@ -8339,6 +8342,17 @@ async fn a_change_of_a_freeze_is_logged() {
             assert!(line.contains(part), "{part}: {line}");
         }
     }
+    // The change that its history has no room for is in the log, which says that it is there alone.
+    for _ in 1..torngat_seam::holds::MAX_CHANGES / 2 {
+        say("refused").await;
+        say("allowed").await;
+    }
+    let lacks = "its history lacks it";
+    assert!(!logs.text().contains(lacks));
+    say("refused").await;
+    let text = logs.text();
+    let line = text.lines().find(|l| l.contains(lacks)).unwrap();
+    assert!(line.contains("orgs/acme") && line.contains(uid), "{line}");
     assert!(!text.contains("secret"), "{text}");
     e.store.shutdown().await.unwrap();
 }

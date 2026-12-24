@@ -25,7 +25,8 @@ pub const ENFORCED: [&str; 3] = [
 pub const ENFORCED_BUT_DELETES: [&str; 3] = [
     ENFORCED[0],
     "changes are refused; an identity provider can still be disabled",
-    "what is in it can be deleted, with its disks; what is frozen itself cannot",
+    "what is in it can be deleted, with its disks, unless another freeze on it refuses; what is \
+     frozen itself cannot",
 ];
 
 /// What a freeze does not refuse yet: the customer can still do it. Nothing now.

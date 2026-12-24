@@ -199,10 +199,13 @@ an organization is frozen, its projects. Everything else stays refused.
   organization's freeze is gone; none of its name can be made before the lift.
 - Where an organization and its project are both frozen, both freezes must allow deletes.
 - `--deletes refused` refuses them again. An instance that was being deleted and is not removed yet then stays until the
-  lift, or until you allow deletes again; what was removed is gone. A disk or an image that was being deleted is deleted.
+  lift, or until you allow deletes again; what was removed is gone. The delete of a disk, an image or a project
+  that had begun goes on, also when you refuse deletes by the freeze of the project's organization.
+- **A deleted instance gives its addresses back, and another customer can get them.** Note them first if the case needs them.
 - A freeze keeps its changes, with who, when and why, in `changes` (`torngat freeze show`). The customer reads whether
-  deletes are allowed, not the reason of the change. A freeze takes 16 changes, fewer with long reasons. After that, lift it
-  and freeze again: the instances start in between.
+  deletes are allowed, not the reason of the change. A freeze takes 16 changes, fewer with long reasons. After that you can
+  still refuse deletes, which is then in the API server's log and not in `changes`, but not allow them again: for that, lift
+  the freeze and freeze again, and the instances start in between.
 - **Allow deletes only once every controller is updated.** One of an earlier version cannot read such a freeze: it still
   freezes, and refuses deletes and changes of the freeze.
 
@@ -234,7 +237,7 @@ an organization is frozen, its projects. Everything else stays refused.
 | `409 ALREADY_EXISTS`, "is frozen already, by the freeze ..." | another freeze is on it, with another reason, note or `deletes`: change or lift that one |
 | `409 ALREADY_EXISTS`, "by a record that cannot be read" | the stored record is damaged. It still freezes. `torngat freeze list` shows it as `unreadable`; lift it by the name of what it is on |
 | `409 ABORTED` to a change | the freeze changed since the `etag` that you sent: read it again |
-| `400 FAILED_PRECONDITION`, "takes no more changes" | lift it and freeze again; the instances start in between |
+| `400 FAILED_PRECONDITION`, "can only be made stricter now" | it has no room for more changes: it can refuse deletes, not allow them. Lift it and freeze again; the instances start in between |
 | `400 FAILED_PRECONDITION`, "made for another object" | the freeze is of an earlier project of the name: lift it |
 | `400 FAILED_PRECONDITION`, "is being deleted" | it cannot be frozen any more |
 | `400 FAILED_PRECONDITION`, "is frozen by the freeze ...: lift it by that id" | `freezes:lift` is only for a record that cannot be read. This one can, and may be a later freeze than you mean: read it, then lift it by its id |

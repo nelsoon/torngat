@@ -590,7 +590,8 @@ async fn a_freeze_that_allows_deletes_lets_only_those_through() {
 }
 
 /// A delete let in while deletes were allowed, then the operator refuses them, then its write: it is
-/// refused and writes nothing, under the freeze of its project or of its organization.
+/// refused and writes nothing, under the freeze of its project or of its organization. So is the
+/// mark of a project's delete, under its organization's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delete_racing_the_end_of_deletes_is_refused() {
     for on in [web(), org()] {
@@ -609,6 +610,23 @@ async fn a_delete_racing_the_end_of_deletes_is_refused() {
             e.store.shutdown().await.unwrap();
         }
     }
+    const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ann").await;
+    let freeze = e.freeze(&org()).await;
+    e.say(&freeze, "allowed").await;
+    let before = e.value(WEB_STATE).await;
+    let uri = format!(
+        "/v1/orgs/acme/projects/web?uid={}",
+        uid(&e.store, &web()).await
+    );
+    let asked = ("DELETE", &*uri.leak(), json!({}), WEB_STATE);
+    let refuse = async || e.say(&freeze, "refused").await;
+    let (status, body) = e.call_then(e.user("ann"), asked, refuse).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("FROZEN"), "{body}");
+    assert_eq!(e.value(WEB_STATE).await, before);
+    e.store.shutdown().await.unwrap();
 }
 
 /// What is frozen itself is never deleted, whatever its freeze allows, so the freeze is never left

@@ -761,8 +761,8 @@ pub const STILL_ALLOWED: &str = "Its people can still read what is in it, and di
 
 /// The same, of a freeze that allows deletes.
 pub const STILL_ALLOWED_WITH_DELETES: &str = "Its people can still read what is in it, disable an \
-    identity provider, and delete what is in it: a deleted disk is erased for good, with any \
-    evidence on it. Every other change is refused.";
+    identity provider, and, unless another freeze on it refuses, delete what is in it: a deleted \
+    disk is erased for good, with any evidence on it. Every other change is refused.";
 
 /// Freezes (`torngat freeze list`).
 pub const FREEZES: Columns = Columns {

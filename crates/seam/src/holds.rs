@@ -2,15 +2,16 @@
 //! `holds/orgs/<org>` or `holds/orgs/<org>/projects/<project>`, never a change of what the
 //! customer asked for. While the record is there, no instance under its scope is placed or
 //! started, and its node stops those that run; the API refuses the customer's changes, and an
-//! instance being deleted is not removed, unless the record allows deletes. Here, because the controller and the API server
-//! both name it; it is no part of the public API (`api/`).
+//! instance being deleted is not removed, unless the record allows deletes. Here, because the
+//! controller and the API server both name it; it is no part of the public API (`api/`).
 //!
 //! At-rest format, version 1: JSON
 //! `{"v":1,"uid":"<uuid>","node_uid":"<uuid>","level":"stopped",
-//! "deletes":"refused|allowed","reason":"<1..500 bytes>","by":"<1..1024 bytes>","time":"<RFC 3339>","changes":[..]}`, no
-//! other field, at most [`MAX_HOLD_BYTES`]. `node_uid` is the id of the organization or project
-//! frozen. `changes` has one entry for each later change ([`Change`]), the first one first; what the
-//! record itself says is what the last one made of it.
+//! "deletes":"refused|allowed","reason":"<1..500 bytes>","by":"<1..1024 bytes>",
+//! "time":"<RFC 3339>","changes":[..]}`, no other field, at most [`MAX_HOLD_BYTES`]. `node_uid` is
+//! the id of the organization or project frozen. `changes` has one entry for each later change
+//! ([`Change`]) that there was room for, the first one first; what the record itself says is what
+//! the last change made of it.
 //!
 //! **What freezes is the record's key, not its content** ([`Frozen`]): a record of another
 //! version, one that does not decode or one over a bound freezes the scope its key names all the
@@ -184,6 +185,11 @@ impl Hold {
             level: self.level,
             deletes: self.deletes,
         }
+    }
+
+    /// Whether it leaves its customer something that it did not when it said `before`.
+    pub fn loosens(&self, before: Terms) -> bool {
+        self.allows_deletes() && before.deletes == Deletes::Refused
     }
 
     /// Whether what is in what it freezes may be deleted.

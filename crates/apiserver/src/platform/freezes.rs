@@ -396,8 +396,9 @@ pub async fn change_freeze(
 }
 
 /// Makes the freeze `uid` on `of` say what is `asked`, with an entry in its history. One that says so
-/// already is answered as it is. It writes the state key again, as the freeze did: a delete that was
-/// let in before deletes are refused does not land after.
+/// already is answered as it is. One without room for the entry is not loosened; it is made stricter
+/// all the same, without the entry, which is then in the log alone. It writes the state key again, as
+/// the freeze did: a delete that was let in before deletes are refused does not land after.
 async fn change(
     st: &AppState,
     by: &Authorized,
@@ -430,11 +431,16 @@ async fn change(
             to: hold.terms(),
         };
         hold.changes.push(serde_json::to_value(entry)?);
-        if !hold.can_still_end() {
+        let recorded = hold.can_still_end();
+        if !recorded && hold.loosens(from) {
             return Err(ApiError::FailedPrecondition(format!(
-                "{what}: its freeze takes no more changes, at most {MAX_CHANGES} and fewer with long \
-                 reasons. To go on, lift it and freeze {what} again: its instances start in between"
+                "{what}: its freeze can only be made stricter now: it has had {MAX_CHANGES} changes, \
+                 or fewer with long reasons. To go on, lift it and freeze {what} again: its \
+                 instances start in between"
             )));
+        }
+        if !recorded {
+            hold.changes.pop();
         }
         let state = state_now(st, &of).await?;
         if resolved(&of, state.map(|(s, _)| s))? != hold.node_uid {
@@ -464,6 +470,10 @@ async fn change(
             continue;
         }
         let at = done?;
+        if !recorded {
+            tracing::error!(object = %what, %uid,
+                "the record of a freeze cannot take its change: its history lacks it");
+        }
         let note = note_of(st, Some(uid)).await.unwrap_or_default();
         return answer(st, of, hold, at, note).await;
     }
