@@ -1268,7 +1268,18 @@ async fn an_instance_with_disks_and_one_without_never_overfill_a_node() {
     put_instance_with_volume(&ctl, "app", "n1").await;
     put_instance(&ctl, "web", instance("web", None, &[])).await;
     let task = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(50)));
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The first may take a while on a busy machine; then 3 s more, in which the other must not
+    // follow. The node is heard all along, so that it is only its room that refuses it.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut placed_at = None;
+    while placed_at.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(3)) {
+        assert!(Instant::now() < deadline, "nothing placed");
+        ctl.live.touch(&caller("n1"));
+        if on(&ctl, "app").await.is_some() || on(&ctl, "web").await.is_some() {
+            placed_at.get_or_insert_with(Instant::now);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     task.abort();
     let _ = task.await;
     let placed = [on(&ctl, "app").await, on(&ctl, "web").await];

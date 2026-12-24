@@ -77,7 +77,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   and says with what (`make_with` in `crates/apiserver/src/storage/type_tests.rs`).
 - A test that something stops at a point waits until that point is reached, with a deadline, and
   only then watches for a fixed time that it goes no further
-  (`the_boot_image_s_install_halts_at_the_stop_asked` in `crates/agent/src/stage/system.rs`): one
+  (`the_boot_image_s_install_halts_at_the_stop_asked` in `crates/agent/src/stage/system.rs`,
+  `an_instance_with_disks_and_one_without_never_overfill_a_node` in the controller): one
   that watched from the start read a file whose sync before the rename had not ended.
 - A window asserted "not before" a bound is measured from the instant the code measures it from
   (an index's last identity read, not the cut that came after it), and a floor of work done is
