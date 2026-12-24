@@ -5,7 +5,7 @@ use torngat_api::Scope;
 use torngat_store::Key;
 
 use super::*;
-use crate::node_index::tests::{freeze, freeze_at, freeze_key, freeze_with, lift, projects};
+use crate::node_index::tests::{freeze, freeze_key, freeze_with, in_project, lift, projects};
 
 fn acme() -> Scope {
     Scope::Organization { org: n("acme") }
@@ -50,8 +50,9 @@ async fn a_freeze_record_that_does_not_decode_freezes_its_scope() {
         freeze_with(&ctl.store, web, b"{\"v\": 7".to_vec()).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
         let other = keys::instance(&projects()[1], &n("b")).unwrap();
+        let b = in_project(&projects()[1], instance("b", None, &[]));
         ctl.store
-            .put(other.clone(), instance("b", None, &[]), Precondition::None)
+            .put(other.clone(), b, Precondition::None)
             .await
             .unwrap();
         assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 1);
@@ -141,7 +142,7 @@ async fn the_view_under_freezes_equals_a_full_read() {
             event(&ctl, &mut r, &mut m).await;
             let name = format!("j{}", r.below(8));
             let key = keys::instance(&projects()[1], &n(&name)).unwrap();
-            let value = any_instance(&mut r, &name, &m);
+            let value = in_project(&projects()[1], any_instance(&mut r, &name, &m));
             let mut rev = ctl.store.put(key, value, Precondition::None).await.unwrap();
             let scope = &scopes[r.below(3) as usize];
             let there = ctl.store.get(&freeze_key(scope)).await.unwrap().is_some();

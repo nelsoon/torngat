@@ -1045,6 +1045,21 @@ pub(crate) fn instance(name: &str, node: Option<&str>, networks: &[&str]) -> Vec
     .unwrap()
 }
 
+/// The instance record `value` as one of the project `scope`: its scope, and a uid of its own there. As
+/// it is when it is no record.
+pub(crate) fn in_project(scope: &Scope, value: Vec<u8>) -> Vec<u8> {
+    let Ok(mut v) = serde_json::from_slice::<Value>(&value) else {
+        return value;
+    };
+    let Some(uid) = v.pointer("/metadata/uid").and_then(Value::as_str) else {
+        return value;
+    };
+    let of = [&scope.segments().join("/"), uid].join("/");
+    v["metadata"]["uid"] = json!(instance_uid(&of));
+    v["metadata"]["scope"] = json!(scope);
+    serde_json::to_vec(&v).unwrap()
+}
+
 pub(crate) fn ikey(name: &str) -> Key {
     keys::instance(&projects()[0], &n(name)).unwrap()
 }
