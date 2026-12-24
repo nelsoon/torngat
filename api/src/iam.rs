@@ -209,6 +209,7 @@ pub enum Node {
 /// The kind of a [`Node`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "GrantNodeKind"))]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Platform,

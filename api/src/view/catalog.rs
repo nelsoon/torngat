@@ -122,7 +122,9 @@ pub struct CatalogVolumeType {
 pub struct CatalogVolumeTypeSpec {
     #[serde(default)]
     pub description: String,
-    /// What each disk of this type may do. Shown whole.
+    /// What each disk of this type may do.
+    ///
+    /// Shown whole.
     #[serde(default, skip_serializing_if = "DiskLimits::is_empty")]
     pub limits: DiskLimits,
 }

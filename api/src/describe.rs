@@ -11,9 +11,24 @@ pub const OPERATOR: &str = "Torngat operator API";
 pub const ADMIN_KEY: &str = "The key of an administrator, proved by the client's certificate in \
     the TLS handshake.";
 
-/// Of the update of a node, whose body the server takes as free JSON before it reads it.
-pub const NODE_UPDATE: &str = "An unknown field in `spec` is refused. An empty `host_version` \
-    clears it.";
+/// Of a call that asks no permission, but only who signed in.
+pub const SIGNED_IN: &str = "Asks no permission: for people who are signed in, and for an \
+    administrator's key.";
+/// Of one that also asks that they belong to the organization in the path.
+pub const BELONGS: &str = "Asks no permission: for people who are signed in to this organization, \
+    whatever their roles, and for an administrator's key.";
+/// Of a call whose handler refuses everyone but an administrator's key.
+pub const KEY_ALONE: &str = "Only an administrator's key can make this change: anyone else is \
+    refused, also with the permission.";
+
+/// Of the body of a change.
+pub const MERGE_PATCH: &str = "A JSON merge patch (RFC 7396): what is sent changes, the rest \
+    stays. An object is merged field by field, a list is replaced whole. `null` clears a field \
+    that can be without a value, and is refused for any other. A field that is not known is \
+    refused. The same body is taken as `application/json` too.";
+/// Of the labels in it.
+pub const LABELS: &str = "Merged by key: `null` takes that label away. `null` in place of them all \
+    takes every label away.";
 
 pub const DONE: &str = "The answer.";
 pub const DATA: &str = "The data, as it is.";

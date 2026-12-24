@@ -287,8 +287,9 @@ impl<'de> Deserialize<'de> for Cidr {
     }
 }
 
-/// Whether an address pool reaches outside the operator's networks. Not inferred from the range:
-/// an edge site's external pool may be private addresses.
+/// Whether an address pool reaches outside the platform's networks.
+///
+/// Not inferred from the range: an edge site's external pool may be private addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
