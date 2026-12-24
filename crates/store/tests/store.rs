@@ -2408,7 +2408,9 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a: its lists hold for a transaction too), those
 /// of the two callers for the API (`crates/seam/src/tests/api_callers.rs`, #571, likewise), those of
 /// the rule on an organization's state key (`crates/seam/src/tests/organization_state.rs`, #571: the
-/// customers' caller puts it again in a transaction, as it is, and in no other way), and
+/// customers' caller puts it again in a transaction, as it is, and in no other way), those of the
+/// rule on what that caller writes of customers' resources
+/// (`crates/seam/src/tests/customers_write.rs`, #571: it holds for a transaction too), and
 /// the provider networks' address allocations (#144 S2-4n): the interface pass
 /// (`crates/controller/src/interfaces.rs`, an address given on the condition that the provider
 /// network and its record are as read) and the API's provider networks
@@ -2439,7 +2441,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 40] = [
+    const ALLOWED: [&str; 33] = [
         "crates/store/src/lib.rs",
         "crates/members/src/proved.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
@@ -2471,6 +2473,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/seam/src/tests/scheduling.rs",
         "crates/seam/src/tests/api_callers.rs",
         "crates/seam/src/tests/organization_state.rs",
+        "crates/seam/src/tests/customers_write.rs",
         "crates/controller/src/interfaces.rs",
         "crates/apiserver/src/platform/provider_networks.rs",
         "crates/seam/src/remove_instance.rs",
@@ -2522,7 +2525,8 @@ fn transact_is_called_only_where_allowed() {
 /// handle's tests (`crates/seam/src/tests.rs`) and the scheduling caller's
 /// (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a), those of the two callers for the API
 /// (`crates/seam/src/tests/api_callers.rs`, #571), those of the rule on an organization's state key
-/// (`crates/seam/src/tests/organization_state.rs`, #571, likewise), the seam's server's tests
+/// (`crates/seam/src/tests/organization_state.rs`, #571, likewise), those of the rule on what the
+/// customers' API writes (`crates/seam/src/tests/customers_write.rs`, #571), the seam's server's tests
 /// (`crates/seam/src/server/tests.rs`, #144 S2-5b: transactions sent over the socket to the
 /// handle) and the scheduler view's tests
 /// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1), the interface pass
@@ -2566,6 +2570,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/tests/scheduling.rs"
             || f == "crates/seam/src/tests/api_callers.rs"
             || f == "crates/seam/src/tests/organization_state.rs"
+            || f == "crates/seam/src/tests/customers_write.rs"
             || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"
             || f == "crates/controller/src/interfaces.rs"
@@ -2694,7 +2699,9 @@ fn barrier_is_called_only_where_allowed() {
 /// since #144 S2-4b; `lib.rs` before), the scheduling caller's handle with its tests
 /// (`crates/seam/src/lib.rs`, `crates/seam/src/tests/scheduling.rs`), and the seam's server and
 /// client with the server's tests (#144 S2-5d-3: the lead spoken over the scheduling caller's
-/// socket, as its two parts). A change that adds a caller adds its file here by name. A use of the
+/// socket, as its two parts), and the uids given to the customers' API
+/// (`crates/seam/src/issued.rs`, #571: those of another lead are forgotten; nothing is written by it).
+/// A change that adds a caller adds its file here by name. A use of the
 /// word, not only a call: the stricter check, as `transact_in`'s (the word is rare in prose).
 #[test]
 fn lead_token_is_called_only_where_allowed() {
@@ -2704,6 +2711,7 @@ fn lead_token_is_called_only_where_allowed() {
         &[
             "crates/store/src/lib.rs",
             "crates/seam/src/lib.rs",
+            "crates/seam/src/issued.rs",
             "crates/seam/src/tests/scheduling.rs",
             "crates/seam/src/server/mod.rs",
             "crates/seam/src/client/mod.rs",
