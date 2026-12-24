@@ -781,10 +781,14 @@ pub async fn list_role_bindings(
     let mut given = Given::read(&st, on, false).await?;
     let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     // In the order of their ids, which is their keys'.
-    let after = |b: &&StoredBinding| q.page_token.as_ref().is_none_or(|t| b.id > *t);
-    let mut left = given.on.bindings.iter().filter(after).peekable();
-    let these: Vec<_> = left.by_ref().take(size).cloned().collect();
-    let next_page_token = left.peek().and(these.last()).map(|b| b.id.clone());
+    let after = |b: &StoredBinding| q.page_token.as_ref().is_none_or(|t| b.id > *t);
+    let (these, next_page_token) = {
+        let all = given.on.bindings.iter();
+        let mut left = all.filter(|b| after(b) && asked(b)).peekable();
+        let these: Vec<_> = left.by_ref().take(size).cloned().collect();
+        let next = left.peek().and(these.last()).map(|b| b.id.clone());
+        (these, next)
+    };
     Ok(Show(ListResponse {
         items: given.show(&st, &these).await?,
         next_page_token,

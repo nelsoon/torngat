@@ -682,7 +682,7 @@ struct Steps {
 const STEPS: Steps = Steps {
     deny: &[],
     // Facts that do not hold together are an error for this too (I12).
-    ceiling: &[|q| Ok(q.is_withheld() && q.root().map(|_| true)?)],
+    ceiling: &[|q| Ok(q.is_withheld() && root(q.facts, q.scope).map(|_| true)?)],
 };
 
 /// What no service account has, whatever its role (owner's decision Q714 a). Whoever adds a key is
