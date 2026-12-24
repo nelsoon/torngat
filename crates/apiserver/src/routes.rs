@@ -578,7 +578,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     };
     use crate::{
         catalog, console, custom_roles, identity_providers, images, networks, role_bindings, roles,
-        storage, tenancy,
+        storage, tags, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -631,6 +631,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
     const CUSTOM_ROLES: &str = "/v1/orgs/{org}/roles";
     const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
+    const TAG_KEYS: &str = "/v1/orgs/{org}/tagKeys";
+    const TAG_KEY: &str = "/v1/orgs/{org}/tagKeys/{key}";
+    const TAG_VALUES: &str = "/v1/orgs/{org}/tagKeys/{key}/values";
+    const TAG_VALUE: &str = "/v1/orgs/{org}/tagKeys/{key}/values/{value}";
     const ORGANIZATION_POLICY: &str = "/v1/orgs/{org}/policy";
     const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
@@ -1426,6 +1430,48 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        TAG_KEYS,
+        Reads,
+        organization(IamTagKeysList),
+        tags::list_tag_keys,
+    )
+    .add(
+        Post,
+        TAG_KEYS,
+        Writes,
+        organization(IamTagKeysCreate),
+        tags::create_tag_key,
+    )
+    .add(
+        Get,
+        TAG_KEY,
+        Reads,
+        organization(IamTagKeysList),
+        tags::get_tag_key,
+    )
+    .add(
+        Delete,
+        TAG_KEY,
+        Writes,
+        organization(IamTagKeysDelete),
+        tags::delete_tag_key,
+    )
+    .add(
+        Post,
+        TAG_VALUES,
+        Writes,
+        organization(IamTagKeysCreate),
+        tags::create_tag_value,
+    )
+    .add(
+        Delete,
+        TAG_VALUE,
+        Writes,
+        organization(IamTagKeysDelete),
+        tags::delete_tag_value,
+    )
+    .add(
+        Get,
         ORGANIZATION_POLICY,
         Reads,
         organization(IamPolicyGet),
@@ -1827,10 +1873,12 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
                 || r.path == "/v1/orgs/{org}/roles"
                 || r.path == "/v1/orgs/{org}/roles/{role}"
+                || r.path.starts_with("/v1/orgs/{org}/tagKeys")
                 || r.path.starts_with("/v1/orgs/{org}/catalog/")
             {
                 // The organization itself, the collection of its projects, its identity providers,
-                // its own roles, the role bindings on it, the catalog as it is read in it.
+                // its own roles and tag keys, the role bindings on it, the catalog as it is read in
+                // it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -1992,6 +2040,10 @@ mod tests {
 /v1/orgs/{org}/roleBindings/{binding}
 /v1/orgs/{org}/roles
 /v1/orgs/{org}/roles/{role}
+/v1/orgs/{org}/tagKeys
+/v1/orgs/{org}/tagKeys/{key}
+/v1/orgs/{org}/tagKeys/{key}/values
+/v1/orgs/{org}/tagKeys/{key}/values/{value}
 /v1/roles
 /v1/roles/{role}
 /v1/version
@@ -2203,6 +2255,12 @@ POST /v1/orgs/{org}/roles iam.roles.create
 GET /v1/orgs/{org}/roles/{role} signed-in
 PATCH /v1/orgs/{org}/roles/{role} iam.roles.update
 DELETE /v1/orgs/{org}/roles/{role} iam.roles.delete
+GET /v1/orgs/{org}/tagKeys iam.tagKeys.list
+POST /v1/orgs/{org}/tagKeys iam.tagKeys.create
+GET /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.list
+DELETE /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.delete
+POST /v1/orgs/{org}/tagKeys/{key}/values iam.tagKeys.create
+DELETE /v1/orgs/{org}/tagKeys/{key}/values/{value} iam.tagKeys.delete
 GET /v1/orgs/{org}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/roleBindings/{binding} iam.roleBindings.get
@@ -2450,6 +2508,12 @@ POST /v1/orgs/{org}/roles: admin
 GET /v1/orgs/{org}/roles/{role}: who belongs
 PATCH /v1/orgs/{org}/roles/{role}: admin
 DELETE /v1/orgs/{org}/roles/{role}: admin
+GET /v1/orgs/{org}/tagKeys: viewer, editor, admin, auditor
+POST /v1/orgs/{org}/tagKeys: admin
+GET /v1/orgs/{org}/tagKeys/{key}: viewer, editor, admin, auditor
+DELETE /v1/orgs/{org}/tagKeys/{key}: admin
+POST /v1/orgs/{org}/tagKeys/{key}/values: admin
+DELETE /v1/orgs/{org}/tagKeys/{key}/values/{value}: admin
 GET /v1/orgs/{org}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/roleBindings: admin
 GET /v1/orgs/{org}/roleBindings/{binding}: admin, auditor

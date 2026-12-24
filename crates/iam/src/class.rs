@@ -11,7 +11,8 @@ pub enum Class {
     /// somebody else in with more than they hold themselves, or change how what comes in is
     /// checked. Who writes an identity provider signs in as any of its users. Who adds a platform
     /// image, or changes where images may come from, gets into the instances that customers start
-    /// from platform images. That nobody gives more than they hold does not catch any of these.
+    /// from platform images. Who defines or removes a tag can lift a rule that reads it. That nobody
+    /// gives more than they hold does not catch any of these.
     PredefinedOnly,
     /// In any role.
     Open,
@@ -31,6 +32,8 @@ impl Permission {
             Self::IamProvidersCreate
             | Self::IamProvidersUpdate
             | Self::IamProvidersDelete
+            | Self::IamTagKeysCreate
+            | Self::IamTagKeysDelete
             | Self::PlatformIdentityProvidersCreate
             | Self::PlatformIdentityProvidersUpdate
             | Self::PlatformIdentityProvidersDelete
@@ -83,6 +86,7 @@ impl Permission {
             | Self::IamRolesCreate
             | Self::IamRolesUpdate
             | Self::IamRolesDelete
+            | Self::IamTagKeysList
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -198,6 +202,9 @@ iam.policy.get: Open
 iam.roles.create: Open
 iam.roles.update: Open
 iam.roles.delete: Open
+iam.tagKeys.list: Open
+iam.tagKeys.create: PredefinedOnly
+iam.tagKeys.delete: PredefinedOnly
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open

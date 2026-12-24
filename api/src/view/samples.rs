@@ -35,6 +35,7 @@ use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
     VolumeStatus, VolumeType, VolumeTypeSpec,
 };
+use crate::tag::{TagKey, TagValue};
 use crate::tenancy::{
     Folder, FolderSpec, FolderStatus, Organization, OrganizationSpec, OrganizationStatus, Project,
     ProjectSpec, ProjectStatus, TenancyPhase,
@@ -247,6 +248,19 @@ pub const POLICY_SHOWN: &[&str] = &[
     "node.kind",
     "node.org",
     "node.project",
+];
+
+/// The fields of a tag key ([`tag_key`]), all shown.
+pub const TAG_KEY_SHOWN: &[&str] = &[
+    "create_time",
+    "description",
+    "etag",
+    "name",
+    "uid",
+    "unreadable",
+    "values[].description",
+    "values[].name",
+    "values[].uid",
 ];
 
 /// The fields of a role ([`role`]), all shown.
@@ -858,6 +872,23 @@ pub fn policy() -> Policy {
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
         bindings: vec![binding],
         inherited_hidden: true,
+    }
+}
+
+/// A tag key with every field, also the one that says it cannot be read.
+pub fn tag_key() -> TagKey {
+    TagKey {
+        name: name("env"),
+        uid: Some(Uuid::from_u128(14)),
+        etag: serde_json::from_str(r#""opaque""#).ok(),
+        description: "where it runs".to_owned(),
+        values: vec![TagValue {
+            name: name("prod"),
+            uid: Uuid::from_u128(15),
+            description: "customers use it".to_owned(),
+        }],
+        create_time: Some(time(1)),
+        unreadable: true,
     }
 }
 

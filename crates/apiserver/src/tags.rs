@@ -1,0 +1,373 @@
+//! The tag keys of an organization and their values (#559): their routes and their writes. No route
+//! attaches one yet, and no decision reads one.
+//!
+//! In the keyspace `iam`, `orgs/<org>/tag-keys/<name>` ([`StoredTagKey`]): a key with its values, in
+//! one record. They are the organization's administrator's: each permission is asked on the
+//! organization. Every write puts the organization's state key again, on the condition that it is
+//! the one that was read before the keys were ([`write_on`]), so that the number of keys is exact.
+//!
+//! A key whose record cannot be read is listed as that; it can be deleted by its name, and is never
+//! changed, as nobody can say which values it has.
+
+use axum::extract::{Extension, Path, State};
+use torngat_api::tag::{
+    CreateTagKeyRequest, MAX_TAG_KEYS_PER_ORGANIZATION, MAX_TAG_VALUES_PER_KEY, NewTagValue,
+    TagError, TagKey, TagValue,
+};
+use torngat_api::view::Empty;
+use torngat_api::{Etag, Name};
+use torngat_iam::{Format, Principal, StoredTagKey, StoredTagValue, TagDamage};
+use torngat_store::{Condition, Key, Operation, Prefix, Versioned};
+use uuid::Uuid;
+
+use crate::answer::Show;
+use crate::auth::Authorized;
+use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
+use crate::handlers::{
+    DEFAULT_PAGE, DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment,
+    name, now, query, store_key,
+};
+use crate::load::NodeRead;
+use crate::revision::{check_etag, etag};
+use crate::role_bindings::{still_there, write_on};
+use crate::tenancy::{Body, changed, log_change, path, resolved};
+use crate::{ApiError, AppState};
+
+impl From<TagError> for ApiError {
+    fn from(e: TagError) -> Self {
+        invalid(e)
+    }
+}
+
+/// A record that would not be read again is not written: what was asked for is out of bounds.
+impl From<TagDamage> for ApiError {
+    fn from(e: TagDamage) -> Self {
+        invalid(e)
+    }
+}
+
+/// A tag key, as a path names it.
+struct Named {
+    org: Name,
+    key: Name,
+}
+
+impl Named {
+    fn parse(org: &str, key: &str) -> Result<Self, ApiError> {
+        Ok(Self {
+            org: name("organization", org)?,
+            key: name("tag key", key)?,
+        })
+    }
+
+    fn path(&self) -> String {
+        format!("orgs/{}/tagKeys/{}", self.org, self.key)
+    }
+
+    // This and the next written out from the keyspace on, for the scan of what a program may touch
+    // (`crates/torngatd/tests/store_sides.rs`).
+    fn stored_at(&self) -> Result<Key, ApiError> {
+        let (org, key) = (self.org.as_str(), self.key.as_str());
+        store_key("iam", &["orgs", org, "tag-keys", key])
+    }
+}
+
+fn keys_of(org: &Name) -> Result<Prefix, ApiError> {
+    Prefix::new("iam", ["orgs", org.as_str(), "tag-keys"])
+        .map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// The key `name` as whoever may list them reads it: not who made it, which can name an
+/// administrator.
+fn shown(st: &AppState, name: Name, v: &Versioned) -> TagKey {
+    let etag = Some(etag(st.cluster, v.revision));
+    let Ok(stored) = StoredTagKey::decode(name.as_str(), &v.value) else {
+        return TagKey {
+            name,
+            uid: None,
+            etag,
+            description: String::new(),
+            values: Vec::new(),
+            create_time: None,
+            unreadable: true,
+        };
+    };
+    let value = |v: StoredTagValue| TagValue {
+        name: v.name,
+        uid: v.uid,
+        description: v.description,
+    };
+    TagKey {
+        name,
+        uid: Some(stored.uid),
+        etag,
+        description: stored.description,
+        values: stored.values.into_iter().map(value).collect(),
+        create_time: Some(stored.create_time),
+        unreadable: false,
+    }
+}
+
+const KIND: &str = "tag key";
+
+// ---------- the routes ----------
+
+pub async fn list_tag_keys(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+    Path(org): Path<String>,
+    q: Params<ListQuery>,
+) -> Result<Show<ListResponse<TagKey>>, ApiError> {
+    let q = query(q)?;
+    let org = name("organization", &org)?;
+    authorized.there()?;
+    let after = q.page_token.map(|token| {
+        let key = name("page_token", &token)?;
+        let org = org.clone();
+        Named { org, key }.stored_at()
+    });
+    let after = after.transpose()?;
+    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let rows = st.seam.list(&keys_of(&org)?, after.as_ref(), size).await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (key, v) in &rows {
+        items.push(shown(&st, name("tag key", last_segment(key))?, v));
+    }
+    let last = items.last().filter(|_| items.len() == size);
+    let next_page_token = last.map(|k| k.name.to_string());
+    Ok(Show(ListResponse {
+        items,
+        next_page_token,
+    }))
+}
+
+pub async fn get_tag_key(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, key)): Path<(String, String)>,
+) -> Result<Show<TagKey>, ApiError> {
+    let named = Named::parse(&org, &key)?;
+    authorized.there()?;
+    let stored = stored(&st, &named).await?;
+    Ok(Show(shown(&st, named.key, &stored)))
+}
+
+async fn stored(st: &AppState, named: &Named) -> Result<Versioned, ApiError> {
+    let found = st.seam.get(&named.stored_at()?).await?;
+    found.ok_or_else(|| ApiError::NotFound(named.path()))
+}
+
+/// A value that a request asks for, with a uid of its own.
+fn new_value(asked: NewTagValue) -> StoredTagValue {
+    StoredTagValue {
+        uid: Uuid::now_v7(),
+        name: asked.name,
+        description: asked.description,
+    }
+}
+
+pub async fn create_tag_key(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    Path(org): Path<String>,
+    b: Body<CreateTagKeyRequest>,
+) -> Result<Show<TagKey>, ApiError> {
+    let asked = body(b)?;
+    asked.validate()?;
+    let named = Named::parse(&org, asked.name.as_str())?;
+    let on = authorized.node()?.clone();
+    let within = authorized.within()?;
+    in_own_task(async move { create_in(&st, &by, &within.by, &on, named, asked).await }).await
+}
+
+/// The rest of [`create_tag_key`].
+async fn create_in(
+    st: &AppState,
+    by: &Principal,
+    authorized: &Authorized,
+    on: &NodeRead,
+    named: Named,
+    asked: CreateTagKeyRequest,
+) -> Result<Show<TagKey>, ApiError> {
+    let new = StoredTagKey {
+        v: Format,
+        uid: Uuid::now_v7(),
+        name: asked.name,
+        description: asked.description,
+        values: asked.values.into_iter().map(new_value).collect(),
+        create_time: now(),
+        created_by: by.author(),
+    };
+    let (key, value) = (named.stored_at()?, new.encode()?);
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let at = still_there(st, on).await?;
+        resolved(&on.of, Some(at.0))?;
+        // Each that is stored counts, and has its name, whether it can be read or not.
+        let most = MAX_TAG_KEYS_PER_ORGANIZATION;
+        let rows = st.seam.list(&keys_of(&named.org)?, None, most + 1).await?;
+        if rows.iter().any(|(k, _)| *k == key) {
+            return Err(ApiError::AlreadyExists(named.path()));
+        }
+        if rows.len() >= most {
+            return Err(ApiError::FailedPrecondition(format!(
+                "{} has {most} tag keys, the most there can be: delete one",
+                path(&on.of)
+            )));
+        }
+        let was = vec![Condition::Absent { key: key.clone() }];
+        let put = Operation::Put {
+            key: key.clone(),
+            value: value.clone(),
+        };
+        let log = |done: &_| log_change(by, KIND, &named.path(), new.uid, "made", done);
+        if let Some(revision) = write_on(authorized, &on.of, at, was, put, log).await? {
+            let made = Versioned { value, revision };
+            return Ok(Show(shown(st, named.key, &made)));
+        }
+    }
+    Err(changed(&on.of))
+}
+
+/// What a request changes of the values of a key.
+enum Edit {
+    Add(NewTagValue),
+    Remove(Name),
+}
+
+pub async fn create_tag_value(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, key)): Path<(String, String)>,
+    b: Body<NewTagValue>,
+) -> Result<Show<TagKey>, ApiError> {
+    let named = Named::parse(&org, &key)?;
+    let asked = body(b)?;
+    asked.validate()?;
+    let key = named.key.clone();
+    let made = change(&st, by, &authorized, named, None, Some(Edit::Add(asked))).await?;
+    let made = made.ok_or_else(|| ApiError::Internal("a value was added to no key".into()))?;
+    Ok(Show(shown(&st, key, &made)))
+}
+
+pub async fn delete_tag_key(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, key)): Path<(String, String)>,
+    q: Params<DeleteQuery>,
+) -> Result<Show<Empty>, ApiError> {
+    let named = Named::parse(&org, &key)?;
+    let etag = query(q)?.etag.map(Etag);
+    change(&st, by, &authorized, named, etag, None).await?;
+    Ok(Show(Empty {}))
+}
+
+/// The etag that a request can give is the key's: a value has none of its own.
+pub async fn delete_tag_value(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, key, value)): Path<(String, String, String)>,
+    q: Params<DeleteQuery>,
+) -> Result<Show<Empty>, ApiError> {
+    let named = Named::parse(&org, &key)?;
+    let gone = Edit::Remove(name("tag value", &value)?);
+    let etag = query(q)?.etag.map(Etag);
+    change(&st, by, &authorized, named, etag, Some(gone)).await?;
+    Ok(Show(Empty {}))
+}
+
+/// Makes `edit` of the key `named`, or deletes it (`None`), if its etag is the one given; answers
+/// the key as it is from then on, `None` once it is deleted.
+///
+/// Nothing looks for who has the key or the value attached, as no route attaches one yet
+/// (`a_tag_that_is_attached_is_not_deleted`). The search that comes with it is safe only after
+/// [`still_there`] and if every attach, a project's too, puts the organization's state key again:
+/// one made after the search then fails this write, and it looks again. Not as a role binding on a
+/// project does, which puts the project's key alone.
+async fn change(
+    st: &AppState,
+    by: Principal,
+    authorized: &Authorized,
+    named: Named,
+    etag: Option<Etag>,
+    edit: Option<Edit>,
+) -> Result<Option<Versioned>, ApiError> {
+    let on = authorized.node()?.clone();
+    let (st, within) = (st.clone(), authorized.within()?);
+    in_own_task(async move {
+        for failed in 0..CAS_RETRIES {
+            if failed > 0 {
+                retry_wait(failed).await;
+            }
+            let at = still_there(&st, &on).await?;
+            resolved(&on.of, Some(at.0))?;
+            let old = stored(&st, &named).await?;
+            check_etag(st.cluster, etag.as_ref(), &old)?;
+            let read = StoredTagKey::decode(named.key.as_str(), &old.value);
+            let uid = read.as_ref().map(|k| k.uid).unwrap_or_default();
+            let left = edit.as_ref().map(|edit| edited(&named, read.ok(), edit));
+            let (value, change) = match left.transpose()? {
+                Some((left, change)) => (Some(left.encode()?), change),
+                None => (None, "deleted".to_owned()),
+            };
+            let key = named.stored_at()?;
+            let was = vec![Condition::Revision {
+                key: key.clone(),
+                revision: old.revision,
+            }];
+            let write = match value.clone() {
+                Some(value) => Operation::Put { key, value },
+                None => Operation::Delete { key },
+            };
+            let log = |done: &_| log_change(&by, KIND, &named.path(), uid, &change, done);
+            if let Some(revision) = write_on(&within.by, &on.of, at, was, write, log).await? {
+                return Ok(value.map(|value| Versioned { value, revision }));
+            }
+        }
+        Err(changed(&on.of))
+    })
+    .await
+}
+
+/// The key that was `read` (`None`: it cannot be) once `edit` is made of it, and what the log says.
+fn edited(
+    named: &Named,
+    read: Option<StoredTagKey>,
+    edit: &Edit,
+) -> Result<(StoredTagKey, String), ApiError> {
+    let mut key = read.ok_or_else(|| {
+        ApiError::FailedPrecondition(format!(
+            "{} has a record that cannot be read: it cannot be changed, only deleted",
+            named.path()
+        ))
+    })?;
+    let value_path = |name: &Name| format!("{}/values/{name}", named.path());
+    let at = |name: &Name| key.values.iter().position(|v| v.name == *name);
+    let change = match edit {
+        Edit::Add(new) if at(&new.name).is_some() => {
+            return Err(ApiError::AlreadyExists(value_path(&new.name)));
+        }
+        Edit::Add(_) if key.values.len() >= MAX_TAG_VALUES_PER_KEY => {
+            return Err(ApiError::FailedPrecondition(format!(
+                "{} has {MAX_TAG_VALUES_PER_KEY} values, the most there can be: delete one",
+                named.path()
+            )));
+        }
+        Edit::Add(new) => {
+            key.values.push(new_value(new.clone()));
+            format!("changed: added the value {}", new.name)
+        }
+        Edit::Remove(gone) => {
+            let at = at(gone).ok_or_else(|| ApiError::NotFound(value_path(gone)))?;
+            key.values.remove(at);
+            format!("changed: removed the value {gone}")
+        }
+    };
+    Ok((key, change))
+}

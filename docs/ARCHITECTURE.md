@@ -804,6 +804,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   reads. `NodeFacts.tags` and the time (`Facts.now`) are in what a decision is made from, neither filled (`None`): no route
   attaches a tag yet, and nothing decides on one.
 
+  Tag keys are made, listed, read and deleted at `/v1/orgs/{org}/tagKeys` (`crates/apiserver/src/tags.rs`), with
+  `iam.tagKeys.create`, `list` and `delete` asked on the organization; a value is added to a key at
+  `.../tagKeys/{key}/values` and deleted at `.../values/{value}`. A key and its values are one record
+  (`iam/orgs/<org>/tag-keys/<name>`), so the etag is the key's and changes with its values. Each write is made on the
+  revisions of the record and of the organization's state key, read before it, and puts that key again: the bounds of
+  16 keys and of 16 values a key are exact.
+
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role

@@ -314,6 +314,10 @@ pub fn means(role: &str, permission: &str, on_platform: bool) -> bool {
     }
     // Who can sign in and who may do what.
     let access = permission.starts_with("iam.");
+    // The tags there are, for everyone.
+    if permission == "iam.tagKeys.list" {
+        return ["viewer", "editor", "admin", "auditor"].contains(&role);
+    }
     match role {
         "viewer" => !platform && !access && reads,
         // An organization or a project itself is its administrator's to change and to delete.

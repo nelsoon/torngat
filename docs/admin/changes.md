@@ -333,6 +333,9 @@ of its reads, lists, creates and changes:
   gives one with `--role-owner organization` ([Roles and access](cli.md#roles-and-access)).
 - The list of an organization's roles takes `?permission=`, and a list of role bindings `?role=`, with
   `&role_owner=organization` for a role of your own. Without `role_owner` it is the predefined role of that name.
+- An organization's `admin` can define tag keys, up to 16, each with up to 16 values: `POST /v1/orgs/{org}/tagKeys` with
+  a `name`, a `description` and `values`; `POST .../tagKeys/{key}/values` adds one, `DELETE` removes a value or a key.
+  Everyone with a role on the organization can read them. Nothing can be tagged with them yet.
 - A role of your own that is given to someone cannot be deleted: remove its role bindings first. One that is shown as
   `unreadable` gives nothing: remove the role bindings that name it, delete it, make it again and give it again.
 - A permission of your own role that this version does not let such a role hold is in `inactive_permissions` and gives
