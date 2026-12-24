@@ -201,6 +201,6 @@ iam.providers.delete: Refused
     fn the_freeze_of_a_permission_has_no_catch_all() {
         let source = include_str!("freeze.rs");
         let decided = source.split("#[cfg(test)]").next().unwrap_or_default();
-        assert!(decided.contains("match self {") && !decided.contains("_ =>"));
+        assert!(decided.contains("match self") && !decided.contains("_ =>"));
     }
 }

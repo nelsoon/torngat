@@ -23,6 +23,7 @@
 //! and the writes conditional, so only the confirmed leader removes anything, and a new leader
 //! finishes what the last one did not.
 
+use torngat_api::Scope;
 use torngat_api::compute::{Instance, InstancePhase};
 use torngat_seam::{Seam, holds};
 use torngat_store::{Condition, StoreError};
@@ -116,19 +117,16 @@ async fn finish_one(
     if !decided {
         return Ok(false);
     }
-    let freezes = holds::keys_over(&inst.metadata.scope)?;
-    for key in &freezes {
-        if seam.get(key).await?.is_some() {
-            return Ok(false);
-        }
-    }
+    let Some(unfrozen) = unfrozen(seam, &inst.metadata.scope).await? else {
+        return Ok(false);
+    };
     let with = async {
         let done = match op {
             Some(id) => ops::finish(seam, inst, id).await?,
             None => None,
         };
         let (mut conditions, writes): (Vec<_>, Vec<_>) = done.into_iter().unzip();
-        conditions.extend(freezes.into_iter().map(|key| Condition::Absent { key }));
+        conditions.extend(unfrozen);
         Ok((conditions, writes))
     };
     match torngat_seam::remove_instance(seam, inst, revision, with).await {
@@ -140,6 +138,18 @@ async fn finish_one(
     }
 }
 
+/// The conditions that nothing freezes what is in `of`; `None` when something does.
+async fn unfrozen(seam: &Seam, of: &Scope) -> Result<Option<Vec<Condition>>, ScheduleError> {
+    let mut conditions = Vec::new();
+    for key in holds::keys_over(of)? {
+        if seam.get(&key).await?.is_some() {
+            return Ok(None);
+        }
+        conditions.push(Condition::Absent { key });
+    }
+    Ok(Some(conditions))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -149,8 +159,8 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use time::OffsetDateTime;
+    use torngat_api::Name;
     use torngat_api::operation::Operation;
-    use torngat_api::{Name, Scope};
     use torngat_store::testnet::TestNet;
     use torngat_store::{Key, Precondition, Store, default_config};
     use uuid::Uuid;

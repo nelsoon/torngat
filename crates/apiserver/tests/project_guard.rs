@@ -987,11 +987,11 @@ async fn a_freeze_lifted_during_a_delete_does_not_leave_it_half_done() {
         let put = e.store.put(freeze.clone(), b"no record".to_vec(), any);
         // Once the gate let the delete in: it refuses one of what is frozen already.
         let (let_in, go_on) = e.store.pause_next_get(state);
-        // The delete goes on after its mark: it asks for the freeze first at its end.
-        let (reached, release) = e.store.pause_next_get(freeze.clone());
         let lift = async {
             let_in.await.unwrap();
             put.await.unwrap();
+            // The delete goes on after its mark: it asks for the freeze first at its end.
+            let (reached, release) = e.store.pause_next_get(freeze.clone());
             go_on.send(()).unwrap();
             reached.await.unwrap();
             e.remove(freeze.as_str()).await;
