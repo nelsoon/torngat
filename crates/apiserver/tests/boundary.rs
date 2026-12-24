@@ -457,12 +457,10 @@ fn the_creates_checked_are_every_create() {
     assert_eq!(found, creates.len());
 }
 
-/// What only the server sets, by the names it has in an object or in its metadata.
-const SERVER_SET: [&str; 9] = [
-    "metadata",
-    "status",
-    "etag",
-    "uid",
+/// What only the server sets, by the names it has in an object as read: refused by name.
+const SERVER_SET: [&str; 4] = ["metadata", "status", "etag", "uid"];
+/// What it sets in an object's metadata: no field at the top of a body.
+const IN_METADATA: [&str; 5] = [
     "cell",
     "generation",
     "create_time",
@@ -477,8 +475,6 @@ const SERVER_SET: [&str; 9] = [
 async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
     const SAID: &str = "invalid request body: it is not the JSON this request takes (what was \
                         sent is not repeated)";
-    const SET: &str = "metadata, status, etag and what else the platform sets are refused in a \
-                       create: labels, where an object has them, go in labels at the top level";
     let e = env().await;
     for (uri, good) in creates() {
         let collection = uri.split('?').next().unwrap();
@@ -508,12 +504,20 @@ async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
             let answer = send(&e.app, Method::POST, &uri, Body::from(body.clone())).await;
             assert_eq!(refused(&body, &answer), SAID, "{uri}: {body}");
         }
-        for name in SERVER_SET {
+        for name in SERVER_SET.into_iter().chain(IN_METADATA) {
+            let said = if SERVER_SET.contains(&name) {
+                format!(
+                    "{name} is set by the platform: remove it from what you send (an object's \
+                     labels go in labels, at the top level)"
+                )
+            } else {
+                SAID.into()
+            };
             for value in [json!(FORGED_ID), json!({"labels": {"a": "1"}}), Value::Null] {
                 let mut body = good.clone();
                 body[name] = value;
                 let answer = call(&e.app, Method::POST, &uri, Some(&body)).await;
-                assert_eq!(refused(name, &answer), SET, "{uri}: {body}");
+                assert_eq!(refused(name, &answer), said, "{uri}: {body}");
             }
         }
         assert_eq!(list().await, before, "{uri}");

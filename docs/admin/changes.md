@@ -67,8 +67,8 @@ An earlier `torngat` with this version does not remove labels with `node set-lab
 The create of an object takes its `labels` and its `spec`, and nothing else: any other field, anywhere in the body, is
 now refused (`400`), as a change refuses it, and so is a name sent twice in one object. Before:
 
-- `metadata`, `status`, `etag` and what else the platform sets were ignored. **To make an object from one you read, send
-  its `spec`, and its `metadata.labels` as `labels`.**
+- `metadata`, `status`, `etag` and `uid`, which the platform sets, were ignored: remove them. **To make an object from one
+  you read, send its `spec`, and its `metadata.labels` as `labels`.**
 - A misspelt field below the top of the `spec`, any misspelt field of an instance, and a misspelt `labels` were ignored,
   so that a misspelt `keep` of a boot disk was lost without a word.
 

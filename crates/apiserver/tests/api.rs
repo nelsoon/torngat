@@ -3587,11 +3587,15 @@ async fn storage_pools() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
 
-    // The platform's part cannot be set by a client.
+    // The platform's part cannot be set by a client: a forged one is refused, and does not steer
+    // the pool that a create without it makes.
     let uri = format!("{POOLS}?storage_pool_id=forged");
-    let forged = json!({"spec": {"node": "n1", "driver": "lvm", "source": "forged"},
-        "status": {"ready": true, "capacity_bytes": 1, "health": {"state": "healthy"}}});
+    let honest = json!({"spec": {"node": "n1", "driver": "lvm", "source": "forged"}});
+    let mut forged = honest.clone();
+    forged["status"] = json!({"ready": true, "capacity_bytes": 1, "health": {"state": "healthy"}});
     let (s, v) = call(&e.app, "POST", &uri, Some(forged), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = call(&e.app, "POST", &uri, Some(honest), true).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"]["ready"], false);
     assert_eq!(v["status"]["capacity_bytes"], 0);

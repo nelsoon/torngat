@@ -5,7 +5,7 @@
 //! ([`Known`]): there is no list of fields to keep in step. A type that looks for its fields itself
 //! (tagged, untagged, with a flattened part) would hide an unknown one: a body with such a part is
 //! refused, but for a flattened part of texts alone, which only the test of every kind finds. A
-//! name sent twice in one object is refused, and so is what only the server sets.
+//! name sent twice in one object is refused, and so is, at a create, what only the server sets.
 //!
 //! A `PATCH` is a JSON merge patch (RFC 7396) of an object's `labels` and `spec`, with the `etag` it
 //! is conditioned on.
@@ -29,31 +29,33 @@ use torngat_api::Etag;
 use crate::ApiError;
 use crate::handlers::UNREADABLE_BODY;
 
-/// What only the server sets, by the names it has in an object or in its metadata.
-const SERVER_SET: [&str; 9] = [
-    "metadata",
-    "status",
-    "etag",
-    "uid",
-    "cell",
-    "generation",
-    "create_time",
-    "update_time",
-    "delete_time",
-];
+/// What only the server sets, by the names it has in an object as read.
+const SERVER_SET: [&str; 4] = ["metadata", "status", "etag", "uid"];
 
-/// Said of a create with one of [`SERVER_SET`] in its body, `null` too. Not ignored: whoever sends an
-/// object as read to make another would lose its labels, which are in `metadata`, and not know.
-pub(crate) const SERVER_SET_SENT: &str = "metadata, status, etag and what else the platform sets \
-    are refused in a create: labels, where an object has them, go in labels at the top level";
+/// Said of a create with `name`, one of [`SERVER_SET`], in its body, `null` too. There is no object
+/// yet that it could be compared with. Not ignored: whoever sends an object as read to make another
+/// would lose its labels, which are in `metadata`, and not know.
+fn set_by_the_platform(name: &str) -> String {
+    format!(
+        "{name} is set by the platform: remove it from what you send (an object's labels go in \
+         labels, at the top level)"
+    )
+}
+
+/// The [`set_by_the_platform`] that the parser's error `text` holds. The answer is made here again,
+/// so that nothing else of the text is in it.
+pub(crate) fn server_set_in(text: &str) -> Option<String> {
+    let mut said = SERVER_SET.iter().map(|name| set_by_the_platform(name));
+    said.find(|said| text.contains(said.as_str()))
+}
 
 /// The body of a create as sent: no name twice in an object, and nothing that only the server sets.
 fn sent<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     let Distinct(value) = Distinct::deserialize(d)?;
-    if SERVER_SET.iter().any(|name| value.get(name).is_some()) {
-        return Err(D::Error::custom(SERVER_SET_SENT));
+    match SERVER_SET.iter().find(|name| value.get(name).is_some()) {
+        Some(name) => Err(D::Error::custom(set_by_the_platform(name))),
+        None => Ok(value),
     }
-    Ok(value)
 }
 
 /// The body of a create, read as a `T`.
