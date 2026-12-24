@@ -51,10 +51,9 @@ use torngat_members::removal::Removal;
 use torngat_members::{Author, MemberError, Members, removal};
 use torngat_seam::{EndWait, OpError};
 
-use super::admin_keys::author;
+use super::admin_keys;
 use super::members::{logged, member_err, nodes};
 use super::node_records::NodeRecords;
-use crate::admin_keys;
 use crate::auth::Authorized;
 use crate::handlers::{body, name, node_key, query};
 use crate::{ApiError, AppState};
@@ -138,7 +137,7 @@ async fn force_remove_role(
     authorized: Authorized,
     b: Result<Json<ForceRemoveRole>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let asked = asked(by.principal())?;
+    let by = asked(authorized.principal())?;
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
@@ -153,7 +152,7 @@ async fn force_remove_role(
                 id,
                 How::Forced,
                 Some(kind),
-                asked,
+                by,
                 req.drop_report_time,
             )
             .await
@@ -161,7 +160,7 @@ async fn force_remove_role(
         _ => {
             let wait = req.wait_seconds.unwrap_or(FORCE_WAIT_DEFAULT_SECONDS);
             let number = req.number.unwrap_or_default();
-            force_compute(st, &n, number, wait, &by, asked).await
+            force_compute(st, &n, number, wait, &authorized, by).await
         }
     }
 }
@@ -723,7 +722,7 @@ mod tests {
         }
 
         let ann = operator(7, "ann");
-        let by = crate::auth::proof::of(&st, ann.clone());
+        let by = Authorized::of(&st, ann.clone());
         let force = sent(json!({"role": "standby-controller", "member": id}));
         let Json(shown) = force_remove_role(&st, "n1", by, force).await.unwrap();
         assert_eq!(shown.by, Some(ann.author()));
@@ -751,7 +750,7 @@ mod tests {
         .await
         .unwrap();
 
-        let ann = || crate::auth::proof::of(&st, operator(7, "ann"));
+        let ann = || Authorized::of(&st, operator(7, "ann"));
         let force = json!({"role": "compute", "number": 1, "wait_seconds": 60});
         let Json(shown) = force_remove_role(&st, "n1", ann(), sent(force))
             .await

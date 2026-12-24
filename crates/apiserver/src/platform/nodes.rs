@@ -44,15 +44,9 @@ pub async fn update_node(
     let n = name("node", &node)?;
     // For the log: a key's name, or a person's label with their provider's uid.
     let by_name = by.author();
-    let mut upd = node_update(body(b)?)?;
-    // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
-    // strict reader): it is read here, once, and the spec checked and stored has no target.
-    let mut clears = false;
-    if let Some(spec) = upd.spec_mut() {
-        if spec.host_version.as_deref() == Some("") {
-            spec.host_version = None;
-            clears = true;
-        }
+    let upd = body(b)?.tidied(|spec: &mut NodeSpec| {
+        // The target is cleared with the empty string too.
+        spec.host_version.take_if(|v| v.is_empty());
         // A role's entry `eligible` is no entry.
         spec.role_placement.retain(|_, p| !p.is_eligible());
     });
