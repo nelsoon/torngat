@@ -445,7 +445,10 @@ async fn none_has(
     )))
 }
 
-/// Who has a tag of `gone`, or may have it: one more than [`NAMED`] at least, if there are.
+/// Who has a tag of `gone`, or may have it: one more than [`NAMED`] at most.
+///
+/// Beside the tags it reads all the role bindings of the organization's projects, a page at a time,
+/// and [`change`] starts it again each time the organization's state key moved, ten times at most.
 async fn attached(st: &AppState, org: &Name, gone: &Gone) -> Result<Vec<String>, ApiError> {
     let projects = Prefix::new("iam", ["orgs", org.as_str(), "projects"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -476,8 +479,11 @@ async fn attached(st: &AppState, org: &Name, gone: &Gone) -> Result<Vec<String>,
                 }
                 _ => {}
             }
+            if found.len() > NAMED {
+                return Ok(found);
+            }
         }
-        if !more || found.len() > NAMED {
+        if !more {
             return Ok(found);
         }
         rows = st.seam.list(&projects, after.as_ref(), SEARCH).await?;

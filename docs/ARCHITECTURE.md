@@ -812,6 +812,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   16 keys and of 16 values a key are exact. A node's tags are one record beside its role bindings
   (`iam/orgs/<org>/tags`, `iam/orgs/<org>/projects/<project>/tags`). A delete of a key or a value looks through them
   first, in the turn that it shares with the deletes of providers and custom roles, and is refused while one has it.
+  It reads all the role bindings of the organization's projects on the way, as they are under the same prefix, and starts
+  again when the state key moved meanwhile, ten times at most, then `409 ABORTED`.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
