@@ -16,9 +16,12 @@ unset GOPROXY GOSUMDB GOPRIVATE GONOPROXY GONOSUMDB GOINSECURE
 want=go$(sed -n 's/^go //p' formulas/go.mod)
 have=$(go env GOVERSION)
 [ "$have" = "$want" ] || { echo "formulas-check: go.mod names $want, and this is $have" >&2; exit 1; }
-# Nothing in the place of a module: go.sum has no hash of that.
+# Nothing in the place of a module (go.sum has no hash of that), and no folder left out of `./...`.
 modules=$(go mod edit -json formulas/go.mod)
-grep -q '"Replace": null' <<<"$modules" || { echo "formulas-check: formulas/go.mod replaces a module" >&2; exit 1; }
+for field in Replace Ignore; do
+  grep -q "\"$field\": null" <<<"$modules" ||
+    { echo "formulas-check: formulas/go.mod may have no such line: $field" >&2; exit 1; }
+done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 

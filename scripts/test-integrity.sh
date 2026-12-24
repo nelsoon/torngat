@@ -585,7 +585,7 @@ go_tests() { # REF OUT: the scans of the Go test files at REF, sorted, and what 
   : >"$tmp/go"
   while IFS= read -r -d '' f; do
     case $f in
-    formulas/go.mod | formulas/vendor/* | */_* | */.* | */testdata/*) ;;
+    formulas/go.mod | */vendor/* | */_* | */.* | */testdata/*) ;;
     */go.mod) echo "+module-inside" ;; # Go leaves out the tests under it
     *_test.go) go_scan "$1" "$f" ;;
     scripts/formulas-check.sh) git show "$1:$f" | sed -nE 's/^[[:space:]]+//; /^(#|$)/!s/^/check /p' ;;

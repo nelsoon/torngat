@@ -530,7 +530,7 @@ go '1i //go:build slow\n'
 check 1 "go: a build constraint" "${skipped}build-constraint"
 git mv formulas/in/a_test.go formulas/in/a_windows_test.go
 check 1 "go: a file for another system" "${skipped}build-constraint"
-for to in in/_a_test.go _in/a_test.go in/.x/a_test.go in/testdata/a_test.go; do
+for to in in/vendor/a_test.go in/_a_test.go _in/a_test.go in/.x/a_test.go in/testdata/a_test.go; do
   mkdir -p "formulas/${to%/*}"
   git mv formulas/in/a_test.go "formulas/$to"
   check 1 "go: a test file moved where Go does not look: $to" "${gone}FuzzTwo TestOne"
