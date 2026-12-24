@@ -328,7 +328,7 @@ async fn the_customers_caller_reads_a_platform_image_cut() {
         let on_it = Transaction::new(vec![Condition::Revision { key, revision }], vec![]);
         assert!(refused(seam.transact(on_it).await));
     }
-    let operators = here.of_caller(Caller::Platform);
+    let operators = here.clone().of_caller(Caller::Platform);
     assert_eq!(read(&operators.get(&at).await.unwrap().unwrap()), whole);
     // Nothing of a record that does not decode is told.
     put(b"{\"spec\": \"hidden\"}".to_vec()).await;
