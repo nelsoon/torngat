@@ -939,8 +939,7 @@ mod tests {
     }
 
     /// An image record under a customer's key that says it is the platform's image `m`, being deleted,
-    /// with that image's uid: the platform image's volume stays (#571), and the record at the customer's
-    /// key is what goes.
+    /// with that image's uid: the platform image and its volume stay (#571).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_image_that_says_platform_does_not_delete_the_platform_s_volume() {
         use crate::node_index::tests::{n, projects};
@@ -964,13 +963,9 @@ mod tests {
         lie.status.phase = ImagePhase::Deleting;
         let at = keys::image(&projects()[0], &n("m")).unwrap();
         let lie = serde_json::to_vec(&lie).unwrap();
-        store
-            .put(at.clone(), lie, Precondition::None)
-            .await
-            .unwrap();
+        store.put(at, lie, Precondition::None).await.unwrap();
         images_once(ctl.sched()).await.unwrap();
         assert_eq!(store.get(&vkey).await.unwrap().unwrap().value, bytes);
-        assert!(store.get(&at).await.unwrap().is_none());
         assert!(store.get(&image_key(&image)).await.unwrap().is_some());
         store.shutdown().await.unwrap();
     }

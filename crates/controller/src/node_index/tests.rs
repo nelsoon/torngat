@@ -475,7 +475,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             } else {
                 json!({"provider": {"network": format!("pr{}", r.below(3))}})
             };
-            // Now and then not the name of its key: the full read goes by the object's name.
+            // Now and then not the name of its key, which both sides go by (#571).
             let named = if r.chance(10) {
                 format!("net{}", r.below(3))
             } else {

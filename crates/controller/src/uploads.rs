@@ -272,7 +272,12 @@ mod tests {
         images
             .iter()
             .enumerate()
-            .map(|(n, i)| row(n as u64 + 1, serde_json::to_vec(i).unwrap()))
+            .map(|(n, i)| {
+                let n = n as u64 + 1;
+                let mut i = (*i).clone();
+                i.metadata.name = torngat_api::Name::new(format!("i{n}")).unwrap();
+                row(n, serde_json::to_vec(&i).unwrap())
+            })
             .collect()
     }
 

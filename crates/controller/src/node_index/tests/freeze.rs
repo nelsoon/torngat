@@ -144,7 +144,7 @@ fn longest(freezes: usize) -> Vec<u8> {
             project: name,
         };
         let vm = keys::instance(&scope, &n("vm")).unwrap();
-        rows.push((vm, instance("vm", Some("n1"), &[])));
+        rows.push((vm, in_project(&scope, instance("vm", Some("n1"), &[]))));
         rows.push((freeze_key(&scope), b"any".to_vec()));
     }
     let rows = rows

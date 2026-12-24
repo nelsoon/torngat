@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::decide::Candidates;
 use super::{Frozen, Tally, decode_node, node_memory_mib, tally, tally_frozen};
 use crate::keys;
-use crate::node_index::tests::{ikey, instance, n};
+use crate::node_index::tests::{ikey, in_project, instance, n, projects};
 
 type Rows = Vec<(Key, Versioned)>;
 
@@ -598,7 +598,13 @@ fn the_core_places_nothing_frozen_and_the_rest_as_the_old_pass() {
                 .enumerate()
                 .map(|(i, (k, v))| match i % 2 {
                     0 => (k, v),
-                    _ => (Key::try_from(k.as_str().replace(web, db)).unwrap(), v),
+                    _ => {
+                        let v = Versioned {
+                            value: in_project(&projects()[1], v.value),
+                            ..v
+                        };
+                        (Key::try_from(k.as_str().replace(web, db)).unwrap(), v)
+                    }
                 })
                 .collect();
             let (record, below) = [

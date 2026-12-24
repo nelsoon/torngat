@@ -1468,10 +1468,11 @@ mod tests {
         };
         assert_ne!(other, scope());
         let at = keys::instance(&other, &n("a")).unwrap();
-        fx.put(at, serde_json::to_vec(&i).unwrap()).await;
+        fx.put(at.clone(), serde_json::to_vec(&i).unwrap()).await;
         fx.pass().await;
         assert_eq!(fx.user_of("data").await, None);
-        // The control: the same record at the key it says gets it.
+        // The control: the same record, moved to the key it says, gets it.
+        fx.store.delete(at, Precondition::None).await.unwrap();
         fx.put(ikey("a"), serde_json::to_vec(&i).unwrap()).await;
         fx.pass().await;
         assert_eq!(fx.user_of("data").await, Some(i.metadata.uid));
