@@ -1,10 +1,10 @@
 //! What the gate reads for a decision ([`crate::auth`]): the state keys of the nodes in the
-//! request's path and, for a user, the role bindings on them, the identity providers and custom
-//! roles of their organization (or of the platform), all in one view of the store
-//! ([`torngat_store::ReadSet`]).
-//! and the tags of those nodes. For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
-//! platform. With them, what the check of the caller rested on (for the administrator's key the
-//! list of the keys), so that the caller and the facts are of one moment.
+//! request's path and, for a user, the role bindings on them, the tags of those nodes, the identity
+//! providers and custom roles of their organization (or of the platform), all in one view of the
+//! store ([`torngat_store::ReadSet`]). For the administrator's key, whose rule needs no fact, the
+//! state keys alone, and nothing on the platform. With them, what the check of the caller rested on
+//! (for the administrator's key the list of the keys), so that the caller and the facts are of one
+//! moment.
 //!
 //! What cannot be read whole refuses: a state key, a project's record or a provider's that this
 //! version does not read, a node's tags, a read over a bound or past [`LOAD_WITHIN`]. A role binding or a custom
