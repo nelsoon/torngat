@@ -16,8 +16,11 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
   certificates, join tokens · `proto` controller↔agent
   protocol · `store` replicated KV on openraft · `torngatd` node daemon (init, join, run) ·
   `oidc` checks of sign-in tokens and a provider's keys, their fetch · `fetch` which outside
-  addresses may be reached, one request to a checked one.
+  addresses may be reached, one request to a checked one · `formula-client` how the API asks the
+  formula program.
 - `web/` web interface, TypeScript, only a client of the public API (`scripts/web-check.sh`; web/README.md).
+- `formulas/` the program that runs customers' formulas, Go, its modules vendored
+  (`scripts/formulas-check.sh`; formulas/README.md).
 - `image/` host OS image (mkosi) · `third_party/` vendored crates · `scripts/` CI helpers.
 
 ## Commands
@@ -149,7 +152,8 @@ summary (it is our change record, SOC 2 CC8.1). The template is in
    A diff that touches any path below is High, whatever the table gives: the risk gate fails it
    without `risk-high-approved` (`.github/workflows/test-integrity.yml`; a script checks the lists match).
    Gate paths: `crates/keys/`, `crates/pki/`, `crates/attest/`, `crates/proto/`,
-   `crates/oidc/`, `crates/iam/`, `crates/fetch/`, `api/`, `proto/`,
+   `crates/oidc/`, `crates/iam/`, `crates/fetch/`, `crates/formula-client/`, `formulas/`,
+   `api/`, `proto/`,
    `.github/`, `.claude/`, `.config/`, `CLAUDE.md`, `docs/SECURITY-NOTES.md`.
 
 2. Badge, alert and dots must agree:

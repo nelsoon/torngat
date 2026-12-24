@@ -467,7 +467,7 @@ if len(g) != 1 or not c:
     sys.exit()
 gate = set()
 for alt in re.split(r"\|(?![^()]*\))", g[0]):
-    m = re.fullmatch(r"(crates)/\(([\w|]+)\)/", alt)
+    m = re.fullmatch(r"(crates)/\(([\w|-]+)\)/", alt)
     gate.update([f"crates/{x}/" for x in m.group(2).split("|")] if m else [alt.replace("\\.", ".").removesuffix("$")])
 doc = set(re.findall(r"`([^`]+)`", c.group(1)))
 if gate != doc:
@@ -490,12 +490,13 @@ gate_mutant() { # gate_mutant LABEL SED-SCRIPT FILE: caught when gate_paths repo
 }
 gate_mutant 'a path dropped from the gate' 's/|\\\.config\///' "$ti"
 gate_mutant 'a crates path dropped from the gate' 's/(keys|pki|attest|proto|/(keys|pki|attest|/' "$ti"
-for c in oidc iam fetch; do
+for c in oidc iam fetch formula-client; do
   gate_mutant "crates/$c dropped from the gate" "s/|$c//" "$ti"
   gate_mutant "crates/$c dropped from CLAUDE.md's Gate paths" "s/\`crates\\/$c\\/\`, //" CLAUDE.md
 done
 gate_mutant 'a path dropped from CLAUDE.md' 's/`\.config\/`, //' CLAUDE.md
 gate_mutant 'a crates path dropped from CLAUDE.md' 's/`crates\/pki\/`, //' CLAUDE.md
+gate_mutant 'formulas/ dropped from the gate' 's/|formulas\///' "$ti"
 gate_mutant 'a path only in CLAUDE.md' 's/`api\/`, /`api\/`, `docs\/`, /' CLAUDE.md
 
 echo "ci-workflow: $passes passed, $fails failed"
