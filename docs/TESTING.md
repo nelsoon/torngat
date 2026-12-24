@@ -59,6 +59,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A bound shorter than the store's, given to a store handle to make a step time out, applies to
   that handle only: the test's own writes and reads go through a handle with the store's bounds
   (`a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken`).
+- A test that something is not held back by a lock holds that lock until the work is done, not for a
+  time that the work must be quicker than (`the_lock_of_the_members_seen_never_holds_raft_back`).
 - A write that answered `Unavailable` may not be committed yet, and a read made then may answer the
   old value: a test that needs it committed and not applied waits until a read index is past it,
   with a deadline (`callers_of_a_cached_value_share_a_failed_read`).
