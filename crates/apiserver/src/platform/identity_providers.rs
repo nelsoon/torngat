@@ -13,6 +13,7 @@ use torngat_iam::Principal;
 use torngat_store::{Key, Prefix};
 
 use crate::answer::Show;
+use crate::auth::Authorized;
 use crate::crud::{Input, Params, Update};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, in_own_task, query, store_key};
 use crate::identity_providers::{
@@ -22,8 +23,10 @@ use crate::identity_providers::{
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
-/// What every write but a stop's is made in.
-const WITHIN: Within = Within::Platform { stops: false };
+/// What every write of the request but a stop's is made in.
+fn within(by: Authorized) -> Within {
+    Within::Platform { by, stops: false }
+}
 
 /// The keys of the platform's providers ([`Owner::new`]).
 fn keys() -> Result<(Prefix, Prefix, Key), ApiError> {
@@ -52,36 +55,42 @@ pub async fn get_platform_identity_provider(
 pub async fn create_platform_identity_provider(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     q: Params<CreateIdentityProviderQuery>,
     b: Body<Input<IdentityProviderSpec>>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let id = query(q)?.identity_provider_id;
     let p = Owner::new(Scope::Platform, keys()?).provider(&id)?;
     let input = to_create(b)?;
-    in_own_task(async move { create_in(&st, &by, WITHIN, p, input).await }).await
+    let within = within(authorized);
+    in_own_task(async move { create_in(&st, &by, within, p, input).await }).await
 }
 
 pub async fn update_platform_identity_provider(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     Path(provider): Path<String>,
     b: Body<Update<IdentityProviderSpec>>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let p = Owner::new(Scope::Platform, keys()?).provider(&provider)?;
     let upd = body(b)?;
-    in_own_task(async move { update_in(&st, &by, WITHIN, p, upd).await }).await
+    let within = within(authorized);
+    in_own_task(async move { update_in(&st, &by, within, p, upd).await }).await
 }
 
 /// `POST /v1/platform/identityProviders/{provider}`: [`action`].
 pub(crate) async fn post_platform_identity_provider(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     Path(path): Path<String>,
     req: Request,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let owner = Owner::new(Scope::Platform, keys()?);
     let (p, start) = action(&st, owner, &path, req).await?;
     let within = Within::Platform {
+        by: authorized,
         stops: start.is_none(),
     };
     in_own_task(async move { set_disabled(&st, &by, within, p, start).await }).await
@@ -90,10 +99,12 @@ pub(crate) async fn post_platform_identity_provider(
 pub async fn delete_platform_identity_provider(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
     Path(provider): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Show<Empty>, ApiError> {
     let p = Owner::new(Scope::Platform, keys()?).provider(&provider)?;
     let q = query(q)?;
-    in_own_task(async move { providers::delete(&st, &by, WITHIN, p, q).await }).await
+    let within = within(authorized);
+    in_own_task(async move { providers::delete(&st, &by, within, p, q).await }).await
 }

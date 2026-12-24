@@ -139,8 +139,10 @@ fn keys(org: &Name) -> Result<(Prefix, Prefix, Key), ApiError> {
 #[derive(Debug, Clone)]
 pub(crate) enum Within {
     Organization(Resolved),
-    /// `stops`: the write only stops a provider ([`state::write`]).
+    /// `by`: what the request writes with. `stops`: the write only stops a provider
+    /// ([`state::write`]).
     Platform {
+        by: Authorized,
         stops: bool,
     },
 }
@@ -153,20 +155,18 @@ impl Within {
 
 /// Writes `operations` on `conditions`, in what `within` says ([`transact_within`]).
 async fn write_in(
-    st: &AppState,
     within: &Within,
     conditions: Vec<Condition>,
     operations: Vec<Operation>,
 ) -> Result<Result<u64, StoreError>, ApiError> {
     match within {
         Within::Organization(within) => transact_within(within, conditions, operations).await,
-        Within::Platform { stops } => state::write(st, *stops, conditions, operations).await,
+        Within::Platform { by, stops } => state::write(by, *stops, conditions, operations).await,
     }
 }
 
 /// Writes `value` over what `key` held at `revision`, as [`write_in`] does.
 async fn put(
-    st: &AppState,
     within: &Within,
     key: Key,
     value: Vec<u8>,
@@ -177,7 +177,7 @@ async fn put(
         revision,
     };
     let put = Operation::Put { key, value };
-    let done = write_in(st, within, vec![read], vec![put]).await?;
+    let done = write_in(within, vec![read], vec![put]).await?;
     Ok(done.map_err(one_failed))
 }
 
@@ -265,7 +265,7 @@ async fn turn(
                     // It logs it.
                     let _ = unreadable(key.as_str(), "another version, or it does not decode");
                     let now = serde_json::to_vec(&LastChange { v: VERSION, time })?;
-                    put(st, within, key.clone(), now, v.revision).await??;
+                    put(within, key.clone(), now, v.revision).await??;
                     time
                 }
             };
@@ -506,7 +506,7 @@ pub(crate) async fn create_in(
     ];
     let value = serde_json::to_vec(&obj)?;
     let writes = vec![Operation::Put { key, value }, take_turn];
-    let done = write_in(st, &within, conditions, writes).await?;
+    let done = write_in(&within, conditions, writes).await?;
     log_change(by, KIND, &what, obj.metadata.uid, "created", &done);
     match done {
         Ok(revision) => {
@@ -624,7 +624,7 @@ pub(crate) async fn update_in(
         status_after(&what, &old, &new, now()).map(NewStatus)
     };
     let write = async |key: Key, value: Vec<u8>, revision: u64| {
-        let done = put(st, &within, key, value, revision).await?;
+        let done = put(&within, key, value, revision).await?;
         let uid = uid.get().copied().unwrap_or_default();
         log_change(by, KIND, &what, uid, "changed", &done);
         Ok(done)
@@ -733,7 +733,7 @@ pub(crate) async fn set_disabled(
         new.metadata.update_time = Some(now());
         new.metadata.etag = None;
         let (key, value) = (at.key.clone(), serde_json::to_vec(&new)?);
-        let done = put(st, &within, key, value, revision).await?;
+        let done = put(&within, key, value, revision).await?;
         log_change(by, KIND, &at.path, new.metadata.uid, change, &done);
         match done {
             Ok(revision) => {
@@ -770,7 +770,7 @@ pub(crate) async fn delete(
     q: DeleteQuery,
 ) -> Result<Show<Empty>, ApiError> {
     let found = to_delete(st, &within, &p, q).await?;
-    delete_in(st, by, within, p, found).await
+    delete_in(by, within, p, found).await
 }
 
 /// A provider as a delete read it.
@@ -820,7 +820,6 @@ async fn to_delete(
 
 /// Deletes the provider `p` as it was `found`.
 async fn delete_in(
-    st: &AppState,
     by: &Principal,
     within: Within,
     p: ProviderName,
@@ -845,7 +844,7 @@ async fn delete_in(
         },
         take_turn,
     ];
-    let done = write_in(st, &within, vec![as_read, turn], writes).await?;
+    let done = write_in(&within, vec![as_read, turn], writes).await?;
     let (uid, change) = match found.uid {
         Some(uid) => (uid, "deleted"),
         None => (Uuid::nil(), "with an unreadable record deleted"),
@@ -1021,7 +1020,7 @@ mod race_tests {
                     }
                     _ => {
                         let found = found.unwrap();
-                        let done = delete_in(&st, &by, within, idp(&org), found).await;
+                        let done = delete_in(&by, within, idp(&org), found).await;
                         done.map(drop)
                     }
                 };
@@ -1076,7 +1075,7 @@ mod race_tests {
                 let same = store.get(key).await.unwrap().unwrap().value;
                 put(key, &same).await;
             }
-            let done = delete_in(&st, &by, within, p.clone(), found).await;
+            let done = delete_in(&by, within, p.clone(), found).await;
             let left = store.get(&key).await.unwrap();
             let gone = store.get(&p.gone_key().unwrap()).await.unwrap();
             let refused = meanwhile.is_some();

@@ -6,12 +6,14 @@
 //! before this has nothing to do.
 
 use serde::{Deserialize, Serialize};
-use torngat_store::{Condition, Key, Operation, StoreError, Transaction};
+use torngat_store::{Condition, Key, Kv, Operation, StoreError, Transaction};
 
+use crate::ApiError;
+use crate::auth::Authorized;
+use crate::auth::proof::answered;
 use crate::crud::{CAS_RETRIES, retry_wait};
 use crate::handlers::store_key;
 use crate::tenancy::unreadable;
-use crate::{ApiError, AppState};
 
 /// At-rest format, version 1, JSON with no other field: `{"v":1}`. A value of another version or
 /// shape is refused, by whoever reads it, and never written over.
@@ -37,16 +39,17 @@ pub(crate) fn is_whole(value: &[u8]) -> bool {
 }
 
 /// Writes `operations` on `conditions` and puts the state key again, on the condition that it is as
-/// this read it. When that one fails, another such write came between: tried again, at most
-/// [`CAS_RETRIES`] times. Whether the caller may still write is not decided again (#556). Otherwise
-/// the store's own answer: a failed condition has its position in `conditions`.
+/// this read it, and on what let the request write (`by`, [`crate::auth::proof`]): a role or a key
+/// taken away meanwhile refuses it. When the state moved, another such write came between: tried
+/// again, at most [`CAS_RETRIES`] times. Otherwise the store's own answer: a failed condition has its
+/// position in `conditions`.
 ///
 /// A state that cannot be read refuses the write, but one that only `stops` a provider, the
 /// emergency stop: that is written on the condition that the state is still as it was read, and
 /// leaves it so. The gate refuses every person on the platform until it is repaired
 /// ([`crate::load`]).
 pub(crate) async fn write(
-    st: &AppState,
+    by: &Authorized,
     stops: bool,
     conditions: Vec<Condition>,
     operations: Vec<Operation>,
@@ -57,7 +60,7 @@ pub(crate) async fn write(
             retry_wait(failed).await;
         }
         let key = key()?;
-        let read = st.seam.get(&key).await?;
+        let read = by.get(&key).await?;
         let whole = read.as_ref().is_none_or(|v| is_whole(&v.value));
         if !whole {
             // It logs it.
@@ -79,7 +82,7 @@ pub(crate) async fn write(
             let value = serde_json::to_vec(&PlatformState { v: VERSION })?;
             writes.push(Operation::Put { key, value });
         }
-        match st.seam.transact(Transaction::new(all, writes)).await {
+        match answered(by.transact(Transaction::new(all, writes)).await)? {
             Err(StoreError::ConditionFailed { failed })
                 if failed.iter().any(|f| f.position == guard) => {}
             done => return Ok(done),

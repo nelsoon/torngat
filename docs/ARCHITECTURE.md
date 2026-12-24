@@ -1048,7 +1048,8 @@ instance's link cleared (one transaction).
   `iam/platform/providerchange`. Every write puts the platform's state key, `iam/platform/state` (`{"v":1}`), again, in
   `platform::state::write`, the one place that writes it. The first such write makes it: a cluster made before has
   none, which the gate takes as it is. One that cannot be read refuses these writes, but for the stop of a provider,
-  which leaves it as it is.
+  which leaves it as it is. Each is made on the proof of its request (`crates/apiserver/src/auth/proof.rs`), as an
+  organization's are.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are

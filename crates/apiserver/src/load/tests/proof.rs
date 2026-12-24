@@ -25,6 +25,14 @@ const IDENTITY_KEY: &str = "platform/nodeidentities/n1";
 const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
 const FINISH: &str = "/v1/orgs/acme/projects/web/images/up/upload:finish";
 const CORP_KEY: &str = "iam/orgs/acme/providers/corp";
+const NEW_OPS: &str = "/v1/platform/identityProviders?identity_provider_id=new";
+const OPS: &str = "/v1/platform/identityProviders/ops";
+const STOP_OPS: &str = "/v1/platform/identityProviders/ops:disable";
+const START_OPS: &str = "/v1/platform/identityProviders/ops:enable";
+const OPS_KEY: &str = "iam/platform/providers/ops";
+const NEW_OPS_KEY: &str = "iam/platform/providers/new";
+const GONE_OPS_KEY: &str = "iam/gone/platform/providers/ops";
+const OPS_LAST_KEY: &str = "iam/platform/providerchange";
 const VOLUME_KEY: &str = "storage/orgs/acme/projects/web/volumes/v1";
 
 const OTHER_KEY: AdminFingerprint = AdminFingerprint([9; 32]);
@@ -260,6 +268,67 @@ async fn a_platform_write_decided_before_its_grant_went_is_refused() {
         let (_, body) = e.call_then(olga(), asked, other).await;
         // Written, whatever this store, which has no members, then says of a node.
         assert_ne!(e.values().await, before, "{what}: {body}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// #557: the same for every write of a platform provider, the emergency stop too: a role or a key
+/// taken away between the decision and the commit refuses it and leaves the providers as they were.
+/// A change of another's does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_of_a_platform_provider_decided_before_its_grant_went_is_refused() {
+    let ours = admin_key("test", testing::admin_key().1);
+    let other = admin_key("other", OTHER_KEY);
+    let olga = || As::operator("olga");
+    for action in ["create", "update", "disable", "enable", "delete"] {
+        let e = Env::new().await;
+        let mut ops = provider(&Scope::Platform, Uuid::from_u128(9));
+        ops["metadata"]["name"] = json!("ops");
+        ops["spec"]["disabled"] = json!(matches!(action, "enable" | "delete"));
+        let new = json!({"spec": {"issuer": "https://new.example", "audiences": ["ops"]}});
+        let asked = async || -> Asked {
+            e.put(OPS_KEY, ops.clone()).await;
+            let read = e.store.get(&at(OPS_KEY)).await.unwrap().unwrap();
+            let etag = crate::revision::etag(e.st.cluster, read.revision);
+            match action {
+                "create" => ("POST", NEW_OPS, new.clone(), OPS_LAST_KEY),
+                "update" => ("PATCH", OPS, labels(), OPS_KEY),
+                "disable" => ("POST", STOP_OPS, json!({}), OPS_KEY),
+                "enable" => ("POST", START_OPS, json!({"etag": etag}), OPS_KEY),
+                _ => ("DELETE", OPS, json!({}), OPS_KEY),
+            }
+        };
+        let providers = async || {
+            let mut values = Vec::new();
+            for key in [OPS_KEY, NEW_OPS_KEY, GONE_OPS_KEY, OPS_LAST_KEY] {
+                values.push(e.value(key).await);
+            }
+            values
+        };
+        let write_keys = async |keys: Vec<AdminKey>| {
+            testing::write_keys(&e.store, &AdminKeys::new(keys).unwrap()).await;
+        };
+
+        let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let ask = asked().await;
+        let before = providers().await;
+        let taken = async || e.revoke(&Scope::Platform, &admin).await;
+        let (status, body) = e.call_then(olga(), ask.clone(), taken).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{action}: {body}");
+        assert_eq!(providers().await, before, "{action}, a role");
+        let removed = async || write_keys(vec![other.clone()]).await;
+        let (status, body) = e.call_then(Roles::default(), ask, removed).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{action}: {body}");
+        assert_eq!(providers().await, before, "{action}, a key");
+
+        write_keys(vec![ours.clone()]).await;
+        // A refusal is from a list kept for a second.
+        e.st.admin_keys.forget().await;
+        e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let moved = async || e.moves(&Scope::Platform, Vec::new()).await;
+        let (status, body) = e.call_then(olga(), asked().await, moved).await;
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+        assert_ne!(providers().await, before, "{action}");
         e.store.shutdown().await.unwrap();
     }
 }
