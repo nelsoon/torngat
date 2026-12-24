@@ -646,6 +646,217 @@ async fn a_list_of_role_bindings_has_pages() {
     e.store.shutdown().await.unwrap();
 }
 
+impl Env {
+    async fn delete_provider(&self) -> (StatusCode, String) {
+        let gone = self.call(Roles::default(), "DELETE", PROVIDER, json!({}));
+        let (status, _, body) = gone.await;
+        (status, body)
+    }
+
+    /// Writes `idp` disabled, or not.
+    async fn put_provider(&self, disabled: bool) {
+        let mut idp = provider(&org(), IDP);
+        idp["spec"]["disabled"] = json!(disabled);
+        self.put(IDP_KEY, idp).await;
+    }
+}
+
+/// A provider is not deleted while a role binding names it, on the organization or on a project of
+/// it, whatever role it gives; the refusal names them. Once they are removed it goes, the last
+/// administrator's too, as nobody administers through a provider that is disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_that_a_role_binding_names_is_not_deleted() {
+    let e = Env::new().await;
+    let mut given = Vec::new();
+    for (on, id) in [(org(), "ada"), (web(), "pat")] {
+        // Of a role that this version does not know too: it still names the provider.
+        for role in ["admin", "billing"] {
+            given.push((on.clone(), e.given(&on, role, id).await));
+        }
+    }
+    e.put_provider(true).await;
+    while !given.is_empty() {
+        let (status, body) = e.delete_provider().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let v = parsed(&body);
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+        let said = v["error"]["message"].as_str().unwrap();
+        let (_, named) = said.split_once("first: ").unwrap();
+        let mut named: Vec<_> = named.split(", ").map(str::to_owned).collect();
+        let path = |(on, id): &(Scope, String)| {
+            let all = collection(on).trim_start_matches("/v1/");
+            format!("{all}/{id}")
+        };
+        let mut want: Vec<_> = given.iter().map(path).collect();
+        named.sort();
+        want.sort();
+        assert_eq!(named, want);
+        assert!(e.store.get(&at(IDP_KEY)).await.unwrap().is_some());
+        let (on, id) = given.remove(0);
+        let (status, v) = e.takes(Roles::default(), &on, &id).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(e.store.get(&at(IDP_KEY)).await.unwrap().is_none());
+    e.store.shutdown().await.unwrap();
+}
+
+/// The emergency stop asks nothing of the role bindings: the one administrator there is stops the
+/// provider that their own role comes through. Then the role gives nothing, none is given for the
+/// provider, and its delete is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_is_stopped_whoever_has_a_role_through_it() {
+    let e = Env::new().await;
+    let ada = e.given(&org(), "admin", "ada").await;
+    let stop = format!("{PROVIDER}:disable");
+    let (status, _, body) = e.call(e.user("ada"), "POST", &stop, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(parsed(&body)["spec"]["disabled"], true);
+    let one = format!("{ACME}/{ada}");
+    assert_eq!(e.status(e.user("ada"), "GET", &one).await, 403);
+    let (_, _, body) = e.call(Roles::default(), "GET", &one, json!({})).await;
+    assert_eq!(parsed(&body)["status"]["applies"], false, "{body}");
+    let (status, v) = e.gives(Roles::default(), &org(), "admin", "bea").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains(&ada), "{body}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Not in the way of a provider's delete: a role binding of another provider, one that cannot be
+/// read, one of an earlier project of the name, and one of a project that is gone. Nobody could
+/// find the provider in the second, or remove the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_does_not_name_a_provider_does_not_hold_its_delete_back() {
+    let e = Env::new().await;
+    e.put_provider(true).await;
+    let ids: Vec<_> = (0..4).map(|_| Uuid::now_v7()).collect();
+    let there = Some(uid(&e.store, &web()).await);
+    let gone = Some(Uuid::from_u128(5));
+    let old = Scope::Project {
+        org: Name::new("acme").unwrap(),
+        project: Name::new("old").unwrap(),
+    };
+    let mut of_another = grant(ids[0], &web(), there, "admin", "ada");
+    of_another["principal"]["provider_uid"] = json!(Uuid::from_u128(9));
+    let of_an_earlier = grant(ids[2], &web(), gone, "admin", "ada");
+    let of_none = grant(ids[3], &old, gone, "admin", "ada");
+    e.put_given(&web(), ids[0], of_another).await;
+    e.put_given(&org(), ids[1], json!({"v": 9})).await;
+    e.put_given(&web(), ids[2], of_an_earlier).await;
+    e.put_given(&old, ids[3], of_none).await;
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// The search goes on past its first page of rows, and a refusal names ten at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_search_for_who_names_a_provider_is_whole() {
+    let e = Env::new().await;
+    e.put_provider(true).await;
+    let on = web();
+    let puts = (0..500).map(|i| e.put_given(&on, format!("{i:04}"), json!({})));
+    futures_util::future::join_all(puts).await;
+    let id = Uuid::max();
+    let there = Some(uid(&e.store, &on).await);
+    e.put_given(&on, id, grant(id, &on, there, "viewer", "ann"))
+        .await;
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains(&id.to_string()), "{body}");
+    assert!(!body.contains("and more"), "{body}");
+    for i in 0..9 {
+        e.grant(&org(), "viewer", &format!("u{i}")).await;
+    }
+    let (_, body) = e.delete_provider().await;
+    assert_eq!(body.matches("roleBindings/").count(), 10, "{body}");
+    assert!(!body.contains("and more"), "{body}");
+    e.grant(&org(), "viewer", "u9").await;
+    let (_, body) = e.delete_provider().await;
+    assert_eq!(body.matches("roleBindings/").count(), 10, "{body}");
+    assert!(body.contains(", and more"), "{body}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A provider enabled again once its delete read it, and a role given to a user of it, before the
+/// delete's search or after it: it is not deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_given_while_its_provider_is_deleted_keeps_the_provider() {
+    for (stop, want) in [
+        (IDP_KEY, StatusCode::BAD_REQUEST),
+        (WEB_STATE, StatusCode::CONFLICT),
+    ] {
+        let e = Env::new().await;
+        e.put_provider(true).await;
+        // The search looks up the project of this one, once it has read the project's.
+        let (id, earlier) = (Uuid::now_v7(), Some(Uuid::from_u128(5)));
+        e.put_given(&web(), id, grant(id, &web(), earlier, "viewer", "ann"))
+            .await;
+        let (reached, go) = e.store.pause_after_next_get(at(stop));
+        let given = async {
+            reached.await.unwrap();
+            e.put_provider(false).await;
+            let (status, v) = e.gives(Roles::default(), &web(), "viewer", "ann").await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            drop(go);
+        };
+        let ((status, body), ()) = tokio::join!(e.delete_provider(), given);
+        assert_eq!(status, want, "{stop}: {body}");
+        assert!(e.store.get(&at(IDP_KEY)).await.unwrap().is_some());
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// One delete at a time looks for the roles that rest on a provider: another is told to come again,
+/// and one that comes less than a minute after a change of the organization's providers does not
+/// look at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_search_for_who_names_a_provider_at_a_time() {
+    let e = Env::new().await;
+    e.given(&org(), "viewer", "vera").await;
+    e.put_provider(true).await;
+    let too_many = StatusCode::TOO_MANY_REQUESTS;
+    let search = e.st.loads.search().unwrap();
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, too_many, "{body}");
+    assert!(body.contains("another delete"), "{body}");
+    drop(search);
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let rfc3339 = &time::format_description::well_known::Rfc3339;
+    let time = crate::handlers::now().format(rfc3339).unwrap();
+    let change = json!({"v": 1, "time": time});
+    e.put("iam/orgs/acme/providerchange", change).await;
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, too_many, "{body}");
+    assert!(body.contains("less than a minute ago"), "{body}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A provider whose record cannot be read keeps every user of the organization out: role bindings do
+/// not hold back its delete by its etag. They give nothing after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_provider_is_deleted_all_the_same() {
+    let e = Env::new().await;
+    let id = e.given(&org(), "admin", "ada").await;
+    e.put_raw(IDP_KEY, b"{".to_vec()).await;
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let v = parsed(&body);
+    let said = v["error"]["message"].as_str().unwrap();
+    let etag = said.split_once("etag ").unwrap().1.replace('"', "%22");
+    let named = format!("{PROVIDER}?etag={etag}");
+    let status = e.status(Roles::default(), "DELETE", &named).await;
+    assert_eq!(status, StatusCode::OK);
+    let one = format!("{ACME}/{id}");
+    let (_, _, left) = e.call(Roles::default(), "GET", &one, json!({})).await;
+    assert_eq!(parsed(&left)["status"]["reason"], "provider_gone");
+    e.store.shutdown().await.unwrap();
+}
+
 /// I8, I10: whoever signed in through a provider that is disabled once they were let in gives no
 /// role, also not to a user of another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

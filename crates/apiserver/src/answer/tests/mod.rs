@@ -87,6 +87,8 @@ struct Stored {
     platform_images: Vec<Image>,
     volume_types: Vec<VolumeType>,
     provider_networks: Vec<ProviderNetwork>,
+    /// Whether there are role bindings, which name the provider.
+    bindings: bool,
 }
 
 fn json_of(v: &impl Serialize) -> Vec<u8> {
@@ -141,6 +143,7 @@ impl Stored {
             provider_networks: catalog(samples::provider_network(), "net", |n| {
                 n.spec.tenants = false;
             }),
+            bindings: true,
         }
     }
 
@@ -247,6 +250,9 @@ impl Stored {
                 self.project.metadata.uid,
             ),
         ] {
+            if !self.bindings {
+                break;
+            }
             let RoleBinding { metadata, spec, .. } = samples::role_binding();
             let spec = spec.unwrap();
             let mut stored = BindingRecord {
@@ -478,7 +484,8 @@ fn row(route: &Route) -> Option<Row> {
         if route.verb == Verb::Delete {
             let enabled = with(|s| s.providers[0].spec.disabled = false);
             return Some(
-                nothing(ask(live(), "", ""))
+                nothing(ask(with(|s| s.bindings = false), "", ""))
+                    .refuses(400, ask(live(), "", ""))
                     .refuses(400, ask(enabled, "", ""))
                     .refuses(409, ask(live(), &stale, "")),
             );
