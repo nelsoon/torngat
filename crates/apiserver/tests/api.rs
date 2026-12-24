@@ -661,7 +661,7 @@ fn other_key_of(b: u8) -> ClientKey {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_get_update_delete() {
     let e = env().await;
-    // Server-set fields in the body are ignored; unknown top-level fields too.
+    // Server-set fields in the body are ignored.
     let (s, op) = call(
         &e.app,
         "POST",
@@ -4385,6 +4385,29 @@ async fn instance_disks() {
 fn vm_1_boot() -> torngat_store::Key {
     let segs = ["orgs", "acme", "projects", "web", "volumes", "vm-1-boot"];
     torngat_store::Key::new("storage", segs).unwrap()
+}
+
+/// A misspelt `keep` is refused, not left out: the boot disk would go with the instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_misspelt_keep_makes_no_instance() {
+    let e = storage_env().await;
+    let uri = format!("{BASE}?instance_id=vm-1");
+    let create = async |keep: &str| {
+        let disk = json!({"volume_type": "fast", "size_gib": 10, keep: true});
+        let spec = json!({"vcpus": 1, "memory_mib": 512, "boot_disk": disk});
+        call(&e.app, "POST", &uri, Some(json!({"spec": spec})), true).await
+    };
+    let (s, v) = create("kep").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    let one = format!("{BASE}/vm-1");
+    let (s, _) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, v) = create("keep").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(v["spec"]["boot_disk"]["keep"], true);
+    e.store.shutdown().await.unwrap();
 }
 
 /// #602: `keep` changed and the instance deleted right after, with no disks pass in between (no

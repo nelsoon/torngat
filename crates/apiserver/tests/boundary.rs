@@ -63,12 +63,18 @@ async fn call(
     uri: &str,
     body: Option<&Value>,
 ) -> (StatusCode, Value) {
+    let body = body.map_or_else(Body::empty, |v| Body::from(v.to_string()));
+    send(app, method, uri, body).await
+}
+
+/// [`call`], with its body as it is sent.
+async fn send(app: &Router, method: Method, uri: &str, body: Body) -> (StatusCode, Value) {
     let req = Request::builder()
         .method(method)
         .uri(uri)
         .extension(testing::admin())
         .header("content-type", "application/json")
-        .body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+        .body(body)
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
@@ -374,6 +380,86 @@ async fn what_the_server_sets_is_never_taken_from_a_client() {
         }
         assert_eq!(f, h);
     }
+}
+
+/// Where each object in `v` is, as JSON pointers.
+fn objects(v: &Value, at: &str) -> Vec<String> {
+    let below: Vec<_> = match v {
+        Value::Object(fields) => fields.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        Value::Array(items) => {
+            let items = items.iter().enumerate();
+            items.map(|(i, v)| (i.to_string(), v)).collect()
+        }
+        _ => Vec::new(),
+    };
+    let own = v.is_object().then(|| at.to_owned());
+    let below = below.into_iter();
+    let below = below.flat_map(|(k, v)| objects(v, &format!("{at}/{k}")));
+    own.into_iter().chain(below).collect()
+}
+
+/// A create with a field that the kind does not have, in any object of its body, or with a name
+/// twice, is refused with the fixed message, for every kind, and makes nothing; the same request
+/// without it makes the object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
+    const SAID: &str = "invalid request body: it is not the JSON this request takes (what was \
+                        sent is not repeated)";
+    let e = env().await;
+    let key = format!("torngatk1-sha256:{}", "a".repeat(64));
+    // Those without a spec: their collection is not a path of one of `kinds`.
+    let mut creates = vec![
+        (
+            "/v1/platform/nodeRegistrations?node_registration_id=n9".to_owned(),
+            json!({"roles": ["compute"], "labels": {"a": "1"}}),
+            None,
+        ),
+        (
+            "/v1/platform/joinTokens".to_owned(),
+            json!({"node": "n9"}),
+            None,
+        ),
+        (
+            "/v1/platform/adminKeys".to_owned(),
+            json!({"name": "new", "fingerprint": key}),
+            None,
+        ),
+    ];
+    creates.extend(kinds().into_iter().filter_map(|k| {
+        let (collection, id) = k.create?;
+        let uri = format!("{collection}?{id}={}", k.name);
+        Some((
+            uri,
+            json!({"spec": k.spec, "labels": {"a": "1"}}),
+            Some(k.one),
+        ))
+    }));
+    for (uri, good, one) in creates {
+        let text = good.to_string();
+        let mut bad = vec![text.replace(r#""a":"1""#, r#""a":"1","a":"2""#)];
+        for at in objects(&good, "") {
+            // Any name is a label's.
+            if at != "/labels" {
+                let mut body = good.clone();
+                body.pointer_mut(&at).unwrap()["unheard_of"] = json!(1);
+                bad.push(body.to_string());
+            }
+        }
+        for (field, v) in good.as_object().unwrap() {
+            bad.push(text.replacen('{', &format!(r#"{{"{field}":{v},"#), 1));
+        }
+        for body in bad.into_iter().filter(|b| *b != text) {
+            let answer = send(&e.app, Method::POST, &uri, Body::from(body.clone())).await;
+            assert_eq!(refused(&body, &answer), SAID, "{uri}: {body}");
+        }
+        if let Some(one) = one {
+            let (s, v) = call(&e.app, Method::GET, &one, None).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+        }
+        let (s, v) = call(&e.app, Method::POST, &uri, Some(&good)).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+    }
+    e.store.shutdown().await.unwrap();
 }
 
 /// The message of a request refused as invalid.
