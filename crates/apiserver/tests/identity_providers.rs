@@ -1018,27 +1018,43 @@ async fn each_write_of_a_provider_moves_the_organization_s_state_key() {
 }
 
 /// The emergency stop needs no etag and keeps the rest, a sign-out later than now too. What takes a
-/// stop or a sign-out back needs the etag, also as the one field sent.
+/// stop or a sign-out back needs the etag, also as the one field sent. The platform's provider is
+/// under the same rules.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_of_one_field_keeps_the_stop_and_the_sign_out() {
     let e = Env::with_corp().await;
-    let enable = format!("{CORP}:enable");
+    let (code, _, made) = e.try_create_ops("ops", "https://idp.example").await;
+    assert_eq!(code, 200, "{made}");
+    for (uri, record) in [(CORP, RECORD), (OPS, OPS_RECORD)] {
+        keeps_the_stop_and_the_sign_out(&e, uri, record).await;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+async fn keeps_the_stop_and_the_sign_out(e: &Env, provider: &str, record: &str) {
+    let enable = format!("{provider}:enable");
     let later = json!("2099-01-01T00:00:00Z");
-    e.edit(RECORD, |v| v["spec"]["tokens_not_before"] = later.clone())
+    e.edit(record, |v| v["spec"]["tokens_not_before"] = later.clone())
         .await;
-    let before = e.ok("GET", CORP, None).await["spec"].take();
-    let (code, _, stopped) = e.disable(CORP).await;
+    let before = e.ok("GET", provider, None).await["spec"].take();
+    let (code, _, stopped) = e.disable(provider).await;
     assert_eq!(code, 200, "{stopped}");
     let mut want = before;
     want["disabled"] = json!(true);
     assert_eq!(stopped["spec"], want);
     e.a_minute_later().await;
+    e.a_minute_later_for_ops().await;
     let stored = e.stored().await;
     // The method, the path, the body but for its etag, and what it changes.
     let one_field = json!({"spec": {"tokens_not_before": null}});
     let takes_back = [
         ("POST", &enable[..], json!({}), ("disabled", json!(false))),
-        ("PATCH", CORP, one_field, ("tokens_not_before", Value::Null)),
+        (
+            "PATCH",
+            provider,
+            one_field,
+            ("tokens_not_before", Value::Null),
+        ),
     ];
     for (method, uri, body, _) in &takes_back {
         let (code, text) = refusal(&e.call(method, uri, Some(body.clone())).await);
@@ -1048,12 +1064,11 @@ async fn a_patch_of_one_field_keeps_the_stop_and_the_sign_out() {
     }
     assert_eq!(e.stored().await, stored);
     for (method, uri, mut body, (field, value)) in takes_back {
-        body["etag"] = e.ok("GET", CORP, None).await["metadata"]["etag"].take();
+        body["etag"] = e.ok("GET", provider, None).await["metadata"]["etag"].take();
         let changed = e.ok(method, uri, Some(body)).await;
         want[field] = value;
         assert_eq!(changed["spec"], want);
     }
-    e.store.shutdown().await.unwrap();
 }
 
 /// A change without an etag that another one comes before is made on what is stored then, or
