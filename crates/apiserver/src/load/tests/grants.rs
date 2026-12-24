@@ -1,0 +1,754 @@
+//! The routes that give and take away roles ([`crate::role_bindings`]), called as the users whom
+//! they are for.
+
+use torngat_api::iam::{NodeKind, RoleBinding, RoleName};
+use torngat_iam::{Catalogue, Role};
+
+use super::*;
+use crate::tenancy::race_tests::{Meanwhile, change_state};
+
+const ACME: &str = "/v1/orgs/acme/roleBindings";
+const WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
+const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";
+const TENANT_ROLES: [&str; 4] = ["viewer", "editor", "auditor", "admin"];
+
+fn collection(on: &Scope) -> &'static str {
+    if *on == web() { WEB } else { ACME }
+}
+
+/// A request for a role binding.
+fn give(role: &str, kind: &str, id: &str) -> Value {
+    json!({"spec": {
+        "role": role,
+        "principal": {"kind": kind, "provider": "idp", "id": id},
+    }})
+}
+
+fn parsed(body: &str) -> Value {
+    serde_json::from_str(body).unwrap()
+}
+
+/// The roles there are, and `granter`, who may make role bindings and holds nothing else.
+fn with_granter() -> Roles {
+    let granter = Role {
+        name: RoleName::new("granter").unwrap(),
+        title: String::new(),
+        description: String::new(),
+        permissions: [Permission::IamRoleBindingsCreate].into(),
+        custom: None,
+    };
+    Roles(Catalogue::predefined().with([granter]).unwrap())
+}
+
+impl Env {
+    /// The ids of the role bindings stored on `on`.
+    async fn ids(&self, on: &Scope) -> Vec<String> {
+        let prefix = given_on(on, "bindings").unwrap();
+        let rows = self.store.list(&prefix, None, 1000).await.unwrap();
+        rows.iter().map(|(k, _)| last_segment(k).into()).collect()
+    }
+
+    /// `who` gives `role` on `on` to the user `id`.
+    async fn gives(
+        &self,
+        who: impl Evaluator + 'static,
+        on: &Scope,
+        role: &str,
+        id: &str,
+    ) -> (StatusCode, Value) {
+        let body = give(role, "user", id);
+        let (status, _, body) = self.call(who, "POST", collection(on), body).await;
+        (status, parsed(&body))
+    }
+
+    /// `who` takes the role binding `id` on `on` away.
+    async fn takes(
+        &self,
+        who: impl Evaluator + 'static,
+        on: &Scope,
+        id: &str,
+    ) -> (StatusCode, Value) {
+        let uri = format!("{}/{id}", collection(on));
+        let (status, _, body) = self.call(who, "DELETE", &uri, json!({})).await;
+        (status, parsed(&body))
+    }
+
+    /// [`Env::grant`]'s id.
+    async fn given(&self, on: &Scope, role: &str, id: &str) -> String {
+        let key = self.grant(on, role, id).await;
+        key.rsplit('/').next().unwrap().to_owned()
+    }
+
+    /// Stores `value` as the role binding `id` on `on`.
+    async fn put_given(&self, on: &Scope, id: impl std::fmt::Display, value: Value) {
+        let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
+        self.put(&key, value).await;
+    }
+
+    /// A provider `off` of the organization, disabled.
+    async fn disabled_provider(&self) -> Uuid {
+        let uid = Uuid::from_u128(9);
+        let mut off = provider(&org(), uid);
+        off["metadata"]["name"] = json!("off");
+        off["spec"]["disabled"] = json!(true);
+        self.put("iam/orgs/acme/providers/off", off).await;
+        uid
+    }
+
+    async fn state(&self, on: &Scope) -> Versioned {
+        let read = self.store.get(&state_key(on).unwrap()).await;
+        read.unwrap().unwrap()
+    }
+}
+
+/// I10: whoever gives a role holds all of it there. An administrator gives each of the four roles, on
+/// the organization and on its project; one of the project alone not on the organization. An editor
+/// gives none, and neither does who may make role bindings and holds nothing else. What is refused
+/// writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_one_grants_a_role_they_do_not_hold() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ada").await;
+    e.grant(&web(), "admin", "pat").await;
+    e.grant(&org(), "editor", "eddy").await;
+    e.grant(&org(), "granter", "greg").await;
+    let greg = As(e.user("greg").0, with_granter());
+    let create = Permission::IamRoleBindingsCreate;
+    let before = (e.ids(&org()).await, e.ids(&web()).await);
+    for role in TENANT_ROLES {
+        for (on, (status, v), may_create) in [
+            (
+                org(),
+                e.gives(e.user("eddy"), &org(), role, "x").await,
+                false,
+            ),
+            (
+                web(),
+                e.gives(e.user("eddy"), &web(), role, "x").await,
+                false,
+            ),
+            (
+                org(),
+                e.gives(e.user("pat"), &org(), role, "x").await,
+                false,
+            ),
+            (org(), e.gives(greg.clone(), &org(), role, "x").await, true),
+            (web(), e.gives(greg.clone(), &web(), role, "x").await, true),
+        ] {
+            let what = format!("{role} on {on:?}: {v}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}");
+            let detail = &v["error"]["details"][0];
+            let lacks = Permission::from_name(detail["permission"].as_str().unwrap()).unwrap();
+            assert_eq!(lacks != create, may_create, "{what}");
+            let holding = Catalogue::predefined().holding(lacks, NodeKind::Project);
+            let named = detail["roles"].as_array().unwrap();
+            assert!(holding.iter().all(|r| named.contains(&json!(r))), "{what}");
+            let said = v["error"]["message"].as_str().unwrap();
+            let of_role = said.starts_with(&format!("the role {role} is given only by"));
+            assert_eq!(of_role, may_create, "{what}");
+        }
+    }
+    assert_eq!((e.ids(&org()).await, e.ids(&web()).await), before);
+    for role in TENANT_ROLES {
+        for (who, on) in [("ada", org()), ("ada", web()), ("pat", web())] {
+            let to = format!("{who}-s-{role}");
+            let (status, v) = e.gives(e.user(who), &on, role, &to).await;
+            assert_eq!(status, StatusCode::OK, "{who}, {role} on {on:?}: {v}");
+            // And it is what the gate reads.
+            let project = "/v1/orgs/acme/projects/web";
+            let read = e.status(e.user(&to), "GET", project).await;
+            assert_eq!(read, StatusCode::OK, "{to}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// I8, I10: a role given is decided on again with the write. Who loses theirs once they were let in,
+/// before or after what is there was read, gives nothing; nor does who is left with a role that
+/// gives less.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_is_not_given_on_an_old_decision() {
+    for after in [false, true] {
+        for (left, why) in [
+            ("editor", "iam.roleBindings.create is not granted"),
+            (
+                "granter",
+                "the role admin is given only by who holds all of it",
+            ),
+        ] {
+            let e = Env::new().await;
+            let admin = e.grant(&web(), "admin", "pat").await;
+            e.grant(&web(), left, "pat").await;
+            let (reached, go) = if after {
+                e.store.pause_after_next_get(at(WEB_STATE))
+            } else {
+                e.store.pause_next_get(at(WEB_STATE))
+            };
+            let taken = async {
+                reached.await.unwrap();
+                e.revoke(&web(), &admin).await;
+                drop(go);
+            };
+            let pat = As(e.user("pat").0, with_granter());
+            let asked = ("POST", WEB, give("admin", "user", "x"));
+            let (status, body) = e.call_beside(pat, asked, taken).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{after}: {body}");
+            assert!(body.contains(why), "{after}, {left}: {body}");
+            assert_eq!(e.ids(&web()).await.len(), 1, "{after}, {left}");
+            e.store.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// What is asked for must be there: an identity provider that is not disabled, of which the server
+/// sets the uid, and a role that is given on that kind of node. No custom role and no service account
+/// is there yet. Nothing refused is written, whoever asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_is_given_only_to_who_there_is_and_where_it_goes() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ada").await;
+    e.disabled_provider().await;
+    let before = e.ids(&org()).await;
+    let with = |at: &str, field: &str, value: Value| {
+        let mut body = give("viewer", "user", "x");
+        body.pointer_mut(at).unwrap()[field] = value;
+        body
+    };
+    let app = |owner: Value| json!({"kind": "service_account", "owner": owner, "account": "app"});
+    let acme = app(json!({"kind": "organization", "org": "acme"}));
+    let operators = app(json!({"kind": "platform"}));
+    let (role, spec, who) = ("role", "/spec", "/spec/principal");
+    let unread = "a field that is missing, not known or of another type";
+    for (body, why) in [
+        (
+            with(spec, role, json!("platform.viewer")),
+            "on the platform only",
+        ),
+        (
+            with(spec, role, json!("billing")),
+            "there is no role billing",
+        ),
+        (
+            with(spec, "role_owner", json!("organization")),
+            "no custom role viewer",
+        ),
+        (with(spec, "role_owner", json!("project")), "role_owner is"),
+        (with(spec, "role_uid", json!(IDP)), "set by the server"),
+        (with(who, "provider_uid", json!(IDP)), "set by the server"),
+        (
+            with(who, "provider", json!("none")),
+            "no identity provider none",
+        ),
+        (
+            with(who, "provider", json!("off")),
+            "identity provider off is disabled",
+        ),
+        (with(who, "id", json!("a\nb")), "principal.id"),
+        (
+            with(spec, "principal", acme),
+            "no service account orgs/acme/",
+        ),
+        (with(spec, "principal", operators), "its own organization"),
+        (with("", "metadata", json!({})), unread),
+        (with(spec, "until", json!(1)), unread),
+    ] {
+        let by_key = e.call(Roles::default(), "POST", ACME, body.clone()).await;
+        let by_admin = e.call(e.user("ada"), "POST", ACME, body.clone()).await;
+        for (status, _, said) in [by_key, by_admin] {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {said}");
+            let known = why != unread;
+            assert!(!known || said.contains(why), "{body}: {said}");
+        }
+    }
+    assert_eq!(e.ids(&org()).await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The answer to a create, to a get and in a list is the same, with all that the server set; and a
+/// create and a removal put the state key of the node again, as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_given_is_read_back_and_moves_the_state_key() {
+    let e = Env::new().await;
+    for on in [org(), web()] {
+        let before = e.state(&on).await;
+        let body = give("viewer", "group", "Ops team");
+        let made = e
+            .call(Roles::default(), "POST", collection(&on), body)
+            .await;
+        assert_eq!(made.0, StatusCode::OK, "{}", made.2);
+        let made: RoleBinding = serde_json::from_str(&made.2).unwrap();
+        let id = made.metadata.uid.clone();
+        let shown = serde_json::to_value(&made).unwrap();
+        let known = json!({
+            "metadata": {
+                "uid": id, "node": node(&on), "node_uid": uid(&e.store, &on).await,
+                "create_time": shown["metadata"]["create_time"],
+                // Not the name of the administrator's key.
+                "created_by": "platform", "origin": "direct",
+            },
+            "spec": {"role": "viewer", "principal": {
+                "kind": "group", "provider": "idp", "provider_uid": IDP, "id": "Ops team",
+            }},
+            "status": {"applies": true},
+        });
+        assert_eq!(shown, known);
+        assert!(shown["metadata"]["create_time"].is_string());
+        let one = format!("{}/{id}", collection(&on));
+        let read = e.call(Roles::default(), "GET", &one, json!({})).await;
+        assert_eq!((read.0, parsed(&read.2)), (StatusCode::OK, known.clone()));
+        let all = e
+            .call(Roles::default(), "GET", collection(&on), json!({}))
+            .await;
+        assert_eq!(parsed(&all.2), json!({"items": [known]}));
+        let given = e.state(&on).await;
+        assert_eq!(given.value, before.value);
+        assert!(given.revision > before.revision);
+        assert_eq!(e.takes(Roles::default(), &on, &id).await.0, StatusCode::OK);
+        let taken = e.state(&on).await;
+        assert_eq!(taken.value, before.value);
+        assert!(taken.revision > given.revision);
+        for method in ["GET", "DELETE"] {
+            assert_eq!(e.status(Roles::default(), method, &one).await, 404);
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// I14: the same role is not given twice to the same user, also when many ask at once; the refusal
+/// names the role binding there is. Another kind, identifier, role or node is another one, and what
+/// gives nothing is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_made_twice_is_refused() {
+    let e = Env::new().await;
+    let (old, gone) = (Uuid::now_v7(), Some(Uuid::from_u128(5)));
+    let of_an_old_one = grant(old, &web(), gone, "viewer", "ann");
+    e.put_given(&web(), old, of_an_old_one).await;
+    let on = web();
+    let ask = |_| e.gives(Roles::default(), &on, "viewer", "ann");
+    let asked = futures_util::future::join_all((0..8).map(ask)).await;
+    let made: Vec<_> = asked.iter().filter(|(s, _)| *s == StatusCode::OK).collect();
+    assert_eq!(made.len(), 1, "{asked:?}");
+    let id = &made[0].1["metadata"]["uid"];
+    for (status, v) in asked.iter().filter(|(s, _)| *s != StatusCode::OK) {
+        assert_eq!(*status, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["status"], "ALREADY_EXISTS");
+        let detail = &v["error"]["details"][0];
+        assert_eq!(detail["reason"], "ROLE_ALREADY_GIVEN");
+        assert_eq!(detail["metadata"], json!({"role_binding": id}));
+    }
+    for (on, role, kind, id) in [
+        (web(), "viewer", "group", "ann"),
+        (web(), "viewer", "user", "Ann"),
+        (web(), "editor", "user", "ann"),
+        (org(), "viewer", "user", "ann"),
+    ] {
+        let asked = give(role, kind, id);
+        let made = e.call(Roles::default(), "POST", collection(&on), asked);
+        let (status, _, body) = made.await;
+        assert_eq!(status, StatusCode::OK, "{role} to {kind} {id}: {body}");
+    }
+    assert_eq!(e.ids(&web()).await.len(), 5);
+    e.store.shutdown().await.unwrap();
+}
+
+/// I14: 256 on a node, every one stored counted, also what cannot be read and what is an earlier
+/// object's: one more would refuse every user there (`a_read_over_its_bound_refuses`). Two that ask
+/// for the last place at once do not both get it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_257th_grant_is_refused() {
+    let e = Env::new().await;
+    let gone = Some(Uuid::from_u128(5));
+    for i in 0..MAX_ROLE_BINDINGS_PER_NODE - 2 {
+        let id = Uuid::now_v7();
+        let value = match i % 2 {
+            0 => json!({"v": 9}),
+            _ => grant(id, &web(), gone, "viewer", "old"),
+        };
+        e.put_given(&web(), id, value).await;
+    }
+    e.grant(&web(), "viewer", "vera").await;
+    let on = web();
+    let (a, b) = tokio::join!(
+        e.gives(Roles::default(), &on, "viewer", "a"),
+        e.gives(Roles::default(), &on, "viewer", "b")
+    );
+    let made = [&a, &b]
+        .iter()
+        .filter(|(s, _)| *s == StatusCode::OK)
+        .count();
+    assert_eq!(made, 1, "{a:?} {b:?}");
+    let (status, v) = e.gives(Roles::default(), &web(), "viewer", "c").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
+    assert!(v.to_string().contains("has 256 role bindings"), "{v}");
+    assert_eq!(e.ids(&web()).await.len(), MAX_ROLE_BINDINGS_PER_NODE);
+    let read = e.status(e.user("vera"), "GET", NETWORKS).await;
+    assert_eq!(read, StatusCode::OK);
+    e.store.shutdown().await.unwrap();
+}
+
+/// I11: the last role binding that gives someone `admin` on the organization stays, whoever asks and
+/// whatever else is there: another role, `admin` on a project, one that cannot be read, or one
+/// through a provider that is disabled. With another it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_admin_grant_is_not_removed() {
+    let e = Env::new().await;
+    let ada = e.given(&org(), "admin", "ada").await;
+    let editor = e.given(&org(), "editor", "eddy").await;
+    let on_web = e.given(&web(), "admin", "pat").await;
+    e.put_given(&org(), "damaged", json!({"v": 9})).await;
+    let (id, off) = (Uuid::now_v7(), e.disabled_provider().await);
+    let mut through_off = grant(id, &org(), Some(e.acme), "admin", "olaf");
+    through_off["principal"]["provider_uid"] = json!(off);
+    e.put_given(&org(), id, through_off).await;
+    let before = e.ids(&org()).await;
+    let refused = |(status, v): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["status"], "WOULD_LOCK_OUT", "{v}");
+    };
+    refused(e.takes(e.user("ada"), &org(), &ada).await);
+    refused(e.takes(Roles::default(), &org(), &ada).await);
+    assert_eq!(e.ids(&org()).await, before);
+    // None of the others is the last administrator's.
+    for id in [&editor, &id.to_string(), "damaged"] {
+        assert_eq!(e.takes(e.user("ada"), &org(), id).await.0, 200, "{id}");
+    }
+    assert_eq!(e.takes(e.user("pat"), &web(), &on_web).await.0, 200);
+    refused(e.takes(e.user("ada"), &org(), &ada).await);
+    assert_eq!(e.gives(e.user("ada"), &org(), "admin", "bea").await.0, 200);
+    assert_eq!(e.takes(e.user("ada"), &org(), &ada).await.0, 200);
+    let left = e.gives(e.user("ada"), &org(), "viewer", "x").await;
+    assert_eq!(left.0, StatusCode::FORBIDDEN);
+    e.store.shutdown().await.unwrap();
+}
+
+/// I11, E16: of two administrators whose roles are taken away at once, one stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_admins_cannot_remove_each_other() {
+    for after in [false, true] {
+        let e = Env::new().await;
+        let ada = e.given(&org(), "admin", "ada").await;
+        let bea = e.given(&org(), "admin", "bea").await;
+        let (on, state) = (org(), state_key(&org()).unwrap());
+        let (reached, go) = if after {
+            e.store.pause_after_next_get(state)
+        } else {
+            e.store.pause_next_get(state)
+        };
+        // By the administrator's key, so that the rule alone refuses.
+        let first = e.takes(Roles::default(), &on, &bea);
+        let second = async {
+            reached.await.unwrap();
+            let taken = e.takes(e.user("bea"), &on, &ada).await;
+            drop(go);
+            taken
+        };
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+        assert_eq!(first.0, StatusCode::CONFLICT, "{}", first.1);
+        assert_eq!(first.1["error"]["status"], "WOULD_LOCK_OUT");
+        assert_eq!(e.ids(&org()).await, [bea]);
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// I7, I8: from the answer of the removal on, the role gives nothing; and a write it let in before,
+/// on its way when it is removed through the route, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_binding_is_refused_at_once() {
+    const FAST: &str = "platform/volumetypes/fast";
+    for on in [org(), web()] {
+        let e = Env::new().await;
+        let editor = e.given(&on, "editor", "eddy").await;
+        let fast = json!({
+            "metadata": {"name": "fast", "scope": Scope::Platform, "uid": Uuid::now_v7()},
+            "spec": {"pools": []},
+        });
+        e.put(FAST, fast).await;
+        let new = "/v1/orgs/acme/projects/web/volumes?volume_id=v1";
+        let body = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+        let taken = async || {
+            let (status, v) = e.takes(Roles::default(), &on, &editor).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+        };
+        let asked = ("POST", new, body, FAST);
+        let (status, body) = e.call_then(e.user("eddy"), asked, taken).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{on:?}: {body}");
+        let volumes = Prefix::new("storage", []).unwrap();
+        let made = e.store.list(&volumes, None, 1).await.unwrap();
+        assert!(made.is_empty());
+        let read = e.status(e.user("eddy"), "GET", NETWORKS).await;
+        assert_eq!(read, StatusCode::FORBIDDEN, "{on:?}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// While a project is being deleted a role on it can be taken away and none is given. The delete
+/// that is under way then looks again, and ends the project, or puts it back when something is in it
+/// or a freeze is on it (#552).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_works_in_a_deleting_project() {
+    for (meanwhile_put, refused) in [
+        (None, ""),
+        (
+            Some("network/orgs/acme/projects/web/networks/n1"),
+            "is not empty",
+        ),
+        (Some("holds/orgs/acme/projects/web"), "is frozen"),
+    ] {
+        let e = Env::new().await;
+        let web_uid = uid(&e.store, &web()).await;
+        let viewer = e.given(&web(), "viewer", "vera").await;
+        let (reached, go) = e.store.pause_after_next_put(at(WEB_STATE));
+        let meanwhile = async {
+            reached.await.unwrap();
+            let marked = e.state(&web()).await;
+            let (status, v) = e.gives(Roles::default(), &web(), "viewer", "x").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+            assert!(v.to_string().contains("being deleted"), "{v}");
+            let (status, v) = e.takes(Roles::default(), &web(), &viewer).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            let now = e.state(&web()).await;
+            assert_eq!(now.value, marked.value);
+            assert!(now.revision > marked.revision);
+            if let Some(key) = meanwhile_put {
+                e.put(key, json!({})).await;
+            }
+            drop(go);
+        };
+        let uri = format!("/v1/orgs/acme/projects/web?uid={web_uid}");
+        let asked = ("DELETE", uri.as_str(), json!({}));
+        let (status, body) = e.call_beside(Roles::default(), asked, meanwhile).await;
+        let state = e.store.get(&at(WEB_STATE)).await.unwrap();
+        if meanwhile_put.is_some() {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains(refused), "{body}");
+            let state = read_state(&web(), &state.unwrap()).unwrap().state;
+            assert_eq!(state, torngat_api::tenancy::State::Active);
+        } else {
+            assert_eq!((status, state), (StatusCode::OK, None), "{body}");
+        }
+        assert!(e.ids(&web()).await.is_empty());
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// A project that is gone, or made again, has none of the old one's role bindings to show or to
+/// take away, also when that happens once the request was let in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_for_role_bindings_is_about_one_project() {
+    for (meanwhile, want) in [
+        (Meanwhile::MadeAgain, StatusCode::CONFLICT),
+        (Meanwhile::Deleted, StatusCode::NOT_FOUND),
+        (Meanwhile::Unreadable, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        for method in ["GET", "POST", "DELETE"] {
+            let e = Env::new().await;
+            let id = e.given(&web(), "viewer", "vera").await;
+            let one = format!("{WEB}/{id}");
+            let uri = if method == "POST" { WEB } else { &one };
+            let web_uid = uid(&e.store, &web()).await;
+            let (reached, go) = e.store.pause_next_get(at(WEB_STATE));
+            let change = async {
+                reached.await.unwrap();
+                change_state(&e.st, &web(), web_uid, meanwhile).await;
+                drop(go);
+            };
+            let asked = (method, uri, give("viewer", "user", "x"));
+            let (status, body) = e.call_beside(Roles::default(), asked, change).await;
+            assert_eq!(status, want, "{method} {meanwhile:?}: {body}");
+            assert_eq!(e.ids(&web()).await, [id], "{method} {meanwhile:?}");
+            e.store.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// Q720 a: a role binding that cannot be read is in the list like the others, with its id, its node
+/// and the reason, and nothing of what is stored; it is removed by that id, a UUID or not. Those that
+/// give nothing for another reason are shown whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_role_binding_is_listed_and_removed() {
+    let e = Env::new().await;
+    let whole = e.given(&org(), "admin", "ada").await;
+    let of_none = Uuid::now_v7();
+    let mut stored = grant(of_none, &org(), Some(e.acme), "viewer", "vera");
+    stored["principal"]["provider_uid"] = json!(Uuid::from_u128(77));
+    e.put_given(&org(), of_none, stored).await;
+    let under_another_id = grant(Uuid::now_v7(), &org(), Some(e.acme), "admin", "secret");
+    for (id, value) in [
+        (
+            Uuid::now_v7().to_string(),
+            json!({"v": 9, "note": "secret"}),
+        ),
+        ("other".to_owned(), under_another_id),
+    ] {
+        e.put_given(&org(), &id, value).await;
+        let unread = json!({
+            "metadata": {"uid": id, "node": node(&org())},
+            "status": {"applies": false, "reason": "unreadable"},
+        });
+        let (status, _, all) = e.call(e.user("ada"), "GET", ACME, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{all}");
+        let all = parsed(&all);
+        let items = all["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{all}");
+        assert!(items.contains(&unread), "{all}");
+        let by_id = |id: &str| {
+            let mut found = items.iter().filter(|b| b["metadata"]["uid"] == id);
+            found.next().unwrap()
+        };
+        assert_eq!(by_id(&whole)["status"], json!({"applies": true}));
+        let vera_s = by_id(&of_none.to_string());
+        let gone = json!({"applies": false, "reason": "provider_gone"});
+        assert_eq!(vera_s["status"], gone);
+        assert_eq!(vera_s["spec"]["principal"]["id"], "vera");
+        let uri = format!("{ACME}/{id}");
+        let (status, _, one) = e.call(e.user("ada"), "GET", &uri, json!({})).await;
+        assert_eq!((status, parsed(&one)), (StatusCode::OK, unread));
+        let taken = e.takes(e.user("ada"), &org(), &id).await;
+        assert_eq!(taken.0, StatusCode::OK, "{}", taken.1);
+        assert_eq!(e.ids(&org()).await.len(), 2);
+    }
+    // Which provider is gone is not known while the record of one cannot be read.
+    let bad = "iam/orgs/acme/providers/bad";
+    e.put_raw(bad, b"{".to_vec()).await;
+    let uri = format!("{ACME}/{of_none}");
+    let (status, _, one) = e.call(Roles::default(), "GET", &uri, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(parsed(&one)["status"], json!({}));
+    e.store.shutdown().await.unwrap();
+}
+
+/// The pages of a list have every role binding once, in the order of the ids, whatever the ids are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_role_bindings_has_pages() {
+    let e = Env::new().await;
+    for i in 0..3 {
+        e.grant(&web(), "viewer", &format!("u{i}")).await;
+    }
+    e.put_given(&web(), "zz", json!({})).await;
+    let (mut seen, mut pages, mut token) = (Vec::new(), 0, String::new());
+    loop {
+        let uri = format!("{WEB}?page_size=2{token}");
+        let (status, _, page) = e.call(Roles::default(), "GET", &uri, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = parsed(&page);
+        for b in page["items"].as_array().unwrap() {
+            seen.push(b["metadata"]["uid"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        match page["next_page_token"].as_str() {
+            Some(t) => token = format!("&page_token={t}"),
+            None => break,
+        }
+    }
+    assert_eq!((pages, seen), (2, e.ids(&web()).await));
+    e.store.shutdown().await.unwrap();
+}
+
+/// I8, I10: whoever signed in through a provider that is disabled once they were let in gives no
+/// role, also not to a user of another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_giver_whose_provider_is_disabled_gives_nothing() {
+    let e = Env::new().await;
+    e.grant(&web(), "admin", "pat").await;
+    let mut other = provider(&org(), Uuid::from_u128(9));
+    other["metadata"]["name"] = json!("other");
+    e.put("iam/orgs/acme/providers/other", other).await;
+    let before = e.ids(&web()).await;
+    let (reached, go) = e.store.pause_after_next_get(at(WEB_STATE));
+    let disabled = async {
+        reached.await.unwrap();
+        let mut idp = provider(&org(), IDP);
+        idp["spec"]["disabled"] = json!(true);
+        let put = torngat_store::Operation::Put {
+            key: at(IDP_KEY),
+            value: idp.to_string().into_bytes(),
+        };
+        e.moves(&org(), vec![put]).await;
+        drop(go);
+    };
+    let mut body = give("viewer", "user", "x");
+    body["spec"]["principal"]["provider"] = json!("other");
+    let (status, body) = e
+        .call_beside(e.user("pat"), ("POST", WEB, body), disabled)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(e.ids(&web()).await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The role bindings of an organization that is being deleted are not changed: refused before
+/// anything is written, and they go with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_role_binding_of_a_deleting_organization_changes() {
+    let e = Env::new().await;
+    let id = e.given(&org(), "viewer", "vera").await;
+    change_state(&e.st, &org(), e.acme, Meanwhile::DeleteBegan).await;
+    let before = e.state(&org()).await;
+    for (status, v) in [
+        e.takes(Roles::default(), &org(), &id).await,
+        e.gives(Roles::default(), &org(), "viewer", "x").await,
+    ] {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+        assert_eq!(v["error"]["message"], "orgs/acme is being deleted");
+    }
+    assert_eq!(e.state(&org()).await.revision, before.revision);
+    assert_eq!(e.ids(&org()).await, [id]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// I11: while the record of a provider cannot be read, an administrator who may be of that provider
+/// is not taken for none: the last is not removed, and one beside another who applies is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_admin_of_an_unreadable_provider_stays() {
+    let e = Env::new().await;
+    let ada = e.given(&org(), "admin", "ada").await;
+    let editor = e.given(&org(), "editor", "eddy").await;
+    e.put_raw(IDP_KEY, b"{".to_vec()).await;
+    let (status, v) = e.takes(Roles::default(), &org(), &ada).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["status"], "WOULD_LOCK_OUT", "{v}");
+    let editor = e.takes(Roles::default(), &org(), &editor).await;
+    assert_eq!(editor.0, StatusCode::OK, "{}", editor.1);
+    let mut other = provider(&org(), Uuid::from_u128(9));
+    other["metadata"]["name"] = json!("other");
+    e.put("iam/orgs/acme/providers/other", other).await;
+    let id = Uuid::now_v7();
+    let mut through_other = grant(id, &org(), Some(e.acme), "admin", "olaf");
+    through_other["principal"]["provider_uid"] = json!(Uuid::from_u128(9));
+    e.put_given(&org(), id, through_other).await;
+    let (status, v) = e.takes(Roles::default(), &org(), &ada).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A node with more role bindings than one read takes, which nothing makes, is not listed; one can
+/// still be removed, after which it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_over_its_bound_is_repaired() {
+    let e = Env::new().await;
+    let on = web();
+    let puts = (0..=MAX_ROLE_BINDINGS_PER_NODE)
+        .map(|i| e.put_given(&on, format!("{i:03}"), json!({"v": 9})));
+    futures_util::future::join_all(puts).await;
+    let list = async || e.status(Roles::default(), "GET", WEB).await;
+    assert_eq!(list().await, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, v) = e.takes(Roles::default(), &on, "000").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(list().await, StatusCode::OK);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A page token that can be no id of a role binding is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_token_that_is_no_id_is_refused() {
+    let e = Env::new().await;
+    for (token, want) in [("zz", 200), ("", 400), ("A", 400), ("a%2Fb", 400)] {
+        let uri = format!("{WEB}?page_token={token}");
+        let (status, _, body) = e.call(Roles::default(), "GET", &uri, json!({})).await;
+        assert_eq!(status, want, "{token}: {body}");
+    }
+    e.store.shutdown().await.unwrap();
+}

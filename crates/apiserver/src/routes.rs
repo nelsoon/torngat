@@ -566,7 +566,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         self, admin_keys, backup, host_networks, join_tokens, members, nodes, organizations,
         placement, pools, provider_networks, registrations, removals, settings, volume_types,
     };
-    use crate::{catalog, console, identity_providers, images, networks, storage, tenancy};
+    use crate::{
+        catalog, console, identity_providers, images, networks, role_bindings, storage, tenancy,
+    };
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
@@ -606,6 +608,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATION: &str = "/v1/orgs/{org}";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
+    const ORGANIZATION_BINDINGS: &str = "/v1/orgs/{org}/roleBindings";
+    const ORGANIZATION_BINDING: &str = "/v1/orgs/{org}/roleBindings/{binding}";
+    const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
+    const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
@@ -1317,6 +1323,62 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        ORGANIZATION_BINDINGS,
+        Reads,
+        organization(IamRoleBindingsList),
+        role_bindings::list_role_bindings,
+    )
+    .add(
+        Post,
+        ORGANIZATION_BINDINGS,
+        Writes,
+        organization(IamRoleBindingsCreate),
+        role_bindings::create_role_binding,
+    )
+    .add(
+        Get,
+        ORGANIZATION_BINDING,
+        Reads,
+        organization(IamRoleBindingsGet),
+        role_bindings::get_role_binding,
+    )
+    .add(
+        Delete,
+        ORGANIZATION_BINDING,
+        Writes,
+        organization(IamRoleBindingsDelete),
+        role_bindings::delete_role_binding,
+    )
+    .add(
+        Get,
+        PROJECT_BINDINGS,
+        Reads,
+        project(IamRoleBindingsList),
+        role_bindings::list_role_bindings,
+    )
+    .add(
+        Post,
+        PROJECT_BINDINGS,
+        Writes,
+        project(IamRoleBindingsCreate),
+        role_bindings::create_role_binding,
+    )
+    .add(
+        Get,
+        PROJECT_BINDING,
+        Reads,
+        project(IamRoleBindingsGet),
+        role_bindings::get_role_binding,
+    )
+    .add(
+        Delete,
+        PROJECT_BINDING,
+        Writes,
+        project(IamRoleBindingsDelete),
+        role_bindings::delete_role_binding,
+    )
+    .add(
+        Get,
         PROJECTS,
         Reads,
         organization(TenancyProjectsList),
@@ -1639,10 +1701,12 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/projects"
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
+                || r.path == "/v1/orgs/{org}/roleBindings"
+                || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
                 || r.path.starts_with("/v1/orgs/{org}/catalog/")
             {
                 // The organization itself, the collection of its projects, its identity providers,
-                // the catalog as it is read in it.
+                // the role bindings on it, the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -1778,8 +1842,12 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput
 /v1/orgs/{org}/projects/{project}/networks
 /v1/orgs/{org}/projects/{project}/networks/{network}
+/v1/orgs/{org}/projects/{project}/roleBindings
+/v1/orgs/{org}/projects/{project}/roleBindings/{binding}
 /v1/orgs/{org}/projects/{project}/volumes
 /v1/orgs/{org}/projects/{project}/volumes/{volume}
+/v1/orgs/{org}/roleBindings
+/v1/orgs/{org}/roleBindings/{binding}
 /v1/version
 ";
         const PLATFORM: &str = "\
@@ -1970,6 +2038,14 @@ POST /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.providers.update
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.providers.update
 DELETE /v1/orgs/{org}/identityProviders/{provider} iam.providers.delete
+GET /v1/orgs/{org}/roleBindings iam.roleBindings.list
+POST /v1/orgs/{org}/roleBindings iam.roleBindings.create
+GET /v1/orgs/{org}/roleBindings/{binding} iam.roleBindings.get
+DELETE /v1/orgs/{org}/roleBindings/{binding} iam.roleBindings.delete
+GET /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.list
+POST /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.create
+GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.get
+DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
@@ -2187,6 +2263,14 @@ POST /v1/orgs/{org}/identityProviders/{provider}: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:disable: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
+GET /v1/orgs/{org}/roleBindings: admin, auditor
+POST /v1/orgs/{org}/roleBindings: admin
+GET /v1/orgs/{org}/roleBindings/{binding}: admin, auditor
+DELETE /v1/orgs/{org}/roleBindings/{binding}: admin
+GET /v1/orgs/{org}/projects/{project}/roleBindings: admin, auditor
+POST /v1/orgs/{org}/projects/{project}/roleBindings: admin
+GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin, auditor
+DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor

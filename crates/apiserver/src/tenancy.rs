@@ -150,7 +150,10 @@ pub(crate) struct Resolved {
 
 /// The state key of `of`, if there is one, and its revision. One that cannot be read is an error,
 /// never "none".
-async fn state_now(st: &AppState, of: &Scope) -> Result<Option<(StateKey, u64)>, ApiError> {
+pub(crate) async fn state_now(
+    st: &AppState,
+    of: &Scope,
+) -> Result<Option<(StateKey, u64)>, ApiError> {
     let Some(v) = st.seam.get(&state_key(of)?).await? else {
         return Ok(None);
     };
@@ -229,14 +232,15 @@ pub(crate) async fn transact_within(
 
 /// Writes `operations` on the condition that the state key of `of` is at the revision `at`
 /// (`None`: that there is none), and on `more`. The store's own answer. For a delete, which writes
-/// the state key, or writes when there is none any more; every other write goes through
+/// the state key, or writes when there is none any more, and for a role binding, which is made and
+/// removed on what was read of its node at that revision; every other write goes through
 /// [`transact_within`]. `kv`: the request's [`Authorized`], or the store's handle for what an object
 /// that is gone left, which is nobody's.
-async fn write_at(
+pub(crate) async fn write_at(
     kv: &impl torngat_store::Kv,
     of: &Scope,
     at: Option<u64>,
-    more: Option<Condition>,
+    more: impl IntoIterator<Item = Condition>,
     operations: Vec<Operation>,
 ) -> Result<Result<u64, StoreError>, ApiError> {
     let key = state_key(of)?;

@@ -18,6 +18,10 @@ use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
 };
+use crate::iam::{
+    Identity, Node, NotApplied, Origin, Principal, RoleBinding, RoleBindingMeta, RoleBindingSpec,
+    RoleBindingStatus, RoleName, RoleOwner,
+};
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
 };
@@ -197,6 +201,27 @@ pub const IDENTITY_PROVIDER_SHOWN: &[&str] = &[
 ];
 
 pub const IDENTITY_PROVIDER_HIDDEN: &[&str] = &[];
+
+/// The fields of a [`RoleBinding`] of a predefined role on a project.
+pub const ROLE_BINDING_SHOWN: &[&str] = &[
+    "metadata.create_time",
+    "metadata.created_by",
+    "metadata.node.kind",
+    "metadata.node.org",
+    "metadata.node.project",
+    "metadata.node_uid",
+    "metadata.origin",
+    "metadata.uid",
+    "spec.principal.id",
+    "spec.principal.kind",
+    "spec.principal.provider",
+    "spec.principal.provider_uid",
+    "spec.role",
+    "spec.role_owner",
+    "spec.role_uid",
+    "status.applies",
+    "status.reason",
+];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
 pub const OPERATION_SHOWN: &[&str] = &[
@@ -778,4 +803,37 @@ pub fn identity_providers() -> Vec<IdentityProvider> {
         o.spec.subject_claim = c;
     });
     all
+}
+
+/// A role binding that gives nothing, as its identity provider is disabled.
+pub fn role_binding() -> RoleBinding {
+    let node = Node::Project {
+        org: name("acme"),
+        project: name("web"),
+    };
+    let principal = Principal::User(Identity {
+        provider: name("corp"),
+        provider_uid: Some(Uuid::from_u128(9)),
+        id: "ann".to_owned(),
+    });
+    RoleBinding {
+        metadata: RoleBindingMeta {
+            uid: Uuid::from_u128(10).to_string(),
+            node,
+            node_uid: Some(Uuid::from_u128(8)),
+            create_time: Some(time(1)),
+            created_by: Some("laptop".to_owned()),
+            origin: Some(Origin::Direct),
+        },
+        spec: Some(RoleBindingSpec {
+            role: RoleName::new("billing").unwrap_or_else(|e| unreachable!("{e}")),
+            role_owner: Some(RoleOwner::Organization),
+            role_uid: Some(Uuid::from_u128(11)),
+            principal,
+        }),
+        status: RoleBindingStatus {
+            applies: Some(true),
+            reason: Some(NotApplied::ProviderDisabled),
+        },
+    }
 }

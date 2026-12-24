@@ -19,7 +19,7 @@ mod role;
 use std::fmt;
 
 use torngat_api::Name;
-use torngat_api::iam::{AccountOwner, Node, NotApplied};
+use torngat_api::iam::{AccountOwner, Node, NotApplied, RoleName, RoleOwner};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -185,6 +185,19 @@ pub trait Evaluator: fmt::Debug + Send + Sync {
         scope: Scope<'_>,
     ) -> Result<Outcome, Undecided>;
 
+    /// Whether `who` holds all of the role of this name and owner on `scope`, without which they give
+    /// it to nobody ([`may_give_role`]). By an evaluator that does not say, nobody gives any.
+    fn may_give(
+        &self,
+        _facts: &Facts,
+        _who: &Who,
+        _role: &RoleName,
+        _owner: Option<RoleOwner>,
+        _scope: Scope<'_>,
+    ) -> Result<Give, Undecided> {
+        Ok(Give::NotHeld(None))
+    }
+
     /// The role bindings a decision from `facts` passes over ([`damaged`]).
     fn damaged<'a>(&self, _: &'a Facts) -> Vec<(&'a Node, &'a str, NotApplied)> {
         Vec::new()
@@ -211,6 +224,17 @@ impl Evaluator for Roles {
         scope: Scope<'_>,
     ) -> Result<Outcome, Undecided> {
         decide(&self.0, facts, who, permission, scope)
+    }
+
+    fn may_give(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        role: &RoleName,
+        owner: Option<RoleOwner>,
+        scope: Scope<'_>,
+    ) -> Result<Give, Undecided> {
+        may_give_role(&self.0, facts, who, role, owner, scope)
     }
 
     fn damaged<'a>(&self, facts: &'a Facts) -> Vec<(&'a Node, &'a str, NotApplied)> {

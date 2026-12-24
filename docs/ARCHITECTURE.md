@@ -94,7 +94,7 @@ that does not agree with its object, answers `503`, never "free".
 **A delete** (`crates/apiserver/src/tenancy/delete.rs`) is refused at once, with nothing written, when something is in the
 object. Else it ends the object first and cleans up after, each step one write on
 the state key's revision: *mark* (`deleting`); read again what is in the object, which can only get less while the mark
-stands; *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
+stands (it is read once more when the removal of a role binding moved the state key meanwhile); *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
 state key with it (a project) or `gone` for ever (an organization). Only then what it left is removed: an
 organization's own request record, all that `iam` holds of it (its identity providers, which do not keep it from being
 deleted, and role bindings) or, of a project, the role bindings on it, then the rows of `LEFT` (request records, operations), in pages of one transaction,
@@ -732,8 +732,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   predefined catalogue, which allows the administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 
-  **Roles** are in the same crate. No user can sign in and no role binding can be made yet, so in
-  this version they decide for the administrator's key alone. A role is a named list of
+  **Roles** are in the same crate. No user can sign in yet, so in this version they decide for the
+  administrator's key alone. A role is a named list of
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
@@ -749,6 +749,17 @@ Only the API writes a type's record; the controller's passes read it, whether it
   fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
+
+  The **role bindings of an organization and of a project** (`crates/apiserver/src/role_bindings.rs`) are
+  created, listed, read and deleted at `/v1/orgs/{org}/roleBindings` and
+  `/v1/orgs/{org}/projects/{project}/roleBindings`; the platform's have no route yet. None is changed. A create
+  names the identity provider, and the server sets its uid. It asks two things of its caller, in one
+  decision: `iam.roleBindings.create`, and that they hold every permission of the role there
+  (`Authorized::giving`). Each write is made on the revision of the node's state key, read before the
+  node's role bindings and the organization's providers, and puts that key again; a create also on the provider's
+  revision. So the bound of 256, the refusal of a second one that gives the same, and that of removing the
+  last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
+  too, and the delete goes on after it.
 
   A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
   operators, for itself; no route makes one yet. It is told from a predefined role by its owner, a

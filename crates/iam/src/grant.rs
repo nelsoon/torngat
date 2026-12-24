@@ -61,6 +61,9 @@ impl BindingRecord {
         let record: Self = serde_json::from_slice(value).ok()?;
         // serde takes other forms too, such as an array of the fields in their order.
         let mut stored: Value = serde_json::from_slice(value).ok()?;
+        if record.origin == Origin::Other {
+            return None;
+        }
         if record.role_owner == Some(RoleOwner::Other) {
             *stored.get_mut("role_owner")? = serde_json::to_value(RoleOwner::Other).ok()?;
         }
@@ -68,11 +71,33 @@ impl BindingRecord {
     }
 
     /// As stored; `None` when it is not to be: it would be longer than a binding is read, or would
-    /// lose the word of an owner this version does not know ([`RoleOwner::Other`]).
+    /// lose a word this version does not know ([`RoleOwner::Other`], [`Origin::Other`]).
     pub fn encode(&self) -> Result<Option<Vec<u8>>, serde_json::Error> {
         let value = serde_json::to_vec(self)?;
-        let kept = self.role_owner != Some(RoleOwner::Other);
+        let kept = self.role_owner != Some(RoleOwner::Other) && self.origin != Origin::Other;
         Ok((kept && value.len() <= MAX_ROLE_BINDING_RECORD_LEN).then_some(value))
+    }
+
+    /// Whether both give the same: all that a request says of a binding is equal, so that a node
+    /// needs only one of the two. Every field is named, for a new one to be decided here.
+    pub fn gives_as(&self, other: &Self) -> bool {
+        let Self {
+            v: _,
+            uid: _,
+            node: _,
+            node_uid: _,
+            role,
+            role_owner,
+            role_uid,
+            principal,
+            create_time: _,
+            created_by: _,
+            origin: _,
+        } = self;
+        *role == other.role
+            && *role_owner == other.role_owner
+            && *role_uid == other.role_uid
+            && *principal == other.principal
     }
 }
 

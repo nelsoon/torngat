@@ -1,0 +1,619 @@
+//! The role bindings on an organization or a project (#556, R3-5e): who has which role there.
+//!
+//! In the keyspace `iam`, `<the node's path>/bindings/<id>` ([`BindingRecord`]). One is never
+//! changed: it is made or removed, and that write puts the state key of its node again, as it is, on
+//! the condition that it is the one that was read with the node's bindings and its organization's
+//! identity providers. So what a change was decided from (how many there are, whether one gives the
+//! same, whether an administrator is left) still holds when it is made; and whatever was let in on
+//! a binding that is gone is decided again ([`crate::auth::proof`]).
+//!
+//! Nobody gives a role of which they lack a permission there ([`Authorized::giving`]). A binding
+//! that cannot be read gives nothing; it is listed, and removed by its id, as any other.
+
+use axum::extract::{Extension, Path, State};
+use torngat_api::Scope;
+use torngat_api::iam::{
+    CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE,
+    NotApplied, Origin, Principal as Grantee, RoleBinding, RoleBindingError, RoleBindingMeta,
+    RoleBindingSpec, RoleBindingStatus,
+};
+use torngat_api::identity::IdentityProvider;
+use torngat_api::tenancy::{State as Life, StateKey};
+use torngat_api::view::Empty;
+use torngat_iam::{
+    BindingRecord, Catalogue, Format, NodeFacts, Principal, Provider, StoredBinding,
+    is_last_administrator, standing,
+};
+use torngat_store::{Condition, Key, Operation, ReadSet, StoreError, Versioned};
+use uuid::Uuid;
+
+use crate::answer::Show;
+use crate::auth::{Authorized, no_such_role};
+use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
+use crate::handlers::{
+    DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query,
+    store_key,
+};
+use crate::identity_providers::whole_record;
+use crate::load::{LOAD_WITHIN, NodeRead, decoded, given_on, node};
+use crate::tenancy::delete::state_as;
+use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
+use crate::{ApiError, AppState};
+
+impl From<RoleBindingError> for ApiError {
+    fn from(e: RoleBindingError) -> Self {
+        invalid(e)
+    }
+}
+
+/// Written out for the scan of what the serving program touches
+/// (`crates/torngatd/tests/store_sides.rs`).
+fn binding_key(of: &Scope, id: &str) -> Result<Key, ApiError> {
+    match of {
+        Scope::Platform => Err(ApiError::Internal("no route is for the platform's".into())),
+        Scope::Organization { org } => store_key("iam", &["orgs", org.as_str(), "bindings", id]),
+        Scope::Project { org, project } => {
+            let (org, project) = (org.as_str(), project.as_str());
+            store_key("iam", &["orgs", org, "projects", project, "bindings", id])
+        }
+    }
+}
+
+fn binding_path(of: &Scope, id: &str) -> String {
+    format!("{}/roleBindings/{id}", path(of))
+}
+
+/// An identity provider of the node's organization, as it was read.
+struct ProviderRead {
+    name: String,
+    at: Condition,
+    /// `None`: its record cannot be read.
+    record: Option<IdentityProvider>,
+}
+
+/// The role bindings on a node, and what else a change of them is decided from.
+struct Given {
+    of: Scope,
+    state: StateKey,
+    /// The revision of its state key.
+    at: u64,
+    on: NodeFacts,
+    providers: Vec<ProviderRead>,
+    catalogue: Catalogue,
+}
+
+impl Given {
+    /// What is there now of the node that the request was decided on: [`changed`] when another
+    /// object has its name, `NOT_FOUND` when none has. The state key is read first: a change made on
+    /// its revision is made on all that is read after it.
+    ///
+    /// `whole`: with no bound on how much there is, so that a node with more than one read takes can
+    /// be repaired. The few such reads at once are shared with the controller program, so it is for
+    /// a removal alone.
+    async fn read(st: &AppState, decided: &NodeRead, whole: bool) -> Result<Self, ApiError> {
+        let of = decided.of.clone();
+        let there = |s: &StateKey| !matches!(s.state, Life::Gone(_));
+        let now = state_now(st, &of).await?.filter(|(s, _)| there(s));
+        let (state, at) = match (decided.state.filter(there), now) {
+            (Some(was), Some((now, _))) if was.uid != now.uid => return Err(changed(&of)),
+            (Some(_), Some(now)) => now,
+            _ => return Err(ApiError::NotFound(path(&of))),
+        };
+        let root = match &of {
+            Scope::Platform => return Err(ApiError::Internal("not of the platform".into())),
+            Scope::Organization { org } | Scope::Project { org, .. } => {
+                Scope::Organization { org: org.clone() }
+            }
+        };
+        let of_node = given_on(&of, "bindings")?;
+        let prefixes = vec![of_node.clone(), given_on(&root, "providers")?];
+        let rows = if whole {
+            st.seam.read_prefixes(&prefixes).await?.0
+        } else {
+            let set = ReadSet::new(Vec::new(), prefixes)?;
+            let by = tokio::time::Instant::now() + LOAD_WITHIN;
+            let read = st.seam.read_set(set, by).await.map_err(|e| match e {
+                e @ StoreError::SetTooLarge(_) => unreadable(&path(&of), e),
+                e => e.into(),
+            })?;
+            read.prefixes.into_iter().flatten().collect()
+        };
+        let (bindings, providers): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|(key, _)| key.has_prefix(&of_node));
+        let provider = |(key, v): (Key, Versioned)| ProviderRead {
+            name: last_segment(&key).to_owned(),
+            record: whole_record(&root, last_segment(&key), &v.value),
+            at: Condition::Revision {
+                key,
+                revision: v.revision,
+            },
+        };
+        Ok(Self {
+            state,
+            at,
+            on: NodeFacts {
+                node: node(&of),
+                parent: None,
+                state: Some(state),
+                bindings: decoded(bindings),
+            },
+            providers: providers.into_iter().map(provider).collect(),
+            catalogue: Catalogue::predefined(),
+            of,
+        })
+    }
+
+    fn find(&self, id: &str) -> Result<&StoredBinding, ApiError> {
+        let found = self.on.bindings.iter().find(|b| b.id == id);
+        found.ok_or_else(|| ApiError::NotFound(binding_path(&self.of, id)))
+    }
+
+    /// The providers whose record can be read.
+    fn providers(&self) -> Vec<Provider> {
+        let read = self.providers.iter().filter_map(|p| p.record.as_ref());
+        read.map(|p| Provider {
+            uid: p.metadata.uid,
+            disabled: p.spec.disabled,
+        })
+        .collect()
+    }
+
+    /// Whether `stored` gives its role now, and why not. Not said while it could be of a provider
+    /// whose record cannot be read.
+    fn status(&self, stored: &StoredBinding) -> RoleBindingStatus {
+        let reason = standing(&self.catalogue, &self.on, &self.providers(), stored);
+        let unread = || self.providers.iter().any(|p| p.record.is_none());
+        if reason == Some(NotApplied::ProviderGone) && unread() {
+            return RoleBindingStatus::default();
+        }
+        RoleBindingStatus {
+            applies: Some(reason.is_none()),
+            reason,
+        }
+    }
+
+    /// Whether nobody could administer the organization without `stored`. While the record of a
+    /// provider cannot be read, one that may be of that provider counts as giving its role: it does
+    /// again once the record is repaired.
+    fn is_last_administrator(&self, stored: &StoredBinding) -> bool {
+        let mut providers = self.providers();
+        let unread = self.status(stored).applies.is_none();
+        let named = stored.binding.as_ref().map(|b| &b.principal);
+        if let (true, Some(Grantee::User(who) | Grantee::Group(who))) = (unread, named) {
+            providers.extend(who.provider_uid.map(|uid| Provider {
+                uid,
+                disabled: false,
+            }));
+        }
+        is_last_administrator(&self.catalogue, &self.on, &providers, &stored.id)
+    }
+
+    /// `stored` as it is answered. Of one that gives nothing because it cannot be read, that alone
+    /// is said, also when something in it could be.
+    fn shown(&self, stored: &StoredBinding) -> RoleBinding {
+        let status = self.status(stored);
+        let read = stored.binding.clone();
+        let read = read.filter(|_| status.reason != Some(NotApplied::Unreadable));
+        let mut metadata = RoleBindingMeta {
+            uid: stored.id.clone(),
+            node: self.on.node.clone(),
+            node_uid: None,
+            create_time: None,
+            created_by: None,
+            origin: None,
+        };
+        let spec = read.map(|b| {
+            metadata.node_uid = b.node_uid;
+            metadata.create_time = Some(b.create_time);
+            // The name of an administrator key, alone without a `:`, is the operators' own.
+            let by_key = !b.created_by.contains(':');
+            let by = if by_key {
+                "platform".into()
+            } else {
+                b.created_by
+            };
+            metadata.created_by = Some(by);
+            metadata.origin = Some(b.origin);
+            RoleBindingSpec {
+                role: b.role,
+                role_owner: b.role_owner,
+                role_uid: b.role_uid,
+                principal: b.principal,
+            }
+        });
+        RoleBinding {
+            metadata,
+            spec,
+            status,
+        }
+    }
+
+    /// Whom a request gives a role to, as it is stored: with the uid of the provider there is now
+    /// of that name, and the condition that its record is still the same. One that is disabled is
+    /// refused: nothing new comes to depend on it, so that it can be deleted.
+    fn grantee(&self, asked: &Grantee) -> Result<(Grantee, Condition), ApiError> {
+        let who = match asked {
+            Grantee::User(who) | Grantee::Group(who) => who,
+            // No route makes one yet (#558).
+            Grantee::ServiceAccount(a) => {
+                let name = a.owner.full_name(&a.account);
+                return Err(invalid(format!("there is no service account {name}")));
+            }
+        };
+        let name = &who.provider;
+        let found = self.providers.iter().find(|p| p.name == name.as_str());
+        let found =
+            found.ok_or_else(|| invalid(format!("there is no identity provider {name}")))?;
+        let refused = |why| {
+            let why = format!("identity provider {name} {why}");
+            Err(ApiError::FailedPrecondition(why))
+        };
+        let uid = match &found.record {
+            None => return refused("has a record that cannot be read"),
+            Some(p) if p.spec.disabled => return refused("is disabled"),
+            Some(p) => p.metadata.uid,
+        };
+        let who = Identity {
+            provider_uid: Some(uid),
+            ..who.clone()
+        };
+        let grantee = match asked {
+            Grantee::Group(_) => Grantee::Group(who),
+            _ => Grantee::User(who),
+        };
+        Ok((grantee, found.at.clone()))
+    }
+
+    /// Refuses `new` where one that gives its role gives the same, and where there are as many as
+    /// a node can have. Every one that is stored counts, whatever it gives, as each is read for
+    /// every decision about a user.
+    fn takes(&self, new: &BindingRecord) -> Result<(), ApiError> {
+        let providers = self.providers();
+        let same = self.on.bindings.iter().find(|b| {
+            b.binding.as_ref().is_some_and(|b| b.gives_as(new))
+                && standing(&self.catalogue, &self.on, &providers, b).is_none()
+        });
+        if let Some(same) = same {
+            return Err(ApiError::AlreadyGiven {
+                what: format!("the role {} of {}", new.role, shown_as(&new.principal)),
+                id: same.id.clone(),
+            });
+        }
+        if self.on.bindings.len() >= MAX_ROLE_BINDINGS_PER_NODE {
+            return Err(ApiError::FailedPrecondition(format!(
+                "{} has {MAX_ROLE_BINDINGS_PER_NODE} role bindings, the most there can be on it: \
+                 remove one, or give roles to groups",
+                path(&self.of)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Writes `change`, on `more` and on the node's state key as it was read, which is put again as
+    /// it is: active, or, of a project, `deleting`. Not done (`false`): something moved, to be read again.
+    async fn write(
+        &self,
+        by: &Authorized,
+        more: Vec<Condition>,
+        change: Operation,
+        log: impl FnOnce(&Result<u64, StoreError>),
+    ) -> Result<bool, ApiError> {
+        let state = state_as(&self.of, self.state.uid, self.state.state)?;
+        let done = write_at(by, &self.of, Some(self.at), more, vec![change, state]).await?;
+        log(&done);
+        match done {
+            Ok(_) => Ok(true),
+            Err(StoreError::ConditionFailed { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// A user, a group or an account, for messages and the log: an identifier in quotes, and escaped.
+fn shown_as(who: &Grantee) -> String {
+    match who {
+        Grantee::User(who) => format!("user {:?} of {}", who.id, who.provider),
+        Grantee::Group(who) => format!("group {:?} of {}", who.id, who.provider),
+        Grantee::ServiceAccount(a) => a.owner.full_name(&a.account),
+    }
+}
+
+/// Logs that `binding`, on `of`, was made or removed (`change`), or may have been.
+fn log(
+    by: &Principal,
+    of: &Scope,
+    binding: &StoredBinding,
+    change: &str,
+    done: &Result<u64, StoreError>,
+) {
+    let (uid, what) = match &binding.binding {
+        None => (Uuid::nil(), "one that cannot be read".to_owned()),
+        Some(b) => {
+            let (role, origin, node) = (&b.role, b.origin, b.node_uid.unwrap_or_default());
+            let who = shown_as(&b.principal);
+            (b.uid, format!("{role} to {who} on {node}, {origin:?}"))
+        }
+    };
+    let change = format!("{change}: {what}");
+    let object = binding_path(of, &binding.id);
+    log_change(by, "role binding", &object, uid, &change, done);
+}
+
+// ---------- the routes, the same for an organization and a project ----------
+
+/// The id of the binding that the path names last, as it was sent.
+type Named = Path<Vec<(String, String)>>;
+
+fn binding_id(Path(params): Named) -> Result<String, ApiError> {
+    let last = params.into_iter().next_back().map(|(_, id)| id);
+    last.ok_or_else(|| ApiError::Internal("a path without the binding's id".into()))
+}
+
+pub async fn list_role_bindings(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+    q: Params<ListQuery>,
+) -> Result<Show<ListResponse<RoleBinding>>, ApiError> {
+    let q = query(q)?;
+    let on = authorized.node()?;
+    if let Some(t) = &q.page_token {
+        binding_key(&on.of, t).map_err(|_| invalid("page_token is no id of a role binding"))?;
+    }
+    let given = Given::read(&st, on, false).await?;
+    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    // In the order of their ids, which is their keys'.
+    let after = |b: &&StoredBinding| q.page_token.as_ref().is_none_or(|t| b.id > *t);
+    let mut left = given.on.bindings.iter().filter(after).peekable();
+    let items: Vec<_> = left.by_ref().take(size).map(|b| given.shown(b)).collect();
+    let next_page_token = left
+        .peek()
+        .and(items.last())
+        .map(|b| b.metadata.uid.clone());
+    Ok(Show(ListResponse {
+        items,
+        next_page_token,
+    }))
+}
+
+pub async fn get_role_binding(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+    params: Named,
+) -> Result<Show<RoleBinding>, ApiError> {
+    let id = binding_id(params)?;
+    let given = Given::read(&st, authorized.node()?, false).await?;
+    Ok(Show(given.shown(given.find(&id)?)))
+}
+
+pub async fn create_role_binding(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    b: Body<CreateRoleBindingRequest>,
+) -> Result<Show<RoleBinding>, ApiError> {
+    let asked = body(b)?;
+    let on = authorized.node()?.clone();
+    asked.validate_on(&node(&on.of))?;
+    let within = authorized.within()?;
+    in_own_task(async move { create_in(&st, &by, &within.by, &on, asked).await }).await
+}
+
+/// The rest of [`create_role_binding`], for the node it was decided on.
+async fn create_in(
+    st: &AppState,
+    by: &Principal,
+    authorized: &Authorized,
+    on: &NodeRead,
+    CreateRoleBindingRequest { spec }: CreateRoleBindingRequest,
+) -> Result<Show<RoleBinding>, ApiError> {
+    let gives = (spec.role.clone(), spec.role_owner);
+    authorized.giving(gives).await?;
+    let uid = Uuid::now_v7();
+    let key = binding_key(&on.of, &uid.to_string())?;
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let given = Given::read(st, on, false).await?;
+        resolved(&on.of, Some(given.state))?;
+        let role = given.catalogue.find(&spec.role, spec.role_owner);
+        let role = role.ok_or_else(|| no_such_role(&spec.role, spec.role_owner, path(&on.of)))?;
+        let role_uid = role.custom.as_ref().map(|c| c.uid);
+        let (principal, provider) = given.grantee(&spec.principal)?;
+        let record = BindingRecord {
+            v: Format,
+            uid,
+            node: given.on.node.clone(),
+            node_uid: Some(given.state.uid),
+            role: spec.role.clone(),
+            role_owner: spec.role_owner,
+            role_uid,
+            principal,
+            create_time: now(),
+            created_by: by.author(),
+            origin: Origin::Direct,
+        };
+        given.takes(&record)?;
+        let value = record.encode()?.ok_or_else(|| {
+            invalid(format!(
+                "the role binding is longer than {MAX_ROLE_BINDING_RECORD_LEN} bytes as stored"
+            ))
+        })?;
+        let conditions = vec![Condition::Absent { key: key.clone() }, provider];
+        let put = Operation::Put {
+            key: key.clone(),
+            value,
+        };
+        let made = StoredBinding {
+            id: uid.to_string(),
+            binding: Some(record),
+        };
+        let logged = |done: &_| log(by, &on.of, &made, "created", done);
+        if given.write(authorized, conditions, put, logged).await? {
+            return Ok(Show(given.shown(&made)));
+        }
+    }
+    Err(changed(&on.of))
+}
+
+pub async fn delete_role_binding(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    params: Named,
+) -> Result<Show<Empty>, ApiError> {
+    let id = binding_id(params)?;
+    in_own_task(async move { delete_in(&st, &by, &authorized, &id).await }).await
+}
+
+/// Removes the binding `id`, also while its project is being deleted: whoever has a role there must
+/// be able to lose it. That moves the state key, and the delete then looks again
+/// ([`crate::tenancy::delete`]). Not while its organization is: nothing is left in one, and its role
+/// bindings go with it.
+async fn delete_in(
+    st: &AppState,
+    by: &Principal,
+    authorized: &Authorized,
+    id: &str,
+) -> Result<Show<Empty>, ApiError> {
+    let on = authorized.node()?;
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let given = Given::read(st, on, true).await?;
+        let found = given.find(id)?;
+        if matches!(on.of, Scope::Organization { .. }) {
+            resolved(&on.of, Some(given.state))?;
+        }
+        if given.is_last_administrator(found) {
+            return Err(ApiError::WouldLockOut(format!(
+                "{} is the last role binding that gives someone the role admin on {}: without it, \
+                 nobody could administer the organization. Give admin to someone else first",
+                binding_path(&on.of, id),
+                path(&on.of)
+            )));
+        }
+        let key = binding_key(&on.of, id)?;
+        let logged = |done: &_| log(by, &on.of, found, "removed", done);
+        let gone = Operation::Delete { key };
+        if given.write(authorized, Vec::new(), gone, logged).await? {
+            return Ok(Show(Empty {}));
+        }
+    }
+    Err(changed(&on.of))
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use serde_json::{Value, json};
+    use torngat_api::Name;
+    use torngat_api::iam::MAX_PRINCIPAL_ID_LEN;
+    use torngat_store::{Precondition, Store};
+
+    use super::*;
+    use crate::auth::proof::let_in;
+    use crate::tenancy::state_key;
+    use crate::testing;
+
+    fn acme() -> Scope {
+        let org = Name::new("acme").unwrap();
+        Scope::Organization { org }
+    }
+
+    fn idp() -> Key {
+        store_key("iam", &["orgs", "acme", "providers", "idp"]).unwrap()
+    }
+
+    fn user(id: &str) -> Value {
+        json!({"kind": "user", "provider": "idp", "id": id})
+    }
+
+    /// The API's state on a store with the organization `acme`, its provider `idp` and its project
+    /// `web`.
+    async fn env() -> (AppState, Store, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = testing::open_store(dir.path()).await;
+        testing::write_project(&store, "acme", "web").await;
+        let record = json!({
+            "metadata": {"name": "idp", "scope": acme(), "uid": Uuid::from_u128(7)},
+            "spec": {"issuer": "https://idp.example", "audiences": ["a"], "disabled": false},
+        });
+        let record = record.to_string().into_bytes();
+        store.put(idp(), record, Precondition::None).await.unwrap();
+        (testing::state(&store, dir.path()), store, dir)
+    }
+
+    /// One that would be longer than a role binding is read is refused, and nothing is stored: a
+    /// user whose identifier JSON escapes gives a role to another such. To anyone else it is given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_over_its_bound_is_refused() {
+        let (st, store, _dir) = env().await;
+        let quoted = "\"".repeat(MAX_PRINCIPAL_ID_LEN);
+        let person = testing::person(7, &quoted);
+        let authorized = let_in(&st, &acme()).await.unwrap();
+        let on = authorized.node().unwrap();
+        let give = async |id: &str| {
+            let asked = json!({"spec": {"role": "viewer", "principal": user(id)}});
+            let asked = serde_json::from_value(asked).unwrap();
+            create_in(&st, &person, &authorized, on, asked).await
+        };
+        let refused = give(&quoted).await.err().unwrap();
+        assert!(matches!(refused, ApiError::InvalidArgument(_)), "{refused}");
+        assert!(refused.to_string().contains("1536 bytes"), "{refused}");
+        let all = given_on(&acme(), "bindings").unwrap();
+        assert!(store.list(&all, None, 1).await.unwrap().is_empty());
+        assert!(give("ann").await.is_ok());
+        store.shutdown().await.unwrap();
+    }
+
+    /// A role binding is written on what it was decided from: once the node's role bindings, or the
+    /// provider it names, changed since they were read, it is not, and all is read again. On a
+    /// project too, whose state key a change of a provider does not move.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_role_binding_is_made_on_what_was_read() {
+        let (st, store, _dir) = env().await;
+        let web = Scope::Project {
+            org: Name::new("acme").unwrap(),
+            project: Name::new("web").unwrap(),
+        };
+        let idp = idp();
+        let record = store.get(&idp).await.unwrap().unwrap().value;
+        let change = async |key: &Key, value: &[u8]| {
+            let put = store.put(key.clone(), value.to_vec(), Precondition::None);
+            put.await.unwrap();
+        };
+        let ann: Grantee = serde_json::from_value(user("ann")).unwrap();
+        for on in [&acme(), &web] {
+            let by = let_in(&st, on).await.unwrap();
+            let state = state_key(on).unwrap();
+            let as_it_is = store.get(&state).await.unwrap().unwrap().value;
+            let new = binding_key(on, "new").unwrap();
+            for (what, write) in [
+                ("nothing", None),
+                ("a role binding", Some((&state, &as_it_is))),
+                ("the provider", Some((&idp, &record))),
+            ] {
+                let given = Given::read(&st, by.node().unwrap(), false).await.unwrap();
+                let (_, provider) = given.grantee(&ann).unwrap();
+                if let Some((key, value)) = write {
+                    change(key, value).await;
+                }
+                let made = Operation::Put {
+                    key: new.clone(),
+                    value: b"{}".to_vec(),
+                };
+                let made = given.write(&by, vec![provider], made, |_| ()).await;
+                assert_eq!(made.unwrap(), what == "nothing", "{what} on {on:?}");
+                let stored = store.get(&new).await.unwrap().is_some();
+                assert_eq!(stored, what == "nothing", "{what} on {on:?}");
+                if stored {
+                    store.delete(new.clone(), Precondition::None).await.unwrap();
+                }
+            }
+        }
+        store.shutdown().await.unwrap();
+    }
+}

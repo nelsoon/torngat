@@ -1,6 +1,6 @@
 //! What the gate reads for a decision, and what it decides from it: with users that no provider
-//! vouches for yet, and role bindings and providers written into the store by hand (no route writes
-//! a role binding yet).
+//! vouches for yet, and role bindings and providers written into the store by hand. The routes that
+//! write role bindings are in `grants`.
 #![allow(clippy::unwrap_used)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,29 +30,35 @@ const PROVIDER: &str = "/v1/orgs/acme/identityProviders/idp";
 const NEW_PROVIDER: &str = "/v1/orgs/acme/identityProviders?identity_provider_id=new";
 const IDP_KEY: &str = "iam/orgs/acme/providers/idp";
 
-/// Decides by the roles, and takes the caller, whoever it is, for a user.
+/// Decides by the roles `1`, and takes the caller, whoever it is, for the user `0`.
 #[derive(Debug, Clone)]
-pub(crate) struct As(User);
+pub(crate) struct As(User, Roles);
 
 impl As {
     /// `id` of the provider of the organization `org`.
     pub(crate) fn of(org: Uuid, id: &str) -> Self {
-        Self(User {
-            owner: Owner::Organization(org),
-            provider_uid: IDP,
-            id: id.into(),
-            groups: Vec::new(),
-        })
+        Self(
+            User {
+                owner: Owner::Organization(org),
+                provider_uid: IDP,
+                id: id.into(),
+                groups: Vec::new(),
+            },
+            Roles::default(),
+        )
     }
 
     /// `id` of the platform's provider.
     fn operator(id: &str) -> Self {
-        Self(User {
-            owner: Owner::Platform,
-            provider_uid: PLATFORM_IDP,
-            id: id.into(),
-            groups: Vec::new(),
-        })
+        Self(
+            User {
+                owner: Owner::Platform,
+                provider_uid: PLATFORM_IDP,
+                id: id.into(),
+                groups: Vec::new(),
+            },
+            Roles::default(),
+        )
     }
 }
 
@@ -68,11 +74,22 @@ impl Evaluator for As {
         permission: Permission,
         scope: torngat_iam::Scope<'_>,
     ) -> Result<Outcome, Undecided> {
-        Roles::default().decide(facts, who, permission, scope)
+        self.1.decide(facts, who, permission, scope)
+    }
+
+    fn may_give(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        role: &torngat_api::iam::RoleName,
+        owner: Option<torngat_api::iam::RoleOwner>,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<torngat_iam::Give, Undecided> {
+        self.1.may_give(facts, who, role, owner, scope)
     }
 
     fn damaged<'a>(&self, facts: &'a Facts) -> Vec<(&'a Node, &'a str, NotApplied)> {
-        Roles::default().damaged(facts)
+        self.1.damaged(facts)
     }
 }
 
@@ -1303,4 +1320,5 @@ fn no_decision_is_kept_between_requests() {
     }
 }
 
+mod grants;
 mod proof;
