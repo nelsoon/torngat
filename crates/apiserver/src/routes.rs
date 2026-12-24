@@ -2356,6 +2356,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                         state: State::Active,
                     }),
                     bindings: Vec::new(),
+                    tags: None,
                 })
                 .collect();
             if let Some(on) = chain.last_mut() {
@@ -2383,7 +2384,11 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                 uid: own,
                 disabled: false,
             }];
-            Facts { chain, providers }
+            Facts {
+                chain,
+                providers,
+                now: None,
+            }
         };
         let ann = Who::User(User {
             owner: match scope {

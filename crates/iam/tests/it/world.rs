@@ -200,6 +200,7 @@ impl World {
             parent: object.and_then(|n| n.1.clone()),
             state: object.and_then(|n| n.2),
             bindings: self.bindings.iter().filter(here).map(stored).collect(),
+            tags: None,
         }
     }
 
@@ -215,7 +216,11 @@ impl World {
         chain.reverse();
         let ours = |p: &&(Node, Provider)| p.0 == chain[0].node;
         let providers = self.providers.iter().filter(ours).map(|p| p.1).collect();
-        Facts { chain, providers }
+        Facts {
+            chain,
+            providers,
+            now: None,
+        }
     }
 
     pub fn ask(&self, who: &Who, p: Permission, on: &Node) -> Result<Outcome, Undecided> {

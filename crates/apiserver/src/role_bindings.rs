@@ -148,6 +148,7 @@ impl Given {
                 parent: None,
                 state: Some(state),
                 bindings,
+                tags: None,
             },
             providers: rows.into_iter().map(provider).collect(),
             catalogue,

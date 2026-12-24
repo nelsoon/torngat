@@ -15,6 +15,7 @@ mod grant;
 mod permission;
 mod person;
 mod role;
+mod tag;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -38,6 +39,10 @@ pub use grant::{BindingRecord, StoredBinding};
 pub use permission::Permission;
 pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
+pub use tag::{
+    MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,
+    Tags, decode_tags, encode_tags,
+};
 
 /// Who makes a request, once authenticated. A new kind of caller is a new variant: every `match`
 /// on it then has to say what that caller may be.
@@ -375,10 +380,11 @@ mod tests {
             parent: None,
             state: None,
             bindings: Vec::new(),
+            tags: None,
         };
         let no_grant = Facts {
             chain: vec![platform],
-            providers: Vec::new(),
+            ..Facts::default()
         };
         let who = roles.who(&account(AccountOwner::Platform {}, 1));
         for p in Permission::ALL {

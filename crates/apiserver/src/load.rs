@@ -410,6 +410,8 @@ impl Plan {
                 parent: None,
                 state: n.state,
                 bindings: decoded(rows.next().unwrap_or_default()),
+                // Not read: no route attaches one yet (#559).
+                tags: None,
             });
         }
         for (key, v) in rows.next().unwrap_or_default() {

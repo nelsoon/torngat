@@ -798,6 +798,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   its roles, so the bound of 64 is exact. A
   delete looks first for role bindings in the organization that give the role, and is refused while there is one.
 
+  A **tag** (`api/src/tag.rs`, `crates/iam/src/tag.rs`) is a key and one of its values (`env`, `prod`), for
+  rules to read: defined on an organization, attached to it or to a project, which has the
+  organization's tags too and its own value first (`Facts::tags`). It is not a label, which no decision
+  reads. `NodeFacts.tags` and the time (`Facts.now`) are in what a decision is made from, neither filled (`None`): no route
+  attaches a tag yet, and nothing decides on one.
+
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role

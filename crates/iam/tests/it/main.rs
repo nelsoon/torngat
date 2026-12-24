@@ -7,4 +7,5 @@ mod decisions;
 mod grants;
 mod model;
 mod roles;
+mod tags;
 mod world;

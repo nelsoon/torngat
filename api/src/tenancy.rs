@@ -52,7 +52,7 @@ pub fn validate_organization_name(name: &Name) -> Result<(), TenancyError> {
     Ok(())
 }
 
-fn validate_texts(display_name: &str, description: &str) -> Result<(), TenancyError> {
+pub(crate) fn validate_texts(display_name: &str, description: &str) -> Result<(), TenancyError> {
     let ok = |s: &str, max| s.len() <= max && !s.chars().any(crate::is_hidden);
     if !ok(display_name, MAX_DISPLAY_NAME_LEN) {
         return Err(TenancyError::DisplayName);

@@ -80,8 +80,8 @@ pub struct Custom {
     pub inactive: BTreeSet<String>,
 }
 
-/// The version of the format of a [`StoredRole`] and of a [`crate::BindingRecord`]: `1`, and no
-/// other is read.
+/// The version of the format of a [`StoredRole`], of a [`crate::BindingRecord`] and of the records of
+/// tags ([`crate::StoredTagKey`], [`crate::encode_tags`]): `1`, and no other is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
 pub struct Format;
@@ -315,11 +315,13 @@ mod tests {
                     id: id.to_string(),
                     binding: Some(grant),
                 }],
+                tags: None,
             }],
             providers: vec![Provider {
                 uid: corp,
                 disabled: false,
             }],
+            now: None,
         };
         let who = Who::User(User {
             owner: Owner::Organization(acme),

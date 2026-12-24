@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 
+use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::iam::{
     MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Principal as Grantee, RoleName,
@@ -26,6 +27,7 @@ use uuid::Uuid;
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::{
     Account, BindingRecord, Catalogue, Permission, PersonOwner, Principal, Scope, StoredBinding,
+    Tags,
 };
 
 /// Who asks, as a decision sees it.
@@ -89,6 +91,9 @@ pub struct Facts {
     pub chain: Vec<NodeFacts>,
     /// The identity providers of the first node of the chain, the organization or the platform.
     pub providers: Vec<Provider>,
+    /// The time the decision is made at. `None`: none was given, and what needs it must be an error,
+    /// never an allow. Nothing needs it yet (#559).
+    pub now: Option<OffsetDateTime>,
 }
 
 /// One node of a chain.
@@ -101,6 +106,9 @@ pub struct NodeFacts {
     pub state: Option<StateKey>,
     /// Every role binding stored under the node's name, one that does not decode too.
     pub bindings: Vec<StoredBinding>,
+    /// The tags attached to the node itself ([`Facts::tags`] has the inherited ones too). `None`: they
+    /// were not read, which is not that there are none. Nothing decides on them yet (#559).
+    pub tags: Option<Tags>,
 }
 
 /// An identity provider.
@@ -147,6 +155,8 @@ pub enum Undecided {
     BrokenChain,
     #[error("more than {MAX_ROLE_BINDINGS_PER_NODE} role bindings were read on {0}")]
     TooManyBindings(Node),
+    #[error("the tags of {0} were not read")]
+    TagsNotRead(Node),
 }
 
 /// Whether `who` has `permission` on `scope`. `facts` are not looked at for an administrator's key.
@@ -633,7 +643,7 @@ mod tests {
                 provider_uid: Some(provider_uid),
                 id: "ann".into(),
             }),
-            create_time: time::OffsetDateTime::UNIX_EPOCH,
+            create_time: OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".into(),
             origin: Origin::Direct,
         };
@@ -646,11 +656,13 @@ mod tests {
                     id: id.to_string(),
                     binding: Some(grant),
                 }],
+                tags: None,
             }],
             providers: vec![Provider {
                 uid: provider_uid,
                 disabled: false,
             }],
+            now: None,
         };
         let ask = |who| {
             let outcome = Steps { deny, ceiling }.decide(&Question {
@@ -693,6 +705,7 @@ mod tests {
                 state: State::Active,
             }),
             bindings: Vec::new(),
+            tags: None,
         };
         let project = |p| Node::Project {
             org: name("acme"),
