@@ -469,8 +469,8 @@ fn damaged_roles_and_role_bindings_do_not_hide_each_other() {
 }
 
 /// X50: the name of a role binding's role is put in a text by one function, with its owner: in the
-/// files that know such names, every line that could put one in a text is known. No file of the
-/// command line names one yet: they are scanned for the day that one does.
+/// files that know such names, every line that could put one in a text is known. The command
+/// line has them in one table.
 #[test]
 fn a_grant_s_role_is_printed_with_its_owner() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -490,7 +490,11 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         let source = std::fs::read_to_string(&path).unwrap();
         let code = source.split("\nmod tests").next().unwrap();
         let of_tests = path.components().any(|c| c.as_os_str() == "tests");
-        if of_tests || !["RoleName", "RoleBinding"].iter().any(|t| code.contains(t)) {
+        if of_tests
+            || !["RoleName", "RoleBinding", "/spec/role"]
+                .iter()
+                .any(|t| code.contains(t))
+        {
             continue;
         }
         let words = [
@@ -518,6 +522,10 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         // No text.
         "role_bindings.rs: role: b.role,",
         "role_bindings.rs: let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;",
+        // The path of a predefined role.
+        r#"access.rs: let path = format!("/v1/roles/{role}");"#,
+        // The table of role bindings, where one has an owner.
+        r#"output.rs: role = format!("{role} ({owner}'s)");"#,
         // `role_as` itself.
         r#"role_bindings.rs: Some(RoleOwner::Organization) => format!("{role} of the organization"),"#,
         r#"role_bindings.rs: Some(RoleOwner::Platform) => format!("{role} of the platform"),"#,
