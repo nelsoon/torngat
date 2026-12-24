@@ -107,6 +107,7 @@ const KNOWN: &[&str] = &[
     "auth.rs belongs: to read",
     "auth.rs decide: to read",
     "auth.rs signed_in: to check",
+    "auth/exchange.rs has_a_role: to read",
     "auth/exchange.rs read: read_set",
     "platform/admin_keys.rs add_key: to read",
     "platform/admin_keys.rs get_keys: to read",

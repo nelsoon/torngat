@@ -411,10 +411,11 @@ pub async fn gate(
             }
             // The body is read in the request's place: a client that stops sending it, or has
             // vanished, must not keep the place.
-            let part = admitted
-                .route
-                .is_some_and(|r| r.group == routes::Group::Upload);
-            let in_all = (!part).then_some(body_time::BODY_TIME);
+            let in_all = match admitted.route {
+                Some(r) if r.group == routes::Group::Upload => None,
+                Some(r) if r.access == Access::Exchange => Some(body_time::SIGN_IN_BODY_TIME),
+                _ => Some(body_time::BODY_TIME),
+            };
             let (head, body) = req.into_parts();
             let (body, late) = body_time::within(body, in_all);
             let req = Request::from_parts(head, body);

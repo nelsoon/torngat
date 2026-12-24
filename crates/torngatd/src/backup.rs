@@ -227,7 +227,7 @@ fn decode(plain: &[u8]) -> Res<Contents> {
 fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
     Ok(key != me
         && !key.has_prefix(&keys::join_tokens()?)
-        && !is_of_sessions(key)
+        && of_sessions(key).is_none()
         && *key != keys::sync_history()?
         && *key != admin_keys_key()?
         && *key != former_token_key()?
@@ -236,15 +236,27 @@ fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
         && *key != torngat_members::recovery::recovery_key()?)
 }
 
+/// A key that neither a restore nor a recovery leaves in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OfSessions {
+    Session,
+    /// The count of them.
+    Count,
+}
+
 /// Whether `key` is that of a session, or of a count of them, of an organization or of the platform
 /// (`torngat_iam::session_path` and those beside it).
-fn is_of_sessions(key: &Key) -> bool {
+pub(crate) fn of_sessions(key: &Key) -> Option<OfSessions> {
     let segs: Vec<&str> = key.as_str().split('/').collect();
-    matches!(
-        segs[..],
-        ["iam", "orgs", _, "sessions" | "sessioncount", ..]
-            | ["iam", "platform", "sessions" | "sessioncount", ..]
-    )
+    match segs[..] {
+        ["iam", "orgs", _, "sessions", ..] | ["iam", "platform", "sessions", ..] => {
+            Some(OfSessions::Session)
+        }
+        ["iam", "orgs", _, "sessioncount"] | ["iam", "platform", "sessioncount"] => {
+            Some(OfSessions::Count)
+        }
+        _ => None,
+    }
 }
 
 /// The value of `key` of `what.0` (a backup, or the store a recovery fixes up) as the store

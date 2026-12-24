@@ -136,8 +136,10 @@ pub enum ApiError {
     #[error("a sign-in cannot be checked now: retry")]
     SignInUnchecked,
     /// As many sign-ins are made at once as may be, in the caller's organization or on this
-    /// controller, or the organization changed too often to end this one, or is full of sessions
-    /// that ended and are being removed ([`crate::auth::exchange`]). No session was made: `503` with `Retry-After`.
+    /// controller, or the organization changed too often, or it took too long, to end this one, or the
+    /// organization is full of sessions that ended and are being removed ([`crate::auth::exchange`]).
+    /// The caller has no session: `503` with `Retry-After`. One that took too long may have made a
+    /// session that nobody holds.
     #[error("too many sign-ins are being made at once: retry")]
     SignInBusy,
     /// The organization has as many sessions as it may, those kept for its administrators apart:

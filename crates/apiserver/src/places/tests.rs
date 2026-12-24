@@ -399,6 +399,13 @@ impl std::io::Write for Logs {
     }
 }
 
+impl Places {
+    /// Requests counted as lacking a permission since the last line about them.
+    pub(crate) fn denials(&self) -> u64 {
+        self.lock().denied.in_all
+    }
+}
+
 /// What this thread logs until the guard is dropped: the lines with `text`.
 pub(crate) fn logged(text: &'static str) -> (impl Sized, impl Fn() -> Vec<String>) {
     let logs = Logs::default();

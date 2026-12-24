@@ -947,7 +947,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   provider's record, the count and the person's sessions, and writes the session and the count on the condition that the
   first three are as read, or tries again, five times. A person's ninth session ends their oldest. Sessions that ended
   are removed by later exchanges, with no work in the background. A count that is missing or damaged is made from the
-  sessions, a page at a time, while nobody can add or remove one. A restore brings back neither sessions nor counts.
+  sessions, a page at a time, while nobody can add or remove one. A restore brings back neither sessions nor counts, and a
+  recovery deletes them (`drop_sessions` in `crates/torngatd/src/recover.rs`).
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the

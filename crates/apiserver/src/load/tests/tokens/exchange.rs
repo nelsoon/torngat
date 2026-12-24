@@ -1,6 +1,8 @@
 //! The exchange of a provider's token for a session (`crate::auth::exchange`).
 
+use tokio::sync::Semaphore;
 use torngat_api::session::ORGANIZATION_SESSIONS_FULL;
+use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_iam::{PersonOwner, SessionCount, StoredSession, Subject};
 use torngat_members::leader::{Current, Leader};
 use torngat_pki::{SessionId, SessionToken};
@@ -8,9 +10,10 @@ use torngat_store::{Leadership, NodeId, Prefix, Transaction, Versioned};
 
 use super::*;
 use crate::auth::exchange::{
-    AT_ONCE, AT_ONCE_IN_ORGANIZATION, Exchanges, KEPT_FOR_ROLES, MAX_SESSIONS,
-    MAX_SESSIONS_PER_PERSON,
+    ARRIVING, ARRIVING_IN_ORGANIZATION, AT_ONCE, AT_ONCE_IN_ORGANIZATION, KEPT_FOR_ROLES,
+    MAX_SESSIONS, MAX_SESSIONS_PER_PERSON, Places,
 };
+use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
 const SESSIONS: &str = "/v1/orgs/acme/sessions";
 const COUNT_KEY: &str = "iam/orgs/acme/sessioncount";
@@ -316,7 +319,7 @@ async fn strangers_cannot_fill_the_administrators_places() {
 
 /// Sessions that ended and fill the organization leave although nobody gets in with the exchange that
 /// finds them: somebody without a role on it is told to come again while they go, and then gets in. A
-/// session that still lets somebody in is not among them, though it is that person's oldest of eight.
+/// session that still lets somebody in is not among them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ended_sessions_do_not_keep_an_organization_full() {
     let s = SignedIn::new().await;
@@ -335,12 +338,12 @@ async fn ended_sessions_do_not_keep_an_organization_full() {
             break;
         }
     }
-    let live: Vec<_> = (0..8)
+    let live: Vec<_> = (0..7)
         .map(|_| s.made("ann", Duration::ZERO, lasted))
         .collect();
     ended.extend(live.clone());
     s.write(ended).await;
-    s.set_count(3908).await;
+    s.set_count(3907).await;
     let ann = s.token("ann");
     let (status, head, v) = s.exchange(&ann).await;
     assert_eq!(
@@ -348,7 +351,7 @@ async fn ended_sessions_do_not_keep_an_organization_full() {
         (503, &"1".parse().unwrap()),
         "{v}"
     );
-    assert_eq!(s.exact().await, 3908 - 5 * 5, "five at each of five tries");
+    assert_eq!(s.exact().await, 3907 - 5 * 5, "five at each of five tries");
     let there = s.rows().await;
     let is_there = |(key, _): &(String, _)| there.iter().any(|(k, _)| k.as_str() == key);
     assert!(live.iter().all(is_there));
@@ -359,6 +362,47 @@ async fn ended_sessions_do_not_keep_an_organization_full() {
         assert!(tries < 10);
     }
     assert!(s.exact().await <= 3840);
+    s.end().await;
+}
+
+/// N7: a few that ended among many that did not are looked for past the one part, before anybody is
+/// told that the organization is full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_few_ended_sessions_are_found_in_a_full_organization() {
+    let s = SignedIn::new().await;
+    let (long_ago, lasted) = (Duration::from_secs(3600), Duration::from_secs(600));
+    // 700 are fewer than one exchange looks at, wherever it begins.
+    let mut there: Vec<_> = (0..697)
+        .map(|n| s.made(&format!("p{n}"), Duration::ZERO, lasted))
+        .collect();
+    there.extend((0..3).map(|n| s.made(&format!("q{n}"), long_ago, lasted)));
+    s.write(there).await;
+    s.set_count(3842).await;
+    s.session("ann").await;
+    assert_eq!(s.count().await, Some(3840), "three went and one came");
+    assert_eq!(s.rows().await.len(), 698);
+    assert_eq!(s.exchange(&s.token("bob")).await.0, 429);
+    s.end().await;
+}
+
+/// N7: somebody with eight sessions gets a ninth in a full organization, as it takes the place of
+/// their oldest; and nobody's sign-in is told to the operators as a refused request.
+#[tokio::test]
+async fn a_ninth_session_takes_no_place_and_a_sign_in_is_no_refusal() {
+    let s = SignedIn::new().await;
+    for _ in 0..8 {
+        s.session("ann").await;
+    }
+    for full in [3840, MAX_SESSIONS] {
+        s.set_count(full).await;
+        s.session("ann").await;
+        assert_eq!((s.count().await, s.rows().await.len()), (Some(full), 8));
+    }
+    s.set_count(3840).await;
+    assert_eq!(s.exchange(&s.token("bob")).await.0, 429);
+    assert_eq!(s.e.st.places.denials(), 0);
+    assert_eq!(s.get(NETWORKS, &s.token("bob")).await.0, 403);
+    assert_eq!(s.e.st.places.denials(), 1, "a refused request is counted");
     s.end().await;
 }
 
@@ -501,6 +545,94 @@ async fn a_stop_during_an_exchange_wins() {
     s.end().await;
 }
 
+/// V10: so does the end of what vouched: the provider deleted, by its record alone too, and the
+/// organization gone, by its state alone. Another one under its name, which has the provider of the one
+/// before (no code makes that), is `503`, as a record that cannot be read is. No session is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exchange_ends_with_its_provider_and_its_organization() {
+    let mut s = SignedIn::new().await;
+    s.session("ann").await;
+    let held = s.held_after_reading();
+    let ann = s.token("ann");
+    let state = state_key(&org()).unwrap();
+    let get = async |key: &Key| s.e.store.get(key).await.unwrap().unwrap().value;
+    let (was, provider) = (get(&state).await, get(&at(IDP_KEY)).await);
+    let state_as = |uid, state| StateKey { uid, state }.encode().unwrap();
+    let put = |value| Operation::Put {
+        key: state.clone(),
+        value,
+    };
+    let no_provider = || Operation::Delete { key: at(IDP_KEY) };
+    let ends = [
+        (vec![no_provider()], 401),
+        (vec![no_provider(), put(was.clone())], 401),
+        (vec![put(state_as(s.e.acme, Life::Gone(now())))], 401),
+        (vec![put(state_as(Uuid::now_v7(), Life::Active))], 503),
+    ];
+    for (n, (end, told)) in ends.into_iter().enumerate() {
+        let what = format!("{end:?}");
+        let end = async {
+            held.until_entered(2 * n + 1).await;
+            let end = Transaction::new(Vec::new(), end);
+            s.e.store.transact(end).await.unwrap();
+            held.go.add_permits(2);
+        };
+        let ((status, _, v), ()) = tokio::join!(s.exchange(&ann), end);
+        assert_eq!(status, told, "{what}: {v}");
+        assert_eq!(s.exact().await, 1, "{what}");
+        s.e.put_raw(state.as_str(), was.clone()).await;
+        s.e.put_raw(IDP_KEY, provider.clone()).await;
+        tokio::time::sleep(crate::tokens::KEPT).await;
+    }
+    s.end().await;
+}
+
+/// The provider's settings changed meanwhile and still vouch for the person: the session is made under
+/// the new ones, as it keeps their generation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_made_under_the_settings_at_its_commit() {
+    let mut s = SignedIn::new().await;
+    let held = s.held_after_reading();
+    let ann = s.token("ann");
+    let change = async {
+        held.until_entered(1).await;
+        let mut record = s.record(&org(), IDP);
+        record["metadata"]["generation"] = json!(2);
+        s.e.put(IDP_KEY, record).await;
+        held.go.add_permits(20);
+    };
+    let ((status, _, v), ()) = tokio::join!(s.exchange(&ann), change);
+    assert_eq!(status, 201, "{v}");
+    let token = SessionToken::parse(v["token"].as_str().unwrap()).unwrap();
+    let owner = torngat_iam::Owner::Organization(s.e.acme);
+    let (_, stored) = &s.rows().await[0];
+    let session = StoredSession::decode(owner, token.id(), &stored.value).unwrap();
+    assert_eq!(session.provider_generation(), 2);
+    s.end().await;
+}
+
+/// Whether somebody has a role is not told from an organization that changed since the rest was read:
+/// it is tried again, and who got a role meanwhile gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_is_asked_of_the_organization_as_it_was_read() {
+    let mut s = SignedIn::new().await;
+    s.set_count(3840).await;
+    let held = s.held_after_reading();
+    let ann = s.token("ann");
+    let meanwhile = async {
+        held.until_entered(1).await;
+        s.e.moves(&org(), Vec::new()).await;
+        held.go.add_permits(1);
+        held.until_entered(2).await;
+        s.e.grant(&org(), "viewer", "ann").await;
+        held.go.add_permits(20);
+    };
+    let ((status, _, v), ()) = tokio::join!(s.exchange(&ann), meanwhile);
+    assert_eq!(status, 201, "without the second try it is 429: {v}");
+    assert_eq!(held.entered.load(Ordering::SeqCst), 2);
+    s.end().await;
+}
+
 /// Another change of the organization meanwhile, and an exchange that went before, only have it tried
 /// again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -530,7 +662,7 @@ async fn a_change_during_an_exchange_is_met_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_organization_s_exchanges_leave_places_to_others() {
     assert_eq!((AT_ONCE_IN_ORGANIZATION, AT_ONCE), (4, 32));
-    let places = Exchanges::default();
+    let places = Places::new(AT_ONCE_IN_ORGANIZATION, AT_ONCE);
     let org = |n: usize| Name::new(format!("org-{n}")).unwrap();
     let four = |n: usize| {
         (0..4)
@@ -580,24 +712,104 @@ async fn one_organization_s_exchanges_leave_places_to_others() {
     s.end().await;
 }
 
+/// A request to exchange `token` whose body never ends, and gives `read` a permit when it is first read.
+fn stuck(token: &str, read: &Arc<Semaphore>) -> Request<Body> {
+    let mut req = exchange(token);
+    let read = read.clone();
+    *req.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+        read.add_permits(1);
+        std::future::pending::<Result<axum::body::Bytes, std::io::Error>>().await
+    }));
+    req
+}
+
+/// N7: the exchange is the one route whose body somebody without any role may send. Bodies that never
+/// end hold 16 places of one organization at most, and 64 in all, of the 256 of the whole API: the
+/// next is `503` while its body does not end, other routes go on, and each is ended after 5 seconds, with
+/// its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_bodies_do_not_fill_the_api() {
+    assert_eq!((ARRIVING_IN_ORGANIZATION, ARRIVING), (16, 64));
+    let s = SignedIn::new().await;
+    let read = Arc::new(Semaphore::new(0));
+    let ann = s.token("ann");
+    let began = std::time::Instant::now();
+    let bodies: Vec<_> = (0..ARRIVING_IN_ORGANIZATION)
+        .map(|_| tokio::spawn(s.app.clone().oneshot(stuck(&ann, &read))))
+        .collect();
+    let all = read.acquire_many(ARRIVING_IN_ORGANIZATION as u32);
+    all.await.unwrap().forget();
+    let bob = s.token("bob");
+    let (status, head, v) = s.send(stuck(&bob, &read)).await;
+    assert_eq!(
+        (status.as_u16(), &head["retry-after"]),
+        (503, &"1".parse().unwrap()),
+        "{v}"
+    );
+    assert_eq!(s.get(WHOAMI, &bob).await.0, 200);
+    for body in bodies {
+        let answer = body.await.unwrap().unwrap();
+        assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+    let took = began.elapsed();
+    assert!(took >= SIGN_IN_BODY_TIME && took < BODY_TIME, "{took:?}");
+    s.session("bob").await;
+    s.end().await;
+}
+
+/// An exchange that takes too long gives its place back and is `503`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exchange_holds_its_place_for_ten_seconds() {
+    let mut s = SignedIn::new().await;
+    let held = s.held_after_reading();
+    let ann = s.token("ann");
+    let began = std::time::Instant::now();
+    // Each try reads for two and a half seconds, within the bound of one read, and has to be made
+    // again: five of them would take longer.
+    let slow = async {
+        for n in 1..=5 {
+            held.until_entered(n).await;
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            s.e.moves(&org(), Vec::new()).await;
+            held.go.add_permits(1);
+        }
+        std::future::pending::<()>().await;
+    };
+    let (status, head, v) = tokio::select! {
+        answer = s.exchange(&ann) => answer,
+        () = slow => unreachable!(),
+    };
+    let took = began.elapsed();
+    assert_eq!(
+        (status.as_u16(), &head["retry-after"]),
+        (503, &"1".parse().unwrap()),
+        "{v}"
+    );
+    let within = Duration::from_secs(10)..Duration::from_millis(12_000);
+    assert!(within.contains(&took), "{took:?}");
+    assert_eq!(s.rows().await.len(), 0);
+    held.go.add_permits(1000);
+    let four = (0..4).map(|n| s.token(&format!("p{n}")));
+    for token in four.collect::<Vec<_>>() {
+        assert_eq!(s.exchange(&token).await.0, 201);
+    }
+    s.end().await;
+}
+
 /// Nobody but a person whose token held, and whose body came, takes a place of the exchange: more bad
 /// signatures at once than there are places, and as many bodies that never end, keep nobody out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bad_signatures_keep_nobody_out_of_the_exchange() {
     let s = SignedIn::new().await;
-    let stuck = || {
-        let mut req = exchange(&s.token("ann"));
-        *req.body_mut() = Body::from_stream(futures_util::stream::pending::<
-            Result<axum::body::Bytes, std::io::Error>,
-        >());
-        req
-    };
+    let read = Arc::new(Semaphore::new(0));
     let bodies: Vec<_> = (0..AT_ONCE_IN_ORGANIZATION + 1)
         .map(|_| {
             let app = s.app.clone();
-            tokio::spawn(app.oneshot(stuck()))
+            tokio::spawn(app.oneshot(stuck(&s.token("ann"), &read)))
         })
         .collect();
+    let all = read.acquire_many(bodies.len() as u32);
+    all.await.unwrap().forget();
     let forged = s.token("eve");
     let (signed, _) = forged.rsplit_once('.').unwrap();
     let (_, signature) = s

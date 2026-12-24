@@ -211,6 +211,7 @@ The cluster is then as it was at the backup:
   need.
 - From a backup made by a version whose project keys went by name, the [disks of
   projects](changes.md#the-disks-of-projects-are-lost-at-this-update-breaking) cannot be opened.
+- The session of everybody who signed in does not come back: they sign in again.
 - Join tokens do not come back: make new ones. Nodes' renewal tokens do not come back either: a node whose
   certificate has expired joins again.
 - Settings are those of then, such as whether nodes need a TPM, and which TPM makers' certificates are trusted.

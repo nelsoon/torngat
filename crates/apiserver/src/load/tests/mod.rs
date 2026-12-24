@@ -494,12 +494,19 @@ async fn a_delete_that_ends_its_caller_s_role_still_clears() {
     let again = e.status(ada.clone(), "DELETE", &web).await;
     assert_eq!((again, left(OLD).await), (S::NOT_FOUND, 0));
 
+    // The sessions of its people, and the count of them, which end with it.
+    let session = format!("sessions/8a/{:062x}/{:032x}", 0, 0);
+    for of in ["orgs/acme", "platform"] {
+        e.put(&format!("iam/{of}/{session}"), json!({})).await;
+        e.put(&format!("iam/{of}/sessioncount"), json!({})).await;
+    }
     for who in [ada.clone(), As::operator("vic")] {
         assert_eq!(e.status(who, "DELETE", ORG).await, S::FORBIDDEN);
     }
     assert_eq!(e.status(ada.clone(), "GET", PROVIDERS).await, S::OK);
     assert_eq!(e.status(olga.clone(), "DELETE", ORG).await, S::OK);
     assert_eq!(left("iam/orgs").await, 0);
+    assert_eq!(left("iam/platform/sessions").await, 1, "another's stay");
     assert_eq!(e.status(ada, "GET", PROVIDERS).await, S::FORBIDDEN);
     assert_eq!(e.status(olga, "DELETE", ORG).await, S::NOT_FOUND);
     e.store.shutdown().await.unwrap();

@@ -905,6 +905,50 @@ fn a_recovery_drops_the_nodes_compute_reports() {
     assert_eq!(r7, plain.1, "kept byte for byte");
 }
 
+/// N8 (#558): a recovery drops the session of everybody who signed in and the counts of them, of each
+/// organization and of the platform: one that was ended in what it lost must not work again. Every other
+/// key of `iam` stays byte for byte, whatever its name.
+#[test]
+fn a_recovery_drops_every_session_and_nothing_beside_them() {
+    let rest = "0".repeat(62);
+    let session = |of: &str, n: u8| format!("{of}/sessions/8a/{rest}/{n:032x}");
+    // More than one page of them.
+    let mut dropped: Vec<String> = (0..120).map(|n| session("orgs/acme", n)).collect();
+    dropped.extend([
+        session("orgs/beta", 1),
+        session("platform", 1),
+        "orgs/acme/sessioncount".into(),
+        "orgs/beta/sessioncount".into(),
+        "platform/sessioncount".into(),
+    ]);
+    let kept = [
+        "orgs/acme/bindings/b1",
+        "orgs/acme/projects/sessions/bindings/b1",
+        "orgs/acme/providers/sessions",
+        "orgs/sessions/providers/idp",
+        "gone/orgs/acme/providers/sessions",
+        "platform/state",
+    ];
+    let key = |path: &str| Key::new("iam", path.split('/')).unwrap();
+    let lost = Lost::with(async |stores, _| {
+        for path in dropped.iter().map(String::as_str).chain(kept) {
+            let value = path.as_bytes().to_vec();
+            let put = stores[0].put(key(path), value, Precondition::None);
+            put.await.unwrap();
+        }
+    });
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+    let there = lost.read(async |s| {
+        let all = torngat_store::Prefix::new("iam", []).unwrap();
+        s.read_prefixes(&[all]).await.unwrap().0
+    });
+    let there: Vec<_> = there.into_iter().map(|(k, v)| (k, v.value)).collect();
+    let mut want = kept.map(|path| (key(path), path.as_bytes().to_vec()));
+    want.sort();
+    assert_eq!(there, want);
+}
+
 /// The roles and members are taken from what the store holds once its whole log is applied, not
 /// from what it had applied when the command read it: entries `n1` appended while cut off from the
 /// others (never committed, so not applied before the recovery) give a node `n9` the role

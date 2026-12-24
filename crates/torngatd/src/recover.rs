@@ -22,7 +22,8 @@
 //! 5. The copy is started alone with no network, leads, and is fixed up through Raft: the recovery
 //!    record first (once it is written, the whole log is applied: the keys and the roles are
 //!    checked again), the members, the roles, the tokens, the nodes' membership reports and
-//!    renewal tokens dropped (as a restore drops them, #240), the administrator key, a new history
+//!    renewal tokens and the sessions of people who signed in dropped (as a restore drops them,
+//!    #240, #558), the administrator key, a new history
 //!    last. It is stopped and synced.
 //! 6. A name for the original's directory under `replaced/` is recorded in phase `forced`, the
 //!    directory is made, and phase `swap` is recorded; the original `store/` and `member/` are
@@ -44,6 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::backup::OfSessions;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
@@ -1309,8 +1311,8 @@ fn roles_to_take(
 }
 
 /// Step 5 of the module, on the forced store, which leads alone: each write a compare-and-swap,
-/// in this order: the recovery record, the members, the roles, the tokens, the nodes' membership
-/// reports and renewal tokens dropped, the administrator key, a new history. Once the recovery
+/// in this order: the recovery record, the members, the roles, the tokens and the sessions of people
+/// who signed in, the nodes' membership reports and renewal tokens dropped, the administrator key, a new history. Once the recovery
 /// record is written, the copy's whole log is applied: the keys and the roles are checked again on
 /// what it holds then. What [`torngat_members::recovery::recover`] made and the roles taken.
 async fn fix_up(
@@ -1373,6 +1375,7 @@ async fn fix_up(
     for (k, v) in tokens {
         store.delete(k, Precondition::Revision(v.revision)).await?;
     }
+    drop_sessions(store).await?;
     // What a restore drops of the rows it keeps, dropped here too (#240, Q190 a): the nodes'
     // membership reports and their times, read after the roles are written, and the renewal
     // tokens.
@@ -1391,6 +1394,33 @@ async fn fix_up(
     crate::replace_admin_keys(store, &asked.admin_keys).await?;
     torngat_controller::sync_history::replace_history(store).await?;
     Ok((members, roles_taken, controller_roles_taken))
+}
+
+/// Deletes the session of everybody who signed in, and the counts of them: one that was ended in what
+/// the recovery lost must not work again (#558). The counts first: a cut then leaves none that is too
+/// high, and a missing one is made again from the sessions.
+async fn drop_sessions(store: &Store) -> Res<()> {
+    const PAGE: usize = 100;
+    let all = Prefix::new("iam", [])?;
+    let (mut counts, mut sessions, mut after) = (Vec::new(), Vec::new(), None);
+    loop {
+        let page = store.list(&all, after.as_ref(), PAGE).await?;
+        after = page.last().map(|(key, _)| key.clone());
+        for (key, v) in page {
+            match crate::backup::of_sessions(&key) {
+                Some(OfSessions::Count) => counts.push((key, v.revision)),
+                Some(OfSessions::Session) => sessions.push((key, v.revision)),
+                None => {}
+            }
+        }
+        if after.is_none() {
+            break;
+        }
+    }
+    for (key, revision) in counts.into_iter().chain(sessions) {
+        store.delete(key, Precondition::Revision(revision)).await?;
+    }
+    Ok(())
 }
 
 /// Step 6 of the module, run again after a cut: the original `store/` and `member/` moved into
@@ -1471,7 +1501,7 @@ fn prompt(
          Writes they accepted that this copy does not hold are lost: instances, volumes and \
          deletes made since, nodes removed, roles changed (see the operator documentation). Each \
          of them keeps the cluster's CA key and platform key until it is reset. Join and renewal \
-         tokens are dropped; the administrator key is the one given, alone; nodes start a new \
+         tokens are dropped, and so is the session of everybody who signed in; the administrator key is the one given, alone; nodes start a new \
          history. The store as it is now is set aside, untouched, under {}/.",
         replaced::DIR
     ));
