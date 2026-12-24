@@ -528,7 +528,8 @@ elif js_runs "$base" "$tmp/b.runs" && js_runs HEAD "$tmp/h.runs"; then
 else
   fail+=("could not list what runs the tests of web/ (git, awk or jq failed)")
 fi
-# The tests of formulas/ (Go; not vendor/), by name as above. go_scan reads a whole *_test.go at a ref,
+# The tests of formulas/ (Go; where Go looks for them: not in vendor/, testdata/ or a path with a part
+# that starts with "_" or "."), by name as above. go_scan reads a whole *_test.go at a ref,
 # cuts comments, strings and characters out, and prints a line per
 #  - `=NAME`: a func TestX, FuzzX, BenchmarkX or ExampleX;
 #  - `+FORM`: a Skip, Skipf or SkipNow, a testing.Short, a TestMain (it can leave tests out), a build
@@ -536,7 +537,8 @@ fi
 #  - `expect`: an Error, Errorf, Fatal, Fatalf, Fail or FailNow.
 # Limits: a case of a table that is gone is not seen (the vectors and the official files are under
 # testdata/, which may not change), nor a `return` at the start of a test, nor a new bound or count in
-# one. A file that ends inside a comment or a raw string fails the check.
+# one, nor an `init` that ends the program, a SkipNow reached through a variable, or a line added to the
+# check script that undoes another. A file that ends inside a comment or a raw string fails the check.
 go_scan() { # REF FILE
   git show "$1:$2" | awk -v file="${2##*/}" '
     /^\/\/(go:build| *\+build)/ { print "+build-constraint" }
@@ -583,7 +585,8 @@ go_tests() { # REF OUT: the scans of the Go test files at REF, sorted, and what 
   : >"$tmp/go"
   while IFS= read -r -d '' f; do
     case $f in
-    formulas/vendor/*) ;;
+    formulas/go.mod | formulas/vendor/* | */_* | */.* | */testdata/*) ;;
+    */go.mod) echo "+module-inside" ;; # Go leaves out the tests under it
     *_test.go) go_scan "$1" "$f" ;;
     scripts/formulas-check.sh) git show "$1:$f" | sed -nE 's/^[[:space:]]+//; /^(#|$)/!s/^/check /p' ;;
     esac >>"$tmp/go" || return 1

@@ -1,5 +1,6 @@
 //! Asks the real formula program what its own vectors say, as the API will ask it: each result is the
-//! one of the vector, a program that is gone is `Down`, and one that is started again answers.
+//! one of the vector, but for those that the API's scan refuses, which are not sent and are counted; a
+//! program that is gone is `Down`, and one that is started again answers.
 //! `scripts/formulas-check.sh` runs it.
 //!
 //! `program PROGRAM TESTDATA`: the program, and `formulas/internal/formula/testdata`.
@@ -63,12 +64,14 @@ impl Drop for Running {
     }
 }
 
-/// Whether the program says of `v` what `v` says. A formula that the scan refuses is never sent.
-async fn holds(formulas: &Formulas, v: &Vector, input: &Value) -> Result<bool, CallError> {
+/// Whether the program says of `v` what `v` says; `None` for one that the scan refuses, which is not
+/// sent.
+async fn holds(formulas: &Formulas, v: &Vector, input: &Value) -> Result<Option<bool>, CallError> {
     let one = [v.formula.as_str()];
     let checked = match formulas.check(VM, &one).await {
         Err(CallError::Unasked) => {
-            return Ok(v.refused.is_some() || REFUSED_BY_THE_SCAN.contains(&one[0]));
+            let stopped = v.refused.is_some() || REFUSED_BY_THE_SCAN.contains(&one[0]);
+            return Ok((!stopped).then_some(false));
         }
         said => said?.results,
     };
@@ -83,7 +86,7 @@ async fn holds(formulas: &Formulas, v: &Vector, input: &Value) -> Result<bool, C
         [Evaluated::Failed(f)] => Some(f.reason) == v.refused.or(v.fails),
         _ => false,
     };
-    Ok(as_checked && as_ran)
+    Ok(Some(as_checked && as_ran))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -106,10 +109,11 @@ async fn main() -> Result<(), Failure> {
     let running = Running::start(program, &socket).await?;
     let mut formulas = Formulas::new(socket.clone());
     formulas.set_within(WITHIN);
-    let mut wrong = 0;
+    let (mut wrong, mut unsent) = (0, 0);
     for v in &vectors {
         match holds(&formulas, v, &input).await {
-            Ok(true) => {}
+            Ok(Some(true)) => {}
+            Ok(None) => unsent += 1,
             said => {
                 wrong += 1;
                 eprintln!("not as its vector says: {:?} ({said:?})", v.formula);
@@ -153,6 +157,9 @@ async fn main() -> Result<(), Failure> {
     if !all_pass(formulas.evaluate(VM, &many, &input).await?.results) {
         return Err("a program that was started again does not answer".into());
     }
-    println!("program: {} vectors hold, and it comes back", vectors.len());
+    println!(
+        "program: {} vectors hold, {unsent} more were stopped by the scan and not sent; it comes back",
+        vectors.len() - unsent
+    );
     Ok(())
 }

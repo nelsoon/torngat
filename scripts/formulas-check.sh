@@ -16,6 +16,9 @@ unset GOPROXY GOSUMDB GOPRIVATE GONOPROXY GONOSUMDB GOINSECURE
 want=go$(sed -n 's/^go //p' formulas/go.mod)
 have=$(go env GOVERSION)
 [ "$have" = "$want" ] || { echo "formulas-check: go.mod names $want, and this is $have" >&2; exit 1; }
+# Nothing in the place of a module: go.sum has no hash of that.
+modules=$(go mod edit -json formulas/go.mod)
+grep -q '"Replace": null' <<<"$modules" || { echo "formulas-check: formulas/go.mod replaces a module" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -50,7 +53,8 @@ build . "$tmp/one"
 cp -r . "$tmp/other"
 GOCACHE="$tmp/cache" build "$tmp/other" "$tmp/two"
 cmp "$tmp/one" "$tmp/two"
-if readelf -lW "$tmp/one" | grep -E 'INTERP|DYNAMIC' >&2; then
+headers=$(readelf -lW "$tmp/one")
+if grep -E 'INTERP|DYNAMIC' <<<"$headers" >&2; then
   echo "formulas-check: the program is not static" >&2
   exit 1
 fi

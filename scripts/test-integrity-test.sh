@@ -205,6 +205,7 @@ func FuzzTwo(f *testing.F) { f.Fatal("t.Skip()") }
 func helperTest(t *testing.T) { t.Helper() }
 GO
 printf 'package v\n\nfunc TestVendored(t *testing.T) { t.Skip() }\n' >formulas/vendor/v/v_test.go
+echo 'module m' >formulas/go.mod
 printf '#!/bin/sh\n# checks\nset -e\ngo vet ./...\nif true; then\n  go test ./...\nfi\n' >scripts/formulas-check.sh
 git add -A && git commit -qm base
 
@@ -529,6 +530,13 @@ go '1i //go:build slow\n'
 check 1 "go: a build constraint" "${skipped}build-constraint"
 git mv formulas/in/a_test.go formulas/in/a_windows_test.go
 check 1 "go: a file for another system" "${skipped}build-constraint"
+for to in in/_a_test.go _in/a_test.go in/.x/a_test.go in/testdata/a_test.go; do
+  mkdir -p "formulas/${to%/*}"
+  git mv formulas/in/a_test.go "formulas/$to"
+  check 1 "go: a test file moved where Go does not look: $to" "${gone}FuzzTwo TestOne"
+done
+echo 'module n' >formulas/in/go.mod
+check 1 "go: a module inside, whose tests Go leaves out" "${skipped}module-inside"
 go '/t.Error/d'
 check 1 "go: a failure that is no longer reported" 'net 1 fewer failures that tests report in formulas/'
 go 's/^func helperTest.*/&\n\nfunc TestMore(t *testing.T) { t.Error("more") } \/\/ t.Skip()/'
