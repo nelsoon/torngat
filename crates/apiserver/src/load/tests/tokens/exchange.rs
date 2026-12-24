@@ -805,13 +805,16 @@ async fn an_exchange_holds_its_place_for_ten_seconds() {
     let held = s.held_after_reading();
     let ann = s.token("ann");
     let began = std::time::Instant::now();
-    // Each try reads for two and a half seconds, within the bound of one read, and has to be made
-    // again: five of them would take longer.
+    // Each try reads for 2.2 seconds, well within the 3 of one read, and has to be made again: the
+    // fifth and last is still reading when the time is over.
+    let let_go = AtomicUsize::new(0);
     let slow = async {
         for n in 1..=5 {
             held.until_entered(n).await;
-            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let until = tokio::time::Instant::now() + Duration::from_millis(2200);
             s.e.moves(&org(), Vec::new()).await;
+            tokio::time::sleep_until(until).await;
+            let_go.fetch_add(1, Ordering::SeqCst);
             held.go.add_permits(1);
         }
         std::future::pending::<()>().await;
@@ -826,8 +829,8 @@ async fn an_exchange_holds_its_place_for_ten_seconds() {
         (503, &"1".parse().unwrap()),
         "{v}"
     );
-    let within = Duration::from_secs(10)..Duration::from_millis(12_000);
-    assert!(within.contains(&took), "{took:?}");
+    assert!(took >= Duration::from_secs(10), "{took:?}");
+    assert!(let_go.load(Ordering::SeqCst) < 5, "cut, not out of tries");
     assert_eq!(s.rows().await.len(), 0);
     held.go.add_permits(1000);
     let four = (0..4).map(|n| s.token(&format!("p{n}")));
