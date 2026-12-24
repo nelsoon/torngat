@@ -18,6 +18,10 @@ use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
 };
+use crate::iam::{
+    Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal, Role, RoleBinding,
+    RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
+};
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
 };
@@ -197,6 +201,72 @@ pub const IDENTITY_PROVIDER_SHOWN: &[&str] = &[
 ];
 
 pub const IDENTITY_PROVIDER_HIDDEN: &[&str] = &[];
+
+/// The fields of a [`RoleBinding`] of a predefined role on a project.
+pub const ROLE_BINDING_SHOWN: &[&str] = &[
+    "metadata.create_time",
+    "metadata.created_by",
+    "metadata.node.kind",
+    "metadata.node.org",
+    "metadata.node.project",
+    "metadata.node_uid",
+    "metadata.origin",
+    "metadata.uid",
+    "spec.principal.id",
+    "spec.principal.kind",
+    "spec.principal.provider",
+    "spec.principal.provider_uid",
+    "spec.role",
+    "spec.role_owner",
+    "spec.role_uid",
+    "status.applies",
+    "status.reason",
+];
+
+/// The fields of the role bindings that count on a node ([`policy`]), all shown.
+pub const POLICY_SHOWN: &[&str] = &[
+    "bindings[].metadata.create_time",
+    "bindings[].metadata.created_by",
+    "bindings[].metadata.node.kind",
+    "bindings[].metadata.node.org",
+    "bindings[].metadata.node.project",
+    "bindings[].metadata.node_uid",
+    "bindings[].metadata.origin",
+    "bindings[].metadata.uid",
+    "bindings[].spec.principal.id",
+    "bindings[].spec.principal.kind",
+    "bindings[].spec.principal.provider",
+    "bindings[].spec.principal.provider_uid",
+    "bindings[].spec.role",
+    "bindings[].spec.role_owner",
+    "bindings[].spec.role_uid",
+    "bindings[].status.applies",
+    "bindings[].status.reason",
+    "etag",
+    "inherited_hidden",
+    "node.kind",
+    "node.org",
+    "node.project",
+];
+
+/// The fields of a role ([`role`]), all shown.
+pub const ROLE_SHOWN: &[&str] = &[
+    "create_time",
+    "created_by",
+    "description",
+    "etag",
+    "granted_on[]",
+    "inactive_permissions[]",
+    "name",
+    "owner",
+    "permissions[]",
+    "same_name_as_predefined",
+    "title",
+    "uid",
+    "unreadable",
+    "update_time",
+    "updated_by",
+];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
 pub const OPERATION_SHOWN: &[&str] = &[
@@ -778,4 +848,69 @@ pub fn identity_providers() -> Vec<IdentityProvider> {
         o.spec.subject_claim = c;
     });
     all
+}
+
+/// What counts on the node of [`role_binding`]: that one.
+pub fn policy() -> Policy {
+    let binding = role_binding();
+    Policy {
+        node: binding.metadata.node.clone(),
+        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+        bindings: vec![binding],
+        inherited_hidden: true,
+    }
+}
+
+/// A role with every field, those of a custom one too.
+pub fn role() -> Role {
+    Role {
+        name: RoleName::new("viewer").unwrap_or_else(|e| unreachable!("{e}")),
+        owner: Some(RoleOwner::Organization),
+        uid: Some(Uuid::from_u128(13)),
+        etag: serde_json::from_str(r#""opaque""#).ok(),
+        title: "Viewer".to_owned(),
+        description: "reads".to_owned(),
+        granted_on: vec![NodeKind::Project],
+        permissions: vec!["compute.instances.get".to_owned()],
+        inactive_permissions: vec!["later.things.get".to_owned()],
+        create_time: Some(time(1)),
+        created_by: Some("test".to_owned()),
+        update_time: Some(time(2)),
+        updated_by: Some("test".to_owned()),
+        unreadable: true,
+        same_name_as_predefined: true,
+    }
+}
+
+/// A role binding that gives nothing, as its identity provider is disabled.
+pub fn role_binding() -> RoleBinding {
+    let node = Node::Project {
+        org: name("acme"),
+        project: name("web"),
+    };
+    let principal = Principal::User(Identity {
+        provider: name("corp"),
+        provider_uid: Some(Uuid::from_u128(9)),
+        id: "ann".to_owned(),
+    });
+    RoleBinding {
+        metadata: RoleBindingMeta {
+            uid: Uuid::from_u128(10).to_string(),
+            node,
+            node_uid: Some(Uuid::from_u128(8)),
+            create_time: Some(time(1)),
+            created_by: Some("laptop".to_owned()),
+            origin: Some(Origin::Direct),
+        },
+        spec: Some(RoleBindingSpec {
+            role: RoleName::new("billing").unwrap_or_else(|e| unreachable!("{e}")),
+            role_owner: Some(RoleOwner::Organization),
+            role_uid: Some(Uuid::from_u128(11)),
+            principal,
+        }),
+        status: RoleBindingStatus {
+            applies: Some(true),
+            reason: Some(NotApplied::ProviderDisabled),
+        },
+    }
 }

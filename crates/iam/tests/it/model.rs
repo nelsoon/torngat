@@ -278,7 +278,7 @@ impl Plan {
             let to = format!("{}p{}", if g.to_group { "group:" } else { "" }, g.to);
             let to = principal(300 + g.provider as u128, &to);
             world.grant(1000 + i as u128, &self.node(g.spot), g.role, to);
-            world.bindings[i].metadata.node_uid = match g.spot {
+            world.bindings[i].node_uid = match g.spot {
                 Spot::Platform => None,
                 _ if g.old => Some(uid(900)),
                 Spot::Org(o) => Some(uid(100 + o as u128)),

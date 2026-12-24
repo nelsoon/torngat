@@ -225,8 +225,14 @@ fn predefined_roles() -> [Role; 6] {
         P::NetworkNetworksDelete,
         P::TenancyProjectsCreate,
     ];
-    // Who can sign in, for an auditor too: all it has beside `structure` until grants have routes.
-    let auditor_adds = [P::IamProvidersList, P::IamProvidersGet];
+    // Who can sign in, and who may do what, for an auditor too.
+    let auditor_adds = [
+        P::IamProvidersList,
+        P::IamProvidersGet,
+        P::IamRoleBindingsList,
+        P::IamRoleBindingsGet,
+        P::IamPolicyGet,
+    ];
     let admin_adds = [
         P::TenancyOrganizationsUpdate,
         P::TenancyProjectsUpdate,
@@ -234,6 +240,8 @@ fn predefined_roles() -> [Role; 6] {
         P::IamProvidersCreate,
         P::IamProvidersUpdate,
         P::IamProvidersDelete,
+        P::IamRoleBindingsCreate,
+        P::IamRoleBindingsDelete,
     ];
     let platform_viewer = [
         P::PlatformOrganizationsList,
@@ -332,7 +340,7 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "admin",
             "Administrator",
-            "Editor, and deletes projects, and changes the settings of the organization and its projects, and its identity providers.",
+            "Editor, and deletes projects, changes the settings of the organization and its projects, and its identity providers, and gives and takes away roles.",
             &[
                 &structure,
                 &viewer_adds,
@@ -344,7 +352,7 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "auditor",
             "Auditor",
-            "Reads the organization, its projects, their settings and its identity providers. No resource, no console.",
+            "Reads the organization, its projects, their settings, its identity providers and who has which role. No resource, no console.",
             &[&structure, &auditor_adds],
         ),
         role(

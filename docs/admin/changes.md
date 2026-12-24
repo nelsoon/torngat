@@ -305,6 +305,26 @@ of its reads, lists, creates and changes:
 - Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
   named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 
+## Roles can be given on organizations and projects
+
+- The API gives a user or a group of an organization's identity provider a role, on the organization or on one project:
+  `POST` to `/v1/orgs/{org}/roleBindings` or `/v1/orgs/{org}/projects/{project}/roleBindings`. `GET` lists what was given,
+  `DELETE` with the id takes it away, from the next request on. The roles are `viewer`, `editor`, `auditor` and `admin`.
+  **Nobody can sign in yet**, so in this version a role is only recorded.
+- `torngat access grant`, `list` and `revoke` do the same ([Roles and access](cli.md#roles-and-access)). `torngat role list`
+  and `GET /v1/roles` list the roles, and `GET /v1/roles/{role}` all that one allows, to every caller that is let in. The two `platform.` roles there are for
+  those who run the platform, and cannot be given yet.
+- `GET /v1/orgs/{org}/projects/{project}/policy` lists the role bindings of a project and those of its organization, and
+  `GET /v1/orgs/{org}/policy` those of an organization. `status` says which count. `inherited_hidden: true` means that
+  some are not shown, as you may not list them on the organization.
+- The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`): give `admin` to someone else first.
+  Those of a disabled or deleted provider do not count, and are taken away without a refusal.
+- An organization or a project can have 256 of them. Give roles to groups when there are many users.
+- An identity provider cannot be deleted while a role is given to one of its users or groups. The answer names the first
+  ten: remove them, and send the delete again. The provider can be disabled at any time.
+- One that cannot be read is in the list with the reason `unreadable`. It gives nothing; delete it, and give the role
+  again.
+
 ## The log names the administrator key that changed a node
 
 - These log lines of the API say which administrator key made the change, `by_name=`, the key's name in

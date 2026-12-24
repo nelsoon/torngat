@@ -2,15 +2,12 @@
 
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::iam::{
-    Identity, Node, NotApplied, Origin, Principal, RoleBinding, RoleBindingMeta, RoleBindingSpec,
-    RoleName,
-};
+use torngat_api::iam::{Identity, Node, NotApplied, Origin, Principal, RoleName};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Catalogue, Facts, NodeFacts, Outcome, Permission, Person, PersonOwner, Principal as Caller,
-    Provider, Scope, StoredBinding, Subject, Undecided, Who, decide,
+    BindingRecord, Catalogue, Facts, Format, NodeFacts, Outcome, Permission, Person, PersonOwner,
+    Principal as Caller, Provider, Scope, StoredBinding, Subject, Undecided, Who, decide,
 };
 use uuid::Uuid;
 
@@ -104,21 +101,21 @@ pub fn principal(provider: u128, who: &str) -> Principal {
 }
 
 /// A binding as it is read back.
-pub fn stored(b: &RoleBinding) -> StoredBinding {
+pub fn stored(b: &BindingRecord) -> StoredBinding {
     StoredBinding {
-        id: b.metadata.uid.to_string(),
+        id: b.uid.to_string(),
         binding: Some(b.clone()),
     }
 }
 
 pub type Damage = fn(&mut StoredBinding);
 
-fn of(stored: &mut StoredBinding) -> &mut RoleBinding {
+fn of(stored: &mut StoredBinding) -> &mut BindingRecord {
     stored.binding.as_mut().unwrap()
 }
 
 fn identity(stored: &mut StoredBinding) -> &mut Identity {
-    match &mut of(stored).spec.principal {
+    match &mut of(stored).principal {
         Principal::User(who) | Principal::Group(who) => who,
         Principal::ServiceAccount(_) => unreachable!(),
     }
@@ -127,28 +124,25 @@ fn identity(stored: &mut StoredBinding) -> &mut Identity {
 /// What can be wrong with a stored binding, on any node, and what is said of it.
 pub const DAMAGES: [(Damage, NotApplied); 11] = [
     (|s| s.binding = None, NotApplied::Unreadable),
-    (|s| of(s).spec.role = role("robot"), NotApplied::UnknownRole),
+    (|s| of(s).role = role("robot"), NotApplied::UnknownRole),
     // Another id than the one in its key.
-    (|s| of(s).metadata.uid = uid(1), NotApplied::Unreadable),
+    (|s| of(s).uid = uid(1), NotApplied::Unreadable),
     // The platform has no uid, and every other node has one.
     (
         |s| {
-            let node_uid = &mut of(s).metadata.node_uid;
+            let node_uid = &mut of(s).node_uid;
             *node_uid = node_uid.is_none().then(|| uid(1));
         },
         NotApplied::Unreadable,
     ),
+    (|s| of(s).node_uid = Some(uid(0)), NotApplied::Unreadable),
     (
-        |s| of(s).metadata.node_uid = Some(uid(0)),
-        NotApplied::Unreadable,
-    ),
-    (
-        |s| of(s).metadata.node = project("acme", "elsewhere"),
+        |s| of(s).node = project("acme", "elsewhere"),
         NotApplied::Unreadable,
     ),
     (
         |s| {
-            let node = &mut of(s).metadata.node;
+            let node = &mut of(s).node;
             *node = match node {
                 Node::Platform {} => org("acme"),
                 _ => Node::Platform {},
@@ -165,7 +159,7 @@ pub const DAMAGES: [(Damage, NotApplied); 11] = [
     (
         |s| {
             s.id = uid(0).to_string();
-            of(s).metadata.uid = uid(0);
+            of(s).uid = uid(0);
         },
         NotApplied::Unreadable,
     ),
@@ -175,7 +169,7 @@ pub const DAMAGES: [(Damage, NotApplied); 11] = [
 pub struct World {
     /// The objects there are, each with the folder it is in and its state key.
     pub nodes: Vec<(Node, Option<Name>, Option<StateKey>)>,
-    pub bindings: Vec<RoleBinding>,
+    pub bindings: Vec<BindingRecord>,
     /// The identity providers, each with the organization it belongs to, or the platform.
     pub providers: Vec<(Node, Provider)>,
 }
@@ -183,28 +177,24 @@ pub struct World {
 impl World {
     /// Stores a binding of `role` to `to` on `on`, as the object there is now.
     pub fn grant(&mut self, id: u128, on: &Node, r: &str, to: Principal) {
-        self.bindings.push(RoleBinding {
-            metadata: RoleBindingMeta {
-                uid: uid(id),
-                node: on.clone(),
-                node_uid: self.read(on).state.map(|s| s.uid),
-                create_time: OffsetDateTime::UNIX_EPOCH,
-                created_by: "laptop".to_owned(),
-                origin: Origin::Direct,
-            },
-            spec: RoleBindingSpec {
-                role: role(r),
-                role_owner: None,
-                role_uid: None,
-                principal: to,
-            },
-            status: Default::default(),
+        self.bindings.push(BindingRecord {
+            v: Format,
+            uid: uid(id),
+            node: on.clone(),
+            node_uid: self.read(on).state.map(|s| s.uid),
+            role: role(r),
+            role_owner: None,
+            role_uid: None,
+            principal: to,
+            create_time: OffsetDateTime::UNIX_EPOCH,
+            created_by: "laptop".to_owned(),
+            origin: Origin::Direct,
         });
     }
 
     fn read(&self, node: &Node) -> NodeFacts {
         let object = self.nodes.iter().find(|n| n.0 == *node);
-        let here = |b: &&RoleBinding| b.metadata.node == *node;
+        let here = |b: &&BindingRecord| b.node == *node;
         NodeFacts {
             node: node.clone(),
             parent: object.and_then(|n| n.1.clone()),

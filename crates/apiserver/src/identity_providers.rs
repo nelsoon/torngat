@@ -45,6 +45,7 @@ use crate::handlers::{
 use crate::merge::Update;
 use crate::platform::state;
 use crate::revision::{check_etag, etag};
+use crate::role_bindings::none_names;
 use crate::tenancy::{
     Body, Resolved, log_change, refuse_for_the_platform_s, transact_within, unreadable,
 };
@@ -785,9 +786,11 @@ struct Found {
 }
 
 /// Reads the provider `p` to delete. Only a disabled one is deleted: nobody signs in with it any
-/// more, and nothing new can come to depend on it. One whose record cannot be read is deleted when
-/// the request names that very record by its etag, which the refusal of one without gives: nothing
-/// else shows it.
+/// more, and nothing new can come to depend on it; and only once no role binding names it
+/// ([`none_names`]). One whose record cannot be read is deleted when the request names that very
+/// record by its etag, which the refusal of one without gives: nothing else shows it. Role bindings
+/// do not hold that back, as such a record keeps every user of its owner out; they give nothing
+/// after it.
 async fn to_delete(
     st: &AppState,
     within: &Within,
@@ -814,6 +817,9 @@ async fn to_delete(
         }
     };
     let turn = turn(st, within, &p.owner).await?;
+    if let Some(uid) = uid {
+        none_names(st, &p.owner.scope, uid, &p.path()).await?;
+    }
     Ok(Found {
         revision,
         uid,

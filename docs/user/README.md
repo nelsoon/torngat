@@ -117,7 +117,7 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
 
 Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`.
 Make the project first: a create in a project that does not exist answers `404 NOT_FOUND`. See
-[Projects](projects.md) to create, list and change projects.
+[Projects](projects.md) to create, list and change projects, and [Who may do what](access.md) to give people roles in them.
 
 ## Instances
 

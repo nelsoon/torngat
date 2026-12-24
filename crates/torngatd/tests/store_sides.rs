@@ -3482,6 +3482,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         1,
         "a part of `iam`",
     ),
+    (
+        "crates/apiserver/src/role_bindings.rs",
+        "platform",
+        1,
+        "who gave a role with an administrator's key, in an answer",
+    ),
     ("crates/cli/src/main.rs", "torngat", 1, "the command"),
     (
         "crates/cli/src/output.rs",

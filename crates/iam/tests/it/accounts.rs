@@ -1,8 +1,7 @@
 //! Service accounts: what an account's key can do, and what never makes one account another.
 
 use torngat_api::iam::{
-    AccountOwner, AccountRef, MAX_ROLE_BINDINGS_PER_NODE, Node, NotApplied, Principal, RoleBinding,
-    RoleOwner,
+    AccountOwner, AccountRef, MAX_ROLE_BINDINGS_PER_NODE, Node, NotApplied, Principal, RoleOwner,
 };
 use torngat_iam::{
     Account, Catalogue, Custom, CustomOwner, Give, KEY_ONLY, Outcome, Owner, Permission, Provider,
@@ -255,14 +254,15 @@ fn a_damaged_account_grant_is_passed_over_alone() {
     ] {
         let mut stored = good.clone();
         let (inside, field) = at.rsplit_once('/').unwrap();
-        let to = stored.pointer_mut(&format!("/spec/principal{inside}"));
+        let to = stored.pointer_mut(&format!("/principal{inside}"));
         let to = to.unwrap().as_object_mut().unwrap();
         match value {
             Some(v) => to.insert(field.to_owned(), v.into()),
             None => to.remove(field),
         };
         let mut facts = w.facts(&dev);
-        facts.chain[0].bindings[0].binding = serde_json::from_value::<RoleBinding>(stored).ok();
+        facts.chain[0].bindings[0].binding =
+            serde_json::from_value::<torngat_iam::BindingRecord>(stored).ok();
         let allows = |who: &Who, p| {
             let got = decide(&catalogue, &facts, who, p, scope(&dev)).unwrap();
             matches!(got, Outcome::Allow { .. })
@@ -295,10 +295,10 @@ fn an_account_is_not_the_last_administrator() {
     // Of a provider that is gone, on an earlier object, and of a custom role of the name.
     w.grant(103, &acme, "admin", principal(11, "bob"));
     w.grant(104, &acme, "admin", principal(CORP, "bob"));
-    w.bindings[4].metadata.node_uid = Some(uid(9));
+    w.bindings[4].node_uid = Some(uid(9));
     w.grant(105, &acme, "admin", principal(CORP, "bob"));
-    w.bindings[5].spec.role_owner = Some(torngat_api::iam::RoleOwner::Organization);
-    w.bindings[5].spec.role_uid = Some(uid(8));
+    w.bindings[5].role_owner = Some(torngat_api::iam::RoleOwner::Organization);
+    w.bindings[5].role_uid = Some(uid(8));
     w.grant(106, &dev, "admin", principal(CORP, "bob"));
     for id in 100..107 {
         assert_eq!(last(&w, &acme, id), id == 101, "{id}");
@@ -367,8 +367,8 @@ fn an_account_holds_what_its_custom_role_does_and_nothing_of_the_key_s() {
     let app = account(&on, 50);
     let mut w = world();
     w.grant(100, &on, "node-reader", to(&app));
-    let spec = &mut w.bindings[0].spec;
-    (spec.role_owner, spec.role_uid) = (Some(RoleOwner::Platform), Some(uid(70)));
+    let granted = &mut w.bindings[0];
+    (granted.role_owner, granted.role_uid) = (Some(RoleOwner::Platform), Some(uid(70)));
     let ask = |p| decide(&catalogue, &w.facts(&on), &who(&app), p, scope(&on)).unwrap();
     assert!(matches!(ask(nodes), Outcome::Allow { .. }));
     for p in KEY_ONLY {

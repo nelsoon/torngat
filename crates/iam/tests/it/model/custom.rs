@@ -150,7 +150,7 @@ fn each_custom_case(mut check: impl FnMut(&mut Rng, &Case<'_>)) {
             }
             let b = b.binding.as_mut().unwrap();
             let named = Names {
-                grant: (b.metadata.uid.as_u128() - 1000) as usize,
+                grant: (b.uid.as_u128() - 1000) as usize,
                 name: NAMES[r.below(NAMES.len())],
                 uid: 0,
             };
@@ -160,12 +160,12 @@ fn each_custom_case(mut check: impl FnMut(&mut Rng, &Case<'_>)) {
                 Some(m) if !r.one_in(5) => m.uid,
                 _ => 799,
             };
-            b.spec.role = role(named.name);
-            b.spec.role_owner = Some(match owner {
+            b.role = role(named.name);
+            b.role_owner = Some(match owner {
                 CustomOwner::Platform => RoleOwner::Platform,
                 CustomOwner::Organization(_) => RoleOwner::Organization,
             });
-            b.spec.role_uid = Some(uid(uid_named));
+            b.role_uid = Some(uid(uid_named));
             names.push(Names {
                 uid: uid_named,
                 ..named

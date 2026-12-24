@@ -94,10 +94,10 @@ that does not agree with its object, answers `503`, never "free".
 **A delete** (`crates/apiserver/src/tenancy/delete.rs`) is refused at once, with nothing written, when something is in the
 object. Else it ends the object first and cleans up after, each step one write on
 the state key's revision: *mark* (`deleting`); read again what is in the object, which can only get less while the mark
-stands; *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
+stands (it is read once more when the removal of a role binding moved the state key meanwhile); *put back* (`active`) if something is there, and refuse with its list, or *end*: the object is deleted, and its
 state key with it (a project) or `gone` for ever (an organization). Only then what it left is removed: an
 organization's own request record, all that `iam` holds of it (its identity providers, which do not keep it from being
-deleted, and role bindings), then the rows of `LEFT` (request records, operations), in pages of one transaction,
+deleted, and role bindings) or, of a project, the role bindings on it, then the rows of `LEFT` (request records, operations), in pages of one transaction,
 each on the condition that its owner is gone (no project has the name; the organization's state key is `gone` as read). A delete cut short is sent again by its caller and goes on; a create of a
 project clears first what a cut delete left, so a new project starts with nothing. What is in a project is what is
 under its path in `compute`, `images`, `storage` and `network`: a new keyspace must be listed there, or a test fails.
@@ -722,24 +722,29 @@ Only the API writes a type's record; the controller's passes read it, whether it
      request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
-     in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in there
-     (`SignedIn`; no route yet, and refused to all). The gate reads what the
+     in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in
+     (`SignedIn`; for reads alone): at all (`GET /v1/roles`), or to the organization in the path
+     (`torngat_iam::belongs`: its own users through a provider that is not disabled, and the
+     administrator's key; no route yet). The gate reads what the
      decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
   wildcard) and the evaluator, and does no I/O. The gate's evaluator is `Roles`: `decide` with the
-  predefined catalogue, which allows the administrator's key everything. A custom method that shares a
+  predefined catalogue and, for each decision, the custom roles read for it; it allows the
+  administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 
-  **Roles** are in the same crate. No user can sign in and no role binding can be made yet, so in
-  this version they decide for the administrator's key alone. A role is a named list of
+  **Roles** are in the same crate. No user can sign in yet, so in this version they decide for the
+  administrator's key alone. A role is a named list of
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
   binding (`api/src/iam.rs`; people say *grant*) gives one role to one user or group on one node,
-  and reaches everything below that node. `decide` is given the catalogue, the facts the gate read
+  and reaches everything below that node. As stored (`iam/<the node's path>/bindings/<id>`, `BindingRecord` in
+  `crates/iam/src/grant.rs`) it has a format of its own, version 1, at most 1,536 bytes, so that the most
+  there can be for one decision fit in one read; the types of the request and the answer are apart from it. `decide` is given the catalogue, the facts the gate read
   (the node, those above it up to the organization, their grants, the identity providers), who
   asks, the permission and the scope. It answers what allowed the request, for the log, or which
   roles would have, for the caller; or that it cannot decide, which is never an allow. A stored
@@ -749,19 +754,41 @@ Only the API writes a type's record; the controller's passes read it, whether it
   key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
 
+  The **role bindings of an organization and of a project** (`crates/apiserver/src/role_bindings.rs`) are
+  created, listed, read and deleted at `/v1/orgs/{org}/roleBindings` and
+  `/v1/orgs/{org}/projects/{project}/roleBindings`; the platform's have no route yet. None is changed. A create
+  names the identity provider, and the server sets its uid. It asks two things of its caller, in one
+  decision: `iam.roleBindings.create`, and that they hold every permission of the role there
+  (`Authorized::giving`). Each write is made on the revision of the node's state key, read before the
+  node's role bindings and the organization's providers, and puts that key again; a create also on the provider's
+  revision. So the bound of 256, the refusal of a second one that gives the same, and that of removing the
+  last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
+  too, and the delete goes on after it.
+
+  `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
+  and, for who may list those of the organization, the organization's, each with the node it is on.
+  Otherwise `inherited_hidden` is `true`. Its etag is of the node's state key, so it changes with the node's
+  own role bindings and not with those above.
+
+  `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
+  the catalogue, the same for every caller; nothing is read.
+
   A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
   operators, for itself; no route makes one yet. It is told from a predefined role by its owner, a
   field beside the name in a grant (`role_owner`, with the role's uid), as the two can have the
   same name. A catalogue is the predefined roles, shared, and beside them the custom ones of the one
-  owner the request is about, decoded from their records. The gate loads none yet, so a grant that
-  names one gives nothing. `Permission::class` says which permissions a custom role may hold.
+  owner the request is about, decoded from their records (`iam/orgs/<org>/roles/<name>`,
+  `iam/platform/roles/<name>`): made for one decision (`Evaluator::with_stored`) and dropped with it. A
+  grant of one is written on the revision of the role's record too, and has its uid. Whoever writes a role
+  puts its owner's state key again. `Permission::class` says which permissions a custom role may hold.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role
-  bindings on each, the organization's identity providers and the project's record, or the
-  platform's state key, bindings and providers. A state, record or provider that cannot be read
-  refuses (`503`); so does a project in a folder, whose bindings nothing reads yet. Below the root,
+  bindings on each, the organization's identity providers and custom roles and the project's record, or the
+  platform's state key, bindings, providers and custom roles. A state, record or provider that cannot be read
+  refuses (`503`), and so do more than 64 custom roles, and a project in a folder, whose bindings
+  nothing reads yet. Below the root,
   that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
   most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s
   from the wait for its turn on. The set has in it the key that the caller's check rested on (for an
@@ -793,8 +820,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   only: it does what that mark decided, and the mark was proved.
 - Every route is on one side of the API, the customers' or the operators' (`Side` and `sides_of`,
   `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators',
-  `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` is on
-  both. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
+  `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` and
+  `/v1/roles` are on both. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
   object, and no customers' route has one from there (`an_operators_handler_is_in_platform`). `routes::all` makes the
   router of both sides or of one. In this version the router of both is served, on both listeners; each side
   gets a listener, then a program, of its own (#571).
@@ -1029,6 +1056,10 @@ instance's link cleared (one transaction).
   record: they come one after the other, at most one a minute. A create takes no request id, as a project's
   does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is,
   which moves its revision, so that a write let in before it is decided again.
+  A provider is deleted once it is disabled and no role binding in the organization or on one of its projects
+  names it (`role_bindings::none_names`, a search in pages): the refusal names ten of them. As none is made
+  for a disabled provider, the condition on the record that the delete read covers the search too. For one of the
+  platform's, the role bindings on the platform alone are searched.
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
   `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the

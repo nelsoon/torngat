@@ -11,14 +11,16 @@
 mod class;
 mod custom;
 mod decide;
+mod grant;
 mod permission;
 mod person;
 mod role;
 
 use std::fmt;
+use std::sync::Arc;
 
 use torngat_api::Name;
-use torngat_api::iam::{AccountOwner, Node, NotApplied};
+use torngat_api::iam::{AccountOwner, Node, NotApplied, RoleName, RoleOwner};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -27,10 +29,11 @@ pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
 };
 pub use decide::{
-    By, Facts, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, Undecided, User, Who,
+    By, Facts, Give, NodeFacts, Outcome, Owner, Provider, Undecided, User, Who, belongs,
     custom_roles_for, damaged, decide, first_lacking, is_last_administrator, may_give,
     may_give_role, standing,
 };
+pub use grant::{BindingRecord, StoredBinding};
 pub use permission::Permission;
 pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
@@ -175,6 +178,12 @@ pub trait Evaluator: fmt::Debug + Send + Sync {
         principal.into()
     }
 
+    /// This evaluator with the custom roles read for one decision, which is then made with it.
+    /// `None`: it decides without any.
+    fn with_stored(&self, _: StoredRoles) -> Result<Option<Arc<dyn Evaluator>>, CatalogueError> {
+        Ok(None)
+    }
+
     /// Whether `who` has `permission` on `scope`, from what was read for it.
     fn decide(
         &self,
@@ -183,6 +192,24 @@ pub trait Evaluator: fmt::Debug + Send + Sync {
         permission: Permission,
         scope: Scope<'_>,
     ) -> Result<Outcome, Undecided>;
+
+    /// Whether `who` holds all of the role of this name and owner on `scope`, without which they give
+    /// it to nobody ([`may_give_role`]). By an evaluator that does not say, nobody gives any.
+    fn may_give(
+        &self,
+        _facts: &Facts,
+        _who: &Who,
+        _role: &RoleName,
+        _owner: Option<RoleOwner>,
+        _scope: Scope<'_>,
+    ) -> Result<Give, Undecided> {
+        Ok(Give::NotHeld(None))
+    }
+
+    /// The custom roles to name to `who` in a refusal of `permission` ([`custom_roles_for`]).
+    fn custom_roles(&self, _: &Facts, _: &Who, _: Permission, _: Scope<'_>) -> Vec<RoleName> {
+        Vec::new()
+    }
 
     /// The role bindings a decision from `facts` passes over ([`damaged`]).
     fn damaged<'a>(&self, _: &'a Facts) -> Vec<(&'a Node, &'a str, NotApplied)> {
@@ -201,7 +228,21 @@ impl Default for Roles {
     }
 }
 
+impl Roles {
+    /// These roles and the custom ones that are stored for one owner.
+    pub fn with(&self, stored: StoredRoles) -> Result<Self, CatalogueError> {
+        self.0.clone().with_stored(stored).map(Self)
+    }
+}
+
 impl Evaluator for Roles {
+    fn with_stored(
+        &self,
+        stored: StoredRoles,
+    ) -> Result<Option<Arc<dyn Evaluator>>, CatalogueError> {
+        Ok(Some(Arc::new(self.with(stored)?)))
+    }
+
     fn decide(
         &self,
         facts: &Facts,
@@ -210,6 +251,27 @@ impl Evaluator for Roles {
         scope: Scope<'_>,
     ) -> Result<Outcome, Undecided> {
         decide(&self.0, facts, who, permission, scope)
+    }
+
+    fn may_give(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        role: &RoleName,
+        owner: Option<RoleOwner>,
+        scope: Scope<'_>,
+    ) -> Result<Give, Undecided> {
+        may_give_role(&self.0, facts, who, role, owner, scope)
+    }
+
+    fn custom_roles(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        scope: Scope<'_>,
+    ) -> Vec<RoleName> {
+        custom_roles_for(&self.0, facts, who, permission, scope)
     }
 
     fn damaged<'a>(&self, facts: &'a Facts) -> Vec<(&'a Node, &'a str, NotApplied)> {
