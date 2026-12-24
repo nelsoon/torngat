@@ -5423,6 +5423,9 @@ mod tests {
             |_| holds::Standing::Free,
             || false,
             || None,
+            &std::sync::Mutex::default(),
+            &mut None,
+            &mut std::collections::BTreeMap::new(),
             &mut budget::HeldBack::default(),
         )
         .await
