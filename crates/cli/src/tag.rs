@@ -7,7 +7,9 @@ use torngat_api::Name;
 
 use crate::Cli;
 use crate::access::On;
-use crate::common::{answer, org_and_project, parse, parse_name, print_json, show_list};
+use crate::common::{
+    answer, org_and_project, parse, parse_name, place, print_json, say_of_variable, show_list,
+};
 use crate::http::Client;
 use crate::members::confirm;
 use crate::output;
@@ -168,7 +170,12 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &TagCmd) -> Result<(), Strin
             tag: (key, value),
             on,
         } => {
-            let path = format!("{}/tagBindings", on.path(cli)?);
+            let node = on.path(cli)?;
+            if on.of_variable(cli) {
+                // It can take the place of another value of the key.
+                say_of_variable(&format!("attaching {key}={value} to"), &node);
+            }
+            let path = format!("{node}/tagBindings");
             let body = json!({"key": key, "value": value}).to_string();
             c.request("POST", &path, Some(body.into_bytes())).await?
         }
@@ -203,10 +210,7 @@ fn detach_path(which: &Which, on: &str, confirmed: Option<&Name>) -> Result<Stri
     let name = on.rsplit('/').next().unwrap_or_default();
     let name = Name::new(name).map_err(|e| e.to_string())?;
     if confirmed.is_none() {
-        eprintln!(
-            "this takes off all the tags of {}",
-            on.trim_start_matches("/v1/")
-        );
+        eprintln!("this takes off all the tags of {}", place(on));
     }
     confirm((what, &name), confirmed)?;
     Ok(format!("{on}/tagBindings?all=true"))

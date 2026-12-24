@@ -591,6 +591,8 @@ torngat tag detach --all --project acme/web
 ```
 
 - A key is written `ORG/KEY`, a tag `KEY=VALUE`. `--org` and `--project` are as for roles, above.
+- `attach` replaces the value that the key has there. In the project of `TORNGAT_PROJECT` it first prints on standard error
+  what it does and where: `attaching env=prod to orgs/acme/projects/web (project of TORNGAT_PROJECT)`.
 - `list` shows what counts there, the organization's tags on a project too, and where each is attached. In place of a key
   that is gone or cannot be read it shows its UID: take that tag off with `detach --key-uid UID`.
 - A key that cannot be read is not deleted while something has its tag, or may have it. In this order: `tag list` in the

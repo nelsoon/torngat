@@ -988,8 +988,7 @@ async fn tags_are_defined_attached_and_taken_off() {
     assert!(listed.contains("env   cannot be read"), "{listed}");
     e.store.put(at, stored, Precondition::None).await.unwrap();
 
-    // The project of the variable alone is not one to empty, whatever is confirmed.
-    ok("tag attach env=dev --project acme/web").await;
+    ok("tag attach env=prod --project acme/web").await;
     let of_variable = async |args: &str| {
         let args: Vec<_> = args.split(' ').collect();
         let ca = e.dir.path().join(CA);
@@ -997,6 +996,14 @@ async fn tags_are_defined_attached_and_taken_off() {
         cmd.env("TORNGAT_PROJECT", "acme/web");
         output(cmd).await
     };
+    // It takes the place of `prod`, in a project that the command line does not show.
+    let o = of_variable("tag attach env=dev").await;
+    let said = "attaching env=dev to orgs/acme/projects/web (project of TORNGAT_PROJECT)\n";
+    assert_eq!((o.code, o.stderr.as_str()), (0, said));
+    let o = of_variable("tag attach env=prod --org acme").await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+
+    // The project of the variable alone is not one to empty, whatever is confirmed.
     let o = of_variable("tag detach --all --confirm web").await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(o.stderr.contains("--project ORG/PROJECT"), "{}", o.stderr);

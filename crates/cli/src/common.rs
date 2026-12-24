@@ -207,6 +207,17 @@ pub(crate) fn show_items(cli: &Cli, items: Vec<Value>, columns: &Columns) {
     }
 }
 
+/// An API path as people read it: `orgs/acme/projects/web`.
+pub(crate) fn place(path: &str) -> &str {
+    path.trim_start_matches("/v1/")
+}
+
+/// Before a change in the project of `TORNGAT_PROJECT`, which the command line does not show: says on
+/// standard error what is done (`doing`) to what is at `path`, the whole of it.
+pub(crate) fn say_of_variable(doing: &str, path: &str) {
+    eprintln!("{doing} {} (project of TORNGAT_PROJECT)", place(path));
+}
+
 pub(crate) async fn crud(c: &Client, kind: &Kind, cli: &Cli, cmd: &Crud) -> Result<(), String> {
     let project = cli.project.as_deref();
     match cmd {
