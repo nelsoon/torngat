@@ -207,6 +207,8 @@ pub struct Fake {
     changes: broadcast::Sender<Msg>,
     reports: Arc<AtomicU64>,
     answered: Arc<AtomicU64>,
+    /// The instance reports that arrived, in their order.
+    told: Arc<Mutex<Vec<InstanceReport>>>,
     beats_refused: Arc<AtomicU64>,
     compared: Arc<AtomicU64>,
 }
@@ -234,6 +236,7 @@ impl Fake {
             changes: broadcast::channel(64).0,
             reports: Arc::default(),
             answered: Arc::default(),
+            told: Arc::default(),
             beats_refused: Arc::default(),
             compared: Arc::default(),
         };
@@ -308,6 +311,13 @@ impl Fake {
             self.reports.load(Ordering::SeqCst),
             self.answered.load(Ordering::SeqCst),
         )
+    }
+
+    /// What arrived of instance `uid`, in its order.
+    pub fn told(&self, uid: uuid::Uuid) -> Vec<InstanceReport> {
+        let told = self.told.lock().unwrap();
+        let of = told.iter().filter(|r| r.uid == uid.to_string());
+        of.cloned().collect()
     }
 
     /// Comparisons it completed (one per stream).
@@ -465,8 +475,9 @@ impl Control for Fake {
     /// Counts the report as it arrives, then refuses it unless the controller leads. A report
     /// it took in while held ([`Fake::hold_reports`]) is answered once released, whatever the
     /// controller became meanwhile (a report the old leader accepted before it lost the lead).
-    async fn report_instance(&self, _: tonic::Request<InstanceReport>) -> Answer<ReportResponse> {
+    async fn report_instance(&self, r: tonic::Request<InstanceReport>) -> Answer<ReportResponse> {
         self.reports.fetch_add(1, Ordering::SeqCst);
+        self.told.lock().unwrap().push(r.into_inner());
         self.serves()?;
         let _ = self.hold.subscribe().wait_for(|h| !h).await;
         self.answered.fetch_add(1, Ordering::SeqCst);

@@ -3170,6 +3170,40 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
     }
 }
 
+/// Stops instance `uid`; a failure is logged.
+async fn stop<R: Runtime>(runtime: &R, uid: Uuid) -> Result<(), String> {
+    let result = runtime.stop(uid).await;
+    if let Err(e) = &result {
+        tracing::warn!(%uid, error = %e, "instance failed to stop");
+    }
+    result
+}
+
+/// Stops the frozen ones of `instances` together, at most [`holds::STOPS_AT_ONCE`] at a time: how
+/// each stop ended. `standing` is asked again just before each stop.
+async fn stop_frozen<R: Runtime>(
+    runtime: &R,
+    instances: &[&Instance],
+    standing: impl Fn(&Scope) -> holds::Standing,
+) -> Vec<(Uuid, Result<(), String>)> {
+    use futures_util::StreamExt as _;
+    let standing = &standing;
+    let stops: Vec<_> = instances
+        .iter()
+        .map(|i| async move {
+            if standing(&i.metadata.scope) != holds::Standing::Frozen {
+                return None;
+            }
+            Some((i.metadata.uid, stop(runtime, i.metadata.uid).await))
+        })
+        .collect();
+    let ended: Vec<_> = futures_util::stream::iter(stops)
+        .buffer_unordered(holds::STOPS_AT_ONCE)
+        .collect()
+        .await;
+    ended.into_iter().flatten().collect()
+}
+
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once
 /// `disks` has them all, and a running one gets those added or grown since; one being deleted
 /// (`metadata.delete_time`) is stopped as a stopped one is, never started. While `held` (the
@@ -3177,8 +3211,8 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 /// is started, each reported failed with [`crate::runtime::COMPUTE_BEING_REMOVED`], while running
 /// ones are still managed, stopped and reported. `standing` says whether an instance's project may
 /// run by the operator's freezes ([`holds`]), asked at each instance's turn, never once for the
-/// pass: a frozen one is stopped as one wanted stopped is, reported with [`holds::FROZEN`], and
-/// none is started unless it is [`holds::Standing::Free`]. Each start begins only through `begin`, which
+/// pass: a frozen one is stopped as one wanted stopped is, reported with [`holds::FROZEN`]
+/// (at the first one's turn all are stopped together, [`stop_frozen`]), and none is started unless it is [`holds::Standing::Free`]. Each start begins only through `begin`, which
 /// holds it in the same way or counts it in flight ([`Kept::begin_start`]) until it ends. A
 /// report is sent only as `holdback` allows ([`budget`]); one the
 /// controller refuses for its write budget is sent again, at its latest state, by a later pass.
@@ -3197,7 +3231,7 @@ pub async fn reconcile<'s, R: Runtime>(
     holdback: &mut budget::HeldBack,
 ) -> Result<bool, AgentError> {
     let mut waiting = false;
-    let running: BTreeSet<Uuid> = runtime.running().await.into_iter().collect();
+    let mut running: BTreeSet<Uuid> = runtime.running().await.into_iter().collect();
     let unsettled = runtime.unsettled();
     waiting |= unsettled;
     let wanted: BTreeSet<Uuid> = assigned.iter().map(|i| i.metadata.uid).collect();
@@ -3217,15 +3251,32 @@ pub async fn reconcile<'s, R: Runtime>(
         runtime.forget(&keep).await;
     }
 
-    for inst in assigned {
+    // The frozen instances stopped ahead of their turn ([`stop_frozen`]).
+    let mut stopped = BTreeMap::new();
+    for (at, inst) in assigned.iter().enumerate() {
         let uid = inst.metadata.uid;
         let gen_ = inst.metadata.generation;
         // Being deleted: it must not run. Stopped (never started), and reported stopped at the
         // generation that carries the delete, which is what lets the controller remove it.
         let deleting = inst.metadata.delete_time.is_some();
         // Nothing is awaited between this and the start below: no freeze can come in between.
-        let standing = standing(&inst.metadata.scope);
-        let frozen = standing == holds::Standing::Frozen;
+        let stands = standing(&inst.metadata.scope);
+        let frozen = stands == holds::Standing::Frozen;
+        if frozen && !stopped.contains_key(&uid) {
+            // With it, those after it.
+            let more = assigned[at..].iter();
+            let more: Vec<_> = more
+                .filter(|i| !stopped.contains_key(&i.metadata.uid))
+                .collect();
+            for (uid, result) in stop_frozen(runtime, &more, &standing).await {
+                if result.is_ok() {
+                    // Lifted before its turn, it is not reported as running: the next pass
+                    // starts it.
+                    running.remove(&uid);
+                }
+                stopped.insert(uid, result);
+            }
+        }
         let power = if deleting || frozen {
             PowerState::Stopped
         } else {
@@ -3253,8 +3304,8 @@ pub async fn reconcile<'s, R: Runtime>(
                 ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
             }
             // The view that follows has it.
-            PowerState::Running if standing == holds::Standing::Superseded => continue,
-            PowerState::Running if standing == holds::Standing::Unknown => {
+            PowerState::Running if stands == holds::Standing::Superseded => continue,
+            PowerState::Running if stands == holds::Standing::Unknown => {
                 ("starting", holds::NOT_TOLD.to_owned())
             }
             PowerState::Running => match disks(inst) {
@@ -3281,11 +3332,13 @@ pub async fn reconcile<'s, R: Runtime>(
                     }
                 },
             },
-            PowerState::Stopped => match runtime.stop(uid).await {
+            PowerState::Stopped => match match stopped.remove(&uid) {
+                Some(result) => result,
+                None => stop(runtime, uid).await,
+            } {
                 Ok(()) if frozen && !deleting => ("stopped", holds::FROZEN.to_owned()),
                 Ok(()) => ("stopped", String::new()),
                 Err(e) => {
-                    tracing::warn!(%uid, error = %e, "instance failed to stop");
                     waiting = true;
                     ("failed", e)
                 }

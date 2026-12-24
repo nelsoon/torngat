@@ -6,11 +6,16 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use torngat_agent::holds::STOPS_AT_ONCE;
 use torngat_agent::{FakeRuntime, Runtime};
 use torngat_proto::v1::Kind;
 use uuid::Uuid;
 
 use crate::fake::{Fake, Pki, instance};
+
+/// A freeze of the project of [`put`]'s instances.
+const WEB_FROZEN: &[u8] =
+    br#"{"v":1,"orgs":[],"projects":[{"org":"acme","project":"web","level":"stopped"}]}"#;
 
 /// A session of node `n1`, as the agent runs it, without storage.
 fn session(pki: &Pki, a: &Fake, runtime: &FakeRuntime) -> tokio::task::JoinHandle<()> {
@@ -43,6 +48,15 @@ fn put(a: &Fake, name: &str, revision: u64) -> Uuid {
     let json = instance("n1", name, uid);
     a.put(Kind::Instance, &uid.to_string(), revision, json);
     uid
+}
+
+/// Instance `uid` of another project.
+fn put_other(a: &Fake, uid: Uuid, revision: u64) {
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&instance("n1", "other", uid)).unwrap();
+    json["metadata"]["scope"]["project"] = "db".into();
+    let json = serde_json::to_vec(&json).unwrap();
+    a.put(Kind::Instance, &uid.to_string(), revision, json);
 }
 
 async fn until(what: &str, f: impl Fn() -> bool) {
@@ -121,8 +135,7 @@ async fn an_instance_removed_during_a_pass_never_starts() {
     let (one, two) = (put(&a, "one", 1), put(&a, "two", 2));
     let s = session(&pki, &a, &runtime);
     until("the first start held", || runtime.holding() == 1).await;
-    let web = br#"{"v":1,"orgs":[],"projects":[{"org":"acme","project":"web","level":"stopped"}]}"#;
-    a.put(Kind::Holds, "", 3, web.to_vec());
+    a.put(Kind::Holds, "", 3, WEB_FROZEN.to_vec());
     a.remove(Kind::Instance, &two.to_string(), 4);
     let nothing = br#"{"v":1,"orgs":[],"projects":[]}"#.to_vec();
     a.put(Kind::Holds, "", 5, nothing);
@@ -135,5 +148,114 @@ async fn an_instance_removed_during_a_pass_never_starts() {
     assert_eq!(runtime.starts(two), 0, "started after it left");
     assert_eq!(runtime.starts(one), 1);
     assert!(!s.is_finished());
+    s.abort();
+}
+
+/// The instances a freeze stops are stopped together, at most [`STOPS_AT_ONCE`] at a time: a
+/// guest that does not shut down does not hold the stops of the others, and another project's
+/// instance starts after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frozen_instances_are_stopped_together_within_a_bound() {
+    let pki = Pki::new();
+    let a = Fake::start(&pki).await;
+    let runtime = FakeRuntime::default();
+    let count = STOPS_AT_ONCE + 4;
+    let frozen: Vec<Uuid> = (0..count)
+        .map(|i| put(&a, &format!("i-{i}"), 1 + i as u64))
+        .collect();
+    let s = session(&pki, &a, &runtime);
+    until("all run", || frozen.iter().all(|u| runtime.starts(*u) == 1)).await;
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_stops(hold.clone());
+    a.put(Kind::Holds, "", 100, WEB_FROZEN.to_vec());
+    let other = Uuid::now_v7();
+    put_other(&a, other, 101);
+    until("stops at once", || runtime.holding() == STOPS_AT_ONCE).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(runtime.holding(), STOPS_AT_ONCE, "the bound");
+    // One ends: the next takes its place, whatever the others do.
+    hold.add_permits(1);
+    let tried = || frozen.iter().filter(|u| runtime.stops(**u) > 0).count();
+    until("the next stop", || tried() == STOPS_AT_ONCE + 1).await;
+    hold.add_permits(1000);
+    until("the other starts", || runtime.starts(other) == 1).await;
+    assert_eq!(runtime.running().await, [other]);
+    assert!(!s.is_finished());
+    s.abort();
+}
+
+/// A freeze lifted while the instances it covers are being stopped: each is stopped once, and
+/// runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_lifted_while_the_others_stop_runs_again() {
+    let pki = Pki::new();
+    let a = Fake::start(&pki).await;
+    let runtime = FakeRuntime::default();
+    let uids = [put(&a, "one", 1), put(&a, "two", 2)];
+    let s = session(&pki, &a, &runtime);
+    until("both run", || uids.iter().all(|u| runtime.starts(*u) == 1)).await;
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_stops(hold.clone());
+    a.put(Kind::Holds, "", 100, WEB_FROZEN.to_vec());
+    until("both stop", || runtime.holding() == 2).await;
+    a.put(
+        Kind::Holds,
+        "",
+        101,
+        br#"{"v":1,"orgs":[],"projects":[]}"#.to_vec(),
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hold.add_permits(1000);
+    until("both again", || {
+        uids.iter().all(|u| runtime.starts(*u) == 2)
+    })
+    .await;
+    assert!(uids.iter().all(|u| runtime.stops(*u) == 1));
+    s.abort();
+}
+
+/// A freeze told while a pass is at another start, and lifted while that pass stops what it
+/// covers: the instances whose stop had not begun are left running, and those stopped are started
+/// by the next pass, without a word that they run in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_during_the_stops_leaves_the_rest_running() {
+    let pki = Pki::new();
+    let a = Fake::start(&pki).await;
+    let runtime = FakeRuntime::default();
+    // The pass takes them by uid, which is by time here: this one first.
+    let first = Uuid::now_v7();
+    let count = STOPS_AT_ONCE + 4;
+    let uids: Vec<Uuid> = (0..count)
+        .map(|i| put(&a, &format!("i-{i}"), 1 + i as u64))
+        .collect();
+    let s = session(&pki, &a, &runtime);
+    until("all run", || uids.iter().all(|u| runtime.starts(*u) == 1)).await;
+    let start = Arc::new(tokio::sync::Semaphore::new(0));
+    let stop = Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_starts(start.clone());
+    runtime.hold_stops(stop.clone());
+    put_other(&a, first, 100);
+    until("the first start held", || runtime.holding() == 1).await;
+    a.put(Kind::Holds, "", 101, WEB_FROZEN.to_vec());
+    // Time for the node's reader to take it in while the pass is held.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    start.add_permits(1);
+    until("stops at once", || runtime.holding() == STOPS_AT_ONCE).await;
+    let nothing = br#"{"v":1,"orgs":[],"projects":[]}"#.to_vec();
+    a.put(Kind::Holds, "", 102, nothing);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let running = |u: &Uuid| a.told(*u).iter().filter(|r| r.phase == "running").count();
+    let told = || uids.iter().map(running).sum::<usize>();
+    let before = told();
+    stop.add_permits(1000);
+    until("the next pass", || runtime.holding() == 1).await;
+    let left: Vec<_> = uids.iter().filter(|u| runtime.stops(**u) == 0).collect();
+    assert_eq!(left.len(), 4, "stopped after the lift");
+    assert_eq!(told(), before, "reported running before they run again");
+    start.add_permits(1000);
+    let again = || uids.iter().filter(|u| runtime.starts(**u) == 2).count();
+    until("the stopped run again", || again() == STOPS_AT_ONCE).await;
+    assert!(left.iter().all(|u| runtime.starts(**u) == 1));
+    assert_eq!(runtime.running().await.len(), count + 1);
     s.abort();
 }
