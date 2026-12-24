@@ -148,6 +148,7 @@ fn the_seam_s_calls_are_the_pinned_list() {
         "Members.EndWait",
         "AdminKeys.Replace",
         "Level.Hold",
+        "Project.End",
     ];
     /// The calls let through the word `member`, by name: none changes Raft's voters.
     const MEMBER_RECORDS: &[&str] = &[
@@ -666,4 +667,25 @@ fn seam_read_set_encodes_as_known_answers() {
         })),
     };
     assert_eq!(failed.encode_to_vec(), [0x12, 2, 0x68, 3]); // failed { set_too_large: ROWS }
+}
+
+/// Protocol 9 (#555 R3-3c): the encoding of `Project.End`'s request. Added beside the vectors
+/// above, which are never edited.
+#[test]
+fn seam_project_end_encodes_as_known_answers() {
+    let end = v1::ProjectEndRequest {
+        scope: Some(v1::Scope {
+            kind: Some(v1::scope::Kind::Project(v1::OrgProject {
+                org: "o".into(),
+                project: "p".into(),
+            })),
+        }),
+        uid: vec![7; 16],
+        marked: 300,
+    };
+    let mut want = vec![0x0a, 8, 0x1a, 6, 0x0a, 1, b'o', 0x12, 1, b'p']; // scope { project }
+    want.extend([0x12, 16]); // uid
+    want.extend([7; 16]);
+    want.extend([0x18, 0xac, 0x02]); // marked: 300
+    assert_eq!(end.encode_to_vec(), want);
 }

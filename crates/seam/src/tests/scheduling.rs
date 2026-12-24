@@ -680,7 +680,7 @@ async fn one_fence_per_store_in_a_process() {
 }
 
 /// Three voters on a slow election clock, so that only the test moves the lead.
-async fn three(net: &TestNet, dirs: &[TempDir]) -> Vec<Store> {
+pub(super) async fn three(net: &TestNet, dirs: &[TempDir]) -> Vec<Store> {
     let config = openraft::Config {
         heartbeat_interval: 300,
         election_timeout_min: 3000,
@@ -704,7 +704,7 @@ async fn three(net: &TestNet, dirs: &[TempDir]) -> Vec<Store> {
 }
 
 /// The replica that leads and has committed an entry of its lead.
-async fn ready_leader(stores: &[Store]) -> Store {
+pub(super) async fn ready_leader(stores: &[Store]) -> Store {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         for s in stores {
@@ -1078,6 +1078,10 @@ async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'static str, St
                 seam.destroy_volume_key(&Scope::Platform, &n("v"), uid)
                     .await,
             ),
+        ),
+        (
+            "end_project",
+            text(seam.end_project(&Scope::Platform, uid, 1).await),
         ),
         (
             "renewal_token",

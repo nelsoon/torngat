@@ -138,6 +138,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use tempfile::TempDir;
     use torngat_api::tenancy::StateKey;
+    use torngat_seam::OpError;
     use torngat_store::{Precondition, Store};
 
     use super::PlatformOrganization::{Damaged, Made, PutBack, There};
@@ -263,8 +264,8 @@ mod tests {
         let st = crate::testing::state(&store, dir.path());
         let by = crate::auth::proof::let_in(&st, &Scope::Platform).await;
         let by = by.unwrap().finishing();
-        let ended = crate::tenancy::delete::end(&by, &of(), uid, marked).await;
-        let failed = matches!(ended, Ok(Err(StoreError::ConditionFailed { .. })));
+        let ended = crate::tenancy::delete::end(&st, &by, &of(), uid, marked).await;
+        let failed = matches!(ended, Ok(Err(OpError::Conflict(_))));
         assert!(failed, "the old delete ended it");
         assert_eq!(stored().await, whole);
         assert_eq!(ensure_platform_organization(&store).await.unwrap(), There);

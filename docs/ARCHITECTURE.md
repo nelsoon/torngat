@@ -101,8 +101,11 @@ deleted, and role bindings) or, of a project, the role bindings on it, then the 
 each on the condition that its owner is gone (no project has the name; the organization's state key is `gone` as read). A delete cut short is sent again by its caller and goes on; a create of a
 project clears first what a cut delete left, so a new project starts with nothing. What is in a project is what is
 under its path in `compute`, `images`, `storage` and `network`: a new keyspace must be listed there, or a test fails.
-The project's key record (`keys/projects/<uid>`) stays for now, unused: a project made again under the name has another uid,
-so another key.
+The *end* of a project is the controller program's operation `Project.End`, which destroys the project's key in the same
+transaction, on its own checks ([the three programs](#the-controllers-three-programs-step-2)). When it refuses, because the
+key of a volume of the project is not destroyed, the API puts the project back to active and answers with the reason.
+When its answer is lost, the project may be gone, so nothing is put back: the delete sent again finds out. A project made
+again under the name has another uid, so another key.
 
 **What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the
@@ -1581,7 +1584,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 7 since #556 R3-5b, with its conversions in
+(`crates/proto/proto/seam.proto`, protocol 9 since #555 R3-3c, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -1891,7 +1894,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   implemented by `torngatd`'s `Backups` (it confirms its own leadership and seals for the
   recovery code) and given to the API's handle. On the seam's wire since S2-5c: the S2-2 three,
   the signing two, the join's five, `Server.Certificate`, `Volume.Key` and `Backup.Make`; the
-  S2-3c eight since S2-5d, `Node.ProveBoot` since S2-6b in a service of its own, `Relay` (pinned by
+  S2-3c eight since S2-5d, `Node.ProveBoot` since S2-6b in a service of its own, `Relay`, and
+  `Project.End` since #555 R3-3c (pinned by
   `the_list_of_operations_is_pinned`). It takes the serving program's word for the rest (Q286 a): a taken-over
   serving program can do what the administrator can.
 - **The operations of S2-2** (no key involved; owner's decisions Q320 a, Q322 a, Q323 a,
@@ -1908,6 +1912,18 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   records these checks read (a volume's phase, a node's phase, what is on a node), so a
   taken-over serving program can have a volume's key destroyed or a node removed by writing
   them first; what it cannot do is write a key record or an identity itself.
+- **The end of a project** (#555 R3-3c; built, `crates/seam/src/operations/project.rs`):
+  `Project.End` takes a project, its uid and the revision its state key got when it was marked
+  `deleting`, and on its own reads checks the state key, that no freeze is on the project, that no
+  volume object is in it,
+  and that no volume key record that still holds a key names the project's key or its path (all
+  of `keys/volumes/` is read, in pages; a record that does not decode refuses the end, unless it
+  is damaged in today's form and says that it is of another project and under another key). Then one
+  transaction, on the state key and the project's key record as read and still no freeze, puts a tombstone in the key
+  record's place and deletes the project's record and its state key. A volume's key record is made
+  only on the revision of an *active* state key, so none can appear while the end reads. A key
+  record made for another path stays, and only the asked path ends (Q665 b). The serving program
+  alone may ask it, one at a time on a socket. Limits: docs/SECURITY-NOTES.md, **storage**.
 - **The operations of S2-3c** (owner's decisions Q363 a, Q368 a, Q398 b, Q399 a; built,
   in `crates/seam/src/operations/`, plain functions like those of S2-2, asked through methods of
   `Seam` that take and answer plain data): the six on member records (`members.rs`),
@@ -2024,8 +2040,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   one transaction on the state key as read. A key that is there is given in a project being deleted
   too. A write that lost its race is tried again after new reads, two writes a call at most. The key
   of the platform's own volumes stays at `keys/projects/platform`, by name. Nothing reads a record
-  made under a project's name before; nothing destroys a project's key yet (the end of a project,
-  next).
+  made under a project's name before. `Project.End` (above) destroys a project's key: its record is
+  a tombstone from then on, and no key is made under its uid again.
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a). The contract is built (S2-8a), and the
   serving program serves it (S2-8b) to the scheduling program (S2-8c), whose passes read nothing

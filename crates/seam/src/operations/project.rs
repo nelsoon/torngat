@@ -1,0 +1,285 @@
+//! `Project.End` (#555 R3-3c): the end of a project and of its key, one write.
+
+use serde::Deserialize;
+use serde_json::Value;
+use time::OffsetDateTime;
+use torngat_api::Scope;
+use torngat_api::tenancy::{State, StateKey, TenancyKind};
+use torngat_store::{Condition, Key, MAX_LIST, Operation, Prefix, Store, StoreError, Transaction};
+use uuid::Uuid;
+
+use super::volume::{TRIES, VolumeKeyRecord};
+use super::{OpError, volume};
+use crate::holds;
+use crate::project_key::{self, ProjectKeyRecord};
+
+/// What a second `Project.End` asked while one runs on the socket is refused with.
+pub(crate) const PROJECT_END_BUSY: &str =
+    "the delete of a project is being finished: send this one again";
+
+/// `Project.End`: the project `scope`, whose uid is `uid`, is gone and its key is no longer given
+/// out, in one write, or nothing changed. `marked` is the revision of its state key, `deleting`, as
+/// the delete last read it: the removal of a role binding on the project puts the key again as it
+/// is. On its own reads:
+///
+/// 1. the state key is at `marked`, of `uid` and `deleting`. None is [`OpError::NotFound`], any
+///    other [`OpError::Conflict`]. And no freeze of its own is on `scope`: one that ends frozen would
+///    lose its key for good, and leave the freeze to the next project of the name;
+/// 2. no volume's object is under `scope`. The serving program writes those, so this helps the
+///    message; what keeps a key that is needed is 3;
+/// 3. no volume key record (`keys/volumes/`, which the serving program cannot write) that still
+///    holds a key names `scope` or the project's key. All are read; one that does not decode
+///    refuses too, unless it is damaged in today's form and names neither ([`is_another_s`]);
+/// 4. the write, on the condition that the state key is still at `marked`, that there is still no
+///    freeze and that the project's key record is as read: a tombstone in the key record's place,
+///    also where there was none, and the project's record and its state key deleted. The name is
+///    then free.
+///
+/// Reading 3 in pages is enough: a volume key record is made only on the state key's revision while
+/// it says active (`Volume.Key`), so none is made while it stays at `marked`, and none ever gets its
+/// key back.
+///
+/// A key record of `uid` made for another scope is another project's (the serving program, which
+/// writes the state keys, gave `scope` its uid): it stays, no tombstone is written, and only the
+/// volume keys of `scope` keep `scope` from its end (owner's decision Q665 b), so that a project
+/// refused its key for this can be deleted and made again.
+///
+/// A key record that is a tombstone already stays as it is. A refusal is definite: nothing was
+/// written.
+pub async fn end_project(
+    store: &Store,
+    scope: &Scope,
+    uid: Uuid,
+    marked: u64,
+    now: OffsetDateTime,
+) -> Result<(), OpError> {
+    end_between(store, scope, uid, marked, now, async || {}).await
+}
+
+/// [`end_project`], with `between` awaited after its reads and before its write (where a test
+/// changes what it read).
+pub(crate) async fn end_between(
+    store: &Store,
+    scope: &Scope,
+    uid: Uuid,
+    marked: u64,
+    now: OffsetDateTime,
+    mut between: impl AsyncFnMut(),
+) -> Result<(), OpError> {
+    let Scope::Project { org, project } = scope else {
+        return Err(OpError::Invalid("not a project".into()));
+    };
+    let path = scope.segments().join("/");
+    let state_at = crate::tenancy_state_key(scope)?;
+    let record_at = Key::new("tenancy", scope.segments())?;
+    let key_at = project_key::key(uid)?;
+    let freeze_at = holds::project_key(org, project)?;
+    let volumes = Prefix::new("storage", [scope.segments(), vec!["volumes"]].concat())?;
+    for _ in 0..TRIES {
+        let Some(state) = store.get(&state_at).await? else {
+            return Err(OpError::NotFound(format!("{path} not found")));
+        };
+        let changed = || OpError::Conflict(format!("{path} changed: read it again"));
+        if state.revision != marked {
+            return Err(changed());
+        }
+        let state = StateKey::decode(TenancyKind::Project, &state.value).map_err(|e| {
+            tracing::error!(project_uid = %uid, project = path, "the project's state key is unreadable");
+            OpError::Internal(format!("{path}: {e}"))
+        })?;
+        if state.uid != uid || !matches!(state.state, State::Deleting(_)) {
+            return Err(changed());
+        }
+
+        let refused = |why: String| {
+            tracing::warn!(project_uid = %uid, why, "Project.End refused");
+            Err(OpError::Refused(why))
+        };
+        if store.get(&freeze_at).await?.is_some() {
+            return refused(format!("{path} is frozen by the platform's operator"));
+        }
+        if let Some((at, _)) = store.list(&volumes, None, 1).await?.first() {
+            return refused(format!(
+                "{path} has the volume {}: delete it first",
+                last(at)
+            ));
+        }
+
+        let found = store.get(&key_at).await?;
+        let key = found
+            .as_ref()
+            .map(|v| ProjectKeyRecord::decode(uid, &v.value));
+        let key = key.transpose().inspect_err(
+            |_| tracing::error!(project_uid = %uid, "the project's key record is unreadable"),
+        )?;
+        // The id of the key that ends here, whether a tombstone is written, and what is said then.
+        let (key_id, tombstone, said) = match &key {
+            None => (None, true, "project key destroyed"),
+            Some(ProjectKeyRecord::Live(k)) if k.scope == *scope => {
+                (Some(k.id), true, "project key destroyed")
+            }
+            Some(ProjectKeyRecord::Live(k)) => {
+                let of = k.scope.segments().join("/");
+                tracing::error!(project_uid = %uid, of, asked = path, "project key is another project's");
+                let said = "project ended; the key under its uid is another project's and stays";
+                (None, false, said)
+            }
+            Some(ProjectKeyRecord::Destroyed { .. }) => {
+                (None, false, "project ended; its key was destroyed before")
+            }
+        };
+        let checked = no_live_volume_key(store, scope, uid, key_id).await?;
+
+        let still_marked = Condition::Revision {
+            key: state_at.clone(),
+            revision: marked,
+        };
+        let unfrozen = Condition::Absent {
+            key: freeze_at.clone(),
+        };
+        let key_as_read = match &found {
+            None => Condition::Absent {
+                key: key_at.clone(),
+            },
+            Some(v) => Condition::Revision {
+                key: key_at.clone(),
+                revision: v.revision,
+            },
+        };
+        let mut writes = vec![
+            Operation::Delete {
+                key: record_at.clone(),
+            },
+            Operation::Delete {
+                key: state_at.clone(),
+            },
+        ];
+        if tombstone {
+            let destroyed = ProjectKeyRecord::Destroyed {
+                id: key_id,
+                at: now,
+            };
+            writes.push(Operation::Put {
+                key: key_at.clone(),
+                value: destroyed.encode(uid)?,
+            });
+        }
+        between().await;
+        let txn = Transaction::new(vec![still_marked, unfrozen, key_as_read], writes);
+        match store.transact(txn).await {
+            Ok(_) => {
+                tracing::info!(project_uid = %uid, key_id = key_id.map(tracing::field::display),
+                    organization = %org, project = %project, volume_keys_checked = checked, "{said}");
+                return Ok(());
+            }
+            // Which of them, the reads above say.
+            Err(StoreError::ConditionFailed { .. }) => {}
+            Err(e) => {
+                tracing::warn!(project_uid = %uid, key_id = key_id.map(tracing::field::display),
+                    organization = %org, project = %project, error = %e,
+                    "Project.End: not known whether the project ended");
+                return Err(e.into());
+            }
+        }
+    }
+    Err(OpError::Conflict(format!(
+        "the key record or the freeze of {path} kept changing; retry"
+    )))
+}
+
+/// A volume key record in the form this version writes, whole or damaged: what it says of whose key
+/// it needs, and nothing that this version does not know.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Needs {
+    scope: Scope,
+    project_key: Uuid,
+    #[serde(default)]
+    name: Value,
+    #[serde(default)]
+    wrapped: Value,
+}
+
+/// Whether the volume key record `stored` needs neither `scope` nor the project key `project_key`,
+/// for certain. One that may be in another form, of a newer version, is not certain: it can need the
+/// key in a way that this version does not see. Its sign is a field that this version does not
+/// know, a value in parts, or a wrapped key that is a text and not hex.
+fn is_another_s(stored: &[u8], scope: &Scope, project_key: Option<Uuid>) -> bool {
+    let in_parts = |v: &Value| v.is_object() || v.is_array();
+    let hex = |text: &str| text.bytes().all(|b| b.is_ascii_hexdigit());
+    serde_json::from_slice::<Needs>(stored).is_ok_and(|r| {
+        r.scope != *scope
+            && Some(r.project_key) != project_key
+            && !in_parts(&r.name)
+            && !in_parts(&r.wrapped)
+            && r.wrapped.as_str().is_none_or(hex)
+    })
+}
+
+/// Refused if a volume key record that still holds a key names `scope`, or the project key
+/// `project_key`. One that does not decode counts as one that holds a key. None is passed over but a
+/// tombstone and what [`is_another_s`]. How many were read: all there are.
+///
+/// A volume that may be another project's is named in the log only.
+async fn no_live_volume_key(
+    store: &Store,
+    scope: &Scope,
+    project: Uuid,
+    project_key: Option<Uuid>,
+) -> Result<usize, OpError> {
+    let all = volume::volume_keys()?;
+    let path = scope.segments().join("/");
+    let refused = |volume: &str, of: Option<String>, why: String| {
+        tracing::warn!(project_uid = %project, volume, of, why, "Project.End refused");
+        Err(OpError::Refused(why))
+    };
+    let (mut checked, mut after) = (0, None);
+    loop {
+        let page = store.list(&all, after.as_ref(), MAX_LIST).await?;
+        let Some((end, _)) = page.last() else {
+            return Ok(checked);
+        };
+        after = Some(end.clone());
+        checked += page.len();
+        for (at, v) in &page {
+            let volume = last(at);
+            // The error is not said: it can quote what is stored.
+            let rec = serde_json::from_slice::<VolumeKeyRecord>(&v.value).ok();
+            if rec.as_ref().is_some_and(|rec| rec.wrapped.is_none()) {
+                continue;
+            }
+            let another_s = is_another_s(&v.value, scope, project_key);
+            if another_s && rec.is_some() {
+                continue;
+            }
+            let why = match &rec {
+                Some(rec) if rec.scope == *scope => format!(
+                    "{path} still has the key of volume {volume} ({}), which is gone: the \
+                     controller destroys that key in a minute or so. Send the delete again then.",
+                    rec.name
+                ),
+                Some(rec) if Some(rec.project_key) == project_key => format!(
+                    "the key of {path} still wraps the key of a volume that is not in it: the \
+                     controller's log names the volume"
+                ),
+                _ => {
+                    tracing::error!(volume, "a volume's key record is unreadable");
+                    if another_s {
+                        continue;
+                    }
+                    format!(
+                        "the key record of a volume cannot be read, and it may need the key of \
+                         {path}: the controller's log names the volume"
+                    )
+                }
+            };
+            let of = rec.map(|r| format!("{}/volumes/{}", r.scope.segments().join("/"), r.name));
+            return refused(volume, of, why);
+        }
+    }
+}
+
+/// The last segment of a key: a volume's name, or its uid.
+fn last(at: &Key) -> &str {
+    at.as_str().rsplit('/').next().unwrap_or_default()
+}
