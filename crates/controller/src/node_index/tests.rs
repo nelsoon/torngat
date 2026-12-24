@@ -3857,7 +3857,7 @@ fn a_record_with_another_s_uid_is_never_sent_to_a_node() {
                 1,
             );
         }
-        let mut put = |w: &mut World, s: &Scope, value: Option<&[u8]>| {
+        let put = |w: &mut World, s: &Scope, value: Option<&[u8]>| {
             let t = w.apply(&layout, &at(s), value, 5);
             t.all || t.nodes.contains(&n("n1"))
         };
