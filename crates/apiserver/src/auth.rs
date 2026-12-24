@@ -2320,7 +2320,8 @@ mod tests {
                     principal,
                     checked: None,
                 };
-                let (gate, again) = (gate.clone(), proof::Again::never());
+                let gate = gate.clone();
+                let again = proof::Again::answering(|| Err(ApiError::KeyUnchecked));
                 let answer = std::sync::Arc::new(Mutex::new(None));
                 let said = answer.clone();
                 let ask = move |mut req: Request| async move {

@@ -483,7 +483,7 @@ impl Authorized {
         let same = caller.clone();
         let again = Again::answering(move || Ok(same.clone()));
         let asked = (
-            Permission::TenancyOrganizationsGet,
+            Some(Permission::TenancyOrganizationsGet),
             On::Node(Scope::Platform),
         );
         let decided = Decided {
@@ -517,30 +517,6 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
     };
     let decided = authorize(&gate, caller, || again.check(), asked.0, &asked.1, None).await?;
     Ok(Authorized::new(gate, again, asked, decided))
-}
-
-/// What the handler of a request of `principal` for a change of a node gets, no state key read,
-/// the roles to decide.
-#[cfg(test)]
-pub(crate) fn of(st: &AppState, principal: Principal) -> Authorized {
-    let gate = Gate {
-        state: st.clone(),
-        table: Arc::default(),
-        evaluator: Arc::new(torngat_iam::Roles::default()),
-    };
-    let caller = Caller {
-        principal,
-        checked: None,
-    };
-    let decided = Decided {
-        caller,
-        nodes: Vec::new(),
-    };
-    let asked = (
-        Some(Permission::PlatformNodesUpdate),
-        On::Node(Scope::Platform),
-    );
-    Authorized::new(gate, Again::never(), asked, decided)
 }
 
 #[cfg(test)]

@@ -105,6 +105,19 @@ struct Cli {
     /// ~/.config/torngat/admin.pem
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
+    /// The session to act with, by its name: a person's sign-in, in place of the administrator's
+    /// key. An option goes before a variable, of --key-file and this; both as options, or both as
+    /// variables, are refused. Default: the key file if there is one, else the one session there is
+    #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
+    session: Option<torngat_api::Name>,
+    /// Whether --key-file and --session were given as options, not by their variables.
+    #[arg(skip)]
+    key_option: bool,
+    #[arg(skip)]
+    session_option: bool,
+    /// Whether --api was given, as an option or by its variable.
+    #[arg(skip)]
+    api_given: bool,
     /// Project for volumes, instances, images, networks and roles of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
     project: Option<String>,
@@ -116,20 +129,6 @@ struct Cli {
     output: Option<Format>,
     #[command(subcommand)]
     command: Command,
-}
-
-impl Cli {
-    /// The command line `args`, the program's name first.
-    fn read(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self, clap::Error> {
-        let mut matches = Self::command().try_get_matches_from(args)?;
-        let project_typed = matches.value_source("project") == Some(ValueSource::CommandLine);
-        let cli = Self::from_arg_matches_mut(&mut matches);
-        let cli = cli.map_err(|e| e.format(&mut Self::command()))?;
-        Ok(Self {
-            project_typed,
-            ..cli
-        })
-    }
 }
 
 /// Only the output format: the addresses, paths, project and command could hold key text pasted
@@ -291,13 +290,14 @@ async fn version(cli: &Cli) {
 
 /// `args` as a command, and how some of its options were given.
 fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
-    let mut command = <Cli as clap::CommandFactory>::command();
+    let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(args)?;
-    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches);
+    let cli = Cli::from_arg_matches(&matches);
     let mut cli = cli.map_err(|e| e.format(&mut command))?;
-    let option = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    let option = |id| matches.value_source(id) == Some(ValueSource::CommandLine);
     (cli.key_option, cli.session_option) = (option("key_file"), option("session"));
-    cli.api_given = matches.value_source("api") != Some(clap::parser::ValueSource::DefaultValue);
+    cli.project_typed = option("project");
+    cli.api_given = matches.value_source("api") != Some(ValueSource::DefaultValue);
     Ok(cli)
 }
 
@@ -668,7 +668,7 @@ async fn main() -> ExitCode {
         eprintln!("error: {ARMOUR_REFUSED}");
         return ExitCode::from(2);
     }
-    let cli = Cli::read(std::env::args_os()).unwrap_or_else(|e| without_input(e).exit());
+    let cli = parse_args(std::env::args_os()).unwrap_or_else(|e| without_input(e).exit());
     // `torngat api`'s body is read first: one that holds a private key is refused before
     // anything else, as a usage error.
     let data = match &cli.command {

@@ -133,12 +133,14 @@ fetched again as long as the provider lists it.
   [`torngat access revoke`](cli.md#roles-and-access), and delete the provider again. **Give `admin` to somebody of
   another provider before you take these back.** The grants of a disabled provider count for nothing, so nothing refuses
   to take back the last `admin` among them, and the organization is then left without one.
-- When another administrator changes the provider at the same moment, `disable` tries again, at most 4 times in all. If it
-  fails, it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record
-  is damaged (next point), nor when the organization is being deleted: its providers cannot be changed any more.
-  `disable` can undo the other change: **before you enable a provider again, check its record** as in step 3 above.
-- When another administrator changes the provider at the same moment, `enable` does not try again: look at the provider
-  first, as it can have been changed for a reason.
+- `disable` changes nothing else of the provider, whatever another administrator changes at the same moment. If it fails,
+  it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record is
+  damaged (next points), nor when the organization is being deleted: its providers cannot be changed any more.
+  **Before you enable a provider again, check its record** as in step 3 above.
+- When another administrator changes the provider at the same moment, or disables it once more, `enable` does not try
+  again: look at the provider first, as it can have been changed for a reason.
+- `disable --acknowledge-lock-out` says that you know you may lock yourself out. Nothing asks for it yet, as nobody can
+  sign in through a provider yet.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name

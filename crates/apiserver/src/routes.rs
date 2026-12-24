@@ -576,7 +576,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         placement, pools, provider_networks, registrations, removals, settings, volume_types,
     };
     use crate::{
-        console, identity_providers, images, networks, role_bindings, roles, storage, tenancy,
+        catalog, console, identity_providers, images, networks, role_bindings, roles, storage,
+        tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -1843,6 +1844,7 @@ mod tests {
             "/v1/operations",
             "/v1/operations/{id}/x",
             "/v1/version/x",
+            "/v1/catalog/images",
             "/v1/roless",
             "/v2/orgs/{org}",
             "/",
