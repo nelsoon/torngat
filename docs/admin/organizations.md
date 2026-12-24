@@ -185,6 +185,10 @@ torngat freeze lift acme/web --reason "paid"
 That holds for everyone, also for you with an administrator key on the customer's own routes: to delete something of a
 frozen customer, lift the freeze first.
 
+**A lift starts everything that should run, at once.** To delete one abusive instance, you must lift the freeze first, and the
+instance runs again until your delete stops it: its `power_state` cannot be set to `stopped` while it is frozen. Have the
+delete ready before you lift.
+
 **What a freeze leaves.**
 
 - The customer's people still sign in, read everything, list the freezes, and open the consoles of instances.
@@ -192,7 +196,9 @@ frozen customer, lift the freeze first.
   before the lift.
 - What was asked for before the freeze goes on: a disk or an image that was being deleted is deleted, an image that was
   being fetched arrives, and so does the delete of a project that had begun when you froze its organization.
-- **An instance that was being deleted is not removed until the lift**, though it is stopped. Then it goes by itself.
+- **An instance that was being deleted is not removed until the lift**, though it is stopped. Then it goes by itself. Its
+  delete's operation still says "waiting for the instance's node to stop it": it is the lift that it waits for.
+- An image's upload that was not finished is kept. After the lift, the customer has a day again to go on with it.
 - A backup of the cluster does not hold the content of disks. If a disk's data must be kept, copy it off yourself.
 
 | Operation | Request |

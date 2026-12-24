@@ -93,9 +93,9 @@ torngat org constraints set acme --max-vcpus none
 
 ## When the operator froze it
 
-The platform's operator can **freeze** a project, or your whole organization: the instances in it are stopped, and none
-starts and nothing can be changed until the operator lifts the freeze. Nothing is deleted. Your settings stay: the instances that should run start
-again by themselves then.
+The platform's operator can **freeze** a project, or your whole organization: the instances in it are stopped, none starts
+and nothing can be changed until the operator lifts the freeze. Nothing is deleted. Your settings stay: the instances that
+should run start again by themselves then.
 
 - `GET /v1/orgs/{org}/freezes` lists the freezes on your organization and its projects: what is frozen (`project`; without
   it, the whole organization), since when (`time`), and the operator's `reason`. A freeze whose record is damaged has no
@@ -111,9 +111,12 @@ again by themselves then.
 - You can still sign in, read everything, and open the console of an instance. An administrator of a frozen organization can
   still **disable** an identity provider, for example when its signing key was stolen, but not enable it again before the
   lift.
-- An instance that was being deleted when the freeze came stays until the lift, then goes by itself. A volume or an image
+- An instance that was being deleted when the freeze came stays until the lift, then goes by itself; its
+  operation still says "waiting for the instance's node to stop it". A volume or an image
   that was being deleted is deleted.
-- An upload that was not finished can go on after the lift: the parts that you sent are kept.
+- An upload that was not finished can go on after the lift. The parts that you sent are kept, and you have a day again
+  before an unfinished upload is removed. A part that you were sending when the freeze came may have arrived or not: read
+  the upload to see.
 - Only the operator can lift a freeze. Ask them, and name what is frozen.
 
 ## Delete a project

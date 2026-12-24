@@ -23,10 +23,12 @@
 //! and the writes conditional, so only the confirmed leader removes anything, and a new leader
 //! finishes what the last one did not.
 
+use std::collections::BTreeMap;
+
 use torngat_api::Scope;
 use torngat_api::compute::{Instance, InstancePhase};
 use torngat_seam::{Seam, holds};
-use torngat_store::{Condition, StoreError};
+use torngat_store::{Condition, Key, StoreError};
 
 use crate::node_refs::{NodeUids, node_uids, off};
 use crate::scheduler::{ScheduleError, list_all};
@@ -72,6 +74,7 @@ async fn finish_deletes_then(
     let instances = list_all(seam, &keys::all_instances()?).await?;
     between.await;
     let nodes = node_uids(seam).await?;
+    let mut frozen = BTreeMap::new();
     for (_, v) in instances {
         // One that does not decode is left: it may be anything.
         let Ok(inst) = serde_json::from_slice::<Instance>(&v.value) else {
@@ -80,7 +83,7 @@ async fn finish_deletes_then(
         if inst.metadata.delete_time.is_none() {
             continue;
         }
-        match finish_one(seam, v.revision, &inst, &nodes).await {
+        match finish_one(seam, v.revision, &inst, &nodes, &mut frozen).await {
             Ok(true) => {
                 tracing::info!(instance = %inst.metadata.uid, "deleted instance removed");
                 removed += 1;
@@ -107,6 +110,7 @@ async fn finish_one(
     revision: u64,
     inst: &Instance,
     nodes: &NodeUids,
+    frozen: &mut BTreeMap<Key, bool>,
 ) -> Result<bool, ScheduleError> {
     let op = inst.status.pending_operation;
     let decided = confirmed(inst, nodes)
@@ -117,7 +121,7 @@ async fn finish_one(
     if !decided {
         return Ok(false);
     }
-    let Some(unfrozen) = unfrozen(seam, &inst.metadata.scope).await? else {
+    let Some(unfrozen) = unfrozen(seam, &inst.metadata.scope, frozen).await? else {
         return Ok(false);
     };
     let with = async {
@@ -138,11 +142,25 @@ async fn finish_one(
     }
 }
 
-/// The conditions that nothing freezes what is in `of`; `None` when something does.
-async fn unfrozen(seam: &Seam, of: &Scope) -> Result<Option<Vec<Condition>>, ScheduleError> {
+/// The conditions that nothing freezes what is in `of`; `None` when something does. Each freeze's
+/// key is read once in a pass: `frozen` says which were there. One made since fails the condition,
+/// and one lifted since is seen by the next pass.
+async fn unfrozen(
+    seam: &Seam,
+    of: &Scope,
+    frozen: &mut BTreeMap<Key, bool>,
+) -> Result<Option<Vec<Condition>>, ScheduleError> {
     let mut conditions = Vec::new();
     for key in holds::keys_over(of)? {
-        if seam.get(&key).await?.is_some() {
+        let there = match frozen.get(&key) {
+            Some(there) => *there,
+            None => {
+                let there = seam.get(&key).await?.is_some();
+                frozen.insert(key.clone(), there);
+                there
+            }
+        };
+        if there {
             return Ok(None);
         }
         conditions.push(Condition::Absent { key });
@@ -162,7 +180,7 @@ mod tests {
     use torngat_api::Name;
     use torngat_api::operation::Operation;
     use torngat_store::testnet::TestNet;
-    use torngat_store::{Key, Precondition, Store, default_config};
+    use torngat_store::{Precondition, Store, default_config};
     use uuid::Uuid;
 
     use super::*;
@@ -252,6 +270,25 @@ mod tests {
             assert!(store.get(&ikey("a")).await.unwrap().is_none());
             assert!(op_done(&store, op).await);
         }
+    }
+
+    /// However many instances of a project wait, a pass reads each freeze over them once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_reads_a_freeze_once() {
+        let (_dir, store) = store().await;
+        let ctl = ctl(&store);
+        let web = projects()[0].clone();
+        let mut frozen = BTreeMap::new();
+        let conditions = unfrozen(&ctl.sched().seam, &web, &mut frozen).await;
+        assert_eq!(conditions.unwrap().unwrap().len(), 2);
+        // Made since: not looked for again in this pass, and seen by the next.
+        let of_web = holds::key_of(&web).unwrap().unwrap();
+        let made = store.put(of_web, b"no record".to_vec(), Precondition::None);
+        made.await.unwrap();
+        let again = unfrozen(&ctl.sched().seam, &web, &mut frozen).await;
+        assert_eq!(again.unwrap().unwrap().len(), 2);
+        let next = unfrozen(&ctl.sched().seam, &web, &mut BTreeMap::new()).await;
+        assert!(next.unwrap().is_none());
     }
 
     /// The object goes only once its node reported it stopped at the generation that carries the

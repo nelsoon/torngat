@@ -118,6 +118,9 @@ pub enum Verdict {
     /// The image takes the upload or imports it: its upload stays, unless it was never finished
     /// and nothing in it changed for the stale bound.
     InProgress,
+    /// The same of an image that nobody may upload to for now: its upload stays, and the stale bound
+    /// is counted from the last time that a sweep was told so.
+    Held,
     /// The image's record cannot be read: its upload stays.
     Unknown,
 }
@@ -367,6 +370,10 @@ impl Uploads {
                 let goes = match verdict(uid) {
                     Verdict::Done => true,
                     Verdict::Unknown => false,
+                    Verdict::Held => {
+                        touch(self.dir(uid)).await?;
+                        false
+                    }
                     Verdict::InProgress => {
                         let dir = self.dir(uid);
                         !tokio::fs::try_exists(dir.join(FILE)).await?
@@ -416,42 +423,12 @@ impl Uploads {
     }
 }
 
-/// Opens `path` below `root` for reading, no part of it a link ([`Uploads::finished`]), and its
-/// size. Never waits: a FIFO there is opened, seen not to be a file, and refused.
-fn open_unlinked(root: &Path, path: &Path) -> Result<(std::fs::File, u64), UploadError> {
-    use rustix::fs::{Mode, OFlags, ResolveFlags};
-    use rustix::io::Errno;
-    use std::os::unix::fs::MetadataExt;
-    let refused = |e: Errno| match e {
-        Errno::NOENT => UploadError::NotFinished,
-        // A link, or a part of the path that is no directory.
-        Errno::LOOP | Errno::XDEV | Errno::NOTDIR => UploadError::NotOurs,
-        e => UploadError::Io(e.into()),
-    };
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let root = rustix::fs::open(root, flags | OFlags::DIRECTORY, Mode::empty()).map_err(refused)?;
-    let file = rustix::fs::openat2(
-        &root,
-        path,
-        flags | OFlags::NONBLOCK,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
-    )
-    .map_err(refused)?;
-    let file = std::fs::File::from(file);
-    let m = file.metadata()?;
-    let me = rustix::process::geteuid().as_raw();
-    if ours(m.is_file(), m.uid(), m.nlink(), me) {
-        Ok((file, m.len()))
-    } else {
-        Err(UploadError::NotOurs)
-    }
-}
-
-/// Whether what was opened is a file as [`Uploads::finish`] makes them: regular, of the user
-/// `me`, with one name.
-fn ours(regular: bool, owner: u32, names: u64, me: u32) -> bool {
-    regular && owner == me && names == 1
+/// Makes `dir` look changed now, for [`untouched_for`].
+async fn touch(dir: PathBuf) -> Result<(), UploadError> {
+    let dir = tokio::fs::File::open(dir).await?.into_std().await;
+    let set = tokio::task::spawn_blocking(move || dir.set_modified(SystemTime::now()));
+    set.await.map_err(std::io::Error::other)??;
+    Ok(())
 }
 
 /// How long nothing in `dir` changed.
@@ -531,6 +508,29 @@ mod tests {
         kept.sort_unstable();
         assert_eq!(left, kept);
         assert!(u.open(finished, 0).await.is_ok());
+    }
+
+    /// #552: an upload that is held stays, however old, and once it is not held any more it has the
+    /// whole stale bound again.
+    #[tokio::test]
+    async fn a_held_upload_s_time_begins_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let u = Uploads::new(dir.path());
+        let uid = Uuid::now_v7();
+        u.put_part(uid, 1, &b"a"[..]).await.unwrap();
+        let hour = Duration::from_secs(3600);
+        for (verdict, aged, removed) in [
+            (Verdict::Held, true, 0),
+            (Verdict::InProgress, false, 0),
+            (Verdict::InProgress, true, 1),
+        ] {
+            if aged {
+                age(&dir.path().join(uid.to_string()));
+            }
+            let swept = u.sweep(&[uid], |_| verdict, hour).await;
+            assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+            assert_eq!(swept.removed, removed, "{verdict:?}, aged: {aged}");
+        }
     }
 
     /// #443 (U2): a sweep decides only the uploads it is given, listed before its caller read the

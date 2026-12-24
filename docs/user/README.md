@@ -199,7 +199,8 @@ The command wants the project typed; the one of `TORNGAT_PROJECT` is not taken f
 
 - An instance that runs on a node is not removed at once. It stays, with `status.phase` `deleting`, until its node has
   stopped it. Then it disappears and its operation is done. Until then the operation is not done and its `message`
-  says "waiting for the instance's node to stop it".
+  says "waiting for the instance's node to stop it". If the operator [froze](projects.md#when-the-operator-froze-it) your
+  project or organization meanwhile, the message is the same, and the instance goes once the freeze is lifted.
 - While it is `deleting` nothing can change it: a `PATCH` (including a power change) is refused with
   `FAILED_PRECONDITION` ("being deleted").
 - A second delete of an instance that is `deleting` changes nothing and answers the same operation.
@@ -392,7 +393,7 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
 
   Parts can come in any order, and a part sent again replaces it. `upload:finish` refuses missing parts, an upload larger
   than the limit, or one that does not match `checksum`; it can then be sent again. Once finished the image is
-  imported like a downloaded one. An upload not finished within a day is removed.
+  imported like a downloaded one. An unfinished upload in which nothing changed for a day is removed.
 - The download must be reachable on a public address (not your own network), say how long it is (no compressed or
   chunked answers), and be at most the operator's limit (64 GiB by default). Up to 5 redirects are followed, to https only.
 - `status.message` says how the import goes (`downloading`, `copying it into its volume`). An import that does not move on

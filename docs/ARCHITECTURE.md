@@ -1169,8 +1169,9 @@ instance's link cleared (one transaction).
 - Image uploads (`crates/uploads`) are kept on the disk of the controller that led when each part came, until
   shared storage (R4). Each controller that runs the controller's services removes its own, leader or not, every
   minute and at its start (`crates/controller/src/uploads.rs`, #443): it lists its uploads, then reads every image
-  linearizably (on the leader through the store, elsewhere behind a read index of the leader), and removes the listed
-  uploads of images gone, being deleted, ready, failed or from a URL; a failed read removes nothing. The scheduler's
+  and every freeze linearizably (on the leader through the store, elsewhere behind a read index of the leader), and removes the listed
+  uploads of images gone, being deleted, ready, failed or from a URL; a failed read removes nothing. It removes an
+  unfinished one after 24 hours without a change, which a freeze makes begin again. The scheduler's
   image pass touches no upload.
 
 ## Identity and security
