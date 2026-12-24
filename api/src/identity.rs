@@ -4,8 +4,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::Object;
 use crate::image::valid_provider_url;
+use crate::{Etag, Object};
 
 /// Most providers an organization has at once.
 pub const MAX_PROVIDERS_PER_ORGANIZATION: usize = 4;
@@ -117,11 +117,13 @@ pub struct IdentityProviderSpec {
     /// How long after its issue a token is accepted, however long the provider made it last.
     #[serde(default = "default_token_age")]
     pub max_token_age_seconds: u32,
-    /// Tokens issued before it, by the provider's clock, are refused: everybody signs in again.
+    /// Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The
+    /// server refuses to set it more than 120 seconds ahead of its own clock.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub tokens_not_before: Option<OffsetDateTime>,
     /// Every token of the provider is refused, and nothing is fetched. Each change of it throws
-    /// away the keys held.
+    /// away the keys held. Changed by [`DisableIdentityProvider`] and [`EnableIdentityProvider`]
+    /// alone, never by a change of the spec.
     #[serde(default)]
     pub disabled: bool,
     /// Another number throws away the keys held, and they are fetched again.
@@ -231,6 +233,30 @@ impl IdentityProviderSpec {
         (&self.ca, self.disabled, self.keys_generation)
             != (&new.ca, new.disabled, new.keys_generation)
     }
+}
+
+/// The body of `POST .../identityProviders/{provider}:disable`, the emergency stop; none is `{}`. It
+/// changes `disabled` and nothing else, and names no version, so that no other change holds it back:
+/// the server tries it again when one comes between, a bounded number of times, then answers
+/// `ABORTED`. While no controller leads, or the store does not answer, it is not made, or not known to
+/// be: send it again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisableIdentityProvider {
+    /// The caller knows that they may lock themselves out. Taken and not asked for yet, as nobody
+    /// signs in through a provider yet.
+    #[serde(default)]
+    pub acknowledge_lock_out: bool,
+}
+
+/// The body of `POST .../identityProviders/{provider}:enable`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnableIdentityProvider {
+    /// `metadata.etag` as the provider was read. Without it the request is refused: one that comes
+    /// late must not undo a stop made since.
+    #[serde(default)]
+    pub etag: Option<Etag>,
 }
 
 /// Server-set.

@@ -1241,6 +1241,16 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
         identity_providers::update_identity_provider,
     )
     .add(
+        Post,
+        IDENTITY_PROVIDER,
+        Writes,
+        organization(IamProvidersUpdate).with_methods(&[
+            (identity_providers::DISABLE, IamProvidersUpdate),
+            (identity_providers::ENABLE, IamProvidersUpdate),
+        ]),
+        identity_providers::post_identity_provider,
+    )
+    .add(
         Delete,
         IDENTITY_PROVIDER,
         Writes,
@@ -1705,6 +1715,9 @@ GET /v1/orgs/{org}/identityProviders iam.providers.list
 POST /v1/orgs/{org}/identityProviders iam.providers.create
 GET /v1/orgs/{org}/identityProviders/{provider} iam.providers.get
 PATCH /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
+POST /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
+POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.providers.update
+POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.providers.update
 DELETE /v1/orgs/{org}/identityProviders/{provider} iam.providers.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
@@ -1914,6 +1927,9 @@ GET /v1/orgs/{org}/identityProviders: admin, auditor
 POST /v1/orgs/{org}/identityProviders: admin
 GET /v1/orgs/{org}/identityProviders/{provider}: admin, auditor
 PATCH /v1/orgs/{org}/identityProviders/{provider}: admin
+POST /v1/orgs/{org}/identityProviders/{provider}: admin
+POST /v1/orgs/{org}/identityProviders/{provider}:disable: admin
+POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin

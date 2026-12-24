@@ -977,6 +977,8 @@ instance's link cleared (one transaction).
   which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
+  `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the
+  etag read; a `PATCH` that changes it is refused.
 - A person's session at the CLI (`crates/cli/src/session.rs`): a file with the ID
   token, until when the API takes it (`whoami` says so), the refresh token and the fingerprint of the
   cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the

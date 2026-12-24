@@ -8132,12 +8132,13 @@ async fn a_change_of_an_identity_provider_is_logged() {
     let e = env().await;
     let logs = LogCapture::start();
     let corp = "/v1/orgs/acme/identityProviders/corp";
+    let disable = "/v1/orgs/acme/identityProviders/corp:disable";
     let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
     let spec = |disabled: bool| {
         json!({"spec": {"issuer": "https://secret.example", "audiences": ["Secret"],
                         "disabled": disabled}})
     };
-    let mut uid = String::new();
+    let (mut uid, mut etag) = (String::new(), serde_json::Value::Null);
     let mut longer = spec(true)["spec"].take();
     longer["max_token_age_seconds"] = json!(7200);
     for (method, uri, body, want) in [
@@ -8150,15 +8151,22 @@ async fn a_change_of_an_identity_provider_is_logged() {
             Some(json!({"labels": {"a": "secret"}})),
             StatusCode::OK,
         ),
-        ("PATCH", corp, Some(spec(true)), StatusCode::OK),
+        ("POST", disable, Some(json!({})), StatusCode::OK),
         ("PATCH", corp, Some(json!({"spec": longer})), StatusCode::OK),
         ("PATCH", corp, Some(spec(false)), StatusCode::BAD_REQUEST),
         ("DELETE", corp, None, StatusCode::TOO_MANY_REQUESTS),
     ] {
+        let body = body.map(|mut body| {
+            if (method, want) == ("PATCH", StatusCode::OK) {
+                body["etag"] = etag.clone();
+            }
+            body
+        });
         let (s, v) = call(&e.app, method, uri, body, true).await;
         assert_eq!(s, want, "{method} {uri}: {v}");
         if let Some(made) = v["metadata"]["uid"].as_str() {
             uid = made.to_owned();
+            etag = v["metadata"]["etag"].clone();
         }
     }
     // Its record damaged, and the minute since its create over.
