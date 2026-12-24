@@ -476,18 +476,11 @@ async fn open_taps(inst: &Instance) -> Result<Vec<OwnedFd>, String> {
     Ok(taps)
 }
 
-/// Removes whatever taps of the instance are there (QEMU, once taken over, can make them outlive
-/// it). Only while it does not run.
-async fn remove_taps(uid: Uuid) -> Result<(), String> {
-    for i in 0..MAX_INTERFACES {
-        let name = crate::net::port_name(uid, i);
-        if Path::new("/sys/class/net").join(&name).exists() {
-            output(crate::net::IP, &["link", "del", "dev", &name])
-                .await
-                .map_err(|e| format!("tap {name}: {e}"))?;
-        }
-    }
-    Ok(())
+/// The taps with the names of the instance's interfaces that are on the node.
+fn taps_there(uid: Uuid) -> impl Iterator<Item = String> {
+    (0..MAX_INTERFACES)
+        .map(move |i| crate::net::port_name(uid, i))
+        .filter(|name| Path::new("/sys/class/net").join(name).exists())
 }
 
 /// Adds the instance's `i`th interface, on `tap`, as a virtio card with its MAC on its PCIe port,
@@ -1292,6 +1285,26 @@ impl QemuRuntime {
         Ok(parse_units(&out))
     }
 
+    /// Removes whatever taps of the instance are there (QEMU, once taken over, can make them
+    /// outlive it). Only while it does not run. Returns whether their names are its own to use:
+    /// while an instance runs whose interfaces have the same names, they are that one's, and
+    /// nothing is removed. The names of the units say what runs, also after the agent restarted.
+    async fn remove_taps(&self, uid: Uuid) -> Result<bool, String> {
+        if taps_there(uid).next().is_none() {
+            return Ok(true);
+        }
+        let running = self.list_units().await?;
+        if running.iter().any(|o| crate::net::same_ports(*o, uid)) {
+            return Ok(false);
+        }
+        for name in taps_there(uid) {
+            output(crate::net::IP, &["link", "del", "dev", &name])
+                .await
+                .map_err(|e| format!("tap {name}: {e}"))?;
+        }
+        Ok(true)
+    }
+
     /// Stops the unit: systemd sends SIGTERM, then SIGKILL after [`KILL_AFTER`].
     async fn stop_unit(&self, uid: Uuid) -> Result<(), String> {
         // The socket first: it would start the instance again on a connection (none for those
@@ -1603,6 +1616,10 @@ impl Runtime for QemuRuntime {
         instances_kept()
     }
 
+    fn keeps_state(&self, uid: Uuid) -> bool {
+        Path::new(&state_dir(uid)).try_exists().unwrap_or(true)
+    }
+
     async fn console(
         &self,
         uid: Uuid,
@@ -1677,7 +1694,10 @@ impl Runtime for QemuRuntime {
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("cannot trim the console log: {e}"))?;
         // Closed (and gone) if the start fails before QEMU has them.
-        remove_taps(uid).await?;
+        let own = self.remove_taps(uid).await?;
+        if !own {
+            return Err(crate::runtime::INTERFACES_TAKEN.into());
+        }
         let mut taps = open_taps(inst).await?;
         self.started_set().remove(&uid);
         self.given_map().remove(&uid);
@@ -1806,7 +1826,7 @@ impl Runtime for QemuRuntime {
 
     async fn stop(&self, uid: Uuid) -> Result<(), String> {
         self.halt(uid).await?;
-        remove_taps(uid).await
+        self.remove_taps(uid).await.map(drop)
     }
 
     async fn running(&self) -> Vec<Uuid> {
@@ -2730,6 +2750,32 @@ mod tests {
             &["self.halt(uid).await?;", "remove_taps(uid).await"],
         );
         assert!(!source("async fn open_taps(", "\n}\n").contains("persist"));
+    }
+
+    /// No tap is removed while an instance runs whose interfaces have the same names (#571), and
+    /// an instance is then not started. A source check, as above; with real ones:
+    /// `a_running_instance_keeps_its_interfaces` (`tests/qemu_units.rs`).
+    #[test]
+    fn a_running_instance_s_taps_are_never_removed_for_another() {
+        in_order(
+            source("async fn remove_taps(", "\n    }\n"),
+            &[
+                "self.list_units().await?;",
+                "same_ports(*o, uid)",
+                "return Ok(false);",
+                "\"link\", \"del\"",
+            ],
+        );
+        assert_eq!(code().matches("\"link\", \"del\"").count(), 1);
+        in_order(
+            source("async fn start(&self, inst", "\n    }\n"),
+            &[
+                "self.remove_taps(uid).await?;",
+                "if !own {",
+                "return Err(crate::runtime::INTERFACES_TAKEN.into());",
+                "open_taps(inst).await?;",
+            ],
+        );
     }
     /// Q57 a: every unit of an instance gives its state directory mode 0711 (the agent, without
     /// CAP_DAC_OVERRIDE, searches it as "other"), as its own dynamic user, files private by default.

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use common::{Env, env_with, n, node_cfg};
 use serde_json::{Value, json};
 use torngat_agent::holds::FROZEN;
+use torngat_agent::runtime::INTERFACES_TAKEN;
 use torngat_agent::{AgentConfig, FakeRuntime, Runtime};
 use torngat_api::Scope;
 use torngat_store::{Key, Operation, Precondition, Transaction};
@@ -194,6 +195,46 @@ async fn a_freeze_holds_the_next_start_of_a_pass_in_flight() {
     .await;
     assert_eq!(runtime.starts(uid), 0, "started by the pass in flight");
     assert_eq!(runtime.starts(first), 1);
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
+
+/// A frozen instance does not keep the names of its interfaces from another whose uid ends alike
+/// (#571), though it has run on the node and the other has not. Lifted, it is the one refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_instance_does_not_keep_its_interfaces_from_another() {
+    let e = env_with(Vec::new(), false, false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let runtime = FakeRuntime::default();
+    let (key, uid, value) = placed(&project("web"), "vm");
+    put(&e, &key, value).await;
+    let s = session(cfg, &runtime);
+    until("running", || async { runtime.starts(uid) == 1 }).await;
+    let (twin_key, _, value) = placed(&project("db"), "vm");
+    let mut twin = *uid.as_bytes();
+    twin[0] ^= 1;
+    let twin = Uuid::from_bytes(twin);
+    let mut value: Value = serde_json::from_slice(&value).unwrap();
+    value["metadata"]["uid"] = json!(twin);
+    put(&e, &twin_key, serde_json::to_vec(&value).unwrap()).await;
+    let shows = async |key: &Key, phase: &str, why: Option<&str>| {
+        until(phase, || async {
+            let status = stored(&e, key).await["status"].clone();
+            status["phase"] == phase && status["message"].as_str() == why
+        })
+        .await;
+    };
+    shows(&twin_key, "failed", Some(INTERFACES_TAKEN)).await;
+
+    let web = freeze_key(&project("web"));
+    put(&e, &web, b"any".to_vec()).await;
+    shows(&key, "stopped", Some(FROZEN)).await;
+    shows(&twin_key, "running", None).await;
+    assert_eq!(runtime.running().await, [twin]);
+    e.store.delete(web, Precondition::None).await.unwrap();
+    shows(&key, "failed", Some(INTERFACES_TAKEN)).await;
+    assert_eq!((runtime.starts(uid), runtime.starts(twin)), (1, 1));
     assert!(!s.is_finished());
     s.abort();
     e.store.shutdown().await.unwrap();

@@ -39,6 +39,9 @@ pub trait Runtime: Send + Sync + 'static {
     fn instances_kept(&self) -> std::io::Result<usize> {
         Ok(0)
     }
+    /// Whether it keeps state of the instance `uid`: it was started on this node and not forgotten
+    /// since. `true` when it cannot tell.
+    fn keeps_state(&self, uid: Uuid) -> bool;
     /// Starts the instance with `disks` (its volumes, in order) if it is not running. Idempotent.
     fn start(
         &self,
@@ -101,6 +104,9 @@ pub struct FakeHolds {
     stops: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Starts and stops that wait for a permit now.
     holding: std::sync::atomic::AtomicUsize,
+    /// While set, what runs cannot be listed, as when systemd does not answer: nothing is started
+    /// or stopped then.
+    unlisted: std::sync::atomic::AtomicBool,
     /// Calls of [`Runtime::running`]: one per pass over the instances.
     looks: std::sync::atomic::AtomicU64,
     /// The count of looks when each instance was last started: the pass that started it.
@@ -131,6 +137,20 @@ impl FakeRuntime {
     /// From now on, each stop waits for a permit of `hold`, after its count of stops moved.
     pub fn hold_stops(&self, hold: Arc<tokio::sync::Semaphore>) {
         *self.5.stops.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
+    }
+
+    /// From now on, whether what runs cannot be listed.
+    pub fn unlisted(&self, unlisted: bool) {
+        self.5
+            .unlisted
+            .store(unlisted, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn listed(&self) -> Result<(), String> {
+        if self.5.unlisted.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("simulated list failure".into());
+        }
+        Ok(())
     }
 
     /// How many starts and stops wait for a permit now.
@@ -210,8 +230,13 @@ impl Runtime for FakeRuntime {
         Ok(self.1.lock().unwrap_or_else(PoisonError::into_inner).len())
     }
 
+    fn keeps_state(&self, uid: Uuid) -> bool {
+        Self::keeps_state(self, uid)
+    }
+
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
         self.5.wait(&self.5.starts).await;
+        self.listed()?;
         if inst.metadata.name.as_str().starts_with("fail-") {
             return Err("simulated start failure".into());
         }
@@ -264,6 +289,7 @@ impl Runtime for FakeRuntime {
             .entry(uid)
             .or_default() += 1;
         self.5.wait(&self.5.stops).await;
+        self.listed()?;
         if self
             .3
             .lock()
@@ -336,12 +362,19 @@ impl Runtime for FakeRuntime {
         self.5
             .looks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.listed().is_err() {
+            return Vec::new();
+        }
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .copied()
             .collect()
+    }
+
+    fn unsettled(&self) -> bool {
+        self.listed().is_err()
     }
 }
 
@@ -351,6 +384,12 @@ pub const NO_COMPUTE: &str = "this node does not have the compute role";
 /// Why a node whose `compute` is being removed (its roles no longer hold it, instances remain)
 /// starts no instance.
 pub const COMPUTE_BEING_REMOVED: &str = "not started: this node's compute role is being removed";
+
+/// Why an instance is not started whose interfaces would have the name of another's on this node
+/// (their uids end alike, [`crate::net::same_ports`]). Its owner reads it: it names no other.
+pub const INTERFACES_TAKEN: &str = "not started: another instance on this node has the same \
+    network interface name, made from the end of an instance's uid, and keeps it; this one starts \
+    by itself once the other is gone; to have it run sooner, ask the platform's operator";
 
 /// The runtime of a node by its roles ([`crate::roles`]): `None` on a node that constructs no guest
 /// path (no `compute` and no instance of its own). It runs nothing, lists nothing, stops nothing,
@@ -367,6 +406,10 @@ impl<R: Runtime> Runtime for Option<R> {
 
     fn instances_kept(&self) -> std::io::Result<usize> {
         self.as_ref().map_or(Ok(0), R::instances_kept)
+    }
+
+    fn keeps_state(&self, uid: Uuid) -> bool {
+        self.as_ref().is_some_and(|r| r.keeps_state(uid))
     }
 
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
