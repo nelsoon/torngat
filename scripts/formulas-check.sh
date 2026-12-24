@@ -31,6 +31,7 @@ if [ "${1:-}" = --vendored ]; then
 fi
 
 export GOPROXY=off GOFLAGS=-mod=vendor
+bash scripts/test-formulas-licences.sh >/dev/null
 python3 -I scripts/formulas-licences.py formulas deny.toml
 cd formulas
 unformatted=$(find . -name vendor -prune -o -name '*.go' -exec gofmt -l {} +)

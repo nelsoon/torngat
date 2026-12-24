@@ -50,7 +50,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
-      - run: bash scripts/test-formulas-licences.sh
       - run: scripts/formulas-check.sh
       # vendor/ against the modules themselves, by the hashes of go.sum.
       - run: scripts/formulas-check.sh --vendored
