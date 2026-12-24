@@ -156,10 +156,10 @@ again, and a change of `ca` or of the client ids (`audiences`). Check them with 
 | Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}` |
 | Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
 
-A `PATCH` replaces the whole `spec`: read the provider, change its `spec`, and send it back with the `metadata.etag` you
-read. Without the etag, a change of the `spec` is refused (`400`), also while the provider is disabled: an old copy must
-not undo a sign-out, nor bring back an old certificate or client id. A `PATCH` never changes `disabled`. The answer to a
-change made too soon is `429`, with the seconds to wait in `Retry-After`.
+A `PATCH` holds only what changes ([Changing an object](../user/README.md#changing-an-object)). Send a change of the
+`spec` with the `metadata.etag` you read. Without the etag it is refused (`400`), also while the provider is disabled: an
+old copy must not undo a sign-out, nor bring back an old certificate or client id. A `PATCH` never changes `disabled`.
+The answer to a change made too soon is `429`, with the seconds to wait in `Retry-After`.
 
 A stop is not refused because of other changes at the same moment: the controller tries it again. If they come between
 ten times in a row it answers `409`, and `503` while no controller leads or the store does not answer: send it again

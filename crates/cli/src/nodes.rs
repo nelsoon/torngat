@@ -1,8 +1,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use crate::common::{Crud, NODE, RMW_TRIES, answer, parse, parse_name};
-use crate::http::{ApiError, Client};
+use crate::common::{Crud, NODE, parse, parse_name};
+use crate::http::Client;
 use crate::input::path_arg;
 use crate::members::parse_wait;
 use crate::output;
@@ -288,68 +288,30 @@ pub(crate) fn member_address_note(answer: &[u8]) -> Option<String> {
 // A member's peer address: `ip:port`, or `ip` at the peer port (the API's rule).
 use torngat_api::node::parse_peer_address;
 
-/// Sets in a node's spec its own placement (`role` absent) or that of `role`: `ineligible`, or
-/// `eligible` as the API takes it, the field left out (it is not written when `eligible`, and the
-/// API's strict reader refuses a field it would not write back).
-pub(crate) fn set_placement(
-    spec: &mut Value,
-    role: Option<torngat_api::node::Role>,
-    eligible: bool,
-) {
-    let Some(fields) = spec.as_object_mut() else {
-        return;
-    };
+/// The change that sets a node's own placement (`role` absent) or that of `role`.
+pub(crate) fn placement_change(role: Option<torngat_api::node::Role>, eligible: bool) -> Value {
+    let to = if eligible { "eligible" } else { "ineligible" };
     match role {
-        None if eligible => {
-            fields.remove("placement");
-        }
-        None => {
-            fields.insert("placement".into(), json!("ineligible"));
-        }
-        Some(role) => {
-            let entries = fields.entry("role_placement").or_insert_with(|| json!({}));
-            if let Some(entries) = entries.as_object_mut() {
-                if eligible {
-                    entries.remove(role.name());
-                } else {
-                    entries.insert(role.name().into(), json!("ineligible"));
-                }
-            }
-            if entries.as_object().is_some_and(serde_json::Map::is_empty) {
-                fields.remove("role_placement");
-            }
-        }
+        None => json!({"spec": {"placement": to}}),
+        Some(role) => json!({"spec": {"role_placement": {role.name(): to}}}),
     }
 }
 
-/// Replaces the labels of the object at `path`, with the etag read; read again if someone else
-/// changed it meanwhile (`409`).
-pub(crate) async fn set_labels(
-    c: &Client,
-    path: &str,
+/// The change that makes `labels` the labels of the object `obj`: one it has that is not among them
+/// goes.
+pub(crate) fn relabelled(
+    obj: &Value,
     labels: &std::collections::BTreeMap<String, String>,
-) -> Result<(), String> {
-    let mut last: Option<ApiError> = None;
-    for _ in 0..RMW_TRIES {
-        let obj = parse(&c.request("GET", path, None).await?)?;
-        let etag = obj
-            .pointer("/metadata/etag")
-            .and_then(Value::as_str)
-            .ok_or("the object has no etag")?;
-        let body = json!({"etag": etag, "labels": labels});
-        match c
-            .request("PATCH", path, Some(body.to_string().into_bytes()))
-            .await
-        {
-            Ok(out) => {
-                answer(&out);
-                return Ok(());
-            }
-            Err(e) if e.status == 409 => last = Some(e),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(last.map_or_else(|| "no tries".to_string(), String::from))
+) -> Value {
+    let had = obj.pointer("/metadata/labels").and_then(Value::as_object);
+    let gone = had
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| (key.clone(), Value::Null));
+    let new = labels
+        .iter()
+        .map(|(key, value)| (key.clone(), json!(value)));
+    json!({"labels": gone.chain(new).collect::<serde_json::Map<_, _>>()})
 }
 
 /// Makes a renewal token for node `name` and writes it to `out`, a new file of mode 0600, made
@@ -437,6 +399,35 @@ mod tests {
     /// `set-roles` takes every role the API knows, the non-voting controller's by its one name,
     /// and names them all when it refuses one; `--peer-address` takes an address other members
     /// can reach, at the peer port when none is given.
+    #[test]
+    fn placements_and_labels_send_what_changes() {
+        use torngat_api::node::Role;
+        assert_eq!(
+            placement_change(None, false),
+            json!({"spec": {"placement": "ineligible"}})
+        );
+        assert_eq!(
+            placement_change(Some(Role::Compute), true),
+            json!({"spec": {"role_placement": {"compute": "eligible"}}})
+        );
+        let labels =
+            |l: &[(&str, &str)]| l.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+        let node = json!({"metadata": {"labels": {"rack": "r1", "zone": "a"}}});
+        assert_eq!(
+            relabelled(&node, &labels(&[("rack", "r2"), ("row", "3")])),
+            json!({"labels": {"rack": "r2", "zone": null, "row": "3"}})
+        );
+        assert_eq!(
+            relabelled(&node, &labels(&[])),
+            json!({"labels": {"rack": null, "zone": null}})
+        );
+        let none = json!({"metadata": {}});
+        assert_eq!(
+            relabelled(&none, &labels(&[("a", "b")])),
+            json!({"labels": {"a": "b"}})
+        );
+    }
+
     #[test]
     fn roles_and_peer_addresses() {
         use torngat_api::node::Role;

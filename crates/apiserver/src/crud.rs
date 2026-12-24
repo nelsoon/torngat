@@ -21,6 +21,7 @@ use crate::creates::{Claim, NamesType, NotMade, create_in, make};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
+use crate::merge::Update;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::Resolved;
 use crate::{ApiError, AppState};
@@ -87,15 +88,6 @@ pub(crate) fn strict<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>
     known_only(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
 }
 
-fn strict_option<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>(
-    d: D,
-) -> Result<Option<S>, D::Error> {
-    Option::<serde_json::Value>::deserialize(d)?
-        .map(known_only)
-        .transpose()
-        .map_err(serde::de::Error::custom)
-}
-
 /// Client-writable part of a new object: everything else is server-set and ignored if sent.
 #[derive(Debug, Deserialize)]
 #[serde(bound(deserialize = "S: DeserializeOwned + Serialize"))]
@@ -104,28 +96,6 @@ pub struct Input<S> {
     pub(crate) labels: BTreeMap<String, String>,
     #[serde(deserialize_with = "strict")]
     pub(crate) spec: S,
-}
-
-/// Client-writable fields for update. `etag`, if given, must match (AIP-154).
-#[derive(Debug, Deserialize)]
-#[serde(bound(deserialize = "S: DeserializeOwned + Serialize"))]
-pub struct Update<S> {
-    etag: Option<Etag>,
-    labels: Option<BTreeMap<String, String>>,
-    #[serde(default, deserialize_with = "strict_option")]
-    spec: Option<S>,
-}
-
-impl<S> Update<S> {
-    /// The spec of the body, if it has one, for a handler that reads an explicit form in it.
-    pub(crate) fn spec_mut(&mut self) -> Option<&mut S> {
-        self.spec.as_mut()
-    }
-
-    /// Whether the body carries an etag.
-    pub(crate) fn has_etag(&self) -> bool {
-        self.etag.is_some()
-    }
 }
 
 /// What the check of a new spec answers of the object's status ([`update_object`]).
@@ -439,8 +409,8 @@ impl Kind {
         )))
     }
 
-    /// `check` sees the object and its new spec. Without an etag, a change of the status by the
-    /// platform in between is not an error.
+    /// `check` sees the object and its new spec. Without an etag, a change by the platform or by
+    /// another client in between is not an error: the patch is applied to the object as it is then.
     pub(crate) async fn update<S, So, F>(
         &self,
         st: &AppState,
@@ -540,7 +510,8 @@ impl Kind {
     }
 }
 
-/// [`Kind::update`] with its own read and write. `read` decodes the value found, on every
+/// [`Kind::update`] with its own read and write: the one place where a `PATCH` is applied, on every
+/// attempt to the object as read for it. `read` decodes the value found, on every
 /// attempt, and may refuse it, before anything is answered from it. `check` may answer the
 /// status that comes with the new spec ([`StatusAfter`]). `write`, given the key, the
 /// new value and the revision read, writes the value only if the key is still at that revision
@@ -562,34 +533,32 @@ where
     F: Future<Output = Result<A, ApiError>>,
     W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
 {
-    // The uid too: an object made again under the name is not the one asked for.
-    let mut first: Option<(Uuid, S, BTreeMap<String, String>)> = None;
-    let mut attempts = if upd.etag.is_some() { 1 } else { CAS_RETRIES };
+    upd.check()?;
+    // An object made again under the name is not the one asked for.
+    let mut first: Option<Uuid> = None;
+    let mut attempts = if upd.etag().is_some() { 1 } else { CAS_RETRIES };
     loop {
         attempts -= 1;
         let cur = at.find(st).await?;
-        check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
+        check_etag(st.cluster, upd.etag(), &cur)?;
         let rev = cur.revision;
         let old = read(cur)?;
-        let meta = &old.metadata;
-        let seen = first.get_or_insert_with(|| (meta.uid, old.spec.clone(), meta.labels.clone()));
-        if (&seen.0, &seen.1, &seen.2) != (&meta.uid, &old.spec, &meta.labels) {
+        if *first.get_or_insert(old.metadata.uid) != old.metadata.uid {
             return Err(ApiError::Aborted("the object changed; retry".into()));
         }
         if old.metadata.delete_time.is_some() {
             return Err(ApiError::FailedPrecondition("being deleted".into()));
         }
         let mut new = old.clone();
-        if let Some(labels) = &upd.labels {
-            new.metadata.labels.clone_from(labels);
+        if upd.relabel(&mut new.metadata.labels) {
             new.metadata.validate().map_err(invalid)?;
         }
-        if let Some(spec) = &upd.spec
-            && *spec != old.spec
+        if let Some(spec) = upd.spec_on(&old.spec)?
+            && spec != old.spec
         {
             let after = check(old.clone(), spec.clone()).await?;
             after.set(&mut new.status);
-            new.spec = spec.clone();
+            new.spec = spec;
             new.metadata.generation += 1;
         }
         if new == old {

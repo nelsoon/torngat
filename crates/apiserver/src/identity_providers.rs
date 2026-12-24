@@ -32,13 +32,13 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{
-    At, CAS_RETRIES, Input, NewStatus, Params, Update, invalid, new_object, retry_wait,
-    update_object,
+    At, CAS_RETRIES, Input, NewStatus, Params, invalid, new_object, retry_wait, update_object,
 };
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
     resource_path, store_key,
 };
+use crate::merge::Update;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::{
     Body, Resolved, log_change, put_within, refuse_for_the_platform_s, transact_within, unreadable,
@@ -481,8 +481,8 @@ async fn update_in(
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let at = at(&p)?;
     let what = at.path.clone();
-    let has_etag = upd.has_etag();
-    // Every attempt is on the same object with the same spec ([`update_object`]).
+    let has_etag = upd.etag().is_some();
+    // Every attempt is on the same object ([`update_object`]).
     let uid = OnceLock::new();
     let read = |v| {
         let old = record(st, &p, v)?;

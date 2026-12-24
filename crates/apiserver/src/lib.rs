@@ -41,6 +41,7 @@ mod handlers;
 mod identity_providers;
 mod images;
 pub mod load;
+mod merge;
 mod networks;
 pub mod places;
 mod platform;

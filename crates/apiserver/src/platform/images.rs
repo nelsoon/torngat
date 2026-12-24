@@ -7,9 +7,10 @@ use torngat_api::image::{Image, ImageSpec};
 use torngat_api::view::{Upload, UploadPart};
 
 use crate::auth::Authorized;
-use crate::crud::{Input, Params, Update};
+use crate::crud::{Input, Params};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse};
 use crate::images::{CreateImageQuery, create, delete, finish, get, list, put, received, update};
+use crate::merge::Update;
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 

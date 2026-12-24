@@ -15,10 +15,11 @@ use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
-use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, any, invalid, retry_wait};
+use crate::crud::{CAS_RETRIES, Input, Kind, Params, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query,
 };
+use crate::merge::Update;
 use crate::{ApiError, AppState};
 
 type Body<T> = Result<Json<T>, JsonRejection>;

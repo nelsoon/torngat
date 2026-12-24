@@ -164,8 +164,7 @@ organization: it answers the one the first request made, as it is now.
 | Delete a project | `DELETE /v1/orgs/{org}/projects/{name}?uid={uid}`, and `&etag={etag}` to delete it only as you read it |
 | Delete an organization | `DELETE /v1/platform/organizations/{name}`, with `uid` and `etag` if you want |
 
-A `PATCH` replaces the whole `spec`: read the object, change its `spec`, and send it back with the `metadata.etag` you
-read. A text you leave out becomes empty.
+A `PATCH` holds only what changes: a text you leave out stays, and `""` empties one.
 
 ## After an update
 

@@ -40,8 +40,9 @@ use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, 
 use uuid::Uuid;
 
 use crate::auth::Authorized;
-use crate::crud::{Input, Params, Update, any, invalid};
+use crate::crud::{Input, Params, any, invalid};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, decode, name, query};
+use crate::merge::Update;
 use crate::networks::PROVIDER_NETWORKS;
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};

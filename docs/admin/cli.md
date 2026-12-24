@@ -133,7 +133,7 @@ has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles
 [Roles](nodes.md#roles)).
 `node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
 `node ineligible` stops placing new instances and new image imports on a node; with `--role compute`, new instances
-only. `node eligible` opens it again. Each reads the node and sends its spec back with the etag (again after a `409`).
+only. `node eligible` opens it again. Each reads the node and sends the change with its etag (again after a `409`).
 `node list` shows the node's own placement (`PLACEMENT`); `set-roles`, `set-labels` and `set-host-version` keep it, and
 taking `compute` away drops the role's own (see
 [Stop placing work on a node or on compute](nodes.md#stop-placing-work-on-a-node-or-on-compute)).
@@ -567,8 +567,8 @@ torngat instance delete vm-1
   the phase `deleting` in `instance list` and `instance get`, until its node has stopped it. An instance that was on no node
   is removed at once: `instance vm-1 removed at once (operation ID, done)`. With `-o json` the operation is printed.
   If the node is down, the instance stays `deleting` until it is back: see [troubleshooting](troubleshooting.md).
-- `instance start`, `instance stop` and `volume resize` read the object, change one field and send it back with its etag. If someone else
-  changed it in between, they try again, up to 3 more times.
+- `instance start`, `instance stop` and `volume resize` send the one field they change and read nothing first: what
+  someone else changes at the same moment stays, and of the same field the last change holds.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
   drive your terminal.
 
@@ -702,13 +702,16 @@ The method is `GET`, `HEAD`, `POST`, `PATCH`, `PUT` or `DELETE`, in any case; an
 repeated. `--data` is a file, or `-` for standard input. A JSON answer is printed as JSON (pretty, hidden characters
 escaped); any other text as text, hidden characters shown as `^X` or `\u{...}`.
 
-A `PATCH` replaces the whole spec, so read the object first and send back all of its spec with the change, and its etag:
+A `PATCH` holds only what changes; the rest of the object stays (see
+[Changing an object](../user/README.md#changing-an-object)):
 
 ```sh
-torngat pool get n1-data        # note metadata.etag (quotes included, e.g. "\"AREREREREREREREREREREREAAAAAAAAABw\"") and the whole spec
-echo '{"etag": "\"AREREREREREREREREREREREAAAAAAAAABw\"", "spec": {"node": "n1", "driver": "lvm", "source": "data", "unschedulable": true}}' \
+echo '{"spec": {"unschedulable": true}}' \
   | torngat api PATCH /v1/platform/storagePools/n1-data --data -
 ```
+
+To change it only if it is still as you read it, send its `metadata.etag` (`torngat pool get n1-data`) beside the spec,
+quotes included: `{"etag": "\"AREREREREREREREREREREREAAAAAAAAABw\"", "spec": ...}`.
 
 An answer that is not text (by its content type, or its bytes) is refused: nothing is printed, and the command fails.
 Use [`torngat backup save`](#backup) for a backup and `torngat instance console` for console output.

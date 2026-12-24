@@ -35,9 +35,13 @@ revision, base64url in quotes. It is opaque by contract, not hidden: anyone can 
 it carries no authority (the server only compares it with what it stores). No raw store
 revision is part of the API contract, so the token's format can change behind a new version. A
 token of another cluster (one from before a restore) or of an older write is refused (`409`), one
-that does not decode is a bad request. An update without an etag is read-modify-write: when its
-compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
-bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
+that does not decode is a bad request. An update is a JSON merge patch of `labels` and `spec` (RFC 7396,
+`crates/apiserver/src/merge.rs`), applied in one place for every kind (`crud::update_object`) to the object as
+stored; the result is what `validate()` and the kind's own rules check. The type of the spec says which fields there
+are, at every depth, and which can be cleared: there is no list beside it. Without an etag, when the
+compare-and-swap loses to another write, the platform's or a client's, the object is read again and the patch applied
+and checked again on it, a bounded number of times (`CAS_RETRIES`); an object made again under the name is refused
+(`409`). A create still checks for unknown fields at the top of its `spec` only.
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
 folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,

@@ -25,6 +25,8 @@ const PROJECTS: &str = "/v1/orgs/acme/projects";
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
 /// What the API answers to anything but `whoami`.
 const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
+/// A command of two requests: it reads the object, then changes it on the etag read.
+const READ_THEN_CHANGE: [&str; 3] = ["provider", "enable", "acme/web"];
 const REFRESH: &str = "refresh-secret+1/=";
 
 #[derive(Default)]
@@ -547,9 +549,7 @@ async fn a_token_the_api_just_took_is_sent_whatever_the_clock_says() {
     let s = Signed::new(-7200).await;
     let new = s.renews();
     s.state().takes.insert(new.clone(), ahead(-3600));
-    let o = s
-        .run(&["project", "update", "acme/web", "--display-name", "Web"])
-        .await;
+    let o = s.run(&READ_THEN_CHANGE).await;
     assert!(o.stderr.contains("clock seems to be ahead"), "{}", o.stderr);
     let sent = s.sent();
     assert_eq!((o.code, sent.len()), (0, 3), "{}", o.stderr);
@@ -573,7 +573,6 @@ async fn two_commands_with_a_wrong_clock_do_not_renew_each_other_s_token() {
         state.next = Some(json!({"id_token": other, "refresh_token": "refresh-secret-3"}));
         state.holds = true;
     }
-    let update = ["project", "update", "acme/web", "--display-name", "Web"];
     let reads = |n| {
         let api = &s.state().api;
         api.iter()
@@ -583,14 +582,14 @@ async fn two_commands_with_a_wrong_clock_do_not_renew_each_other_s_token() {
     };
     let second = async {
         until(|| reads(1)).await;
-        let run = s.run(&update);
+        let run = s.run(&READ_THEN_CHANGE);
         let go_on = async {
             until(|| reads(2)).await;
             s.state().holds = false;
         };
         tokio::join!(run, go_on).0
     };
-    let (a, b) = tokio::join!(s.run(&update), second);
+    let (a, b) = tokio::join!(s.run(&READ_THEN_CHANGE), second);
     for o in [a, b] {
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(o.stderr.matches("clock seems").count(), 1, "{}", o.stderr);
@@ -742,9 +741,7 @@ async fn a_command_renews_a_refused_token_once_in_all() {
     let new = s.renews();
     // The old token refused, then the new one taken for `whoami` and the read, not for the change.
     s.state().ends_after = 3;
-    let o = s
-        .run(&["project", "update", "acme/web", "--display-name", "Web"])
-        .await;
+    let o = s.run(&READ_THEN_CHANGE).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
     let sent = s.sent();

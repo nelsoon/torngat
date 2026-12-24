@@ -16,10 +16,11 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId};
-use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, invalid, retry_wait};
+use crate::crud::{CAS_RETRIES, Input, Kind, Params, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, project_scope, query,
 };
+use crate::merge::Update;
 use crate::tenancy::Resolved;
 use crate::{ApiError, AppState};
 

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use torngat_api::{Name, NameError};
 
 /// Tries of a read-modify-write: the first, and retries after `409`.
-pub(crate) const RMW_TRIES: u32 = 4;
+const RMW_TRIES: u32 = 4;
 const PAGE_SIZE: u32 = 100;
 
 #[derive(Args, Debug)]
@@ -135,18 +135,6 @@ impl Kind {
     }
 }
 
-/// A `PATCH` body from an object that was read: its etag, and its spec after `change`. The spec
-/// stays a plain value, so that fields this client does not know are sent back unchanged.
-pub(crate) fn update_body(obj: &Value, change: impl FnOnce(&mut Value)) -> Result<Value, String> {
-    let etag = obj
-        .pointer("/metadata/etag")
-        .and_then(Value::as_str)
-        .ok_or("the object has no etag")?;
-    let mut spec = obj.get("spec").cloned().ok_or("the object has no spec")?;
-    change(&mut spec);
-    Ok(json!({"etag": etag, "spec": spec}))
-}
-
 // ---------- calls ----------
 
 pub(crate) fn parse(bytes: &[u8]) -> Result<Value, String> {
@@ -265,39 +253,44 @@ pub(crate) fn answer(body: &[u8]) {
     }
 }
 
-/// Reads an object, changes its spec and sends it back with its etag; again if someone else
-/// changed it meanwhile (`409`).
-pub(crate) async fn patch_spec(
-    c: &Client,
-    path: &str,
-    change: impl Fn(&mut Value),
-) -> Result<(), String> {
-    patch_spec_answer(c, path, change).await.map(drop)
+/// Sends a change of the object at `path`, and prints the answer. `change` holds only what changes:
+/// the server keeps the rest as it is.
+async fn patch(c: &Client, path: &str, change: &Value) -> Result<Vec<u8>, ApiError> {
+    let body = change.to_string().into_bytes();
+    let out = c.request("PATCH", path, Some(body)).await?;
+    answer(&out);
+    Ok(out)
 }
 
-/// [`patch_spec`], with the server's answer (already printed).
-pub(crate) async fn patch_spec_answer(
+/// [`patch`] of an object's spec.
+pub(crate) async fn patch_spec(c: &Client, path: &str, spec: Value) -> Result<Vec<u8>, String> {
+    Ok(patch(c, path, &json!({ "spec": spec })).await?)
+}
+
+/// [`patch`] of what `change` makes of the object as read, with its etag: for a change that must be
+/// made on what was seen. Again if someone else changed it meanwhile (`409`).
+pub(crate) async fn patch_read(
     c: &Client,
     path: &str,
-    change: impl Fn(&mut Value),
+    change: impl Fn(&Value) -> Value,
 ) -> Result<Vec<u8>, String> {
     let mut last: Option<ApiError> = None;
     for _ in 0..RMW_TRIES {
         let obj = parse(&c.request("GET", path, None).await?)?;
-        let body = update_body(&obj, &change)?;
-        match c
-            .request("PATCH", path, Some(body.to_string().into_bytes()))
-            .await
-        {
-            Ok(out) => {
-                answer(&out);
-                return Ok(out);
-            }
+        match patch(c, path, &with_etag(&obj, change(&obj))?).await {
+            Ok(out) => return Ok(out),
             Err(e) if e.status == 409 => last = Some(e),
             Err(e) => return Err(e.into()),
         }
     }
     Err(last.map_or_else(|| "no tries".to_string(), String::from))
+}
+
+/// `change`, on the condition that the object is still `obj`.
+fn with_etag(obj: &Value, mut change: Value) -> Result<Value, String> {
+    let etag = obj.pointer("/metadata/etag").filter(|e| e.is_string());
+    change["etag"] = etag.ok_or("the object has no etag")?.clone();
+    Ok(change)
 }
 
 /// `~/.config/torngat/<file>`, the default place of the administrator's key and CA files.
@@ -399,15 +392,16 @@ mod tests {
     }
 
     #[test]
-    fn updates_keep_the_whole_spec() {
-        let obj = json!({"metadata": {"etag": "7"},
-            "spec": {"vcpus": 2, "memory_mib": 64, "power_state": "running", "future": [1]}, "status": {}});
+    fn a_change_of_what_was_read_has_its_etag() {
+        let obj = json!({"metadata": {"etag": "7"}, "spec": {"vcpus": 2, "memory_mib": 64}});
+        let change = json!({"spec": {"vcpus": 4}});
         assert_eq!(
-            update_body(&obj, |s| s["power_state"] = json!("stopped")).unwrap(),
-            json!({"etag": "7", "spec": {"vcpus": 2, "memory_mib": 64,
-                "power_state": "stopped", "future": [1]}})
+            with_etag(&obj, change.clone()).unwrap(),
+            json!({"etag": "7", "spec": {"vcpus": 4}})
         );
-        assert!(update_body(&json!({"spec": {}}), |_| {}).is_err());
+        for none in [json!({"spec": {}}), json!({"metadata": {"etag": null}})] {
+            assert!(with_etag(&none, change.clone()).is_err());
+        }
     }
 
     #[test]

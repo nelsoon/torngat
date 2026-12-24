@@ -157,10 +157,17 @@ async fn an_organization_and_a_project_are_made_read_listed_and_changed() {
 
         let change = json!({
             "etag": meta["etag"],
-            "metadata": {"uid": sent},
             "spec": {"display_name": "Acme", "description": ""},
-            "status": {"phase": "deleting"},
         });
+        for (field, value) in [
+            ("metadata", json!({"uid": sent})),
+            ("status", json!({"phase": "deleting"})),
+        ] {
+            let mut forged = change.clone();
+            forged[field] = value;
+            let (s, status, _) = e.refused("PATCH", &paths[0], forged).await;
+            assert_eq!((s, status.as_str()), (400, "INVALID_ARGUMENT"));
+        }
         let changed = e.ok("PATCH", &paths[0], Some(change.clone())).await;
         assert_eq!(changed["metadata"]["uid"], meta["uid"]);
         assert_eq!(changed["metadata"]["generation"], 2);

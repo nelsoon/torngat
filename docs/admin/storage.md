@@ -119,7 +119,7 @@ A volume type can limit what each of its disks does, in IOPS and bytes per secon
 
 ```
 PATCH /v1/platform/volumeTypes/fast
-{"spec": {"pools": ["n1-data"], "limits": {
+{"spec": {"limits": {
   "iops": {"per_gib": 3, "min": 300, "max": 16000},
   "write_bytes_per_sec": {"value": 262144000},
   "burst": {"factor": 3, "seconds": 60}}}}
@@ -129,6 +129,9 @@ PATCH /v1/platform/volumeTypes/fast
   A kind is limited in total (`iops`) or for reads and writes apart (`read_iops`, `write_iops`), not both.
 - Each is `{"value": N}`, the same for every disk, or `{"per_gib": N}`, by the volume's size, with an optional `min`
   and `max`. Every number is 1 to 10^10.
+- A change leaves the limits it does not name. `null` removes one: `{"spec": {"limits": {"iops": null, "burst": null}}}`.
+  To go from one form to the other, remove what the first had:
+  `{"spec": {"limits": {"iops": {"value": 500, "per_gib": null, "min": null, "max": null}}}}`.
 - With `burst`, a disk may go `factor` (2 to 10) times faster than each of its limits for `seconds` (1 to 3600), after
   it was below them for a while. A disk whose limits were just set (at start, after a change, or when the node's agent
   restarted) may burst at once.
@@ -182,7 +185,7 @@ The node looks at each pool every 10 s and reports `status.health`:
 
 ```
 PATCH /v1/platform/storagePools/n1-tank
-{"spec": {"node": "n1", "driver": "zfs", "source": "tank", "scrub_interval_days": 7}}
+{"spec": {"scrub_interval_days": 7}}
 ```
 
 A volume's `status.phase`: `pending` (no pool yet), `placing`, `placed` (has space), `ready` (exists on the node), `deleting`.

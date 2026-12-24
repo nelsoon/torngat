@@ -349,9 +349,7 @@ fn row(route: &Route) -> Option<Row> {
 
     if below("/instances") {
         let new = ("instance_id", json!({"vcpus": 1, "memory_mib": 512}));
-        let mut no_disks = live().instances[0].spec.clone();
-        no_disks.disks.clear();
-        let no_disks = json!({"spec": no_disks});
+        let no_disks = json!({"spec": {"disks": []}});
         return Some(match route.verb {
             Verb::Post => {
                 let sent = json!({"spec": new.1});

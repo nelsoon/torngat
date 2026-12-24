@@ -758,19 +758,13 @@ async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
     let etag = "\"Ab-_9\"";
     let none = String::new;
     let named = || "etag=%22Ab-_9%22".to_owned();
-    // The spec as read but for one field.
-    let but = |field: &str, value: Value| {
-        let mut spec = json!({"disabled": false, "later": 1, "keys_generation": 7});
-        spec[field] = value;
-        spec
-    };
     let with_etag = |spec: Value| (none(), json!({"etag": etag, "spec": spec}));
     let want = [
         ("disable".into(), json!({"acknowledge_lock_out": false})),
         ("disable".into(), json!({"acknowledge_lock_out": true})),
         ("enable".into(), json!({"etag": etag})),
-        with_etag(but("max_token_age_seconds", json!(600))),
-        with_etag(but("keys_generation", json!(8))),
+        with_etag(json!({"max_token_age_seconds": 600})),
+        with_etag(json!({"keys_generation": 8})),
         (named(), Value::Null),
         (named(), Value::Null),
     ];

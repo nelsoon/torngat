@@ -14,11 +14,12 @@ use uuid::Uuid;
 
 use super::pools::POOLS;
 use crate::auth::Authorized;
-use crate::crud::{CAS_RETRIES, Input, Params, Update, any, invalid, retry_wait};
+use crate::crud::{CAS_RETRIES, Input, Params, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, now, query,
     resource_path,
 };
+use crate::merge::Update;
 use crate::revision::check_etag;
 use crate::storage::{TYPES, VOLUMES, require};
 use crate::tenancy::Body;
