@@ -2423,14 +2423,17 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/platform/state.rs`, #557: a write of what decides who may do what on the
 /// platform, with that key put again on the condition that it is as read), and `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a volume's, on the
-/// condition that the project's state key is as read), and the writes of the API's requests
+/// condition that the project's state key is as read), and `Project.End`
+/// (`crates/seam/src/operations/project.rs`, #555: a project's record and state key deleted and its
+/// key's tombstone put, on the condition that the state key and the key record are as read and that
+/// no freeze is on it), and the writes of the API's requests
 /// (`crates/apiserver/src/auth/proof.rs`, #556: each on what its request was decided from), with
 /// the tests of these, and the freeze's tests (`crates/controller/tests/freeze.rs`, #552: an
 /// instance placed in the change that freezes it). A change that adds a caller adds its file here by
 /// name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 33] = [
+    const ALLOWED: [&str; 35] = [
         "crates/store/src/lib.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
         "crates/torngatd/tests/store_sides.rs",
@@ -2448,8 +2451,10 @@ fn transact_is_called_only_where_allowed() {
         "crates/controller/src/node_index/tests.rs",
         "crates/controller/src/ops.rs",
         "crates/seam/src/lib.rs",
+        "crates/seam/src/operations/project.rs",
         "crates/seam/src/operations/remove.rs",
         "crates/seam/src/tests.rs",
+        "crates/seam/src/tests/project_end.rs",
         "crates/controller/src/scheduler/view/tests/mod.rs",
         "crates/seam/src/server/mod.rs",
         "crates/seam/src/client/mod.rs",
@@ -2517,7 +2522,8 @@ fn transact_is_called_only_where_allowed() {
 /// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), the platform's own
 /// (`crates/apiserver/src/tenancy/platform.rs`, #553, likewise), the platform's state key
 /// (`crates/apiserver/src/platform/state.rs`, #557, likewise), `Volume.Key`
-/// (`crates/controller/src/volume_keys.rs`, #555, likewise), the API's plain writes made on the
+/// (`crates/controller/src/volume_keys.rs`, #555, likewise), `Project.End`
+/// (`crates/seam/src/operations/project.rs`, #555, likewise), the API's plain writes made on the
 /// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), with its tests,
 /// and the freeze's tests (`crates/controller/tests/freeze.rs`, #552). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
@@ -2538,8 +2544,10 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/platform/join_tokens.rs"
             || f == "crates/controller/src/node_index/tests.rs"
             || f == "crates/controller/src/ops.rs"
+            || f == "crates/seam/src/operations/project.rs"
             || f == "crates/seam/src/operations/remove.rs"
             || f == "crates/seam/src/tests.rs"
+            || f == "crates/seam/src/tests/project_end.rs"
             || f == "crates/seam/src/tests/scheduling.rs"
             || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"

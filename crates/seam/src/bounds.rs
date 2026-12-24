@@ -56,6 +56,10 @@ pub const FULL_READINGS: usize = 4;
 /// them; a second is answered `conflict` (`torngat_seam::BACKUP_BUSY`), not refused by status.
 pub const BACKUPS: usize = 1;
 
+/// `Project.End`s running on one socket (#555): each reads every volume's key record. One more is
+/// answered `conflict`, not refused by status, until the first ends, also when its caller left.
+pub const PROJECT_ENDS: usize = 1;
+
 /// A backup's parts queued to be sent: the server sends the answer's head at once and the parts
 /// as the backup is made, so that it holds the sealed backup and at most these parts and one
 /// more being sent besides, not a second copy of it. A part not queued within [`CALL_WITHIN`],

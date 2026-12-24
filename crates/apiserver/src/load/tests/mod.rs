@@ -473,6 +473,44 @@ async fn a_delete_that_ends_its_caller_s_role_still_clears() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The delete of a project is decided once: one whose caller loses the role on it while the
+/// controller program is at the end still ends the project and its key. One that was cut after its
+/// mark goes on only for a caller who has the right when it is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_goes_on_without_its_caller_s_role_and_is_sent_again_only_with_it() {
+    let e = Env::new().await;
+    let web_uid = uid(&e.store, &web()).await;
+    let uri = format!("/v1/orgs/acme/projects/web?uid={web_uid}");
+    let key = at(&format!("keys/projects/{web_uid}"));
+    let state = state_key(&web()).unwrap();
+    let marked = StateKey {
+        uid: web_uid,
+        state: torngat_api::tenancy::State::Deleting(time::OffsetDateTime::UNIX_EPOCH),
+    };
+    let marked = marked.encode().unwrap();
+    e.put_raw(state.as_str(), marked.clone()).await;
+    let status = e.status(e.user("pat"), "DELETE", &uri).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let still = e.store.get(&state).await.unwrap().unwrap();
+    assert_eq!(still.value, marked);
+    assert!(e.store.get(&key).await.unwrap().is_none());
+
+    let role = e.grant(&web(), "admin", "pat").await;
+    let (reached, release) = e.store.pause_after_next_get(key.clone());
+    let revoke = async {
+        reached.await.unwrap();
+        e.delete(&role).await;
+        release.send(()).unwrap();
+    };
+    let (status, ()) = tokio::join!(e.status(e.user("pat"), "DELETE", &uri), revoke);
+    assert_eq!(status, StatusCode::OK);
+    assert!(e.store.get(&state).await.unwrap().is_none());
+    let tombstone = e.store.get(&key).await.unwrap().unwrap().value;
+    let tombstone: Value = serde_json::from_slice(&tombstone).unwrap();
+    assert!(tombstone["destroyed"].is_string());
+    e.store.shutdown().await.unwrap();
+}
+
 /// I5: a user without the permission gets the same answer, byte for byte, whether the project is
 /// there, is being deleted, was made again under its name or never was, and whether its
 /// organization is.

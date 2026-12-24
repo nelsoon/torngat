@@ -6,6 +6,8 @@
 //! - `Node.RenewalToken` ([`set_renewal_token`]): a renewal token's record into a node's identity.
 //! - `Node.Remove` ([`remove_node`]): a node's identity, boot record, record and removal record of
 //!   `compute`, in one write.
+//! - `Project.End` ([`end_project`], #555 R3-3c): a project's key, its record and its state key go
+//!   in one write.
 //!
 //! And the eight of S2-3c (#144: plain functions here, reached through the methods of
 //! [`crate::Seam`]), each checking again on its own reads what the API checked before it asked:
@@ -48,6 +50,7 @@ mod level;
 mod member_certs;
 mod members;
 mod platform;
+mod project;
 mod remove;
 mod renewal;
 mod signing;
@@ -70,6 +73,10 @@ pub use members::{
 };
 pub(crate) use platform::NO_VOLUME_KEYS;
 pub use platform::{KeyFuture, PlatformKeyOperations, VolumeKeyAnswer};
+pub(crate) use project::PROJECT_END_BUSY;
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) use project::end_between;
+pub use project::end_project;
 #[cfg(test)]
 pub(crate) use remove::remove_between;
 pub use remove::remove_node;

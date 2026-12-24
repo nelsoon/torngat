@@ -123,6 +123,7 @@ const OPERATIONS: &[&str] = &[
     "Node.RenewCertificate",
     "Node.RenewalToken",
     "Node.Remove",
+    "Project.End",
     "Server.Certificate",
     "Volume.DestroyKey",
     "Volume.Key",
@@ -164,6 +165,10 @@ const SIDES: &[(&str, &[Side])] = &[
         &[Op("AdminKeys.Replace")],
     ),
     ("crates/seam/src/operations/members.rs", &[Op("Members.*")]),
+    (
+        "crates/seam/src/operations/project.rs",
+        &[Op("Project.End")],
+    ),
     ("crates/seam/src/operations/remove.rs", &[Op("Node.Remove")]),
     (
         "crates/seam/src/operations/renewal.rs",
@@ -3396,6 +3401,7 @@ fn the_list_of_operations_is_pinned() {
         "Members.EndWait",
         "AdminKeys.Replace",
         "Level.Hold",
+        "Project.End",
     ];
     /// On the wire in a service of its own, asked the other way (the controller program asks, the
     /// serving program answers), and that service's call (#144 S2-6b).

@@ -89,6 +89,16 @@ impl Client {
         .await
     }
 
+    /// `Project.End`, as [`crate::Seam::end_project`].
+    pub async fn end_project(&self, scope: &Scope, uid: Uuid, marked: u64) -> Result<(), OpError> {
+        let request = (scope.clone(), uid, marked).to_wire();
+        self.operation(
+            request,
+            |mut rpc, r| async move { rpc.project_end(r).await },
+        )
+        .await
+    }
+
     /// `Node.RenewalToken`, as [`crate::Seam::renewal_token`]: whether it replaced one.
     pub async fn renewal_token(
         &self,
