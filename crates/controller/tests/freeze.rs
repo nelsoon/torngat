@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use common::{Env, env_with, n, node_cfg};
 use serde_json::{Value, json};
-use torngat_agent::holds::FROZEN;
-use torngat_agent::runtime::INTERFACES_TAKEN;
+use torngat_agent::holds::{FROZEN, NOT_TOLD, Standing};
+use torngat_agent::runtime::{INTERFACES_TAKEN, PROCESS_ENDED};
 use torngat_agent::{AgentConfig, FakeRuntime, Runtime};
 use torngat_api::Scope;
 use torngat_store::{Key, Operation, Precondition, Transaction};
@@ -297,6 +297,7 @@ struct Passes {
     key: Key,
     inst: torngat_api::compute::Instance,
     reported: std::collections::BTreeMap<Uuid, (String, u64, String)>,
+    ports: std::sync::Mutex<std::collections::BTreeMap<Uuid, bool>>,
     taken: Option<std::collections::BTreeSet<Uuid>>,
     runs: std::collections::BTreeMap<Uuid, torngat_agent::Run>,
     holdback: torngat_agent::budget::HeldBack,
@@ -319,6 +320,7 @@ impl Passes {
             key,
             inst,
             reported: Default::default(),
+            ports: Default::default(),
             taken: Some(Default::default()),
             runs: Default::default(),
             holdback: Default::default(),
@@ -336,6 +338,7 @@ impl Passes {
             |_| standing(),
             || false,
             || None,
+            &self.ports,
             &mut self.taken,
             &mut self.runs,
             &mut self.holdback,

@@ -2911,7 +2911,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     let restarting = leaving;
                     let held = || restarting || kept.holds_starts();
                     let begin = || if restarting { None } else { kept.begin_start() };
-                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, begin, &mut taken, &mut runs, &mut holdback).await?;
+                    let standing = |scope: &Scope| v.holds.standing(&kept.holds(), scope);
+                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, standing, held, begin, &kept.0.ports, &mut taken, &mut runs, &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
@@ -3365,40 +3366,62 @@ pub async fn reconcile<'s, R: Runtime>(
         true => PowerState::Stopped,
         false => i.spec.power_state,
     };
-    let is_frozen = |i: &Instance| standing(&i.metadata.scope) == holds::Standing::Frozen;
+    let to_start = |i: &Instance| {
+        let frozen = standing(&i.metadata.scope) == holds::Standing::Frozen;
+        power(i, frozen) == PowerState::Running
+    };
     // The instance that has the names of `uid`'s interfaces: one that runs or whose ports may be
     // there, or one to be started that has run here, when `uid` has not.
     let holder = |uid: Uuid| {
-        let mut to_start = assigned
+        let mut others = assigned
             .iter()
-            .filter(|i| power(i, is_frozen(i)) == PowerState::Running)
+            .filter(|i| to_start(i))
             .map(|i| i.metadata.uid);
         let ports = locked(ports);
         let there = ports.keys().copied().find(|o| net::same_ports(*o, uid));
         there.or_else(|| {
-            to_start.find(|o| {
+            others.find(|o| {
                 net::same_ports(*o, uid) && runtime.keeps_state(*o) && !runtime.keeps_state(uid)
             })
         })
     };
-    let to_run = |i: &&Instance| power(i) == PowerState::Running;
-    let to_run: BTreeSet<Uuid> = assigned
-        .iter()
-        .filter(to_run)
-        .map(|i| i.metadata.uid)
-        .collect();
+    let to_run = assigned.iter().filter(|i| to_start(i));
+    let to_run: BTreeSet<Uuid> = to_run.map(|i| i.metadata.uid).collect();
     runs.retain(|u, _| to_run.contains(u));
     let ended = || ("starting", crate::runtime::PROCESS_ENDED.to_owned());
-    for inst in assigned {
+    // The frozen instances stopped ahead of their turn ([`stop_frozen`]).
+    let mut stopped = BTreeMap::new();
+    for (at, inst) in assigned.iter().enumerate() {
         let uid = inst.metadata.uid;
         let gen_ = inst.metadata.generation;
+        let deleting = inst.metadata.delete_time.is_some();
+        // Nothing is awaited between this and the start below: no freeze can come in between.
+        let stands = standing(&inst.metadata.scope);
+        let frozen = stands == holds::Standing::Frozen;
+        if frozen && !stopped.contains_key(&uid) {
+            // With it, those after it.
+            let more = assigned[at..].iter();
+            let more: Vec<_> = more
+                .filter(|i| !stopped.contains_key(&i.metadata.uid))
+                .collect();
+            for (uid, result) in stop_frozen(runtime, &more, &standing).await {
+                if result.is_ok() {
+                    // Lifted before its turn, it is not reported as running: the next pass
+                    // starts it.
+                    running.remove(&uid);
+                    up.remove(&uid);
+                }
+                runs.remove(&uid);
+                stopped.insert(uid, result);
+            }
+        }
         // It ran at the last pass, and its process ended since. Kept only if it is started again,
         // or will be: anything else that holds it is its state.
         let before = match running.contains(&uid) || unlisted {
             true => None,
             false => runs.remove(&uid),
         };
-        let (phase, message) = match power(inst) {
+        let (phase, message) = match power(inst, frozen) {
             // Disks added or grown while it runs.
             PowerState::Running if running.contains(&uid) => {
                 let d = disks(inst);
@@ -3425,7 +3448,10 @@ pub async fn reconcile<'s, R: Runtime>(
                 ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
             }
             // The view that follows has it.
-            PowerState::Running if stands == holds::Standing::Superseded => continue,
+            PowerState::Running if stands == holds::Standing::Superseded => {
+                runs.extend(before.map(|run| (uid, run)));
+                continue;
+            }
             PowerState::Running if stands == holds::Standing::Unknown => {
                 ("starting", holds::NOT_TOLD.to_owned())
             }
@@ -3456,6 +3482,7 @@ pub async fn reconcile<'s, R: Runtime>(
                         match started {
                             Ok(()) => {
                                 up.insert(uid);
+                                locked(ports).insert(uid, true);
                                 let again = before.is_some();
                                 // Known already when the list failed: it may have run all along.
                                 runs.entry(uid)
@@ -3558,8 +3585,8 @@ pub async fn reconcile<'s, R: Runtime>(
             Err(s) => return Err(s.into()),
         }
     }
-    for (uid, runs) in locked(ports).iter_mut() {
-        *runs = up.contains(uid) || unsettled;
+    for (uid, still) in locked(ports).iter_mut() {
+        *still = up.contains(uid) || unsettled;
     }
     let alike = |of: &BTreeSet<Uuid>, u: Uuid| of.iter().any(|o| net::same_ports(*o, u));
     *taken = if unlisted && wanted.iter().any(|u| alike(&wanted, *u)) {
