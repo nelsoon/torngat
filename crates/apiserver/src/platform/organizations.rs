@@ -98,7 +98,6 @@ pub async fn create_organization(
 ) -> Result<Json<Organization>, ApiError> {
     let q = query(q)?;
     let n = name("organization", &q.organization_id)?;
-    validate_organization_name(&n)?;
     let input = body(b)?;
     input.spec.validate()?;
     in_own_task(async move { create_organization_as(&st, &by, n, input, q.request_id).await }).await
@@ -113,6 +112,9 @@ pub(crate) async fn create_organization_as(
     input: Input<OrganizationSpec>,
     request_id: Option<Uuid>,
 ) -> Result<Json<Organization>, ApiError> {
+    // Here and not in the route: whatever makes an organization comes through here (#553), but for
+    // the platform's own, whose name is reserved (`ensure_platform_organization`).
+    validate_organization_name(&n)?;
     let of = Scope::Organization { org: n.clone() };
     let uid = Uuid::now_v7();
     let status = OrganizationStatus::default();

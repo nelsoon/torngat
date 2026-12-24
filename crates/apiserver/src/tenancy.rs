@@ -10,7 +10,8 @@
 //! object while it is not being deleted, or not at all. No revision is stored: revisions start
 //! again after a restore.
 //!
-//! The deletes are in [`delete`]. There are no folders yet (R3-2e): a `parent` is refused.
+//! The deletes are in [`delete`], the platform's own organization in [`platform`]. There
+//! are no folders yet (R3-2e): a `parent` is refused.
 
 use std::collections::HashMap;
 
@@ -40,6 +41,12 @@ use crate::revision::etag;
 use crate::{ApiError, AppState};
 
 pub(crate) mod delete;
+mod platform;
+
+pub(crate) use platform::refuse_for_the_platform_s;
+pub use platform::{
+    LOOK_EVERY, PlatformOrganization, ensure_platform_organization, ensure_while_leading,
+};
 
 pub(crate) type Body<T> = Result<Json<T>, JsonRejection>;
 
@@ -724,7 +731,9 @@ pub(crate) mod race_tests {
     use torngat_store::Precondition;
 
     use super::*;
-    use crate::platform::organizations::{CreateOrganizationQuery, create_organization};
+    use crate::platform::organizations::{
+        CreateOrganizationQuery, create_organization, create_organization_as,
+    };
 
     /// What is written to the state key between a request's reading of it and its write.
     #[derive(Debug, Clone, Copy)]
@@ -773,6 +782,28 @@ pub(crate) mod race_tests {
 
     fn input(display_name: &str) -> Input<ProjectSpec> {
         serde_json::from_value(json!({"spec": {"display_name": display_name}})).unwrap()
+    }
+
+    /// The function that writes an organization refuses the reserved names itself, so no caller of
+    /// it can make one, whatever it checked (#553).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_way_of_making_an_organization_skips_the_reserved_names() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let by = crate::testing::principal();
+        let before = store.export().await.unwrap();
+        for name in torngat_api::tenancy::RESERVED_ORGANIZATION_NAMES {
+            let input = serde_json::from_value(json!({"spec": {}})).unwrap();
+            let (org, id) = (Name::new(name).unwrap(), Some(Uuid::now_v7()));
+            let made = create_organization_as(&st, &by, org, input, id).await;
+            assert!(
+                matches!(&made, Err(ApiError::InvalidArgument(m)) if m.contains("reserved")),
+                "{name}: {made:?}"
+            );
+        }
+        assert_eq!(store.export().await.unwrap(), before);
+        store.shutdown().await.unwrap();
     }
 
     /// A project created in an organization, and a project changed, on a state key read before a
