@@ -155,12 +155,12 @@ pub async fn create_volume(
     let n = name("volume", &q.volume_id)?;
     let input = body(b)?;
     input.spec.validate()?;
-    let within = authorized.within()?;
     let Some(rid) = q.request_id else {
-        let made = VOLUMES.create(&st, Some(within), n, Uuid::now_v7(), input);
+        let made = VOLUMES.create(&st, &authorized, n, Uuid::now_v7(), input);
         let made: Json<Volume> = made.await?;
         return Ok(made.into());
     };
+    let within = authorized.within()?;
     let request = RequestId::new("volumerequests", &within, rid);
     // In a task of its own (#157, owner's decision Q352 a): a client that goes away must not stop
     // an attempt between its create and its undo.
@@ -188,6 +188,7 @@ pub(crate) async fn create_requested(
     };
     let mut rec = new();
     let mut tries = 0;
+    let mut by = within.by.clone();
     // The volume, and the revision of its request's record.
     let (volume, revision) = loop {
         tries += 1;
@@ -203,7 +204,10 @@ pub(crate) async fn create_requested(
         let claim = Some(request.claim(&rec)?);
         let made = VOLUMES.create_in(&st, &within, object, input, claim);
         match made.await? {
-            Ok(made) => break made,
+            Ok(made) => {
+                by = by.finishing();
+                break made;
+            }
             Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
             Err(NotMade::IdUsed) => {}
         }
@@ -229,8 +233,7 @@ pub(crate) async fn create_requested(
         // Before the client knows that the volume exists, and can delete it: later attempts must not
         // bring it back.
         rec.created = volume.metadata.create_time;
-        match st
-            .seam
+        match by
             .put(
                 request.record_key()?,
                 request.record(&rec)?,
@@ -258,7 +261,7 @@ pub(crate) async fn create_requested(
     // The recorded volume was deleted and an attempt brought its uid back: undo. Any attempt does,
     // not only the one that brought it back, so a retry removes what a failed undo left (#157,
     // owner's decision Q355 b).
-    undo(&st, scope, &n, rec.uid, created)
+    undo(&st, &by, scope, &n, rec.uid, created)
         .await?
         .ok_or(ApiError::NotFound(target))
 }
@@ -270,6 +273,7 @@ pub(crate) async fn create_requested(
 /// any other (#157, owner's decision Q369 b).
 async fn undo(
     st: &AppState,
+    by: &Authorized,
     scope: &Scope,
     n: &Name,
     uid: Uuid,
@@ -295,13 +299,13 @@ async fn undo(
         }
         let done = if v.status.pool.is_some() {
             v.status.phase = VolumePhase::Deleting;
-            VOLUMES.delete_later(st, scope, n, rev, v).await
+            VOLUMES.delete_later(by, scope, n, rev, v).await
         } else {
-            VOLUMES.delete(st, scope, n, rev).await
+            VOLUMES.delete(by, scope, n, rev).await
         };
         match done {
             Ok(_) | Err(ApiError::NotFound(_)) => return Ok(None),
-            Err(ApiError::Aborted(_)) => continue,
+            Err(ApiError::Aborted(_)) if !by.refused() => continue,
             Err(e) => return Err(e),
         }
     }
@@ -329,6 +333,7 @@ pub async fn list_volumes(
 
 pub async fn update_volume(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, volume)): Path<(String, String, String)>,
     b: Body<Update<VolumeSpec>>,
 ) -> Result<Show<VolumeView>, ApiError> {
@@ -340,13 +345,21 @@ pub async fn update_volume(
         Ok(old.spec.validate_update(&old.status, &new)?)
     };
     VOLUMES
-        .update(&st, &project_scope(&org, &project)?, &n, body(b)?, check)
+        .update(
+            &st,
+            &by,
+            &project_scope(&org, &project)?,
+            &n,
+            body(b)?,
+            check,
+        )
         .await
         .map(Into::into)
 }
 
 pub async fn delete_volume(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, volume)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
 ) -> Result<Show<Empty>, ApiError> {
@@ -361,10 +374,10 @@ pub async fn delete_volume(
     if v.status.pool.is_some() {
         // Its blocks, then its reservation, are released first.
         v.status.phase = VolumePhase::Deleting;
-        VOLUMES.delete_later(&st, &scope, &n, rev, v).await?;
+        VOLUMES.delete_later(&by, &scope, &n, rev, v).await?;
         return Ok(Show(Empty {}));
     }
     // A pool chosen after this read changes the revision, so the delete fails.
-    VOLUMES.delete(&st, &scope, &n, rev).await?;
+    VOLUMES.delete(&by, &scope, &n, rev).await?;
     Ok(Show(Empty {}))
 }

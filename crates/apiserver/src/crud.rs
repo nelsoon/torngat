@@ -16,6 +16,7 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
+use crate::auth::Authorized;
 use crate::creates::{Claim, NamesType, NotMade, create_in, make};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
@@ -268,7 +269,7 @@ impl Kind {
     pub(crate) async fn create<S, So>(
         &self,
         st: &AppState,
-        within: Option<Resolved>,
+        by: &Authorized,
         n: Name,
         uid: Uuid,
         input: Input<S>,
@@ -277,8 +278,7 @@ impl Kind {
         S: Serialize + NamesType,
         So: Serialize + Default,
     {
-        self.create_then(st, (within, n, uid), input, async || {})
-            .await
+        self.create_then(st, by, (n, uid), input, async || {}).await
     }
 
     /// [`Kind::create`], with `between` run before each write of an object of the platform (a
@@ -286,7 +286,8 @@ impl Kind {
     pub(crate) async fn create_then<S, So>(
         &self,
         st: &AppState,
-        (within, n, uid): (Option<Resolved>, Name, Uuid),
+        by: &Authorized,
+        (n, uid): (Name, Uuid),
         input: Input<S>,
         between: impl AsyncFn(),
     ) -> Result<Json<Object<S, So>>, ApiError>
@@ -294,7 +295,8 @@ impl Kind {
         S: Serialize + NamesType,
         So: Serialize + Default,
     {
-        if let Some(within) = within {
+        if !by.on_platform() {
+            let within = by.within()?;
             let full_name = self.full_name(&within.of, &n);
             let made = self.create_in(st, &within, (n, uid), input, None).await?;
             return made
@@ -309,7 +311,7 @@ impl Kind {
         let between = &between;
         let write = |conditions, writes| async move {
             between().await;
-            Ok(st.seam.transact(Transaction::new(conditions, writes)).await)
+            Ok(by.transact(Transaction::new(conditions, writes)).await)
         };
         let made = make(st, object, None, None, obj.spec.volume_type(), write).await?;
         let rev = made.map_err(|_| ApiError::AlreadyExists(full_name))?;
@@ -353,6 +355,7 @@ impl Kind {
     pub(crate) async fn create_on_node<S, So>(
         &self,
         st: &AppState,
+        by: &Authorized,
         object: (Scope, Name, Uuid),
         input: Input<S>,
         node: &Name,
@@ -363,7 +366,7 @@ impl Kind {
         So: Serialize,
     {
         let read = crate::platform::nodes::require_node(st, node).await?;
-        self.create_on_node_from(st, object, input, (node, read), status)
+        self.create_on_node_from(st, by, object, input, (node, read), status)
             .await
     }
 
@@ -372,6 +375,7 @@ impl Kind {
     async fn create_on_node_from<S, So>(
         &self,
         st: &AppState,
+        by: &Authorized,
         (scope, n, uid): (Scope, Name, Uuid),
         input: Input<S>,
         (node, read): (&Name, (torngat_api::node::Node, u64)),
@@ -415,7 +419,7 @@ impl Kind {
                     value: serde_json::to_vec(&obj)?,
                 }],
             );
-            match st.seam.transact(txn).await {
+            match by.transact(txn).await {
                 Ok(rev) => {
                     obj.metadata.etag = Some(etag(st.cluster, rev));
                     return Ok(Json(obj));
@@ -440,6 +444,7 @@ impl Kind {
     pub(crate) async fn update<S, So, F>(
         &self,
         st: &AppState,
+        by: &Authorized,
         scope: &Scope,
         n: &Name,
         upd: Update<S>,
@@ -450,8 +455,9 @@ impl Kind {
         So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
         F: Future<Output = Result<(), ApiError>>,
     {
+        let by = by.changing()?;
         let put = async |key: Key, value: Vec<u8>, rev: u64| {
-            Ok(st.seam.put(key, value, Precondition::Revision(rev)).await)
+            Ok(by.put(key, value, Precondition::Revision(rev)).await)
         };
         let read = |v| decode(st, v);
         self.update_writing(st, (scope, n), upd, read, check, put)
@@ -491,7 +497,7 @@ impl Kind {
     /// Marks an object for deletion by the platform.
     pub(crate) async fn delete_later<S, So>(
         &self,
-        st: &AppState,
+        by: &Authorized,
         scope: &Scope,
         n: &Name,
         revision: u64,
@@ -504,13 +510,12 @@ impl Kind {
         if obj.metadata.delete_time.is_none() {
             obj.metadata.delete_time = Some(now());
             obj.metadata.etag = None;
-            st.seam
-                .put(
-                    self.key(scope, n)?,
-                    serde_json::to_vec(&obj)?,
-                    Precondition::Revision(revision),
-                )
-                .await?;
+            by.put(
+                self.key(scope, n)?,
+                serde_json::to_vec(&obj)?,
+                Precondition::Revision(revision),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -518,13 +523,12 @@ impl Kind {
     /// Deletes the object unless it changed since `revision`.
     pub(crate) async fn delete(
         &self,
-        st: &AppState,
+        by: &Authorized,
         scope: &Scope,
         n: &Name,
         revision: u64,
     ) -> Result<(), ApiError> {
-        st.seam
-            .delete(self.key(scope, n)?, Precondition::Revision(revision))
+        by.delete(self.key(scope, n)?, Precondition::Revision(revision))
             .await
             .map_err(|e| match e {
                 StoreError::PreconditionFailed { current: None } => {
@@ -724,6 +728,7 @@ mod tests {
     use torngat_api::storage::{StoragePoolSpec, StoragePoolStatus};
 
     use super::*;
+    use crate::auth::proof::let_in;
     use crate::handlers::node_key;
     use crate::platform::host_networks::HOST_NETWORKS;
     use crate::platform::nodes::require_node;
@@ -776,7 +781,8 @@ mod tests {
                 }
                 Ok(())
             };
-            let r = VOLUMES.update(&st, &scope, &v1, upd, check).await;
+            let by = let_in(&st, &scope).await.unwrap();
+            let r = VOLUMES.update(&st, &by, &scope, &v1, upd, check).await;
             let stored = store.get(&key).await.unwrap().unwrap().value;
             let tries = tries.into_inner();
             if made_again {
@@ -861,6 +867,7 @@ mod tests {
                 let id = n(&format!("o{round}{}", u8::from(pool)));
                 let object = (Scope::Platform, id.clone(), Uuid::now_v7());
                 let at = (&node, read);
+                let by = let_in(&st, &Scope::Platform).await.unwrap();
                 let (made, key) = if pool {
                     let input = Input {
                         labels: BTreeMap::new(),
@@ -874,7 +881,7 @@ mod tests {
                         ..StoragePoolStatus::default()
                     };
                     let made = POOLS
-                        .create_on_node_from(&st, object, input, at, status)
+                        .create_on_node_from(&st, &by, object, input, at, status)
                         .await
                         .map(|o| o.0.status.node_uid);
                     (made, POOLS.key(&Scope::Platform, &id).unwrap())
@@ -891,7 +898,7 @@ mod tests {
                         ..HostNetworkStatus::default()
                     };
                     let made = HOST_NETWORKS
-                        .create_on_node_from(&st, object, input, at, status)
+                        .create_on_node_from(&st, &by, object, input, at, status)
                         .await
                         .map(|o| o.0.status.node_uid);
                     (made, HOST_NETWORKS.key(&Scope::Platform, &id).unwrap())

@@ -53,6 +53,9 @@ deleted as it is.
   `torngat org delete` asks you to type it, or takes it with `--confirm`.
 - What the platform kept of the creates made in a project (request ids with what was sent) and its operations go with
   the project, and an organization's identity providers with it. Backups made before still hold them.
+- In a project or an organization that is `deleting`, also one left so by a delete that was cut short, nothing can be
+  created or changed any more, also with an administrator key: `400 FAILED_PRECONDITION`. What is in a project can still
+  be deleted. Send the delete again: it ends, or makes the object active again, and then the change goes through.
 - The create of a volume sent again after the volume was deleted always answers `404 NOT_FOUND`. Before, it could make the
   volume again, empty and never usable, if the first create had been cut short.
 

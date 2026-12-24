@@ -73,10 +73,11 @@ organization, this one included. In the keyspace `tenancy`:
 | `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
 | `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; it goes with the organization |
 
-A create writes them in one transaction, on the condition that none is there; a change writes the object only.
-So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
-conditioned on the revision that the API's gate read for the request (`Authorized::within`, `transact_within`; `tenancy::resolve`
-reads it again only when the write has to be tried again): it lands in that object while it is not being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
+A create writes them in one transaction, on the condition that none is there; a change of an organization writes the object only, a change of a project also its state key, as it is,
+since its record is read for each decision about it.
+So a state key's revision names one object in one state, as one decision read it, and every write for a request is
+conditioned on the revisions that its decision was made from (below, "What a decision reads"; `Authorized::within`,
+`transact_within`): it lands in that object while it is not being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
 
 **A delete** (`crates/apiserver/src/tenancy/delete.rs`) is refused at once, with nothing written, when something is in the
@@ -760,6 +761,24 @@ Only the API writes a type's record; the controller's passes read it, whether it
   and a permission that only the body shows to be needed is asked with `also`: today
   `platform.nodes.makeController`, when a change of a node gives it `controller` or
   `standby-controller`, which is the administrator key's alone.
+
+  **What a write proves** (`crates/apiserver/src/auth/proof.rs`). A handler writes with its `Authorized`
+  (`put`, `delete`, `transact`, and as the `Kv` that `crates/seam` and `crates/members` write with), not with
+  the store's handle. It adds to the first commit one condition for each state key the decision read, at its
+  revision or absent, and one for what the caller's check rested on: seven at most, of the store's 16
+  (`the_largest_create_leaves_room_for_a_quota` counts the largest create with them). When one of these
+  fails nothing is written, and the request is decided again from the check of its caller on: refused, or
+  written on what was read then; `ABORTED` when the name has another object by then, and after 10 decisions in
+  all. A create needs its project active, a change only not being deleted, a delete of what is in a project
+  neither. A node of which only the identity is left has no record to mark: the first commit of its removal
+  is the delete of the absent record, which writes nothing but takes the proof. What the request writes
+  after its first commit (`finishing`) is not proved, so that a role taken away in between leaves nothing
+  half done. So whoever changes what a decision reads (a role binding, a provider, a project's record) puts
+  the state key of that place again in the same transaction. The controller program's named operations
+  (members, the level's hold, a node's removal, renewal tokens) take no such condition yet (#556); a change
+  of the list of administrator keys is made on the revision at which the caller's key was still on it. A
+  delete of a project or an organization that goes on from the mark of an earlier one is decided at the gate
+  only: it does what that mark decided, and the mark was proved.
 - Every route is on one side of the API, the customers' or the operators' (`Side` and `sides_of`,
   `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators',
   `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` is on
@@ -996,7 +1015,7 @@ instance's link cleared (one transaction).
   A create or a delete writes the last one on the condition that it is as read, in one transaction with the
   record: they come one after the other, at most one a minute. A create takes no request id, as a project's
   does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is,
-  which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
+  which moves its revision, so that a write let in before it is decided again.
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
   `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the

@@ -100,8 +100,8 @@ torngat org delete acme
   name again: that name can never be used again. In a script, give it with
   `--confirm acme`.
 - A delete that was cut short (a controller that stopped, no answer, `503`) can leave the object `deleting`: nothing can be
-  made in it, and what is in it can still be deleted. Send the delete again: it goes on, or makes the object active again
-  if something is in it.
+  made or changed in it, and what is in it can still be deleted. Send the delete again: it goes on, or makes the object
+  active again if something is in it. Do that also before you change something in it, such as the protection of a volume.
 
 `torngat project delete` reads the project's `uid`, deletes that project only, and prints the command that sends the same
 delete again, with `--uid UID`. In a script, give the `uid` yourself: by then, another project may have the name.

@@ -1,0 +1,502 @@
+//! The proof of a request's first write (#556): what decided the request still holds when it is
+//! committed.
+//!
+//! [`Authorized`] is what a handler writes with. Its [`Authorized::transact`] adds to the handler's
+//! own conditions those of the decision: each state key that was read for it is at the revision it
+//! was read at (or still absent), and so is what the check of the caller rested on (for an
+//! administrator's key the list of the keys). Whoever changes a role binding, a provider, a
+//! project's record or its place rewrites the state key in the same transaction, so nothing that a
+//! decision reads changes without failing the writes it let in.
+//!
+//! When such a condition fails, nothing is written and the request is decided again from the start:
+//! its caller is checked again by the same credential, then the permission on what is read then.
+//! So a role or a key that is gone refuses it; a project of that name that is another one now is
+//! `ABORTED`; and what goes on is written on the new proof. A request is decided [`CAS_RETRIES`]
+//! times at most in all, and then told to come again.
+//!
+//! Only the first commit of a request is proved. A later write that ends what that commit began is
+//! made with [`Authorized::finishing`], or on the store itself: a role taken away in between must
+//! not leave half a change. Each such place is named in this module's test, with the one that goes on
+//! from another request's first commit: the delete of a project or an organization sent again.
+
+use std::pin::Pin;
+use std::sync::{MutexGuard, PoisonError};
+
+use torngat_store::{
+    Condition, FailedCondition, Key, Kv, Leadership, NodeId, Operation, Precondition, Prefix, Rows,
+    StoreError, Transaction, Versioned,
+};
+
+use super::*;
+use crate::crud::{CAS_RETRIES, retry_wait};
+use crate::tenancy::{Resolved, changed, resolved};
+
+type Checking = Pin<Box<dyn Future<Output = Result<Caller, ApiError>> + Send>>;
+
+/// Checks the caller of a request again, by the credential it came with.
+#[derive(Clone)]
+pub(super) struct Again(Arc<dyn Fn() -> Checking + Send + Sync>);
+
+impl Again {
+    /// The key that the connection proved (`presented`), checked as `check` says.
+    pub(super) fn by(
+        state: AppState,
+        presented: Option<AdminFingerprint>,
+        check: KeyCheck,
+    ) -> Self {
+        Self(Arc::new(move || {
+            let state = state.clone();
+            Box::pin(async move { authenticate(&state, presented, check, None).await })
+        }))
+    }
+
+    /// A check that answers at once, with nothing read.
+    #[cfg(test)]
+    pub(super) fn answering(
+        answer: impl Fn() -> Result<Caller, ApiError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(move || Box::pin(std::future::ready(answer()))))
+    }
+
+    pub(super) fn check(&self) -> Checking {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Again {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Again")
+    }
+}
+
+/// What a write needs of the organization or project it is made in, beyond its being the one that
+/// was asked about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Needs {
+    /// Nothing, nor any proof: a write that follows the request's first commit.
+    NoProof,
+    /// Nothing: a delete, which works also in what is being deleted, or gone.
+    Nothing,
+    /// That it is not being deleted: a change. What a project that is gone left behind can still be
+    /// changed: a protected volume could not be deleted otherwise.
+    NotDeleting,
+    /// That it is there and is not being deleted: whatever is made in it.
+    Active,
+}
+
+/// The decision that a request's writes rest on, shared by the clones of its [`Authorized`].
+#[derive(Debug, Clone)]
+pub(super) struct Proof {
+    again: Again,
+    asked: (Permission, On),
+    needs: Needs,
+    now: Arc<Mutex<Now>>,
+}
+
+#[derive(Debug)]
+struct Now {
+    decided: Decided,
+    /// What [`Authorized::also`] was asked, with what was read for it.
+    also: Vec<(Permission, On, Vec<NodeRead>)>,
+    /// How often the request was decided.
+    times: usize,
+    /// The last of them refused it.
+    refused: bool,
+}
+
+impl Proof {
+    fn now(&self) -> MutexGuard<'_, Now> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Each state key once, and what the caller's check rested on.
+    fn conditions(&self) -> Vec<Condition> {
+        if self.needs == Needs::NoProof {
+            return Vec::new();
+        }
+        let now = self.now();
+        let also = now.also.iter().flat_map(|(_, _, nodes)| nodes);
+        let nodes = now.decided.nodes.iter().chain(also).map(|n| &n.stamp);
+        let mut stamps: Vec<&Stamp> = Vec::new();
+        for stamp in nodes.chain(&now.decided.caller.checked) {
+            if !stamps.contains(&stamp) {
+                stamps.push(stamp);
+            }
+        }
+        let conditions = stamps.into_iter().map(|Stamp { key, revision }| {
+            let key = key.clone();
+            match *revision {
+                Some(revision) => Condition::Revision { key, revision },
+                None => Condition::Absent { key },
+            }
+        });
+        conditions.collect()
+    }
+}
+
+impl Authorized {
+    pub(super) fn new(gate: Gate, again: Again, asked: (Permission, On), decided: Decided) -> Self {
+        let Decided { caller, nodes } = decided.clone();
+        let now = Now {
+            decided,
+            also: Vec::new(),
+            times: 1,
+            refused: false,
+        };
+        Self {
+            caller,
+            nodes,
+            gate,
+            proof: Proof {
+                again,
+                asked,
+                needs: Needs::Nothing,
+                now: Arc::new(Mutex::new(now)),
+            },
+        }
+    }
+
+    /// Whether what the request is about is the platform's own.
+    pub(crate) fn on_platform(&self) -> bool {
+        matches!(self.proof.asked.1, On::Node(Scope::Platform))
+    }
+
+    fn needing(&self, needs: Needs) -> Self {
+        let mut same = self.clone();
+        same.proof.needs = needs;
+        same
+    }
+
+    /// For what the request writes once its first commit is made, to end what that began: without
+    /// the proof.
+    pub(crate) fn finishing(&self) -> Self {
+        self.needing(Needs::NoProof)
+    }
+
+    /// For a change of what is in the organization or project of the request's path: refused while
+    /// that is being deleted.
+    pub(crate) fn changing(&self) -> Result<Self, ApiError> {
+        let changing = self.needing(Needs::NotDeleting);
+        changing.meets(&self.nodes)?;
+        Ok(changing)
+    }
+
+    /// The organization or project in the request's path, to write in it or on it: refused when
+    /// there is none and while it is being deleted.
+    pub(crate) fn within(&self) -> Result<Resolved, ApiError> {
+        let node = self.node()?;
+        let uid = resolved(&node.of, node.state)?;
+        let by = self.needing(Needs::Active);
+        Ok(Resolved::new(node.of.clone(), uid, by))
+    }
+
+    /// Whether `nodes`, read for a new decision, are those that the request asked about, in a state
+    /// that takes the write.
+    fn meets(&self, nodes: &[NodeRead]) -> Result<(), ApiError> {
+        let there = |n: &NodeRead| {
+            let state = n.state.filter(|s| !matches!(s.state, Life::Gone(_)));
+            state.map(|s| s.uid)
+        };
+        for (was, now) in self.nodes.iter().zip(nodes) {
+            if there(now).is_some() && there(now) != there(was) {
+                return Err(changed(&now.of));
+            }
+        }
+        let Some(node) = nodes.last().filter(|n| n.of != Scope::Platform) else {
+            return Ok(());
+        };
+        match (self.proof.needs, resolved(&node.of, node.state)) {
+            (Needs::NoProof | Needs::Nothing, _) => Ok(()),
+            (Needs::NotDeleting, Err(ApiError::NotFound(_))) => Ok(()),
+            (_, state) => state.map(drop),
+        }
+    }
+
+    /// Asks one more permission of the same caller, where only the body, or a record, says that the
+    /// request needs it. Decided from the store as it is now, and only together with the decision
+    /// that the request rests on: when a node both read, or what the caller was checked against, has
+    /// changed in between, `503` to try again. It is then part of the proof.
+    pub(crate) async fn also(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
+        let on = On::Node(on.clone());
+        let decided = self.proof.now().decided.clone();
+        let nodes = self.second(&decided, permission, &on).await?;
+        let mut now = self.proof.now();
+        now.also.retain(|(p, o, _)| (p, o) != (&permission, &on));
+        now.also.push((permission, on, nodes));
+        Ok(())
+    }
+
+    /// What was read to allow `permission` too, in one view with `first`.
+    async fn second(
+        &self,
+        first: &Decided,
+        permission: Permission,
+        on: &On,
+    ) -> Result<Vec<NodeRead>, ApiError> {
+        let (state, evaluator) = (&self.gate.state, &self.gate.evaluator);
+        let decided = decide(state, evaluator, &first.caller, permission, on, true).await?;
+        let moved = |was: &NodeRead, now: &NodeRead| {
+            was.stamp.key == now.stamp.key && was.stamp != now.stamp
+        };
+        let mut were = first.nodes.iter();
+        match decided {
+            Some(Decided { nodes, .. })
+                if !were.any(|was| nodes.iter().any(|now| moved(was, now))) =>
+            {
+                Ok(nodes)
+            }
+            _ => Err(ApiError::PermissionUnchecked),
+        }
+    }
+
+    /// Whether the decision made again for a write refused the request: its answer is then final,
+    /// also an `ABORTED` that a handler takes for "changed: read again" from the store.
+    pub(crate) fn refused(&self) -> bool {
+        self.proof.now().refused
+    }
+
+    /// Decides the request again, from the check of its caller on. Any answer but "it may" is the
+    /// request's, and leaves the proof as it was: it fails again.
+    async fn decide_again(&self) -> Result<(), ApiError> {
+        let Proof { again, asked, .. } = &self.proof;
+        let asked_too = {
+            let mut now = self.proof.now();
+            if now.times >= CAS_RETRIES {
+                return Err(ApiError::Aborted(
+                    "what decides whether this may be written kept changing: send it again".into(),
+                ));
+            }
+            now.times += 1;
+            now.also.clone()
+        };
+        let caller = again.check().await?;
+        let decided = authorize(&self.gate, caller, || again.check(), asked.0, &asked.1).await?;
+        self.meets(&decided.nodes)?;
+        let mut also = Vec::new();
+        for (permission, on, _) in asked_too {
+            let nodes = self.second(&decided, permission, &on).await?;
+            also.push((permission, on, nodes));
+        }
+        let mut now = self.proof.now();
+        (now.decided, now.also) = (decided, also);
+        Ok(())
+    }
+
+    /// [`torngat_seam::Seam::transact`] on the proof as well (see the module). A failed condition
+    /// of `txn` is answered with its position there, once the proof holds. A refusal by a new
+    /// decision is an error that `ApiError::from` gives back as it was ([`refusal`]).
+    pub(crate) async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
+        let own = &txn.conditions;
+        let mut failures = 0;
+        loop {
+            let mut proof = self.proof.conditions();
+            // A transaction has a key once among its conditions, and a delete of a project has its
+            // state key among its own. Where the two differ, one is out of date: the decision's,
+            // unless it was made after `txn` was.
+            let proved = |own: &Condition| proof.iter().find(|p| p.key() == own.key());
+            let differs = |own: &Condition| proved(own).is_some_and(|p| p != own);
+            if let Some(position) = own.iter().position(differs) {
+                if failures > 0 {
+                    let current = match proved(&own[position]) {
+                        Some(Condition::Revision { revision, .. }) => Some(*revision),
+                        _ => None,
+                    };
+                    let failed = vec![FailedCondition { position, current }];
+                    return Err(StoreError::ConditionFailed { failed });
+                }
+            } else {
+                let shared: Vec<bool> = own.iter().map(|o| proved(o).is_some()).collect();
+                proof.retain(|p| own.iter().all(|o| o.key() != p.key()));
+                let mut with = txn.clone();
+                with.conditions.extend(proof);
+                match self.gate.state.seam.transact(with).await {
+                    Err(StoreError::ConditionFailed { failed })
+                        if (failed.iter()).any(|f| *shared.get(f.position).unwrap_or(&true)) => {}
+                    done => return done,
+                }
+            }
+            failures += 1;
+            retry_wait(failures).await;
+            let decided = self.decide_again().await;
+            self.proof.now().refused = decided.is_err();
+            decided.map_err(refusal)?;
+        }
+    }
+
+    /// [`Authorized::transact`] of the one write that [`torngat_seam::Seam::put`] makes.
+    pub(crate) async fn put(
+        &self,
+        key: Key,
+        value: Vec<u8>,
+        precondition: Precondition,
+    ) -> Result<u64, StoreError> {
+        let write = Operation::Put {
+            key: key.clone(),
+            value,
+        };
+        self.write_one(key, precondition, write).await
+    }
+
+    /// The same for [`torngat_seam::Seam::delete`].
+    pub(crate) async fn delete(
+        &self,
+        key: Key,
+        precondition: Precondition,
+    ) -> Result<u64, StoreError> {
+        let write = Operation::Delete { key: key.clone() };
+        self.write_one(key, precondition, write).await
+    }
+
+    async fn write_one(
+        &self,
+        key: Key,
+        precondition: Precondition,
+        write: Operation,
+    ) -> Result<u64, StoreError> {
+        let condition = match precondition {
+            Precondition::None => None,
+            Precondition::Absent => Some(Condition::Absent { key }),
+            Precondition::Revision(revision) => Some(Condition::Revision { key, revision }),
+        };
+        let txn = Transaction::new(condition.into_iter().collect(), vec![write]);
+        self.transact(txn).await.map_err(one_failed)
+    }
+}
+
+/// A failure of a transaction with one condition of its own, as a plain compare-and-swap gives it.
+pub(crate) fn one_failed(e: StoreError) -> StoreError {
+    match e {
+        StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
+            current: failed.first().and_then(|f| f.current),
+        },
+        e => e,
+    }
+}
+
+/// Why a write was refused by the decision made again for it. It travels as a [`StoreError`], so
+/// that what writes with an [`Authorized`] is written as with the store's own handle, also in the
+/// crates that know no API ([`Kv`]).
+#[derive(Debug, thiserror::Error)]
+#[error("refused: decided again")]
+struct Refusal(ApiError);
+
+fn refusal(e: ApiError) -> StoreError {
+    StoreError::Io(std::io::Error::other(Refusal(e)))
+}
+
+/// The refusal that `e` carries, or the failure of the store that it is.
+pub(crate) fn refused(e: std::io::Error) -> Result<ApiError, std::io::Error> {
+    e.downcast::<Refusal>().map(|Refusal(e)| e)
+}
+
+/// `done`, with a refusal by a new decision told apart from what the store answered.
+pub(crate) fn answered(done: Result<u64, StoreError>) -> Result<Result<u64, StoreError>, ApiError> {
+    match done {
+        Err(StoreError::Io(e)) => match refused(e) {
+            Ok(refused) => Err(refused),
+            Err(e) => Ok(Err(StoreError::Io(e))),
+        },
+        done => Ok(done),
+    }
+}
+
+/// So that what other crates write for a request is proved too.
+impl Kv for Authorized {
+    async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
+        self.gate.state.seam.get(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> Result<Rows, StoreError> {
+        self.gate.state.seam.list(prefix, start_after, limit).await
+    }
+    async fn read_prefixes(&self, prefixes: &[Prefix]) -> Result<(Rows, Option<u64>), StoreError> {
+        self.gate.state.seam.read_prefixes(prefixes).await
+    }
+    async fn put(
+        &self,
+        key: Key,
+        value: Vec<u8>,
+        precondition: Precondition,
+    ) -> Result<u64, StoreError> {
+        Authorized::put(self, key, value, precondition).await
+    }
+    async fn delete(&self, key: Key, precondition: Precondition) -> Result<u64, StoreError> {
+        Authorized::delete(self, key, precondition).await
+    }
+    async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
+        Authorized::transact(self, txn).await
+    }
+    async fn confirm_leader(&self) -> Result<(), StoreError> {
+        self.gate.state.seam.confirm_leader().await
+    }
+}
+
+impl Leadership for Authorized {
+    fn id(&self) -> NodeId {
+        Leadership::id(&self.gate.state.seam)
+    }
+    fn known_leader(&self) -> Option<NodeId> {
+        Leadership::known_leader(&self.gate.state.seam)
+    }
+}
+
+#[cfg(feature = "test-util")]
+fn test_gate(st: &AppState) -> Gate {
+    Gate {
+        state: st.clone(),
+        table: Arc::default(),
+        evaluator: Arc::new(torngat_iam::Roles::default()),
+    }
+}
+
+#[cfg(test)]
+impl Authorized {
+    /// What the handler of a request of `principal` on the platform gets, nothing read for it: for
+    /// one whom the gate lets through nowhere yet.
+    pub(crate) fn of(st: &AppState, principal: Principal) -> Self {
+        let caller = Caller {
+            principal,
+            checked: None,
+        };
+        let same = caller.clone();
+        let again = Again::answering(move || Ok(same.clone()));
+        let asked = (
+            Permission::TenancyOrganizationsGet,
+            On::Node(Scope::Platform),
+        );
+        let decided = Decided {
+            caller,
+            nodes: Vec::new(),
+        };
+        Self::new(test_gate(st), again, asked, decided)
+    }
+}
+
+/// A request of the test's administrator key on `on`, let in now: for tests that call what is
+/// behind the gate.
+#[cfg(feature = "test-util")]
+pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiError> {
+    let gate = test_gate(st);
+    let key = Some(crate::testing::admin_key().1);
+    let again = Again::by(st.clone(), key, KeyCheck::Current);
+    let asked = (Permission::TenancyOrganizationsGet, On::Node(on.clone()));
+    // The stores of some tests of other crates hold no administrator key.
+    let keys = crate::admin_keys::admin_keys_key();
+    let keys = keys.map_err(|e| ApiError::Internal(e.to_string()))?;
+    let caller = match st.seam.get(&keys).await? {
+        Some(_) => again.check().await?,
+        None => Caller {
+            principal: crate::testing::principal(),
+            checked: None,
+        },
+    };
+    let decided = authorize(&gate, caller, || again.check(), asked.0, &asked.1).await?;
+    Ok(Authorized::new(gate, again, asked, decided))
+}
+
+#[cfg(test)]
+mod tests;

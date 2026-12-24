@@ -1,11 +1,12 @@
 //! Images of the platform (operator API). What they share with a project's: [`crate::images`].
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use torngat_api::Scope;
 use torngat_api::image::{Image, ImageSpec};
 use torngat_api::view::{Upload, UploadPart};
 
+use crate::auth::Authorized;
 use crate::crud::{Input, Params, Update};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse};
 use crate::images::{CreateImageQuery, create, delete, finish, get, list, put, received, update};
@@ -14,10 +15,11 @@ use crate::{ApiError, AppState};
 
 pub async fn create_platform_image(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
 ) -> Result<Json<Image>, ApiError> {
-    create(&st, None, q, b).await
+    create(&st, &by, q, b).await
 }
 
 pub async fn get_platform_image(
@@ -36,18 +38,20 @@ pub async fn list_platform_images(
 
 pub async fn update_platform_image(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(image): Path<String>,
     b: Body<Update<ImageSpec>>,
 ) -> Result<Json<Image>, ApiError> {
-    update(&st, Scope::Platform, &image, b).await
+    update(&st, &by, Scope::Platform, &image, b).await
 }
 
 pub async fn delete_platform_image(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(image): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    delete(&st, Scope::Platform, &image, q).await?;
+    delete(&st, &by, Scope::Platform, &image, q).await?;
     Ok(Json(serde_json::json!({})))
 }
 
@@ -70,7 +74,8 @@ pub async fn get_platform_upload(
 
 pub async fn finish_platform_upload(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(image): Path<String>,
 ) -> Result<Json<Image>, ApiError> {
-    finish(&st, Scope::Platform, &image).await
+    finish(&st, &by, Scope::Platform, &image).await
 }

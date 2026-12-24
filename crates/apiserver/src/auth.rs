@@ -35,8 +35,12 @@ use crate::admin_keys::admin_keys_key;
 use crate::handlers::{name, project_scope};
 use crate::load::{NodeRead, Stamp};
 use crate::routes::{self, Access, Place};
-use crate::tenancy::{Resolved, path, resolved};
+use crate::tenancy::path;
 use crate::{ApiError, AppState, Gate, Listener, body_time, places};
+
+pub(crate) mod proof;
+
+use proof::{Again, Proof};
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -365,7 +369,7 @@ pub async fn gate(
         None
     };
     // It was let in once: a refusal now is no guess at a key, and is not counted as one.
-    let again = || authenticate(state, presented, admitted.check, None);
+    let again = Again::by(state.clone(), presented, admitted.check);
     let (caller, unreadable) = match permit(&gate, admitted.route, caller, again, &mut req).await {
         Ok(permitted) => permitted,
         Err(e) => {
@@ -418,7 +422,7 @@ pub async fn gate(
 struct Caller {
     principal: Principal,
     /// What the check rested on, as it was read then: the write that the request makes must find
-    /// it so (#556 R3-5d). For an administrator's key the list of the keys; for a user (#557) it is
+    /// it so ([`proof`]). For an administrator's key the list of the keys; for a user (#557) it is
     /// to be the state key their provider's organization has. `None`: this member's own copy, with
     /// which nothing is served that writes.
     checked: Option<Stamp>,
@@ -531,7 +535,7 @@ async fn authenticate(
 }
 
 /// What a request asks a permission on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum On {
     Node(Scope),
     /// An operation, whose node its path does not say.
@@ -601,16 +605,13 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
 /// The gate's third step ([`gate`]): `caller`, once they have what `route` asks for `req`
 /// ([`authorize`]), and what the handler gets of it put on the request. `Some`: the answer that
 /// stands in for the handler's ([`Asked::Undecoded`]).
-async fn permit<F>(
+async fn permit(
     gate: &Gate,
     route: Option<&routes::Route>,
     caller: Caller,
-    again: impl Fn() -> F,
+    again: Again,
     req: &mut Request,
-) -> Result<(Caller, Option<Response>), ApiError>
-where
-    F: Future<Output = Result<Caller, ApiError>>,
-{
+) -> Result<(Caller, Option<Response>), ApiError> {
     // No token is a credential yet (#557), so a person is refused whatever the route asks, before
     // anything is read, and not told to try again. Who reads tokens has two places to change: this
     // one, and `Access::SignedIn` in [`needs_of`]. Taking this one out alone also lets a person
@@ -623,8 +624,10 @@ where
         Asked::Nothing => Ok((caller, None)),
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
         Asked::For(permission, on) => {
-            let authorized = authorize(gate, caller, again, permission, &on).await?;
-            let caller = authorized.caller.clone();
+            let check = || again.check();
+            let decided = authorize(gate, caller, check, permission, &on).await?;
+            let caller = decided.caller.clone();
+            let authorized = Authorized::new(gate.clone(), again, (permission, on), decided);
             req.extensions_mut().insert(authorized);
             Ok((caller, None))
         }
@@ -644,15 +647,15 @@ async fn authorize<F>(
     again: impl Fn() -> F,
     permission: Permission,
     on: &On,
-) -> Result<Authorized, ApiError>
+) -> Result<Decided, ApiError>
 where
     F: Future<Output = Result<Caller, ApiError>>,
 {
     let (state, evaluator) = (&gate.state, &gate.evaluator);
     for checks in 1..=CALLER_CHECKS {
         let decided = decide(state, evaluator, &caller, permission, on, false).await?;
-        if let Some(authorized) = decided {
-            return Ok(authorized);
+        if let Some(decided) = decided {
+            return Ok(decided);
         }
         if checks < CALLER_CHECKS {
             caller = again().await?;
@@ -672,7 +675,7 @@ async fn decide(
     permission: Permission,
     on: &On,
     later: bool,
-) -> Result<Option<Authorized>, ApiError> {
+) -> Result<Option<Decided>, ApiError> {
     let who = evaluator.who(&caller.principal);
     let denied = |roles| {
         state.places.denied(&caller.principal);
@@ -707,10 +710,9 @@ async fn decide(
     match evaluator.decide(&read.facts, &who, permission, scope) {
         Ok(Outcome::Allow { by }) => {
             tracing::debug!(caller = %caller.principal.name(), %permission, ?scope, ?by, "allowed");
-            Ok(Some(Authorized {
+            Ok(Some(Decided {
                 caller: caller.clone(),
                 nodes: read.nodes,
-                evaluator: evaluator.clone(),
             }))
         }
         Ok(Outcome::Deny { held_by }) => Err(denied(held_by)),
@@ -721,40 +723,34 @@ async fn decide(
     }
 }
 
-/// A request that was let in, for its handler: who makes it, and the organization and the project in
-/// its path as the decision saw them.
+/// What an allow rests on.
 #[derive(Debug, Clone)]
-pub struct Authorized {
+struct Decided {
     caller: Caller,
     /// From the root down; none for the administrator's key on the platform.
     nodes: Vec<NodeRead>,
-    evaluator: Arc<dyn Evaluator>,
+}
+
+/// A request that was let in, for its handler: who makes it, the organization and the project in its
+/// path as the decision saw them, and what its writes are made with ([`proof`]).
+#[derive(Debug, Clone)]
+pub struct Authorized {
+    caller: Caller,
+    /// As the first decision saw them: those that the request is about, whatever is decided later.
+    nodes: Vec<NodeRead>,
+    gate: Gate,
+    proof: Proof,
 }
 
 impl Authorized {
-    /// What the handler of a request of `principal` gets, no node read, the roles to decide.
-    #[cfg(test)]
-    pub(crate) fn of(principal: Principal) -> Self {
-        Self {
-            caller: Caller {
-                principal,
-                checked: None,
-            },
-            nodes: Vec::new(),
-            evaluator: Arc::new(torngat_iam::Roles::default()),
-        }
+    /// Who makes the request.
+    pub(crate) fn principal(&self) -> &Principal {
+        &self.caller.principal
     }
 
     fn node(&self) -> Result<&NodeRead, ApiError> {
         let node = self.nodes.last();
         node.ok_or_else(|| ApiError::Internal("no organization or project was read".into()))
-    }
-
-    /// The organization or project in the request's path, to write in it or on it: refused when
-    /// there is none and while it is being deleted.
-    pub(crate) fn within(&self) -> Result<Resolved, ApiError> {
-        let node = self.node()?;
-        resolved(&node.of, node.state.zip(node.stamp.revision))
     }
 
     /// The organization or project in the request's path, to list what is in it: `NOT_FOUND` when
@@ -765,31 +761,6 @@ impl Authorized {
         match node.state {
             Some(s) if !matches!(s.state, Life::Gone(_)) => Ok(&node.of),
             _ => Err(ApiError::NotFound(path(&node.of))),
-        }
-    }
-
-    /// Asks one more permission of the same caller, where only the body, or a record, says that the
-    /// request needs it. Decided from the store as it is now, and only together with the gate's
-    /// decision: when a node both read, or what the caller was checked against, has changed in
-    /// between, `503` to try again.
-    pub(crate) async fn also(
-        &self,
-        st: &AppState,
-        permission: Permission,
-        on: &Scope,
-    ) -> Result<(), ApiError> {
-        let on = On::Node(on.clone());
-        let decided = decide(st, &self.evaluator, &self.caller, permission, &on, true).await?;
-        let same = |second: &Self| {
-            let moved = |was: &NodeRead, now: &NodeRead| {
-                was.stamp.key == now.stamp.key && was.stamp != now.stamp
-            };
-            let mut were = self.nodes.iter();
-            !were.any(|was| second.nodes.iter().any(|now| moved(was, now)))
-        };
-        match decided {
-            Some(second) if same(&second) => Ok(()),
-            _ => Err(ApiError::PermissionUnchecked),
         }
     }
 }
@@ -2189,7 +2160,7 @@ mod tests {
                 principal,
                 checked: None,
             };
-            let again = || std::future::ready(Err(ApiError::KeyUnchecked));
+            let again = proof::Again::answering(|| Err(ApiError::KeyUnchecked));
             let mut req = request(Method::GET, path, Body::empty());
             let permitted = permit(&gate, route, caller, again, &mut req).await;
             permitted.map(|(_, answer)| answer)
@@ -2263,8 +2234,11 @@ mod tests {
                 principal: crate::testing::principal(),
                 checked,
             };
-            let read = Permission::TenancyOrganizationsGet;
-            authorize(&gate, caller, again, read, &On::Node(acme())).await
+            let (read, on) = (Permission::TenancyOrganizationsGet, On::Node(acme()));
+            let decided = authorize(&gate, caller, again, read, &on).await?;
+            let key = Some(crate::testing::admin_key().1);
+            let again = Again::by(e.state.clone(), key, KeyCheck::Current);
+            Ok(Authorized::new(gate, again, (read, on), decided))
         }
 
         /// What the check rests on changes each time: the caller is checked three times in all,
@@ -2390,7 +2364,7 @@ mod tests {
             };
             let ask = async |on: &Scope| {
                 let update = Permission::TenancyProjectsUpdate;
-                first.also(&e.state, update, on).await
+                first.also(update, on).await
             };
             assert!(ask(&web).await.is_ok());
             let key = crate::tenancy::state_key(&acme()).unwrap();

@@ -408,12 +408,13 @@ pub struct InstanceUpdate {
 
 pub async fn update_instance(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, instance)): Path<(String, String, String)>,
     b: Result<Json<InstanceUpdate>, JsonRejection>,
 ) -> Result<Show<InstanceView>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
-    update_then(&st, &scope, &n, body(b)?, async || {})
+    update_then(&st, &by, &scope, &n, body(b)?, async || {})
         .await
         .map(|i| Show(i.into()))
 }
@@ -422,12 +423,13 @@ pub async fn update_instance(
 /// read and before the write (a test's seam for what changes there).
 async fn update_then(
     st: &AppState,
+    by: &Authorized,
     scope: &Scope,
     n: &Name,
     upd: InstanceUpdate,
     mut between: impl AsyncFnMut(),
 ) -> Result<Instance, ApiError> {
-    let key = instance_key(scope, n)?;
+    let (key, by) = (instance_key(scope, n)?, by.changing()?);
     // Without an etag the update is read-modify-write: a status the controller writes in between
     // is read again and the update made on it, as `crud::Kind::update` does. A change of spec or
     // labels in between (another client's), or another instance made under the name, is refused.
@@ -470,8 +472,7 @@ async fn update_then(
         obj.metadata.etag = None;
         between().await;
         // Compare-and-swap on the revision we read: concurrent writers cannot be lost.
-        let put = st
-            .seam
+        let put = by
             .put(
                 key.clone(),
                 serde_json::to_vec(&obj)?,
@@ -509,13 +510,14 @@ pub struct DeleteQuery {
 /// delete cut short, or whose answer is lost, did all of it or nothing.
 pub async fn delete_instance(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, instance)): Path<(String, String, String)>,
     q: Result<Query<DeleteQuery>, QueryRejection>,
 ) -> Result<Show<Operation>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
     let sent = query(q)?.etag.map(Etag);
-    delete_then(&st, &scope, &n, sent, async || {})
+    delete_then(&st, &by, &scope, &n, sent, async || {})
         .await
         .map(Show)
 }
@@ -524,6 +526,7 @@ pub async fn delete_instance(
 /// reads and before the write (a test's seam for what changes there).
 async fn delete_then(
     st: &AppState,
+    by: &Authorized,
     scope: &Scope,
     n: &Name,
     sent: Option<Etag>,
@@ -588,7 +591,7 @@ async fn delete_then(
         };
         let written = match inst.status.node {
             // With what becomes of its boot disk (#602).
-            None => torngat_seam::remove_instance(&st.seam, &inst, rev, with).await,
+            None => torngat_seam::remove_instance(by, &inst, rev, with).await,
             Some(_) => {
                 let (mut conditions, mut writes) = with.await?;
                 inst.metadata.delete_time = Some(now);
@@ -605,7 +608,7 @@ async fn delete_then(
                     key: key.clone(),
                     value: serde_json::to_vec(&inst)?,
                 });
-                let written = st.seam.transact(Transaction::new(conditions, writes)).await;
+                let written = by.transact(Transaction::new(conditions, writes)).await;
                 written.map_err(|e| match e {
                     StoreError::ConditionFailed { .. } => {
                         ApiError::Aborted("the object changed; re-read it and retry".into())
@@ -618,7 +621,7 @@ async fn delete_then(
             Ok(_) => return Ok(op),
             // It, its boot volume or its create's operation changed meanwhile (placed, reported
             // on, completed, gone): read again.
-            Err(ApiError::Aborted(_)) if attempts > 0 => {
+            Err(ApiError::Aborted(_)) if attempts > 0 && !by.refused() => {
                 retry_wait(CAS_RETRIES - attempts).await;
             }
             Err(e) => return Err(e),
@@ -727,6 +730,7 @@ pub async fn get_version() -> Json<torngat_api::version::VersionInfo> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use crate::auth::proof::let_in;
     use serde_json::json;
     use torngat_store::Precondition;
 
@@ -795,7 +799,8 @@ mod tests {
             let rev = put(&ikey, instance(uid)).await;
             let sent = (changed != "made again").then(|| etag(st.cluster, rev));
             let mut tries = 0;
-            let r = delete_then(&st, &scope, &vm, sent, async || {
+            let by = let_in(&st, &scope).await.unwrap();
+            let r = delete_then(&st, &by, &scope, &vm, sent, async || {
                 tries += 1;
                 match changed {
                     _ if tries > 1 => {}
@@ -849,7 +854,8 @@ mod tests {
             let labels = json!({"labels": {"env": "dev"}});
             let upd = serde_json::from_value(labels).unwrap();
             let mut tries = 0;
-            let r = update_then(&st, &scope, &vm, upd, async || {
+            let by = let_in(&st, &scope).await.unwrap();
+            let r = update_then(&st, &by, &scope, &vm, upd, async || {
                 tries += 1;
                 if tries == 1 {
                     put(instance(now)).await;

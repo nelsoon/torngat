@@ -42,7 +42,7 @@ pub struct CreateImageQuery {
 
 pub(crate) async fn create(
     st: &AppState,
-    project: Option<&Authorized>,
+    by: &Authorized,
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
 ) -> Result<Json<Image>, ApiError> {
@@ -51,8 +51,7 @@ pub(crate) async fn create(
     input.spec.validate()?;
     image_volume(&n)?;
     staging_volume(&n)?;
-    let within = project.map(Authorized::within).transpose()?;
-    IMAGES.create(st, within, n, Uuid::now_v7(), input).await
+    IMAGES.create(st, by, n, Uuid::now_v7(), input).await
 }
 
 pub(crate) async fn get(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>, ApiError> {
@@ -69,17 +68,19 @@ pub(crate) async fn list(
 
 pub(crate) async fn update(
     st: &AppState,
+    by: &Authorized,
     scope: Scope,
     image: &str,
     b: Body<Update<ImageSpec>>,
 ) -> Result<Json<Image>, ApiError> {
     let n = name("image", image)?;
     let check = async |old: Image, new: ImageSpec| Ok(old.spec.validate_update(&new)?);
-    IMAGES.update(st, &scope, &n, body(b)?, check).await
+    IMAGES.update(st, by, &scope, &n, body(b)?, check).await
 }
 
 pub(crate) async fn delete(
     st: &AppState,
+    by: &Authorized,
     scope: Scope,
     image: &str,
     q: Params<DeleteQuery>,
@@ -104,11 +105,11 @@ pub(crate) async fn delete(
     // The controller makes volumes only once it gave the image a node; giving it one changes the
     // revision, so the delete fails.
     if i.status.node.is_none() {
-        return IMAGES.delete(st, &scope, &n, rev).await;
+        return IMAGES.delete(by, &scope, &n, rev).await;
     }
     // Its volumes first.
     i.status.phase = ImagePhase::Deleting;
-    IMAGES.delete_later(st, &scope, &n, rev, i).await
+    IMAGES.delete_later(by, &scope, &n, rev, i).await
 }
 
 pub async fn create_image(
@@ -117,7 +118,7 @@ pub async fn create_image(
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
 ) -> Result<Show<ImageView>, ApiError> {
-    create(&st, Some(&authorized), q, b).await.map(Into::into)
+    create(&st, &authorized, q, b).await.map(Into::into)
 }
 
 pub async fn get_image(
@@ -138,19 +139,21 @@ pub async fn list_images(
 
 pub async fn update_image(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, image)): Path<(String, String, String)>,
     b: Body<Update<ImageSpec>>,
 ) -> Result<Show<ImageView>, ApiError> {
-    let changed = update(&st, project_scope(&org, &project)?, &image, b).await;
+    let changed = update(&st, &by, project_scope(&org, &project)?, &image, b).await;
     changed.map(Into::into)
 }
 
 pub async fn delete_image(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, image)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
 ) -> Result<Show<Empty>, ApiError> {
-    delete(&st, project_scope(&org, &project)?, &image, q).await?;
+    delete(&st, &by, project_scope(&org, &project)?, &image, q).await?;
     Ok(Show(Empty {}))
 }
 
@@ -247,10 +250,11 @@ pub(crate) async fn received(st: &AppState, scope: Scope, image: &str) -> Result
 
 pub(crate) async fn finish(
     st: &AppState,
+    by: &Authorized,
     scope: Scope,
     image: &str,
 ) -> Result<Json<Image>, ApiError> {
-    let uploads = store_of(st)?;
+    let (uploads, by) = (store_of(st)?, by.changing()?);
     let (i, _) = uploading(st, &scope, image).await?;
     let settings = image_settings(st).await?;
     let len = uploads
@@ -277,8 +281,7 @@ pub(crate) async fn finish(
         img.status.download_bytes = Some(len);
         img.status.message = None;
         img.metadata.etag = None;
-        match st
-            .seam
+        match by
             .put(
                 IMAGES.key(&scope, &n)?,
                 serde_json::to_vec(&img)?,
@@ -318,8 +321,9 @@ pub async fn get_upload(
 
 pub async fn finish_upload(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, image)): Path<(String, String, String)>,
 ) -> Result<Show<ImageView>, ApiError> {
-    let finished = finish(&st, project_scope(&org, &project)?, &image).await;
+    let finished = finish(&st, &by, project_scope(&org, &project)?, &image).await;
     finished.map(Into::into)
 }

@@ -1159,3 +1159,5 @@ fn no_decision_is_kept_between_requests() {
         assert!(odd.is_empty(), "{odd:?}");
     }
 }
+
+mod proof;

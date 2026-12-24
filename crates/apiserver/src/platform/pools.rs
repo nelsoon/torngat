@@ -1,12 +1,13 @@
 //! Storage pools (operator API).
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::Scope;
 use torngat_api::storage::{StoragePool, StoragePoolSpec, StoragePoolStatus, Volume, VolumeType};
 use uuid::Uuid;
 
+use crate::auth::Authorized;
 use crate::crud::{Input, Kind, Params, Update, any};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, decode, name, query};
 use crate::storage::{TYPES, VOLUMES};
@@ -26,6 +27,7 @@ pub struct CreatePoolQuery {
 
 pub async fn create_pool(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     q: Params<CreatePoolQuery>,
     b: Body<Input<StoragePoolSpec>>,
 ) -> Result<Json<StoragePool>, ApiError> {
@@ -46,7 +48,7 @@ pub async fn create_pool(
     };
     let object = (Scope::Platform, n, Uuid::now_v7());
     POOLS
-        .create_on_node(&st, object, input, &node, status)
+        .create_on_node(&st, &by, object, input, &node, status)
         .await
 }
 
@@ -72,6 +74,7 @@ pub async fn list_pools(
 
 pub async fn update_pool(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(pool): Path<String>,
     b: Body<Update<StoragePoolSpec>>,
 ) -> Result<Json<StoragePool>, ApiError> {
@@ -86,12 +89,13 @@ pub async fn update_pool(
         }
     };
     POOLS
-        .update(&st, &Scope::Platform, &n, body(b)?, check)
+        .update(&st, &by, &Scope::Platform, &n, body(b)?, check)
         .await
 }
 
 pub async fn delete_pool(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(pool): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -122,7 +126,7 @@ pub async fn delete_pool(
     // The controller removes it, once its node removed its mark and nothing uses it: a type may
     // have been given it meanwhile.
     POOLS
-        .delete_later(&st, &Scope::Platform, &n, rev, p)
+        .delete_later(&by, &Scope::Platform, &n, rev, p)
         .await?;
     Ok(Json(serde_json::json!({})))
 }
