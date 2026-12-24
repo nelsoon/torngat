@@ -2418,14 +2418,15 @@ fn wait_applied_is_called_only_where_allowed() {
 /// that its owner's record is as read), and the API's organizations and projects
 /// (`crates/apiserver/src/tenancy.rs` and `crates/apiserver/src/platform/organizations.rs`, #555: a
 /// record made with its state key, on the condition that neither is there, and a write in one on
-/// the condition that its state key is as read), and `Volume.Key`
+/// the condition that its state key is as read), the platform's own
+/// (`crates/apiserver/src/tenancy/platform.rs`, #553, made in the same way), and `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a volume's, on the
 /// condition that the project's state key is as read), and the freeze's tests
 /// (`crates/controller/tests/freeze.rs`, #552: an instance placed in the change that freezes it). A
 /// change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 27] = [
+    const ALLOWED: [&str; 28] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2450,6 +2451,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/seam/src/remove_instance.rs",
         "crates/controller/src/disks.rs",
         "crates/apiserver/src/tenancy.rs",
+        "crates/apiserver/src/tenancy/platform.rs",
         "crates/apiserver/src/platform/organizations.rs",
         "crates/controller/src/volume_keys.rs",
         "crates/controller/tests/freeze.rs",
@@ -2502,7 +2504,8 @@ fn transact_is_called_only_where_allowed() {
 /// instances and images (`crates/controller/src/disks.rs`, #145, likewise, for
 /// `crates/controller/src/images.rs` too), the API's organizations and projects
 /// (`crates/apiserver/src/tenancy.rs` and
-/// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), `Volume.Key`
+/// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), the platform's own
+/// (`crates/apiserver/src/tenancy/platform.rs`, #553, likewise), `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555, likewise) and the freeze's tests
 /// (`crates/controller/tests/freeze.rs`, #552). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
@@ -2533,6 +2536,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/remove_instance.rs"
             || f == "crates/controller/src/disks.rs"
             || f == "crates/apiserver/src/tenancy.rs"
+            || f == "crates/apiserver/src/tenancy/platform.rs"
             || f == "crates/apiserver/src/platform/organizations.rs"
             || f == "crates/controller/src/volume_keys.rs"
             || f == "crates/controller/tests/freeze.rs"
