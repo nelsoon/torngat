@@ -1072,53 +1072,63 @@ async fn keeps_the_stop_and_the_sign_out(e: &Env, provider: &str, record: &str) 
 }
 
 /// A change without an etag that another one comes before is made on what is stored then, or
-/// refused: a sign-out moved further meanwhile is not taken back, and a stop keeps it.
+/// refused: a sign-out moved further meanwhile is not taken back, and a stop keeps it. The platform's
+/// provider is under the same rules.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_is_judged_on_the_provider_as_it_is_written() {
     let e = Env::with_corp().await;
+    let (code, _, made) = e.try_create_ops("ops", "https://idp.example").await;
+    assert_eq!(code, 200, "{made}");
+    for (uri, record) in [(CORP, RECORD), (OPS, OPS_RECORD)] {
+        is_judged_as_it_is_written(&e, uri, record).await;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+async fn is_judged_as_it_is_written(e: &Env, provider: &str, record: &str) {
     let time = |h: u32| json!(format!("2026-12-22T{h:02}:00:00Z"));
-    let stop = format!("{CORP}:disable");
+    let stop = format!("{provider}:disable");
     let spec = |spec: Value| json!({ "spec": spec });
     for (disabled, method, uri, sent, code) in [
         (
             true,
             "PATCH",
-            CORP,
+            provider,
             spec(json!({"tokens_not_before": time(10)})),
             400,
         ),
         (
             true,
             "PATCH",
-            CORP,
+            provider,
             spec(json!({"max_token_age_seconds": 600})),
             400,
         ),
-        (true, "PATCH", CORP, json!({"labels": {"a": "b"}}), 200),
+        (true, "PATCH", provider, json!({"labels": {"a": "b"}}), 200),
         (false, "POST", &stop, json!({}), 200),
     ] {
-        e.edit(RECORD, |v| {
+        e.edit(record, |v| {
             v["spec"]["disabled"] = json!(disabled);
             v["spec"]["tokens_not_before"] = time(9);
         })
         .await;
-        let (read, go) = e.store.pause_after_next_get(iam(RECORD));
+        let (read, go) = e.store.pause_after_next_get(iam(record));
         let change = e.call(method, uri, Some(sent.clone()));
         let (answer, ()) = tokio::join!(change, async {
             let bound = std::time::Duration::from_secs(20);
             let read = tokio::time::timeout(bound, read).await;
             read.expect("nothing was read").unwrap();
-            e.edit(RECORD, |v| v["spec"]["tokens_not_before"] = time(12))
+            e.edit(record, |v| v["spec"]["tokens_not_before"] = time(12))
                 .await;
             go.send(()).unwrap();
         });
         assert_eq!(answer.0, code, "{sent}: {}", answer.2);
-        let now = e.ok("GET", CORP, None).await["spec"].take();
+        let now = e.ok("GET", provider, None).await["spec"].take();
         assert_eq!(now["tokens_not_before"], time(12), "{sent}");
         assert_eq!(now["disabled"], json!(true), "{sent}");
         e.a_minute_later().await;
+        e.a_minute_later_for_ops().await;
     }
-    e.store.shutdown().await.unwrap();
 }
 
 /// The providers a page at a time.

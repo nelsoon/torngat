@@ -186,12 +186,16 @@ async fn a_patch_with_an_unknown_or_server_set_field_is_refused() {
     e.store.shutdown().await.unwrap();
 }
 
-/// E15: a patch that changes nothing is answered with the object, and nothing is written.
+/// E15: a patch that changes nothing is answered with the object, and nothing is written, the
+/// platform's state key included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_that_changes_nothing_writes_nothing() {
     let e = env().await;
+    let state = Key::new("iam", ["platform", "state"]).unwrap();
+    let state = async || e.store.get(&state).await.unwrap().unwrap().revision;
     for uri in [VM, DATA, CORP, OPS, N1, "/v1/orgs/acme"] {
         let before = e.get(uri).await;
+        let platform = state().await;
         for body in [
             json!({}),
             json!({"spec": {}, "labels": {}}),
@@ -200,6 +204,7 @@ async fn a_patch_that_changes_nothing_writes_nothing() {
         ] {
             let after = ok(e.patch(uri, body).await);
             assert_eq!(after["metadata"], before["metadata"], "{uri}");
+            assert_eq!(state().await, platform, "{uri}");
         }
     }
     e.store.shutdown().await.unwrap();
