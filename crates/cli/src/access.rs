@@ -36,6 +36,19 @@ impl On {
         }
         Ok(format!("/v1/orgs/{org}"))
     }
+
+    /// [`On::path`], for what empties the place: refused when it is not on the command line. The
+    /// project of the environment may be another than the one that is meant.
+    pub(crate) fn typed_path(&self, cli: &Cli) -> Result<String, String> {
+        if self.org.is_none() && !cli.project_typed {
+            return Err(
+                "give --org ORG or --project ORG/PROJECT on the command line (TORNGAT_PROJECT is \
+                 not enough for this): nothing was done"
+                    .into(),
+            );
+        }
+        self.path(cli)
+    }
 }
 
 /// `user:PROVIDER/ID` or `group:PROVIDER/ID`. The identifier is all that follows the first `/`: it

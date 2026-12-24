@@ -84,7 +84,8 @@ pub(crate) struct Which {
     /// The key's UID, as `torngat tag list` shows it for a key that is gone or cannot be read
     #[arg(long, value_name = "UID", value_parser = parse_uuid)]
     key_uid: Option<String>,
-    /// All the tags attached there, also when they cannot be read. With an administrator's key only
+    /// All the tags attached there, also when they cannot be read. With --org the organization's own,
+    /// not those of its projects. With an administrator's key only
     #[arg(long)]
     all: bool,
 }
@@ -172,7 +173,12 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &TagCmd) -> Result<(), Strin
             c.request("POST", &path, Some(body.into_bytes())).await?
         }
         TagCmd::Detach { which, confirm, on } => {
-            let path = detach_path(which, &on.path(cli)?, confirm.as_ref())?;
+            let on = if which.all {
+                on.typed_path(cli)?
+            } else {
+                on.path(cli)?
+            };
+            let path = detach_path(which, &on, confirm.as_ref())?;
             c.request("DELETE", &path, None).await?
         }
     };
@@ -196,6 +202,12 @@ fn detach_path(which: &Which, on: &str, confirmed: Option<&Name>) -> Result<Stri
     };
     let name = on.rsplit('/').next().unwrap_or_default();
     let name = Name::new(name).map_err(|e| e.to_string())?;
+    if confirmed.is_none() {
+        eprintln!(
+            "this takes off all the tags of {}",
+            on.trim_start_matches("/v1/")
+        );
+    }
     confirm((what, &name), confirmed)?;
     Ok(format!("{on}/tagBindings?all=true"))
 }

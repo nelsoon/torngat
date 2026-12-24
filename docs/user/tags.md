@@ -3,9 +3,12 @@
 A **tag** says something about your organization or one of its projects: a **key** and one of the **values** that the key
 has, as `env` and `prod`. **Nothing depends on a tag yet**: they are there for rules about who may do what.
 
+**Nobody can sign in yet.** Every request is made with a key the platform lets in, and such a key can do everything. What
+this page says of roles counts from the day people can sign in: see [who may do what](access.md).
+
 A tag is not a label. Whoever can change an object can change its labels; tags are only for an `admin` of the
-organization. Everyone with a role on the organization can read its keys and tags, and whoever has a role on a project
-can read the tags that count there: put nothing secret in a name or a description.
+organization. Every predefined role on the organization can read its keys and tags, and every predefined role on a project
+the tags that count there: put nothing secret in a name or a description.
 
 ## Keys and values
 
@@ -21,6 +24,9 @@ torngat tag key delete acme/env
 - Names and descriptions do not change. A key or a value that is deleted and made again is a new one.
 - **A key or a value that is attached cannot be deleted**: take it off first. The answer names the first ten places, if you
   may read the tags.
+- `tag key list` can say that a key **cannot be read**. It cannot be deleted either while something has its tag, or may have
+  it: `list` the tags of the places the answer names, take off those that show an identifier in place of a key (below), then
+  delete the key.
 
 ## Attach, list and take off
 
@@ -33,7 +39,7 @@ torngat tag detach env --project acme/web
 
 - `--org` is the organization itself, `--project` one project.
 - **A project has its organization's tags too.** When both have the same key, the project's own value counts. `list` shows
-  what counts, with where each is attached.
+  what counts, with where each is attached (`ON`). An inherited tag is taken off there: with `--org`, not on the project.
 - A key has one value in one place: `attach` replaces the one that was there.
 - An organization or a project can have 16 tags of its own.
 - Who is `admin` of a project only can read its tags, not change them: ask an `admin` of the organization.

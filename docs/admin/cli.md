@@ -593,9 +593,12 @@ torngat tag detach --all --project acme/web
 - A key is written `ORG/KEY`, a tag `KEY=VALUE`. `--org` and `--project` are as for roles, above.
 - `list` shows what counts there, the organization's tags on a project too, and where each is attached. In place of a key
   that is gone or cannot be read it shows its UID: take that tag off with `detach --key-uid UID`.
-- `detach --all` takes all the tags of the organization or the project off, also when they cannot be read. It needs an
-  administrator's key, and asks for the name of the organization or the project; `--confirm` gives it without a terminal.
-  Attach them again after.
+- A key that cannot be read is not deleted while something has its tag, or may have it. In this order: `tag list` in the
+  places that the refusal names, `tag detach --key-uid UID` there, `tag key delete`.
+- `detach --all` takes all the tags of the organization or the project off, also when they cannot be read. With `--org` it
+  takes the organization's own, not those of its projects. It needs an administrator's key, and asks for the name of the
+  organization or the project; `--confirm` gives it without a terminal. Give `--org` or `--project` on the command line: the
+  project of `TORNGAT_PROJECT` is not taken for it. Attach the tags again after.
 
 See [tags](../user/tags.md).
 

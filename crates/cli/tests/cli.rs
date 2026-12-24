@@ -988,8 +988,34 @@ async fn tags_are_defined_attached_and_taken_off() {
     assert!(listed.contains("env   cannot be read"), "{listed}");
     e.store.put(at, stored, Precondition::None).await.unwrap();
 
+    // The project of the variable alone is not one to empty, whatever is confirmed.
+    ok("tag attach env=dev --project acme/web").await;
+    let of_variable = async |args: &str| {
+        let args: Vec<_> = args.split(' ').collect();
+        let ca = e.dir.path().join(CA);
+        let mut cmd = command(e.dir.path(), &args, "key", &e.api, Some(&ca));
+        cmd.env("TORNGAT_PROJECT", "acme/web");
+        output(cmd).await
+    };
+    let o = of_variable("tag detach --all --confirm web").await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("--project ORG/PROJECT"), "{}", o.stderr);
+    let here = "orgs/acme/projects/web";
+    let listed = of_variable("tag list").await.stdout;
+    assert!(listed.contains(here), "{listed}");
+    let of_project = "tag detach --all --project acme/web";
+    refused(of_project, 1, &format!("all the tags of {here}")).await;
+    ok(&format!("{of_project} --confirm web")).await;
+    assert!(
+        !ok("tag list --project acme/web")
+            .await
+            .stdout
+            .contains(here)
+    );
+
     let all = "tag detach --all --org acme";
     refused(all, 1, "nothing was done").await;
+    refused(all, 1, "all the tags of orgs/acme\n").await;
     refused(&format!("{all} --confirm web"), 1, "nothing was done").await;
     assert!(ok("tag list --org acme").await.stdout.contains("prod"));
     ok(&format!("{all} --confirm acme")).await;
