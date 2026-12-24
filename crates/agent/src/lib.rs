@@ -1335,20 +1335,24 @@ impl Run {
 }
 
 /// Whether the instances need a pass though nothing changed, by one look at what runs: the process
-/// of one of `runs` ended since the last pass (#701), or what runs cannot be listed, which the pass
-/// tells of once it lasts.
+/// of one of `runs` ended since the last pass (#701), or what runs could not be listed for so long
+/// that the pass tells of it.
 async fn one_ended(runtime: &impl Runtime, runs: &Runs) -> bool {
     if runs.is_empty() {
         return false;
     }
     let up = runtime.running().await;
-    runtime.unlisted_for().is_some() || runs.keys().any(|u| !up.contains(u))
+    match runtime.unlisted_for() {
+        Some(since) => since >= crate::runtime::UNLISTED_LONG,
+        None => runs.keys().any(|u| !up.contains(u)),
+    }
 }
 
-/// What is said of `inst` while the node cannot tell what runs ([`Runtime::unlisted_for`]): nothing
-/// at first; after [`runtime::UNLISTED_LONG`] the phase and the generation last known, told by the
-/// caller with [`runtime::UNLISTED`]. They are what the node said last (`last`), else what the
-/// instance's record holds: never the present generation, which would confirm a delete.
+/// What is said of `inst`, which is to run, while the node cannot tell what runs
+/// ([`Runtime::unlisted_for`]): nothing at first; after [`runtime::UNLISTED_LONG`] the phase and the
+/// generation last known, told by the caller with [`runtime::UNLISTED`]. They are what the node said
+/// last (`last`), else what the instance's record holds. Nothing if that is `stopped`: only a stop
+/// that succeeded says so.
 fn last_known<'a>(
     inst: &Instance,
     last: Option<&'a (String, u64, String)>,
@@ -1358,12 +1362,12 @@ fn last_known<'a>(
         return None;
     }
     if let Some((phase, generation, _)) = last {
-        return Some((phase, *generation));
+        return (phase != "stopped").then_some((phase, *generation));
     }
     let phase = match inst.status.phase {
+        InstancePhase::Stopped => return None,
         InstancePhase::Running => "running",
         InstancePhase::Stopping => "stopping",
-        InstancePhase::Stopped => "stopped",
         InstancePhase::Failed => "failed",
         // Not reported yet: it waits to be started.
         InstancePhase::Pending
@@ -3272,8 +3276,8 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
     }
 }
 
-/// Stops instance `uid`; a failure is logged, unless what runs cannot be listed (the runtime logs
-/// that).
+/// Stops instance `uid`; a failure is logged, unless what runs cannot be listed: that is logged
+/// already, and the failure is reported.
 async fn stop<R: Runtime>(runtime: &R, uid: Uuid) -> Result<(), String> {
     let result = runtime.stop(uid).await;
     if let Err(e) = &result
@@ -3342,8 +3346,7 @@ async fn stop_frozen<R: Runtime>(
 /// the next hold: one that ends again and again costs no report each time.
 ///
 /// While the runtime cannot list what runs ([`Runtime::unlisted_for`]), any instance may run: none
-/// is started, and that is not told as a state of theirs ([`last_known`]). Stops are still tried,
-/// and told when they succeed.
+/// is started, and that is not told as a state of one that is to run ([`last_known`]).
 ///
 /// A report is sent only as `holdback` allows ([`budget`]); one the controller refuses for its
 /// write budget is sent again, at its latest state, by a later pass. Starts and stops never wait
@@ -3455,7 +3458,7 @@ pub async fn reconcile<'s, R: Runtime>(
             true => None,
             false => runs.remove(&uid),
         };
-        let (mut phase, mut message) = match power(inst, frozen) {
+        let (phase, message) = match power(inst, frozen) {
             // Disks added or grown while it runs.
             PowerState::Running if running.contains(&uid) => {
                 let d = disks(inst);
@@ -3476,12 +3479,18 @@ pub async fn reconcile<'s, R: Runtime>(
                     }
                 }
             }
-            // It may run: not started a second time, and said below.
-            PowerState::Running if unlisted.is_some() => ("starting", String::new()),
             // Not started while the node's `compute` is being removed; given back, the roles'
             // change makes a new pass.
             PowerState::Running if held() => {
                 ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
+            }
+            // It may run: it is not started a second time, nor said not to run.
+            PowerState::Running if let Some(since) = unlisted => {
+                let Some(known) = last_known(inst, reported.get(&uid), since) else {
+                    continue;
+                };
+                gen_ = known.1;
+                (known.0, crate::runtime::UNLISTED.to_owned())
             }
             // The view that follows has it.
             PowerState::Running if stands == holds::Standing::Superseded => {
@@ -3560,16 +3569,6 @@ pub async fn reconcile<'s, R: Runtime>(
                 }
             }
         };
-        // Only a stop that succeeded says something of an instance then.
-        if let Some(since) = unlisted
-            && phase != "stopped"
-        {
-            let Some(known) = last_known(inst, reported.get(&uid), since) else {
-                continue;
-            };
-            (phase, gen_) = known;
-            message = crate::runtime::UNLISTED.to_owned();
-        }
         let message = sanitize(&message);
         let now = (phase.to_owned(), gen_, message);
         if reported.get(&uid) == Some(&now) {
