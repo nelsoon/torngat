@@ -419,10 +419,6 @@ fn creates() -> Vec<(String, Value)> {
             "/v1/platform/adminKeys",
             json!({"name": "new", "fingerprint": key}),
         ),
-        (
-            "/v1/orgs/acme/roles?role_id=billing",
-            json!({"title": "Billing", "description": "", "permissions": ["compute.instances.list"]}),
-        ),
     ];
     let with_a_spec = kinds().into_iter().filter_map(|k| {
         let (collection, id) = k.create?;
@@ -430,12 +426,21 @@ fn creates() -> Vec<(String, Value)> {
         Some((uri, json!({"spec": k.spec, "labels": {"a": "1"}})))
     });
     let ann = json!({"kind": "user", "provider": "corp", "id": "ann"});
-    let binding = json!({"spec": {"role": "viewer", "principal": ann}});
-    let on = ["/v1/orgs/acme", PROJECT];
-    let bindings = on.map(|on| (format!("{on}/roleBindings"), binding.clone()));
+    let own = json!({"spec": {"role": "billing", "role_owner": "organization", "principal": ann}});
+    let role = json!({
+        "title": "Billing", "description": "", "permissions": ["compute.instances.list"],
+    });
+    let access = [
+        ("/v1/orgs/acme/roles?role_id=billing".into(), role),
+        (
+            "/v1/orgs/acme/roleBindings".into(),
+            json!({"spec": {"role": "viewer", "principal": ann}}),
+        ),
+        (format!("{PROJECT}/roleBindings"), own),
+    ];
     let without_a_spec = without_a_spec.map(|(uri, body)| (uri.to_owned(), body));
     let others = without_a_spec.into_iter().chain(with_a_spec);
-    others.chain(bindings).collect()
+    others.chain(access).collect()
 }
 
 /// A route that makes an object asks for a permission to create: each is in [`creates`].
