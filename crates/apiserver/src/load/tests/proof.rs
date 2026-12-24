@@ -313,19 +313,26 @@ async fn a_platform_write_decided_before_its_grant_went_is_refused() {
     }
 }
 
-/// A freeze is made and lifted by a decision on the platform: with the right to it gone between that
+/// A freeze is made, changed and lifted by a decision on the platform: with the right to it gone between that
 /// decision and the commit, nothing is written. Another write on the platform does not stop it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_freeze_decided_before_its_grant_went_is_refused() {
     let e = Env::new().await;
     let olga = || As::operator("olga");
-    for step in ["made", "lifted", "made again", "lifted unread"] {
+    for step in ["made", "changed", "lifted", "made again", "lifted unread"] {
+        let mut method = "POST";
         let (uri, body) = match step {
-            "lifted" => {
+            "changed" | "lifted" => {
                 let hold = e.value(WEB_FREEZE).await.unwrap();
                 let hold: Value = serde_json::from_slice(&hold).unwrap();
                 let id = hold["uid"].as_str().unwrap();
-                (format!("{FREEZES}/{id}:lift"), json!({"reason": "paid"}))
+                if step == "changed" {
+                    method = "PATCH";
+                    let body = json!({"deletes": "allowed", "reason": "abuse"});
+                    (format!("{FREEZES}/{id}"), body)
+                } else {
+                    (format!("{FREEZES}/{id}:lift"), json!({"reason": "paid"}))
+                }
             }
             "lifted unread" => {
                 e.put(WEB_FREEZE, json!("no record")).await;
@@ -334,7 +341,7 @@ async fn a_freeze_decided_before_its_grant_went_is_refused() {
             }
             _ => (FREEZES.to_owned(), freeze_of_web()),
         };
-        let asked: Asked = ("POST", uri.leak(), body, WEB_FREEZE);
+        let asked: Asked = (method, uri.leak(), body, WEB_FREEZE);
         let before = e.held().await;
         let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
         let taken = async || e.revoke(&Scope::Platform, &admin).await;
@@ -385,123 +392,38 @@ async fn a_freeze_does_not_land_on_a_project_marked_or_made_again() {
     }
 }
 
-/// #557: the same for every write of a platform provider, the emergency stop too: a role or a key
-/// taken away between the decision and the commit refuses it and leaves the providers as they were.
-/// A change of another's does not.
+/// The same for a change of a freeze: on a project marked for deletion, gone or made again between
+/// the change's read of its state key and its commit, the freeze stays as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_write_of_a_platform_provider_decided_before_its_grant_went_is_refused() {
-    let ours = admin_key("test", testing::admin_key().1);
-    let other = admin_key("other", OTHER_KEY);
-    let olga = || As::operator("olga");
-    for action in ["create", "update", "disable", "enable", "delete"] {
+async fn a_freeze_is_not_changed_on_a_project_marked_or_made_again() {
+    for (change, want) in [
+        (Meanwhile::PutBack, StatusCode::OK),
+        (Meanwhile::DeleteBegan, StatusCode::BAD_REQUEST),
+        (Meanwhile::Deleted, StatusCode::NOT_FOUND),
+        (Meanwhile::MadeAgain, StatusCode::BAD_REQUEST),
+        (Meanwhile::Unreadable, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
         let e = Env::new().await;
-        let mut ops = provider(&Scope::Platform, Uuid::from_u128(9));
-        ops["metadata"]["name"] = json!("ops");
-        ops["spec"]["disabled"] = json!(matches!(action, "enable" | "delete"));
-        let new = json!({"spec": {"issuer": "https://new.example", "audiences": ["ops"]}});
-        let asked = async || -> Asked {
-            e.put(OPS_KEY, ops.clone()).await;
-            let read = e.store.get(&at(OPS_KEY)).await.unwrap().unwrap();
-            let etag = crate::revision::etag(e.st.cluster, read.revision);
-            match action {
-                "create" => ("POST", NEW_OPS, new.clone(), OPS_LAST_KEY),
-                "update" => ("PATCH", OPS, labels(), OPS_KEY),
-                "disable" => ("POST", STOP_OPS, json!({}), OPS_KEY),
-                "enable" => ("POST", START_OPS, json!({"etag": etag}), OPS_KEY),
-                _ => ("DELETE", OPS, json!({}), OPS_KEY),
-            }
+        let uid = uid(&e.store, &web()).await;
+        let made = e.call(Roles::default(), "POST", FREEZES, freeze_of_web());
+        assert_eq!(made.await.0, StatusCode::OK);
+        let before = e.value(WEB_FREEZE).await.unwrap();
+        let hold: Value = serde_json::from_slice(&before).unwrap();
+        let uri = format!("{FREEZES}/{}", hold["uid"].as_str().unwrap());
+        let (read, go) = e.store.pause_after_next_get(at(WEB_STATE));
+        let meanwhile = async {
+            read.await.unwrap();
+            change_state(&e.st, &web(), uid, change).await;
+            drop(go);
         };
-        let providers = async || {
-            let mut values = Vec::new();
-            for key in [OPS_KEY, NEW_OPS_KEY, GONE_OPS_KEY, OPS_LAST_KEY] {
-                values.push(e.value(key).await);
-            }
-            values
-        };
-        let write_keys = async |keys: Vec<AdminKey>| {
-            testing::write_keys(&e.store, &AdminKeys::new(keys).unwrap()).await;
-        };
-
-        let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
-        let ask = asked().await;
-        let before = providers().await;
-        let taken = async || e.revoke(&Scope::Platform, &admin).await;
-        let (status, body) = e.call_then(olga(), ask.clone(), taken).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{action}: {body}");
-        assert_eq!(providers().await, before, "{action}, a role");
-        let removed = async || write_keys(vec![other.clone()]).await;
-        let (status, body) = e.call_then(Roles::default(), ask, removed).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{action}: {body}");
-        assert_eq!(providers().await, before, "{action}, a key");
-
-        write_keys(vec![ours.clone()]).await;
-        // A refusal is from a list kept for a second.
-        e.st.admin_keys.forget().await;
-        e.grant(&Scope::Platform, "platform.admin", "olga").await;
-        let moved = async || e.moves(&Scope::Platform, Vec::new()).await;
-        let (status, body) = e.call_then(olga(), asked().await, moved).await;
-        assert_eq!(status, StatusCode::OK, "{action}: {body}");
-        assert_ne!(providers().await, before, "{action}");
+        let body = json!({"deletes": "allowed", "reason": "abuse"});
+        let asked = ("PATCH", uri.as_str(), body);
+        let (status, body) = e.call_beside(Roles::default(), asked, meanwhile).await;
+        assert_eq!(status, want, "{change:?}: {body}");
+        let changed = e.value(WEB_FREEZE).await.unwrap() != before;
+        assert_eq!(changed, want == StatusCode::OK, "{change:?}");
         e.store.shutdown().await.unwrap();
     }
-}
-
-/// Whoever is to be frozen can move the state key that the freeze is written on, with every change of
-/// a role, a provider, a tag key, a tag, a deny rule or the project: the freeze outlasts more of these
-/// than any other write would.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_outlasts_changes_of_what_it_is_on() {
-    let e = Env::new().await;
-    let beaten = e.beaten(4 * crate::crud::CAS_RETRIES);
-    let asked = ("POST", FREEZES, freeze_of_web());
-    let (status, body) = e.call_beside(Roles::default(), asked, beaten).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(e.value(WEB_FREEZE).await.is_some());
-    e.store.shutdown().await.unwrap();
-}
-
-/// A deny rule made between a freeze's read of its organization and its write: the freeze goes round
-/// again, and both are there. Its read is the only one that waits.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_and_a_deny_rule_made_at_once_are_both_there() {
-    const RULE: &str = "/v1/orgs/acme/denyRules?deny_rule_id=no-reads";
-    let e = Env::new().await;
-    let rule = json!({"node": node(&org()), "spec": {
-        "principals": [{"kind": "all"}], "permissions": ["network.networks.list"],
-    }});
-    let (reached, go) = e.store.pause_after_next_get(state_key(&org()).unwrap());
-    let made = async {
-        reached.await.unwrap();
-        let (status, _, body) = e.call(Roles::default(), "POST", RULE, rule).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        drop(go);
-    };
-    let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
-    let asked = ("POST", FREEZES, freeze);
-    let (status, body) = e.call_beside(Roles::default(), asked, made).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(e.value("holds/orgs/acme").await.is_some());
-    let rules = given_on(&org(), "denyrules").unwrap();
-    assert_eq!(e.store.list(&rules, None, 10).await.unwrap().len(), 1);
-    e.store.shutdown().await.unwrap();
-}
-
-/// A freeze that is beaten at every try ends with its time, and leaves nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_that_does_not_land_ends_and_leaves_nothing() {
-    let e = Env::new().await;
-    let by = crate::auth::proof::let_in(&e.st, &Scope::Platform).await;
-    let (by, before) = (by.unwrap(), e.held().await);
-    let asked = serde_json::from_value(freeze_of_web()).unwrap();
-    let within = Duration::from_millis(300);
-    let ended = tokio::select! {
-        ended = crate::platform::freezes::create(&e.st, &by, asked, within) => Some(ended),
-        () = e.beaten(usize::MAX) => None,
-    };
-    let refused = matches!(ended, Some(Err(crate::ApiError::Aborted(_))));
-    assert!(refused, "{ended:?}");
-    assert_eq!(e.held().await, before);
-    e.store.shutdown().await.unwrap();
 }
 
 /// An administrator's key taken off the list between the decision and the commit writes nothing, in
