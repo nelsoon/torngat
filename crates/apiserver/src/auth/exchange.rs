@@ -198,6 +198,13 @@ pub(super) struct Found {
 }
 
 impl Found {
+    /// Whether the organization `org` with the `uid` is there, and no other under its name.
+    pub(super) fn is_of(&self, org: &Name, uid: uuid::Uuid) -> bool {
+        let state = self.state.as_ref();
+        let state = state.and_then(|v| read_state(&organization(org), v).ok());
+        state.is_some_and(|s| s.uid == uid && !matches!(s.state, Life::Gone(_)))
+    }
+
     /// Whether the record is as it was read before.
     pub(super) fn has(&self, record: &Stamp) -> bool {
         self.record == *record
@@ -367,8 +374,7 @@ impl Exchange {
         let own = sessions_under(by.org, &[part, rest])?;
         let stored = Stored::new(&self.gate.state, by.org);
         let (found, own_rows) = stored.read(&by.record.key, vec![own.clone()]).await?;
-        let here = (found.state.as_ref()).is_some_and(|v| is_here(&by, v));
-        if !here || !found.has(by.record) {
+        if !found.is_of(by.org, by.uid) || !found.has(by.record) {
             // Who the token names, by the records as they are: refused when it is nobody now.
             *caller = self.again.check().await?;
             return Ok(None);
@@ -501,12 +507,6 @@ pub(super) fn session_info(id: &str, session: &StoredSession) -> SessionInfo {
 
 pub(super) fn organization(org: &Name) -> Scope {
     Scope::Organization { org: org.clone() }
-}
-
-/// Whether the state key `v` says that the organization that vouched is there, and no other.
-fn is_here(by: &SignedInNow<'_>, v: &Versioned) -> bool {
-    let state = read_state(&organization(by.org), v);
-    state.is_ok_and(|s| s.uid == by.uid && !matches!(s.state, Life::Gone(_)))
 }
 
 /// The sessions of `org` whose holder begins with `below`: all, one part in 256, one person's.

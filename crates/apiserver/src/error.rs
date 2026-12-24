@@ -146,6 +146,10 @@ pub enum ApiError {
     /// session that nobody holds.
     #[error("too many sign-ins are being made at once: retry")]
     SignInBusy,
+    /// The caller's session is not ended, as the organization's sessions kept changing. Nothing was
+    /// done: `503` with `Retry-After`.
+    #[error("this session could not be ended now: retry")]
+    SessionNotEnded,
     /// The organization has as many sessions as it may, those kept for its administrators apart:
     /// `429` without `Retry-After`, as waiting a second does not help. Nothing was done.
     #[error(
@@ -323,7 +327,7 @@ impl ApiError {
             | ApiError::KeyUnchecked
             | ApiError::SignInUnchecked
             | ApiError::SignInBusy
-            | ApiError::SignInRefusedForNow
+            | ApiError::SessionNotEnded
             | ApiError::PermissionUnchecked
             | ApiError::DenyRulesUnreadable
             | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
@@ -340,7 +344,7 @@ impl ApiError {
                 | ApiError::KeyUnchecked
                 | ApiError::SignInUnchecked
                 | ApiError::SignInBusy
-                | ApiError::SignInRefusedForNow
+                | ApiError::SessionNotEnded
                 | ApiError::PermissionUnchecked
                 | ApiError::DenyRulesUnreadable
                 | ApiError::NotCleared(_)

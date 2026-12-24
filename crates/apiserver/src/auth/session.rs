@@ -41,7 +41,8 @@ pub(super) struct Sent {
 /// The session that a caller came with.
 #[derive(Debug)]
 pub(super) struct Open {
-    id: String,
+    /// Its name, which is no secret.
+    pub(super) id: String,
     stored: StoredSession,
 }
 
@@ -137,6 +138,7 @@ pub(crate) struct Current {
     state: AppState,
     open: Arc<Open>,
     org: Name,
+    org_uid: uuid::Uuid,
     /// The record as it was read.
     record: Stamp,
 }
@@ -147,18 +149,20 @@ impl Current {
         let Principal::User(person) = &caller.principal else {
             return None;
         };
-        let torngat_iam::PersonOwner::Organization { name, .. } = &person.owner else {
+        let torngat_iam::PersonOwner::Organization { name, uid } = &person.owner else {
             return None;
         };
         Some(Self {
             state: state.clone(),
             open: caller.session.clone()?,
             org: name.clone(),
+            org_uid: *uid,
             record: caller.checked.clone()?,
         })
     }
 
-    /// Removes it, with the organization's count. One that is gone already is ended too.
+    /// Removes it, with the organization's count. One that is gone already is ended too, and so is each
+    /// one of an organization that is: what is left of those goes with it, and no count is written.
     async fn end(&self) -> Result<(), ApiError> {
         let stored = Stored::new(&self.state, &self.org);
         for tried in 0..TRIES {
@@ -166,7 +170,7 @@ impl Current {
                 retry_wait(tried).await;
             }
             let (found, _) = stored.read(&self.record.key, Vec::new()).await?;
-            if !found.has(&self.record) {
+            if !found.has(&self.record) || !found.is_of(&self.org, self.org_uid) {
                 return Ok(());
             }
             match found.sessions().and_then(|n| n.checked_sub(1)) {
@@ -181,7 +185,7 @@ impl Current {
                 None => stored.count_again(&found).await?,
             }
         }
-        Err(ApiError::SignInBusy)
+        Err(ApiError::SessionNotEnded)
     }
 }
 

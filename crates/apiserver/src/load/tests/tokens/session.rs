@@ -26,12 +26,14 @@ async fn nothing(s: &SignedIn) -> Value {
 }
 
 /// N1: walks the table. A provider's token is a credential on the exchange alone; on every other route it
-/// is told what a request without one is, whatever its person may do.
+/// is told what a request without one is, whatever its person may do. A session is one on the routes of
+/// its organization alone: outside `/v1/orgs/` it is told the same, an administrator's too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provider_token_is_a_credential_on_the_exchange_alone() {
     let s = SignedIn::new().await;
     s.e.grant(&org(), "admin", "ann").await;
-    let ann = s.token("ann");
+    let (ann, session) = (s.token("ann"), s.signed("ann").await);
+    let mut outside = 0;
     let nothing = nothing(&s).await;
     let table = crate::routes::table();
     let (mut refused, mut taken) = (0, Vec::new());
@@ -41,6 +43,16 @@ async fn a_provider_token_is_a_credential_on_the_exchange_alone() {
         let uri = named.replace(['{', '}'], "");
         let method = format!("{:?}", route.verb).to_uppercase();
         let asked = json!({"grant": "provider_token", "client": "cli"});
+        if !uri.starts_with("/v1/orgs/") {
+            let sent = request(&method, &uri, &session, asked.clone());
+            let (status, _, v) = s.send(sent).await;
+            assert_eq!(
+                (status.as_u16(), v),
+                (401, nothing.clone()),
+                "{method} {uri}"
+            );
+            outside += 1;
+        }
         let (status, _, v) = s.send(request(&method, &uri, &ann, asked)).await;
         if status == 201 {
             taken.push(route.path);
@@ -54,7 +66,8 @@ async fn a_provider_token_is_a_credential_on_the_exchange_alone() {
         refused += 1;
     }
     assert_eq!(taken, ["/v1/orgs/{org}/sessions"]);
-    assert!(refused > 60, "{refused}");
+    assert!(refused > 60 && outside > 20, "{refused} {outside}");
+    assert_eq!(s.get(WHOAMI, &session).await.0, 200);
     s.end().await;
 }
 
@@ -89,13 +102,14 @@ async fn a_session_is_401_on_another_organization() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_ends_at_its_token_s_bound() {
     let s = SignedIn::new().await;
-    let ends = now().unix_timestamp() + 3;
+    // Long enough for a busy machine to ask what it asks before.
+    let ends = now().unix_timestamp() + 10;
     let ann = s.exchanged(&s.token_with(json!({"exp": ends}))).await;
     let kept = async || s.e.store.get(&at(&key_of(&ann))).await.unwrap().unwrap();
     let was = kept().await;
     let (status, _, v) = s.get(CURRENT, &ann).await;
     assert_eq!(status, 200, "{v}");
-    assert!(v["expires_in"].as_u64().unwrap() <= 3, "{v}");
+    assert!(v["expires_in"].as_u64().unwrap() <= 10, "{v}");
     let (_, _, who) = s.get(WHOAMI, &ann).await;
     assert_eq!(v["expire_time"], who["until"]);
     while now().unix_timestamp() < ends {
@@ -201,6 +215,98 @@ async fn a_session_that_its_holder_ended_is_nobody_s() {
         .await;
     assert_eq!(out(&other).await.0, 200);
     assert_eq!(count().await.unwrap(), 0);
+    s.end().await;
+}
+
+/// N5: a session ends with its organization, from the commit of that end on, though its record and its
+/// provider's are still there. It is refused as it is looked up: no read for a decision begins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_ends_with_its_organization() {
+    let mut s = SignedIn::new().await;
+    let ann = s.signed("ann").await;
+    let nothing = nothing(&s).await;
+    for uri in [WHOAMI, CURRENT] {
+        assert_eq!(s.get(uri, &ann).await.0, 200, "{uri}");
+    }
+    s.gone(Vec::new()).await;
+    let held = s.held();
+    held.go.add_permits(10);
+    for uri in [WHOAMI, CURRENT] {
+        let (status, _, v) = s.get(uri, &ann).await;
+        assert_eq!((status.as_u16(), &v), (401, &nothing), "{uri}");
+    }
+    assert_eq!(held.entered.load(Ordering::SeqCst), 2);
+    for kept in [&key_of(&ann), IDP_KEY] {
+        assert!(s.e.store.get(&at(kept)).await.unwrap().is_some(), "{kept}");
+    }
+    s.end().await;
+}
+
+/// A sign-out that meets the end of its organization is done, and leaves no count: that end has removed
+/// it, or will, and nothing would remove another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_out_writes_no_count_of_an_organization_that_is_gone() {
+    let mut s = SignedIn::new().await;
+    let ann = s.signed("ann").await;
+    let held = s.held_after_reading();
+    let end = async {
+        held.until_entered(1).await;
+        s.gone(vec![Operation::Delete {
+            key: at(exchange::COUNT_KEY),
+        }])
+        .await;
+        held.go.add_permits(20);
+    };
+    let out = s.send(request("DELETE", CURRENT, &ann, json!(null)));
+    let ((status, _, v), ()) = tokio::join!(out, end);
+    assert_eq!((status.as_u16(), v), (200, json!({})));
+    assert!(
+        s.e.store
+            .get(&at(exchange::COUNT_KEY))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    s.end().await;
+}
+
+/// N2: nor do the paths of a session as a credential: a request let in, one refused at the gate, a
+/// stored session that is damaged, and a sign-out. The log says which session it was.
+#[tokio::test]
+async fn a_session_s_secret_is_not_in_the_log_of_its_use() {
+    let s = SignedIn::new().await;
+    s.e.grant(&web(), "viewer", "ann").await;
+    let (ann, other) = (s.signed("ann").await, s.signed("ann").await);
+    let (_set, lines) = crate::places::tests::logged_from(tracing::Level::DEBUG, "");
+    let guess = format!("{}.{}", ann.rsplit_once('.').unwrap().0, "5a".repeat(32));
+    let mut told = Vec::new();
+    let mut ask = async |method: &str, uri: &str, text: &str, want: u16| {
+        let (status, _, v) = s.send(request(method, uri, text, json!(null))).await;
+        assert_eq!(status, want, "{method} {uri}: {v}");
+        told.push(v.to_string());
+    };
+    ask("GET", NETWORKS, &ann, 200).await;
+    ask("GET", WHOAMI, &guess, 401).await;
+    let record = s.e.store.get(&at(&key_of(&other))).await.unwrap().unwrap();
+    let mut record: Value = serde_json::from_slice(&record.value).unwrap();
+    record["more"] = json!(true);
+    s.e.put(&key_of(&other), record).await;
+    ask("GET", WHOAMI, &other, 401).await;
+    ask("DELETE", CURRENT, &ann, 200).await;
+    ask("GET", WHOAMI, &ann, 401).await;
+
+    let lines = lines();
+    let token = SessionToken::parse(&ann).unwrap();
+    for what in ["allowed", "ended by its holder"] {
+        let line = lines.iter().find(|l| l.contains(what)).unwrap();
+        assert!(line.contains(token.id().id()), "{line}");
+    }
+    let all = lines.join("\n") + &told.concat();
+    for text in [&ann, &other, &guess] {
+        let secret = text.rsplit('.').next().unwrap();
+        let hash = SessionToken::parse(text).unwrap().secret_sha256();
+        assert!(!all.contains(secret) && !all.contains(&hash), "{all}");
+    }
     s.end().await;
 }
 

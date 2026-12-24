@@ -408,9 +408,18 @@ impl Places {
 
 /// What this thread logs until the guard is dropped: the lines with `text`.
 pub(crate) fn logged(text: &'static str) -> (impl Sized, impl Fn() -> Vec<String>) {
+    logged_from(tracing::Level::INFO, text)
+}
+
+/// The same of what is logged at `level` and above.
+pub(crate) fn logged_from(
+    level: tracing::Level,
+    text: &'static str,
+) -> (impl Sized, impl Fn() -> Vec<String>) {
     let logs = Logs::default();
     let writer = logs.clone();
     let all = tracing_subscriber::fmt()
+        .with_max_level(level)
         .with_ansi(false)
         .with_writer(move || writer.clone());
     // With one subscriber in the process, `tracing` asks only the thread that first reaches a log line

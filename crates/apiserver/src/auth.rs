@@ -1053,65 +1053,8 @@ async fn decide(
             Err(denied(WouldDo::default()))
         }
         Ok(Outcome::Allow { by }) => {
-            let not_held = |lacks| {
-                state.places.denied(&caller.principal);
-                match evaluator.decide_for_giving(&read.facts, &who, lacks, scope) {
-                    Ok(Outcome::Deny { held_by, rules }) => would_do(lacks, held_by, rules),
-                    _ => Err(ApiError::PermissionUnchecked),
-                }
-            };
-            // The administrator's key holds everything, and gives any role there is; no custom role
-            // is read for it here: whether this one is there is what the write is made on.
-            let gives = gives.filter(|_| who != Who::Key);
-            if let Some(Gives::Permissions(added)) = gives {
-                let lacks = evaluator.first_lacking(&read.facts, &who, added, scope);
-                if let Some(lacks) = lacks.map_err(undecided)? {
-                    return Err(ApiError::PermissionNotHeld {
-                        permission: lacks,
-                        resource: scope.to_string(),
-                        roles: not_held(lacks)?,
-                    });
-                }
-            }
-            if let Some(Gives::Role(role, owner)) = gives {
-                let may = |owner| {
-                    let may = evaluator.may_give(&read.facts, &who, role, owner, scope);
-                    may.map_err(undecided)
-                };
-                match may(*owner)? {
-                    Give::Yes => {}
-                    Give::NoSuchRole => {
-                        let own = match may(Some(RoleOwner::Organization))? {
-                            _ if unread => Own::Unreadable,
-                            Give::NoSuchRole => Own::None,
-                            _ => Own::There,
-                        };
-                        return Err(no_such_role(role, *owner, own, scope));
-                    }
-                    Give::NotHeld(Some(lacks)) => {
-                        return Err(ApiError::RoleNotHeld {
-                            role: role_as(role, *owner),
-                            permission: lacks,
-                            resource: scope.to_string(),
-                            roles: not_held(lacks)?,
-                        });
-                    }
-                    Give::InactivePermission => {
-                        return Err(crate::crud::invalid(format!(
-                            "the role {} has a permission that gives nothing on this server: only an \
-                             administrator key can give it",
-                            role_as(role, *owner)
-                        )));
-                    }
-                    // Nobody can show that they hold all of it.
-                    Give::NotHeld(None) => {
-                        state.places.denied(&caller.principal);
-                        return Err(ApiError::AdminKeyOnly);
-                    }
-                }
-            }
-            tracing::debug!(caller = %caller.principal.name(), %permission, ?scope,
-                by = allowed_by(&by, &read.facts), "allowed");
+            let session = caller.session.as_ref().map(|open| &open.id);
+            tracing::debug!(caller = %caller.principal.name(), session, %permission, ?scope, ?by, "allowed");
             Ok(Some(Decided {
                 caller: caller.clone(),
                 nodes: read.nodes,

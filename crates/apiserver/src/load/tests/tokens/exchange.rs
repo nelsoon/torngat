@@ -15,7 +15,7 @@ use crate::auth::exchange::{
 };
 use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
-const COUNT_KEY: &str = "iam/orgs/acme/sessioncount";
+pub(super) const COUNT_KEY: &str = "iam/orgs/acme/sessioncount";
 
 impl SignedIn {
     /// The token of a new session of `subject`, who has one place each time.
@@ -521,7 +521,7 @@ impl ReadIndexed for AfterRead {
     fn read_set(&self, set: ReadSet, _: Instant) -> Answer<'_, SetRead> {
         Box::pin(async move {
             let read = self.0.store.read_set(&set).await;
-            // The exchange's own read alone has the count among its keys.
+            // Only the reads that an exchange and a sign-out write on have the count among their keys.
             if set.keys().contains(&at(COUNT_KEY)) {
                 self.0.entered.fetch_add(1, Ordering::SeqCst);
                 self.0.go.acquire().await?.forget();
@@ -532,8 +532,25 @@ impl ReadIndexed for AfterRead {
 }
 
 impl SignedIn {
-    /// The same API, whose exchanges wait once they have read.
-    fn held_after_reading(&mut self) -> Arc<Held> {
+    /// The state key of `acme` as its delete leaves it.
+    fn state_gone(&self) -> Operation {
+        let state = StateKey {
+            uid: self.e.acme,
+            state: Life::Gone(now()),
+        };
+        let (key, value) = (state_key(&org()).unwrap(), state.encode().unwrap());
+        Operation::Put { key, value }
+    }
+
+    /// Marks `acme` as gone, with `and` in the same write; what else it has stays.
+    pub(super) async fn gone(&self, and: Vec<Operation>) {
+        let writes = [vec![self.state_gone()], and].concat();
+        let txn = Transaction::new(Vec::new(), writes);
+        self.e.store.transact(txn).await.unwrap();
+    }
+
+    /// The same API, whose exchanges and sign-outs wait once they have read.
+    pub(super) fn held_after_reading(&mut self) -> Arc<Held> {
         let held = Held::new(&self.e.store);
         let after = Arc::new(AfterRead(held.clone()));
         self.e.st.seam = self.e.st.seam.clone().with_read_index(after);
@@ -592,19 +609,15 @@ async fn an_exchange_ends_with_its_provider_and_its_organization() {
     let state = state_key(&org()).unwrap();
     let get = async |key: &Key| s.e.store.get(key).await.unwrap().unwrap().value;
     let (was, provider) = (get(&state).await, get(&at(IDP_KEY)).await);
-    let gone = StateKey {
-        uid: s.e.acme,
-        state: Life::Gone(now()),
-    };
-    let put = |value| Operation::Put {
+    let moved = Operation::Put {
         key: state.clone(),
-        value,
+        value: was.clone(),
     };
     let no_provider = || Operation::Delete { key: at(IDP_KEY) };
     let ends = [
         vec![no_provider()],
-        vec![no_provider(), put(was.clone())],
-        vec![put(gone.encode().unwrap())],
+        vec![no_provider(), moved],
+        vec![s.state_gone()],
     ];
     for (n, end) in ends.into_iter().enumerate() {
         let what = format!("{end:?}");

@@ -863,7 +863,8 @@ async fn a_sign_in_that_ended_before_the_commit_writes_nothing() {
     let ended = json!(torngat_api::session::SESSION_ENDED);
 
     // Over by its own time while the request waits, though nothing changed in the store.
-    let ends = now().unix_timestamp() + 3;
+    // Ten seconds from now, for a busy machine to get as far as the wait in them.
+    let ends = now().unix_timestamp() + 10;
     let ending = s.exchanged(&s.token_with(json!({"exp": ends}))).await;
     let wait = async || {
         while now().unix_timestamp() < ends {
@@ -878,12 +879,25 @@ async fn a_sign_in_that_ended_before_the_commit_writes_nothing() {
     for (field, value, off) in [
         ("disabled", json!(true), json!(false)),
         ("tokens_not_before", later, json!(null)),
+        // Any change of the settings, a harmless one too.
+        ("max_token_age_seconds", json!(3600), json!(7200)),
     ] {
+        spec(field, off.clone()).await;
         let stop = async || spec(field, value).await;
         let (status, v) = s.patch(&signed().await, stop).await;
         assert_eq!((status, reason(&v)), (401, &ended), "{field}: {v}");
+        assert_eq!(network().await, was, "{field}");
         spec(field, off).await;
     }
+    let provider = s.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap().value;
+    let deleted = async || {
+        let gone = Operation::Delete { key: at(IDP_KEY) };
+        s.e.moves(&org(), vec![gone]).await;
+    };
+    let (status, v) = s.patch(&signed().await, deleted).await;
+    assert_eq!((status, reason(&v)), (401, &ended), "deleted: {v}");
+    assert_eq!(network().await, was);
+    s.e.put_raw(IDP_KEY, provider).await;
     let ann = signed().await;
     let (status, v) = s
         .patch(&ann, async || s.e.revoke(&web(), &binding).await)
