@@ -153,28 +153,37 @@ async fn a_role_is_not_made_on_an_old_decision() {
 }
 
 /// What a change adds is counted on the role as it is when it is written: a permission taken out
-/// meanwhile is not put back by who does not hold it, though the role had it when they asked.
+/// meanwhile is not put back by who does not hold it, though the role had it when they asked. Nor
+/// by a request that changes nothing of the role as it was read: it writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_permission_taken_out_meanwhile_is_not_put_back() {
-    let e = Env::new().await;
     let (kept, taken) = ("network.networks.get", "network.networks.list");
-    e.makes(NEW_OPS, &[kept, taken]).await;
-    e.makes(NEW_MAKER, &["iam.roles.update", kept]).await;
-    e.give_own(ACME, "maker", "bob").await;
-    let (reached, go) = e.store.pause_after_next_get(at(OPS_KEY));
-    let narrowed = async {
-        reached.await.unwrap();
-        let less = ("PATCH", OPS, of(&[kept]));
-        assert_eq!(e.says(Roles::default(), less).await.0, 200);
-        drop(go);
-    };
-    let asked = ("PATCH", OPS, of(&[kept, taken]));
-    let (status, body) = e.call_beside(e.user("bob"), asked, narrowed).await;
-    let lacks = "network.networks.list is not granted on";
-    refused((status, parsed(&body)), 403, lacks);
-    let (_, v) = e.says(Roles::default(), ("GET", OPS, json!({}))).await;
-    assert_eq!(v["permissions"], json!([kept]));
-    e.store.shutdown().await.unwrap();
+    for (title, changes) in [("Ops", true), ("", false)] {
+        let e = Env::new().await;
+        e.makes(NEW_OPS, &[kept, taken]).await;
+        e.makes(NEW_MAKER, &["iam.roles.update", kept]).await;
+        e.give_own(ACME, "maker", "bob").await;
+        let (reached, go) = e.store.pause_after_next_get(at(OPS_KEY));
+        let narrowed = async {
+            reached.await.unwrap();
+            let less = ("PATCH", OPS, of(&[kept]));
+            assert_eq!(e.says(Roles::default(), less).await.0, 200);
+            drop(go);
+        };
+        let same = json!({"permissions": [kept, taken], "title": title});
+        let asked = ("PATCH", OPS, same);
+        let (status, body) = e.call_beside(e.user("bob"), asked, narrowed).await;
+        if changes {
+            let lacks = "network.networks.list is not granted on";
+            refused((status, parsed(&body)), 403, lacks);
+        } else {
+            assert_eq!(status, 200, "{body}");
+        }
+        let (_, v) = e.says(Roles::default(), ("GET", OPS, json!({}))).await;
+        assert_eq!(v["permissions"], json!([kept]));
+        assert_eq!(v["title"], "");
+        e.store.shutdown().await.unwrap();
+    }
 }
 
 /// A role given once its delete has looked for who has it. On the organization the delete looks
