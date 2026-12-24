@@ -2,6 +2,7 @@ use serde_json::json;
 use torngat_api::compute::InstanceSpec;
 use torngat_api::identity::IdentityProviderSpec;
 use torngat_api::image::ImageSpec;
+use torngat_api::join::CreateJoinTokenRequest;
 use torngat_api::network::{HostNetworkSpec, NetworkSpec, ProviderNetworkSpec};
 use torngat_api::node::NodeSpec;
 use torngat_api::storage::{StoragePoolSpec, VolumeSpec, VolumeTypeSpec};
@@ -209,6 +210,46 @@ fn a_null_clears_an_optional_field_or_is_refused() {
         }
     }
     assert_eq!(seen, optional.len());
+}
+
+/// At a create too, `null` is no value: the same as the field left out where it can be, refused
+/// where not, also for a field whose default it could be taken for.
+#[test]
+fn a_null_at_a_create_is_a_field_left_out_or_is_refused() {
+    let new = |kind: &str, null: Option<&str>| {
+        let (_, (_, created), mut spec) = kinds().into_iter().find(|k| k.0 == kind).unwrap();
+        if let Some(field) = null {
+            spec[field] = Value::Null;
+        }
+        created(&json!({ "spec": spec }))
+    };
+    let mut without = new("host network", None).unwrap();
+    without.as_object_mut().unwrap().remove("vlan");
+    let mut null = new("host network", Some("vlan")).unwrap();
+    assert!(null["vlan"].is_null());
+    null.as_object_mut().unwrap().remove("vlan");
+    assert_eq!(null, without);
+    for (kind, field) in [
+        ("volume", "delete_protection"),
+        ("identity provider", "disabled"),
+    ] {
+        assert!(new(kind, None).is_some());
+        assert_eq!(new(kind, Some(field)), None, "{kind}: {field}");
+    }
+}
+
+/// serde takes a list for a structure, as its fields in their order: a create does not.
+#[test]
+fn a_create_takes_no_list_for_an_object() {
+    let spec = r#"["fast", 10]"#;
+    assert!(serde_json::from_str::<VolumeSpec>(spec).is_ok());
+    let body = format!(r#"{{"spec": {spec}}}"#);
+    assert!(serde_json::from_str::<Input<VolumeSpec>>(&body).is_err());
+    assert!(serde_json::from_str::<Input<VolumeSpec>>(&format!("[{{}}, {spec}]")).is_err());
+
+    let token = r#"["n9", 600, "", null]"#;
+    assert!(serde_json::from_str::<CreateJoinTokenRequest>(token).is_ok());
+    assert!(serde_json::from_str::<Only<CreateJoinTokenRequest>>(token).is_err());
 }
 
 /// Objects are merged field by field, lists replaced whole, and nothing else changes.

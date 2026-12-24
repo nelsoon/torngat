@@ -382,6 +382,14 @@ async fn what_the_server_sets_is_never_taken_from_a_client() {
     }
 }
 
+/// Whether the request address `uri` is on the route `path`.
+fn is_at(uri: &str, path: &str) -> bool {
+    let uri = uri.split('?').next().unwrap();
+    let (uri, path) = (uri.split('/'), path.split('/'));
+    uri.clone().count() == path.clone().count()
+        && uri.zip(path).all(|(u, p)| u == p || p.starts_with('{'))
+}
+
 /// Where each object in `v` is, as JSON pointers.
 fn objects(v: &Value, at: &str) -> Vec<String> {
     let below: Vec<_> = match v {
@@ -398,43 +406,68 @@ fn objects(v: &Value, at: &str) -> Vec<String> {
     own.into_iter().chain(below).collect()
 }
 
+/// Every create that takes a body, each after what it names: its address, and a body it takes.
+fn creates() -> Vec<(String, Value)> {
+    let key = format!("torngatk1-sha256:{}", "a".repeat(64));
+    let without_a_spec = [
+        (
+            "/v1/platform/nodeRegistrations?node_registration_id=n9",
+            json!({"roles": ["compute"], "labels": {"a": "1"}}),
+        ),
+        ("/v1/platform/joinTokens", json!({"node": "n9"})),
+        (
+            "/v1/platform/adminKeys",
+            json!({"name": "new", "fingerprint": key}),
+        ),
+    ];
+    let with_a_spec = kinds().into_iter().filter_map(|k| {
+        let (collection, id) = k.create?;
+        let uri = format!("{collection}?{id}={}", k.name);
+        Some((uri, json!({"spec": k.spec, "labels": {"a": "1"}})))
+    });
+    let without_a_spec = without_a_spec.map(|(uri, body)| (uri.to_owned(), body));
+    without_a_spec.into_iter().chain(with_a_spec).collect()
+}
+
+/// A route that makes an object asks for a permission to create: each is in [`creates`].
+#[test]
+fn the_creates_checked_are_every_create() {
+    let table = routes::table();
+    let creates = creates();
+    let mut found = 0;
+    for r in table.routes() {
+        let routes::Access::Needs(needs) = r.access else {
+            continue;
+        };
+        if r.verb == routes::Verb::Post && needs.permission.name().ends_with(".create") {
+            let checked = creates.iter().any(|(uri, _)| is_at(uri, r.path));
+            assert!(
+                checked,
+                "{} makes an object and is not in `creates`",
+                r.path
+            );
+            found += 1;
+        }
+    }
+    assert_eq!(found, creates.len());
+}
+
 /// A create with a field that the kind does not have, in any object of its body, or with a name
-/// twice, is refused with the fixed message, for every kind, and makes nothing; the same request
-/// without it makes the object.
+/// twice, is refused with the fixed message, for every kind, and makes nothing: its collection
+/// reads the same after. The same request without it makes the object, which the collection shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
     const SAID: &str = "invalid request body: it is not the JSON this request takes (what was \
                         sent is not repeated)";
     let e = env().await;
-    let key = format!("torngatk1-sha256:{}", "a".repeat(64));
-    // Those without a spec: their collection is not a path of one of `kinds`.
-    let mut creates = vec![
-        (
-            "/v1/platform/nodeRegistrations?node_registration_id=n9".to_owned(),
-            json!({"roles": ["compute"], "labels": {"a": "1"}}),
-            None,
-        ),
-        (
-            "/v1/platform/joinTokens".to_owned(),
-            json!({"node": "n9"}),
-            None,
-        ),
-        (
-            "/v1/platform/adminKeys".to_owned(),
-            json!({"name": "new", "fingerprint": key}),
-            None,
-        ),
-    ];
-    creates.extend(kinds().into_iter().filter_map(|k| {
-        let (collection, id) = k.create?;
-        let uri = format!("{collection}?{id}={}", k.name);
-        Some((
-            uri,
-            json!({"spec": k.spec, "labels": {"a": "1"}}),
-            Some(k.one),
-        ))
-    }));
-    for (uri, good, one) in creates {
+    for (uri, good) in creates() {
+        let collection = uri.split('?').next().unwrap();
+        let list = async || {
+            let (s, v) = call(&e.app, Method::GET, collection, None).await;
+            assert_eq!(s, StatusCode::OK, "{collection}: {v}");
+            v
+        };
+        let before = list().await;
         let text = good.to_string();
         let mut bad = vec![text.replace(r#""a":"1""#, r#""a":"1","a":"2""#)];
         for at in objects(&good, "") {
@@ -452,12 +485,10 @@ async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
             let answer = send(&e.app, Method::POST, &uri, Body::from(body.clone())).await;
             assert_eq!(refused(&body, &answer), SAID, "{uri}: {body}");
         }
-        if let Some(one) = one {
-            let (s, v) = call(&e.app, Method::GET, &one, None).await;
-            assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
-        }
+        assert_eq!(list().await, before, "{uri}");
         let (s, v) = call(&e.app, Method::POST, &uri, Some(&good)).await;
         assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        assert_ne!(list().await, before, "{uri}");
     }
     e.store.shutdown().await.unwrap();
 }
@@ -647,11 +678,7 @@ async fn every_validate_runs_on_the_other_requests() {
 fn the_kinds_checked_are_every_kind_a_client_writes() {
     let kinds = kinds();
     let checked = |path: &str| {
-        let is = |uri: &str| {
-            let (uri, path) = (uri.split('/'), path.split('/'));
-            uri.clone().count() == path.clone().count()
-                && uri.zip(path).all(|(u, p)| u == p || p.starts_with('{'))
-        };
+        let is = |uri: &str| is_at(uri, path);
         kinds
             .iter()
             .any(|k| is(&k.one) || k.create.as_ref().is_some_and(|(c, _)| is(c)))
