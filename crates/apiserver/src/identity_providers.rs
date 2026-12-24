@@ -40,7 +40,9 @@ use crate::handlers::{
     resource_path, store_key,
 };
 use crate::revision::{check_etag, etag};
-use crate::tenancy::{Body, Resolved, log_change, put_within, transact_within, unreadable};
+use crate::tenancy::{
+    Body, Resolved, log_change, put_within, refuse_for_the_platform_s, transact_within, unreadable,
+};
 use crate::{ApiError, AppState};
 
 /// A provider by its organization's name and its own.
@@ -369,6 +371,10 @@ async fn create_in(
     p: ProviderName,
     input: Input<IdentityProviderSpec>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
+    refuse_for_the_platform_s(
+        &p.org,
+        "it has no identity provider of its own, the people in it are the platform's",
+    )?;
     let what = p.path();
     let status = IdentityProviderStatus {
         keys_generation: 1,

@@ -352,6 +352,8 @@ async fn init_half(data: &Path, init: &Init, half: &mut Half<'_>) -> Res<(Recove
         torngat_members::pin(&store, torngat_members::FIRST_ID, &member_key.spki_sha256()).await?;
         // The store's history: every node's `Sync` stream names it.
         torngat_controller::sync_history::ensure_history(&store).await?;
+        // The operators' own organization (#553), empty.
+        torngat_apiserver::ensure_platform_organization(&store).await?;
         // Server-side, so that the agent's registration only finds it and keeps its roles.
         torngat_controller::create_first_node(&store, &init.name, node_uid, init.roles.clone())
             .await?;

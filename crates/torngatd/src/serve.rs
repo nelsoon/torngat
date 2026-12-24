@@ -337,6 +337,14 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         renewer.run().await;
         "certificate renewal stopped".into()
     });
+    // The platform's own organization (#553), on a cluster set up before there was one.
+    let (leader, kv) = (serving.leader.clone(), serving.seam.clone());
+    tasks.spawn(async move {
+        let leads = || leader.leading() == Leading::Me;
+        let every = torngat_apiserver::LOOK_EVERY;
+        torngat_apiserver::ensure_while_leading(&kv, leads, every).await;
+        std::future::pending().await
+    });
     // Its own uploads, whether it leads or not (#443).
     let swept = serving.clone();
     tasks.spawn(async move {

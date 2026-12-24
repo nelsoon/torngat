@@ -73,6 +73,9 @@ pub use console::{
 };
 pub use error::ApiError;
 pub use platform::backup::Backup;
+pub use tenancy::{
+    LOOK_EVERY, PlatformOrganization, ensure_platform_organization, ensure_while_leading,
+};
 
 /// Largest accepted request body.
 pub const MAX_BODY: usize = 256 * 1024;
