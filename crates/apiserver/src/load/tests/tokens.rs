@@ -258,7 +258,7 @@ async fn a_person_who_signed_in_gives_an_own_role_and_takes_it_back() {
     let s = SignedIn::new().await;
     s.e.role("reader", 1, &["network.networks.list"]).await;
     s.e.grant(&org(), "admin", "ann").await;
-    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    let (ann, bob) = (s.signed("ann").await, s.signed("bob").await);
     assert_eq!(s.get(NETWORKS, &bob).await.0, 403);
     let give = |by: &str, to: &str| request("POST", ACME, by, give_own("reader", to));
     let (status, _, made) = s.send(give(&ann, "bob")).await;
