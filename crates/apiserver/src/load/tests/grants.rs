@@ -702,6 +702,29 @@ async fn a_provider_that_a_role_binding_names_is_not_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The emergency stop asks nothing of the role bindings: the one administrator there is stops the
+/// provider that their own role comes through. Then the role gives nothing, none is given for the
+/// provider, and its delete is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_is_stopped_whoever_has_a_role_through_it() {
+    let e = Env::new().await;
+    let ada = e.given(&org(), "admin", "ada").await;
+    let stop = format!("{PROVIDER}:disable");
+    let (status, _, body) = e.call(e.user("ada"), "POST", &stop, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(parsed(&body)["spec"]["disabled"], true);
+    let one = format!("{ACME}/{ada}");
+    assert_eq!(e.status(e.user("ada"), "GET", &one).await, 403);
+    let (_, _, body) = e.call(Roles::default(), "GET", &one, json!({})).await;
+    assert_eq!(parsed(&body)["status"]["applies"], false, "{body}");
+    let (status, v) = e.gives(Roles::default(), &org(), "admin", "bea").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let (status, body) = e.delete_provider().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains(&ada), "{body}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Not in the way of a provider's delete: a role binding of another provider, one that cannot be
 /// read, one of an earlier project of the name, and one of a project that is gone. Nobody could
 /// find the provider in the second, or remove the last.
