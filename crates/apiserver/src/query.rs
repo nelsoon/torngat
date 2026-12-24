@@ -74,7 +74,7 @@ pub(crate) fn check(uri: &Uri, taken: &[&str]) -> Result<(), ApiError> {
 
 /// The names of the fields that `T` is read by. None for a type that is no plain structure, one with
 /// a flattened part too: then every parameter is refused, and no request of the route works.
-fn fields<T: DeserializeOwned>() -> &'static [&'static str] {
+pub(crate) fn fields<T: DeserializeOwned>() -> &'static [&'static str] {
     let mut found: &'static [&'static str] = &[];
     // Reads nothing: it is always an error.
     let _ = T::deserialize(Fields(&mut found));

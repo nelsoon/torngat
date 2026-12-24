@@ -17,6 +17,7 @@ use torngat_api::settings::{BootSettings, ImageSettings};
 use torngat_api::tag::{CreateTagKeyRequest, NewTagValue};
 use torngat_api::{Name, compute, freeze, identity, image, network, node, storage, tenancy};
 use torngat_apiserver::{router, routes, testing};
+use torngat_iam::Permission;
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
 
@@ -578,26 +579,116 @@ async fn a_read_only_field_that_differs_is_refused() {
 }
 
 /// A change is compared only for who may read the object: each one that a `PATCH` changes is read by
-/// a `GET` at its path, whose permission has the same name but for its verb.
+/// a `GET` at its path, whose permission has the same name but for its verb. If there is no such
+/// permission, everybody who belongs to what the change is asked on reads it.
 #[test]
 fn each_changed_object_has_a_permission_to_read_it() {
     let table = routes::table();
-    let asked = |verb, path: &str| {
-        let mut routes = table.routes().iter();
-        let r = routes.find(|r| r.verb == verb && r.path == path).unwrap();
-        match r.access {
-            routes::Access::Needs(needs) => needs.permission.name(),
-            _ => panic!("{path} asks no permission"),
+    let changes = table
+        .routes()
+        .iter()
+        .filter(|r| r.verb == routes::Verb::Patch);
+    let mut found = 0;
+    for change in changes {
+        let path = change.path;
+        let routes::Access::Needs(needs) = change.access else {
+            panic!("{path} asks no permission");
+        };
+        let kind = needs.permission.name().strip_suffix(".update").unwrap();
+        let get = Permission::from_name(&format!("{kind}.get"));
+        match table.find(&Method::GET, path).unwrap().access {
+            routes::Access::Needs(read) => {
+                assert_eq!(
+                    (Some(read.permission), read.scope),
+                    (get, needs.scope),
+                    "{path}"
+                );
+            }
+            routes::Access::SignedIn { scope } => {
+                assert_eq!((get, scope), (None, Some(needs.scope)), "{path}");
+            }
+            routes::Access::AnyCaller => panic!("{path} is read by any caller"),
         }
-    };
-    for k in kinds() {
-        let mut routes = table.routes().iter();
-        let change = routes.find(|r| r.verb == routes::Verb::Patch && is_at(&k.one, r.path));
-        let path = change.unwrap().path;
-        let kind = asked(routes::Verb::Patch, path).strip_suffix(".update");
-        let get = format!("{}.get", kind.unwrap());
-        assert_eq!(asked(routes::Verb::Get, path), get);
+        found += 1;
     }
+    assert!(found > 10, "{found}");
+}
+
+/// The objects that have no metadata and no spec, whose fields are all at the top: where each is
+/// made, as what, and where it is.
+fn flat() -> [(&'static str, Value, &'static str); 1] {
+    [(
+        "/v1/orgs/acme/roles?role_id=ops",
+        json!({"title": "Ops", "description": "Nights", "permissions": ["compute.instances.list"]}),
+        "/v1/orgs/acme/roles/ops",
+    )]
+}
+
+/// Every update route of the table, whatever form its object has: the object as read is taken, and
+/// changes nothing. Of an object of [`flat`] each field with another value is either changed or
+/// refuses the change; what only the platform sets is refused by its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_update_takes_the_object_as_it_was_read() {
+    let (e, kinds) = filled().await;
+    for (uri, body, _) in flat() {
+        let (s, v) = call(&e.app, Method::POST, uri, Some(&body)).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+    }
+    let flat: Vec<_> = flat().into_iter().map(|(_, _, one)| one).collect();
+    let mut all: Vec<_> = kinds.iter().map(|k| k.one.as_str()).collect();
+    all.extend(&flat);
+    let table = routes::table();
+    for r in table
+        .routes()
+        .iter()
+        .filter(|r| r.verb == routes::Verb::Patch)
+    {
+        let found = all.iter().find(|one| is_at(one, r.path));
+        let one =
+            *found.unwrap_or_else(|| panic!("{}: add its object to `kinds` or `flat`", r.path));
+        let get = async || {
+            let (s, v) = call(&e.app, Method::GET, one, None).await;
+            assert_eq!(s, StatusCode::OK, "{one}: {v}");
+            v
+        };
+        let read = get().await;
+        let (s, v) = call(&e.app, Method::PATCH, one, Some(&read)).await;
+        assert_eq!(s, StatusCode::OK, "{one}: {v}");
+        assert_eq!(get().await, read, "{one}: nothing was asked for");
+        if !flat.contains(&one) {
+            continue;
+        }
+        let mut read_only = Vec::new();
+        for (field, value) in read.as_object().unwrap() {
+            let before = get().await;
+            let sent = json!({field: other(value)});
+            let (s, v) = call(&e.app, Method::PATCH, one, Some(&sent)).await;
+            assert!(!v.to_string().contains("s3cret"), "{one}: {v}");
+            let after = get().await;
+            if s == StatusCode::OK {
+                assert_eq!(after[field], sent[field], "{one}: {field} was ignored");
+                continue;
+            }
+            assert_eq!(after, before, "{one}: a refused change of {field}");
+            let said = v["error"]["message"].as_str().unwrap();
+            if said.starts_with(&format!("{field} is not what the object has now: ")) {
+                assert_eq!(s, StatusCode::BAD_REQUEST, "{one}: {v}");
+                read_only.push(field.as_str());
+            }
+        }
+        for field in ["name", "uid", "create_time", "update_time"] {
+            assert!(
+                read_only.contains(&field),
+                "{one}: {field} is not one of {read_only:?}"
+            );
+        }
+        for body in [json!({"s3cret": null}), json!({"uid": null}), json!([])] {
+            let (s, v) = call(&e.app, Method::PATCH, one, Some(&body)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{one}: {body}: {v}");
+            assert!(!v.to_string().contains("s3cret"), "{v}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
 }
 
 /// Every create that takes a body, each after what it names: its address, and a body it takes.

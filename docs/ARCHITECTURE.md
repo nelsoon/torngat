@@ -51,7 +51,8 @@ other, and one sent twice. A create of an object takes its `labels` and its `spe
 a `GET` answers this caller, on every attempt, and one that differs refuses the update (`400`). Every create is read
 through `merge.rs`: `Input` for those, `Only` for a body of another form (a custom role has no `spec`), `Tagged` where a
 part of it is tagged. A custom role's `PATCH` names its fields themselves too (`UpdateRoleRequest`), by the same rules,
-and none of them can be cleared.
+and none of them can be cleared. It is read as a `Flat`: a field of the role as read that the request's type does not
+have is the platform's, and is compared as `metadata` is.
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
 folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
