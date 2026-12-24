@@ -492,7 +492,9 @@ impl Host for System {
 
 /// The networks side of the agent: what it does with the node's networks each pass.
 pub trait Network: Send {
-    /// Whether all of it was done: then nothing is left of the ports of instances that do not run.
+    /// Whether all of it was done: then nothing is left of the ports of instances that do not run,
+    /// of those that ended before this agent started too. Also when there was nothing to look at: no
+    /// instance has a network, and the node has no switch of ours.
     fn apply(
         &mut self,
         instances: &[Instance],
@@ -742,9 +744,9 @@ impl<H: Host> Ovs<H> {
         guests: &Guests,
     ) -> Result<(), String> {
         let any = instances.iter().any(|i| !i.status.interfaces.is_empty());
-        // A node that never had an instance network sets nothing up. One whose last pass failed
-        // may have ports left.
-        if !any && !self.based && !self.failed {
+        // A node that never had an instance network sets nothing up. One whose last pass failed, or
+        // whose bridge is there from before this agent started, may have ports left.
+        if !any && !self.based && !self.failed && !self.host.has_link(BRIDGE) {
             return Ok(());
         }
         self.base().await?;
@@ -1552,9 +1554,10 @@ mod tests {
     }
 
     /// A host of files only, under a directory; it runs nothing, and notes what it was asked to.
-    /// Its writes fail with `fail`.
+    /// Its writes fail with `fail`, and it has the bridge with `bridge`.
     #[derive(Default)]
     struct Files {
+        bridge: bool,
         leases: PathBuf,
         metadata: PathBuf,
         fail: bool,
@@ -1591,8 +1594,8 @@ mod tests {
             Err("runs nothing".into())
         }
 
-        fn has_link(&self, _: &str) -> bool {
-            false
+        fn has_link(&self, name: &str) -> bool {
+            self.bridge && name == BRIDGE
         }
 
         fn write_leases(&self, leases: &[u8]) -> std::io::Result<()> {
@@ -1635,6 +1638,22 @@ mod tests {
         for _ in 0..2 {
             assert!(!ovs.apply(&[], &nets, &Guests::default()).await);
         }
+    }
+
+    /// An agent that has just started looks at the switch that is there, also when no instance has a
+    /// network: the ports of one that ended meanwhile may be left in it (#571).
+    #[tokio::test]
+    async fn a_bridge_left_from_before_is_looked_at_without_instances() {
+        let host = Files {
+            bridge: true,
+            ..Default::default()
+        };
+        let mut ovs = Ovs::new(host, None);
+        let done = ovs
+            .apply(&[], &NodeNetworks::default(), &Guests::default())
+            .await;
+        assert!(!done, "the host runs nothing, so nothing was looked at");
+        assert!(!ovs.host.asked.lock().unwrap().is_empty());
     }
 
     /// Emptying the tables, as the node stops running its instance side: those left by an earlier
