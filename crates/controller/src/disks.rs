@@ -518,9 +518,9 @@ async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleE
     for v in volumes.filter(|v| !w.unused.volumes.has(&v.metadata)) {
         let of = |u: Uuid| by_uid.get(&(&v.metadata.scope, u));
         let lists = |i: &&Instance| {
-            i.metadata.scope == v.metadata.scope
-                && (i.spec.volumes(&i.metadata.name))
-                    .is_ok_and(|names| names.contains(&v.metadata.name))
+            i.spec
+                .volumes(&i.metadata.name)
+                .is_ok_and(|names| names.contains(&v.metadata.name))
         };
         // Released once its node closed it.
         if let Some(u) = v.status.attached_to
